@@ -395,6 +395,9 @@ pub enum Inst {
     RepStosb,
     Std,
     Cld,
+    LockCmpxchg16b {
+        dst: Mem,
+    },
     TlsGd {
         symbol: Symbol,
         get_addr: Symbol,

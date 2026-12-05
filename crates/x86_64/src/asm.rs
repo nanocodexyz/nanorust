@@ -260,6 +260,7 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::RepMovsb => f.write_str("rep movsb byte ptr es:[rdi], byte ptr [rsi]"),
         Inst::RepStosb => f.write_str("rep stosb byte ptr es:[rdi], al"),
         Inst::Std => f.write_str("std"),
+        Inst::LockCmpxchg16b { dst } => write!(f, "lock cmpxchg16b {}", vector(&dst)),
         Inst::TlsGd { .. } => f.write_str("data16 lea rdi, [rip]; data16 data16 rex64 call 0"),
         Inst::Cld => f.write_str("cld"),
         _ => fmt_sse(inst, f),

@@ -346,7 +346,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             src: gpr(rng),
         },
         37 => match rng.below(10) {
-            8 => Inst::Std,
+            8 => Inst::LockCmpxchg16b { dst: mem(rng) },
             9 => Inst::Cld,
             0 => Inst::Mfence,
             1 => Inst::Ret,

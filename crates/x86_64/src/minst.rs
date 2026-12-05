@@ -309,6 +309,9 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    LockCmpxchg16b {
+        dst: Amode,
+    },
     JumpTable {
         target: Reg,
         table: u32,
@@ -453,6 +456,13 @@ impl MInst {
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
             MInst::JumpTable { target, .. } => f(target, Use),
+            MInst::LockCmpxchg16b { dst } => {
+                dst.visit(f);
+                fixed(f, Gpr::Rax, Mod);
+                fixed(f, Gpr::Rdx, Mod);
+                fixed(f, Gpr::Rbx, Use);
+                fixed(f, Gpr::Rcx, Use);
+            }
             MInst::TlsGetAddr { .. } => {
                 fixed(f, Gpr::Rdi, Def);
                 fixed(f, Gpr::Rax, Def);

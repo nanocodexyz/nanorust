@@ -712,6 +712,10 @@ impl Encoder {
             Inst::RepMovsb => self.put_slice(&[0xf3, 0xa4]),
             Inst::RepStosb => self.put_slice(&[0xf3, 0xaa]),
             Inst::Std => self.put(0xfd),
+            Inst::LockCmpxchg16b { dst } => {
+                self.put(0xf0);
+                self.op_rm(&[], true, &[0x0f, 0xc7], 1, &dst, false, 0);
+            }
             Inst::TlsGd { symbol, get_addr } => {
                 self.put_slice(&[0x66, 0x48, 0x8d, 0x3d]);
                 let offset = self.offset();

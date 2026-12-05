@@ -245,6 +245,191 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn cmpxchg16b(&mut self, amode: crate::minst::Amode, expected: (VReg, VReg), new: (VReg, VReg)) {
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rax),
+            src: virt(expected.0),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdx),
+            src: virt(expected.1),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rbx),
+            src: virt(new.0),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(new.1),
+        });
+        self.push(MInst::LockCmpxchg16b { dst: amode });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(expected.0),
+            src: gpr_reg(Gpr::Rax),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(expected.1),
+            src: gpr_reg(Gpr::Rdx),
+        });
+    }
+
+    pub fn atomic_cas_wide(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
+        let (expected_lo, expected_hi) = self.get_two(args[1])?;
+        let new = self.get_two(args[2])?;
+        let amode = self.amode(args[0], 0)?;
+        let (lo, hi) = self.result(inst, 0).two();
+        let flag = self.result(inst, 1).one();
+        self.copy(RegClass::Int, lo, expected_lo);
+        self.copy(RegClass::Int, hi, expected_hi);
+        self.cmpxchg16b(amode, (lo, hi), new);
+        self.push(MInst::Setcc {
+            cond: Cond::E,
+            dst: virt(flag),
+        });
+        Ok(())
+    }
+
+    pub fn atomic_load_wide(&mut self, inst: Inst, addr: Value) -> Lowered<()> {
+        let amode = self.amode(addr, 0)?;
+        let (lo, hi) = self.result(inst, 0).two();
+        let (zero_lo, zero_hi) = (self.imm_reg(0), self.imm_reg(0));
+        self.mov_imm(lo, 0);
+        self.mov_imm(hi, 0);
+        self.cmpxchg16b(amode, (lo, hi), (zero_lo, zero_hi));
+        Ok(())
+    }
+
+    fn wide_loop<F: FnMut(&mut Self, (VReg, VReg)) -> (VReg, VReg)>(
+        &mut self,
+        amode: crate::minst::Amode,
+        old: (VReg, VReg),
+        mut compute: F,
+    ) {
+        self.mov_imm(old.0, 0);
+        self.mov_imm(old.1, 0);
+        let head = self.new_block_id();
+        let done = self.new_block_id();
+        self.func.edge(head, &[]);
+        self.push(MInst::Jmp { target: head });
+        self.end();
+        self.begin(head, &[]);
+        let new = compute(self, old);
+        self.cmpxchg16b(amode, old, new);
+        self.func.edge(head, &[]);
+        self.func.edge(done, &[]);
+        self.push(MInst::Jcc {
+            cond: Cond::Ne,
+            taken: head,
+            not_taken: done,
+        });
+        self.end();
+        self.begin(done, &[]);
+    }
+
+    pub fn atomic_store_wide(&mut self, args: [Value; 2]) -> Lowered<()> {
+        let value = self.get_two(args[0])?;
+        let amode = self.amode(args[1], 0)?;
+        let old = (self.int(), self.int());
+        self.wide_loop(amode, old, |_, _| value);
+        Ok(())
+    }
+
+    pub fn atomic_rmw_wide(&mut self, inst: Inst, op: nanorust_ir::RmwOp, args: [Value; 2]) -> Lowered<()> {
+        use nanorust_ir::RmwOp;
+        let value = self.get_two(args[1])?;
+        let amode = self.amode(args[0], 0)?;
+        let old = (self.int(), self.int());
+        self.wide_loop(amode, old, |this, old| {
+            let (lo, hi) = (this.int(), this.int());
+            this.copy(RegClass::Int, lo, old.0);
+            this.copy(RegClass::Int, hi, old.1);
+            let pair = |this: &mut Self, low: AluOp, high: AluOp| {
+                this.push(MInst::Alu {
+                    op: low,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(value.0),
+                });
+                this.push(MInst::Alu {
+                    op: high,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(value.1),
+                });
+            };
+            match op {
+                RmwOp::Xchg => {
+                    this.copy(RegClass::Int, lo, value.0);
+                    this.copy(RegClass::Int, hi, value.1);
+                }
+                RmwOp::Add => pair(this, AluOp::Add, AluOp::Adc),
+                RmwOp::Sub => pair(this, AluOp::Sub, AluOp::Sbb),
+                RmwOp::And | RmwOp::Nand => {
+                    pair(this, AluOp::And, AluOp::And);
+                    if op == RmwOp::Nand {
+                        this.push(MInst::Unary {
+                            op: XUnary::Not,
+                            width: Width::W64,
+                            dst: virt(lo),
+                        });
+                        this.push(MInst::Unary {
+                            op: XUnary::Not,
+                            width: Width::W64,
+                            dst: virt(hi),
+                        });
+                    }
+                }
+                RmwOp::Or => pair(this, AluOp::Or, AluOp::Or),
+                RmwOp::Xor => pair(this, AluOp::Xor, AluOp::Xor),
+                RmwOp::Smax | RmwOp::Smin | RmwOp::Umax | RmwOp::Umin => {
+                    let scratch = this.int();
+                    this.copy(RegClass::Int, scratch, old.1);
+                    this.push(MInst::Alu {
+                        op: AluOp::Cmp,
+                        width: Width::W64,
+                        dst: virt(old.0),
+                        src: virt(value.0),
+                    });
+                    this.push(MInst::Alu {
+                        op: AluOp::Sbb,
+                        width: Width::W64,
+                        dst: virt(scratch),
+                        src: virt(value.1),
+                    });
+                    let cond = match op {
+                        RmwOp::Smax => Cond::L,
+                        RmwOp::Smin => Cond::Ge,
+                        RmwOp::Umax => Cond::B,
+                        _ => Cond::Ae,
+                    };
+                    this.push(MInst::Cmov {
+                        cond,
+                        width: Width::W64,
+                        dst: virt(lo),
+                        src: virt(value.0),
+                    });
+                    this.push(MInst::Cmov {
+                        cond,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(value.1),
+                    });
+                }
+            }
+            (lo, hi)
+        });
+        let (dst_lo, dst_hi) = self.result(inst, 0).two();
+        self.copy(RegClass::Int, dst_lo, old.0);
+        self.copy(RegClass::Int, dst_hi, old.1);
+        Ok(())
+    }
+
     pub fn lower_wide_divide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
