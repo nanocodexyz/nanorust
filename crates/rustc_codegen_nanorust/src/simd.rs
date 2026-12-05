@@ -526,3 +526,323 @@ pub fn vector_from_abi<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: Value, layout
     fx.b.store(MemFlags::aligned(1), value, slot, 0);
     Ok(CValue::by_ref(slot, layout))
 }
+
+fn vec_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+    let (ptr, _) = value.force_stack(fx)?;
+    Ok(ptr)
+}
+
+fn ld(fx: &mut FunctionCx<'_, '_>, ptr: Value, ty: Type, offset: u64) -> Value {
+    fx.b.load(ty, MemFlags::aligned(1), ptr, offset as i32)
+}
+
+fn st(fx: &mut FunctionCx<'_, '_>, ptr: Value, offset: u64, value: Value) {
+    fx.b.store(MemFlags::aligned(1), value, ptr, offset as i32);
+}
+
+fn imm(fx: &mut FunctionCx<'_, '_>, ty: Type, value: u128) -> Value {
+    fx.b.iconst(ty, value)
+}
+
+fn rotr32(fx: &mut FunctionCx<'_, '_>, x: Value, amount: u128) -> Value {
+    let shift = imm(fx, Type::I32, amount);
+    fx.b.binary(BinaryOp::Rotr, x, shift)
+}
+
+fn shr32(fx: &mut FunctionCx<'_, '_>, x: Value, amount: u128) -> Value {
+    let shift = imm(fx, Type::I32, amount);
+    fx.b.binary(BinaryOp::Ushr, x, shift)
+}
+
+fn xor3(fx: &mut FunctionCx<'_, '_>, a: Value, b: Value, c: Value) -> Value {
+    let ab = fx.b.binary(BinaryOp::Bxor, a, b);
+    fx.b.binary(BinaryOp::Bxor, ab, c)
+}
+
+fn sigma(fx: &mut FunctionCx<'_, '_>, x: Value, r1: u128, r2: u128, s: u128) -> Value {
+    let a = rotr32(fx, x, r1);
+    let b = rotr32(fx, x, r2);
+    let c = shr32(fx, x, s);
+    xor3(fx, a, b, c)
+}
+
+fn big_sigma(fx: &mut FunctionCx<'_, '_>, x: Value, r1: u128, r2: u128, r3: u128) -> Value {
+    let a = rotr32(fx, x, r1);
+    let b = rotr32(fx, x, r2);
+    let c = rotr32(fx, x, r3);
+    xor3(fx, a, b, c)
+}
+
+fn add(fx: &mut FunctionCx<'_, '_>, values: &[Value]) -> Value {
+    let mut acc = values[0];
+    for value in &values[1..] {
+        acc = fx.b.binary(BinaryOp::Iadd, acc, *value);
+    }
+    acc
+}
+
+fn clmul64(fx: &mut FunctionCx<'_, '_>, a: Value, b: Value) -> Value {
+    let a = fx.b.cast(CastOp::Zext, Type::I128, a);
+    let mut acc = imm(fx, Type::I128, 0);
+    for bit in 0..64u128 {
+        let shift = imm(fx, Type::I64, bit);
+        let shifted = fx.b.binary(BinaryOp::Ushr, b, shift);
+        let one = imm(fx, Type::I64, 1);
+        let set = fx.b.binary(BinaryOp::Band, shifted, one);
+        let wide = fx.b.cast(CastOp::Zext, Type::I128, set);
+        let mask = fx.b.unary(UnaryOp::Ineg, wide);
+        let amount = imm(fx, Type::I128, bit);
+        let term = fx.b.binary(BinaryOp::Ishl, a, amount);
+        let term = fx.b.binary(BinaryOp::Band, term, mask);
+        acc = fx.b.binary(BinaryOp::Bxor, acc, term);
+    }
+    acc
+}
+
+fn saturate(fx: &mut FunctionCx<'_, '_>, value: Value, min: i128, max: i128, from: Type, to: Type) -> R<Value> {
+    let low = imm(fx, from, (min as u128) & from.mask());
+    let high = imm(fx, from, (max as u128) & from.mask());
+    let below = fx.b.icmp(IntCC::Slt, value, low);
+    let clamped = fx.b.select(below, low, value);
+    let above = fx.b.icmp(IntCC::Sgt, clamped, high);
+    let clamped = fx.b.select(above, high, clamped);
+    fx.convert_int(clamped, to, true)
+}
+
+pub fn lower_llvm_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    dest: CPlace<'tcx>,
+) -> R<bool> {
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(fx.lower_operand(&arg.node)?);
+    }
+    match name {
+        "llvm.x86.sse2.pause" | "llvm.aarch64.isb" => Ok(true),
+        "llvm.x86.xgetbv" => {
+            let zero = imm(fx, Type::I64, 0);
+            write_scalar(fx, dest, zero)?;
+            Ok(true)
+        }
+        "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes {
+                let lane = index / 16 * 16;
+                let control = ld(fx, b, Type::I8, index);
+                let low = imm(fx, Type::I8, 0x0f);
+                let selector = fx.b.binary(BinaryOp::Band, control, low);
+                let selector = fx.convert_int(selector, Type::Ptr, false)?;
+                let base = fx.ptr_offset(a, lane as i64);
+                let addr = fx.b.binary(BinaryOp::Iadd, base, selector);
+                let picked = ld(fx, addr, Type::I8, 0);
+                let zero = imm(fx, Type::I8, 0);
+                let negative = fx.b.icmp(IntCC::Slt, control, zero);
+                let result = fx.b.select(negative, zero, picked);
+                st(fx, out, index, result);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse2.packssdw.128"
+        | "llvm.x86.avx2.packssdw"
+        | "llvm.x86.sse2.packsswb.128"
+        | "llvm.x86.avx2.packsswb"
+        | "llvm.x86.sse2.packuswb.128"
+        | "llvm.x86.avx2.packuswb"
+        | "llvm.x86.sse41.packusdw"
+        | "llvm.x86.avx2.packusdw" => {
+            let (from, to, unsigned) = match name {
+                "llvm.x86.sse2.packssdw.128" | "llvm.x86.avx2.packssdw" => (Type::I32, Type::I16, false),
+                "llvm.x86.sse41.packusdw" | "llvm.x86.avx2.packusdw" => (Type::I32, Type::I16, true),
+                "llvm.x86.sse2.packsswb.128" | "llvm.x86.avx2.packsswb" => (Type::I16, Type::I8, false),
+                _ => (Type::I16, Type::I8, true),
+            };
+            let (min, max) = if unsigned {
+                (0i128, to.mask() as i128)
+            } else {
+                (-((to.mask() >> 1) as i128) - 1, (to.mask() >> 1) as i128)
+            };
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let per_lane = 16 / u64::from(from.bytes());
+            let mut position = 0u64;
+            for lane in 0..bytes / 16 {
+                for source in [a, b] {
+                    for index in 0..per_lane {
+                        let value = ld(fx, source, from, lane * 16 + index * u64::from(from.bytes()));
+                        let packed = saturate(fx, value, min, max, from, to)?;
+                        st(fx, out, position, packed);
+                        position += u64::from(to.bytes());
+                    }
+                }
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for group in 0..bytes / 8 {
+                let mut sum = imm(fx, Type::I64, 0);
+                for index in 0..8 {
+                    let x = ld(fx, a, Type::I8, group * 8 + index);
+                    let y = ld(fx, b, Type::I8, group * 8 + index);
+                    let x = fx.convert_int(x, Type::I64, false)?;
+                    let y = fx.convert_int(y, Type::I64, false)?;
+                    let less = fx.b.icmp(IntCC::Ult, x, y);
+                    let forward = fx.b.binary(BinaryOp::Isub, x, y);
+                    let backward = fx.b.binary(BinaryOp::Isub, y, x);
+                    let diff = fx.b.select(less, backward, forward);
+                    sum = fx.b.binary(BinaryOp::Iadd, sum, diff);
+                }
+                st(fx, out, group * 8, sum);
+            }
+            Ok(true)
+        }
+        "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" => {
+            let selector = values[2].load_scalar(fx)?;
+            let selector = fx.convert_int(selector, Type::I32, false)?;
+            let low_bit = imm(fx, Type::I32, 0x01);
+            let high_bit = imm(fx, Type::I32, 0x10);
+            let pick_a = fx.b.binary(BinaryOp::Band, selector, low_bit);
+            let pick_b = fx.b.binary(BinaryOp::Band, selector, high_bit);
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for lane in 0..bytes / 16 {
+                let a_low = ld(fx, a, Type::I64, lane * 16);
+                let a_high = ld(fx, a, Type::I64, lane * 16 + 8);
+                let x = fx.b.select(pick_a, a_high, a_low);
+                let b_low = ld(fx, b, Type::I64, lane * 16);
+                let b_high = ld(fx, b, Type::I64, lane * 16 + 8);
+                let y = fx.b.select(pick_b, b_high, b_low);
+                let product = clmul64(fx, x, y);
+                st(fx, out, lane * 16, product);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx2.psrlv.d"
+        | "llvm.x86.avx2.psrlv.d.256"
+        | "llvm.x86.avx2.psrlv.q"
+        | "llvm.x86.avx2.psrlv.q.256"
+        | "llvm.x86.avx2.psllv.d"
+        | "llvm.x86.avx2.psllv.d.256"
+        | "llvm.x86.avx2.psllv.q"
+        | "llvm.x86.avx2.psllv.q.256" => {
+            let ty = if name.contains(".d") { Type::I32 } else { Type::I64 };
+            let left = name.contains("psllv");
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes / u64::from(ty.bytes()) {
+                let offset = index * u64::from(ty.bytes());
+                let x = ld(fx, a, ty, offset);
+                let count = ld(fx, b, ty, offset);
+                let shifted = fx.b.binary(if left { BinaryOp::Ishl } else { BinaryOp::Ushr }, x, count);
+                let limit = imm(fx, ty, u128::from(ty.bits()));
+                let in_range = fx.b.icmp(IntCC::Ult, count, limit);
+                let zero = imm(fx, ty, 0);
+                let result = fx.b.select(in_range, shifted, zero);
+                st(fx, out, offset, result);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx.ldu.dq.256" | "llvm.x86.sse3.ldu.dq" => {
+            let pointer = values[0].load_scalar(fx)?;
+            let (out, _) = dest.addr()?;
+            let size = fx.b.iconst(Type::Ptr, u128::from(dest.layout.size.bytes()));
+            fx.b.memcpy(out, pointer, size);
+            Ok(true)
+        }
+        "llvm.x86.sha256msg1" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let w: Vec<Value> = (0..4).map(|index| ld(fx, a, Type::I32, index * 4)).collect();
+            let w4 = ld(fx, b, Type::I32, 0);
+            let next = [w[1], w[2], w[3], w4];
+            for index in 0..4 {
+                let s = sigma(fx, next[index], 7, 18, 3);
+                let sum = add(fx, &[w[index], s]);
+                st(fx, out, index as u64 * 4, sum);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sha256msg2" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let w14 = ld(fx, b, Type::I32, 8);
+            let w15 = ld(fx, b, Type::I32, 12);
+            let a0 = ld(fx, a, Type::I32, 0);
+            let a1 = ld(fx, a, Type::I32, 4);
+            let a2 = ld(fx, a, Type::I32, 8);
+            let a3 = ld(fx, a, Type::I32, 12);
+            let s14 = sigma(fx, w14, 17, 19, 10);
+            let w16 = add(fx, &[a0, s14]);
+            let s15 = sigma(fx, w15, 17, 19, 10);
+            let w17 = add(fx, &[a1, s15]);
+            let s16 = sigma(fx, w16, 17, 19, 10);
+            let w18 = add(fx, &[a2, s16]);
+            let s17 = sigma(fx, w17, 17, 19, 10);
+            let w19 = add(fx, &[a3, s17]);
+            for (index, value) in [w16, w17, w18, w19].into_iter().enumerate() {
+                st(fx, out, index as u64 * 4, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sha256rnds2" => {
+            let cdgh = vec_ptr(fx, values[0])?;
+            let abef = vec_ptr(fx, values[1])?;
+            let wk = vec_ptr(fx, values[2])?;
+            let (out, _) = dest.addr()?;
+            let mut a = ld(fx, abef, Type::I32, 12);
+            let mut b = ld(fx, abef, Type::I32, 8);
+            let mut c = ld(fx, cdgh, Type::I32, 12);
+            let mut d = ld(fx, cdgh, Type::I32, 8);
+            let mut e = ld(fx, abef, Type::I32, 4);
+            let mut f = ld(fx, abef, Type::I32, 0);
+            let mut g = ld(fx, cdgh, Type::I32, 4);
+            let mut h = ld(fx, cdgh, Type::I32, 0);
+            for round in 0..2u64 {
+                let k = ld(fx, wk, Type::I32, round * 4);
+                let ef = fx.b.binary(BinaryOp::Band, e, f);
+                let not_e = fx.b.unary(UnaryOp::Bnot, e);
+                let neg = fx.b.binary(BinaryOp::Band, not_e, g);
+                let ch = fx.b.binary(BinaryOp::Bxor, ef, neg);
+                let ab = fx.b.binary(BinaryOp::Band, a, b);
+                let ac = fx.b.binary(BinaryOp::Band, a, c);
+                let bc = fx.b.binary(BinaryOp::Band, b, c);
+                let maj = xor3(fx, ab, ac, bc);
+                let s1 = big_sigma(fx, e, 6, 11, 25);
+                let s0 = big_sigma(fx, a, 2, 13, 22);
+                let t = add(fx, &[ch, s1, k, h]);
+                let new_a = add(fx, &[t, maj, s0]);
+                let new_e = add(fx, &[t, d]);
+                h = g;
+                g = f;
+                f = e;
+                e = new_e;
+                d = c;
+                c = b;
+                b = a;
+                a = new_a;
+            }
+            st(fx, out, 12, a);
+            st(fx, out, 8, b);
+            st(fx, out, 4, e);
+            st(fx, out, 0, f);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}

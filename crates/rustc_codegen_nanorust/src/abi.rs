@@ -414,7 +414,7 @@ pub fn lower_call<'tcx>(
             },
             InstanceKind::LlvmIntrinsic(_) => {
                 let name = fx.tcx.symbol_name(instance).name;
-                if name == "llvm.x86.sse2.pause" || name == "llvm.aarch64.isb" {
+                if crate::simd::lower_llvm_intrinsic(fx, name, args, dest)? {
                     finish_call(fx, target);
                     return Ok(());
                 }
