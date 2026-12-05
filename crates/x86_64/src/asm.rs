@@ -260,6 +260,29 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::RepMovsb => f.write_str("rep movsb byte ptr es:[rdi], byte ptr [rsi]"),
         Inst::RepStosb => f.write_str("rep stosb byte ptr es:[rdi], al"),
         Inst::Std => f.write_str("std"),
+        Inst::Packed { op, dst, src } => {
+            if op.implicit_xmm0() {
+                write!(f, "{} {dst}, {src}, xmm0", op.name())
+            } else {
+                write!(f, "{} {dst}, {src}", op.name())
+            }
+        }
+        Inst::PackedImm { op, dst, src, imm } => match op {
+            crate::packed::PackedImmOp::Cmpps | crate::packed::PackedImmOp::Cmppd if imm < 8 => {
+                const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
+                let suffix = if op == crate::packed::PackedImmOp::Cmpps { "ps" } else { "pd" };
+                write!(f, "cmp{}{suffix} {dst}, {src}", NAMES[imm as usize])
+            }
+            _ => write!(f, "{} {dst}, {src}, {imm}", op.name()),
+        },
+        Inst::PackedShiftImm { op, dst, imm } => write!(f, "{} {dst}, {imm}", op.name()),
+        Inst::Pextrw { dst, src, imm } => write!(f, "pextrw {}, {src}, {imm}", gpr(dst, Width::W32)),
+        Inst::Pinsrw { dst, src, imm } => write!(f, "pinsrw {dst}, {}, {imm}", gpr(src, Width::W32)),
+        Inst::Movmsk { op, dst, src } => write!(f, "{} {}, {src}", op.name(), gpr(dst, Width::W32)),
+        Inst::Crc32 { width, dst, src } => {
+            let dst_width = if width == Width::W64 { Width::W64 } else { Width::W32 };
+            write!(f, "crc32 {}, {}", gpr(dst, dst_width), gpr(src, width))
+        }
         Inst::LockCmpxchg16b { dst } => write!(f, "lock cmpxchg16b {}", vector(&dst)),
         Inst::TlsGd { .. } => f.write_str("data16 lea rdi, [rip]; data16 data16 rex64 call 0"),
         Inst::Cld => f.write_str("cld"),

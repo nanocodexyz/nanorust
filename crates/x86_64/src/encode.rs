@@ -712,6 +712,45 @@ impl Encoder {
             Inst::RepMovsb => self.put_slice(&[0xf3, 0xa4]),
             Inst::RepStosb => self.put_slice(&[0xf3, 0xaa]),
             Inst::Std => self.put(0xfd),
+            Inst::Packed { op, dst, src } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
+            }
+            Inst::PackedImm { op, dst, src, imm } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::PackedShiftImm { op, dst, imm } => {
+                let (opcode, extension) = op.encoding();
+                self.op_rr(&[0x66], false, &[0x0f, opcode], extension, dst.number(), false);
+                self.put(imm);
+            }
+            Inst::Pextrw { dst, src, imm } => {
+                self.op_rr(&[0x66], false, &[0x0f, 0xc5], dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::Pinsrw { dst, src, imm } => {
+                self.op_rr(&[0x66], false, &[0x0f, 0xc4], dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::Movmsk { op, dst, src } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rr(prefix, false, &[0x0f, opcode], dst.number(), src.number(), false);
+            }
+            Inst::Crc32 { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                let opcode = if width == Width::W8 { 0xf0 } else { 0xf1 };
+                self.put_slice(width_prefix(width));
+                self.op_rr(
+                    &[0xf2],
+                    width == Width::W64,
+                    &[0x0f, 0x38, opcode],
+                    dst.number(),
+                    src.number(),
+                    force,
+                );
+            }
             Inst::LockCmpxchg16b { dst } => {
                 self.put(0xf0);
                 self.op_rm(&[], true, &[0x0f, 0xc7], 1, &dst, false, 0);

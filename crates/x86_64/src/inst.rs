@@ -398,6 +398,42 @@ pub enum Inst {
     LockCmpxchg16b {
         dst: Mem,
     },
+    Packed {
+        op: crate::packed::PackedOp,
+        dst: Xmm,
+        src: Xmm,
+    },
+    PackedImm {
+        op: crate::packed::PackedImmOp,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    PackedShiftImm {
+        op: crate::packed::PackedShiftOp,
+        dst: Xmm,
+        imm: u8,
+    },
+    Pextrw {
+        dst: Gpr,
+        src: Xmm,
+        imm: u8,
+    },
+    Pinsrw {
+        dst: Xmm,
+        src: Gpr,
+        imm: u8,
+    },
+    Movmsk {
+        op: crate::packed::MovmskOp,
+        dst: Gpr,
+        src: Xmm,
+    },
+    Crc32 {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
     TlsGd {
         symbol: Symbol,
         get_addr: Symbol,

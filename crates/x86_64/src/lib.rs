@@ -9,6 +9,7 @@ pub mod lower_inst;
 mod lower_int;
 mod lower_libcall;
 pub mod minst;
+pub mod packed;
 pub mod regs;
 pub mod sample;
 

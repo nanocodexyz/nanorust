@@ -6,7 +6,7 @@ use crate::inst::{
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 59;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 61;
 
 pub struct Rng(u64);
 
@@ -450,6 +450,50 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             precision,
             dst: xmm(rng),
             src: xmm(rng),
+        },
+        59 => match rng.below(4) {
+            0 => Inst::Packed {
+                op: rng.pick(&crate::packed::PACKED_OPS),
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            1 => Inst::PackedImm {
+                op: rng.pick(&crate::packed::PACKED_IMM_OPS),
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+            2 => Inst::PackedShiftImm {
+                op: rng.pick(&crate::packed::PACKED_SHIFT_OPS),
+                dst: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+            _ => Inst::Movmsk {
+                op: rng.pick(&[
+                    crate::packed::MovmskOp::Pmovmskb,
+                    crate::packed::MovmskOp::Movmskps,
+                    crate::packed::MovmskOp::Movmskpd,
+                ]),
+                dst: gpr(rng),
+                src: xmm(rng),
+            },
+        },
+        60 => match rng.below(3) {
+            0 => Inst::Pextrw {
+                dst: gpr(rng),
+                src: xmm(rng),
+                imm: rng.below(8) as u8,
+            },
+            1 => Inst::Pinsrw {
+                dst: xmm(rng),
+                src: gpr(rng),
+                imm: rng.below(8) as u8,
+            },
+            _ => Inst::Crc32 {
+                width: rng.pick(&WIDTHS),
+                dst: gpr(rng),
+                src: gpr(rng),
+            },
         },
         58 => match rng.below(2) {
             0 => Inst::Punpcklqdq {
