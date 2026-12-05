@@ -160,7 +160,9 @@ impl Toolchain {
             }
             Backend::Nanorust => {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
-                command.arg(format!("-Zcodegen-backend={}", nanorust.display()));
+                command
+                    .arg(format!("-Zcodegen-backend={}", nanorust.display()))
+                    .env("NANORUST_CODEGEN", "1");
                 let canary = nanorust_sim_core::armed_canary();
                 if canary != Canary::None {
                     command.env("NANORUST_CANARY", canary.name());
