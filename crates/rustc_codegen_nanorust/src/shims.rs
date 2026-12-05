@@ -83,10 +83,11 @@ pub fn codegen_allocator(mcx: &mut ModuleCx<'_>, methods: &[AllocatorMethod]) {
         for input in method.inputs.iter() {
             match input.ty {
                 AllocatorTy::Layout => {
-                    params.push(Type::Ptr);
-                    params.push(Type::Ptr);
+                    params.push(Type::I64);
+                    params.push(Type::I64);
                 }
-                AllocatorTy::Ptr | AllocatorTy::Usize => params.push(Type::Ptr),
+                AllocatorTy::Usize => params.push(Type::I64),
+                AllocatorTy::Ptr => params.push(Type::Ptr),
                 AllocatorTy::Never | AllocatorTy::ResultPtr | AllocatorTy::Unit => tcx.dcx().fatal("nanorust: invalid allocator argument"),
             }
         }

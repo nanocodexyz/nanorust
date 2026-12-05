@@ -15,6 +15,7 @@ extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
@@ -73,7 +74,7 @@ impl CodegenBackend for NanorustBackend {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],
             fallback_intrinsics: vec![sym::type_id_eq],
-            thin_lto_supported: false,
+            thin_lto_supported: sess.opts.cg.lto == rustc_session::config::LtoCli::Thin,
         }
     }
 
@@ -101,6 +102,9 @@ impl CodegenBackend for NanorustBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if tcx.sess.lto() == rustc_session::config::Lto::Fat && tcx.crate_types().contains(&rustc_structures::CrateType::StaticLib) {
+            tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} -C lto for a staticlib"));
+        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
     }
 
@@ -122,10 +126,11 @@ impl CodegenBackend for NanorustBackend {
         &self,
         sess: &Session,
         compiled_modules: CompiledModules,
-        crate_info: CrateInfo,
+        mut crate_info: CrateInfo,
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        relink_upstream_objects(sess, &mut crate_info);
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -141,4 +146,52 @@ impl CodegenBackend for NanorustBackend {
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(NanorustBackend)
+}
+
+fn relink_upstream_objects(sess: &Session, info: &mut CrateInfo) {
+    use rustc_middle::middle::dependency_format::Linkage;
+    use rustc_structures::{CrateType, NativeLibKind};
+    let lto = sess.lto();
+    let dropped =
+        lto == rustc_session::config::Lto::Fat || (lto == rustc_session::config::Lto::Thin && !sess.opts.cg.linker_plugin_lto.enabled());
+    if !dropped {
+        return;
+    }
+    let mut rlibs: Vec<std::path::PathBuf> = Vec::new();
+    for ty in info.crate_types.iter().filter(|ty| **ty != CrateType::Rlib) {
+        let Some(list) = info.dependency_formats.get(ty) else {
+            continue;
+        };
+        for &cnum in &info.used_crates {
+            if list.get(cnum) != Some(&Linkage::Static) || info.compiler_builtins == Some(cnum) || info.is_no_builtins.contains(&cnum) {
+                continue;
+            }
+            let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|source| source.rlib.clone()) else {
+                continue;
+            };
+            if !rlibs.contains(&rlib) {
+                rlibs.push(rlib);
+            }
+        }
+    }
+    if rlibs.is_empty() {
+        return;
+    }
+    let group = sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf;
+    let arg = |text: &str| rustc_codegen_ssa::NativeLib {
+        kind: NativeLibKind::LinkArg,
+        name: Symbol::intern(text),
+        cfg: None,
+        verbatim: false,
+        dll_imports: Vec::new(),
+    };
+    if group {
+        info.used_libraries.push(arg("--start-group"));
+    }
+    for rlib in &rlibs {
+        info.used_libraries.push(arg(&rlib.to_string_lossy()));
+    }
+    if group {
+        info.used_libraries.push(arg("--end-group"));
+    }
 }

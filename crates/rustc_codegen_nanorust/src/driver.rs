@@ -3,7 +3,7 @@ use crate::{UNSUPPORTED_PREFIX, env_flag};
 use nanorust_backend::{OptLevel, Target};
 use nanorust_ir::Module;
 use rustc_ast::expand::allocator::AllocatorMethod;
-use rustc_codegen_ssa::back::lto::{ThinModule, ThinShared};
+use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
 use rustc_codegen_ssa::back::write::{CodegenContext, FatLtoInput, ModuleConfig, SharedEmitter, TargetMachineFactoryFn, ThinLtoInput};
 use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
 use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
@@ -138,15 +138,53 @@ impl WriteBackendMethods for Driver {
 
     fn optimize_and_codegen_fat_lto(
         _sess: &Session,
-        _cgcx: &CodegenContext,
+        cgcx: &CodegenContext,
         shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
         _exported_symbols_for_lto: &[String],
         _each_linked_rlib_for_lto: &[PathBuf],
-        _modules: Vec<FatLtoInput<Self>>,
+        modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
-        dcx.handle().fatal(format!("{UNSUPPORTED_PREFIX} -C lto"))
+        let mut parts: Vec<NanoModule> = Vec::with_capacity(modules.len());
+        let mut name = None;
+        for input in modules {
+            match input {
+                FatLtoInput::InMemory(module) => {
+                    name.get_or_insert(module.name.clone());
+                    parts.push(module.module_llvm);
+                }
+                FatLtoInput::Serialized { .. } => dcx.handle().fatal(format!(
+                    "{UNSUPPORTED_PREFIX} -C lto with modules cached by incremental compilation"
+                )),
+            }
+        }
+        let Some(first) = parts.first() else {
+            dcx.handle().fatal("nanorust: -C lto without modules");
+        };
+        let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
+        let ir: Vec<Module> = parts.iter().map(|part| part.module.clone()).collect();
+        let linked = match nanorust_ir::link_modules(&ir) {
+            Ok(linked) => linked,
+            Err(error) => dcx
+                .handle()
+                .fatal(format!("nanorust: linking the crate's modules for -C lto: {error}")),
+        };
+        let mut precompiled = std::collections::BTreeMap::new();
+        for part in parts {
+            precompiled.extend(part.precompiled);
+        }
+        let module = NanoModule {
+            module: linked,
+            target,
+            opt,
+            dump,
+            lower_only,
+            codegen,
+            precompiled,
+        };
+        let name = name.unwrap_or_else(|| "lto".to_string());
+        emit_module(cgcx, module, ModuleKind::Regular, format!("{name}.lto")).unwrap_or_else(|error| dcx.handle().fatal(error))
     }
 
     fn run_thin_lto(
@@ -156,10 +194,55 @@ impl WriteBackendMethods for Driver {
         dcx: rustc_errors::DiagCtxtHandle<'_>,
         _exported_symbols_for_lto: &[String],
         _each_linked_rlib_for_lto: &[PathBuf],
-        _modules: Vec<ThinLtoInput<Self>>,
+        modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
-        let _: Option<ThinShared<Self>> = None;
-        dcx.fatal(format!("{UNSUPPORTED_PREFIX} thin LTO"))
+        let mut parts: Vec<NanoModule> = Vec::with_capacity(modules.len());
+        let mut name = None;
+        for input in modules {
+            let ThinLtoInput::Red {
+                name: part_name,
+                buffer: SerializedModule::Local(buffer),
+            } = input
+            else {
+                dcx.fatal(format!(
+                    "{UNSUPPORTED_PREFIX} thin LTO with modules cached by incremental compilation"
+                ));
+            };
+            name.get_or_insert(part_name);
+            let Some(module) = buffer.0.into_inner().ok().flatten() else {
+                dcx.fatal("nanorust: thin LTO module taken twice");
+            };
+            parts.push(module);
+        }
+        let Some(first) = parts.first() else {
+            dcx.fatal("nanorust: thin LTO without modules");
+        };
+        let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
+        let ir: Vec<Module> = parts.iter().map(|part| part.module.clone()).collect();
+        let linked = match nanorust_ir::link_modules(&ir) {
+            Ok(linked) => linked,
+            Err(error) => dcx.fatal(format!("nanorust: linking the crate's modules for thin LTO: {error}")),
+        };
+        let mut precompiled = std::collections::BTreeMap::new();
+        for part in parts {
+            precompiled.extend(part.precompiled);
+        }
+        let merged = NanoModule {
+            module: linked,
+            target,
+            opt,
+            dump,
+            lower_only,
+            codegen,
+            precompiled,
+        };
+        let name = std::ffi::CString::new(format!("{}.lto", name.unwrap_or_else(|| "thin".to_string()))).expect("module names have no NUL");
+        let shared = Arc::new(ThinShared {
+            data: (),
+            modules: vec![SerializedModule::Local(NanoBuffer(std::sync::Mutex::new(Some(merged))))],
+            module_names: vec![name],
+        });
+        (vec![ThinModule { shared, idx: 0 }], vec![])
     }
 
     fn optimize(
@@ -172,14 +255,20 @@ impl WriteBackendMethods for Driver {
     }
 
     fn optimize_and_codegen_thin(
-        _cgcx: &CodegenContext,
+        cgcx: &CodegenContext,
         _prof: &SelfProfilerRef,
         shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
-        _thin: ThinModule<Self>,
+        thin: ThinModule<Self>,
     ) -> CompiledModule {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
-        dcx.handle().fatal(format!("{UNSUPPORTED_PREFIX} thin LTO"))
+        let SerializedModule::Local(buffer) = &thin.shared.modules[thin.idx] else {
+            dcx.handle().fatal(format!("{UNSUPPORTED_PREFIX} thin LTO with serialized modules"));
+        };
+        let Some(module) = buffer.0.lock().ok().and_then(|mut slot| slot.take()) else {
+            dcx.handle().fatal("nanorust: thin LTO module taken twice");
+        };
+        emit_module(cgcx, module, ModuleKind::Regular, thin.name().to_owned()).unwrap_or_else(|error| dcx.handle().fatal(error))
     }
 
     fn codegen(
