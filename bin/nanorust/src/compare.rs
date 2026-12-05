@@ -86,6 +86,49 @@ pub fn test_results(stdout: &str) -> BTreeMap<String, String> {
     results
 }
 
+const DURATION_UNITS: [&str; 6] = ["ns", "µs", "us", "ms", "s", "m"];
+
+pub fn without_durations(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    let mut copied = 0usize;
+    while index < bytes.len() {
+        let starts =
+            bytes[index].is_ascii_digit() && (index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'.'));
+        if !starts {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut fraction = false;
+        if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_digit() {
+            fraction = true;
+            end += 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+        }
+        let unit = DURATION_UNITS
+            .iter()
+            .find(|unit| text[end..].starts_with(**unit) && !text[end + unit.len()..].chars().next().is_some_and(char::is_alphanumeric));
+        match unit {
+            Some(unit) if fraction || (*unit != "s" && *unit != "m") => {
+                out.push_str(&text[copied..index]);
+                out.push_str("<duration>");
+                index = end + unit.len();
+                copied = index;
+            }
+            _ => index = end.max(index + 1),
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 fn clip(line: &str) -> String {
     if line.len() <= LINE_BYTES_MAX {
         return line.to_string();
