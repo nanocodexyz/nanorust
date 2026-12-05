@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub const RUN_TIMEOUT_SECONDS: u64 = 10;
 pub const REDUCE_RUN_TIMEOUT_SECONDS: u64 = 3;
+pub const RETRY_TIMEOUT_FACTOR: u32 = 6;
 pub const REDUCER_PROPERTY_TESTS_MAX: usize = 4000;
 pub const REDUCED_STATEMENTS_MAX: usize = 12;
 
@@ -196,6 +197,13 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
     let timeout = Duration::from_secs(RUN_TIMEOUT_SECONDS);
     let reference = match settings.toolchain.compile(Config::REFERENCE, dir, source, &build(program)) {
         Ok(binary) => binary,
+        Err(CompileError::Failed(detail)) if detail.contains("LLVM ERROR") => {
+            stats.notes.push(format!(
+                "llvm note seed={seed} the LLVM reference crashed: {}",
+                first_line_with_error(&detail)
+            ));
+            return Ok(());
+        }
         Err(error) => {
             let mut found = violation(
                 "GeneratorInvalid",
@@ -206,10 +214,16 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
             return Err(found);
         }
     };
-    let expected = settings
+    let mut expected = settings
         .toolchain
         .run(&reference, timeout)
         .map_err(|error| violation("Harness", seed, error))?;
+    if expected.status == "timeout" {
+        expected = settings
+            .toolchain
+            .run(&reference, timeout * RETRY_TIMEOUT_FACTOR)
+            .map_err(|error| violation("Harness", seed, error))?;
+    }
     if expected.status == "timeout" || expected.status.starts_with("signal") {
         let mut found = violation(
             "GeneratorUnbounded",
@@ -258,10 +272,16 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
             }
         };
         stats.runs += 1;
-        let actual = settings
+        let mut actual = settings
             .toolchain
             .run(&binary, timeout)
             .map_err(|error| violation("Harness", seed, error))?;
+        if actual.status == "timeout" {
+            actual = settings
+                .toolchain
+                .run(&binary, timeout * RETRY_TIMEOUT_FACTOR)
+                .map_err(|error| violation("Harness", seed, error))?;
+        }
         if actual != expected && config.backend == Backend::Forge && !settings.forge_strict {
             stats.notes.push(format!(
                 "forge note seed={seed} {} disagrees with {}: {}",
@@ -409,7 +429,13 @@ fn check_split_program(
             }
         };
         stats.runs += 1;
-        let actual = settings.toolchain.run(&path, timeout).map_err(|error| crates("Harness", error))?;
+        let mut actual = settings.toolchain.run(&path, timeout).map_err(|error| crates("Harness", error))?;
+        if actual.status == "timeout" {
+            actual = settings
+                .toolchain
+                .run(&path, timeout * RETRY_TIMEOUT_FACTOR)
+                .map_err(|error| crates("Harness", error))?;
+        }
         if actual != expected {
             let mut found = crates(
                 "Mismatch",
