@@ -1,1 +1,725 @@
+mod elf;
+mod macho;
 
+use std::collections::BTreeMap;
+use std::fmt;
+
+pub const SECTION_COUNT_MAX: usize = 1 << 24;
+pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
+pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 16;
+pub const SECTION_SIZE_MAX_BYTES: u64 = 1 << 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Target {
+    X86_64Linux,
+    Aarch64Linux,
+    Aarch64Darwin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Format {
+    Elf,
+    MachO,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+impl Target {
+    pub const ALL: [Target; 3] = [Target::X86_64Linux, Target::Aarch64Linux, Target::Aarch64Darwin];
+
+    pub fn format(self) -> Format {
+        match self {
+            Target::X86_64Linux | Target::Aarch64Linux => Format::Elf,
+            Target::Aarch64Darwin => Format::MachO,
+        }
+    }
+
+    pub fn arch(self) -> Arch {
+        match self {
+            Target::X86_64Linux => Arch::X86_64,
+            Target::Aarch64Linux | Target::Aarch64Darwin => Arch::Aarch64,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::X86_64Linux => "x86_64-unknown-linux-gnu",
+            Target::Aarch64Linux => "aarch64-unknown-linux-gnu",
+            Target::Aarch64Darwin => "aarch64-apple-darwin",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SectionId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupId(pub u32);
+
+impl SectionId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl SymbolId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl GroupId {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SectionKind {
+    Text,
+    Data,
+    ReadOnly,
+    ReadOnlyStrings,
+    ReadOnlyRelocated,
+    ZeroFill,
+    TlsData,
+    TlsZeroFill,
+    InitArray,
+    FiniArray,
+    EhFrame,
+    Note,
+    Unallocated,
+}
+
+impl SectionKind {
+    pub const ALL: [SectionKind; 13] = [
+        SectionKind::Text,
+        SectionKind::Data,
+        SectionKind::ReadOnly,
+        SectionKind::ReadOnlyStrings,
+        SectionKind::ReadOnlyRelocated,
+        SectionKind::ZeroFill,
+        SectionKind::TlsData,
+        SectionKind::TlsZeroFill,
+        SectionKind::InitArray,
+        SectionKind::FiniArray,
+        SectionKind::EhFrame,
+        SectionKind::Note,
+        SectionKind::Unallocated,
+    ];
+
+    pub fn is_zero_fill(self) -> bool {
+        matches!(self, SectionKind::ZeroFill | SectionKind::TlsZeroFill)
+    }
+
+    pub fn is_tls(self) -> bool {
+        matches!(self, SectionKind::TlsData | SectionKind::TlsZeroFill)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub kind: SectionKind,
+    pub align_bytes: u64,
+    pub bytes: Vec<u8>,
+    pub zero_fill_bytes: u64,
+    pub relocations: Vec<Relocation>,
+    pub group: Option<GroupId>,
+    pub retain: bool,
+}
+
+impl Section {
+    pub fn size_bytes(&self) -> u64 {
+        if self.kind.is_zero_fill() {
+            self.zero_fill_bytes
+        } else {
+            self.bytes.len() as u64
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Binding {
+    Local,
+    Global,
+    Weak,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Visibility {
+    Default,
+    Hidden,
+    Protected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SymbolKind {
+    NoType,
+    Func,
+    Data,
+    Tls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Definition {
+    Undefined,
+    Defined {
+        section: SectionId,
+        offset_bytes: u64,
+        size_bytes: u64,
+    },
+    Absolute {
+        value: u64,
+    },
+    Common {
+        size_bytes: u64,
+        align_bytes: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub binding: Binding,
+    pub visibility: Visibility,
+    pub kind: SymbolKind,
+    pub definition: Definition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RelocKind {
+    Abs64,
+    Abs32,
+    Abs32Signed,
+    Pc32,
+    Pc64,
+    X86Plt32,
+    X86GotPcRel,
+    X86GotPcRelX,
+    X86RexGotPcRelX,
+    X86TlsGd,
+    X86TlsLd,
+    X86DtpOff32,
+    X86GotTpOff,
+    X86TpOff32,
+    DtpOff64,
+    A64Call26,
+    A64Jump26,
+    A64CondBr19,
+    A64TestBr14,
+    A64AdrPrelLo21,
+    A64AdrPage21,
+    A64AddLo12,
+    A64Ldst8Lo12,
+    A64Ldst16Lo12,
+    A64Ldst32Lo12,
+    A64Ldst64Lo12,
+    A64Ldst128Lo12,
+    A64MovwUabsG0Nc,
+    A64MovwUabsG1Nc,
+    A64MovwUabsG2Nc,
+    A64MovwUabsG3,
+    A64GotPage21,
+    A64GotLo12,
+    A64TlsLeHi12,
+    A64TlsLeLo12Nc,
+    A64TlsIePage21,
+    A64TlsIeLo12,
+    A64TlsDescPage21,
+    A64TlsDescLo12,
+    A64TlsDescAddLo12,
+    A64TlsDescCall,
+    A64TlvPage21,
+    A64TlvLo12,
+}
+
+impl RelocKind {
+    pub const ALL: [RelocKind; 43] = [
+        RelocKind::Abs64,
+        RelocKind::Abs32,
+        RelocKind::Abs32Signed,
+        RelocKind::Pc32,
+        RelocKind::Pc64,
+        RelocKind::X86Plt32,
+        RelocKind::X86GotPcRel,
+        RelocKind::X86GotPcRelX,
+        RelocKind::X86RexGotPcRelX,
+        RelocKind::X86TlsGd,
+        RelocKind::X86TlsLd,
+        RelocKind::X86DtpOff32,
+        RelocKind::X86GotTpOff,
+        RelocKind::X86TpOff32,
+        RelocKind::DtpOff64,
+        RelocKind::A64Call26,
+        RelocKind::A64Jump26,
+        RelocKind::A64CondBr19,
+        RelocKind::A64TestBr14,
+        RelocKind::A64AdrPrelLo21,
+        RelocKind::A64AdrPage21,
+        RelocKind::A64AddLo12,
+        RelocKind::A64Ldst8Lo12,
+        RelocKind::A64Ldst16Lo12,
+        RelocKind::A64Ldst32Lo12,
+        RelocKind::A64Ldst64Lo12,
+        RelocKind::A64Ldst128Lo12,
+        RelocKind::A64MovwUabsG0Nc,
+        RelocKind::A64MovwUabsG1Nc,
+        RelocKind::A64MovwUabsG2Nc,
+        RelocKind::A64MovwUabsG3,
+        RelocKind::A64GotPage21,
+        RelocKind::A64GotLo12,
+        RelocKind::A64TlsLeHi12,
+        RelocKind::A64TlsLeLo12Nc,
+        RelocKind::A64TlsIePage21,
+        RelocKind::A64TlsIeLo12,
+        RelocKind::A64TlsDescPage21,
+        RelocKind::A64TlsDescLo12,
+        RelocKind::A64TlsDescAddLo12,
+        RelocKind::A64TlsDescCall,
+        RelocKind::A64TlvPage21,
+        RelocKind::A64TlvLo12,
+    ];
+
+    pub fn width_bytes(self) -> u64 {
+        match self {
+            RelocKind::Abs64 | RelocKind::Pc64 | RelocKind::DtpOff64 => 8,
+            _ => 4,
+        }
+    }
+
+    pub fn supported(self, target: Target) -> bool {
+        match target {
+            Target::X86_64Linux => elf::x86_64_type(self).is_some(),
+            Target::Aarch64Linux => elf::aarch64_type(self).is_some(),
+            Target::Aarch64Darwin => macho::arm64_type(self).is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Relocation {
+    pub offset_bytes: u64,
+    pub symbol: SymbolId,
+    pub addend: i64,
+    pub kind: RelocKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Group {
+    pub signature: SymbolId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DarwinVersion {
+    pub major: u16,
+    pub minor: u8,
+    pub patch: u8,
+}
+
+impl DarwinVersion {
+    pub fn encode(self) -> u32 {
+        (u32::from(self.major) << 16) | (u32::from(self.minor) << 8) | u32::from(self.patch)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectError {
+    Unsupported {
+        target: Target,
+        what: String,
+    },
+    DuplicateSymbol {
+        name: String,
+    },
+    EmptySymbolName,
+    SymbolOutsideSection {
+        name: String,
+        offset_bytes: u64,
+        size_bytes: u64,
+    },
+    RelocationOutsideSection {
+        section: String,
+        offset_bytes: u64,
+        width_bytes: u64,
+    },
+    RelocationAddendOutOfRange {
+        section: String,
+        offset_bytes: u64,
+        addend: i64,
+    },
+    BadAlignment {
+        what: String,
+        align_bytes: u64,
+    },
+    TooLarge {
+        what: String,
+        count: u64,
+        max: u64,
+    },
+    UnterminatedStrings {
+        section: String,
+    },
+}
+
+impl fmt::Display for ObjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ObjectError::Unsupported { target, what } => write!(f, "object: {} unsupported for {}", what, target.name()),
+            ObjectError::DuplicateSymbol { name } => write!(f, "object: symbol {name} defined twice"),
+            ObjectError::EmptySymbolName => write!(f, "object: symbol with an empty name"),
+            ObjectError::SymbolOutsideSection {
+                name,
+                offset_bytes,
+                size_bytes,
+            } => {
+                write!(
+                    f,
+                    "object: symbol {name} at {offset_bytes:#x} size {size_bytes} lies outside its section"
+                )
+            }
+            ObjectError::RelocationOutsideSection {
+                section,
+                offset_bytes,
+                width_bytes,
+            } => {
+                write!(
+                    f,
+                    "object: relocation of {width_bytes} bytes at {offset_bytes:#x} lies outside section {section}"
+                )
+            }
+            ObjectError::RelocationAddendOutOfRange {
+                section,
+                offset_bytes,
+                addend,
+            } => {
+                write!(
+                    f,
+                    "object: relocation at {offset_bytes:#x} in {section} has addend {addend} out of range"
+                )
+            }
+            ObjectError::BadAlignment { what, align_bytes } => write!(f, "object: {what} has alignment {align_bytes}, not a power of two"),
+            ObjectError::TooLarge { what, count, max } => write!(f, "object: {count} {what} exceeds the limit {max}"),
+            ObjectError::UnterminatedStrings { section } => write!(f, "object: string section {section} does not end in a NUL byte"),
+        }
+    }
+}
+
+impl std::error::Error for ObjectError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub target: Target,
+    pub sections: Vec<Section>,
+    pub symbols: Vec<Symbol>,
+    pub groups: Vec<Group>,
+    pub darwin_min_version: DarwinVersion,
+    pub darwin_sdk_version: DarwinVersion,
+    imports: BTreeMap<String, SymbolId>,
+}
+
+impl Object {
+    pub fn new(target: Target) -> Object {
+        Object {
+            target,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            groups: Vec::new(),
+            darwin_min_version: DarwinVersion {
+                major: 11,
+                minor: 0,
+                patch: 0,
+            },
+            darwin_sdk_version: DarwinVersion {
+                major: 11,
+                minor: 0,
+                patch: 0,
+            },
+            imports: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_section(&mut self, name: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
+        assert!(self.sections.len() < SECTION_COUNT_MAX);
+        assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
+        let id = SectionId(self.sections.len() as u32);
+        self.sections.push(Section {
+            name: name.to_string(),
+            kind,
+            align_bytes,
+            bytes: Vec::new(),
+            zero_fill_bytes: 0,
+            relocations: Vec::new(),
+            group: None,
+            retain: false,
+        });
+        id
+    }
+
+    pub fn section(&self, id: SectionId) -> &Section {
+        &self.sections[id.index()]
+    }
+
+    pub fn section_mut(&mut self, id: SectionId) -> &mut Section {
+        &mut self.sections[id.index()]
+    }
+
+    pub fn symbol(&self, id: SymbolId) -> &Symbol {
+        &self.symbols[id.index()]
+    }
+
+    pub fn symbol_mut(&mut self, id: SymbolId) -> &mut Symbol {
+        &mut self.symbols[id.index()]
+    }
+
+    pub fn append(&mut self, id: SectionId, bytes: &[u8], align_bytes: u64) -> u64 {
+        assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
+        let fill = if self.target.arch() == Arch::X86_64 { 0xcc } else { 0 };
+        let section = &mut self.sections[id.index()];
+        assert!(!section.kind.is_zero_fill());
+        if section.align_bytes < align_bytes {
+            section.align_bytes = align_bytes;
+        }
+        let fill = if section.kind == SectionKind::Text { fill } else { 0 };
+        let start = align_up(section.bytes.len() as u64, align_bytes);
+        section.bytes.resize(start as usize, fill);
+        section.bytes.extend_from_slice(bytes);
+        start
+    }
+
+    pub fn reserve_zero_fill(&mut self, id: SectionId, size_bytes: u64, align_bytes: u64) -> u64 {
+        assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
+        let section = &mut self.sections[id.index()];
+        assert!(section.kind.is_zero_fill());
+        if section.align_bytes < align_bytes {
+            section.align_bytes = align_bytes;
+        }
+        let start = align_up(section.zero_fill_bytes, align_bytes);
+        section.zero_fill_bytes = start + size_bytes;
+        start
+    }
+
+    pub fn add_symbol(&mut self, symbol: Symbol) -> SymbolId {
+        assert!(self.symbols.len() < SYMBOL_COUNT_MAX);
+        if let Definition::Defined { section, .. } = symbol.definition {
+            assert!(section.index() < self.sections.len());
+        }
+        let id = SymbolId(self.symbols.len() as u32);
+        if symbol.definition == Definition::Undefined {
+            self.imports.entry(symbol.name.clone()).or_insert(id);
+        }
+        self.symbols.push(symbol);
+        id
+    }
+
+    pub fn import(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
+        if let Some(&id) = self.imports.get(name) {
+            return id;
+        }
+        self.add_symbol(Symbol {
+            name: name.to_string(),
+            binding: Binding::Global,
+            visibility: Visibility::Default,
+            kind,
+            definition: Definition::Undefined,
+        })
+    }
+
+    pub fn define(
+        &mut self,
+        name: &str,
+        binding: Binding,
+        kind: SymbolKind,
+        section: SectionId,
+        offset_bytes: u64,
+        size_bytes: u64,
+    ) -> SymbolId {
+        self.add_symbol(Symbol {
+            name: name.to_string(),
+            binding,
+            visibility: Visibility::Default,
+            kind,
+            definition: Definition::Defined {
+                section,
+                offset_bytes,
+                size_bytes,
+            },
+        })
+    }
+
+    pub fn add_relocation(&mut self, id: SectionId, relocation: Relocation) {
+        assert!(relocation.symbol.index() < self.symbols.len());
+        let section = &mut self.sections[id.index()];
+        assert!(!section.kind.is_zero_fill());
+        section.relocations.push(relocation);
+    }
+
+    pub fn add_group(&mut self, signature: SymbolId) -> GroupId {
+        assert!(signature.index() < self.symbols.len());
+        let id = GroupId(self.groups.len() as u32);
+        self.groups.push(Group { signature });
+        id
+    }
+
+    pub fn set_group(&mut self, section: SectionId, group: GroupId) {
+        assert!(group.index() < self.groups.len());
+        self.sections[section.index()].group = Some(group);
+    }
+
+    pub fn validate(&self) -> Result<(), ObjectError> {
+        let mut defined: BTreeMap<&str, usize> = BTreeMap::new();
+        for (index, symbol) in self.symbols.iter().enumerate() {
+            if symbol.name.is_empty() {
+                return Err(ObjectError::EmptySymbolName);
+            }
+            match symbol.definition {
+                Definition::Defined {
+                    section,
+                    offset_bytes,
+                    size_bytes,
+                } => {
+                    let limit = self.sections[section.index()].size_bytes();
+                    if offset_bytes.checked_add(size_bytes).is_none_or(|end| end > limit) {
+                        return Err(ObjectError::SymbolOutsideSection {
+                            name: symbol.name.clone(),
+                            offset_bytes,
+                            size_bytes,
+                        });
+                    }
+                }
+                Definition::Common { align_bytes, .. } => {
+                    if !align_bytes.is_power_of_two() {
+                        return Err(ObjectError::BadAlignment {
+                            what: symbol.name.clone(),
+                            align_bytes,
+                        });
+                    }
+                }
+                Definition::Undefined | Definition::Absolute { .. } => {}
+            }
+            if symbol.binding != Binding::Local
+                && symbol.definition != Definition::Undefined
+                && defined.insert(&symbol.name, index).is_some()
+            {
+                return Err(ObjectError::DuplicateSymbol { name: symbol.name.clone() });
+            }
+        }
+        for section in &self.sections {
+            if section.size_bytes() > SECTION_SIZE_MAX_BYTES {
+                return Err(ObjectError::TooLarge {
+                    what: format!("bytes in {}", section.name),
+                    count: section.size_bytes(),
+                    max: SECTION_SIZE_MAX_BYTES,
+                });
+            }
+            if section.kind == SectionKind::ReadOnlyStrings && section.bytes.last().is_some_and(|&b| b != 0) {
+                return Err(ObjectError::UnterminatedStrings {
+                    section: section.name.clone(),
+                });
+            }
+            for relocation in &section.relocations {
+                let width_bytes = relocation.kind.width_bytes();
+                if relocation
+                    .offset_bytes
+                    .checked_add(width_bytes)
+                    .is_none_or(|end| end > section.bytes.len() as u64)
+                {
+                    return Err(ObjectError::RelocationOutsideSection {
+                        section: section.name.clone(),
+                        offset_bytes: relocation.offset_bytes,
+                        width_bytes,
+                    });
+                }
+                if !relocation.kind.supported(self.target) {
+                    return Err(ObjectError::Unsupported {
+                        target: self.target,
+                        what: format!("relocation {:?}", relocation.kind),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(&self) -> Result<Vec<u8>, ObjectError> {
+        self.validate()?;
+        match self.target.format() {
+            Format::Elf => elf::write(self),
+            Format::MachO => macho::write(self),
+        }
+    }
+}
+
+pub fn align_up(value: u64, align: u64) -> u64 {
+    assert!(align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+pub(crate) struct Out {
+    pub bytes: Vec<u8>,
+}
+
+impl Out {
+    pub fn new() -> Out {
+        Out { bytes: Vec::new() }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    pub fn u8(&mut self, value: u8) {
+        self.bytes.push(value);
+    }
+
+    pub fn u16(&mut self, value: u16) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn u32(&mut self, value: u32) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn u64(&mut self, value: u64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn i64(&mut self, value: i64) {
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+pub(crate) struct StringTable {
+    pub bytes: Vec<u8>,
+    offsets: BTreeMap<Vec<u8>, u32>,
+}
+
+impl StringTable {
+    pub fn new() -> StringTable {
+        StringTable {
+            bytes: vec![0],
+            offsets: BTreeMap::new(),
+        }
+    }
+
+    pub fn add(&mut self, name: &[u8]) -> u32 {
+        if name.is_empty() {
+            return 0;
+        }
+        if let Some(&offset) = self.offsets.get(name) {
+            return offset;
+        }
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(0);
+        self.offsets.insert(name.to_vec(), offset);
+        offset
+    }
+}
