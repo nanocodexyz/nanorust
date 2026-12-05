@@ -684,7 +684,7 @@ pub fn lower_llvm_intrinsic<'tcx>(
             }
             Ok(true)
         }
-        "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" => {
+        "llvm.x86.sse2.psad.bw" | "llvm.x86.avx2.psad.bw" | "llvm.x86.avx512.psad.bw.512" => {
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
@@ -706,7 +706,7 @@ pub fn lower_llvm_intrinsic<'tcx>(
             }
             Ok(true)
         }
-        "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" => {
+        "llvm.x86.pclmulqdq" | "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
             let selector = values[2].load_scalar(fx)?;
             let selector = fx.convert_int(selector, Type::I32, false)?;
             let low_bit = imm(fx, Type::I32, 0x01);
@@ -793,6 +793,91 @@ pub fn lower_llvm_intrinsic<'tcx>(
             let scaled = fx.b.binary(BinaryOp::Imul, seconds, billion);
             let ticks = fx.b.binary(BinaryOp::Iadd, scaled, nanos);
             write_scalar(fx, dest, ticks)?;
+            Ok(true)
+        }
+        "llvm.x86.sse2.pmulhu.w" | "llvm.x86.avx2.pmulhu.w" | "llvm.x86.sse2.pmulh.w" | "llvm.x86.avx2.pmulh.w" => {
+            let signed = !name.contains("pmulhu");
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes / 2 {
+                let x = ld(fx, a, Type::I16, index * 2);
+                let y = ld(fx, b, Type::I16, index * 2);
+                let x = fx.convert_int(x, Type::I32, signed)?;
+                let y = fx.convert_int(y, Type::I32, signed)?;
+                let product = fx.b.binary(BinaryOp::Imul, x, y);
+                let sixteen = imm(fx, Type::I32, 16);
+                let high = fx.b.binary(BinaryOp::Ushr, product, sixteen);
+                let high = fx.convert_int(high, Type::I16, false)?;
+                st(fx, out, index * 2, high);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx2.permd" | "llvm.x86.avx2.permps" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..8 {
+                let selector = ld(fx, b, Type::I32, index * 4);
+                let seven = imm(fx, Type::I32, 7);
+                let lane = fx.b.binary(BinaryOp::Band, selector, seven);
+                let four = imm(fx, Type::I32, 4);
+                let offset = fx.b.binary(BinaryOp::Imul, lane, four);
+                let offset = fx.convert_int(offset, Type::Ptr, false)?;
+                let addr = fx.b.binary(BinaryOp::Iadd, a, offset);
+                let value = ld(fx, addr, Type::I32, 0);
+                st(fx, out, index * 4, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" | "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd" => {
+            let ty = if name.contains(".ps") { Type::F32 } else { Type::F64 };
+            let int = if ty == Type::F32 { Type::I32 } else { Type::I64 };
+            let lane = u64::from(ty.bytes());
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let predicate = values[2].load_scalar(fx)?;
+            let predicate = fx.convert_int(predicate, Type::I32, false)?;
+            let fifteen = imm(fx, Type::I32, 15);
+            let predicate = fx.b.binary(BinaryOp::Band, predicate, fifteen);
+            let (out, _) = dest.addr()?;
+            let conditions: [Option<FloatCC>; 16] = [
+                Some(FloatCC::Oeq),
+                Some(FloatCC::Olt),
+                Some(FloatCC::Ole),
+                Some(FloatCC::Uno),
+                Some(FloatCC::Une),
+                Some(FloatCC::Uge),
+                Some(FloatCC::Ugt),
+                Some(FloatCC::Ord),
+                Some(FloatCC::Ueq),
+                Some(FloatCC::Ult),
+                Some(FloatCC::Ule),
+                None,
+                Some(FloatCC::One),
+                Some(FloatCC::Oge),
+                Some(FloatCC::Ogt),
+                None,
+            ];
+            for index in 0..bytes / lane {
+                let x = ld(fx, a, ty, index * lane);
+                let y = ld(fx, b, ty, index * lane);
+                let mut result = imm(fx, Type::I8, 0);
+                for (code, condition) in conditions.iter().enumerate() {
+                    let flag = match condition {
+                        Some(cc) => fx.b.fcmp(*cc, x, y),
+                        None => imm(fx, Type::I8, if code == 15 { 1 } else { 0 }),
+                    };
+                    let code_value = imm(fx, Type::I32, code as u128);
+                    let selected = fx.b.icmp(IntCC::Eq, predicate, code_value);
+                    result = fx.b.select(selected, flag, result);
+                }
+                let wide = fx.convert_int(result, int, false)?;
+                let mask = fx.b.unary(UnaryOp::Ineg, wide);
+                st(fx, out, index * lane, mask);
+            }
             Ok(true)
         }
         "llvm.x86.sha256msg1" => {
