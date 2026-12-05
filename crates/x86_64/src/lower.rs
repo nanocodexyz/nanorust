@@ -237,6 +237,7 @@ pub struct Lower<'a> {
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
     cleanup_targets: Vec<bool>,
     pub has_landing_pads: bool,
+    catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     current_block: u32,
     next_inst: Option<Inst>,
@@ -267,6 +268,7 @@ impl<'a> Lower<'a> {
             pending_pads: Vec::new(),
             cleanup_targets: vec![false; body.blocks.len()],
             has_landing_pads: false,
+            catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             current_block: BLOCK_NONE,
             next_inst: None,
@@ -610,8 +612,11 @@ impl<'a> Lower<'a> {
             }
         }
         self.patch_blocks();
+        let mut catch_pads: Vec<u32> = self.catch_pads.iter().map(|pad| self.block_positions[*pad as usize]).collect();
+        catch_pads.sort_unstable();
         Ok(LoweredFunction {
             has_landing_pads: self.has_landing_pads,
+            catch_pads,
             func: self.func,
             symbols: self.symbols,
             slots: self.slots,
@@ -786,6 +791,9 @@ impl<'a> Lower<'a> {
 
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
+        if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
+            self.catch_pads.push(pad);
+        }
         let exception = self.int();
         self.push(MInst::Copy {
             class: RegClass::Int,
@@ -908,6 +916,7 @@ impl<'a> Lower<'a> {
 
 pub struct LoweredFunction {
     pub has_landing_pads: bool,
+    pub catch_pads: Vec<u32>,
     pub func: MachFunction<MInst>,
     pub symbols: Vec<RelocTarget>,
     pub slots: Vec<(u32, u32)>,

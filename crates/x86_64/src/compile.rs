@@ -125,11 +125,16 @@ impl Compiler {
                 } else {
                     Some(self.encoder.label_offset(Label(pad)))
                 };
+                let action = if lowered.catch_pads.binary_search(&pad).is_ok() {
+                    Action::CatchAll
+                } else {
+                    Action::Cleanup
+                };
                 call_sites.push(CallSite {
                     start,
                     length: end - start,
                     landing_pad,
-                    action: Action::Cleanup,
+                    action,
                 });
             }
         }
