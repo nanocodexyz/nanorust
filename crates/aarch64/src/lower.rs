@@ -143,6 +143,8 @@ pub struct Lower<'a> {
     pub block_insts: Vec<IrInst>,
     pub inst_index: usize,
     pub has_calls: bool,
+    forward: Vec<Block>,
+    reachable: Vec<bool>,
 }
 
 impl<'a> Lower<'a> {
@@ -185,12 +187,53 @@ impl<'a> Lower<'a> {
             block_insts: Vec::new(),
             inst_index: 0,
             has_calls: false,
+            forward: (0..body.blocks.len()).map(Block::new).collect(),
+            reachable: vec![false; body.blocks.len()],
         };
         for (index, block) in body.layout.iter().enumerate() {
             lower.block_ids[block.index()] = index as u32;
         }
         lower.block_positions = vec![BLOCK_NONE; body.layout.len()];
+        let entry = body.layout[0];
+        let trivial = |block: Block| -> Option<Block> {
+            let data = &body.blocks[block.index()];
+            if block == entry || !data.params.is_empty() || data.insts.len() != 1 || data.catch {
+                return None;
+            }
+            match body.insts[data.insts[0].index()] {
+                InstData::Jump { dest } if body.block_call_args(dest).is_empty() && body.block_call(dest).block != block => {
+                    Some(body.block_call(dest).block)
+                }
+                _ => None,
+            }
+        };
         for block in &body.layout {
+            let mut target = *block;
+            for _ in 0..body.blocks.len() {
+                match trivial(target) {
+                    Some(next) if next != *block => target = next,
+                    _ => break,
+                }
+            }
+            lower.forward[block.index()] = target;
+        }
+        let mut stack = vec![entry];
+        lower.reachable[entry.index()] = true;
+        while let Some(block) = stack.pop() {
+            if let Some(terminator) = body.terminator(block) {
+                for call in body.successors(terminator) {
+                    let target = lower.forward[body.block_call(call).block.index()];
+                    if !lower.reachable[target.index()] {
+                        lower.reachable[target.index()] = true;
+                        stack.push(target);
+                    }
+                }
+            }
+        }
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
                     let value = body.resolve(value);
@@ -199,7 +242,7 @@ impl<'a> Lower<'a> {
             }
             if let Some(terminator) = body.terminator(*block) {
                 for call in body.successors(terminator) {
-                    let target = body.block_call(call).block;
+                    let target = lower.forward[body.block_call(call).block.index()];
                     lower.incoming[target.index()] += 1;
                     lower.incoming_call[target.index()] = Some(call);
                 }
@@ -569,6 +612,9 @@ impl<'a> Lower<'a> {
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
         let layout = self.body.layout.clone();
         for (index, block) in layout.iter().enumerate() {
+            if !self.reachable[block.index()] {
+                continue;
+            }
             self.lower_block(index as u32, *block)?;
             let pending = std::mem::take(&mut self.pending_edges);
             for (id, target, args) in pending {
@@ -603,9 +649,6 @@ impl<'a> Lower<'a> {
 
     fn patch_blocks(&mut self) {
         let positions = &self.block_positions;
-        for position in positions {
-            assert!(*position != BLOCK_NONE, "every block id was started");
-        }
         for inst in &mut self.func.insts {
             match inst {
                 MInst::Jump { target } => *target = positions[*target as usize],
@@ -721,9 +764,10 @@ impl<'a> Lower<'a> {
 
     pub fn block_target(&mut self, call: nanorust_ir::BlockCall, single_successor: bool) -> Lowered<u32> {
         let data = self.body.block_call(call);
-        let target_id = self.block_ids[data.block.index()];
+        let target_block = self.forward[data.block.index()];
+        let target_id = self.block_ids[target_block.index()];
         let args = self.body.list(data.args).to_vec();
-        if !self.uses_machine_params(data.block) {
+        if !self.uses_machine_params(target_block) {
             self.func.edge(target_id, &[]);
             return Ok(target_id);
         }
@@ -1071,6 +1115,20 @@ impl<'a> Lower<'a> {
             return Ok(MemAddr::Slot {
                 slot: slot.0,
                 offset: i64::from(base) + offset,
+            });
+        }
+        if let Some(InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args,
+        }) = self.defining(addr).copied()
+            && let Some(InstData::StackAddr { slot, offset: base }) = self.defining(args[0]).copied()
+            && let Some(imm) = self.const_of(args[1])
+            && let Ok(imm) = i64::try_from(self.value_type(args[1]).sign_extend(imm))
+            && let Some(total) = imm.checked_add(offset).and_then(|t| t.checked_add(i64::from(base)))
+        {
+            return Ok(MemAddr::Slot {
+                slot: slot.0,
+                offset: total,
             });
         }
         if let Some(InstData::Binary {

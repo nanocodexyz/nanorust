@@ -603,6 +603,12 @@ impl Lower<'_> {
                 let (target, skip) = self.call_target(callee, &args)?;
                 self.emit_call(target, sig, &args[skip..], Some(inst))
             }
+            InstData::Memcpy { args } | InstData::Memmove { args }
+                if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) =>
+            {
+                self.inline_copy(args)
+            }
+            InstData::Memset { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => self.inline_set(args),
             InstData::Memcpy { args } => self.libcall("memcpy", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memmove { args } => self.libcall("memmove", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memset { args } => {
@@ -2460,6 +2466,79 @@ impl Lower<'_> {
             let target = self.block_target(data.default, true)?;
             self.push(MInst::Jump { target });
             self.end();
+        }
+        Ok(())
+    }
+}
+
+const INLINE_COPY_MAX_BYTES: u128 = 64;
+
+fn chunks(len: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for width in [8u64, 4, 2, 1] {
+        while len - at >= width {
+            out.push((at, width));
+            at += width;
+        }
+    }
+    out
+}
+
+fn chunk_ops(width: u64) -> (MemOp, MemOp) {
+    match width {
+        8 => (MemOp::LdrX, MemOp::StrX),
+        4 => (MemOp::LdrW, MemOp::StrW),
+        2 => (MemOp::Ldrh, MemOp::Strh),
+        _ => (MemOp::Ldrb, MemOp::Strb),
+    }
+}
+
+impl Lower<'_> {
+    fn inline_copy(&mut self, args: [Value; 3]) -> Lowered<()> {
+        let len = self.const_of(args[2]).expect("constant length") as u64;
+        let pieces = chunks(len);
+        let mut loaded = Vec::with_capacity(pieces.len());
+        for &(at, width) in &pieces {
+            let address = self.mem_addr(args[1], at as i64)?;
+            let reg = self.int();
+            self.mem(chunk_ops(width).0, reg, address);
+            loaded.push(reg);
+        }
+        for (&(at, width), reg) in pieces.iter().zip(loaded) {
+            let address = self.mem_addr(args[0], at as i64)?;
+            self.mem(chunk_ops(width).1, reg, address);
+        }
+        Ok(())
+    }
+
+    fn inline_set(&mut self, args: [Value; 3]) -> Lowered<()> {
+        let len = self.const_of(args[2]).expect("constant length") as u64;
+        let pattern = match self.const_of(args[1]) {
+            Some(byte) => self.imm_reg((byte as u64 & 0xff).wrapping_mul(0x0101_0101_0101_0101), Size::X),
+            None => {
+                let byte = self.get_one(args[1])?;
+                let low = self.int();
+                self.logic_imm(LogicImmOp::And, Size::X, low, byte, 0xff);
+                let spread = self.imm_reg(0x0101_0101_0101_0101, Size::X);
+                let pattern = self.int();
+                self.op(
+                    Inst::MulAdd {
+                        op: MulOp::Madd,
+                        size: Size::X,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: x(2),
+                        ra: Hw::ZR,
+                    },
+                    &[def(pattern), use_(low), use_(spread)],
+                );
+                pattern
+            }
+        };
+        for (at, width) in chunks(len) {
+            let address = self.mem_addr(args[0], at as i64)?;
+            self.mem(chunk_ops(width).1, pattern, address);
         }
         Ok(())
     }
