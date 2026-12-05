@@ -127,7 +127,7 @@ impl<'a> Layout<'a> {
     }
 }
 
-fn section_type_flags(object: &Object, kind: SectionKind) -> (u32, u64, u64) {
+pub(crate) fn section_type_flags(object: &Object, kind: SectionKind) -> (u32, u64, u64) {
     match kind {
         SectionKind::Text => (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0),
         SectionKind::Data | SectionKind::ReadOnlyRelocated => (SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0),

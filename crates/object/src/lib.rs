@@ -1,5 +1,7 @@
 mod elf;
 mod macho;
+pub mod read;
+pub mod sim;
 
 use std::collections::BTreeMap;
 use std::fmt;

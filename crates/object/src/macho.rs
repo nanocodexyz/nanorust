@@ -98,7 +98,7 @@ fn takes_addend_record(kind: RelocKind) -> bool {
     )
 }
 
-fn segment_section(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String), ObjectError> {
+pub(crate) fn segment_section(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String), ObjectError> {
     if let Some((segment, section)) = name.split_once(',') {
         if segment.len() > 16 || section.len() > 16 || segment.is_empty() || section.is_empty() {
             return Err(ObjectError::Unsupported {
@@ -146,7 +146,7 @@ fn segment_section(object: &Object, name: &str, kind: SectionKind) -> Result<(St
     Ok((segment.to_string(), section.to_string()))
 }
 
-fn section_flags(kind: SectionKind, section: &str) -> u32 {
+pub(crate) fn section_flags(kind: SectionKind, section: &str) -> u32 {
     if section == "__thread_vars" {
         return S_THREAD_LOCAL_VARIABLES;
     }
@@ -164,7 +164,7 @@ fn section_flags(kind: SectionKind, section: &str) -> u32 {
     }
 }
 
-fn lower_thread_locals(object: &Object) -> Object {
+pub(crate) fn lower_thread_locals(object: &Object) -> Object {
     let mut lowered = object.clone();
     let tls: Vec<usize> = (0..object.symbols.len())
         .filter(|&i| match object.symbols[i].definition {
@@ -214,14 +214,43 @@ fn lower_thread_locals(object: &Object) -> Object {
     lowered
 }
 
-struct Merged {
-    segment: String,
-    section: String,
-    kind: SectionKind,
-    flags: u32,
-    align_bytes: u64,
-    size_bytes: u64,
-    address: u64,
+pub(crate) struct Merged {
+    pub segment: String,
+    pub section: String,
+    pub kind: SectionKind,
+    pub flags: u32,
+    pub align_bytes: u64,
+    pub size_bytes: u64,
+    pub address: u64,
+}
+
+pub(crate) struct Layout {
+    pub merged: Vec<Merged>,
+    pub order: Vec<usize>,
+    pub number: Vec<u8>,
+    pub piece_merged: Vec<usize>,
+    pub piece_offset: Vec<u64>,
+    pub vm_size: u64,
+    pub file_size: u64,
+}
+
+pub(crate) fn mangle(name: &str) -> String {
+    match name.strip_prefix('\u{1}') {
+        Some(raw) => raw.to_string(),
+        None => format!("_{name}"),
+    }
+}
+
+pub(crate) fn check_visibility(object: &Object) -> Result<(), ObjectError> {
+    for symbol in &object.symbols {
+        if symbol.visibility == Visibility::Protected {
+            return Err(ObjectError::Unsupported {
+                target: object.target,
+                what: format!("protected visibility of {}", symbol.name),
+            });
+        }
+    }
+    Ok(())
 }
 
 struct Record {
@@ -243,29 +272,7 @@ fn record_word(symbol: u32, pcrel: u32, length: u32, external: u32, kind: u32) -
     symbol | (pcrel << 24) | (length << 25) | (external << 27) | (kind << 28)
 }
 
-fn mangle(name: &str) -> Vec<u8> {
-    match name.strip_prefix('\u{1}') {
-        Some(raw) => raw.as_bytes().to_vec(),
-        None => {
-            let mut mangled = Vec::with_capacity(name.len() + 1);
-            mangled.push(b'_');
-            mangled.extend_from_slice(name.as_bytes());
-            mangled
-        }
-    }
-}
-
-pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
-    for symbol in &object.symbols {
-        if symbol.visibility == Visibility::Protected {
-            return Err(ObjectError::Unsupported {
-                target: object.target,
-                what: format!("protected visibility of {}", symbol.name),
-            });
-        }
-    }
-    let object = &lower_thread_locals(object);
-
+pub(crate) fn layout(object: &Object) -> Result<Layout, ObjectError> {
     let mut merged: Vec<Merged> = Vec::new();
     let mut by_name: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut piece_merged = vec![0usize; object.sections.len()];
@@ -320,13 +327,36 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         merged[at].address = address;
         address += merged[at].size_bytes;
     }
-    let vm_size = address;
     let file_size = order
         .iter()
         .filter(|&&at| !merged[at].kind.is_zero_fill())
         .map(|&at| merged[at].address + merged[at].size_bytes)
         .max()
         .unwrap_or(0);
+
+    Ok(Layout {
+        merged,
+        order,
+        number,
+        piece_merged,
+        piece_offset,
+        vm_size: address,
+        file_size,
+    })
+}
+
+pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
+    check_visibility(object)?;
+    let object = &lower_thread_locals(object);
+    let Layout {
+        merged,
+        order,
+        number,
+        piece_merged,
+        piece_offset,
+        vm_size,
+        file_size,
+    } = layout(object)?;
 
     let mut anchored = vec![false; merged.len()];
     for (index, section) in object.sections.iter().enumerate() {
@@ -397,7 +427,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         };
         let entry = Entry {
             source: Some(index),
-            name: mangle(&symbol.name),
+            name: mangle(&symbol.name).into_bytes(),
             kind,
             section,
             desc,
