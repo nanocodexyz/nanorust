@@ -187,11 +187,15 @@ pub fn compare(kind: Kind, llvm: &Outcome, nanorust: &Outcome) -> Vec<String> {
             }
         }
         Kind::Exact => {
-            differences.extend(first_difference("stdout", &llvm.stdout, &nanorust.stdout));
+            differences.extend(first_difference(
+                "stdout",
+                &without_durations(&llvm.stdout),
+                &without_durations(&nanorust.stdout),
+            ));
             differences.extend(first_difference(
                 "stderr",
-                &normalize_stderr(&llvm.stderr),
-                &normalize_stderr(&nanorust.stderr),
+                &without_durations(&normalize_stderr(&llvm.stderr)),
+                &without_durations(&normalize_stderr(&nanorust.stderr)),
             ));
         }
     }
