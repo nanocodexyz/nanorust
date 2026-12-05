@@ -1,0 +1,178 @@
+use crate::entity::{DataId, FuncId, SigId};
+use crate::function::Body;
+use crate::types::{Type, named_enum};
+
+named_enum!(CallConv {
+    C = "c",
+    PreserveMost = "preserve_most",
+});
+
+named_enum!(Linkage {
+    Import = "import",
+    Export = "export",
+    Local = "local",
+    Weak = "weak",
+});
+
+named_enum!(Visibility {
+    Default = "default",
+    Hidden = "hidden",
+    Protected = "protected",
+});
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ParamKind {
+    Plain,
+    Zext,
+    Sext,
+    Sret,
+    ByVal { size: u32, align: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AbiParam {
+    pub ty: Type,
+    pub kind: ParamKind,
+}
+
+impl AbiParam {
+    pub fn new(ty: Type) -> AbiParam {
+        AbiParam {
+            ty,
+            kind: ParamKind::Plain,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Signature {
+    pub call_conv: CallConv,
+    pub params: Vec<AbiParam>,
+    pub returns: Vec<AbiParam>,
+}
+
+impl Signature {
+    pub fn new(params: &[Type], returns: &[Type]) -> Signature {
+        Signature {
+            call_conv: CallConv::C,
+            params: params.iter().map(|ty| AbiParam::new(*ty)).collect(),
+            returns: returns.iter().map(|ty| AbiParam::new(*ty)).collect(),
+        }
+    }
+
+    pub fn param_types(&self) -> Vec<Type> {
+        self.params.iter().map(|param| param.ty).collect()
+    }
+
+    pub fn return_types(&self) -> Vec<Type> {
+        self.returns.iter().map(|param| param.ty).collect()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Function {
+    pub name: String,
+    pub sig: Signature,
+    pub linkage: Linkage,
+    pub visibility: Visibility,
+    pub body: Option<Body>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum SymbolRef {
+    Func(FuncId),
+    Data(DataId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Reloc {
+    pub offset: u32,
+    pub target: SymbolRef,
+    pub addend: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum DataInit {
+    Zeros(u64),
+    Bytes { bytes: Vec<u8>, relocs: Vec<Reloc> },
+}
+
+impl DataInit {
+    pub fn size(&self) -> u64 {
+        match self {
+            DataInit::Zeros(size) => *size,
+            DataInit::Bytes { bytes, .. } => bytes.len() as u64,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Data {
+    pub name: String,
+    pub linkage: Linkage,
+    pub visibility: Visibility,
+    pub align: u32,
+    pub mutable: bool,
+    pub tls: bool,
+    pub init: Option<DataInit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Module {
+    pub sigs: Vec<Signature>,
+    pub funcs: Vec<Function>,
+    pub datas: Vec<Data>,
+}
+
+impl Module {
+    pub fn new() -> Module {
+        Module::default()
+    }
+
+    pub fn add_sig(&mut self, sig: Signature) -> SigId {
+        if let Some(index) = self.sigs.iter().position(|existing| *existing == sig) {
+            return SigId::new(index);
+        }
+        let id = SigId::new(self.sigs.len());
+        self.sigs.push(sig);
+        id
+    }
+
+    pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> FuncId {
+        let id = FuncId::new(self.funcs.len());
+        self.funcs.push(Function {
+            name: name.to_string(),
+            sig,
+            linkage,
+            visibility,
+            body: None,
+        });
+        id
+    }
+
+    pub fn declare_data(&mut self, data: Data) -> DataId {
+        let id = DataId::new(self.datas.len());
+        self.datas.push(data);
+        id
+    }
+
+    pub fn func(&self, id: FuncId) -> &Function {
+        &self.funcs[id.index()]
+    }
+
+    pub fn data(&self, id: DataId) -> &Data {
+        &self.datas[id.index()]
+    }
+
+    pub fn sig(&self, id: SigId) -> &Signature {
+        &self.sigs[id.index()]
+    }
+
+    pub fn func_by_name(&self, name: &str) -> Option<FuncId> {
+        self.funcs.iter().position(|func| func.name == name).map(FuncId::new)
+    }
+
+    pub fn data_by_name(&self, name: &str) -> Option<DataId> {
+        self.datas.iter().position(|data| data.name == name).map(DataId::new)
+    }
+}

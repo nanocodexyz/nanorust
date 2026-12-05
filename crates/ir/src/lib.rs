@@ -1,1 +1,25 @@
+mod builder;
+mod entity;
+mod function;
+mod inst;
+mod module;
+mod parse;
+mod print;
+mod types;
+mod verify;
 
+pub use builder::{FunctionBuilder, Variable};
+pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
+pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
+pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
+pub use module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
+pub use parse::{ParseError, ParseReason, parse_module};
+pub use print::{print_function, print_module};
+pub use types::Type;
+pub use verify::{Location, VerifyError, VerifyReason, verify_function, verify_module};
+
+pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;
+pub const BLOCK_PARAMS_MAX: usize = 1 << 16;
+pub const CALL_ARGS_MAX: usize = 1 << 12;
+pub const STACK_SLOT_BYTES_MAX: u32 = 1 << 30;
+pub const ALIGN_BYTES_MAX: u32 = 1 << 16;

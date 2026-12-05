@@ -1,0 +1,64 @@
+# nanorust IR
+
+The contract between the rustc plugin, the optimizer, the interpreter, the code generators and the simulator.
+
+## Model
+
+- A `Module` holds signatures (`sigN`), data objects (`dN`) and functions (`fN`), each addressed by its index. Function and data symbol names share one namespace and are unique.
+- A `Function` has a name, a `Signature`, a `Linkage` (`import`, `export`, `local`, `weak`), a `Visibility` (`default`, `hidden`, `protected`) and a `Body` unless it is an import.
+- A `Body` is SSA with block parameters instead of phis: flat `Vec`s of values, instructions, blocks, block calls, jump tables and stack slots addressed by `u32` handles. Variable operand lists live in one shared pool (`ValueList`). `layout` orders the blocks; the first is the entry, whose parameters are the function parameters and which no branch targets.
+- Every block ends with exactly one terminator: `jump`, `brif`, `switch`, `return`, `unreachable`, `trap` or `invoke`.
+- Types: `i8 i16 i32 i64 i128 f32 f64 ptr`. `ptr` is a 64-bit integer type that also takes integer arithmetic and comparisons; `bitcast` converts between `ptr` and `i64`. Booleans are `i8` 0 or 1; any non-zero condition is true.
+
+## Semantics
+
+- Integer arithmetic wraps. `udiv sdiv urem srem` with a zero divisor, or `sdiv srem` of MIN by -1, are undefined (the front end checks first); the interpreter traps on them.
+- Shift and rotate amounts may have any integer type and are taken modulo the bit width.
+- `clz ctz` of zero give the bit width. `popcnt bswap bitrev` keep the operand type.
+- `*_overflow` return the wrapped result and an `i8` overflow flag.
+- `fmin fmax` return the non-NaN operand when one is NaN. `frem` is C `fmod`. `nearest` rounds half to even.
+- `fcvt_to_uint_sat fcvt_to_sint_sat` saturate and map NaN to 0 (Rust `as`).
+- `load store` take an address, a signed byte offset and an alignment the address is known to have; `volatile` marks an access that must not be removed or merged.
+- `stack_addr ssN + off` addresses a stack slot of the current frame (`slot SIZE align A`). `data_addr dN + off` and `func_addr fN` address symbols; `tls_addr dN` addresses the current thread's copy of a `tls` data object.
+- `memcpy dst, src, len` (non-overlapping), `memmove`, `memset dst, byte:i8, len`.
+- Atomics take orderings `relaxed acquire release acq_rel seq_cst`. `atomic_cas` returns the old value and an `i8` success flag.
+- `call` takes `fN(args)` or `sigN callee(args)` for an indirect call through a `ptr`.
+- `invoke` is a call with a normal and a cleanup successor. Its results are defined only on the normal edge: they may be passed as normal-edge arguments and used in blocks the normal successor dominates, and the normal successor has no other predecessor.
+- Parameters carry ABI kinds: `zext sext` (the caller extends to 32 bits), `sret` (first parameter, hidden return pointer) and `byval(SIZE, ALIGN)` (pointer to a copy the callee owns on the stack). Calling conventions: `c` is the target's C convention, `preserve_most` rustc's cold one.
+- Data objects: `align N`, `mut` or `const`, optional `tls`, then `zeros N`, or `bytes "hex"` with `relocs [OFFSET: fN|dN + ADDEND, ...]` each writing a pointer-sized absolute address, or nothing for an import.
+
+## Text form
+
+`print_module` and `parse_module` round-trip exactly: `print(parse(print(m))) == print(m)`, and value and block numbers survive. Comments start with `;`.
+
+```
+data d0 "msg" local default align 1 const bytes "686900"
+func f0 "sum_to" export default c (i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64):
+    v1 = iconst.i64 0
+    jump block1(v1, v1)
+block1(v2: i64, v12: i64):
+    v3 = icmp slt v2, v0
+    brif v3, block2, block3
+block2:
+    v6 = iadd.i64 v12, v2
+    v7 = iconst.i64 1
+    v8, v9 = sadd_overflow.i64 v2, v7
+    v10 = data_addr d0 + 0
+    v11 = call f1(v10)
+    jump block1(v8, v6)
+block3 cold:
+    v13 = stack_addr ss0 + 0
+    store v12, [v13 + 0] align 8
+    v14 = load.i64 [v13 + 0] align 8
+    return v14
+}
+func f1 "puts" import default c (ptr) -> (i32)
+```
+
+Other forms: `fconst.f64 0x3ff0000000000000`, `select.i32 vc, va, vb`, `zext.i64 v`, `fcmp olt a, b`, `call sig0 vf(args)`, `atomic_load.i32 acquire va`, `atomic_store release vv, va`, `atomic_rmw.i64 add seq_cst va, vv`, `atomic_cas.i64 seq_cst relaxed va, ve, vr`, `fence seq_cst`, `switch v, [0: block1, 7: block2(v3)], block3`, `v4 = invoke f2(v1), block5(v4), block6`, `unreachable`, `trap`. A module-level `sig0 = c (ptr, i64 zext) -> (i32)` declares a signature for indirect calls.
+
+## API
+
+`FunctionBuilder` builds a body with on-the-fly SSA for variables (Braun et al.): `declare_var`, `def_var`, `use_var`, `seal_block` once every predecessor is known, `finish`. `verify_module` returns a typed `VerifyError`; `parse_module` a typed `ParseError` with its line.
