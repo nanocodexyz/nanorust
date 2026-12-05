@@ -1,0 +1,1151 @@
+use crate::module::{LayoutCx, ModuleCx};
+use crate::place::{CPlace, CValue, CValueInner};
+use nanorust_ir::{BinaryOp, Block, FunctionBuilder, IntCC, Type, UnaryOp, Value, Variable};
+use rustc_abi::{BackendRepr, FieldIdx, Primitive, TagEncoding, VariantIdx, Variants};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_data_structures::fx::FxHashMap;
+use rustc_index::{Idx, IndexVec};
+use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
+use rustc_middle::mir::{self, *};
+use rustc_middle::ty::adjustment::PointerCoercion;
+use rustc_middle::ty::layout::{FnAbiOf, LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable};
+use rustc_span::Span;
+use rustc_target::callconv::FnAbi;
+
+#[derive(Clone, Debug)]
+pub struct Unsupported(pub String);
+
+pub type R<T> = Result<T, Unsupported>;
+
+pub fn unsupported<T>(what: impl Into<String>) -> R<T> {
+    Err(Unsupported(what.into()))
+}
+
+pub struct FunctionCx<'m, 'tcx> {
+    pub mcx: &'m mut ModuleCx<'tcx>,
+    pub tcx: TyCtxt<'tcx>,
+    pub lcx: LayoutCx<'tcx>,
+    pub instance: Instance<'tcx>,
+    pub mir: &'tcx Body<'tcx>,
+    pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
+    pub b: FunctionBuilder,
+    pub blocks: IndexVec<BasicBlock, Block>,
+    pub locals: IndexVec<Local, CPlace<'tcx>>,
+    pub caller_location: Option<CValue<'tcx>>,
+    pub exception: Option<Variable>,
+    pub pads: FxHashMap<BasicBlock, Block>,
+    pub unwind_to: Option<Block>,
+}
+
+struct LocalUses<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    lcx: LayoutCx<'tcx>,
+    layouts: &'a IndexVec<Local, TyAndLayout<'tcx>>,
+    needs_addr: IndexVec<Local, bool>,
+}
+
+impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
+        let local = place.local;
+        for elem in place.projection.iter() {
+            if let PlaceElem::Index(index) = elem {
+                let _ = index;
+            }
+        }
+        if place.projection.first() == Some(&PlaceElem::Deref) {
+            return;
+        }
+        let borrowed = matches!(
+            context,
+            PlaceContext::NonMutatingUse(
+                NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow | NonMutatingUseContext::RawBorrow
+            ) | PlaceContext::MutatingUse(MutatingUseContext::Borrow | MutatingUseContext::RawBorrow)
+        );
+        if borrowed {
+            self.needs_addr[local] = true;
+            return;
+        }
+        if place.projection.is_empty() {
+            return;
+        }
+        let layout = self.layouts[local];
+        let allowed = match place.projection.as_slice() {
+            [PlaceElem::Field(field, _)] => {
+                let field_layout = layout.field(&self.lcx, field.index());
+                let offset = layout.fields.offset(field.index());
+                field_layout.is_zst()
+                    || match (layout.backend_repr, field_layout.backend_repr) {
+                        (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) => offset.bytes() == 0,
+                        (BackendRepr::ScalarPair { a, b_offset, .. }, BackendRepr::Scalar(field_scalar)) => {
+                            (offset.bytes() == 0 && field_scalar.size(&self.lcx) == a.size(&self.lcx)) || offset == b_offset
+                        }
+                        (BackendRepr::ScalarPair { .. }, BackendRepr::ScalarPair { .. }) => offset.bytes() == 0,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        let _ = self.tcx;
+        if !allowed {
+            self.needs_addr[local] = true;
+        }
+    }
+}
+
+pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
+    let tcx = mcx.tcx;
+    let func = mcx.get_func(instance)?;
+    let mir = tcx.instance_mir(instance.def);
+    let fn_abi = mcx.fn_abi(instance);
+    if fn_abi.c_variadic {
+        return unsupported("definition of a C-variadic function");
+    }
+    let sig = mcx.module.func(func).sig.clone();
+    let mut b = FunctionBuilder::new(&sig);
+    let blocks: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| b.create_block()).collect();
+    let lcx = mcx.lcx;
+    let mut fx = FunctionCx {
+        mcx,
+        tcx,
+        lcx,
+        instance,
+        mir,
+        fn_abi,
+        b,
+        blocks,
+        locals: IndexVec::with_capacity(mir.local_decls.len()),
+        caller_location: None,
+        exception: None,
+        pads: FxHashMap::default(),
+        unwind_to: None,
+    };
+    fx.lower_body()?;
+    let FunctionCx { mcx, b, .. } = fx;
+    let body = b.finish();
+    mcx_define(mcx, func, body)
+}
+
+fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_ir::Body) -> R<()> {
+    mcx.module.funcs[func.index()].body = Some(body);
+    if let Err(error) = nanorust_ir::verify_function(&mcx.module, func) {
+        let text = nanorust_ir::print_function(&mcx.module, func);
+        mcx.tcx
+            .dcx()
+            .fatal(format!("nanorust: lowering produced invalid IR: {error}\n{text}"));
+    }
+    Ok(())
+}
+
+impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
+        self.lcx.layout_of(ty)
+    }
+
+    pub fn monomorphize<T>(&self, value: T) -> T
+    where
+        T: Copy + TypeFoldable<TyCtxt<'tcx>>,
+    {
+        self.instance.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            ty::TypingEnv::fully_monomorphized(),
+            ty::EarlyBinder::bind(self.tcx, value),
+        )
+    }
+
+    pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
+        if ty.is_sized(self.tcx, ty::TypingEnv::fully_monomorphized()) {
+            return false;
+        }
+        let tail = self.tcx.struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
+        matches!(tail.kind(), ty::Slice(..) | ty::Str | ty::Dynamic(..))
+    }
+
+    pub fn dangling(&mut self, align: u64) -> Value {
+        self.b.iconst(Type::Ptr, u128::from(align.max(1)))
+    }
+
+    pub fn const_bits(&mut self, ty: Type, bits: u128) -> Value {
+        if ty.is_float() {
+            self.b.fconst(ty, bits as u64)
+        } else {
+            self.b.iconst(ty, bits & ty.mask())
+        }
+    }
+
+    pub fn ptr_offset(&mut self, ptr: Value, offset: i64) -> Value {
+        if offset == 0 {
+            return ptr;
+        }
+        let amount = self.b.iconst(Type::Ptr, offset as u64 as u128);
+        self.b.binary(BinaryOp::Iadd, ptr, amount)
+    }
+
+    pub fn stack_slot(&mut self, size: u64, align: u64) -> R<Value> {
+        if size > u64::from(nanorust_ir::STACK_SLOT_BYTES_MAX) {
+            return unsupported(format!("stack slot of {size} bytes"));
+        }
+        let align = align.clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX));
+        let slot = self.b.create_slot(size as u32, align as u32);
+        Ok(self.b.stack_addr(slot, 0))
+    }
+
+    pub fn block(&self, bb: BasicBlock) -> Block {
+        self.blocks[bb]
+    }
+
+    fn lower_body(&mut self) -> R<()> {
+        let mir = self.mir;
+        let mut layouts: IndexVec<Local, TyAndLayout<'tcx>> = IndexVec::with_capacity(mir.local_decls.len());
+        for (local, decl) in mir.local_decls.iter_enumerated() {
+            let layout = if local == RETURN_PLACE {
+                self.fn_abi.ret.layout
+            } else {
+                self.layout_of(self.monomorphize(decl.ty))
+            };
+            layouts.push(layout);
+        }
+        let mut uses = LocalUses {
+            tcx: self.tcx,
+            lcx: self.lcx,
+            layouts: &layouts,
+            needs_addr: IndexVec::from_elem(false, &mir.local_decls),
+        };
+        uses.visit_body(mir);
+        let needs_addr = uses.needs_addr;
+        for local in mir.args_iter() {
+            if layouts[local].is_uninhabited() {
+                self.b.trap();
+                return self.terminate_all_blocks();
+            }
+        }
+        crate::abi::prelude(self, &layouts, &needs_addr)?;
+        let start = self.block(START_BLOCK);
+        self.b.jump(start, &[]);
+        let reachable = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+        for (bb, data) in mir.basic_blocks.iter_enumerated() {
+            let block = self.block(bb);
+            self.b.switch_to_block(block);
+            if !reachable.contains(bb) || (data.is_cleanup && !self.mcx.unwind) {
+                self.b.set_cold(block);
+                self.b.trap();
+                continue;
+            }
+            if data.is_cleanup {
+                self.b.set_cold(block);
+            }
+            for statement in &data.statements {
+                self.lower_statement(statement)?;
+            }
+            self.lower_terminator(data)?;
+        }
+        Ok(())
+    }
+
+    fn terminate_all_blocks(&mut self) -> R<()> {
+        for bb in self.mir.basic_blocks.indices() {
+            let block = self.block(bb);
+            self.b.switch_to_block(block);
+            self.b.trap();
+        }
+        Ok(())
+    }
+
+    pub fn make_local(&mut self, layout: TyAndLayout<'tcx>, needs_addr: bool) -> R<CPlace<'tcx>> {
+        if layout.is_unsized() {
+            return unsupported(format!("unsized local of {}", layout.ty));
+        }
+        if !needs_addr && !layout.is_zst() && matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) {
+            return CPlace::new_vars(self, layout);
+        }
+        CPlace::new_stack_slot(self, layout)
+    }
+
+    pub fn local_place(&self, local: Local) -> CPlace<'tcx> {
+        self.locals[local]
+    }
+
+    fn lower_statement(&mut self, statement: &Statement<'tcx>) -> R<()> {
+        match &statement.kind {
+            StatementKind::Assign(assign) => {
+                let (place, rvalue) = &**assign;
+                let dest = self.lower_place(*place)?;
+                self.lower_rvalue(dest, rvalue)
+            }
+            StatementKind::SetDiscriminant { place, variant_index } => {
+                let place = self.lower_place(**place)?;
+                self.set_discriminant(place, *variant_index)
+            }
+            StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                NonDivergingIntrinsic::Assume(_) => Ok(()),
+                NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
+                    let dst = self.lower_operand(dst)?;
+                    let Some(pointee) = dst.layout.ty.builtin_deref(true) else {
+                        return unsupported("copy_nonoverlapping through a non-pointer");
+                    };
+                    let elem_size = self.layout_of(pointee).size.bytes();
+                    let dst = dst.load_scalar(self)?;
+                    let src = self.lower_operand(src)?.load_scalar(self)?;
+                    let count = self.lower_operand(count)?.load_scalar(self)?;
+                    let count = self.convert_int(count, Type::Ptr, false)?;
+                    let size = self.b.iconst(Type::Ptr, u128::from(elem_size));
+                    let bytes = self.b.binary(BinaryOp::Imul, count, size);
+                    self.b.memcpy(dst, src, bytes);
+                    Ok(())
+                }
+            },
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::ConstEvalCounter
+            | StatementKind::Nop
+            | StatementKind::FakeRead(..)
+            | StatementKind::PlaceMention(..)
+            | StatementKind::BackwardIncompatibleDropHint { .. }
+            | StatementKind::AscribeUserType(..)
+            | StatementKind::Coverage(..) => Ok(()),
+        }
+    }
+
+    pub fn lower_place(&mut self, place: Place<'tcx>) -> R<CPlace<'tcx>> {
+        let mut current = self.local_place(place.local);
+        for elem in place.projection {
+            current = match elem {
+                PlaceElem::Deref => current.place_deref(self)?,
+                PlaceElem::Field(field, _) => current.place_field(self, field)?,
+                PlaceElem::Index(local) => {
+                    let index = self.local_place(local).to_cvalue(self)?.load_scalar(self)?;
+                    current.place_index(self, index)?
+                }
+                PlaceElem::ConstantIndex {
+                    offset, from_end: false, ..
+                } => current.place_constant_index(self, offset)?,
+                PlaceElem::ConstantIndex {
+                    offset, from_end: true, ..
+                } => {
+                    let len = self.array_len(current)?;
+                    let back = self.b.iconst(Type::I64, u128::from(offset));
+                    let index = self.b.binary(BinaryOp::Isub, len, back);
+                    current.place_index(self, index)?
+                }
+                PlaceElem::Subslice { from, to, from_end } => match current.layout.ty.kind() {
+                    ty::Array(elem, _) => {
+                        let elem_layout = self.layout_of(*elem);
+                        let (ptr, _) = current.addr()?;
+                        let addr = self.ptr_offset(ptr, (elem_layout.size.bytes() * from) as i64);
+                        let layout = self.layout_of(Ty::new_array(self.tcx, *elem, to - from));
+                        CPlace::for_ptr(addr, layout)
+                    }
+                    ty::Slice(elem) if from_end => {
+                        let elem_layout = self.layout_of(*elem);
+                        let (ptr, Some(len)) = current.addr()? else {
+                            return unsupported("subslice of a slice without length");
+                        };
+                        let addr = self.ptr_offset(ptr, (elem_layout.size.bytes() * from) as i64);
+                        let cut = self.b.iconst(Type::I64, u128::from(from + to));
+                        let len = self.b.binary(BinaryOp::Isub, len, cut);
+                        CPlace::for_ptr_with_meta(addr, len, current.layout)
+                    }
+                    _ => return unsupported(format!("subslice of {}", current.layout.ty)),
+                },
+                PlaceElem::Downcast(_, variant) => current.downcast_variant(self, variant),
+                PlaceElem::UnwrapUnsafeBinder(ty) => {
+                    let ty = self.monomorphize(ty);
+                    current.transmute_type(self, ty)
+                }
+                PlaceElem::OpaqueCast(_) | PlaceElem::PhantomDeref => return unsupported(format!("place projection {elem:?}")),
+            };
+        }
+        Ok(current)
+    }
+
+    fn array_len(&mut self, place: CPlace<'tcx>) -> R<Value> {
+        match *place.layout.ty.kind() {
+            ty::Array(_, len) => {
+                let Some(len) = self.monomorphize(len).try_to_target_usize(self.tcx) else {
+                    return unsupported("array length not known after monomorphization");
+                };
+                Ok(self.b.iconst(Type::I64, u128::from(len)))
+            }
+            ty::Slice(_) | ty::Str => match place.addr()? {
+                (_, Some(len)) => Ok(len),
+                _ => unsupported("slice place without length"),
+            },
+            _ => unsupported(format!("length of {}", place.layout.ty)),
+        }
+    }
+
+    pub fn lower_operand(&mut self, operand: &Operand<'tcx>) -> R<CValue<'tcx>> {
+        match operand {
+            Operand::Move(place) | Operand::Copy(place) => {
+                let place = self.lower_place(*place)?;
+                place.to_cvalue(self)
+            }
+            Operand::Constant(constant) => crate::constant::lower_constant(self, constant),
+            Operand::RuntimeChecks(checks) => {
+                let value = checks.value(self.tcx.sess);
+                let layout = self.layout_of(self.tcx.types.bool);
+                CValue::const_val(self, layout, u128::from(value))
+            }
+        }
+    }
+
+    fn lower_rvalue(&mut self, dest: CPlace<'tcx>, rvalue: &Rvalue<'tcx>) -> R<()> {
+        let dest_layout = dest.layout;
+        match *rvalue {
+            Rvalue::Use(ref operand, _) => {
+                let value = self.lower_operand(operand)?;
+                dest.write_cvalue(self, value)
+            }
+            Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
+                let place = self.lower_place(place)?;
+                let value = place.place_ref(self, dest_layout)?;
+                dest.write_cvalue(self, value)
+            }
+            Rvalue::Reborrow(_, _, place) => {
+                let value = self.lower_place(place)?.to_cvalue(self)?;
+                dest.write_cvalue(self, value.transmute_layout(dest_layout))
+            }
+            Rvalue::ThreadLocalRef(def_id) => {
+                let value = crate::constant::thread_local_ref(self, def_id, dest_layout)?;
+                dest.write_cvalue(self, value)
+            }
+            Rvalue::BinaryOp(op, ref operands) => {
+                let lhs = self.lower_operand(&operands.0)?;
+                let rhs = self.lower_operand(&operands.1)?;
+                let result = crate::num::binary(self, op, lhs, rhs, dest_layout)?;
+                dest.write_cvalue(self, result)
+            }
+            Rvalue::UnaryOp(op, ref operand) => {
+                let operand = self.lower_operand(operand)?;
+                let result = crate::num::unary(self, op, operand, dest_layout)?;
+                dest.write_cvalue(self, result)
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _), ref operand, _) => {
+                let from_ty = self.monomorphize(operand.ty(&self.mir.local_decls, self.tcx));
+                let ty::FnDef(def_id, args) = *from_ty.kind() else {
+                    return unsupported(format!("reify of {from_ty}"));
+                };
+                let Some(args) = args.no_bound_vars() else {
+                    return unsupported(format!("reify of {from_ty} with bound variables"));
+                };
+                let Some(instance) = Instance::resolve_for_fn_ptr(self.tcx, ty::TypingEnv::fully_monomorphized(), def_id, args) else {
+                    return unsupported(format!("unresolvable function {from_ty}"));
+                };
+                let func = self.mcx.get_func(instance)?;
+                let addr = self.b.func_addr(func);
+                dest.write_cvalue(self, CValue::by_val(addr, dest_layout))
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ClosureFnPointer(_), _), ref operand, _) => {
+                let operand = self.lower_operand(operand)?;
+                let ty::Closure(def_id, args) = *operand.layout.ty.kind() else {
+                    return unsupported(format!("closure pointer of {}", operand.layout.ty));
+                };
+                let instance = Instance::resolve_closure(self.tcx, def_id, args, ty::ClosureKind::FnOnce);
+                let func = self.mcx.get_func(instance)?;
+                let addr = self.b.func_addr(func);
+                dest.write_cvalue(self, CValue::by_val(addr, dest_layout))
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::UnsafeFnPointer, _), ref operand, _) => {
+                let operand = self.lower_operand(operand)?;
+                dest.write_cvalue(self, operand.transmute_layout(dest_layout))
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::Unsize, _), ref operand, _) => {
+                let operand = self.lower_operand(operand)?;
+                self.coerce_unsized_into(operand, dest)
+            }
+            Rvalue::Cast(CastKind::PointerCoercion(kind, _), ..) => unsupported(format!("pointer coercion {kind:?}")),
+            Rvalue::Cast(
+                CastKind::IntToInt
+                | CastKind::FloatToFloat
+                | CastKind::FloatToInt
+                | CastKind::IntToFloat
+                | CastKind::FnPtrToPtr
+                | CastKind::PtrToPtr
+                | CastKind::PointerExposeProvenance
+                | CastKind::PointerWithExposedProvenance,
+                ref operand,
+                _,
+            ) => {
+                let operand = self.lower_operand(operand)?;
+                let result = crate::num::cast(self, operand, dest_layout)?;
+                dest.write_cvalue(self, result)
+            }
+            Rvalue::Cast(CastKind::Transmute | CastKind::BoxDerefTransmute | CastKind::Subtype, ref operand, _) => {
+                let operand = self.lower_operand(operand)?;
+                self.write_transmute(dest, operand)
+            }
+            Rvalue::Discriminant(place) => {
+                let place = self.lower_place(place)?;
+                let value = place.to_cvalue(self)?;
+                let discriminant = self.get_discriminant(value, dest_layout)?;
+                dest.write_cvalue(self, discriminant)
+            }
+            Rvalue::Repeat(ref operand, times) => {
+                let Some(times) = self.monomorphize(times).try_to_target_usize(self.tcx) else {
+                    return unsupported("repeat count not known after monomorphization");
+                };
+                let operand = self.lower_operand(operand)?;
+                self.lower_repeat(dest, operand, times)
+            }
+            Rvalue::Aggregate(ref kind, ref operands) if matches!(**kind, AggregateKind::RawPtr(..)) => {
+                let [data, meta] = &*operands.raw else {
+                    return unsupported("raw pointer aggregate shape");
+                };
+                let data = self.lower_operand(data)?;
+                let meta = self.lower_operand(meta)?;
+                let value = if meta.layout.is_zst() {
+                    data.transmute_layout(dest_layout)
+                } else {
+                    let pointer = data.load_scalar(self)?;
+                    let meta = meta.load_scalar(self)?;
+                    CValue::by_val_pair(pointer, meta, dest_layout)
+                };
+                dest.write_cvalue(self, value)
+            }
+            Rvalue::Aggregate(ref kind, ref operands) => {
+                let (variant, variant_dest, active_field) = match **kind {
+                    AggregateKind::Adt(_, variant, _, _, active_field) => (variant, dest.downcast_variant(self, variant), active_field),
+                    _ => (rustc_abi::FIRST_VARIANT, dest, None),
+                };
+                let is_array = matches!(**kind, AggregateKind::Array(_));
+                for (index, operand) in operands.iter_enumerated() {
+                    let field = active_field.unwrap_or(index);
+                    let value = self.lower_operand(operand)?;
+                    let target = if is_array {
+                        variant_dest.place_constant_index(self, u64::from(field.as_u32()))?
+                    } else {
+                        variant_dest.place_field(self, field)?
+                    };
+                    target.write_cvalue(self, value)?;
+                }
+                self.set_discriminant(dest, variant)
+            }
+            Rvalue::WrapUnsafeBinder(ref operand, _) => {
+                let operand = self.lower_operand(operand)?;
+                self.write_transmute(dest, operand)
+            }
+            Rvalue::CopyForDeref(_) => unsupported("CopyForDeref after MIR lowering"),
+        }
+    }
+
+    pub fn write_transmute(&mut self, dest: CPlace<'tcx>, value: CValue<'tcx>) -> R<()> {
+        if dest.layout.size != value.layout.size {
+            if dest.layout.is_uninhabited() || value.layout.is_uninhabited() {
+                self.b.trap();
+                let next = self.b.create_block();
+                self.b.switch_to_block(next);
+                return Ok(());
+            }
+            return unsupported(format!("transmute between sizes {} -> {}", value.layout.ty, dest.layout.ty));
+        }
+        match (value.inner, dest.layout.backend_repr) {
+            (CValueInner::Val(scalar), BackendRepr::Scalar(dest_scalar)) => {
+                let ty = crate::module::scalar_type(self.tcx, dest_scalar)?;
+                let converted = self.convert(scalar, ty)?;
+                dest.write_cvalue(self, CValue::by_val(converted, dest.layout))
+            }
+            (
+                CValueInner::Pair(a, b),
+                BackendRepr::ScalarPair {
+                    a: dest_a,
+                    b: dest_b,
+                    b_offset,
+                },
+            ) if matches!(value.layout.backend_repr, BackendRepr::ScalarPair { b_offset: from_offset, .. } if from_offset == b_offset) => {
+                let a_ty = crate::module::scalar_type(self.tcx, dest_a)?;
+                let b_ty = crate::module::scalar_type(self.tcx, dest_b)?;
+                if self.b.body.value_type(a).bytes() == a_ty.bytes() && self.b.body.value_type(b).bytes() == b_ty.bytes() {
+                    let a = self.convert(a, a_ty)?;
+                    let b = self.convert(b, b_ty)?;
+                    return dest.write_cvalue(self, CValue::by_val_pair(a, b, dest.layout));
+                }
+                let (ptr, _) = value.force_stack(self)?;
+                dest.write_cvalue(self, CValue::by_ref(ptr, dest.layout))
+            }
+            (CValueInner::Ref(ptr, None), _) => dest.write_cvalue(self, CValue::by_ref(ptr, dest.layout)),
+            _ => {
+                let (ptr, _) = value.force_stack(self)?;
+                dest.write_cvalue(self, CValue::by_ref(ptr, dest.layout))
+            }
+        }
+    }
+
+    fn lower_repeat(&mut self, dest: CPlace<'tcx>, operand: CValue<'tcx>, times: u64) -> R<()> {
+        if dest.layout.is_zst() || times == 0 {
+            return Ok(());
+        }
+        if operand.layout.size.bytes() == 1 && matches!(operand.layout.backend_repr, BackendRepr::Scalar(_)) {
+            let byte = operand.load_scalar(self)?;
+            let byte = self.convert(byte, Type::I8)?;
+            let (ptr, _) = dest.addr()?;
+            let len = self.b.iconst(Type::Ptr, u128::from(times));
+            self.b.memset(ptr, byte, len);
+            return Ok(());
+        }
+        if times <= 8 {
+            for index in 0..times {
+                let target = dest.place_constant_index(self, index)?;
+                target.write_cvalue(self, operand)?;
+            }
+            return Ok(());
+        }
+        let header = self.b.create_block();
+        let body = self.b.create_block();
+        let done = self.b.create_block();
+        let index = self.b.append_block_param(header, Type::Ptr);
+        let zero = self.b.iconst(Type::Ptr, 0);
+        self.b.jump(header, &[zero]);
+        self.b.switch_to_block(header);
+        let limit = self.b.iconst(Type::Ptr, u128::from(times));
+        let finished = self.b.icmp(IntCC::Eq, index, limit);
+        self.b.brif(finished, done, &[], body, &[]);
+        self.b.switch_to_block(body);
+        let target = dest.place_index(self, index)?;
+        target.write_cvalue(self, operand)?;
+        let one = self.b.iconst(Type::Ptr, 1);
+        let next = self.b.binary(BinaryOp::Iadd, index, one);
+        self.b.jump(header, &[next]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    pub fn set_discriminant(&mut self, place: CPlace<'tcx>, variant: VariantIdx) -> R<()> {
+        let layout = place.layout;
+        if layout.for_variant(&self.lcx, variant).is_uninhabited() {
+            return Ok(());
+        }
+        match layout.variants {
+            Variants::Empty => unsupported("discriminant of an empty enum"),
+            Variants::Single { .. } => Ok(()),
+            Variants::Multiple {
+                tag_field,
+                tag_encoding: TagEncoding::Direct,
+                ..
+            } => {
+                let tag = place.place_field(self, tag_field)?;
+                let Some(discr) = layout.ty.discriminant_for_variant(self.tcx, variant) else {
+                    return unsupported("discriminant of a type without discriminants");
+                };
+                let bits = tag.layout.size.truncate(discr.val);
+                let value = CValue::const_val(self, tag.layout, bits)?;
+                tag.write_cvalue(self, value)
+            }
+            Variants::Multiple {
+                tag_field,
+                tag_encoding:
+                    TagEncoding::Niche {
+                        untagged_variant,
+                        ref niche_variants,
+                        niche_start,
+                    },
+                ..
+            } => {
+                if variant == untagged_variant {
+                    return Ok(());
+                }
+                let niche = place.place_field(self, tag_field)?;
+                let relative = u128::from(variant.as_u32() - niche_variants.start.as_u32());
+                let bits = niche.layout.size.truncate(relative.wrapping_add(niche_start));
+                let value = CValue::const_val(self, niche.layout, bits)?;
+                niche.write_cvalue(self, value)
+            }
+        }
+    }
+
+    pub fn get_discriminant(&mut self, value: CValue<'tcx>, dest_layout: TyAndLayout<'tcx>) -> R<CValue<'tcx>> {
+        let layout = value.layout;
+        let BackendRepr::Scalar(dest_scalar) = dest_layout.backend_repr else {
+            return unsupported("non-scalar discriminant destination");
+        };
+        let cast_to = crate::module::scalar_type(self.tcx, dest_scalar)?;
+        if layout.is_uninhabited() {
+            let zero = self.b.iconst(cast_to, 0);
+            return Ok(CValue::by_val(zero, dest_layout));
+        }
+        let (tag_scalar, tag_field, tag_encoding) = match &layout.variants {
+            Variants::Empty => return unsupported("discriminant of an empty enum"),
+            Variants::Single { index } => {
+                let bits = layout
+                    .ty
+                    .discriminant_for_variant(self.tcx, *index)
+                    .map_or(u128::from(index.as_u32()), |discr| discr.val);
+                let constant = self.b.iconst(cast_to, dest_layout.size.truncate(bits));
+                return Ok(CValue::by_val(constant, dest_layout));
+            }
+            Variants::Multiple {
+                tag,
+                tag_field,
+                tag_encoding,
+                ..
+            } => (*tag, *tag_field, *tag_encoding),
+        };
+        let tag = value.value_field(self, tag_field)?.load_scalar(self)?;
+        let tag_ty = self.b.body.value_type(tag);
+        let tag = if tag_ty.is_float() {
+            let int = Type::int_of_bytes(tag_ty.bytes()).expect("float sizes are integer sizes");
+            self.convert(tag, int)?
+        } else {
+            tag
+        };
+        let tag_ty = self.b.body.value_type(tag);
+        match tag_encoding {
+            TagEncoding::Direct => {
+                let signed = matches!(tag_scalar.primitive(), Primitive::Int(_, true));
+                let result = self.convert_int(tag, cast_to, signed)?;
+                Ok(CValue::by_val(result, dest_layout))
+            }
+            TagEncoding::Niche {
+                untagged_variant,
+                niche_variants,
+                niche_start,
+            } => {
+                let tag = if tag_ty == Type::Ptr { self.convert(tag, Type::I64)? } else { tag };
+                let tag_ty = self.b.body.value_type(tag);
+                let relative_max = u128::from(niche_variants.last.as_u32() - niche_variants.start.as_u32());
+                let start = self.b.iconst(tag_ty, niche_start & tag_ty.mask());
+                let relative = self.b.binary(BinaryOp::Isub, tag, start);
+                let max = self.b.iconst(tag_ty, relative_max & tag_ty.mask());
+                let is_niche = self.b.icmp(IntCC::Ule, relative, max);
+                let relative_cast = self.convert_int(relative, cast_to, false)?;
+                let first = self.b.iconst(cast_to, u128::from(niche_variants.start.as_u32()));
+                let tagged = self.b.binary(BinaryOp::Iadd, relative_cast, first);
+                let untagged = self.b.iconst(cast_to, u128::from(untagged_variant.as_u32()));
+                let result = self.b.select(is_niche, tagged, untagged);
+                Ok(CValue::by_val(result, dest_layout))
+            }
+        }
+    }
+
+    pub fn vtable_usize(&mut self, vtable: Value, index: usize) -> Value {
+        self.b
+            .load(Type::I64, nanorust_ir::MemFlags::aligned(8), vtable, (index * 8) as i32)
+    }
+
+    pub fn vtable_entry(&mut self, vtable: Value, index: usize) -> Value {
+        self.b
+            .load(Type::Ptr, nanorust_ir::MemFlags::aligned(8), vtable, (index * 8) as i32)
+    }
+
+    pub fn size_and_align_of(&mut self, layout: TyAndLayout<'tcx>, meta: Option<Value>) -> R<(Value, Value)> {
+        if layout.is_sized() {
+            let size = self.b.iconst(Type::I64, u128::from(layout.size.bytes()));
+            let align = self.b.iconst(Type::I64, u128::from(layout.align.bytes()));
+            return Ok((size, align));
+        }
+        let Some(meta) = meta else {
+            return unsupported(format!("size of unsized {} without metadata", layout.ty));
+        };
+        match layout.ty.kind() {
+            ty::Dynamic(..) => {
+                let size = self.vtable_usize(meta, ty::COMMON_VTABLE_ENTRIES_SIZE);
+                let align = self.vtable_usize(meta, ty::COMMON_VTABLE_ENTRIES_ALIGN);
+                Ok((size, align))
+            }
+            ty::Slice(_) | ty::Str => {
+                let unit = layout.field(&self.lcx, 0);
+                let unit_size = self.b.iconst(Type::I64, u128::from(unit.size.bytes()));
+                let size = self.b.binary(BinaryOp::Imul, meta, unit_size);
+                let align = self.b.iconst(Type::I64, u128::from(unit.align.bytes()));
+                Ok((size, align))
+            }
+            ty::Adt(..) | ty::Tuple(..) => {
+                let last = layout.fields.count() - 1;
+                let offset = self.b.iconst(Type::I64, u128::from(layout.fields.offset(last).bytes()));
+                let sized_align = self.b.iconst(Type::I64, u128::from(layout.align.bytes()));
+                let field = layout.field(&self.lcx, last);
+                let (unsized_size, mut unsized_align) = self.size_and_align_of(field, Some(meta))?;
+                if let ty::Adt(def, _) = layout.ty.kind()
+                    && let Some(packed) = def.repr().pack
+                {
+                    let packed = self.b.iconst(Type::I64, u128::from(packed.bytes()));
+                    let smaller = self.b.icmp(IntCC::Ult, unsized_align, packed);
+                    unsized_align = self.b.select(smaller, unsized_align, packed);
+                }
+                let bigger = self.b.icmp(IntCC::Ugt, sized_align, unsized_align);
+                let align = self.b.select(bigger, sized_align, unsized_align);
+                let size = self.b.binary(BinaryOp::Iadd, offset, unsized_size);
+                let one = self.b.iconst(Type::I64, 1);
+                let mask = self.b.binary(BinaryOp::Isub, align, one);
+                let bumped = self.b.binary(BinaryOp::Iadd, size, mask);
+                let negated = self.b.unary(UnaryOp::Ineg, align);
+                let size = self.b.binary(BinaryOp::Band, bumped, negated);
+                Ok((size, align))
+            }
+            _ => unsupported(format!("size_of_val of {}", layout.ty)),
+        }
+    }
+
+    fn unsized_info(&mut self, source: Ty<'tcx>, target: Ty<'tcx>, old_info: Option<Value>) -> R<Value> {
+        let (source, target) = self
+            .tcx
+            .struct_lockstep_tails_for_codegen(source, target, ty::TypingEnv::fully_monomorphized());
+        match (source.kind(), target.kind()) {
+            (ty::Array(_, len), ty::Slice(_)) => {
+                let Some(len) = len.try_to_target_usize(self.tcx) else {
+                    return unsupported("array length not known after monomorphization");
+                };
+                Ok(self.b.iconst(Type::I64, u128::from(len)))
+            }
+            (ty::Dynamic(data_a, _), ty::Dynamic(data_b, _)) => {
+                let Some(old_info) = old_info else {
+                    return unsupported("trait upcast without a vtable");
+                };
+                let b_principal = data_b.principal_def_id();
+                if data_a.principal_def_id() == b_principal || b_principal.is_none() {
+                    return Ok(old_info);
+                }
+                match self.tcx.supertrait_vtable_slot((source, target)) {
+                    Some(index) => Ok(self.vtable_entry(old_info, index)),
+                    None => Ok(old_info),
+                }
+            }
+            (_, ty::Dynamic(data, ..)) => {
+                let trait_ref = data
+                    .principal()
+                    .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal));
+                crate::constant::vtable_addr(self, source, trait_ref)
+            }
+            _ => unsupported(format!("unsizing {source} to {target}")),
+        }
+    }
+
+    fn unsize_ptr(
+        &mut self,
+        src: Value,
+        src_layout: TyAndLayout<'tcx>,
+        dst_layout: TyAndLayout<'tcx>,
+        old_info: Option<Value>,
+    ) -> R<(Value, Value)> {
+        match (src_layout.ty.kind(), dst_layout.ty.kind()) {
+            (ty::Ref(_, a, _), ty::Ref(_, b, _)) | (ty::Ref(_, a, _), ty::RawPtr(b, _)) | (ty::RawPtr(a, _), ty::RawPtr(b, _)) => {
+                let info = self.unsized_info(*a, *b, old_info)?;
+                Ok((src, info))
+            }
+            (ty::Adt(def_a, _), ty::Adt(def_b, _)) if def_a == def_b => {
+                if src_layout == dst_layout {
+                    let Some(old_info) = old_info else {
+                        return unsupported("unsize of identical layouts without metadata");
+                    };
+                    return Ok((src, old_info));
+                }
+                let mut result = None;
+                for index in 0..src_layout.fields.count() {
+                    let src_field = src_layout.field(&self.lcx, index);
+                    if src_field.is_1zst() {
+                        continue;
+                    }
+                    let dst_field = dst_layout.field(&self.lcx, index);
+                    result = Some(self.unsize_ptr(src, src_field, dst_field, old_info)?);
+                }
+                match result {
+                    Some(result) => Ok(result),
+                    None => unsupported("unsize of a struct without a pointer field"),
+                }
+            }
+            _ => unsupported(format!("unsize_ptr {} -> {}", src_layout.ty, dst_layout.ty)),
+        }
+    }
+
+    pub fn coerce_unsized_into(&mut self, src: CValue<'tcx>, dst: CPlace<'tcx>) -> R<()> {
+        let src_ty = src.layout.ty;
+        let dst_ty = dst.layout.ty;
+        match (src_ty.kind(), dst_ty.kind()) {
+            (ty::Pat(a, _), ty::Pat(b, _)) => {
+                let inner = src.transmute_layout(self.layout_of(*a));
+                let target = dst.transmute_type(self, *b);
+                self.coerce_unsized_into(inner, target)
+            }
+            (ty::Ref(..), ty::Ref(..)) | (ty::Ref(..), ty::RawPtr(..)) | (ty::RawPtr(..), ty::RawPtr(..)) => {
+                let Some(pointee) = src_ty.builtin_deref(true) else {
+                    return unsupported("unsize of non-pointer");
+                };
+                let (base, info) = if self.has_metadata(pointee) {
+                    let (old_base, old_info) = src.load_scalar_pair(self)?;
+                    self.unsize_ptr(old_base, src.layout, dst.layout, Some(old_info))?
+                } else {
+                    let base = src.load_scalar(self)?;
+                    self.unsize_ptr(base, src.layout, dst.layout, None)?
+                };
+                dst.write_cvalue(self, CValue::by_val_pair(base, info, dst.layout))
+            }
+            (ty::Adt(def_a, _), ty::Adt(def_b, _)) if def_a == def_b => {
+                for index in 0..def_a.variant(rustc_abi::FIRST_VARIANT).fields.len() {
+                    let field = FieldIdx::new(index);
+                    let src_field = src.value_field(self, field)?;
+                    let dst_field = dst.place_field(self, field)?;
+                    if dst_field.layout.is_zst() {
+                        continue;
+                    }
+                    if src_field.layout.ty == dst_field.layout.ty {
+                        dst_field.write_cvalue(self, src_field)?;
+                    } else {
+                        self.coerce_unsized_into(src_field, dst_field)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => unsupported(format!("unsize coercion {src_ty} -> {dst_ty}")),
+        }
+    }
+
+    pub fn caller_location(&mut self, source_info: SourceInfo) -> R<CValue<'tcx>> {
+        let mir = self.mir;
+        let tcx = self.tcx;
+        let incoming = self.caller_location.map(Ok);
+        mir.caller_location_span(source_info, incoming, tcx, |span| {
+            let location = tcx.span_as_caller_location(span);
+            crate::constant::lower_const_value(self, location, tcx.caller_location_ty())
+        })
+    }
+
+    pub fn panic_lang_item(&mut self, item: LangItem, args: &[Value], span: Span) -> R<()> {
+        let current = self.b.current_block().expect("panic inside a block");
+        self.b.set_cold(current);
+        let def_id = self.tcx.require_lang_item(item, span);
+        let instance = Instance::mono(self.tcx, def_id);
+        let func = self.mcx.get_func(instance)?;
+        let sig = self.mcx.module.func(func).sig.clone();
+        if sig.params.len() != args.len() {
+            return unsupported(format!("panic lang item {item:?} with {} parameters", sig.params.len()));
+        }
+        let mut converted = Vec::with_capacity(args.len());
+        for (arg, param) in args.iter().zip(&sig.params) {
+            converted.push(self.convert_int_or_bits(*arg, param.ty)?);
+        }
+        self.b.call(func, &converted, &sig.return_types());
+        self.b.trap();
+        Ok(())
+    }
+
+    pub fn panic_nounwind(&mut self, message: &str, span: Span) -> R<()> {
+        let alloc_id = self
+            .tcx
+            .allocate_bytes_dedup(message.as_bytes(), rustc_const_eval::interpret::CTFE_ALLOC_SALT);
+        let data = crate::constant::data_for_alloc(self.mcx, alloc_id, rustc_hir::Mutability::Not)?;
+        let pointer = self.b.data_addr(data, 0);
+        let len = self.b.iconst(Type::I64, message.len() as u128);
+        self.panic_lang_item(LangItem::PanicNounwind, &[pointer, len], span)
+    }
+
+    pub fn convert_int_or_bits(&mut self, value: Value, ty: Type) -> R<Value> {
+        let from = self.b.body.value_type(value);
+        if from.is_int() && ty.is_int() {
+            self.convert_int(value, ty, false)
+        } else {
+            self.convert(value, ty)
+        }
+    }
+
+    pub fn unwind_pad(&mut self, action: UnwindAction, span: Span) -> R<Option<Block>> {
+        if !self.mcx.unwind {
+            return Ok(None);
+        }
+        match action {
+            UnwindAction::Continue | UnwindAction::Unreachable => Ok(None),
+            UnwindAction::Cleanup(bb) => {
+                if let Some(pad) = self.pads.get(&bb) {
+                    return Ok(Some(*pad));
+                }
+                let saved = self.b.current_block();
+                let pad = self.b.create_block();
+                let exception = self.b.append_block_param(pad, Type::Ptr);
+                self.b.set_cold(pad);
+                self.b.switch_to_block(pad);
+                let var = self.exception_var();
+                self.b.def_var(var, exception);
+                let target = self.block(bb);
+                self.b.jump(target, &[]);
+                self.pads.insert(bb, pad);
+                if let Some(saved) = saved {
+                    self.b.switch_to_block(saved);
+                }
+                Ok(Some(pad))
+            }
+            UnwindAction::Terminate(reason) => {
+                let saved = self.b.current_block();
+                let pad = self.b.create_block();
+                self.b.append_block_param(pad, Type::Ptr);
+                self.b.set_cold(pad);
+                self.b.switch_to_block(pad);
+                self.panic_lang_item(reason.lang_item(), &[], span)?;
+                if let Some(saved) = saved {
+                    self.b.switch_to_block(saved);
+                }
+                Ok(Some(pad))
+            }
+        }
+    }
+
+    fn exception_var(&mut self) -> Variable {
+        if let Some(var) = self.exception {
+            return var;
+        }
+        let var = self.b.declare_var(Type::Ptr);
+        self.exception = Some(var);
+        var
+    }
+
+    fn lower_terminator(&mut self, data: &'tcx BasicBlockData<'tcx>) -> R<()> {
+        let terminator = data.terminator();
+        let source_info = terminator.source_info;
+        self.unwind_to = match &terminator.kind {
+            TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } => self.unwind_pad(*unwind, source_info.span)?,
+            _ => None,
+        };
+        let result = self.lower_terminator_kind(terminator, source_info);
+        self.unwind_to = None;
+        result
+    }
+
+    fn lower_terminator_kind(&mut self, terminator: &'tcx Terminator<'tcx>, source_info: SourceInfo) -> R<()> {
+        match &terminator.kind {
+            TerminatorKind::Goto { target, .. } => {
+                let block = self.block(*target);
+                self.b.jump(block, &[]);
+                Ok(())
+            }
+            TerminatorKind::Return => crate::abi::lower_return(self),
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                target,
+                unwind: _,
+            } => {
+                let target = self.block(*target);
+                if !self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
+                    self.b.jump(target, &[]);
+                    return Ok(());
+                }
+                let cond = self.lower_operand(cond)?.load_scalar(self)?;
+                let failure = self.b.create_block();
+                self.b.set_cold(failure);
+                if *expected {
+                    self.b.brif(cond, target, &[], failure, &[]);
+                } else {
+                    self.b.brif(cond, failure, &[], target, &[]);
+                }
+                self.b.switch_to_block(failure);
+                let span = source_info.span;
+                match &**msg {
+                    AssertKind::BoundsCheck { len, index } => {
+                        let len = self.lower_operand(len)?.load_scalar(self)?;
+                        let index = self.lower_operand(index)?.load_scalar(self)?;
+                        let location = self.caller_location(source_info)?.load_scalar(self)?;
+                        self.panic_lang_item(LangItem::PanicBoundsCheck, &[index, len, location], span)
+                    }
+                    AssertKind::MisalignedPointerDereference { required, found } => {
+                        let required = self.lower_operand(required)?.load_scalar(self)?;
+                        let found = self.lower_operand(found)?.load_scalar(self)?;
+                        let location = self.caller_location(source_info)?.load_scalar(self)?;
+                        self.panic_lang_item(LangItem::PanicMisalignedPointerDereference, &[required, found, location], span)
+                    }
+                    AssertKind::NullPointerDereference => {
+                        let location = self.caller_location(source_info)?.load_scalar(self)?;
+                        self.panic_lang_item(LangItem::PanicNullPointerDereference, &[location], span)
+                    }
+                    AssertKind::InvalidEnumConstruction(source) => {
+                        let source = self.lower_operand(source)?.load_scalar(self)?;
+                        let location = self.caller_location(source_info)?.load_scalar(self)?;
+                        self.panic_lang_item(LangItem::PanicInvalidEnumConstruction, &[source, location], span)
+                    }
+                    other => {
+                        let location = self.caller_location(source_info)?.load_scalar(self)?;
+                        self.panic_lang_item(other.panic_function(), &[location], span)
+                    }
+                }
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let discr_value = self.lower_operand(discr)?;
+                let is_bool = discr_value.layout.ty == self.tcx.types.bool;
+                let discr = discr_value.load_scalar(self)?;
+                let discr = if self.b.body.value_type(discr) == Type::Ptr {
+                    self.convert(discr, Type::I64)?
+                } else {
+                    discr
+                };
+                let ty = self.b.body.value_type(discr);
+                let otherwise = self.block(targets.otherwise());
+                let cases: Vec<(u128, BasicBlock)> = targets.iter().collect();
+                if cases.len() == 1 {
+                    let (value, bb) = cases[0];
+                    let block = self.block(bb);
+                    if value == 0 {
+                        self.b.brif(discr, otherwise, &[], block, &[]);
+                    } else if value == 1 && is_bool {
+                        self.b.brif(discr, block, &[], otherwise, &[]);
+                    } else {
+                        let constant = self.b.iconst(ty, value & ty.mask());
+                        let equal = self.b.icmp(IntCC::Eq, discr, constant);
+                        self.b.brif(equal, block, &[], otherwise, &[]);
+                    }
+                    return Ok(());
+                }
+                let cases: Vec<(u128, Block)> = cases.iter().map(|(value, bb)| (value & ty.mask(), self.block(*bb))).collect();
+                self.b.switch(discr, &cases, otherwise);
+                Ok(())
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                fn_span,
+                ..
+            } => {
+                let info = SourceInfo {
+                    span: *fn_span,
+                    ..source_info
+                };
+                let target = target.map(|bb| self.block(bb));
+                crate::abi::lower_call(self, info, func, args, *destination, target)
+            }
+            TerminatorKind::TailCall { func, args, fn_span } => {
+                let info = SourceInfo {
+                    span: *fn_span,
+                    ..source_info
+                };
+                let next = self.b.create_block();
+                crate::abi::lower_call(self, info, func, args, Place::return_place(), Some(next))?;
+                self.b.switch_to_block(next);
+                crate::abi::lower_return(self)
+            }
+            TerminatorKind::Drop { place, target, .. } => {
+                let place = self.lower_place(*place)?;
+                let target = self.block(*target);
+                crate::abi::lower_drop(self, source_info, place, target)
+            }
+            TerminatorKind::Unreachable => {
+                let current = self.b.current_block().expect("terminator inside a block");
+                self.b.set_cold(current);
+                self.b.unreachable();
+                Ok(())
+            }
+            TerminatorKind::UnwindResume => {
+                let current = self.b.current_block().expect("terminator inside a block");
+                self.b.set_cold(current);
+                if !self.mcx.unwind {
+                    self.b.trap();
+                    return Ok(());
+                }
+                let var = self.exception_var();
+                let exception = self.b.use_var(var);
+                let resume = self.mcx.lib_func("_Unwind_Resume", &[Type::Ptr], &[])?;
+                self.b.call(resume, &[exception], &[]);
+                self.b.trap();
+                Ok(())
+            }
+            TerminatorKind::UnwindTerminate(reason) => self.panic_lang_item(reason.lang_item(), &[], source_info.span),
+            TerminatorKind::InlineAsm { .. } => unsupported("inline assembly"),
+            other => unsupported(format!("terminator {other:?}")),
+        }
+    }
+
+    pub fn fn_abi_of_instance(&self, instance: Instance<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+        self.lcx.fn_abi_of_instance(instance, extra)
+    }
+
+    pub fn fn_abi_of_fn_ptr(&self, sig: ty::PolyFnSig<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+        self.lcx.fn_abi_of_fn_ptr(sig, extra)
+    }
+}

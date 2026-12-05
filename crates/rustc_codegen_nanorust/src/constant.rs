@@ -1,0 +1,261 @@
+use crate::lower::{FunctionCx, R, unsupported};
+use crate::module::{ModuleCx, TodoItem};
+use crate::place::CValue;
+use nanorust_ir::{Data, DataId, DataInit, Linkage, Reloc, SymbolRef, Type, Value, Visibility};
+use rustc_abi::BackendRepr;
+use rustc_hir::Mutability;
+use rustc_hir::def_id::DefId;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar, read_target_uint};
+use rustc_middle::mir::{ConstOperand, ConstValue};
+use rustc_middle::ty::layout::TyAndLayout;
+use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty};
+
+pub fn lower_constant<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, constant: &ConstOperand<'tcx>) -> R<CValue<'tcx>> {
+    let value = fx.monomorphize(constant.const_);
+    let ty = value.ty();
+    let Ok(evaluated) = value.eval(fx.tcx, ty::TypingEnv::fully_monomorphized(), constant.span) else {
+        return unsupported("constant that fails to evaluate");
+    };
+    lower_const_value(fx, evaluated, ty)
+}
+
+pub fn lower_const_value<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: ConstValue, ty: Ty<'tcx>) -> R<CValue<'tcx>> {
+    let layout = fx.layout_of(ty);
+    if layout.is_unsized() {
+        return unsupported(format!("unsized constant {ty}"));
+    }
+    if layout.is_zst() {
+        return Ok(CValue::zst(fx, layout));
+    }
+    match value {
+        ConstValue::ZeroSized => Ok(CValue::zst(fx, layout)),
+        ConstValue::Scalar(Scalar::Int(int)) => {
+            let bits = int.to_bits(int.size());
+            if let BackendRepr::Scalar(_) = layout.backend_repr {
+                return CValue::const_val(fx, layout, bits);
+            }
+            let Some(ty) = Type::int_of_bytes(int.size().bytes() as u32) else {
+                return unsupported("odd scalar constant size");
+            };
+            let constant = fx.b.iconst(ty, bits & ty.mask());
+            let slot = fx.stack_slot(layout.size.bytes(), layout.align.bytes())?;
+            fx.b.store(crate::place::align_flags(layout.align.bytes()), constant, slot, 0);
+            Ok(CValue::by_ref(slot, layout))
+        }
+        ConstValue::Scalar(Scalar::Ptr(pointer, _)) => {
+            let (provenance, offset) = pointer.prov_and_relative_offset();
+            let base = match fx.tcx.global_alloc(provenance.alloc_id()) {
+                GlobalAlloc::Memory(alloc) => {
+                    if alloc.inner().len() == 0 {
+                        fx.b.iconst(Type::Ptr, u128::from(alloc.inner().align.bytes()))
+                    } else {
+                        let data = data_for_alloc(fx.mcx, provenance.alloc_id(), alloc.inner().mutability)?;
+                        fx.b.data_addr(data, 0)
+                    }
+                }
+                GlobalAlloc::Function { instance, .. } => {
+                    let func = fx.mcx.get_func(instance)?;
+                    fx.b.func_addr(func)
+                }
+                GlobalAlloc::VTable(vtable_ty, dyn_ty) => {
+                    let trait_ref = dyn_ty
+                        .principal()
+                        .map(|principal| fx.tcx.instantiate_bound_regions_with_erased(principal));
+                    vtable_addr(fx, vtable_ty, trait_ref)?
+                }
+                GlobalAlloc::TypeId { .. } => return CValue::const_val(fx, layout, u128::from(offset.bytes())),
+                GlobalAlloc::Static(def_id) => {
+                    let data = data_for_static(fx.mcx, def_id)?;
+                    if fx.mcx.is_thread_local(def_id) {
+                        fx.b.tls_addr(data)
+                    } else {
+                        fx.b.data_addr(data, 0)
+                    }
+                }
+            };
+            let value = fx.ptr_offset(base, offset.bytes() as i64);
+            let BackendRepr::Scalar(scalar) = layout.backend_repr else {
+                return unsupported(format!("pointer constant of layout {ty}"));
+            };
+            let target = crate::module::scalar_type(fx.tcx, scalar)?;
+            let value = fx.convert(value, target)?;
+            Ok(CValue::by_val(value, layout))
+        }
+        ConstValue::Indirect { alloc_id, offset } => {
+            let base = pointer_for_alloc(fx, alloc_id)?;
+            let pointer = fx.ptr_offset(base, offset.bytes() as i64);
+            Ok(CValue::by_ref(pointer, layout))
+        }
+        ConstValue::Slice { alloc_id, meta } => {
+            let pointer = pointer_for_alloc(fx, alloc_id)?;
+            let len = fx.b.iconst(Type::I64, u128::from(meta));
+            Ok(CValue::by_val_pair(pointer, len, layout))
+        }
+    }
+}
+
+fn pointer_for_alloc(fx: &mut FunctionCx<'_, '_>, alloc_id: AllocId) -> R<Value> {
+    let GlobalAlloc::Memory(alloc) = fx.tcx.global_alloc(alloc_id) else {
+        return unsupported("constant pointing at a non-memory allocation");
+    };
+    let data = data_for_alloc(fx.mcx, alloc_id, alloc.inner().mutability)?;
+    Ok(fx.b.data_addr(data, 0))
+}
+
+pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mutability) -> R<DataId> {
+    if let Some(id) = mcx.allocs.get(&alloc_id) {
+        return Ok(*id);
+    }
+    let name = format!("__nanorust_alloc.{}", mcx.allocs.len());
+    let id = mcx.declare_data(Data {
+        name,
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 1,
+        mutable: mutability.is_mut(),
+        tls: false,
+        init: Some(DataInit::Zeros(0)),
+    })?;
+    mcx.allocs.insert(alloc_id, id);
+    mcx.todo.push(TodoItem::Alloc(alloc_id));
+    Ok(id)
+}
+
+pub fn vtable_addr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, ty: Ty<'tcx>, trait_ref: Option<ExistentialTraitRef<'tcx>>) -> R<Value> {
+    let alloc_id = fx.tcx.vtable_allocation((ty, trait_ref));
+    let data = data_for_alloc(fx.mcx, alloc_id, Mutability::Not)?;
+    Ok(fx.b.data_addr(data, 0))
+}
+
+pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
+    if let Some((id, _)) = mcx.statics.get(&def_id) {
+        return Ok(*id);
+    }
+    let tcx = mcx.tcx;
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if attrs.import_linkage.is_some() {
+        return unsupported("static with #[linkage] import");
+    }
+    let name = mcx.symbol_name(Instance::mono(tcx, def_id));
+    let id = mcx.declare_data(Data {
+        name,
+        linkage: Linkage::Import,
+        visibility: Visibility::Default,
+        align: 1,
+        mutable: true,
+        tls: attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL),
+        init: None,
+    })?;
+    mcx.statics.insert(def_id, (id, false));
+    Ok(id)
+}
+
+pub fn define_static(mcx: &mut ModuleCx<'_>, def_id: DefId, linkage: Linkage, visibility: Visibility) -> R<()> {
+    let tcx = mcx.tcx;
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if attrs.link_section.is_some() {
+        return unsupported("static with #[link_section]");
+    }
+    let id = data_for_static(mcx, def_id)?;
+    let data = &mut mcx.module.datas[id.index()];
+    data.linkage = linkage;
+    data.visibility = if linkage == Linkage::Local {
+        Visibility::Default
+    } else {
+        visibility
+    };
+    data.init = Some(DataInit::Zeros(0));
+    mcx.statics.insert(def_id, (id, true));
+    mcx.todo.push(TodoItem::Static(def_id));
+    Ok(())
+}
+
+pub fn thread_local_ref<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, def_id: DefId, layout: TyAndLayout<'tcx>) -> R<CValue<'tcx>> {
+    let pointer = if !def_id.is_local() && fx.tcx.needs_thread_local_shim(def_id) {
+        let instance = Instance {
+            def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def_id)),
+            args: ty::GenericArgs::empty(),
+        };
+        let func = fx.mcx.get_func(instance)?;
+        fx.b.call(func, &[], &[Type::Ptr])[0]
+    } else {
+        let data = data_for_static(fx.mcx, def_id)?;
+        fx.b.tls_addr(data)
+    };
+    Ok(CValue::by_val(pointer, layout))
+}
+
+pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
+    let tcx = mcx.tcx;
+    while let Some(item) = mcx.todo.pop() {
+        if !mcx.done.insert(item) {
+            continue;
+        }
+        let (id, alloc) = match item {
+            TodoItem::Alloc(alloc_id) => {
+                let GlobalAlloc::Memory(alloc) = tcx.global_alloc(alloc_id) else {
+                    return unsupported("allocation that is not memory");
+                };
+                (mcx.allocs[&alloc_id], alloc)
+            }
+            TodoItem::Static(def_id) => {
+                let Ok(alloc) = tcx.eval_static_initializer(def_id) else {
+                    return unsupported("static whose initializer fails to evaluate");
+                };
+                let id = data_for_static(mcx, def_id)?;
+                let freeze = tcx
+                    .type_of(def_id)
+                    .skip_binder()
+                    .is_freeze(tcx, ty::TypingEnv::fully_monomorphized());
+                let mutable = tcx.is_mutable_static(def_id) || !freeze || alloc.inner().mutability == Mutability::Mut;
+                mcx.module.datas[id.index()].mutable = mutable;
+                (id, alloc)
+            }
+        };
+        let alloc = alloc.inner();
+        let mut bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len()).to_vec();
+        let pointer_bytes = tcx.data_layout.pointer_size().bytes() as usize;
+        let mut relocs = Vec::new();
+        for &(offset, provenance) in alloc.provenance().ptrs().iter() {
+            let at = offset.bytes() as usize;
+            let Ok(addend) = read_target_uint(tcx.data_layout.endian, &bytes[at..at + pointer_bytes]) else {
+                return unsupported("unreadable pointer in a constant");
+            };
+            let target = match tcx.global_alloc(provenance.alloc_id()) {
+                GlobalAlloc::Function { instance, .. } => SymbolRef::Func(mcx.get_func(instance)?),
+                GlobalAlloc::Memory(target) => SymbolRef::Data(data_for_alloc(mcx, provenance.alloc_id(), target.inner().mutability)?),
+                GlobalAlloc::VTable(vtable_ty, dyn_ty) => {
+                    let trait_ref = dyn_ty
+                        .principal()
+                        .map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
+                    let vtable = tcx.vtable_allocation((vtable_ty, trait_ref));
+                    SymbolRef::Data(data_for_alloc(mcx, vtable, Mutability::Not)?)
+                }
+                GlobalAlloc::TypeId { .. } => continue,
+                GlobalAlloc::Static(def_id) => {
+                    if mcx.is_thread_local(def_id) {
+                        return unsupported("constant pointing at a thread-local static");
+                    }
+                    SymbolRef::Data(data_for_static(mcx, def_id)?)
+                }
+            };
+            bytes[at..at + pointer_bytes].fill(0);
+            relocs.push(Reloc {
+                offset: at as u32,
+                target,
+                addend: addend as i64,
+            });
+        }
+        relocs.sort_by_key(|reloc| reloc.offset);
+        let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
+        let data = &mut mcx.module.datas[id.index()];
+        data.align = align;
+        data.init = Some(if relocs.is_empty() && bytes.iter().all(|byte| *byte == 0) {
+            DataInit::Zeros(bytes.len() as u64)
+        } else {
+            DataInit::Bytes { bytes, relocs }
+        });
+    }
+    Ok(())
+}

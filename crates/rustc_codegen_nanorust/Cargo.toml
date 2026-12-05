@@ -1,0 +1,15 @@
+[package]
+name = "rustc_codegen_nanorust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+nanorust-ir = { path = "../ir" }
+nanorust-backend = { path = "../backend" }
+
+[package.metadata.rust-analyzer]
+rustc_private = true
