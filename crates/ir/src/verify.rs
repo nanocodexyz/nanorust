@@ -60,6 +60,7 @@ pub enum VerifyReason {
     InvokeNormalShared { block: Block },
     InvokeResultMisused { value: Value },
     BlockCallOutOfRange { call: BlockCall },
+    CatchTarget { block: Block },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -326,6 +327,10 @@ impl<'a> Checker<'a> {
                 }
                 if target == entry {
                     return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
+                }
+                let is_cleanup_edge = matches!(body.insts[inst.index()], InstData::Invoke { cleanup, .. } if cleanup == call);
+                if body.blocks[target.index()].catch && !is_cleanup_edge {
+                    return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: target });
                 }
                 if !self.preds[target.index()].contains(block) || matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
                     self.preds[target.index()].push(*block);

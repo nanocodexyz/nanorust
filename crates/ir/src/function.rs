@@ -21,6 +21,7 @@ pub struct BlockData {
     pub params: Vec<Value>,
     pub insts: Vec<Inst>,
     pub cold: bool,
+    pub catch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

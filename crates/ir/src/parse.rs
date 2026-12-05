@@ -789,6 +789,10 @@ impl Parser {
                     self.at += 1;
                     state.body.blocks[block.index()].cold = true;
                 }
+                if self.is_keyword("catch") {
+                    self.at += 1;
+                    state.body.blocks[block.index()].catch = true;
+                }
                 self.punct(':')?;
                 current = Some(block);
                 continue;

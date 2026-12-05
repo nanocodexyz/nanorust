@@ -129,6 +129,9 @@ pub fn print_function(module: &Module, func: FuncId) -> String {
         if data.cold {
             out.push_str(" cold");
         }
+        if data.catch {
+            out.push_str(" catch");
+        }
         out.push_str(":\n");
         for inst in &data.insts {
             out.push_str("    ");

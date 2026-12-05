@@ -58,6 +58,10 @@ impl FunctionBuilder {
         self.body.blocks[block.index()].cold = true;
     }
 
+    pub fn set_catch(&mut self, block: Block) {
+        self.body.blocks[block.index()].catch = true;
+    }
+
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
         assert!(
             self.variable_params[block.index()] == 0,
