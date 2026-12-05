@@ -68,7 +68,7 @@ struct Summary {
     script_ms: u128,
 }
 
-fn summarize(log: &Path) -> Option<String> {
+pub fn summarize(log: &Path) -> Option<String> {
     let text = fs::read_to_string(log).ok()?;
     let mut summary = Summary::default();
     for line in text.lines() {
@@ -133,39 +133,17 @@ fn summarize(log: &Path) -> Option<String> {
     Some(line)
 }
 
-pub fn cargo(args: &[String]) -> i32 {
-    let mut cargo_args = Vec::with_capacity(args.len());
-    let mut llvm = false;
-    let mut no_store = false;
-    let mut passthrough = false;
-    for arg in args {
-        if !passthrough && arg == "--llvm" {
-            llvm = true;
-        } else if !passthrough && arg == "--no-store" {
-            no_store = true;
-        } else {
-            if arg == "--" {
-                passthrough = true;
-            }
-            cargo_args.push(arg.clone());
-        }
-    }
-    let environment = match locate_toolchain(&chosen_toolchain()) {
-        Ok(environment) => environment,
-        Err(error) => {
-            eprintln!("nanorust: {error}\nnanorust: run 'nanorust doctor'");
-            return 1;
-        }
-    };
+pub struct Prepared {
+    pub command: Command,
+    pub log: PathBuf,
+    pub cargo: PathBuf,
+}
+
+pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Result<Prepared, String> {
+    let environment = locate_toolchain(&chosen_toolchain())?;
     let cargo = environment.sysroot.join("bin").join("cargo");
     let rustc = environment.sysroot.join("bin").join("rustc");
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            eprintln!("nanorust: cannot find own executable: {error}");
-            return 1;
-        }
-    };
+    let exe = std::env::current_exe().map_err(|error| format!("cannot find own executable: {error}"))?;
     if let Ok(wrapper) = std::env::var("RUSTC_WRAPPER")
         && !wrapper.is_empty()
         && Path::new(&wrapper) != exe
@@ -182,11 +160,15 @@ pub fn cargo(args: &[String]) -> i32 {
     let ws = workspace_of(&cargo, &cwd, manifest_path);
     let logs = config.home.join("logs");
     let _ = fs::create_dir_all(&logs);
-    let log = logs.join(format!("build-{}.log", std::process::id()));
+    let log = logs.join(format!(
+        "build-{}-{}.log",
+        std::process::id(),
+        if llvm { "llvm" } else { "nanorust" }
+    ));
     let _ = fs::remove_file(&log);
     let mut command = Command::new(&cargo);
     command
-        .args(&cargo_args)
+        .args(cargo_args)
         .env("RUSTUP_TOOLCHAIN", &environment.toolchain)
         .env("RUSTC", &rustc)
         .env("RUSTC_WRAPPER", &exe)
@@ -205,19 +187,46 @@ pub fn cargo(args: &[String]) -> i32 {
     if config.backend.is_none() && !llvm && config.debug {
         eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
     }
+    Ok(Prepared { command, log, cargo })
+}
+
+pub fn cargo(args: &[String]) -> i32 {
+    let mut cargo_args = Vec::with_capacity(args.len());
+    let mut llvm = false;
+    let mut no_store = false;
+    let mut passthrough = false;
+    for arg in args {
+        if !passthrough && arg == "--llvm" {
+            llvm = true;
+        } else if !passthrough && arg == "--no-store" {
+            no_store = true;
+        } else {
+            if arg == "--" {
+                passthrough = true;
+            }
+            cargo_args.push(arg.clone());
+        }
+    }
+    let mut prepared = match cargo_command(&cargo_args, llvm, no_store) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            eprintln!("nanorust: {error}\nnanorust: run 'nanorust doctor'");
+            return 1;
+        }
+    };
     let clock = Instant::now();
-    let status = match command.status() {
+    let status = match prepared.command.status() {
         Ok(status) => status,
         Err(error) => {
-            eprintln!("nanorust: cannot run {}: {error}", cargo.display());
+            eprintln!("nanorust: cannot run {}: {error}", prepared.cargo.display());
             return 1;
         }
     };
     if std::env::var("NANORUST_QUIET").is_err()
-        && let Some(line) = summarize(&log)
+        && let Some(line) = summarize(&prepared.log)
     {
         eprintln!("{line}; wall {:.2}s", clock.elapsed().as_secs_f64());
     }
-    let _ = fs::remove_file(&log);
+    let _ = fs::remove_file(&prepared.log);
     status.code().unwrap_or(1)
 }

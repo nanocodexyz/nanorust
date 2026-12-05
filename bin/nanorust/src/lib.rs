@@ -1,3 +1,4 @@
+pub mod compare;
 pub mod depinfo;
 pub mod derive;
 pub mod invocation;

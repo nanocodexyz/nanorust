@@ -6,6 +6,7 @@ mod setup;
 mod store;
 mod storecmd;
 mod toolchain;
+mod verify;
 mod wrapper;
 
 const USAGE: &str = "usage: nanorust <command> [args]
@@ -15,6 +16,8 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --no-store         neither restore from nor add to the store
   setup [--source DIR]   build the backend and install it into ~/.nanorust
   doctor                 check the toolchain, backend and store
+  verify [--timeout S] test|run [args...]
+                         build and run with LLVM and with nanorust, compare results
   store stats            what the store holds and how builds used it
   store gc [--max-size SIZE]
                          evict the least recently used results (default 20G)
@@ -72,6 +75,7 @@ fn run(args: &[String]) -> i32 {
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
+        Some("verify") => verify::run(&args[1..]),
         Some(_) => driver::cargo(args),
     }
 }
