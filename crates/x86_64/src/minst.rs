@@ -2,6 +2,8 @@ use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, FloatPredicate, Label, Logic
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
 
+pub const LANDING_PAD_NONE: u32 = u32::MAX;
+
 pub fn gpr_preg(gpr: Gpr) -> PReg {
     PReg::new(RegClass::Int, gpr.number())
 }
@@ -226,6 +228,7 @@ pub enum MInst {
         uses: PRegSet,
         defs: PRegSet,
         clobbers: PRegSet,
+        landing_pad: u32,
     },
     Ret {
         uses: PRegSet,
@@ -466,6 +469,7 @@ impl MachInst for MInst {
     fn branch_targets(&self, targets: &mut Vec<u32>) {
         match self {
             MInst::Jmp { target } => targets.push(*target),
+            MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => targets.push(*landing_pad),
             MInst::Jcc { taken, not_taken, .. } => {
                 targets.push(*taken);
                 targets.push(*not_taken);

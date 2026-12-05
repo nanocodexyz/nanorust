@@ -3,6 +3,7 @@ use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem};
 use crate::minst::{Amode, CallTarget, Extend, MInst};
 use crate::regs::{Gpr, Precision, Width, Xmm};
 use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
+use nanorust_object::unwind::{Cfi, X86_64_RBP};
 
 pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 8;
@@ -91,6 +92,7 @@ fn preg_xmm(preg: PReg) -> Xmm {
 pub struct Emitter<'a> {
     pub encoder: &'a mut Encoder,
     pub frame: &'a Frame,
+    pub calls: &'a mut Vec<(u32, u32, u32)>,
 }
 
 impl Emitter<'_> {
@@ -113,16 +115,33 @@ impl Emitter<'_> {
         self.encoder.emit(&inst);
     }
 
-    pub fn prologue(&mut self) {
+    pub fn prologue(&mut self, cfi: &mut Vec<(u32, Cfi)>) {
         self.put(Inst::Push { src: Gpr::Rbp });
+        cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(16)));
+        cfi.push((
+            self.encoder.offset(),
+            Cfi::Offset {
+                register: X86_64_RBP,
+                cfa_offset: -16,
+            },
+        ));
         self.put(Inst::MovRR {
             width: Width::W64,
             dst: Gpr::Rbp,
             src: Gpr::Rsp,
         });
+        cfi.push((self.encoder.offset(), Cfi::DefCfaRegister(X86_64_RBP)));
         for index in 0..self.frame.saved.len() {
             let src = self.frame.saved[index];
             self.put(Inst::Push { src });
+            let cfa_offset = -16 - 8 * (index as i64 + 1);
+            cfi.push((
+                self.encoder.offset(),
+                Cfi::Offset {
+                    register: dwarf_register(src),
+                    cfa_offset,
+                },
+            ));
         }
         if self.frame.frame_bytes > 0 {
             self.put(Inst::AluRI {
@@ -429,10 +448,15 @@ impl Emitter<'_> {
                     }
                 }
             }
-            MInst::Call { target, .. } => match target {
-                CallTarget::Symbol(symbol) => self.put(Inst::Call { target: symbol }),
-                CallTarget::Reg(reg) => self.put(Inst::CallR { target: gpr(reg) }),
-            },
+            MInst::Call { target, landing_pad, .. } => {
+                let start = self.encoder.offset();
+                match target {
+                    CallTarget::Symbol(symbol) => self.put(Inst::Call { target: symbol }),
+                    CallTarget::Reg(reg) => self.put(Inst::CallR { target: gpr(reg) }),
+                }
+                let end = self.encoder.offset();
+                self.calls.push((start, end, landing_pad));
+            }
             MInst::Ret { .. } => self.epilogue(),
             MInst::Trap => self.put(Inst::Ud2),
             _ => self.float_inst(inst),
@@ -588,10 +612,22 @@ impl Emitter<'_> {
     }
 }
 
-pub fn emit_function(func: &MachFunction<MInst>, allocation: &Allocation, frame: &Frame, encoder: &mut Encoder) {
+pub fn dwarf_register(gpr: Gpr) -> u16 {
+    const NUMBERS: [u16; 16] = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+    NUMBERS[gpr.number() as usize]
+}
+
+pub fn emit_function(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    frame: &Frame,
+    encoder: &mut Encoder,
+    cfi: &mut Vec<(u32, Cfi)>,
+    calls: &mut Vec<(u32, u32, u32)>,
+) {
     encoder.labels_reserve(func.blocks.len() as u32);
-    let mut emitter = Emitter { encoder, frame };
-    emitter.prologue();
+    let mut emitter = Emitter { encoder, frame, calls };
+    emitter.prologue(cfi);
     let mut edits = allocation.edits.iter().peekable();
     for (block_index, block) in func.blocks.iter().enumerate() {
         emitter.encoder.bind(Label(block_index as u32));

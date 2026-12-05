@@ -234,6 +234,9 @@ pub struct Lower<'a> {
     block_ids: Vec<u32>,
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, Vec<Value>)>,
+    pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
+    cleanup_targets: Vec<bool>,
+    pub has_landing_pads: bool,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     current_block: u32,
     next_inst: Option<Inst>,
@@ -261,6 +264,9 @@ impl<'a> Lower<'a> {
             block_ids: vec![BLOCK_NONE; body.blocks.len()],
             block_positions: Vec::new(),
             pending_edges: Vec::new(),
+            pending_pads: Vec::new(),
+            cleanup_targets: vec![false; body.blocks.len()],
+            has_landing_pads: false,
             incoming_call: vec![None; body.blocks.len()],
             current_block: BLOCK_NONE,
             next_inst: None,
@@ -287,6 +293,10 @@ impl<'a> Lower<'a> {
                     let target = body.block_call(call).block;
                     lower.incoming[target.index()] += 1;
                     lower.incoming_call[target.index()] = Some(call);
+                }
+                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                    let target = body.block_call(cleanup).block;
+                    lower.cleanup_targets[target.index()] = true;
                 }
             }
         }
@@ -582,6 +592,10 @@ impl<'a> Lower<'a> {
         let layout = self.body.layout.clone();
         for (index, block) in layout.iter().enumerate() {
             self.lower_block(index as u32, *block)?;
+            let pads = std::mem::take(&mut self.pending_pads);
+            for (pad, cleanup) in pads {
+                self.lower_landing_pad(pad, cleanup)?;
+            }
             let pending = std::mem::take(&mut self.pending_edges);
             for (id, target, args) in pending {
                 self.begin(id, &[]);
@@ -597,6 +611,7 @@ impl<'a> Lower<'a> {
         }
         self.patch_blocks();
         Ok(LoweredFunction {
+            has_landing_pads: self.has_landing_pads,
             func: self.func,
             symbols: self.symbols,
             slots: self.slots,
@@ -615,6 +630,9 @@ impl<'a> Lower<'a> {
                 MInst::Jcc { taken, not_taken, .. } => {
                     *taken = positions[*taken as usize];
                     *not_taken = positions[*not_taken as usize];
+                }
+                MInst::Call { landing_pad, .. } if *landing_pad != crate::minst::LANDING_PAD_NONE => {
+                    *landing_pad = positions[*landing_pad as usize];
                 }
                 _ => {}
             }
@@ -641,6 +659,7 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.lower_entry_params(block)?;
         } else if !self.uses_machine_params(block)
+            && !self.cleanup_targets[block.index()]
             && let Some(call) = self.incoming_call[block.index()]
         {
             self.copy_params_in(call)?;
@@ -760,6 +779,46 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub fn defer_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) {
+        self.has_landing_pads = true;
+        self.pending_pads.push((pad, cleanup));
+    }
+
+    fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
+        self.begin(pad, &[]);
+        let exception = self.int();
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: Reg::Virtual(exception),
+            src: gpr_reg(Gpr::Rax),
+        });
+        let data = self.body.block_call(cleanup);
+        let target = self.block_ids[data.block.index()];
+        let params = self.body.block_params(data.block).to_vec();
+        let args = self.body.list(data.args).to_vec();
+        assert!(params.len() == args.len() + 1, "the cleanup block takes the exception first");
+        if self.uses_machine_params(data.block) {
+            let mut arg_regs: Vec<VReg> = vec![exception];
+            for arg in &args {
+                let vals = self.get(*arg)?;
+                vals.push_into(&mut arg_regs);
+            }
+            self.func.edge(target, &arg_regs);
+        } else {
+            let first = self.result_vals(params[0]).one();
+            self.copy(RegClass::Int, first, exception);
+            for (param, arg) in params[1..].iter().zip(args.iter()) {
+                let dst = self.result_vals(*param);
+                let src = self.get(*arg)?;
+                self.copy_vals(dst, src);
+            }
+            self.func.edge(target, &[]);
+        }
+        self.push(MInst::Jmp { target });
+        self.end();
+        Ok(())
+    }
+
     pub fn next_inst(&self) -> Option<Inst> {
         self.next_inst
     }
@@ -843,6 +902,7 @@ impl<'a> Lower<'a> {
 }
 
 pub struct LoweredFunction {
+    pub has_landing_pads: bool,
     pub func: MachFunction<MInst>,
     pub symbols: Vec<RelocTarget>,
     pub slots: Vec<(u32, u32)>,

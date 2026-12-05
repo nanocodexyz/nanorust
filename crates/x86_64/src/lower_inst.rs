@@ -2,7 +2,7 @@ use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
     ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width, precision, unsupported,
 };
-use crate::minst::{Amode, Extend, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
+use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
@@ -48,7 +48,7 @@ impl Lower<'_> {
             InstData::TlsAddr { .. } => unsupported("thread-local address"),
             InstData::Call { callee, args } => {
                 let args = self.body.list(args).to_vec();
-                self.lower_call(inst, callee, &args)
+                self.lower_call(inst, callee, &args, LANDING_PAD_NONE)
             }
             InstData::Memcpy { args } => self.lower_memcpy(args),
             InstData::Memmove { args } => self.lower_memmove(args),
@@ -84,7 +84,22 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
-            InstData::Invoke { .. } => unsupported("invoke with a cleanup edge"),
+            InstData::Invoke {
+                callee,
+                args,
+                normal,
+                cleanup,
+            } => {
+                let args = self.body.list(args).to_vec();
+                let pad = self.new_block_id();
+                self.lower_call(inst, callee, &args, pad)?;
+                let target = self.block_target(normal, false)?;
+                self.func.edge(pad, &[]);
+                self.defer_landing_pad(pad, cleanup);
+                self.push(MInst::Jmp { target });
+                self.end();
+                Ok(())
+            }
         }
     }
 
@@ -243,7 +258,7 @@ impl Lower<'_> {
         dst
     }
 
-    fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<()> {
+    fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value], landing_pad: u32) -> Lowered<()> {
         let sig = self.callee_signature(callee);
         let layout = classify_params(&sig.params)?;
         let returns = classify_returns(&sig.returns)?;
@@ -328,6 +343,7 @@ impl Lower<'_> {
             target,
             uses,
             defs,
+            landing_pad,
             clobbers: caller_saved(),
         });
         for (index, loc) in returns.iter().enumerate() {

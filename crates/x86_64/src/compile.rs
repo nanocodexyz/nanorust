@@ -1,10 +1,13 @@
 use crate::emit::{Frame, emit_function};
 use crate::encode::{Encoder, RelocKind};
+use crate::inst::Label;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::minst::LANDING_PAD_NONE;
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
 use nanorust_codegen::{Allocation, Allocator, MachineEnv, RegClass};
 use nanorust_ir::{FuncId, Module};
+use nanorust_object::unwind::{Action, CallSite, Cfi};
 
 pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
     Gpr::Rax,
@@ -37,7 +40,12 @@ pub struct CodeReloc {
 pub struct CompiledCode {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
+    pub cfi: Vec<(u32, Cfi)>,
+    pub call_sites: Vec<CallSite>,
+    pub personality: Option<RelocTarget>,
 }
+
+pub const PERSONALITY: &str = "rust_eh_personality";
 
 pub fn machine_env() -> MachineEnv {
     let ints = ALLOCATABLE_GPRS.iter().map(|gpr| gpr_preg(*gpr)).collect();
@@ -54,6 +62,7 @@ pub struct Compiler {
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
+    calls: Vec<(u32, u32, u32)>,
 }
 
 impl Default for Compiler {
@@ -69,6 +78,7 @@ impl Compiler {
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
+            calls: Vec::new(),
         }
     }
 
@@ -88,9 +98,40 @@ impl Compiler {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         };
         self.encoder.clear();
-        emit_function(&lowered.func, &self.allocation, &frame, &mut self.encoder);
+        let mut cfi = Vec::with_capacity(3 + frame.saved.len());
+        self.calls.clear();
+        emit_function(
+            &lowered.func,
+            &self.allocation,
+            &frame,
+            &mut self.encoder,
+            &mut cfi,
+            &mut self.calls,
+        );
         if self.encoder.finish().is_err() {
             return unsupported("function code larger than CODE_BYTES_MAX");
+        }
+        for entry in &mut cfi {
+            entry.0 = self.encoder.final_offset(entry.0);
+        }
+        let mut call_sites = Vec::new();
+        if lowered.has_landing_pads {
+            call_sites.reserve(self.calls.len());
+            for &(start, end, pad) in &self.calls {
+                let start = self.encoder.final_offset(start);
+                let end = self.encoder.final_offset(end);
+                let landing_pad = if pad == LANDING_PAD_NONE {
+                    None
+                } else {
+                    Some(self.encoder.label_offset(Label(pad)))
+                };
+                call_sites.push(CallSite {
+                    start,
+                    length: end - start,
+                    landing_pad,
+                    action: Action::Cleanup,
+                });
+            }
         }
         let relocs = self
             .encoder
@@ -106,6 +147,13 @@ impl Compiler {
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
             relocs,
+            cfi,
+            call_sites,
+            personality: if lowered.has_landing_pads {
+                Some(RelocTarget::Extern(PERSONALITY))
+            } else {
+                None
+            },
         })
     }
 }
