@@ -1147,7 +1147,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 Ok(())
             }
             TerminatorKind::UnwindTerminate(reason) => self.panic_lang_item(reason.lang_item(), &[], source_info.span),
-            TerminatorKind::InlineAsm { .. } => unsupported("inline assembly"),
+            TerminatorKind::InlineAsm {
+                template,
+                operands,
+                options,
+                targets,
+                ..
+            } => crate::asm::lower_inline_asm(self, template, operands, *options, targets),
             other => unsupported(format!("terminator {other:?}")),
         }
     }
