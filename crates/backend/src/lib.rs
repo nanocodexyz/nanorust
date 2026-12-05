@@ -1,4 +1,5 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
+use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionKind, SymbolId, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,6 +33,9 @@ pub struct CompiledFunction {
     pub code: Vec<u8>,
     pub align: u64,
     pub relocs: Vec<CodeReloc>,
+    pub cfi: Vec<(u32, Cfi)>,
+    pub call_sites: Vec<CallSite>,
+    pub personality: Option<CodeTarget>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -98,10 +102,17 @@ impl CodeGenerator for X86Generator {
                 addend: reloc.addend,
             })
             .collect();
+        let personality = compiled.personality.map(|target| match target {
+            nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
+            nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
+        });
         Ok(CompiledFunction {
             code: compiled.code,
             align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
             relocs,
+            cfi: compiled.cfi,
+            call_sites: compiled.call_sites,
+            personality,
         })
     }
 }
@@ -230,8 +241,8 @@ pub fn write_object(module: &Module, target: Target, compiled: &[Option<Compiled
     };
     let mut externs: BTreeMap<String, SymbolId> = BTreeMap::new();
     for code in compiled.iter().flatten() {
-        for reloc in &code.relocs {
-            let CodeTarget::Extern(name) = &reloc.target else {
+        for target in code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()) {
+            let CodeTarget::Extern(name) = target else {
                 continue;
             };
             if externs.contains_key(name) {
@@ -262,6 +273,41 @@ pub fn write_object(module: &Module, target: Target, compiled: &[Option<Compiled
             };
             object.add_relocation(section, relocation);
         }
+    }
+    for (index, code) in compiled.iter().enumerate() {
+        let Some(code) = code else {
+            continue;
+        };
+        if code.cfi.is_empty() {
+            continue;
+        }
+        let personality = code.personality.as_ref().map(|target| match target {
+            CodeTarget::Symbol(target) => symbol_of(*target),
+            CodeTarget::Extern(name) => externs[name],
+        });
+        let lsda = if code.call_sites.is_empty() {
+            None
+        } else {
+            let bytes = nanorust_object::unwind::lsda(&code.call_sites);
+            let name = &module.funcs[index].name;
+            let section = object.add_section(&format!(".gcc_except_table.{name}"), SectionKind::ReadOnly, 4);
+            let offset = object.append(section, &bytes, 4);
+            Some(object.define(
+                &format!("__nanorust_lsda.{index}"),
+                Binding::Local,
+                SymbolKind::Data,
+                section,
+                offset,
+                bytes.len() as u64,
+            ))
+        };
+        object.add_frame(Frame {
+            function: func_symbols[index],
+            size_bytes: code.code.len() as u64,
+            cfi: code.cfi.clone(),
+            personality,
+            lsda,
+        });
     }
     for (index, data) in module.datas.iter().enumerate() {
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
