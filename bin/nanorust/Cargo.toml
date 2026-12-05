@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+nanorust-sim-core = { path = "../../crates/sim-core" }
+
 [lib]
 path = "src/lib.rs"
 

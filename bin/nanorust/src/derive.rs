@@ -141,6 +141,12 @@ pub fn pre_key(invocation: &Invocation, roots: &Roots, cwd: &str, identity: &Ide
             if !token.contains('/') {
                 continue;
             }
+            let bytes = token.as_bytes();
+            let token = if bytes.len() > 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphabetic() && bytes[2] == b'/' {
+                &token[2..]
+            } else {
+                token
+            };
             let real = absolute(cwd, token);
             match facts.kind(&real) {
                 Kind::Directory => return Err(format!("linker argument names directory {real}")),

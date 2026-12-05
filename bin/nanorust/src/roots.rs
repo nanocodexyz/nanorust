@@ -125,7 +125,7 @@ impl Roots {
         let mut copied = 0usize;
         while index < bytes.len() {
             if bytes[index] == b'/'
-                && (index == 0 || !path_byte(bytes[index - 1]))
+                && (index == 0 || !path_byte(bytes[index - 1]) || option_prefix(bytes, index))
                 && let Some((root, path)) = self.entries.iter().find(|(_, path)| at_root(bytes, index, path))
             {
                 out.push_str(&text[copied..index]);
@@ -170,5 +170,12 @@ fn at_root(bytes: &[u8], index: usize, path: &str) -> bool {
     if !bytes[index..].starts_with(path.as_bytes()) {
         return false;
     }
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::RootPrefixOfLongerDir) {
+        return true;
+    }
     end == bytes.len() || !path_byte(bytes[end]) || bytes[end] == b'/'
+}
+
+fn option_prefix(bytes: &[u8], index: usize) -> bool {
+    index >= 2 && bytes[index - 2] == b'-' && bytes[index - 1].is_ascii_alphabetic() && (index == 2 || !path_byte(bytes[index - 3]))
 }

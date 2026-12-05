@@ -27,6 +27,9 @@ pub enum Canary {
     OptInline,
     OptCond,
     OptLicm,
+    StoreKeyIgnoresInput,
+    RootPrefixOfLongerDir,
+    ManifestDropsEnv,
 }
 
 impl Check {
@@ -74,6 +77,9 @@ impl Canary {
         Canary::OptInline,
         Canary::OptCond,
         Canary::OptLicm,
+        Canary::StoreKeyIgnoresInput,
+        Canary::RootPrefixOfLongerDir,
+        Canary::ManifestDropsEnv,
     ];
 
     pub fn name(self) -> &'static str {
@@ -90,6 +96,9 @@ impl Canary {
             Canary::OptInline => "opt-inline",
             Canary::OptCond => "opt-cond",
             Canary::OptLicm => "opt-licm",
+            Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
+            Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
+            Canary::ManifestDropsEnv => "manifest-drops-env",
         }
     }
 
@@ -106,6 +115,7 @@ impl Canary {
             | Canary::OptInline
             | Canary::OptCond
             | Canary::OptLicm => Check::Opt,
+            Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
         }
     }
 

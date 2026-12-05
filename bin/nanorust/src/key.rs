@@ -33,9 +33,12 @@ pub fn pre_key(input: &PreKeyInput<'_>) -> Digest {
         hasher.field("env-value", value.as_bytes());
     }
     hasher.field("inputs", &(input.inputs.len() as u64).to_le_bytes());
+    let ignore_digests = nanorust_sim_core::armed(nanorust_sim_core::Canary::StoreKeyIgnoresInput);
     for (path, digest) in input.inputs {
         hasher.field("input-path", path.as_bytes());
-        hasher.field("input-digest", &digest.0);
+        if !ignore_digests {
+            hasher.field("input-digest", &digest.0);
+        }
     }
     hasher.field("linker", input.linker.as_bytes());
     hasher.finish()
@@ -104,7 +107,12 @@ impl Manifest {
             assert!(!path.contains('\n'));
             out.push_str(&format!("pin {} {path}\n", root.name()));
         }
-        for (name, value) in &self.env {
+        let env: &[(String, Option<String>)] = if nanorust_sim_core::armed(nanorust_sim_core::Canary::ManifestDropsEnv) {
+            &[]
+        } else {
+            &self.env
+        };
+        for (name, value) in env {
             assert!(!name.contains('\n') && !name.contains('='));
             match value {
                 Some(value) => {
