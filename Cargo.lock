@@ -90,6 +90,7 @@ dependencies = [
  "nanorust-codegen",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-sim-core",
 ]
 
 [[package]]

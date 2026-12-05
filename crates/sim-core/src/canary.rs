@@ -32,6 +32,7 @@ pub enum Canary {
     ManifestDropsEnv,
     ObjectElfSymbolValue,
     Aarch64ExtendOption,
+    X86EncodeRexBase,
 }
 
 impl Check {
@@ -84,6 +85,7 @@ impl Canary {
         Canary::ManifestDropsEnv,
         Canary::ObjectElfSymbolValue,
         Canary::Aarch64ExtendOption,
+        Canary::X86EncodeRexBase,
     ];
 
     pub fn name(self) -> &'static str {
@@ -105,6 +107,7 @@ impl Canary {
             Canary::ManifestDropsEnv => "manifest-drops-env",
             Canary::ObjectElfSymbolValue => "object-elf-symbol-value",
             Canary::Aarch64ExtendOption => "aarch64-extend-option",
+            Canary::X86EncodeRexBase => "x86-encode-rex-base",
         }
     }
 
@@ -123,7 +126,7 @@ impl Canary {
             | Canary::OptLicm => Check::Opt,
             Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::Aarch64ExtendOption => Check::Encodings,
+            Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
         }
     }
 

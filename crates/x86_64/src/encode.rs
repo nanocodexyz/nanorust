@@ -223,6 +223,11 @@ impl Encoder {
     }
 
     fn rex(&mut self, w: bool, reg: u8, index: u8, base: u8, force: bool) {
+        let base = if base >= 8 && nanorust_sim_core::armed(nanorust_sim_core::Canary::X86EncodeRexBase) {
+            base & 7
+        } else {
+            base
+        };
         let rex = 0x40 | (u8::from(w) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
         if rex != 0x40 || force {
             self.put(rex);
