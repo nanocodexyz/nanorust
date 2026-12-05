@@ -48,6 +48,17 @@ Layout: `blobs/aa/<sha256>` (read-only outputs), `actions/aa/<key>`, `manifests/
 is tmp + rename; restores copy (copy_file_range, a reflink where the file system has them) so cargo
 sees fresh mtimes and nothing can write through into a blob.
 
+## Build-script runs
+
+When the wrapper compiles or restores a build script it leaves a two-line launcher at the script's path
+that runs it through `nanorust __run-build-script`. A run is keyed by the identity of the compilation that
+produced the script (its pre-key and its manifest without pins, the same wherever the checkout is), the
+toolchain and the variables cargo gives build scripts, plus a manifest of what cargo itself watches: the
+`rerun-if-changed` paths (files, trees, or missing), the whole package when the script declares none, and the
+`rerun-if-env-changed` variables. OUT_DIR is stored file by file; UTF-8 files, stdout and stderr are relocated
+between checkouts, binary files that hold a root pin the run. A miss runs the real script at its own path,
+so `current_exe()` is what cargo gives it. `NANORUST_SCRIPTS=0` turns this off.
+
 ## Commands
 
     nanorust setup [--source DIR]     build crates/rustc_codegen_nanorust, install it and this binary
