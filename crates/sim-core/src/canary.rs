@@ -27,6 +27,7 @@ pub enum Canary {
     OptInline,
     OptCond,
     OptLicm,
+    OptUnroll,
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
@@ -82,6 +83,7 @@ impl Canary {
         Canary::OptInline,
         Canary::OptCond,
         Canary::OptLicm,
+        Canary::OptUnroll,
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
@@ -106,6 +108,7 @@ impl Canary {
             Canary::OptInline => "opt-inline",
             Canary::OptCond => "opt-cond",
             Canary::OptLicm => "opt-licm",
+            Canary::OptUnroll => "opt-unroll",
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
@@ -129,7 +132,8 @@ impl Canary {
             | Canary::OptGvn
             | Canary::OptInline
             | Canary::OptCond
-            | Canary::OptLicm => Check::Opt,
+            | Canary::OptLicm
+            | Canary::OptUnroll => Check::Opt,
             Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,

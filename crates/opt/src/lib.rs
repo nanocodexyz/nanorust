@@ -9,6 +9,7 @@ mod gvn;
 mod inline;
 mod licm;
 mod sroa;
+mod unroll;
 mod util;
 
 use nanorust_ir::{Body, FuncId, Module};
@@ -25,6 +26,7 @@ pub enum Pass {
     Inline,
     Cond,
     Licm,
+    Unroll,
     Compact,
 }
 
@@ -38,6 +40,7 @@ impl Pass {
         Pass::Inline,
         Pass::Cond,
         Pass::Licm,
+        Pass::Unroll,
         Pass::Compact,
     ];
 
@@ -51,6 +54,7 @@ impl Pass {
             Pass::Inline => "inline",
             Pass::Cond => "cond",
             Pass::Licm => "licm",
+            Pass::Unroll => "unroll",
             Pass::Compact => "compact",
         }
     }
@@ -82,6 +86,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass) -> bool {
         Pass::Gvn => gvn::run(module, body),
         Pass::Cond => cond::run(body),
         Pass::Licm => licm::run(body),
+        Pass::Unroll => unroll::run(body),
         Pass::Compact => compact::run(body),
         Pass::Inline => false,
     }
@@ -134,6 +139,10 @@ fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer);
+    if step(module, body, Pass::Unroll, observer) {
+        early(module, body, observer);
+        changed = step(module, body, Pass::Cond, observer);
+    }
     let hoisted = step(module, body, Pass::Licm, observer);
     changed |= hoisted;
     if hoisted {
