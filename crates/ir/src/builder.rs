@@ -14,7 +14,7 @@ pub struct FunctionBuilder {
     variables: Vec<Type>,
     defs: HashMap<(Block, Variable), Value>,
     sealed: Vec<bool>,
-    preds: Vec<Vec<(Block, BlockCall)>>,
+    preds: Vec<Vec<(Block, BlockCall, u32)>>,
     incomplete: Vec<Vec<(Variable, Value)>>,
     variable_params: Vec<u32>,
 }
@@ -170,7 +170,7 @@ impl FunctionBuilder {
         let preds = self.preds[block.index()].clone();
         let mut same: Option<Value> = None;
         let mut trivial = true;
-        for (pred, call) in &preds {
+        for (pred, call, _) in &preds {
             let value = self.read_var(var, *pred);
             self.push_block_call_arg(*call, value);
             let value = self.body.resolve(value);
@@ -222,13 +222,17 @@ impl FunctionBuilder {
         self.body.values[param.index()].def = ValueDef::Alias(replacement);
         self.variable_params[block.index()] -= 1;
         let preds = self.preds[block.index()].clone();
-        for (_, call) in preds {
+        for (_, call, skip) in preds {
+            assert!(index >= skip as usize, "removed param precedes the edge's arguments");
+            let arg_index = index - skip as usize;
             let list = self.body.block_calls[call.index()].args;
-            if list.len() <= index {
+            if list.len() <= arg_index {
                 continue;
             }
             let start = list.start as usize;
-            self.body.pool.copy_within(start + index + 1..start + list.len(), start + index);
+            self.body
+                .pool
+                .copy_within(start + arg_index + 1..start + list.len(), start + arg_index);
             self.body.block_calls[call.index()].args.len -= 1;
         }
     }
@@ -263,10 +267,15 @@ impl FunctionBuilder {
         let block = self.current.expect("instruction outside a block");
         let inst = self.body.append_inst(block, data, result_types);
         if data.is_terminator() {
+            let cleanup = match data {
+                InstData::Invoke { cleanup, .. } => Some(cleanup),
+                _ => None,
+            };
             for call in self.body.successors(inst) {
                 let target = self.body.block_calls[call.index()].block;
                 assert!(!self.sealed[target.index()], "branch to a sealed block");
-                self.preds[target.index()].push((block, call));
+                let skip = u32::from(Some(call) == cleanup);
+                self.preds[target.index()].push((block, call, skip));
             }
             self.current = None;
         }
