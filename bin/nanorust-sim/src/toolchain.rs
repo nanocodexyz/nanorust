@@ -22,6 +22,7 @@ pub const AARCH64_LINKER: &str = "aarch64-linux-gnu-gcc";
 pub const AARCH64_QEMU: &str = "qemu-aarch64";
 pub const AARCH64_SYSROOT: &str = "/usr/aarch64-linux-gnu";
 pub const ELF_MACHINE_AARCH64: u16 = 183;
+pub const EMULATED_TIMEOUT_FACTOR: u32 = 4;
 
 impl Backend {
     pub fn is_nanorust(self) -> bool {
@@ -311,7 +312,9 @@ impl Toolchain {
     }
 
     pub fn run(&self, binary: &Path, timeout: Duration) -> Result<Outcome, String> {
-        let mut command = if elf_machine(binary) == Some(ELF_MACHINE_AARCH64) {
+        let emulated = elf_machine(binary) == Some(ELF_MACHINE_AARCH64);
+        let timeout = if emulated { timeout * EMULATED_TIMEOUT_FACTOR } else { timeout };
+        let mut command = if emulated {
             let mut command = Command::new(AARCH64_QEMU);
             command.args(["-L", AARCH64_SYSROOT]).arg(binary);
             command
