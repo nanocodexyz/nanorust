@@ -382,6 +382,28 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut BT
     symbol
 }
 
+fn local_alias(object: &mut Object, symbol: SymbolId, aliases: &mut BTreeMap<SymbolId, SymbolId>) -> SymbolId {
+    let original = object.symbols[symbol.index()].clone();
+    if object.target.format() == Format::MachO
+        || original.binding == Binding::Local
+        || !matches!(original.definition, Definition::Defined { .. })
+    {
+        return symbol;
+    }
+    if let Some(&alias) = aliases.get(&symbol) {
+        return alias;
+    }
+    let alias = object.add_symbol(Symbol {
+        name: format!(".L{}$eh", original.name),
+        binding: Binding::Local,
+        visibility: Visibility::Default,
+        kind: SymbolKind::NoType,
+        definition: original.definition,
+    });
+    aliases.insert(symbol, alias);
+    alias
+}
+
 fn pointer_reloc(conventions: &Conventions) -> RelocKind {
     if conventions.pointer_bytes == 8 {
         RelocKind::Pc64
@@ -473,6 +495,7 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
     }
     let eh_frame: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
     let mut refs: BTreeMap<SymbolId, SymbolId> = BTreeMap::new();
+    let mut aliases: BTreeMap<SymbolId, SymbolId> = BTreeMap::new();
     let mut cies: Vec<(CieKey, u64)> = Vec::new();
     let pointer_kind = pointer_reloc(&conventions);
     for frame in dwarf {
@@ -571,16 +594,18 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
         finish_entry(&mut entry);
         let at = object.append(eh_frame, &entry, 4);
         assert_eq!(at, fde_at);
+        let begin = local_alias(&mut object, frame.function, &mut aliases);
         object.add_relocation(
             eh_frame,
             Relocation {
                 offset_bytes: at + begin_field as u64,
-                symbol: frame.function,
+                symbol: begin,
                 addend: 0,
                 kind: pointer_kind,
             },
         );
         if let (Some(lsda), Some(field)) = (frame.lsda, lsda_field) {
+            let lsda = local_alias(&mut object, lsda, &mut aliases);
             object.add_relocation(
                 eh_frame,
                 Relocation {
