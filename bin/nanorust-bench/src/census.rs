@@ -56,7 +56,7 @@ const FEATURES: [Feature; 26] = [
     },
     Feature {
         name: "atomics",
-        needles: &["AtomicBool::", "AtomicU", "AtomicI", "AtomicPtr", "fence(", "atomic_"],
+        needles: &["Atomic::<", "AtomicBool::", "AtomicU", "AtomicI", "AtomicPtr", "fence(", "atomic_"],
         rule: Match::Call,
     },
     Feature {
@@ -190,7 +190,9 @@ fn count_words(line: &str, word: &str) -> u64 {
     while let Some(at) = line[from..].find(word) {
         let start = from + at;
         let end = start + word.len();
-        let before = start == 0 || !word_char(bytes[start - 1]);
+        let literal_suffix =
+            start >= 1 && bytes[start - 1].is_ascii_digit() || start >= 2 && bytes[start - 1] == b'_' && bytes[start - 2].is_ascii_digit();
+        let before = start == 0 || !word_char(bytes[start - 1]) || literal_suffix;
         let after = end == bytes.len() || !word_char(bytes[end]);
         if before && after {
             total += 1;
