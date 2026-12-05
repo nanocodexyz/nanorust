@@ -263,6 +263,7 @@ fn sequence(
             record(results, key(Scenario::Edit), sample?, round, &edit_log);
         }
         if wants(Scenario::Worktree) {
+            checkout::remove(&paths.target)?;
             let worktree_log = log(Scenario::Worktree);
             let dirs = Dirs {
                 source: &prepared.checkout.worktree,
