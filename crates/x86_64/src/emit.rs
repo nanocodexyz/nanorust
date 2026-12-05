@@ -581,6 +581,14 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::VectorLoad { dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::LoadVector { dst: xmm(dst), src });
+            }
+            MInst::VectorStore { src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::StoreVector { dst, src: xmm(src) });
+            }
             MInst::LockCmpxchg16b { dst } => {
                 let dst = self.mem(&dst);
                 self.put(Inst::LockCmpxchg16b { dst });

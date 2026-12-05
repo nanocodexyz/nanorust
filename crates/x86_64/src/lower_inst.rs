@@ -6,6 +6,8 @@ use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xm
 use crate::regs::{Cond, Gpr, Width};
 
 pub const JUMP_TABLE_CASES_MIN: u64 = 4;
+pub const INLINE_COPY_BYTES_MAX: u64 = 128;
+pub const INLINE_FILL_BYTES_MAX: u64 = 256;
 pub const JUMP_TABLE_DENSITY: u128 = 3;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
@@ -745,7 +747,125 @@ impl Lower<'_> {
         Ok(dst)
     }
 
+    fn inline_length(&self, len: Value, limit: u64) -> Option<u32> {
+        let value = self.const_of(len)?;
+        if value > u128::from(limit) {
+            return None;
+        }
+        Some(value as u32)
+    }
+
+    fn inline_copy(&mut self, dst: Value, src: Value, len: u32) -> Lowered<()> {
+        let dst = self.amode(dst, 0)?;
+        let src = self.amode(src, 0)?;
+        let mut chunks: Vec<(u32, u32, VReg)> = Vec::new();
+        let mut offset = 0u32;
+        while offset < len {
+            let rest = len - offset;
+            let size = if rest >= 16 {
+                16
+            } else if rest >= 8 {
+                8
+            } else if rest >= 4 {
+                4
+            } else if rest >= 2 {
+                2
+            } else {
+                1
+            };
+            let from = Self::offset_amode(src, offset as i32);
+            let reg = if size == 16 {
+                let reg = self.float();
+                self.push(MInst::VectorLoad { dst: virt(reg), src: from });
+                reg
+            } else {
+                let reg = self.int();
+                let width = match size {
+                    8 => Width::W64,
+                    4 => Width::W32,
+                    2 => Width::W16,
+                    _ => Width::W8,
+                };
+                self.push(MInst::Load {
+                    width,
+                    extend: Extend::None,
+                    dst: virt(reg),
+                    src: from,
+                });
+                reg
+            };
+            chunks.push((offset, size, reg));
+            offset += size;
+        }
+        for (offset, size, reg) in chunks {
+            let to = Self::offset_amode(dst, offset as i32);
+            if size == 16 {
+                self.push(MInst::VectorStore { src: virt(reg), dst: to });
+            } else {
+                let width = match size {
+                    8 => Width::W64,
+                    4 => Width::W32,
+                    2 => Width::W16,
+                    _ => Width::W8,
+                };
+                self.push(MInst::Store {
+                    width,
+                    src: virt(reg),
+                    dst: to,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
+        let pattern = self.int();
+        match self.const_of(byte) {
+            Some(value) => self.mov_imm(pattern, (value as u8 as u64).wrapping_mul(0x0101_0101_0101_0101) as i64),
+            None => {
+                let raw = self.get_one(byte)?;
+                let ones = self.imm_reg(0x0101_0101_0101_0101);
+                self.push(MInst::Extend {
+                    signed: false,
+                    from: Width::W8,
+                    to: Width::W32,
+                    dst: virt(pattern),
+                    src: virt(raw),
+                });
+                self.push(MInst::Imul {
+                    width: Width::W64,
+                    dst: virt(pattern),
+                    src: virt(ones),
+                });
+            }
+        }
+        let dst = self.amode(dst, 0)?;
+        let mut offset = 0u32;
+        while offset < len {
+            let rest = len - offset;
+            let (size, width) = if rest >= 8 {
+                (8, Width::W64)
+            } else if rest >= 4 {
+                (4, Width::W32)
+            } else if rest >= 2 {
+                (2, Width::W16)
+            } else {
+                (1, Width::W8)
+            };
+            self.push(MInst::Store {
+                width,
+                src: virt(pattern),
+                dst: Self::offset_amode(dst, offset as i32),
+            });
+            offset += size;
+        }
+        Ok(())
+    }
+
     fn lower_memcpy(&mut self, args: [Value; 3]) -> Lowered<()> {
+        if let Some(len) = self.inline_length(args[2], INLINE_COPY_BYTES_MAX) {
+            return self.inline_copy(args[0], args[1], len);
+        }
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;
@@ -769,6 +889,9 @@ impl Lower<'_> {
     }
 
     fn lower_memset(&mut self, args: [Value; 3]) -> Lowered<()> {
+        if let Some(len) = self.inline_length(args[2], INLINE_FILL_BYTES_MAX) {
+            return self.inline_fill(args[0], args[1], len);
+        }
         let dst = self.get_one(args[0])?;
         let byte = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;
@@ -792,6 +915,9 @@ impl Lower<'_> {
     }
 
     fn lower_memmove(&mut self, args: [Value; 3]) -> Lowered<()> {
+        if let Some(len) = self.inline_length(args[2], INLINE_COPY_BYTES_MAX) {
+            return self.inline_copy(args[0], args[1], len);
+        }
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;

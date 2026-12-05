@@ -312,6 +312,14 @@ pub enum MInst {
     LockCmpxchg16b {
         dst: Amode,
     },
+    VectorLoad {
+        dst: Reg,
+        src: Amode,
+    },
+    VectorStore {
+        src: Reg,
+        dst: Amode,
+    },
     JumpTable {
         target: Reg,
         table: u32,
@@ -364,11 +372,11 @@ impl MInst {
                 f(dst, Def);
             }
             MInst::MovImm { dst, .. } => f(dst, Def),
-            MInst::Load { dst, src, .. } | MInst::FloatLoad { dst, src, .. } | MInst::Lea { dst, src } => {
+            MInst::Load { dst, src, .. } | MInst::FloatLoad { dst, src, .. } | MInst::Lea { dst, src } | MInst::VectorLoad { dst, src } => {
                 src.visit(f);
                 f(dst, Def);
             }
-            MInst::Store { src, dst, .. } | MInst::FloatStore { src, dst, .. } => {
+            MInst::Store { src, dst, .. } | MInst::FloatStore { src, dst, .. } | MInst::VectorStore { src, dst } => {
                 f(src, Use);
                 dst.visit(f);
             }
