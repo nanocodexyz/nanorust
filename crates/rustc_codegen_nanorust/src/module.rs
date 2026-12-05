@@ -69,6 +69,7 @@ pub struct ModuleCx<'tcx> {
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub unwind: bool,
+    pub precompiled: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
@@ -120,6 +121,7 @@ impl<'tcx> ModuleCx<'tcx> {
             todo: Vec::new(),
             done: FxHashSet::default(),
             unwind: tcx.sess.panic_strategy().unwinds(),
+            precompiled: std::collections::BTreeMap::new(),
         }
     }
 

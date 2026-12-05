@@ -177,11 +177,31 @@ fn visibility(visibility: Visibility) -> nanorust_object::Visibility {
     }
 }
 
+pub fn compile_module_precompiled(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, BackendError> {
+    let mut generator = code_generator(target);
+    compile_module_inner(module, target, opt, generator.as_mut(), precompiled)
+}
+
 pub fn compile_module_with(
     module: &Module,
     target: Target,
     opt: OptLevel,
     generator: &mut dyn CodeGenerator,
+) -> Result<Vec<u8>, BackendError> {
+    compile_module_inner(module, target, opt, generator, &BTreeMap::new())
+}
+
+fn compile_module_inner(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    generator: &mut dyn CodeGenerator,
+    precompiled: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<u8>, BackendError> {
     verify_module(module).map_err(BackendError::Verify)?;
     let optimized;
@@ -217,16 +237,41 @@ pub fn compile_module_with(
         }
         compiled.push(Some(code));
     }
-    write_object(module, target, &compiled)
+    write_object_with(module, target, &compiled, precompiled)
 }
 
 pub fn write_object(module: &Module, target: Target, compiled: &[Option<CompiledFunction>]) -> Result<Vec<u8>, BackendError> {
+    write_object_with(module, target, compiled, &BTreeMap::new())
+}
+
+pub fn write_object_with(
+    module: &Module,
+    target: Target,
+    compiled: &[Option<CompiledFunction>],
+    precompiled: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let mut object = Object::new(target);
     let mut func_symbols: Vec<SymbolId> = Vec::with_capacity(module.funcs.len());
     let mut func_sections = Vec::with_capacity(module.funcs.len());
     for (function, code) in module.funcs.iter().zip(compiled) {
         let Some(code) = code else {
+            if let Some(bytes) = precompiled.get(&function.name) {
+                assert!(function.body.is_none(), "precompiled functions are declared without a body");
+                let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, 16);
+                let offset = object.append(section, bytes, 16);
+                let symbol = object.define(
+                    &function.name,
+                    Binding::Local,
+                    SymbolKind::Func,
+                    section,
+                    offset,
+                    bytes.len() as u64,
+                );
+                func_symbols.push(symbol);
+                func_sections.push(None);
+                continue;
+            }
             func_symbols.push(object.import(&function.name, SymbolKind::Func));
             func_sections.push(None);
             continue;

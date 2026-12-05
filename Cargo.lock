@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-asm"
+version = "0.1.0"
+
+[[package]]
 name = "nanorust-backend"
 version = "0.1.0"
 dependencies = [
@@ -97,6 +101,7 @@ dependencies = [
 name = "rustc_codegen_nanorust"
 version = "0.1.0"
 dependencies = [
+ "nanorust-asm",
  "nanorust-backend",
  "nanorust-ir",
 ]

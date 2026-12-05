@@ -24,6 +24,7 @@ pub struct NanoModule {
     pub dump: Option<PathBuf>,
     pub lower_only: bool,
     pub codegen: bool,
+    pub precompiled: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 pub struct NanoBuffer(std::sync::Mutex<Option<NanoModule>>);
@@ -35,7 +36,7 @@ impl rustc_codegen_ssa::traits::ModuleBufferMethods for NanoBuffer {
     }
 }
 
-fn new_module(tcx: TyCtxt<'_>, module: Module) -> NanoModule {
+fn new_module(tcx: TyCtxt<'_>, module: Module, precompiled: std::collections::BTreeMap<String, Vec<u8>>) -> NanoModule {
     let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
     let opt = match tcx.sess.opts.optimize {
         rustc_session::config::OptLevel::No => OptLevel::None,
@@ -48,6 +49,7 @@ fn new_module(tcx: TyCtxt<'_>, module: Module) -> NanoModule {
         dump: std::env::var_os("NANORUST_DUMP_IR").map(PathBuf::from),
         lower_only: env_flag("NANORUST_LOWER_ONLY"),
         codegen: std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"),
+        precompiled,
     }
 }
 
@@ -56,7 +58,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> NanoModule {
     if let Err(error) = mcx.lower_cgu(cgu_name) {
         tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0));
     }
-    new_module(tcx, mcx.module)
+    new_module(tcx, mcx.module, mcx.precompiled)
 }
 
 fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
@@ -77,7 +79,7 @@ fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name
     } else if !module.codegen {
         return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
-        match nanorust_backend::compile_module(&module.module, module.target, module.opt) {
+        match nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled) {
             Ok(bytes) => bytes,
             Err(nanorust_backend::BackendError::Unsupported { symbol, what }) => {
                 return Err(format!("{UNSUPPORTED_PREFIX} {what} (in {symbol})"));
@@ -108,7 +110,7 @@ impl ExtraBackendMethods for Driver {
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> NanoModule {
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
-        new_module(tcx, mcx.module)
+        new_module(tcx, mcx.module, mcx.precompiled)
     }
 
     fn compile_codegen_unit(&self, tcx: TyCtxt<'_>, cgu_name: Symbol, _bitcode_needed: bool) -> (ModuleCodegen<NanoModule>, u64) {

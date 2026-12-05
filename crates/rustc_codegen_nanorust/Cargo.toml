@@ -10,6 +10,7 @@ crate-type = ["dylib"]
 [dependencies]
 nanorust-ir = { path = "../ir" }
 nanorust-backend = { path = "../backend" }
+nanorust-asm = { path = "../asm" }
 
 [package.metadata.rust-analyzer]
 rustc_private = true
