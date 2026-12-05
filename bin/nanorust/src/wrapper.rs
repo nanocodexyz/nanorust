@@ -574,6 +574,9 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
     for (name, value) in &parsed.env {
         env.insert(name.clone(), value.as_deref().map(|value| prepared.roots.normalize(value)));
     }
+    if invocation.bitcode_only {
+        held = [true; 4];
+    }
     let pins: Vec<(Root, String)> = Root::ALL
         .into_iter()
         .filter(|root| held[*root as usize])

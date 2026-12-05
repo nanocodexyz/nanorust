@@ -37,6 +37,7 @@ pub enum LlvmReason {
     ProcMacro,
     Listed,
     NoCodegen,
+    LinkTimeOptimization,
 }
 
 impl Choice {
@@ -60,6 +61,9 @@ pub fn choose(invocation: &Invocation, mode: Mode, backend_available: bool, llvm
     }
     if invocation.is_proc_macro() {
         return Choice::Llvm(LlvmReason::ProcMacro);
+    }
+    if invocation.wants_bitcode() {
+        return Choice::Llvm(LlvmReason::LinkTimeOptimization);
     }
     if llvm_crates.iter().any(|name| name == &invocation.crate_name || name == "*") {
         return Choice::Llvm(LlvmReason::Listed);

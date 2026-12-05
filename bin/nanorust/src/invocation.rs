@@ -73,6 +73,9 @@ pub struct Invocation {
     pub native_libraries: Vec<String>,
     pub linker: Option<String>,
     pub link_args: Vec<String>,
+    pub lto: bool,
+    pub bitcode_only: bool,
+    pub embed_bitcode: bool,
     pub incremental: Option<String>,
     pub test: bool,
     pub codegen_backend: Option<String>,
@@ -235,6 +238,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
         native_libraries: Vec::new(),
         linker: None,
         link_args: Vec::new(),
+        lto: false,
+        bitcode_only: false,
+        embed_bitcode: true,
         incremental: None,
         test: false,
         codegen_backend: None,
@@ -289,6 +295,9 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
                 "incremental" => invocation.incremental = Some(setting.to_string()),
                 "linker" => invocation.linker = Some(setting.to_string()),
                 "link-arg" | "link-args" => invocation.link_args.push(setting.to_string()),
+                "lto" => invocation.lto = !matches!(setting, "off" | "no" | "n" | "false"),
+                "embed-bitcode" => invocation.embed_bitcode = !matches!(setting, "off" | "no" | "n" | "false"),
+                "linker-plugin-lto" => invocation.bitcode_only = !matches!(setting, "off" | "no" | "n" | "false"),
                 "pre-link-arg" | "pre-link-args" => note(Uncacheable::LinkArguments),
                 "profile-use" | "profile-generate" => note(Uncacheable::ProfileInput(name.to_string())),
                 "split-debuginfo" if setting != "off" => note(Uncacheable::SplitDebugInfo),
@@ -375,6 +384,12 @@ impl Invocation {
 
     pub fn is_proc_macro(&self) -> bool {
         self.crate_types.contains(&CrateType::ProcMacro)
+    }
+
+    pub fn wants_bitcode(&self) -> bool {
+        self.lto
+            || self.bitcode_only
+            || (self.embed_bitcode && self.crate_types.iter().any(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib)))
     }
 
     pub fn generates_code(&self) -> bool {
