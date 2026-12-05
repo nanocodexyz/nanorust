@@ -1,11 +1,13 @@
 use nanorust_ir::{
-    BinaryOp, Block, CastOp, FloatCC, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, OverflowOp, Signature, StackSlot, Type,
-    UnaryOp, Value, Visibility,
+    BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, OverflowOp, SigId,
+    Signature, StackSlot, Type, UnaryOp, Value, Visibility,
 };
 use nanorust_sim_core::Prng;
 
 pub const FUNCTIONS_MAX: u64 = 5;
-pub const PARAMS_MAX: u64 = 5;
+pub const PARAMS_MAX: u64 = 9;
+pub const DATAS_MAX: u64 = 2;
+pub const DATA_BYTES: u32 = 64;
 pub const REGION_DEPTH_MAX: u32 = 3;
 pub const INSTS_PER_REGION_MAX: u64 = 12;
 pub const LOOP_ITERATIONS_MAX: u64 = 6;
@@ -52,7 +54,8 @@ struct FunctionGen<'a> {
     prng: &'a mut Prng,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
-    callees: &'a [(FuncId, Signature, u64)],
+    callees: &'a [(FuncId, Signature, u64, SigId)],
+    datas: Vec<DataId>,
     calls: u32,
     multiplier: u64,
     cost: u64,
@@ -70,7 +73,20 @@ pub fn generate(seed: u64) -> Generated {
     let abi_scalars = features.abi_scalars();
     let mut module = Module::new();
     let count = prng.between(1, FUNCTIONS_MAX);
-    let mut declared: Vec<(FuncId, Signature, u64)> = Vec::new();
+    let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
+    let mut datas = Vec::new();
+    for index in 0..prng.between(0, DATAS_MAX) {
+        let bytes: Vec<u8> = (0..DATA_BYTES).map(|_| prng.next_u64() as u8).collect();
+        datas.push(module.declare_data(Data {
+            name: format!("d{index}"),
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align: 16,
+            mutable: true,
+            tls: false,
+            init: Some(DataInit::Bytes { bytes, relocs: Vec::new() }),
+        }));
+    }
     let mut exports = Vec::new();
     for index in 0..count {
         let export = index + 1 == count || prng.chance(400);
@@ -84,6 +100,7 @@ pub fn generate(seed: u64) -> Generated {
         let sig = Signature::new(&params, &returns);
         let linkage = if export { Linkage::Export } else { Linkage::Local };
         let id = module.declare_func(&format!("f{index}"), sig.clone(), linkage, Visibility::Default);
+        let sig_id = module.add_sig(sig.clone());
         let mut builder = FunctionBuilder::new(&sig);
         let entry = builder.entry_block();
         let pool: Vec<Value> = builder.block_params(entry).to_vec();
@@ -94,6 +111,7 @@ pub fn generate(seed: u64) -> Generated {
             pool,
             slots: Vec::new(),
             callees: &declared,
+            datas: datas.clone(),
             calls: 0,
             multiplier: 1,
             cost: 0,
@@ -111,11 +129,21 @@ pub fn generate(seed: u64) -> Generated {
             }
         }
         function.region(&mut builder, 0);
-        let values: Vec<Value> = returns.iter().map(|ty| function.value(&mut builder, *ty)).collect();
+        let mut observed = function.pool.clone();
+        for slot in function.slots.clone() {
+            for offset in (0..SLOT_BYTES).step_by(8) {
+                let addr = builder.stack_addr(slot, 0);
+                observed.push(builder.load(Type::I64, MemFlags::aligned(8), addr, i32::try_from(offset).expect("small")));
+            }
+        }
+        let folded = function.fold(&mut builder, &observed);
+        let first = function.narrow(&mut builder, folded, returns[0]);
+        let mut values = vec![first];
+        values.extend(returns[1..].iter().map(|ty| function.value(&mut builder, *ty)));
         builder.ret(&values);
         let cost = function.cost + 1;
         module.funcs[id.index()].body = Some(builder.finish());
-        declared.push((id, sig, cost));
+        declared.push((id, sig, cost, sig_id));
         if export {
             exports.push(id);
         }
@@ -218,7 +246,64 @@ impl FunctionGen<'_> {
         ints[self.prng.index(ints.len())]
     }
 
+    fn fold(&mut self, builder: &mut FunctionBuilder, values: &[Value]) -> Value {
+        let mut acc = builder.iconst(Type::I64, 0x9e37_79b9_7f4a_7c15);
+        let seven = builder.iconst(Type::I64, 7);
+        for value in values {
+            let wide = self.widen(builder, *value);
+            let rotated = builder.binary(BinaryOp::Rotl, acc, seven);
+            acc = builder.binary(BinaryOp::Bxor, rotated, wide);
+        }
+        acc
+    }
+
+    fn widen(&mut self, builder: &mut FunctionBuilder, value: Value) -> Value {
+        match builder.body.value_type(value) {
+            Type::I64 => value,
+            Type::I8 | Type::I16 | Type::I32 => builder.cast(CastOp::Zext, Type::I64, value),
+            Type::I128 => {
+                let low = builder.cast(CastOp::Trunc, Type::I64, value);
+                let shift = builder.iconst(Type::I128, 64);
+                let high = builder.binary(BinaryOp::Ushr, value, shift);
+                let high = builder.cast(CastOp::Trunc, Type::I64, high);
+                builder.binary(BinaryOp::Bxor, low, high)
+            }
+            Type::F64 => {
+                let canonical = self.canonical(builder, value);
+                builder.cast(CastOp::Bitcast, Type::I64, canonical)
+            }
+            Type::F32 => {
+                let canonical = self.canonical(builder, value);
+                let bits = builder.cast(CastOp::Bitcast, Type::I32, canonical);
+                builder.cast(CastOp::Zext, Type::I64, bits)
+            }
+            Type::Ptr => unreachable!("pointers stay out of the pool"),
+        }
+    }
+
+    fn narrow(&mut self, builder: &mut FunctionBuilder, value: Value, ty: Type) -> Value {
+        match ty {
+            Type::I64 => value,
+            Type::I8 | Type::I16 | Type::I32 => builder.cast(CastOp::Trunc, ty, value),
+            Type::I128 => builder.cast(CastOp::Zext, ty, value),
+            Type::F64 => {
+                let float = builder.cast(CastOp::Bitcast, Type::F64, value);
+                self.canonical(builder, float)
+            }
+            Type::F32 => {
+                let bits = builder.cast(CastOp::Trunc, Type::I32, value);
+                let float = builder.cast(CastOp::Bitcast, Type::F32, bits);
+                self.canonical(builder, float)
+            }
+            Type::Ptr => unreachable!("no pointer results"),
+        }
+    }
+
     fn condition(&mut self, builder: &mut FunctionBuilder) -> Value {
+        let flags = self.of_type(builder, Type::I8);
+        if !flags.is_empty() && self.prng.chance(250) {
+            return flags[self.prng.index(flags.len())];
+        }
         let ty = self.scalar();
         let a = self.value(builder, ty);
         let b = self.value(builder, ty);
@@ -231,16 +316,28 @@ impl FunctionGen<'_> {
         }
     }
 
+    fn region_count(&self) -> usize {
+        self.slots.len() + self.datas.len()
+    }
+
+    fn region_addr(&mut self, builder: &mut FunctionBuilder, region: usize, offset: i32) -> Value {
+        if region < self.slots.len() {
+            builder.stack_addr(self.slots[region], offset)
+        } else {
+            builder.data_addr(self.datas[region - self.slots.len()], offset)
+        }
+    }
+
     fn inst(&mut self, builder: &mut FunctionBuilder) {
         self.cost += self.multiplier;
         let ty = self.scalar();
-        let slots = if self.slots.is_empty() { 0 } else { 3 };
+        let memory = if self.region_count() == 0 { 0 } else { 3 };
         let calls = if self.callees.is_empty() || self.calls >= CALLS_PER_FUNCTION_MAX {
             0
         } else {
             2
         };
-        let made = match self.prng.weighted(&[12, 5, 3, 4, 3, 6, slots, slots, calls, 2]) {
+        let made = match self.prng.weighted(&[12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory]) {
             0 => self.binary(builder, ty),
             1 => self.unary(builder, ty),
             2 => {
@@ -267,32 +364,60 @@ impl FunctionGen<'_> {
             }
             5 => self.cast(builder, ty),
             6 => {
-                let slot = *self.prng.pick(&self.slots);
+                let region = self.prng.index(self.region_count());
                 let bytes = ty.bytes();
                 let offset = self.prng.below(u64::from(SLOT_BYTES / bytes)) as u32 * bytes;
                 let value = self.value(builder, ty);
-                let addr = builder.stack_addr(slot, 0);
+                let addr = self.region_addr(builder, region, 0);
                 builder.store(MemFlags::aligned(bytes), value, addr, i32::try_from(offset).expect("small"));
                 return;
             }
             7 => {
-                let slot = *self.prng.pick(&self.slots);
+                let region = self.prng.index(self.region_count());
                 let bytes = ty.bytes();
                 let offset = self.prng.below(u64::from(SLOT_BYTES / bytes)) as u32 * bytes;
-                let addr = builder.stack_addr(slot, i32::try_from(offset).expect("small"));
-                let loaded = builder.load(ty, MemFlags::aligned(bytes), addr, 0);
+                let addr = self.region_addr(builder, region, 0);
+                let loaded = builder.load(ty, MemFlags::aligned(bytes), addr, i32::try_from(offset).expect("small"));
                 if ty.is_float() { self.canonical(builder, loaded) } else { loaded }
             }
-            8 => {
-                let (callee, sig, cost) = self.callees[self.prng.index(self.callees.len())].clone();
+            8 | 10 => {
+                let (callee, sig, cost, sig_id) = self.callees[self.prng.index(self.callees.len())].clone();
                 if self.cost + self.multiplier * cost > FUNCTION_COST_MAX {
                     return;
                 }
                 self.cost += self.multiplier * cost;
                 let args: Vec<Value> = sig.param_types().iter().map(|ty| self.value(builder, *ty)).collect();
-                let results = builder.call(callee, &args, &sig.return_types());
+                let results = if self.prng.chance(300) {
+                    let target = builder.func_addr(callee);
+                    builder.call_indirect(sig_id, target, &args, &sig.return_types())
+                } else {
+                    builder.call(callee, &args, &sig.return_types())
+                };
                 self.calls += 1;
                 self.pool.extend(results);
+                return;
+            }
+            11 => {
+                let destination = self.prng.index(self.region_count());
+                let source = self.prng.index(self.region_count());
+                let length = self.prng.between(0, u64::from(SLOT_BYTES / 2));
+                let start = self.prng.below(u64::from(SLOT_BYTES) - length);
+                let dst = self.region_addr(builder, destination, i32::try_from(start).expect("small"));
+                let len = builder.iconst(Type::I64, u128::from(length));
+                match self.prng.below(3) {
+                    0 => {
+                        let byte = self.value(builder, Type::I8);
+                        builder.memset(dst, byte, len);
+                    }
+                    1 if destination != source => {
+                        let src = self.region_addr(builder, source, 0);
+                        builder.memcpy(dst, src, len);
+                    }
+                    _ => {
+                        let src = self.region_addr(builder, source, 0);
+                        builder.memmove(dst, src, len);
+                    }
+                }
                 return;
             }
             _ => self.constant(builder, ty),
@@ -453,7 +578,9 @@ impl FunctionGen<'_> {
         builder.switch_to_block(block);
         builder.seal_block(block);
         self.region(builder, depth + 1);
-        let args = self.values_for(builder, types);
+        let mut args = self.values_for(builder, &types[..types.len() - 1]);
+        let created = self.pool[saved..].to_vec();
+        args.push(self.fold(builder, &created));
         builder.jump(merge, &args);
         self.pool.truncate(saved);
     }
@@ -474,7 +601,8 @@ impl FunctionGen<'_> {
     }
 
     fn diamond(&mut self, builder: &mut FunctionBuilder, depth: u32) {
-        let types = self.merge_types();
+        let mut types = self.merge_types();
+        types.push(Type::I64);
         let cond = self.condition(builder);
         let saved = self.pool.len();
         let then_block = builder.create_block();
@@ -487,7 +615,8 @@ impl FunctionGen<'_> {
     }
 
     fn switch(&mut self, builder: &mut FunctionBuilder, depth: u32) {
-        let types = self.merge_types();
+        let mut types = self.merge_types();
+        types.push(Type::I64);
         let ty = self.int_type();
         let scrutinee = self.value(builder, ty);
         let mask = builder.iconst(ty, 7);
@@ -506,7 +635,8 @@ impl FunctionGen<'_> {
     }
 
     fn counted_loop(&mut self, builder: &mut FunctionBuilder, depth: u32) {
-        let types = self.merge_types();
+        let mut types = self.merge_types();
+        types.push(Type::I64);
         let iterations = self.prng.between(0, LOOP_ITERATIONS_MAX);
         if self.multiplier * (iterations + 1) > LOOP_MULTIPLIER_MAX {
             return;
@@ -519,7 +649,9 @@ impl FunctionGen<'_> {
         let exit = self.open_merge(builder, &types);
         let zero = builder.iconst(Type::I32, 0);
         let mut initial = vec![zero];
-        initial.extend(self.values_for(builder, &types));
+        initial.extend(self.values_for(builder, &types[..types.len() - 1]));
+        let start = builder.iconst(Type::I64, 0);
+        initial.push(start);
         builder.jump(header, &initial);
         builder.switch_to_block(header);
         let limit = builder.iconst(Type::I32, u128::from(iterations));
@@ -536,7 +668,9 @@ impl FunctionGen<'_> {
         let one = builder.iconst(Type::I32, 1);
         let next = builder.binary(BinaryOp::Iadd, counter, one);
         let mut back = vec![next];
-        back.extend(self.values_for(builder, &types));
+        back.extend(self.values_for(builder, &types[..types.len() - 1]));
+        let created = self.pool[saved..].to_vec();
+        back.push(self.fold(builder, &created));
         builder.jump(header, &back);
         builder.seal_block(header);
         self.land(builder, exit, saved);

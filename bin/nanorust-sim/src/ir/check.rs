@@ -35,8 +35,12 @@ pub struct Call {
 
 pub fn interpret(module: &Module, calls: &[(String, Vec<u128>)]) -> Vec<Call> {
     let mut out = Vec::new();
+    let mut interp = Interp::new(module, BasicHost::default(), FUEL * (calls.len() as u64 + 1));
     for (name, args) in calls {
-        let result = Interp::new(module, BasicHost::default(), FUEL).and_then(|mut interp| interp.call_by_name(name, args));
+        let result = match &mut interp {
+            Ok(interp) => interp.call_by_name(name, args),
+            Err(trap) => Err(trap.clone()),
+        };
         let func = module.func_by_name(name).expect("export exists");
         let returns = module.func(func).sig.return_types();
         let result = result.map(|values| {
