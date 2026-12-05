@@ -418,6 +418,9 @@ impl Lower<'_> {
         if matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem) {
             return self.lower_wide_divide(op, lo, hi, args);
         }
+        if matches!(op, BinaryOp::Umulhi | BinaryOp::Smulhi) {
+            return self.mulhi_wide(op == BinaryOp::Smulhi, lo, hi, args);
+        }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
         let (low_op, high_op) = match op {

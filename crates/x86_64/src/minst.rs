@@ -309,6 +309,10 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    JumpTable {
+        target: Reg,
+        table: u32,
+    },
     TlsGetAddr {
         symbol: Symbol,
         get_addr: Symbol,
@@ -448,6 +452,7 @@ impl MInst {
                 set_operands(f, *defs, Def);
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
+            MInst::JumpTable { target, .. } => f(target, Use),
             MInst::TlsGetAddr { .. } => {
                 fixed(f, Gpr::Rdi, Def);
                 fixed(f, Gpr::Rax, Def);
@@ -499,7 +504,14 @@ impl MachInst for MInst {
         }
     }
 
+    fn has_table_targets(&self) -> bool {
+        matches!(self, MInst::JumpTable { .. })
+    }
+
     fn is_terminator(&self) -> bool {
-        matches!(self, MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap)
+        matches!(
+            self,
+            MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap | MInst::JumpTable { .. }
+        )
     }
 }

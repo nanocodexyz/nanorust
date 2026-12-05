@@ -93,6 +93,7 @@ impl Compiler {
             &lowered.slots,
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
+            lowered.outgoing_align,
             self.allocation.used,
         ) else {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
@@ -107,6 +108,7 @@ impl Compiler {
             &mut self.encoder,
             &mut cfi,
             &mut self.calls,
+            &lowered.tables,
         );
         if self.encoder.finish().is_err() {
             return unsupported("function code larger than CODE_BYTES_MAX");

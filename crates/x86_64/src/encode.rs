@@ -182,6 +182,25 @@ impl Encoder {
         }
     }
 
+    pub fn pad_to(&mut self, align_bytes: u32) {
+        assert!(align_bytes.is_power_of_two());
+        while !self.bytes.len().is_multiple_of(align_bytes as usize) {
+            self.put(0xcc);
+        }
+    }
+
+    pub fn put_label_delta(&mut self, target: Label, base: u32) {
+        assert!(!self.finished);
+        let at = self.offset();
+        self.put_slice(&[0; 4]);
+        self.fixups.push(Fixup {
+            at,
+            end: base,
+            label: target,
+            addend: 0,
+        });
+    }
+
     pub fn bind(&mut self, label: Label) {
         assert!(!self.finished);
         let slot = &mut self.labels[label.0 as usize];

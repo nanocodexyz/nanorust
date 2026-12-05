@@ -5,7 +5,7 @@ pub mod encode;
 pub mod inst;
 pub mod lower;
 mod lower_float;
-mod lower_inst;
+pub mod lower_inst;
 mod lower_int;
 mod lower_libcall;
 pub mod minst;

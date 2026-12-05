@@ -9,6 +9,7 @@ pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr:
 pub const SPILL_SLOT_BYTES: u32 = 8;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
+pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -21,7 +22,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, used: PRegSet) -> Option<Frame> {
+    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, outgoing_align: u32, used: PRegSet) -> Option<Frame> {
         let saved: Vec<Gpr> = CALLEE_SAVED
             .iter()
             .copied()
@@ -31,7 +32,7 @@ impl Frame {
         let mut cursor = u64::from(outgoing_bytes).next_multiple_of(u64::from(SPILL_SLOT_BYTES));
         let spill_base = cursor as u32;
         cursor += u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
-        let mut align_max = STACK_ALIGN_BYTES;
+        let mut align_max = STACK_ALIGN_BYTES.max(outgoing_align);
         let mut slot_offsets = Vec::with_capacity(slots.len());
         for &(size, align) in slots {
             assert!(align.is_power_of_two());
@@ -95,6 +96,7 @@ fn preg_xmm(preg: PReg) -> Xmm {
 }
 
 pub struct Emitter<'a> {
+    pub blocks: u32,
     pub encoder: &'a mut Encoder,
     pub frame: &'a Frame,
     pub calls: &'a mut Vec<(u32, u32, u32)>,
@@ -112,7 +114,16 @@ impl Emitter<'_> {
             Amode::Incoming { offset } => Mem::base(Gpr::Rbp, 16 + offset),
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
-            Amode::Label { label, addend } => Mem::Label { label, addend },
+            Amode::Label { label, addend } => {
+                assert!(
+                    label.0 >= crate::lower_inst::BLOCK_LABEL_TABLE_BASE,
+                    "only jump tables are addressed by label"
+                );
+                Mem::Label {
+                    label: Label(self.blocks + label.0 - crate::lower_inst::BLOCK_LABEL_TABLE_BASE),
+                    addend,
+                }
+            }
         }
     }
 
@@ -570,6 +581,7 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::JumpTable { target, .. } => self.put(Inst::JmpR { target: gpr(target) }),
             MInst::Punpcklqdq { dst, src } => self.put(Inst::Punpcklqdq {
                 dst: xmm(dst),
                 src: xmm(src),
@@ -646,9 +658,15 @@ pub fn emit_function(
     encoder: &mut Encoder,
     cfi: &mut Vec<(u32, Cfi)>,
     calls: &mut Vec<(u32, u32, u32)>,
+    tables: &[Vec<u32>],
 ) {
-    encoder.labels_reserve(func.blocks.len() as u32);
-    let mut emitter = Emitter { encoder, frame, calls };
+    encoder.labels_reserve(func.blocks.len() as u32 + tables.len() as u32);
+    let mut emitter = Emitter {
+        blocks: func.blocks.len() as u32,
+        encoder,
+        frame,
+        calls,
+    };
     emitter.prologue(cfi);
     let mut edits = allocation.edits.iter().peekable();
     for (block_index, block) in func.blocks.iter().enumerate() {
@@ -685,4 +703,12 @@ pub fn emit_function(
         }
     }
     assert!(edits.next().is_none(), "every edit is placed");
+    for (index, table) in tables.iter().enumerate() {
+        emitter.encoder.pad_to(JUMP_TABLE_ALIGN_BYTES);
+        let base = emitter.encoder.offset();
+        emitter.encoder.bind(Label(func.blocks.len() as u32 + index as u32));
+        for target in table {
+            emitter.encoder.put_label_delta(Label(*target), base);
+        }
+    }
 }

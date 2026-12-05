@@ -4,6 +4,11 @@ use crate::lower::{
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
+
+pub const JUMP_TABLE_CASES_MIN: u64 = 4;
+pub const JUMP_TABLE_DENSITY: u128 = 3;
+pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
+pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
 
@@ -196,12 +201,21 @@ impl Lower<'_> {
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
         let ty = self.value_type(arg);
+        let data = self.body.jump_tables[table.index()].clone();
         if ty == Type::I128 {
-            return unsupported("switch on a 128-bit value");
+            return self.lower_switch_wide(arg, &data);
         }
         let width = int_width(ty);
-        let data = self.body.jump_tables[table.index()].clone();
         let reg = self.get_one(arg)?;
+        let count = data.cases.len() as u64;
+        if count >= JUMP_TABLE_CASES_MIN {
+            let low = ty.sign_extend(data.cases[0].0);
+            let high = ty.sign_extend(data.cases[data.cases.len() - 1].0);
+            let span = (high - low) as u128 + 1;
+            if span <= u128::from(count) * JUMP_TABLE_DENSITY && span <= u128::from(JUMP_TABLE_ENTRIES_MAX) && i32::try_from(low).is_ok() {
+                return self.lower_jump_table(ty, reg, low as i32, span as u32, &data);
+            }
+        }
         for (case, call) in &data.cases {
             let taken = self.block_target(*call, false)?;
             let next = self.new_block_id();
@@ -224,6 +238,132 @@ impl Lower<'_> {
                     });
                 }
             }
+            self.push(MInst::Jcc {
+                cond: Cond::E,
+                taken,
+                not_taken: next,
+            });
+            self.end();
+            self.begin(next, &[]);
+        }
+        let target = self.block_target(data.default, true)?;
+        self.push(MInst::Jmp { target });
+        self.end();
+        Ok(())
+    }
+
+    fn lower_jump_table(&mut self, ty: Type, reg: VReg, low: i32, span: u32, data: &nanorust_ir::JumpTableData) -> Lowered<()> {
+        let index = self.int();
+        let signed = ty.sign_extend(data.cases[0].0) < 0;
+        let wide = self.widen(signed, ty, reg);
+        self.copy(RegClass::Int, index, wide);
+        if low != 0 {
+            self.push(MInst::AluImm {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: virt(index),
+                imm: low,
+            });
+        }
+        let default = self.block_target(data.default, false)?;
+        let dispatch = self.new_block_id();
+        self.func.edge(dispatch, &[]);
+        self.push(MInst::AluImm {
+            op: AluOp::Cmp,
+            width: Width::W64,
+            dst: virt(index),
+            imm: span as i32 - 1,
+        });
+        self.push(MInst::Jcc {
+            cond: Cond::A,
+            taken: default,
+            not_taken: dispatch,
+        });
+        self.end();
+        self.begin(dispatch, &[]);
+        let mut entries: Vec<u32> = Vec::with_capacity(span as usize);
+        let mut targets: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        let mut cases = data.cases.iter().peekable();
+        let default_direct = self.block_target(data.default, false)?;
+        for offset in 0..span {
+            let value = (i128::from(low) + i128::from(offset)) as u128 & ty.mask();
+            let target = match cases.peek() {
+                Some((case, call)) if *case == value => {
+                    let call = *call;
+                    cases.next();
+                    match targets.get(&call.0) {
+                        Some(target) => *target,
+                        None => {
+                            let target = self.block_target(call, false)?;
+                            targets.insert(call.0, target);
+                            target
+                        }
+                    }
+                }
+                _ => default_direct,
+            };
+            entries.push(target);
+        }
+        assert!(cases.next().is_none(), "every case lands in the table");
+        let table = self.tables.len() as u32;
+        self.tables.push(entries);
+        let label = crate::inst::Label(BLOCK_LABEL_TABLE_BASE + table);
+        let base = self.int();
+        let entry = self.int();
+        self.push(MInst::Lea {
+            dst: virt(base),
+            src: Amode::Label { label, addend: 0 },
+        });
+        self.push(MInst::Load {
+            width: Width::W32,
+            extend: Extend::Sign,
+            dst: virt(entry),
+            src: Amode::Base {
+                base: virt(base),
+                index: Some((virt(index), crate::inst::Scale::S4)),
+                disp: 0,
+            },
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(entry),
+            src: virt(base),
+        });
+        self.push(MInst::JumpTable {
+            target: virt(entry),
+            table,
+        });
+        self.end();
+        Ok(())
+    }
+
+    fn lower_switch_wide(&mut self, arg: Value, data: &nanorust_ir::JumpTableData) -> Lowered<()> {
+        let (lo, hi) = self.get_two(arg)?;
+        for (case, call) in &data.cases {
+            let low = self.imm_reg(*case as u64 as i64);
+            let high = self.imm_reg((*case >> 64) as u64 as i64);
+            let taken = self.block_target(*call, false)?;
+            let next = self.new_block_id();
+            self.func.edge(next, &[]);
+            self.push(MInst::Alu {
+                op: AluOp::Xor,
+                width: Width::W64,
+                dst: virt(low),
+                src: virt(lo),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Xor,
+                width: Width::W64,
+                dst: virt(high),
+                src: virt(hi),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: virt(low),
+                src: virt(high),
+            });
             self.push(MInst::Jcc {
                 cond: Cond::E,
                 taken,
@@ -309,6 +449,9 @@ impl Lower<'_> {
                     }
                 }
                 (ArgLoc::ByVal { offset, size }, Vals::One(pointer)) => {
+                    if let nanorust_ir::ParamKind::ByVal { align, .. } = sig.params[index].kind {
+                        self.outgoing_align = self.outgoing_align.max(align);
+                    }
                     let copy = self.int();
                     self.push(MInst::Lea {
                         dst: virt(copy),

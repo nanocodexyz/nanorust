@@ -127,6 +127,124 @@ impl Lower<'_> {
         }
     }
 
+    fn mul_full(&mut self, a: VReg, b: VReg) -> (VReg, VReg) {
+        let (lo, hi) = (self.int(), self.int());
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rax),
+            src: virt(a),
+        });
+        self.push(MInst::MulDiv {
+            op: XUnary::Mul,
+            width: Width::W64,
+            src: virt(b),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(lo),
+            src: gpr_reg(Gpr::Rax),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(hi),
+            src: gpr_reg(Gpr::Rdx),
+        });
+        (lo, hi)
+    }
+
+    pub fn mulhi_wide(&mut self, signed: bool, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
+        let (a0, a1) = self.get_two(args[0])?;
+        let (b0, b1) = self.get_two(args[1])?;
+        let (_, p00h) = self.mul_full(a0, b0);
+        let (p01l, p01h) = self.mul_full(a0, b1);
+        let (p10l, p10h) = self.mul_full(a1, b0);
+        let (p11l, p11h) = self.mul_full(a1, b1);
+        let zero = self.imm_reg(0);
+        let carries = self.imm_reg(0);
+        let middle = self.int();
+        self.copy(RegClass::Int, middle, p00h);
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(middle),
+            src: virt(p01l),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(carries),
+            src: virt(zero),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(middle),
+            src: virt(p10l),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(carries),
+            src: virt(zero),
+        });
+        self.copy(RegClass::Int, lo, p11l);
+        self.copy(RegClass::Int, hi, p11h);
+        for part in [p01h, p10h, carries] {
+            self.push(MInst::Alu {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: virt(lo),
+                src: virt(part),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Adc,
+                width: Width::W64,
+                dst: virt(hi),
+                src: virt(zero),
+            });
+        }
+        if signed {
+            for (sign_source, (other_lo, other_hi)) in [(a1, (b0, b1)), (b1, (a0, a1))] {
+                let mask = self.int();
+                self.copy(RegClass::Int, mask, sign_source);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Sar,
+                    width: Width::W64,
+                    dst: virt(mask),
+                    amount: 63,
+                });
+                let (t_lo, t_hi) = (self.int(), self.int());
+                self.copy(RegClass::Int, t_lo, other_lo);
+                self.copy(RegClass::Int, t_hi, other_hi);
+                self.push(MInst::Alu {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: virt(t_lo),
+                    src: virt(mask),
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: virt(t_hi),
+                    src: virt(mask),
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::Sub,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(t_lo),
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::Sbb,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(t_hi),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn lower_wide_divide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;

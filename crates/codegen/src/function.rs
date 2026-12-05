@@ -46,6 +46,9 @@ pub trait MachInst {
     fn copy_regs(&self) -> Option<(Reg, Reg)>;
     fn is_terminator(&self) -> bool;
     fn branch_targets(&self, targets: &mut Vec<u32>);
+    fn has_table_targets(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -185,8 +188,10 @@ impl<I: MachInst> MachFunction<I> {
         for (index, block) in self.blocks.iter().enumerate() {
             let edges = self.block_edges(index as u32);
             targets.clear();
+            let mut table = false;
             for inst in &self.insts[block.insts_start as usize..block.insts_end as usize] {
                 inst.branch_targets(&mut targets);
+                table |= inst.has_table_targets();
             }
             targets.sort_unstable();
             targets.dedup();
@@ -194,7 +199,15 @@ impl<I: MachInst> MachFunction<I> {
             successors.extend(edges.iter().map(|edge| edge.block));
             successors.sort_unstable();
             successors.dedup();
-            assert!(targets == successors, "block {index} edges match its branch targets");
+            if table {
+                assert!(!successors.is_empty(), "block {index} with a jump table has edges");
+                assert!(
+                    targets.iter().all(|target| successors.binary_search(target).is_ok()),
+                    "block {index} edges cover its branch targets"
+                );
+            } else {
+                assert!(targets == successors, "block {index} edges match its branch targets");
+            }
             for edge in edges {
                 assert!((edge.block as usize) < self.blocks.len(), "edge to a missing block");
                 let params = self.block_params(edge.block);

@@ -99,7 +99,7 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
     let mut locs = Vec::with_capacity(params.len());
     for param in params {
         if let ParamKind::ByVal { size, align } = param.kind {
-            if align > 16 {
+            if align > FRAME_ALIGN_BYTES_MAX {
                 return unsupported(format!("byval parameter aligned to {align} bytes"));
             }
             stack = stack.next_multiple_of(align.max(8));
@@ -250,6 +250,8 @@ pub struct Lower<'a> {
     symbol_ids: BTreeMap<RelocTarget, u32>,
     pub slots: Vec<(u32, u32)>,
     pub outgoing_bytes: u32,
+    pub outgoing_align: u32,
+    pub tables: Vec<Vec<u32>>,
     vals: Vec<Option<Vals>>,
     use_counts: Vec<u32>,
     incoming: Vec<u32>,
@@ -281,6 +283,8 @@ impl<'a> Lower<'a> {
             symbol_ids: BTreeMap::new(),
             slots: body.slots.iter().map(|slot| (slot.size, slot.align)).collect(),
             outgoing_bytes: 0,
+            outgoing_align: 16,
+            tables: Vec::new(),
             vals: vec![None; body.values.len()],
             use_counts: vec![0; body.values.len()],
             incoming: vec![0; body.blocks.len()],
@@ -643,6 +647,8 @@ impl<'a> Lower<'a> {
             symbols: self.symbols,
             slots: self.slots,
             outgoing_bytes: self.outgoing_bytes,
+            outgoing_align: self.outgoing_align,
+            tables: std::mem::take(&mut self.tables),
         })
     }
 
@@ -666,6 +672,11 @@ impl<'a> Lower<'a> {
         }
         for edge in &mut self.func.edges {
             edge.block = positions[edge.block as usize];
+        }
+        for table in &mut self.tables {
+            for target in table.iter_mut() {
+                *target = positions[*target as usize];
+            }
         }
     }
 
@@ -956,4 +967,6 @@ pub struct LoweredFunction {
     pub symbols: Vec<RelocTarget>,
     pub slots: Vec<(u32, u32)>,
     pub outgoing_bytes: u32,
+    pub outgoing_align: u32,
+    pub tables: Vec<Vec<u32>>,
 }
