@@ -14,6 +14,7 @@ pub enum RelocKind {
     GotPcRel,
     GotPcRelX,
     RexGotPcRelX,
+    TlsGd,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -687,6 +688,26 @@ impl Encoder {
             Inst::RepMovsb => self.put_slice(&[0xf3, 0xa4]),
             Inst::RepStosb => self.put_slice(&[0xf3, 0xaa]),
             Inst::Std => self.put(0xfd),
+            Inst::TlsGd { symbol, get_addr } => {
+                self.put_slice(&[0x66, 0x48, 0x8d, 0x3d]);
+                let offset = self.offset();
+                self.put_slice(&[0; 4]);
+                self.relocs.push(Reloc {
+                    offset,
+                    kind: RelocKind::TlsGd,
+                    symbol,
+                    addend: -4,
+                });
+                self.put_slice(&[0x66, 0x66, 0x48, 0xe8]);
+                let offset = self.offset();
+                self.put_slice(&[0; 4]);
+                self.relocs.push(Reloc {
+                    offset,
+                    kind: RelocKind::Plt32,
+                    symbol: get_addr,
+                    addend: -4,
+                });
+            }
             Inst::Cld => self.put(0xfc),
             _ => self.emit_sse(inst),
         }

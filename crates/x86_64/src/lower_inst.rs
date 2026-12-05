@@ -45,7 +45,7 @@ impl Lower<'_> {
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
             InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
             InstData::Store { offset, args, .. } => self.lower_store(args[0], args[1], offset),
-            InstData::TlsAddr { .. } => unsupported("thread-local address"),
+            InstData::TlsAddr { data } => self.lower_tls_addr(inst, data),
             InstData::Call { callee, args } => {
                 let args = self.body.list(args).to_vec();
                 self.lower_call(inst, callee, &args, LANDING_PAD_NONE)

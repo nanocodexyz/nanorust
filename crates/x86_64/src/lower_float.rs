@@ -64,6 +64,10 @@ impl Lower<'_> {
                     src: virt(src),
                 });
             }
+            UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Ftrunc | UnaryOp::Nearest => {
+                let name = Lower::float_libcall_name(op, ty);
+                self.call_extern(name, &[], &[src], &[], &[dst]);
+            }
             other => return unsupported(format!("float {other}")),
         }
         Ok(())
@@ -145,6 +149,11 @@ impl Lower<'_> {
                     src: virt(sign_bits),
                 });
                 self.copy(RegClass::Float, dst, sign);
+                return Ok(());
+            }
+            BinaryOp::Frem => {
+                let name = if ty == Type::F32 { "fmodf" } else { "fmod" };
+                self.call_extern(name, &[], &[left, right], &[], &[dst]);
                 return Ok(());
             }
             other => return unsupported(format!("float {other}")),
@@ -233,6 +242,14 @@ impl Lower<'_> {
     }
 
     pub fn lower_cast_float(&mut self, inst: Inst, op: CastOp, from: Type, to: Type, arg: Value) -> Lowered<()> {
+        if from == Type::I128 && matches!(op, CastOp::StoF | CastOp::UtoF) {
+            let dst = self.result(inst, 0).one();
+            return self.wide_to_float(op == CastOp::StoF, to, dst, arg);
+        }
+        if to == Type::I128 && matches!(op, CastOp::FtoSSat | CastOp::FtoUSat) {
+            let (lo, hi) = self.result(inst, 0).two();
+            return self.float_to_wide(op == CastOp::FtoSSat, from, lo, hi, arg);
+        }
         if from == Type::I128 || to == Type::I128 {
             return unsupported(format!("{op} with a 128-bit operand"));
         }

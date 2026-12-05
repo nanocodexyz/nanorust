@@ -7,6 +7,7 @@ pub mod lower;
 mod lower_float;
 mod lower_inst;
 mod lower_int;
+mod lower_libcall;
 pub mod minst;
 pub mod regs;
 pub mod sample;

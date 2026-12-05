@@ -395,6 +395,10 @@ pub enum Inst {
     RepStosb,
     Std,
     Cld,
+    TlsGd {
+        symbol: Symbol,
+        get_addr: Symbol,
+    },
     SseRR {
         op: SseOp,
         precision: Precision,

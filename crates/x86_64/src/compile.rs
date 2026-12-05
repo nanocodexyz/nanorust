@@ -165,6 +165,7 @@ pub fn object_reloc_kind(kind: RelocKind) -> nanorust_object::RelocKind {
         RelocKind::GotPcRel => nanorust_object::RelocKind::X86GotPcRel,
         RelocKind::GotPcRelX => nanorust_object::RelocKind::X86GotPcRelX,
         RelocKind::RexGotPcRelX => nanorust_object::RelocKind::X86RexGotPcRelX,
+        RelocKind::TlsGd => nanorust_object::RelocKind::X86TlsGd,
     }
 }
 

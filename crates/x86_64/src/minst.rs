@@ -301,6 +301,11 @@ pub enum MInst {
     FloatZero {
         dst: Reg,
     },
+    TlsGetAddr {
+        symbol: Symbol,
+        get_addr: Symbol,
+        clobbers: PRegSet,
+    },
 }
 
 fn alu_dst_kind(op: AluOp) -> OperandKind {
@@ -431,6 +436,10 @@ impl MInst {
                 set_operands(f, *defs, Def);
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
+            MInst::TlsGetAddr { .. } => {
+                fixed(f, Gpr::Rdi, Def);
+                fixed(f, Gpr::Rax, Def);
+            }
             MInst::RepMovsb => {
                 fixed(f, Gpr::Rdi, Mod);
                 fixed(f, Gpr::Rsi, Mod);
@@ -454,7 +463,7 @@ impl MachInst for MInst {
 
     fn clobbers(&self) -> PRegSet {
         match self {
-            MInst::Call { clobbers, .. } => *clobbers,
+            MInst::Call { clobbers, .. } | MInst::TlsGetAddr { clobbers, .. } => *clobbers,
             _ => PRegSet::EMPTY,
         }
     }

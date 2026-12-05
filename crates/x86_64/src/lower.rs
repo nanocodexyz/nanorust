@@ -835,6 +835,11 @@ impl<'a> Lower<'a> {
         self.block_ids[block.index()]
     }
 
+    pub fn temp_slot(&mut self, size: u32, align: u32) -> u32 {
+        self.slots.push((size, align));
+        self.slots.len() as u32 - 1
+    }
+
     pub fn note_outgoing(&mut self, bytes: u32) {
         self.outgoing_bytes = self.outgoing_bytes.max(bytes);
     }

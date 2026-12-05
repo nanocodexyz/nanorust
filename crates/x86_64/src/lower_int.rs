@@ -233,6 +233,13 @@ impl Lower<'_> {
     pub fn lower_overflow(&mut self, inst: Inst, op: OverflowOp, args: [Value; 2]) -> Lowered<()> {
         let ty = self.value_type(args[0]);
         let flag = self.result(inst, 1).one();
+        if ty == Type::I128 && matches!(op, OverflowOp::Umul | OverflowOp::Smul) {
+            let (lo, hi) = self.result(inst, 0).two();
+            if op == OverflowOp::Umul {
+                return self.umul_overflow_wide(lo, hi, flag, args);
+            }
+            return self.smul_overflow_wide(lo, hi, flag, args);
+        }
         if ty == Type::I128 {
             let (left_lo, left_hi) = self.get_two(args[0])?;
             let (right_lo, right_hi) = self.get_two(args[1])?;
@@ -408,6 +415,9 @@ impl Lower<'_> {
         if op.is_shift() {
             return self.lower_shift_wide(op, lo, hi, args);
         }
+        if matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem) {
+            return self.lower_wide_divide(op, lo, hi, args);
+        }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
         let (low_op, high_op) = match op {
@@ -486,7 +496,7 @@ impl Lower<'_> {
 
     fn lower_shift_wide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
         if matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
-            return unsupported("128-bit rotate");
+            return self.rotate_wide(op, lo, hi, args[0], args[1]);
         }
         let (src_lo, src_hi) = self.get_two(args[0])?;
         if let Some(amount) = self.const_of(args[1]) {
@@ -704,6 +714,15 @@ impl Lower<'_> {
                     src: virt(high),
                 });
                 self.mov_imm(hi, 0);
+            }
+            UnaryOp::Clz | UnaryOp::Ctz => self.count_wide(op, lo, hi, src_lo, src_hi),
+            UnaryOp::Bitrev => {
+                let low = self.int();
+                let high = self.int();
+                self.bit_reverse64(low, src_hi);
+                self.bit_reverse64(high, src_lo);
+                self.copy(RegClass::Int, lo, low);
+                self.copy(RegClass::Int, hi, high);
             }
             other => return unsupported(format!("128-bit {other}")),
         }

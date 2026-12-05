@@ -557,6 +557,7 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::TlsGetAddr { symbol, get_addr, .. } => self.put(Inst::TlsGd { symbol, get_addr }),
             MInst::FloatZero { dst } => self.put(Inst::Logic {
                 op: LogicOp::Xor,
                 precision: Precision::F32,
