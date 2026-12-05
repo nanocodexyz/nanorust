@@ -5,20 +5,6 @@ use std::path::{Path, PathBuf};
 pub const PINNED_TOOLCHAIN: &str = "nightly-2026-11-13";
 pub const BACKEND_FILE: &str = "librustc_codegen_nanorust.so";
 
-pub const DRIVER_VARIABLES: [&str; 11] = [
-    "NANORUST_WRAPPER",
-    "NANORUST_WS",
-    "NANORUST_HOME",
-    "NANORUST_STORE",
-    "NANORUST_NO_STORE",
-    "NANORUST_BUILD_LOG",
-    "NANORUST_MODE",
-    "NANORUST_LLVM_CRATES",
-    "NANORUST_BACKEND",
-    "NANORUST_DEBUG",
-    "NANORUST_TOOLCHAIN",
-];
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub home: PathBuf,
@@ -117,24 +103,4 @@ impl Config {
             debug: flag("NANORUST_DEBUG"),
         }
     }
-}
-
-pub fn keyed_variable(name: &str) -> bool {
-    if name == "CARGO_MAKEFLAGS" || name.starts_with("CARGO_TERM_") || name == "CARGO_HTTP_CAINFO" {
-        return false;
-    }
-    if name.starts_with("NANORUST_") {
-        return !DRIVER_VARIABLES.contains(&name);
-    }
-    name.starts_with("CARGO_")
-        || matches!(
-            name,
-            "CARGO"
-                | "OUT_DIR"
-                | "RUSTC_BOOTSTRAP"
-                | "MACOSX_DEPLOYMENT_TARGET"
-                | "IPHONEOS_DEPLOYMENT_TARGET"
-                | "SDKROOT"
-                | "LIBRARY_PATH"
-        )
 }

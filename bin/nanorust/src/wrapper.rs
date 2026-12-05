@@ -1,13 +1,12 @@
-use crate::config::{Config, keyed_variable};
+use crate::config::Config;
 use crate::store::{Store, append_line, io_at, mtime_nanos, write_atomic};
 use crate::toolchain::{self, Toolchain};
-use nanorust::depinfo;
+use nanorust::derive::{self, Facts, Identity, Kind, absolute, under};
 use nanorust::invocation::{self, Emit, Invocation};
-use nanorust::key::{self, Action, Backend, Manifest, Output, PreKeyInput};
+use nanorust::key::{self, Action, Backend, Output};
 use nanorust::policy::{self, Choice, Failure, LlvmReason};
 use nanorust::roots::{Root, Roots};
 use nanorust::sha256::Digest;
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -16,8 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
-pub const NATIVE_FILES_MAX: usize = 4096;
-pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
@@ -225,10 +222,6 @@ struct Prepared {
     pre_key: Digest,
 }
 
-fn under(path: &str, root: &str) -> bool {
-    path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
-}
-
 fn find_upwards(start: &Path, marker: &str) -> Option<PathBuf> {
     start
         .ancestors()
@@ -285,25 +278,54 @@ fn discover_roots(invocation: &Invocation, toolchain: &Toolchain, cwd: &str) -> 
     Roots::new(&unique).map_err(|error| error.to_string())
 }
 
-fn absolute(cwd: &str, path: &str) -> String {
-    if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("{cwd}/{path}")
-    }
+struct Machine<'a> {
+    store: &'a Store,
 }
 
-fn keyed_env() -> Vec<(String, String)> {
-    let mut env: BTreeMap<String, String> = BTreeMap::new();
-    for (name, value) in std::env::vars_os() {
-        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
-            continue;
-        };
-        if keyed_variable(name) {
-            env.insert(name.to_string(), value.to_string());
+impl Facts for Machine<'_> {
+    fn variables(&self) -> Vec<(String, String)> {
+        std::env::vars_os()
+            .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .collect()
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn digest(&self, path: &str) -> Result<Digest, String> {
+        self.store.file_digest(Path::new(path)).map_err(|error| error.to_string())
+    }
+
+    fn kind(&self, path: &str) -> Kind {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => Kind::Directory,
+            Ok(metadata) if metadata.is_file() => Kind::File,
+            _ => Kind::Missing,
         }
     }
-    env.into_iter().collect()
+
+    fn list(&self, directory: &str) -> Vec<(String, u64)> {
+        let mut files: Vec<(String, u64)> = match fs::read_dir(directory) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let metadata = fs::metadata(entry.path()).ok()?;
+                    let path = entry.path().into_os_string().into_string().ok()?;
+                    metadata.is_file().then_some((path, metadata.len()))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        files.sort();
+        files
+    }
+
+    fn modified_nanos(&self, path: &str) -> Result<i128, String> {
+        fs::metadata(path)
+            .map(|metadata| mtime_nanos(&metadata))
+            .map_err(|error| format!("{path}: {error}"))
+    }
 }
 
 fn prepare(
@@ -321,88 +343,7 @@ fn prepare(
         return Err(format!("uses {name}, which reads files the compiler does not report"));
     }
     let roots = discover_roots(invocation, toolchain, cwd)?;
-    let normalize = |text: &str| roots.normalize(text);
-    let args: Vec<String> = key::key_args(&invocation.args).iter().map(|arg| normalize(arg)).collect();
-    let env: Vec<(String, String)> = keyed_env().into_iter().map(|(name, value)| (name, normalize(&value))).collect();
-    let mut inputs: Vec<(String, Digest)> = Vec::new();
-    for item in &invocation.externs {
-        if let Some(path) = &item.path {
-            let real = absolute(cwd, path);
-            let digest = store
-                .file_digest(Path::new(&real))
-                .map_err(|error| format!("extern {}: {error}", item.name))?;
-            inputs.push((normalize(path), digest));
-        }
-    }
-    if let Some(path) = &invocation.codegen_backend {
-        let digest = store
-            .file_digest(Path::new(&absolute(cwd, path)))
-            .map_err(|error| format!("codegen backend: {error}"))?;
-        inputs.push((normalize(path), digest));
-    }
-    let static_library = invocation.native_libraries.iter().any(|library| library.starts_with("static"));
-    let links = invocation.links();
-    for search in &invocation.search_paths {
-        if !matches!(search.kind.as_str(), "native" | "all" | "framework") {
-            continue;
-        }
-        let real = absolute(cwd, &search.path);
-        let normalized = normalize(&real);
-        let inside = normalized.starts_with("<<") && !normalized.starts_with(Root::Sysroot.placeholder());
-        if !inside && !links && !static_library {
-            continue;
-        }
-        let mut files: Vec<(PathBuf, u64)> = match fs::read_dir(&real) {
-            Ok(entries) => entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let metadata = fs::metadata(entry.path()).ok()?;
-                    metadata.is_file().then(|| (entry.path(), metadata.len()))
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        if files.len() > NATIVE_FILES_MAX {
-            return Err(format!("native search path {real} has over {NATIVE_FILES_MAX} files"));
-        }
-        let total: u64 = files.iter().map(|(_, bytes)| bytes).sum();
-        if total > NATIVE_DIRECTORY_BYTES_MAX {
-            return Err(format!("native search path {real} holds over {NATIVE_DIRECTORY_BYTES_MAX} bytes"));
-        }
-        files.sort();
-        for (file, _) in files {
-            let digest = store.file_digest(&file).map_err(|error| error.to_string())?;
-            let text = file.to_str().ok_or("native file name is not UTF-8")?;
-            inputs.push((normalize(text), digest));
-        }
-    }
-    for argument in &invocation.link_args {
-        for token in argument.split([',', '=', ' ', ':']) {
-            if !token.contains('/') {
-                continue;
-            }
-            let real = absolute(cwd, token);
-            let path = Path::new(&real);
-            if path.is_dir() {
-                return Err(format!("linker argument names directory {real}"));
-            }
-            if path.is_file() {
-                let digest = store.file_digest(path).map_err(|error| error.to_string())?;
-                inputs.push((normalize(&real), digest));
-            }
-        }
-    }
-    for manifest in [std::env::var("CARGO_MANIFEST_PATH").ok(), Some(format!("{cwd}/Cargo.toml"))]
-        .into_iter()
-        .flatten()
-    {
-        let path = Path::new(&manifest);
-        if path.is_file() {
-            let digest = store.file_digest(path).map_err(|error| error.to_string())?;
-            inputs.push((normalize(&manifest), digest));
-        }
-    }
-    let linker = if links {
+    let linker = if invocation.links() {
         toolchain::linker_identity(store, invocation.linker.as_deref())?
     } else {
         String::new()
@@ -415,53 +356,24 @@ fn prepare(
         }
         Choice::Llvm(_) => "llvm".to_string(),
     };
-    let normalized_cwd = normalize(cwd);
-    let pre_key = key::pre_key(&PreKeyInput {
+    let identity = Identity {
         toolchain: &toolchain.version,
         backend: &backend_identity,
-        args: &args,
-        cwd: &normalized_cwd,
-        env: &env,
-        inputs: &inputs,
         linker: &linker,
-    });
+    };
+    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine { store })?;
     Ok(Prepared {
-        args,
+        args: derived.args,
         roots,
         cwd: cwd.to_string(),
-        pre_key,
+        pre_key: derived.pre_key,
     })
-}
-
-fn manifest_matches(store: &Store, prepared: &Prepared, manifest: &Manifest) -> bool {
-    for (root, path) in &manifest.pins {
-        if prepared.roots.get(*root) != Some(path.as_str()) {
-            return false;
-        }
-    }
-    for (name, value) in &manifest.env {
-        let current = std::env::var(name)
-            .ok()
-            .map(|value| prepared.roots.normalize(&depinfo::escape_env(&value)));
-        if current != *value {
-            return false;
-        }
-    }
-    for (path, digest) in &manifest.files {
-        let Ok(real) = prepared.roots.expand(path) else { return false };
-        let real = absolute(&prepared.cwd, &real);
-        match store.file_digest(Path::new(&real)) {
-            Ok(found) if found == *digest => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
-        if manifest.digest() != manifest_digest || !manifest_matches(store, prepared, &manifest) {
+        if manifest.digest() != manifest_digest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &Machine { store }) {
             continue;
         }
         let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
@@ -521,14 +433,6 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
     Ok((expand(&action.stdout)?, expand(&action.stderr)?))
 }
 
-fn normalize_round_trip(roots: &Roots, text: &str) -> Result<String, String> {
-    let normalized = roots.normalize(text);
-    if roots.expand(&normalized).as_deref() != Ok(text) {
-        return Err("text does not survive path normalization".to_string());
-    }
-    Ok(normalized)
-}
-
 fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<String, String> {
     let clock = Instant::now();
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
@@ -551,47 +455,26 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
         });
     }
     outputs.sort_by(|left, right| left.name.cmp(&right.name));
-    let dep_info_text = dep_info_text.ok_or("no dep-info")?;
-    let parsed = depinfo::parse(&dep_info_text).map_err(|error| error.to_string())?;
-    let sysroot = prepared.roots.get(Root::Sysroot);
-    let mut files: BTreeMap<String, Digest> = BTreeMap::new();
-    for file in &parsed.files {
-        let real = absolute(&prepared.cwd, file);
-        if sysroot.is_some_and(|sysroot| under(&real, sysroot)) {
-            continue;
-        }
-        let metadata = fs::metadata(&real).map_err(|error| format!("{real}: {error}"))?;
-        let started_nanos = started
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos() as i128);
-        if mtime_nanos(&metadata) > started_nanos {
-            return Err(format!("{real} changed while compiling"));
-        }
-        let digest = store.file_digest(Path::new(&real)).map_err(|error| error.to_string())?;
-        files.insert(normalize_round_trip(&prepared.roots, file)?, digest);
-    }
-    let mut env: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (name, value) in &parsed.env {
-        env.insert(name.clone(), value.as_deref().map(|value| prepared.roots.normalize(value)));
-    }
     if invocation.bitcode_only {
         held = [true; 4];
     }
-    let pins: Vec<(Root, String)> = Root::ALL
-        .into_iter()
-        .filter(|root| held[*root as usize])
-        .filter_map(|root| prepared.roots.get(root).map(|path| (root, path.to_string())))
-        .collect();
-    let manifest = Manifest {
-        files: files.into_iter().collect(),
-        env: env.into_iter().collect(),
-        pins,
-    };
-    let dep_info = normalize_round_trip(&prepared.roots, &dep_info_text)?;
+    let dep_info_text = dep_info_text.ok_or("no dep-info")?;
+    let started_nanos = started
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i128);
+    let manifest = derive::manifest(
+        &dep_info_text,
+        &prepared.roots,
+        &prepared.cwd,
+        &held,
+        started_nanos,
+        &Machine { store },
+    )?;
+    let dep_info = derive::round_trip(&prepared.roots, &dep_info_text)?;
     let dep_info = store.put_blob(dep_info.as_bytes()).map_err(|error| error.to_string())?;
     let text = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "compiler output is not UTF-8")?;
-        Ok(normalize_round_trip(&prepared.roots, text)?.into_bytes())
+        Ok(derive::round_trip(&prepared.roots, text)?.into_bytes())
     };
     let action = Action {
         backend: compiled.backend,

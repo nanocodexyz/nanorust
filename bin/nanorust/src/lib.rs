@@ -1,4 +1,5 @@
 pub mod depinfo;
+pub mod derive;
 pub mod invocation;
 pub mod key;
 pub mod layout;
