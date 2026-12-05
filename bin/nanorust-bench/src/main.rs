@@ -1,1 +1,160 @@
-fn main() {}
+mod census;
+mod checkout;
+mod compiler;
+mod corpus;
+mod measure;
+mod report;
+mod suite;
+mod timing;
+
+use compiler::{Compiler, Profile, Tools};
+use std::path::PathBuf;
+use std::time::Duration;
+use timing::Scenario;
+
+pub type Fallible<T> = Result<T, String>;
+
+pub const TOOLCHAIN_DEFAULT: &str = "nightly-2026-11-13";
+pub const RUNS_DEFAULT: u64 = 3;
+pub const RUNS_MAX: u64 = 100;
+pub const TIMEOUT_SECONDS_DEFAULT: u64 = 3600;
+pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
+
+const USAGE: &str = "usage: nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
+  [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--runs 3]
+  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--markdown]";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Build,
+    Test,
+    Census,
+}
+
+pub struct Options {
+    mode: Mode,
+    pub corpus: PathBuf,
+    pub work: PathBuf,
+    pub repos: Vec<String>,
+    pub compilers: Vec<Compiler>,
+    pub profiles: Vec<Profile>,
+    pub scenarios: Vec<Scenario>,
+    pub runs: u64,
+    pub timeout: Duration,
+    pub markdown: bool,
+    pub tools: Tools,
+}
+
+fn list(text: &str) -> Vec<String> {
+    text.split(',').filter(|part| !part.is_empty()).map(str::to_string).collect()
+}
+
+fn number(text: &str) -> Fallible<u64> {
+    text.parse::<u64>().map_err(|_| format!("{text:?} is not a number"))
+}
+
+fn parse(args: &[String]) -> Fallible<Options> {
+    let mut mode = Mode::Build;
+    let mut corpus = PathBuf::from("bench/corpus.txt");
+    let mut work = PathBuf::from("target/nanorust-bench");
+    let mut repos = Vec::new();
+    let mut compilers = vec![Compiler::Llvm, Compiler::Forge, Compiler::Nanorust];
+    let mut profiles = vec![Profile::Debug, Profile::Release];
+    let mut scenarios = vec![Scenario::Cold, Scenario::Noop, Scenario::Edit, Scenario::Worktree];
+    let mut runs = RUNS_DEFAULT;
+    let mut timeout_seconds = TIMEOUT_SECONDS_DEFAULT;
+    let mut markdown = false;
+    let mut toolchain = TOOLCHAIN_DEFAULT.to_string();
+    let mut forge = None;
+    let mut forge_home = None;
+    let mut nanorust = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let value = || args.get(index + 1).cloned().ok_or_else(|| format!("{flag} needs a value"));
+        let mut consumed = 2;
+        match flag {
+            "build" => (mode, consumed) = (Mode::Build, 1),
+            "test" => (mode, consumed) = (Mode::Test, 1),
+            "census" => (mode, consumed) = (Mode::Census, 1),
+            "--markdown" => (markdown, consumed) = (true, 1),
+            "--corpus" => corpus = PathBuf::from(value()?),
+            "--work" => work = PathBuf::from(value()?),
+            "--repos" => repos = list(&value()?),
+            "--compilers" => compilers = list(&value()?).iter().map(|name| Compiler::parse(name)).collect::<Fallible<_>>()?,
+            "--profiles" => profiles = list(&value()?).iter().map(|name| Profile::parse(name)).collect::<Fallible<_>>()?,
+            "--scenarios" => scenarios = list(&value()?).iter().map(|name| Scenario::parse(name)).collect::<Fallible<_>>()?,
+            "--runs" => runs = number(&value()?)?,
+            "--timeout-seconds" => timeout_seconds = number(&value()?)?,
+            "--toolchain" => toolchain = value()?,
+            "--forge" => forge = Some(PathBuf::from(value()?)),
+            "--forge-home" => forge_home = Some(PathBuf::from(value()?)),
+            "--nanorust" => nanorust = Some(PathBuf::from(value()?)),
+            "-h" | "--help" => return Err(USAGE.to_string()),
+            _ => return Err(format!("unknown argument {flag:?}\n{USAGE}")),
+        }
+        index += consumed;
+    }
+    if runs == 0 || runs > RUNS_MAX {
+        return Err(format!("--runs must be in 1..={RUNS_MAX}"));
+    }
+    if timeout_seconds == 0 {
+        return Err("--timeout-seconds must be positive".to_string());
+    }
+    compilers.sort();
+    compilers.dedup();
+    profiles.sort();
+    profiles.dedup();
+    scenarios.sort();
+    scenarios.dedup();
+    let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
+    let tools = Tools::discover(toolchain, forge, forge_home, nanorust)?;
+    Ok(Options {
+        mode,
+        corpus,
+        work,
+        repos,
+        compilers,
+        profiles,
+        scenarios,
+        runs,
+        timeout: Duration::from_secs(timeout_seconds),
+        markdown,
+        tools,
+    })
+}
+
+fn bench(args: &[String]) -> Fallible<()> {
+    let options = parse(args)?;
+    let text = std::fs::read_to_string(&options.corpus).map_err(|error| format!("corpus {}: {error}", options.corpus.display()))?;
+    let mut repos = corpus::parse(&text)?;
+    if !options.repos.is_empty() {
+        for name in &options.repos {
+            if !repos.iter().any(|repo| &repo.name == name) {
+                return Err(format!("repo {name:?} is not in the corpus"));
+            }
+        }
+        repos.retain(|repo| options.repos.contains(&repo.name));
+    }
+    std::fs::create_dir_all(&options.work).map_err(|error| format!("work dir {}: {error}", options.work.display()))?;
+    for line in options.tools.describe() {
+        println!("{line}");
+    }
+    println!("env removed={}", compiler::removed_env_names().join(","));
+    match options.mode {
+        Mode::Build => timing::run(&options, &repos),
+        Mode::Test => suite::run(&options, &repos),
+        Mode::Census => census::run(&options, &repos),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(dir) = std::env::var_os(CENSUS_DIR_ENV) {
+        std::process::exit(census::wrapper(&PathBuf::from(dir), &args));
+    }
+    if let Err(error) = bench(&args) {
+        eprintln!("nanorust-bench: {error}");
+        std::process::exit(2);
+    }
+}

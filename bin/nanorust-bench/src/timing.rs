@@ -1,0 +1,298 @@
+use crate::Fallible;
+use crate::Options;
+use crate::checkout::{self, Edit};
+use crate::compiler::{self, Compiler, Dirs, Profile, Verb};
+use crate::corpus::{Access, Repo};
+use crate::measure::{self, Sample};
+use crate::report::{self, Cell, Key};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Scenario {
+    Cold,
+    Noop,
+    Edit,
+    Worktree,
+}
+
+impl Scenario {
+    pub fn parse(name: &str) -> Fallible<Scenario> {
+        match name {
+            "cold" => Ok(Scenario::Cold),
+            "noop" => Ok(Scenario::Noop),
+            "edit" => Ok(Scenario::Edit),
+            "worktree" => Ok(Scenario::Worktree),
+            _ => Err(format!("scenario {name:?} is not cold, noop, edit or worktree")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Scenario::Cold => "cold",
+            Scenario::Noop => "noop",
+            Scenario::Edit => "edit",
+            Scenario::Worktree => "worktree",
+        }
+    }
+}
+
+pub fn skip_reason(repo: &Repo) -> Option<String> {
+    if repo.access == Access::Private {
+        return Some(format!("private repo, cloned only where {} is reachable", repo.url));
+    }
+    None
+}
+
+pub struct Prepared {
+    pub checkout: checkout::Checkout,
+}
+
+pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
+    let checkout = match checkout::prepare(&options.work, repo) {
+        Ok(checkout) => checkout,
+        Err(error) => {
+            let why = match skip_reason(repo) {
+                Some(reason) => format!("{reason}: {error}"),
+                None => error,
+            };
+            return Err(why);
+        }
+    };
+    let scratch = options.work.join("scratch");
+    let dirs = Dirs {
+        source: &checkout.source,
+        target: &scratch.join("fetch-target"),
+        store: &scratch,
+        cache: &scratch.join("cache"),
+    };
+    measure::quiet(&mut compiler::fetch(&options.tools, &dirs, &repo.build))?;
+    for need in &repo.needs {
+        if let Some(target) = need.strip_prefix("target:") {
+            let mut rustc = std::process::Command::new("rustc");
+            rustc.env("RUSTUP_TOOLCHAIN", &options.tools.toolchain).args(["--print", "sysroot"]);
+            let output = rustc.output().map_err(|error| format!("rustc: {error}"))?;
+            let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if !sysroot.join("lib/rustlib").join(target).is_dir() {
+                return Err(format!(
+                    "needs target {target}: rustup target add --toolchain {} {target}",
+                    options.tools.toolchain
+                ));
+            }
+        }
+    }
+    Ok(Prepared { checkout })
+}
+
+pub fn artifact_bytes(target: &Path, profile: Profile) -> (u64, u64) {
+    let dir = target.join(profile.name());
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    let mut files: Vec<(String, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
+        let library = name.ends_with(".so") || name.ends_with(".dylib") || name.ends_with(".a");
+        if (executable && !name.contains('.')) || library {
+            files.push((name, meta.len()));
+        }
+    }
+    files.sort();
+    (files.len() as u64, files.iter().map(|(_, bytes)| bytes).sum())
+}
+
+fn count_fallbacks(log: &Path, compiler: Compiler) -> u64 {
+    let Some(marker) = compiler.fallback_marker() else { return 0 };
+    let Ok(text) = std::fs::read_to_string(log) else { return 0 };
+    text.lines().filter(|line| line.contains(marker)).count() as u64
+}
+
+fn last_error(log: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(log) else {
+        return String::new();
+    };
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("error"))
+        .or_else(|| text.lines().rev().find(|line| !line.trim().is_empty()));
+    line.unwrap_or("").trim().chars().take(200).collect()
+}
+
+struct Config {
+    compiler: Compiler,
+    profile: Profile,
+}
+
+struct Paths {
+    target: PathBuf,
+    worktree_target: PathBuf,
+    store: PathBuf,
+    cache: PathBuf,
+}
+
+fn paths(work: &Path, repo: &Repo, config: &Config) -> Paths {
+    let name = format!("{}-{}", config.compiler.name(), config.profile.name());
+    let root = work.join("runs").join(&repo.name).join(name);
+    Paths {
+        target: root.join("target"),
+        worktree_target: root.join("wt-target"),
+        store: root.join("store"),
+        cache: root.join("cache"),
+    }
+}
+
+fn reset(options: &Options, config: &Config, paths: &Paths) -> Fallible<()> {
+    checkout::remove(&paths.target)?;
+    checkout::remove(&paths.worktree_target)?;
+    checkout::remove(&paths.store)?;
+    checkout::remove(&paths.cache)?;
+    if config.compiler == Compiler::Forge {
+        checkout::remove(&options.tools.forge_home.join("native-cache"))?;
+    }
+    Ok(())
+}
+
+fn record(results: &mut BTreeMap<Key, Cell>, key: Key, sample: Sample, round: u64, log: &Path) {
+    eprintln!(
+        "sample repo={} compiler={} profile={} scenario={} round={round} wall_ms={} cpu_ms={} exit={}",
+        key.repo,
+        key.compiler.name(),
+        key.profile.name(),
+        key.scenario.name(),
+        sample.wall_us / 1000,
+        sample.cpu_us / 1000,
+        sample.exit.text()
+    );
+    if !sample.exit.ok() {
+        eprintln!("failure log={} error={:?}", log.display(), last_error(log));
+    }
+    results.entry(key).or_default().samples.push(sample);
+}
+
+fn sequence(
+    options: &Options,
+    repo: &Repo,
+    prepared: &Prepared,
+    config: &Config,
+    round: u64,
+    results: &mut BTreeMap<Key, Cell>,
+) -> Fallible<()> {
+    let paths = paths(&options.work, repo, config);
+    reset(options, config, &paths)?;
+    let logs = options.work.join("logs").join(&repo.name);
+    let key = |scenario| Key {
+        repo: repo.name.clone(),
+        compiler: config.compiler,
+        profile: config.profile,
+        scenario,
+    };
+    let log = |scenario: Scenario| {
+        logs.join(format!(
+            "{}-{}-{}-{round}.log",
+            config.compiler.name(),
+            config.profile.name(),
+            scenario.name()
+        ))
+    };
+    let main = Dirs {
+        source: &prepared.checkout.source,
+        target: &paths.target,
+        store: &paths.store,
+        cache: &paths.cache,
+    };
+    let build = |dirs: &Dirs| compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, dirs, &repo.build);
+    let wants = |scenario| options.scenarios.contains(&scenario);
+    let cold_log = log(Scenario::Cold);
+    let cold = measure::run(build(&main), &cold_log, options.timeout)?;
+    let (artifacts, bytes) = artifact_bytes(&paths.target, config.profile);
+    let fallbacks = count_fallbacks(&cold_log, config.compiler);
+    let cell = results.entry(key(Scenario::Cold)).or_default();
+    cell.artifacts = artifacts;
+    cell.bytes = bytes;
+    cell.fallbacks = fallbacks;
+    let cold_ok = cold.exit.ok();
+    if wants(Scenario::Cold) {
+        record(results, key(Scenario::Cold), cold, round, &cold_log);
+    }
+    if cold_ok {
+        if wants(Scenario::Noop) {
+            let noop_log = log(Scenario::Noop);
+            let sample = measure::run(build(&main), &noop_log, options.timeout)?;
+            record(results, key(Scenario::Noop), sample, round, &noop_log);
+        }
+        if wants(Scenario::Edit) {
+            let edit_log = log(Scenario::Edit);
+            let edit = Edit::apply(&prepared.checkout.source, &repo.edit)?;
+            let sample = measure::run(build(&main), &edit_log, options.timeout);
+            edit.revert()?;
+            checkout::clean(&prepared.checkout.source)?;
+            record(results, key(Scenario::Edit), sample?, round, &edit_log);
+        }
+        if wants(Scenario::Worktree) {
+            let worktree_log = log(Scenario::Worktree);
+            let dirs = Dirs {
+                source: &prepared.checkout.worktree,
+                target: &paths.worktree_target,
+                store: &paths.store,
+                cache: &paths.cache,
+            };
+            let sample = measure::run(build(&dirs), &worktree_log, options.timeout)?;
+            record(results, key(Scenario::Worktree), sample, round, &worktree_log);
+        }
+    } else {
+        eprintln!(
+            "failure repo={} compiler={} profile={} cold build failed, later scenarios skipped",
+            repo.name,
+            config.compiler.name(),
+            config.profile.name()
+        );
+        if !wants(Scenario::Cold) {
+            eprintln!("failure log={} error={:?}", cold_log.display(), last_error(&cold_log));
+        }
+        results.entry(key(Scenario::Cold)).or_default().cold_failures += 1;
+    }
+    reset(options, config, &paths)
+}
+
+pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
+    let mut results: BTreeMap<Key, Cell> = BTreeMap::new();
+    let mut skips: Vec<String> = Vec::new();
+    let mut configs = Vec::new();
+    for &compiler in &options.compilers {
+        if let Err(reason) = options.tools.available(compiler) {
+            skips.push(format!("skip compiler={} reason={reason:?}", compiler.name()));
+            continue;
+        }
+        for &profile in &options.profiles {
+            configs.push(Config { compiler, profile });
+        }
+    }
+    for line in &skips {
+        println!("{line}");
+    }
+    for repo in repos {
+        let prepared = match prepare(options, repo) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let line = format!("skip repo={} reason={reason:?}", repo.name);
+                println!("{line}");
+                skips.push(line);
+                continue;
+            }
+        };
+        for round in 0..options.runs {
+            let count = configs.len();
+            for offset in 0..count {
+                let config = &configs[(offset + round as usize) % count];
+                sequence(options, repo, &prepared, config, round, &mut results)?;
+            }
+        }
+    }
+    report::timing(options, &results, &skips);
+    Ok(())
+}
