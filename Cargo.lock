@@ -48,6 +48,13 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-sim"
 version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
+
+[[package]]
+name = "nanorust-sim-core"
+version = "0.1.0"
 
 [[package]]
 name = "nanorust-x86-64"

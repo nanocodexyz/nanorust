@@ -1,0 +1,103 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Check {
+    RustPrograms,
+    Reducer,
+    IrModules,
+    Encodings,
+    Objects,
+    StoreKeys,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Canary {
+    None,
+    SimMiscompilesRelease,
+    SimReducerKeepsEverything,
+}
+
+impl Check {
+    pub const ALL: &[Check] = &[
+        Check::RustPrograms,
+        Check::Reducer,
+        Check::IrModules,
+        Check::Encodings,
+        Check::Objects,
+        Check::StoreKeys,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Check::RustPrograms => "rust",
+            Check::Reducer => "reducer",
+            Check::IrModules => "ir",
+            Check::Encodings => "encodings",
+            Check::Objects => "objects",
+            Check::StoreKeys => "keys",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Check> {
+        Check::ALL.iter().copied().find(|check| check.name() == name)
+    }
+}
+
+impl Canary {
+    pub const PLANTED: &[Canary] = &[Canary::SimMiscompilesRelease, Canary::SimReducerKeepsEverything];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Canary::None => "none",
+            Canary::SimMiscompilesRelease => "sim-miscompiles-release",
+            Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
+        }
+    }
+
+    pub fn check(self) -> Check {
+        match self {
+            Canary::None => unreachable!("no planted bug"),
+            Canary::SimMiscompilesRelease => Check::RustPrograms,
+            Canary::SimReducerKeepsEverything => Check::Reducer,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Canary> {
+        if name == Canary::None.name() {
+            return Some(Canary::None);
+        }
+        Canary::PLANTED.iter().copied().find(|canary| canary.name() == name)
+    }
+
+    fn index(self) -> u32 {
+        match self {
+            Canary::None => 0,
+            planted => {
+                let position = Canary::PLANTED
+                    .iter()
+                    .position(|candidate| *candidate == planted)
+                    .expect("canary is planted");
+                u32::try_from(position).expect("canary count fits u32") + 1
+            }
+        }
+    }
+}
+
+static ARMED: AtomicU32 = AtomicU32::new(0);
+
+pub fn arm(canary: Canary) {
+    let previous = ARMED.swap(canary.index(), Ordering::SeqCst);
+    assert!(previous == 0 || previous == canary.index(), "a process arms at most one canary");
+}
+
+pub fn armed(canary: Canary) -> bool {
+    assert!(canary != Canary::None);
+    ARMED.load(Ordering::Relaxed) == canary.index()
+}
+
+pub fn armed_canary() -> Canary {
+    match ARMED.load(Ordering::Relaxed) {
+        0 => Canary::None,
+        index => Canary::PLANTED[usize::try_from(index - 1).expect("index fits usize")],
+    }
+}
