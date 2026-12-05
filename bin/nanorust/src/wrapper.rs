@@ -80,14 +80,59 @@ struct Buffered {
     stderr: Vec<u8>,
 }
 
-fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<Buffered> {
-    let output = Command::new(rustc).args(args).args(extra).stdin(Stdio::null()).output()?;
-    Ok(Buffered {
-        raw: output.status.code(),
-        code: status_code(output.status),
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
+pub const ATTEMPT_SECONDS_DEFAULT: u64 = 600;
+
+fn attempt_limit() -> std::time::Duration {
+    let seconds = std::env::var("NANORUST_ATTEMPT_SECONDS")
+        .ok()
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(ATTEMPT_SECONDS_DEFAULT);
+    std::time::Duration::from_secs(seconds.max(1))
+}
+
+fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<Result<Buffered, u64>> {
+    let limit = attempt_limit();
+    let mut child = Command::new(rustc)
+        .args(args)
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let out_thread = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = out_pipe.read_to_end(&mut all);
+        all
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = err_pipe.read_to_end(&mut all);
+        all
+    });
+    let clock = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if clock.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Ok(Err(limit.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(Ok(Buffered {
+        raw: status.code(),
+        code: status_code(status),
+        stdout,
+        stderr,
+    }))
 }
 
 fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
@@ -173,7 +218,9 @@ fn compile(
         let backend = backend.expect("nanorust choice has a backend");
         let mut with_backend = extra.to_vec();
         with_backend.push(format!("-Zcodegen-backend={}", backend.display()));
-        let reason = match run_buffered(rustc, args, &with_backend) {
+        let reason = match run_buffered(rustc, args, &with_backend).and_then(|ran| {
+            ran.map_err(|seconds| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("backend took over {seconds}s")))
+        }) {
             Ok(Buffered {
                 code: 0, stdout, stderr, ..
             }) => {
@@ -200,6 +247,7 @@ fn compile(
                 Failure::Unsupported(reason) => format!("unsupported: {reason}"),
                 Failure::Backend(reason) => reason,
             },
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => error.to_string(),
             Err(error) => format!("cannot run rustc with the backend: {error}"),
         };
         let line = policy::warning_line(crate_name, &reason);

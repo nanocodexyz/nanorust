@@ -139,18 +139,51 @@ pub struct Prepared {
     pub cargo: PathBuf,
 }
 
+fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
+    let mut hasher = nanorust::sha256::Sha256::new();
+    hasher.field("exe", exe.as_os_str().as_encoded_bytes());
+    hasher.field(
+        "mode",
+        if llvm || config.mode == nanorust::policy::Mode::Llvm {
+            b"llvm"
+        } else {
+            b"auto"
+        },
+    );
+    if let Some(backend) = &config.backend {
+        hasher.field("backend", &nanorust::sha256::digest(&fs::read(backend).unwrap_or_default()).0);
+    }
+    let mut crates = config.llvm_crates.clone();
+    crates.sort();
+    for name in &crates {
+        hasher.field("llvm-crate", name.as_bytes());
+    }
+    let stamp = hasher.finish().hex();
+    let directory = config.home.join("wrappers").join(&stamp[..16]);
+    let link = directory.join("nanorust");
+    if fs::read_link(&link).ok().as_deref() == Some(exe) {
+        return Some(link);
+    }
+    fs::create_dir_all(&directory).ok()?;
+    let temporary = directory.join(crate::store::temporary_name("link"));
+    std::os::unix::fs::symlink(exe, &temporary).ok()?;
+    fs::rename(&temporary, &link).ok()?;
+    Some(link)
+}
+
 pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Result<Prepared, String> {
     let environment = locate_toolchain(&chosen_toolchain())?;
     let cargo = environment.sysroot.join("bin").join("cargo");
     let rustc = environment.sysroot.join("bin").join("rustc");
-    let exe = std::env::current_exe().map_err(|error| format!("cannot find own executable: {error}"))?;
+    let real_exe = std::env::current_exe().map_err(|error| format!("cannot find own executable: {error}"))?;
     if let Ok(wrapper) = std::env::var("RUSTC_WRAPPER")
         && !wrapper.is_empty()
-        && Path::new(&wrapper) != exe
+        && Path::new(&wrapper) != real_exe
     {
         eprintln!("nanorust: warning: RUSTC_WRAPPER={wrapper} replaced by nanorust");
     }
     let config = Config::from_env();
+    let exe = choice_wrapper(&config, &real_exe, llvm).unwrap_or(real_exe.clone());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let manifest_path = cargo_args
         .iter()
