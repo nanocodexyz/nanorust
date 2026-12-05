@@ -41,6 +41,7 @@ fn param_text(param: &AbiParam) -> String {
         ParamKind::Zext => format!("{} zext", param.ty),
         ParamKind::Sext => format!("{} sext", param.ty),
         ParamKind::Sret => format!("{} sret", param.ty),
+        ParamKind::Vector => format!("{} vector", param.ty),
         ParamKind::ByVal { size, align } => format!("{} byval({size}, {align})", param.ty),
     }
 }

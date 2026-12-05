@@ -453,6 +453,9 @@ impl Parser {
         } else if self.is_keyword("sret") {
             self.at += 1;
             ParamKind::Sret
+        } else if self.is_keyword("vector") {
+            self.at += 1;
+            ParamKind::Vector
         } else if self.is_keyword("byval") {
             self.at += 1;
             self.punct('(')?;

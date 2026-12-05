@@ -81,7 +81,10 @@ fn arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> R<Vec<Ab
         PassMode::Ignore => Ok(vec![]),
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
             BackendRepr::Scalar(scalar) => Ok(vec![param(crate::module::scalar_type(tcx, scalar)?, attrs)]),
-            BackendRepr::SimdVector { .. } => Ok(vec![AbiParam::new(crate::simd::vector_abi_type(arg.layout)?)]),
+            BackendRepr::SimdVector { .. } => Ok(vec![AbiParam {
+                ty: crate::simd::vector_abi_type(arg.layout)?,
+                kind: ParamKind::Vector,
+            }]),
             _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
@@ -116,6 +119,11 @@ fn arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> R<Vec<Ab
 pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<Signature> {
     let call_conv = match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C => CallConv::C,
+        CanonAbi::X86(rustc_abi::X86Call::SysV64)
+            if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && !tcx.sess.target.is_like_windows =>
+        {
+            CallConv::C
+        }
         other => return unsupported(format!("calling convention {other:?}")),
     };
     let mut params = Vec::new();
@@ -504,9 +512,13 @@ pub fn lower_call<'tcx>(
         call_args.push(pointer);
     }
     let mut ret_temp = None;
+    let dest_in_args = args.iter().any(|arg| match &arg.node {
+        Operand::Move(place) | Operand::Copy(place) => place.local == destination.local,
+        Operand::Constant(_) | Operand::RuntimeChecks(_) => false,
+    });
     if let PassMode::Indirect { .. } = ret_abi.mode {
         let ptr = match dest.inner {
-            CPlaceInner::Addr(ptr, None) => ptr,
+            CPlaceInner::Addr(ptr, None) if !dest_in_args => ptr,
             _ => {
                 let temp = CPlace::new_stack_slot(fx, ret_abi.layout)?;
                 ret_temp = Some(temp);

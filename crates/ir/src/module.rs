@@ -26,6 +26,7 @@ pub enum ParamKind {
     Zext,
     Sext,
     Sret,
+    Vector,
     ByVal { size: u32, align: u32 },
 }
 
