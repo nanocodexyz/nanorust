@@ -37,12 +37,25 @@ fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     offset
 }
 
-pub fn classify_params(abi: Abi, params: &[AbiParam]) -> Lowered<AbiLayout> {
+pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>) -> Lowered<AbiLayout> {
     let mut next_int = 0u8;
     let mut next_float = 0u8;
     let mut stack = 0u32;
     let mut locs = Vec::with_capacity(params.len());
-    for param in params {
+    for (index, param) in params.iter().enumerate() {
+        let anonymous = variadic.is_some_and(|fixed| index as u32 >= fixed);
+        if anonymous && abi == Abi::Darwin {
+            let align = if param.ty == Type::I128 { 16 } else { 8 };
+            stack = stack.next_multiple_of(align);
+            let offset = stack;
+            stack += align.max(param.ty.bytes().next_multiple_of(8));
+            locs.push(if param.ty == Type::I128 {
+                ArgLoc::StackPair { offset }
+            } else {
+                ArgLoc::Stack { offset }
+            });
+            continue;
+        }
         if let ParamKind::ByVal { .. } = param.kind {
             return unsupported("byval parameter");
         }

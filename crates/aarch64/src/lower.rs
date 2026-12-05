@@ -640,7 +640,10 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
-        let layout = classify_params(self.abi, &self.sig.params)?;
+        if self.sig.variadic.is_some() {
+            return unsupported("defining a C-variadic function");
+        }
+        let layout = classify_params(self.abi, &self.sig.params, None)?;
         let params = self.body.block_params(block).to_vec();
         assert!(params.len() == layout.locs.len());
         for (param, loc) in params.iter().zip(layout.locs.iter()) {
@@ -848,7 +851,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_args(&mut self, sig: &Signature, args: &[Value]) -> Lowered<PRegSet> {
-        let layout = classify_params(self.abi, &sig.params)?;
+        let layout = classify_params(self.abi, &sig.params, sig.variadic)?;
         assert!(args.len() == layout.locs.len());
         let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
         let mut uses = PRegSet::EMPTY;
@@ -874,10 +877,12 @@ impl<'a> Lower<'a> {
                 }
                 (ArgLoc::Stack { offset }, Vals::One(reg)) => {
                     let reg = if ty.is_float() { reg } else { self.extend_for_abi(kind, ty, reg) };
+                    let anonymous = sig.variadic.is_some_and(|fixed| index as u32 >= fixed);
                     let op = match (self.abi, ty) {
-                        (Abi::Aapcs64, Type::F32) => MemOp::StrS,
-                        (Abi::Aapcs64, Type::F64) => MemOp::StrD,
+                        (_, Type::F32) if self.abi == Abi::Aapcs64 || anonymous => MemOp::StrS,
+                        (_, Type::F64) if self.abi == Abi::Aapcs64 || anonymous => MemOp::StrD,
                         (Abi::Aapcs64, _) => MemOp::StrX,
+                        (Abi::Darwin, _) if anonymous => MemOp::StrX,
                         (Abi::Darwin, ty) => store_op(ty),
                     };
                     self.push(MInst::ArgMem {
