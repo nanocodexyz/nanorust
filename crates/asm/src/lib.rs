@@ -28,7 +28,10 @@ impl std::error::Error for AsmError {}
 pub enum Class {
     Reg,
     RegAbcd,
+    Xmm,
 }
+
+pub const SLOT_BYTES: usize = 16;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Constraint {
@@ -76,6 +79,12 @@ const RSP: Gpr = Gpr(4);
 const RBP: Gpr = Gpr(5);
 const RSI: Gpr = Gpr(6);
 const RDI: Gpr = Gpr(7);
+
+const XMM_BASE: u8 = 32;
+
+fn is_xmm(reg: Gpr) -> bool {
+    reg.0 >= XMM_BASE
+}
 
 const CALLEE_SAVED: [Gpr; 6] = [RBX, RBP, Gpr(12), Gpr(13), Gpr(14), Gpr(15)];
 const CLASS_ORDER: [Gpr; 14] = [
@@ -146,6 +155,12 @@ fn explicit_gpr(name: &str) -> Option<Gpr> {
     gpr_by_name(name).map(|(gpr, _)| gpr)
 }
 
+fn xmm_by_name(name: &str) -> Option<u8> {
+    let digits = name.strip_prefix("xmm")?;
+    let number = digits.parse::<u8>().ok()?;
+    (number < 16).then_some(number)
+}
+
 pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
     if block.operands.len() > OPERANDS_MAX {
         return Err(AsmError::Unsupported(format!("{} operands", block.operands.len())));
@@ -154,6 +169,11 @@ pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
     let mut assigned: Vec<Option<Gpr>> = vec![None; block.operands.len()];
     for (index, operand) in block.operands.iter().enumerate() {
         if let Constraint::Explicit(name) = &operand.constraint {
+            if let Some(number) = xmm_by_name(name) {
+                taken.push(Gpr(XMM_BASE + number));
+                assigned[index] = Some(Gpr(XMM_BASE + number));
+                continue;
+            }
             let Some(gpr) = explicit_gpr(name) else {
                 if operand.clobber_only && !operand.input {
                     continue;
@@ -174,10 +194,14 @@ pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
         if operand.constant.is_some() {
             continue;
         }
-        let pick = CLASS_ORDER
-            .iter()
-            .find(|gpr| !taken.contains(gpr) && (class == Class::Reg || [RAX, RBX, RCX, RDX].contains(gpr)))
-            .copied();
+        let pick = if class == Class::Xmm {
+            (0..16).map(|number| Gpr(XMM_BASE + number)).find(|reg| !taken.contains(reg))
+        } else {
+            CLASS_ORDER
+                .iter()
+                .find(|gpr| !taken.contains(gpr) && (class == Class::Reg || [RAX, RBX, RCX, RDX].contains(gpr)))
+                .copied()
+        };
         let Some(gpr) = pick else {
             return Err(AsmError::Registers("out of registers".to_string()));
         };
@@ -203,6 +227,16 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
                 let Some(gpr) = assigned[*operand] else {
                     return Err(AsmError::Syntax(format!("operand {operand} has no register")));
                 };
+                if is_xmm(gpr) {
+                    if !matches!(modifier, None | Some('x')) {
+                        return Err(AsmError::Unsupported(format!("xmm modifier {modifier:?}")));
+                    }
+                    if block.att_syntax {
+                        text.push('%');
+                    }
+                    text.push_str(&format!("xmm{}", gpr.0 - XMM_BASE));
+                    continue;
+                }
                 let bytes = match modifier {
                     None | Some('r') => 8,
                     Some('e') => 4,
@@ -229,6 +263,7 @@ struct Mem {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Arg {
+    Xmm(u8),
     Reg(Gpr, u8),
     Imm(i64),
     Mem(Mem, Option<u8>),
@@ -418,6 +453,9 @@ fn parse_arg(text: &str) -> Result<Arg, AsmError> {
     if let Some((gpr, bytes)) = gpr_by_name(&rest) {
         return Ok(Arg::Reg(gpr, bytes));
     }
+    if let Some(number) = xmm_by_name(&rest) {
+        return Ok(Arg::Xmm(number));
+    }
     Ok(Arg::Imm(parse_int(&rest)?))
 }
 
@@ -541,7 +579,17 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
         return Ok(());
     }
     let args: Vec<Arg> = split_args(rest).iter().map(|arg| parse_arg(arg)).collect::<Result<_, _>>()?;
+    if let Some((prefix, opcode)) = sse_opcode(&mnemonic) {
+        return sse(asm, prefix, opcode, &args, line);
+    }
     match (mnemonic.as_str(), args.as_slice()) {
+        ("pmovmskb", [Arg::Reg(dst, 4 | 8), Arg::Xmm(src)]) => {
+            asm.out.push(0x66);
+            if let Some(prefix) = rex(false, dst.0, 0, *src, false) {
+                asm.out.push(prefix);
+            }
+            asm.out.extend_from_slice(&[0x0f, 0xd7, 0xc0 | ((dst.0 & 7) << 3) | (src & 7)]);
+        }
         ("mov", [Arg::Reg(dst, a), Arg::Reg(src, b)]) if a == b => {
             asm.modrm_rr(&[if *a == 1 { 0x88 } else { 0x89 }], src.0, *dst, *a, Some(*src))
         }
@@ -629,6 +677,91 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     Ok(())
 }
 
+fn sse_opcode(mnemonic: &str) -> Option<(Option<u8>, u8)> {
+    Some(match mnemonic {
+        "pcmpeqb" => (Some(0x66), 0x74),
+        "pcmpeqw" => (Some(0x66), 0x75),
+        "pcmpeqd" => (Some(0x66), 0x76),
+        "pcmpgtb" => (Some(0x66), 0x64),
+        "pcmpgtw" => (Some(0x66), 0x65),
+        "pcmpgtd" => (Some(0x66), 0x66),
+        "pand" => (Some(0x66), 0xdb),
+        "pandn" => (Some(0x66), 0xdf),
+        "por" => (Some(0x66), 0xeb),
+        "pxor" => (Some(0x66), 0xef),
+        "paddb" => (Some(0x66), 0xfc),
+        "paddw" => (Some(0x66), 0xfd),
+        "paddd" => (Some(0x66), 0xfe),
+        "paddq" => (Some(0x66), 0xd4),
+        "psubb" => (Some(0x66), 0xf8),
+        "psubw" => (Some(0x66), 0xf9),
+        "psubd" => (Some(0x66), 0xfa),
+        "psubq" => (Some(0x66), 0xfb),
+        "pminub" => (Some(0x66), 0xda),
+        "pmaxub" => (Some(0x66), 0xde),
+        "movdqa" => (Some(0x66), 0x6f),
+        "movdqu" => (Some(0xf3), 0x6f),
+        "movaps" => (None, 0x28),
+        "movapd" => (Some(0x66), 0x28),
+        "movups" => (None, 0x10),
+        "xorps" => (None, 0x57),
+        "xorpd" => (Some(0x66), 0x57),
+        "andps" => (None, 0x54),
+        "andpd" => (Some(0x66), 0x54),
+        "orps" => (None, 0x56),
+        "sqrtss" => (Some(0xf3), 0x51),
+        "sqrtsd" => (Some(0xf2), 0x51),
+        "sqrtps" => (None, 0x51),
+        "sqrtpd" => (Some(0x66), 0x51),
+        "addss" => (Some(0xf3), 0x58),
+        "addsd" => (Some(0xf2), 0x58),
+        "mulss" => (Some(0xf3), 0x59),
+        "mulsd" => (Some(0xf2), 0x59),
+        "subss" => (Some(0xf3), 0x5c),
+        "subsd" => (Some(0xf2), 0x5c),
+        "divss" => (Some(0xf3), 0x5e),
+        "divsd" => (Some(0xf2), 0x5e),
+        "minss" => (Some(0xf3), 0x5d),
+        "minsd" => (Some(0xf2), 0x5d),
+        "maxss" => (Some(0xf3), 0x5f),
+        "maxsd" => (Some(0xf2), 0x5f),
+        _ => return None,
+    })
+}
+
+fn sse(asm: &mut Asm, prefix: Option<u8>, opcode: u8, args: &[Arg], line: &str) -> Result<(), AsmError> {
+    match args {
+        [Arg::Xmm(dst), Arg::Xmm(src)] => {
+            if let Some(prefix) = prefix {
+                asm.out.push(prefix);
+            }
+            if let Some(rex_byte) = rex(false, *dst, 0, *src, false) {
+                asm.out.push(rex_byte);
+            }
+            asm.out.extend_from_slice(&[0x0f, opcode, 0xc0 | ((dst & 7) << 3) | (src & 7)]);
+            Ok(())
+        }
+        [Arg::Xmm(dst), Arg::Mem(mem, _)] => {
+            if let Some(prefix) = prefix {
+                asm.out.push(prefix);
+            }
+            asm.modrm_mem(&[0x0f, opcode], *dst, *mem, 4, None)
+        }
+        [Arg::Mem(mem, _), Arg::Xmm(src)] if matches!(opcode, 0x6f | 0x28 | 0x10) => {
+            if let Some(prefix) = prefix {
+                asm.out.push(prefix);
+            }
+            let store = match opcode {
+                0x6f => 0x7f,
+                0x28 => 0x29,
+                _ => 0x11,
+            };
+            asm.modrm_mem(&[0x0f, store], *src, *mem, 4, None)
+        }
+        _ => Err(AsmError::Unsupported(format!("instruction '{line}'"))),
+    }
+}
+
 fn att_to_intel(line: &str) -> Result<String, AsmError> {
     let line = line.trim();
     if line.is_empty() || line.ends_with(':') {
@@ -704,13 +837,38 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
     }
     asm.push(RSI);
     asm.push(RDI);
+    let slot = |index: usize| (index * SLOT_BYTES) as i32;
+    asm.mov_load(RAX, RSP, 0)?;
+    for (index, operand) in block.operands.iter().enumerate() {
+        if !operand.input || operand.constant.is_some() {
+            continue;
+        }
+        let reg = assigned[index].ok_or_else(|| AsmError::Registers(format!("input {index}")))?;
+        if is_xmm(reg) {
+            asm.out.push(0xf3);
+            asm.modrm_mem(
+                &[0x0f, 0x6f],
+                reg.0 - XMM_BASE,
+                Mem {
+                    base: Some(RAX),
+                    index: None,
+                    disp: slot(index),
+                },
+                4,
+                None,
+            )?;
+        }
+    }
     for (index, operand) in block.operands.iter().enumerate() {
         if !operand.input || operand.constant.is_some() {
             continue;
         }
         let gpr = assigned[index].ok_or_else(|| AsmError::Registers(format!("input {index}")))?;
+        if is_xmm(gpr) {
+            continue;
+        }
         asm.mov_load(gpr, RSP, 0)?;
-        asm.mov_load(gpr, gpr, (index * 8) as i32)?;
+        asm.mov_load(gpr, gpr, slot(index))?;
     }
     asm.out.extend_from_slice(&body);
     if block.noreturn {
@@ -728,15 +886,31 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
                 .ok_or_else(|| AsmError::Registers(format!("output {index}")))
         })
         .collect::<Result<_, _>>()?;
-    for (_, gpr) in &outputs {
+    let gpr_outputs: Vec<(usize, Gpr)> = outputs.iter().copied().filter(|(_, reg)| !is_xmm(*reg)).collect();
+    let xmm_outputs: Vec<(usize, Gpr)> = outputs.iter().copied().filter(|(_, reg)| is_xmm(*reg)).collect();
+    for (_, gpr) in &gpr_outputs {
         asm.push(*gpr);
     }
-    let count = outputs.len();
+    let count = gpr_outputs.len();
     asm.mov_load(RAX, RSP, (count * 8 + 8) as i32)?;
-    for (position, (index, _)) in outputs.iter().enumerate() {
-        let slot = ((count - 1 - position) * 8) as i32;
-        asm.mov_load(RCX, RSP, slot)?;
-        asm.mov_store(RAX, (index * 8) as i32, RCX)?;
+    for (position, (index, _)) in gpr_outputs.iter().enumerate() {
+        let stack = ((count - 1 - position) * 8) as i32;
+        asm.mov_load(RCX, RSP, stack)?;
+        asm.mov_store(RAX, slot(*index), RCX)?;
+    }
+    for (index, reg) in &xmm_outputs {
+        asm.out.push(0xf3);
+        asm.modrm_mem(
+            &[0x0f, 0x7f],
+            reg.0 - XMM_BASE,
+            Mem {
+                base: Some(RAX),
+                index: None,
+                disp: slot(*index),
+            },
+            4,
+            None,
+        )?;
     }
     let drop = (count * 8 + 16) as i32;
     asm.modrm_rr(&[0x81], 0, RSP, 8, None);

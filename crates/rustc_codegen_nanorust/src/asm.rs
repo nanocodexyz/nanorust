@@ -1,6 +1,6 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::CValue;
-use nanorust_ir::{AtomicOrdering, Linkage, MemFlags, Signature, Type, Visibility};
+use nanorust_ir::{AtomicOrdering, Linkage, MemFlags, Signature, Type, Value, Visibility};
 use rustc_abi::BackendRepr;
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
 use rustc_middle::mir::{BasicBlock, InlineAsmOperand};
@@ -84,16 +84,75 @@ pub fn lower_inline_asm<'tcx>(
     Ok(())
 }
 
-fn operand_type<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>) -> R<Type> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Int(Type),
+    Float(Type),
+    Vector,
+}
+
+fn operand_kind<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>) -> R<Kind> {
     match layout.backend_repr {
         BackendRepr::Scalar(scalar) => {
             let ty = crate::module::scalar_type(fx.tcx, scalar)?;
-            if ty.is_float() || ty == Type::I128 {
+            if ty == Type::I128 {
                 return unsupported(format!("inline assembly operand of type {}", layout.ty));
             }
-            Ok(ty)
+            Ok(if ty.is_float() { Kind::Float(ty) } else { Kind::Int(ty) })
         }
+        BackendRepr::SimdVector { .. } if layout.size.bytes() == 16 => Ok(Kind::Vector),
         _ => unsupported(format!("inline assembly operand of type {}", layout.ty)),
+    }
+}
+
+fn store_input<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, buffer: Value, offset: i32, value: CValue<'tcx>) -> R<()> {
+    match operand_kind(fx, value.layout)? {
+        Kind::Int(_) => {
+            let scalar = value.load_scalar(fx)?;
+            let ty = fx.b.body.value_type(scalar);
+            let wide = if ty == Type::Ptr {
+                fx.convert(scalar, Type::I64)?
+            } else {
+                fx.convert_int(scalar, Type::I64, false)?
+            };
+            fx.b.store(MemFlags::aligned(8), wide, buffer, offset);
+        }
+        Kind::Float(_) => {
+            let zero = fx.b.iconst(Type::I64, 0);
+            fx.b.store(MemFlags::aligned(8), zero, buffer, offset);
+            fx.b.store(MemFlags::aligned(8), zero, buffer, offset + 8);
+            let scalar = value.load_scalar(fx)?;
+            fx.b.store(MemFlags::aligned(8), scalar, buffer, offset);
+        }
+        Kind::Vector => {
+            let (ptr, _) = value.force_stack(fx)?;
+            let target = fx.ptr_offset(buffer, i64::from(offset));
+            let size = fx.b.iconst(Type::Ptr, 16);
+            fx.b.memcpy(target, ptr, size);
+        }
+    }
+    Ok(())
+}
+
+fn load_output<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, buffer: Value, offset: i32, place: crate::place::CPlace<'tcx>) -> R<()> {
+    match operand_kind(fx, place.layout)? {
+        Kind::Int(ty) => {
+            let wide = fx.b.load(Type::I64, MemFlags::aligned(8), buffer, offset);
+            let value = if ty == Type::Ptr {
+                fx.convert(wide, Type::Ptr)?
+            } else {
+                fx.convert_int(wide, ty, false)?
+            };
+            place.write_cvalue(fx, CValue::by_val(value, place.layout))
+        }
+        Kind::Float(ty) => {
+            let value = fx.b.load(ty, MemFlags::aligned(8), buffer, offset);
+            place.write_cvalue(fx, CValue::by_val(value, place.layout))
+        }
+        Kind::Vector => {
+            let source = fx.ptr_offset(buffer, i64::from(offset));
+            place.write_cvalue(fx, CValue::by_ref(source, place.layout))
+        }
     }
 }
 
@@ -103,6 +162,7 @@ fn constraint(reg: &InlineAsmRegOrRegClass) -> R<nanorust_asm::Constraint> {
         InlineAsmRegOrRegClass::RegClass(class) => match class.name().as_str() {
             "reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg)),
             "reg_abcd" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegAbcd)),
+            "xmm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Xmm)),
             other => unsupported(format!("inline assembly register class {other}")),
         },
     }
@@ -125,7 +185,7 @@ fn lower_assembled<'tcx>(
         let spec = match operand {
             InlineAsmOperand::In { reg, value } => {
                 let value = fx.lower_operand(value)?;
-                operand_type(fx, value.layout)?;
+                operand_kind(fx, value.layout)?;
                 inputs.push((index, value));
                 nanorust_asm::Operand {
                     constraint: constraint(reg)?,
@@ -140,7 +200,7 @@ fn lower_assembled<'tcx>(
                 let clobber_only = place.is_none();
                 if let Some(place) = place {
                     let place = fx.lower_place(*place)?;
-                    operand_type(fx, place.layout)?;
+                    operand_kind(fx, place.layout)?;
                     outputs.push((index, place));
                 }
                 let constraint = match (reg, clobber_only) {
@@ -163,11 +223,11 @@ fn lower_assembled<'tcx>(
                 out_place,
             } => {
                 let value = fx.lower_operand(in_value)?;
-                operand_type(fx, value.layout)?;
+                operand_kind(fx, value.layout)?;
                 inputs.push((index, value));
                 if let Some(place) = out_place {
                     let place = fx.lower_place(*place)?;
-                    operand_type(fx, place.layout)?;
+                    operand_kind(fx, place.layout)?;
                     outputs.push((index, place));
                 }
                 nanorust_asm::Operand {
@@ -231,18 +291,11 @@ fn lower_assembled<'tcx>(
     let name = format!("{}.nanorust_asm.{index}", fx.mcx.symbol_name(fx.instance));
     let func = fx.mcx.declare_func(&name, sig, Linkage::Import, Visibility::Default)?;
     fx.mcx.precompiled.insert(name, helper.code);
-    let slots = (operands.len().max(1) * 8) as u64;
-    let input_buffer = fx.stack_slot(slots, 8)?;
-    let output_buffer = fx.stack_slot(slots, 8)?;
+    let slots = (operands.len().max(1) * nanorust_asm::SLOT_BYTES) as u64;
+    let input_buffer = fx.stack_slot(slots, 16)?;
+    let output_buffer = fx.stack_slot(slots, 16)?;
     for (index, value) in inputs {
-        let scalar = value.load_scalar(fx)?;
-        let ty = fx.b.body.value_type(scalar);
-        let wide = if ty == Type::Ptr {
-            fx.convert(scalar, Type::I64)?
-        } else {
-            fx.convert_int(scalar, Type::I64, false)?
-        };
-        fx.b.store(MemFlags::aligned(8), wide, input_buffer, (index * 8) as i32);
+        store_input(fx, input_buffer, (index * nanorust_asm::SLOT_BYTES) as i32, value)?;
     }
     fx.b.call(func, &[input_buffer, output_buffer], &[]);
     if block.noreturn || targets.is_empty() {
@@ -250,14 +303,7 @@ fn lower_assembled<'tcx>(
         return Ok(());
     }
     for (index, place) in outputs {
-        let ty = operand_type(fx, place.layout)?;
-        let wide = fx.b.load(Type::I64, MemFlags::aligned(8), output_buffer, (index * 8) as i32);
-        let value = if ty == Type::Ptr {
-            fx.convert(wide, Type::Ptr)?
-        } else {
-            fx.convert_int(wide, ty, false)?
-        };
-        place.write_cvalue(fx, CValue::by_val(value, place.layout))?;
+        load_output(fx, output_buffer, (index * nanorust_asm::SLOT_BYTES) as i32, place)?;
     }
     let block = fx.block(targets[0]);
     fx.b.jump(block, &[]);
