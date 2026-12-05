@@ -1,0 +1,498 @@
+use crate::types::{Type, named_enum};
+
+named_enum!(Lanes {
+    I8x16 = "i8x16",
+    I16x8 = "i16x8",
+    I32x4 = "i32x4",
+    I64x2 = "i64x2",
+    F32x4 = "f32x4",
+    F64x2 = "f64x2",
+});
+
+impl Lanes {
+    pub fn lane(self) -> Type {
+        match self {
+            Lanes::I8x16 => Type::I8,
+            Lanes::I16x8 => Type::I16,
+            Lanes::I32x4 => Type::I32,
+            Lanes::I64x2 => Type::I64,
+            Lanes::F32x4 => Type::F32,
+            Lanes::F64x2 => Type::F64,
+        }
+    }
+
+    pub fn lane_bits(self) -> u32 {
+        self.lane().bits()
+    }
+
+    pub fn count(self) -> u32 {
+        128 / self.lane_bits()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Lanes::F32x4 | Lanes::F64x2)
+    }
+
+    pub fn get(self, vector: u128, index: u32) -> u128 {
+        assert!(index < self.count());
+        let bits = self.lane_bits();
+        (vector >> (index * bits)) & self.lane().mask()
+    }
+
+    pub fn set(self, vector: u128, index: u32, value: u128) -> u128 {
+        assert!(index < self.count());
+        let bits = self.lane_bits();
+        let mask = self.lane().mask() << (index * bits);
+        (vector & !mask) | ((value & self.lane().mask()) << (index * bits))
+    }
+
+    pub fn map2(self, a: u128, b: u128, f: impl Fn(u128, u128) -> u128) -> u128 {
+        let mut out = 0u128;
+        for index in 0..self.count() {
+            out = self.set(out, index, f(self.get(a, index), self.get(b, index)));
+        }
+        out
+    }
+}
+
+named_enum!(VectorOp {
+    Add = "vadd",
+    Sub = "vsub",
+    Mul = "vmul",
+    MinS = "vmin_s",
+    MinU = "vmin_u",
+    MaxS = "vmax_s",
+    MaxU = "vmax_u",
+    And = "vand",
+    Or = "vor",
+    Xor = "vxor",
+    AndNot = "vandnot",
+    CmpEq = "vcmpeq",
+    CmpGtS = "vcmpgt_s",
+    CmpLt = "vcmplt",
+    CmpLe = "vcmple",
+    CmpUnord = "vcmpunord",
+    AvgU = "vavg_u",
+    AddSatS = "vadd_sat_s",
+    AddSatU = "vadd_sat_u",
+    SubSatS = "vsub_sat_s",
+    SubSatU = "vsub_sat_u",
+    Div = "vdiv",
+    FMin = "vfmin",
+    FMax = "vfmax",
+    UnpackLo = "vunpack_lo",
+    UnpackHi = "vunpack_hi",
+    PackS = "vpack_s",
+    PackU = "vpack_u",
+    MulHiS = "vmulhi_s",
+    MulHiU = "vmulhi_u",
+});
+
+impl VectorOp {
+    pub fn legal(self, lanes: Lanes) -> bool {
+        let int = !lanes.is_float();
+        let narrow = matches!(lanes, Lanes::I8x16 | Lanes::I16x8);
+        match self {
+            VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::And | VectorOp::Or | VectorOp::Xor | VectorOp::AndNot => true,
+            VectorOp::CmpEq | VectorOp::UnpackLo | VectorOp::UnpackHi => true,
+            VectorOp::MinS | VectorOp::MinU | VectorOp::MaxS | VectorOp::MaxU | VectorOp::CmpGtS => int,
+            VectorOp::CmpLt | VectorOp::CmpLe | VectorOp::CmpUnord | VectorOp::Div | VectorOp::FMin | VectorOp::FMax => !int,
+            VectorOp::AvgU | VectorOp::AddSatS | VectorOp::AddSatU | VectorOp::SubSatS | VectorOp::SubSatU => narrow,
+            VectorOp::PackS | VectorOp::PackU => matches!(lanes, Lanes::I16x8 | Lanes::I32x4),
+            VectorOp::MulHiS | VectorOp::MulHiU => lanes == Lanes::I16x8,
+        }
+    }
+
+    pub fn eval(self, lanes: Lanes, a: u128, b: u128) -> u128 {
+        assert!(self.legal(lanes));
+        let ty = lanes.lane();
+        let bits = lanes.lane_bits();
+        let mask = ty.mask();
+        let signed = |value: u128| ty.sign_extend(value);
+        let all = |condition: bool| if condition { mask } else { 0 };
+        let saturate_signed = |value: i128| -> u128 {
+            let low = -(1i128 << (bits - 1));
+            let high = (1i128 << (bits - 1)) - 1;
+            (value.clamp(low, high) as u128) & mask
+        };
+        let saturate_unsigned = |value: i128| -> u128 { value.clamp(0, mask as i128) as u128 };
+        if lanes.is_float() {
+            return self.eval_float(lanes, a, b);
+        }
+        match self {
+            VectorOp::Add => lanes.map2(a, b, |x, y| x.wrapping_add(y) & mask),
+            VectorOp::Sub => lanes.map2(a, b, |x, y| x.wrapping_sub(y) & mask),
+            VectorOp::Mul => lanes.map2(a, b, |x, y| x.wrapping_mul(y) & mask),
+            VectorOp::MinS => lanes.map2(a, b, |x, y| if signed(x) <= signed(y) { x } else { y }),
+            VectorOp::MinU => lanes.map2(a, b, |x, y| x.min(y)),
+            VectorOp::MaxS => lanes.map2(a, b, |x, y| if signed(x) >= signed(y) { x } else { y }),
+            VectorOp::MaxU => lanes.map2(a, b, |x, y| x.max(y)),
+            VectorOp::And => a & b,
+            VectorOp::Or => a | b,
+            VectorOp::Xor => a ^ b,
+            VectorOp::AndNot => !a & b,
+            VectorOp::CmpEq => lanes.map2(a, b, |x, y| all(x == y)),
+            VectorOp::CmpGtS => lanes.map2(a, b, |x, y| all(signed(x) > signed(y))),
+            VectorOp::AvgU => lanes.map2(a, b, |x, y| (x + y + 1) >> 1),
+            VectorOp::AddSatS => lanes.map2(a, b, |x, y| saturate_signed(signed(x) + signed(y))),
+            VectorOp::AddSatU => lanes.map2(a, b, |x, y| saturate_unsigned(x as i128 + y as i128)),
+            VectorOp::SubSatS => lanes.map2(a, b, |x, y| saturate_signed(signed(x) - signed(y))),
+            VectorOp::SubSatU => lanes.map2(a, b, |x, y| saturate_unsigned(x as i128 - y as i128)),
+            VectorOp::UnpackLo | VectorOp::UnpackHi => {
+                let half = lanes.count() / 2;
+                let base = if self == VectorOp::UnpackLo { 0 } else { half };
+                let mut out = 0u128;
+                for index in 0..half {
+                    out = lanes.set(out, 2 * index, lanes.get(a, base + index));
+                    out = lanes.set(out, 2 * index + 1, lanes.get(b, base + index));
+                }
+                out
+            }
+            VectorOp::PackS | VectorOp::PackU => {
+                let narrow = if lanes == Lanes::I16x8 { Lanes::I8x16 } else { Lanes::I16x8 };
+                let narrow_bits = narrow.lane_bits();
+                let mut out = 0u128;
+                for (part, source) in [a, b].into_iter().enumerate() {
+                    for index in 0..lanes.count() {
+                        let value = signed(lanes.get(source, index));
+                        let packed = if self == VectorOp::PackS {
+                            let low = -(1i128 << (narrow_bits - 1));
+                            let high = (1i128 << (narrow_bits - 1)) - 1;
+                            value.clamp(low, high) as u128
+                        } else {
+                            value.clamp(0, (1i128 << narrow_bits) - 1) as u128
+                        };
+                        out = narrow.set(out, part as u32 * lanes.count() + index, packed);
+                    }
+                }
+                out
+            }
+            VectorOp::MulHiS => lanes.map2(a, b, |x, y| ((signed(x) * signed(y)) >> bits) as u128 & mask),
+            VectorOp::MulHiU => lanes.map2(a, b, |x, y| (x * y) >> bits),
+            _ => unreachable!("float operations are evaluated separately"),
+        }
+    }
+
+    fn eval_float(self, lanes: Lanes, a: u128, b: u128) -> u128 {
+        let single = lanes == Lanes::F32x4;
+        let mask = lanes.lane().mask();
+        let decode = |bits: u128| {
+            if single {
+                f64::from(f32::from_bits(bits as u32))
+            } else {
+                f64::from_bits(bits as u64)
+            }
+        };
+        let encode = |value: f64| {
+            if single {
+                u128::from((value as f32).to_bits())
+            } else {
+                u128::from(value.to_bits())
+            }
+        };
+        let float = |f: fn(f64, f64) -> f64| {
+            move |x: u128, y: u128| {
+                if single {
+                    let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+                    u128::from((f(f64::from(x), f64::from(y)) as f32).to_bits())
+                } else {
+                    u128::from(f(f64::from_bits(x as u64), f64::from_bits(y as u64)).to_bits())
+                }
+            }
+        };
+        let all = |condition: bool| if condition { mask } else { 0 };
+        let _ = encode;
+        match self {
+            VectorOp::Add => lanes.map2(a, b, float(|x, y| x + y)),
+            VectorOp::Sub => lanes.map2(a, b, float(|x, y| x - y)),
+            VectorOp::Mul => lanes.map2(a, b, float(|x, y| x * y)),
+            VectorOp::Div => lanes.map2(a, b, float(|x, y| x / y)),
+            VectorOp::FMin => lanes.map2(a, b, |x, y| if decode(x) < decode(y) { x } else { y }),
+            VectorOp::FMax => lanes.map2(a, b, |x, y| if decode(x) > decode(y) { x } else { y }),
+            VectorOp::And => a & b,
+            VectorOp::Or => a | b,
+            VectorOp::Xor => a ^ b,
+            VectorOp::AndNot => !a & b,
+            VectorOp::CmpEq => lanes.map2(a, b, |x, y| all(decode(x) == decode(y))),
+            VectorOp::CmpLt => lanes.map2(a, b, |x, y| all(decode(x) < decode(y))),
+            VectorOp::CmpLe => lanes.map2(a, b, |x, y| all(decode(x) <= decode(y))),
+            VectorOp::CmpUnord => lanes.map2(a, b, |x, y| all(decode(x).is_nan() || decode(y).is_nan())),
+            VectorOp::UnpackLo | VectorOp::UnpackHi => {
+                let half = lanes.count() / 2;
+                let base = if self == VectorOp::UnpackLo { 0 } else { half };
+                let mut out = 0u128;
+                for index in 0..half {
+                    out = lanes.set(out, 2 * index, lanes.get(a, base + index));
+                    out = lanes.set(out, 2 * index + 1, lanes.get(b, base + index));
+                }
+                out
+            }
+            _ => unreachable!("illegal float vector operation"),
+        }
+    }
+}
+
+named_enum!(VectorShiftOp {
+    Shl = "vshl",
+    ShrU = "vshr_u",
+    ShrS = "vshr_s",
+});
+
+impl VectorShiftOp {
+    pub fn legal(self, lanes: Lanes) -> bool {
+        match self {
+            VectorShiftOp::Shl | VectorShiftOp::ShrU => matches!(lanes, Lanes::I16x8 | Lanes::I32x4 | Lanes::I64x2),
+            VectorShiftOp::ShrS => matches!(lanes, Lanes::I16x8 | Lanes::I32x4),
+        }
+    }
+
+    pub fn eval(self, lanes: Lanes, vector: u128, amount: u128) -> u128 {
+        assert!(self.legal(lanes));
+        let bits = u128::from(lanes.lane_bits());
+        let ty = lanes.lane();
+        let mut out = 0u128;
+        for index in 0..lanes.count() {
+            let lane = lanes.get(vector, index);
+            let value = match self {
+                VectorShiftOp::Shl => {
+                    if amount >= bits {
+                        0
+                    } else {
+                        (lane << amount) & ty.mask()
+                    }
+                }
+                VectorShiftOp::ShrU => {
+                    if amount >= bits {
+                        0
+                    } else {
+                        lane >> amount
+                    }
+                }
+                VectorShiftOp::ShrS => (ty.sign_extend(lane) >> amount.min(bits - 1)) as u128 & ty.mask(),
+            };
+            out = lanes.set(out, index, value);
+        }
+        out
+    }
+}
+
+named_enum!(X86Op {
+    Sha256Rnds2 = "sha256rnds2",
+    Sha256Msg1 = "sha256msg1",
+    Sha256Msg2 = "sha256msg2",
+    Pshufb = "pshufb",
+    Palignr = "palignr",
+    Pblendw = "pblendw",
+    Pblendvb = "pblendvb",
+    Pmaddwd = "pmaddwd",
+    Psadbw = "psadbw",
+    Crc32U8 = "crc32_u8",
+    Crc32U16 = "crc32_u16",
+    Crc32U32 = "crc32_u32",
+    Crc32U64 = "crc32_u64",
+});
+
+impl X86Op {
+    pub fn arity(self) -> usize {
+        match self {
+            X86Op::Sha256Rnds2 | X86Op::Pblendvb => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn takes_imm(self) -> bool {
+        matches!(self, X86Op::Palignr | X86Op::Pblendw)
+    }
+
+    pub fn operand_types(self) -> [Type; 3] {
+        match self {
+            X86Op::Crc32U8 => [Type::I32, Type::I8, Type::I32],
+            X86Op::Crc32U16 => [Type::I32, Type::I16, Type::I32],
+            X86Op::Crc32U32 => [Type::I32, Type::I32, Type::I32],
+            X86Op::Crc32U64 => [Type::I32, Type::I64, Type::I32],
+            _ => [Type::V128, Type::V128, Type::V128],
+        }
+    }
+
+    pub fn result_type(self) -> Type {
+        match self {
+            X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => Type::I32,
+            _ => Type::V128,
+        }
+    }
+
+    pub fn feature(self) -> u64 {
+        use crate::module::features;
+        match self {
+            X86Op::Sha256Rnds2 | X86Op::Sha256Msg1 | X86Op::Sha256Msg2 => features::SHA,
+            X86Op::Pshufb | X86Op::Palignr => features::SSSE3,
+            X86Op::Pblendw | X86Op::Pblendvb => features::SSE41,
+            X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => features::SSE42,
+            X86Op::Pmaddwd | X86Op::Psadbw => 0,
+        }
+    }
+
+    pub fn eval(self, args: &[u128], imm: u8) -> u128 {
+        assert!(args.len() == self.arity());
+        let (a, b) = (args[0], args[1]);
+        let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
+        match self {
+            X86Op::Sha256Rnds2 => sha256_rounds(a, b, args[2]),
+            X86Op::Sha256Msg1 => {
+                let sigma0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                let w = [dword(a, 0), dword(a, 1), dword(a, 2), dword(a, 3), dword(b, 0)];
+                let mut out = 0u128;
+                for index in 0..4 {
+                    let value = w[index].wrapping_add(sigma0(w[index + 1]));
+                    out = Lanes::I32x4.set(out, index as u32, u128::from(value));
+                }
+                out
+            }
+            X86Op::Sha256Msg2 => {
+                let sigma1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+                let w14 = dword(b, 2);
+                let w15 = dword(b, 3);
+                let w16 = dword(a, 0).wrapping_add(sigma1(w14));
+                let w17 = dword(a, 1).wrapping_add(sigma1(w15));
+                let w18 = dword(a, 2).wrapping_add(sigma1(w16));
+                let w19 = dword(a, 3).wrapping_add(sigma1(w17));
+                [w16, w17, w18, w19]
+                    .iter()
+                    .enumerate()
+                    .fold(0u128, |out, (index, value)| Lanes::I32x4.set(out, index as u32, u128::from(*value)))
+            }
+            X86Op::Pshufb => {
+                let mut out = 0u128;
+                for index in 0..16 {
+                    let control = Lanes::I8x16.get(b, index);
+                    let value = if control & 0x80 != 0 {
+                        0
+                    } else {
+                        Lanes::I8x16.get(a, (control & 15) as u32)
+                    };
+                    out = Lanes::I8x16.set(out, index, value);
+                }
+                out
+            }
+            X86Op::Palignr => {
+                let shift = u32::from(imm);
+                if shift >= 32 {
+                    return 0;
+                }
+                let mut out = 0u128;
+                for index in 0..16 {
+                    let source = index + shift;
+                    let value = match source {
+                        0..=15 => Lanes::I8x16.get(b, source),
+                        16..=31 => Lanes::I8x16.get(a, source - 16),
+                        _ => 0,
+                    };
+                    out = Lanes::I8x16.set(out, index, value);
+                }
+                out
+            }
+            X86Op::Pblendw => {
+                let mut out = 0u128;
+                for index in 0..8 {
+                    let source = if imm & (1 << index) != 0 { b } else { a };
+                    out = Lanes::I16x8.set(out, index, Lanes::I16x8.get(source, index));
+                }
+                out
+            }
+            X86Op::Pblendvb => {
+                let mut out = 0u128;
+                for index in 0..16 {
+                    let source = if Lanes::I8x16.get(args[2], index) & 0x80 != 0 { b } else { a };
+                    out = Lanes::I8x16.set(out, index, Lanes::I8x16.get(source, index));
+                }
+                out
+            }
+            X86Op::Pmaddwd => {
+                let mut out = 0u128;
+                for index in 0..4 {
+                    let pair = |v: u128, j: u32| Type::I16.sign_extend(Lanes::I16x8.get(v, j));
+                    let sum = pair(a, 2 * index) * pair(b, 2 * index) + pair(a, 2 * index + 1) * pair(b, 2 * index + 1);
+                    out = Lanes::I32x4.set(out, index, sum as u128);
+                }
+                out
+            }
+            X86Op::Psadbw => {
+                let mut out = 0u128;
+                for half in 0..2 {
+                    let mut sum = 0u128;
+                    for index in 0..8 {
+                        let x = Lanes::I8x16.get(a, half * 8 + index);
+                        let y = Lanes::I8x16.get(b, half * 8 + index);
+                        sum += x.abs_diff(y);
+                    }
+                    out = Lanes::I64x2.set(out, half, sum);
+                }
+                out
+            }
+            X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => {
+                let bytes = match self {
+                    X86Op::Crc32U8 => 1,
+                    X86Op::Crc32U16 => 2,
+                    X86Op::Crc32U32 => 4,
+                    _ => 8,
+                };
+                let mut crc = a as u32;
+                for index in 0..bytes {
+                    crc ^= ((b >> (8 * index)) & 0xff) as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
+                    }
+                }
+                u128::from(crc)
+            }
+        }
+    }
+}
+
+fn sha256_rounds(state_cdgh: u128, state_abef: u128, words: u128) -> u128 {
+    let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
+    let (mut a, mut b, mut e, mut f) = (
+        dword(state_abef, 3),
+        dword(state_abef, 2),
+        dword(state_abef, 1),
+        dword(state_abef, 0),
+    );
+    let (mut c, mut d, mut g, mut h) = (
+        dword(state_cdgh, 3),
+        dword(state_cdgh, 2),
+        dword(state_cdgh, 1),
+        dword(state_cdgh, 0),
+    );
+    for round in 0..2 {
+        let w = dword(words, round);
+        let choose = (e & f) ^ (!e & g);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 = h.wrapping_add(sum1).wrapping_add(choose).wrapping_add(w);
+        let t2 = sum0.wrapping_add(majority);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    let mut out = 0u128;
+    for (index, value) in [f, e, b, a].iter().enumerate() {
+        out = Lanes::I32x4.set(out, index as u32, u128::from(*value));
+    }
+    out
+}
+
+pub fn shuffle(a: u128, b: u128, mask: &[u8; 16]) -> u128 {
+    let mut out = 0u128;
+    for (index, select) in mask.iter().enumerate() {
+        assert!(*select < 32);
+        let source = if *select < 16 { a } else { b };
+        out = Lanes::I8x16.set(out, index as u32, Lanes::I8x16.get(source, u32::from(*select % 16)));
+    }
+    out
+}

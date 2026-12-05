@@ -98,6 +98,7 @@ pub fn load_op(ty: Type) -> MemOp {
         Type::I16 => MemOp::Ldrh,
         Type::I32 => MemOp::LdrW,
         Type::I64 | Type::Ptr | Type::I128 => MemOp::LdrX,
+        Type::V128 => MemOp::LdrQ,
         Type::F32 => MemOp::LdrS,
         Type::F64 => MemOp::LdrD,
     }
@@ -109,6 +110,7 @@ pub fn store_op(ty: Type) -> MemOp {
         Type::I16 => MemOp::Strh,
         Type::I32 => MemOp::StrW,
         Type::I64 | Type::Ptr | Type::I128 => MemOp::StrX,
+        Type::V128 => MemOp::StrQ,
         Type::F32 => MemOp::StrS,
         Type::F64 => MemOp::StrD,
     }

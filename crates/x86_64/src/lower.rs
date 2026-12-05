@@ -196,7 +196,7 @@ pub fn int_width(ty: Type) -> Width {
         Type::I16 => Width::W16,
         Type::I32 | Type::F32 => Width::W32,
         Type::I64 | Type::Ptr | Type::F64 => Width::W64,
-        Type::I128 => panic!("128-bit values are split before selecting a width"),
+        Type::I128 | Type::V128 => panic!("128-bit values are split before selecting a width"),
     }
 }
 

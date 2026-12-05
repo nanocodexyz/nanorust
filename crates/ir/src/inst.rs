@@ -1,5 +1,6 @@
 use crate::entity::{BlockCall, DataId, FuncId, JumpTable, SigId, StackSlot, Value};
 use crate::types::{Type, named_enum};
+use crate::vector::{Lanes, VectorOp, VectorShiftOp, X86Op};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct ValueList {
@@ -323,6 +324,43 @@ pub enum InstData {
         normal: BlockCall,
         cleanup: BlockCall,
     },
+    Vector {
+        op: VectorOp,
+        lanes: Lanes,
+        args: [Value; 2],
+    },
+    VectorShift {
+        op: VectorShiftOp,
+        lanes: Lanes,
+        args: [Value; 2],
+    },
+    Splat {
+        lanes: Lanes,
+        arg: Value,
+    },
+    ExtractLane {
+        lanes: Lanes,
+        lane: u8,
+        arg: Value,
+    },
+    InsertLane {
+        lanes: Lanes,
+        lane: u8,
+        args: [Value; 2],
+    },
+    Shuffle {
+        args: [Value; 2],
+        mask: u32,
+    },
+    Movemask {
+        lanes: Lanes,
+        arg: Value,
+    },
+    X86 {
+        op: X86Op,
+        imm: u8,
+        args: ValueList,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<InstData>() <= 32);
@@ -391,6 +429,14 @@ impl InstData {
             InstData::Unreachable => "unreachable",
             InstData::Trap => "trap",
             InstData::Invoke { .. } => "invoke",
+            InstData::Vector { op, .. } => op.name(),
+            InstData::VectorShift { op, .. } => op.name(),
+            InstData::Splat { .. } => "splat",
+            InstData::ExtractLane { .. } => "extract_lane",
+            InstData::InsertLane { .. } => "insert_lane",
+            InstData::Shuffle { .. } => "shuffle",
+            InstData::Movemask { .. } => "movemask",
+            InstData::X86 { .. } => "x86",
         }
     }
 }

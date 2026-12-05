@@ -344,6 +344,61 @@ impl FunctionBuilder {
         )
     }
 
+    pub fn vector(&mut self, op: crate::vector::VectorOp, lanes: crate::vector::Lanes, lhs: Value, rhs: Value) -> Value {
+        self.ins1(
+            InstData::Vector {
+                op,
+                lanes,
+                args: [lhs, rhs],
+            },
+            Type::V128,
+        )
+    }
+
+    pub fn vector_shift(&mut self, op: crate::vector::VectorShiftOp, lanes: crate::vector::Lanes, vector: Value, amount: Value) -> Value {
+        self.ins1(
+            InstData::VectorShift {
+                op,
+                lanes,
+                args: [vector, amount],
+            },
+            Type::V128,
+        )
+    }
+
+    pub fn splat(&mut self, lanes: crate::vector::Lanes, arg: Value) -> Value {
+        self.ins1(InstData::Splat { lanes, arg }, Type::V128)
+    }
+
+    pub fn extract_lane(&mut self, lanes: crate::vector::Lanes, arg: Value, lane: u8) -> Value {
+        self.ins1(InstData::ExtractLane { lanes, lane, arg }, lanes.lane())
+    }
+
+    pub fn insert_lane(&mut self, lanes: crate::vector::Lanes, vector: Value, scalar: Value, lane: u8) -> Value {
+        self.ins1(
+            InstData::InsertLane {
+                lanes,
+                lane,
+                args: [vector, scalar],
+            },
+            Type::V128,
+        )
+    }
+
+    pub fn shuffle(&mut self, lhs: Value, rhs: Value, mask: [u8; 16]) -> Value {
+        let mask = self.body.make_shuffle(mask);
+        self.ins1(InstData::Shuffle { args: [lhs, rhs], mask }, Type::V128)
+    }
+
+    pub fn movemask(&mut self, lanes: crate::vector::Lanes, arg: Value) -> Value {
+        self.ins1(InstData::Movemask { lanes, arg }, Type::I32)
+    }
+
+    pub fn x86(&mut self, op: crate::vector::X86Op, args: &[Value], imm: u8) -> Value {
+        let args = self.body.make_list(args);
+        self.ins1(InstData::X86 { op, imm, args }, op.result_type())
+    }
+
     pub fn cast(&mut self, op: CastOp, to: Type, arg: Value) -> Value {
         self.ins1(InstData::Cast { op, to, arg }, to)
     }

@@ -109,6 +109,9 @@ pub fn print_function(module: &Module, func: FuncId) -> String {
         function.visibility,
         sig_text(&function.sig)
     );
+    if function.target_features != 0 {
+        let _ = write!(out, " features 0x{:x}", function.target_features);
+    }
     let Some(body) = &function.body else {
         out.push('\n');
         return out;
@@ -262,6 +265,23 @@ pub(crate) fn print_inst(out: &mut String, body: &Body, inst: Inst) {
             }
         }
         InstData::Unreachable | InstData::Trap => write!(out, "{name}"),
+        InstData::Vector { lanes, args, .. } | InstData::VectorShift { lanes, args, .. } => {
+            write!(out, "{name}.{lanes} {}, {}", args[0], args[1])
+        }
+        InstData::Splat { lanes, arg } | InstData::Movemask { lanes, arg } => write!(out, "{name}.{lanes} {arg}"),
+        InstData::ExtractLane { lanes, lane, arg } => write!(out, "{name}.{lanes} {arg}, {lane}"),
+        InstData::InsertLane { lanes, lane, args } => write!(out, "{name}.{lanes} {}, {}, {lane}", args[0], args[1]),
+        InstData::Shuffle { args, mask } => {
+            let bytes: Vec<String> = body.shuffles[mask as usize].iter().map(|byte| byte.to_string()).collect();
+            write!(out, "{name} {}, {}, [{}]", args[0], args[1], bytes.join(", "))
+        }
+        InstData::X86 { op, imm, args } => {
+            if op.takes_imm() {
+                write!(out, "{name}.{op} {}, {imm}", values_text(body, args))
+            } else {
+                write!(out, "{name}.{op} {}", values_text(body, args))
+            }
+        }
         InstData::Invoke {
             callee,
             args,

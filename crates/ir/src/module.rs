@@ -78,7 +78,26 @@ pub struct Function {
     pub sig: Signature,
     pub linkage: Linkage,
     pub visibility: Visibility,
+    pub target_features: u64,
     pub body: Option<Body>,
+}
+
+pub mod features {
+    pub const SSE3: u64 = 1 << 0;
+    pub const SSSE3: u64 = 1 << 1;
+    pub const SSE41: u64 = 1 << 2;
+    pub const SSE42: u64 = 1 << 3;
+    pub const POPCNT: u64 = 1 << 4;
+    pub const AVX: u64 = 1 << 5;
+    pub const AVX2: u64 = 1 << 6;
+    pub const BMI1: u64 = 1 << 7;
+    pub const BMI2: u64 = 1 << 8;
+    pub const LZCNT: u64 = 1 << 9;
+    pub const SHA: u64 = 1 << 10;
+    pub const AES: u64 = 1 << 11;
+    pub const PCLMULQDQ: u64 = 1 << 12;
+    pub const FMA: u64 = 1 << 13;
+    pub const NEON: u64 = 1 << 32;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -148,6 +167,7 @@ impl Module {
             sig,
             linkage,
             visibility,
+            target_features: 0,
             body: None,
         });
         id

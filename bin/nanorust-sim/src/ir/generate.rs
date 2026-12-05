@@ -280,6 +280,10 @@ impl FunctionGen<'_> {
                 let bits = builder.cast(CastOp::Bitcast, Type::I32, canonical);
                 builder.cast(CastOp::Zext, Type::I64, bits)
             }
+            Type::V128 => {
+                let wide = builder.cast(CastOp::Bitcast, Type::I128, value);
+                self.widen(builder, wide)
+            }
             Type::Ptr => unreachable!("pointers stay out of the pool"),
         }
     }
@@ -289,6 +293,10 @@ impl FunctionGen<'_> {
             Type::I64 => value,
             Type::I8 | Type::I16 | Type::I32 => builder.cast(CastOp::Trunc, ty, value),
             Type::I128 => builder.cast(CastOp::Zext, ty, value),
+            Type::V128 => {
+                let wide = builder.cast(CastOp::Zext, Type::I128, value);
+                builder.cast(CastOp::Bitcast, Type::V128, wide)
+            }
             Type::F64 => {
                 let float = builder.cast(CastOp::Bitcast, Type::F64, value);
                 self.canonical(builder, float)

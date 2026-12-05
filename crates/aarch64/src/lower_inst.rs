@@ -732,6 +732,14 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
+            InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::Shuffle { .. }
+            | InstData::Movemask { .. }
+            | InstData::X86 { .. } => unsupported("vector instruction"),
             InstData::Invoke {
                 callee,
                 args,

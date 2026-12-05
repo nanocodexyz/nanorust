@@ -3,6 +3,7 @@ use crate::function::{BlockCallData, Body, JumpTableData, StackSlotData, ValueDa
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
+use crate::vector::{Lanes, VectorOp, VectorShiftOp, X86Op};
 use std::fmt;
 
 pub const PARSE_TOKENS_MAX: usize = 1 << 28;
@@ -602,6 +603,12 @@ impl Parser {
         let linkage = self.named("linkage", Linkage::from_name)?;
         let visibility = self.named("visibility", Visibility::from_name)?;
         let sig = self.parse_sig()?;
+        let mut target_features = 0u64;
+        if self.is_keyword("features") {
+            self.at += 1;
+            let bits = self.uint()?;
+            target_features = u64::try_from(bits).or_else(|_| self.error(ParseReason::BadNumber { text: bits.to_string() }))?;
+        }
         let mut body_start = None;
         if self.is_punct('{') {
             body_start = Some(self.at);
@@ -625,6 +632,7 @@ impl Parser {
                 sig,
                 linkage,
                 visibility,
+                target_features,
                 body: None,
             },
             body_start,
@@ -870,6 +878,9 @@ impl Parser {
             }
         }
         let opcode = self.ident()?;
+        if let Some((data, result_types)) = self.parse_vector_inst(state, &opcode)? {
+            return self.finish_inst(state, results, data, result_types);
+        }
         let (name, suffix) = match opcode.split_once('.') {
             Some((name, suffix)) => (name.to_string(), Some(self.parse_type_name(suffix)?)),
             None => (opcode.clone(), None),
@@ -1151,6 +1162,113 @@ impl Parser {
                 }
             }
         };
+        self.finish_inst(state, results, data, result_types)
+    }
+
+    fn lane_index(&mut self) -> Result<u8, ParseError> {
+        self.punct(',')?;
+        let lane = self.uint()?;
+        u8::try_from(lane).or_else(|_| self.error(ParseReason::BadNumber { text: lane.to_string() }))
+    }
+
+    fn parse_vector_inst(&mut self, state: &mut BodyState, opcode: &str) -> Result<Option<(InstData, Vec<Type>)>, ParseError> {
+        let (name, suffix) = opcode.split_once('.').unwrap_or((opcode, ""));
+        if name == "shuffle" {
+            let args = self.two(state)?;
+            self.punct(',')?;
+            self.punct('[')?;
+            let mut mask = [0u8; 16];
+            for (index, byte) in mask.iter_mut().enumerate() {
+                if index > 0 {
+                    self.punct(',')?;
+                }
+                let value = self.uint()?;
+                *byte = u8::try_from(value).or_else(|_| self.error(ParseReason::BadNumber { text: value.to_string() }))?;
+            }
+            self.punct(']')?;
+            let mask = state.body.make_shuffle(mask);
+            return Ok(Some((InstData::Shuffle { args, mask }, vec![Type::V128])));
+        }
+        if name == "x86" {
+            let Some(op) = X86Op::from_name(suffix) else {
+                return self.error(ParseReason::UnknownOpcode { name: opcode.to_string() });
+            };
+            let mut values = Vec::with_capacity(op.arity());
+            for index in 0..op.arity() {
+                if index > 0 {
+                    self.punct(',')?;
+                }
+                values.push(self.value(state)?);
+            }
+            let imm = if op.takes_imm() { self.lane_index()? } else { 0 };
+            let args = state.body.make_list(&values);
+            return Ok(Some((InstData::X86 { op, imm, args }, vec![op.result_type()])));
+        }
+        let lane_op = VectorOp::from_name(name).is_some()
+            || VectorShiftOp::from_name(name).is_some()
+            || matches!(name, "splat" | "extract_lane" | "insert_lane" | "movemask");
+        if !lane_op {
+            return Ok(None);
+        }
+        let Some(lanes) = Lanes::from_name(suffix) else {
+            return self.error(ParseReason::UnknownType { name: suffix.to_string() });
+        };
+        let data = if let Some(op) = VectorOp::from_name(name) {
+            (
+                InstData::Vector {
+                    op,
+                    lanes,
+                    args: self.two(state)?,
+                },
+                vec![Type::V128],
+            )
+        } else if let Some(op) = VectorShiftOp::from_name(name) {
+            (
+                InstData::VectorShift {
+                    op,
+                    lanes,
+                    args: self.two(state)?,
+                },
+                vec![Type::V128],
+            )
+        } else {
+            match name {
+                "splat" => (
+                    InstData::Splat {
+                        lanes,
+                        arg: self.value(state)?,
+                    },
+                    vec![Type::V128],
+                ),
+                "movemask" => (
+                    InstData::Movemask {
+                        lanes,
+                        arg: self.value(state)?,
+                    },
+                    vec![Type::I32],
+                ),
+                "extract_lane" => {
+                    let arg = self.value(state)?;
+                    let lane = self.lane_index()?;
+                    (InstData::ExtractLane { lanes, lane, arg }, vec![lanes.lane()])
+                }
+                _ => {
+                    let args = self.two(state)?;
+                    let lane = self.lane_index()?;
+                    (InstData::InsertLane { lanes, lane, args }, vec![Type::V128])
+                }
+            }
+        };
+        Ok(Some(data))
+    }
+
+    fn finish_inst(
+        &mut self,
+        state: &mut BodyState,
+        results: Vec<Value>,
+        data: InstData,
+        result_types: Vec<Type>,
+    ) -> Result<Inst, ParseError> {
         if results.len() != result_types.len() {
             return self.error(ParseReason::ResultCount {
                 expected: result_types.len(),

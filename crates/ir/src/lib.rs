@@ -7,6 +7,7 @@ mod module;
 mod parse;
 mod print;
 mod types;
+mod vector;
 mod verify;
 
 pub use builder::{FunctionBuilder, Variable};
@@ -14,10 +15,13 @@ pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, Stack
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 pub use link::{LinkError, link_modules};
-pub use module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
+pub use module::{
+    AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
+};
 pub use parse::{ParseError, ParseReason, parse_module};
 pub use print::{print_function, print_module};
 pub use types::Type;
+pub use vector::{Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
 pub use verify::{Location, VerifyError, VerifyReason, verify_function, verify_module};
 
 pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;

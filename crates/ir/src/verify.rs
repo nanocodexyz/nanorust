@@ -629,7 +629,7 @@ impl<'a> Checker<'a> {
         let location = self.at_inst(inst);
         match body.insts[inst.index()] {
             InstData::Iconst { ty, imm } => {
-                if !ty.is_int() {
+                if !ty.is_int() && !ty.is_vector() {
                     return fail(location, VerifyReason::TypeInvalid { ty });
                 }
                 if imm & !ty.mask() != 0 {
@@ -648,14 +648,14 @@ impl<'a> Checker<'a> {
             }
             InstData::Unary { op, arg } => {
                 let ty = self.use_value(inst, arg)?;
-                if op.is_float() != ty.is_float() {
+                if op.is_float() != ty.is_float() || ty.is_vector() {
                     return fail(location, VerifyReason::TypeInvalid { ty });
                 }
                 self.expect_results(inst, &[ty])
             }
             InstData::Binary { op, args } => {
                 let ty = self.use_value(inst, args[0])?;
-                if op.is_float() != ty.is_float() {
+                if op.is_float() != ty.is_float() || ty.is_vector() {
                     return fail(location, VerifyReason::TypeInvalid { ty });
                 }
                 if op.is_shift() {
@@ -857,6 +857,79 @@ impl<'a> Checker<'a> {
                 self.expect_results(inst, &[])
             }
             InstData::Unreachable | InstData::Trap => self.expect_results(inst, &[]),
+            InstData::Vector { op, lanes, args } => {
+                if !op.legal(lanes) {
+                    return fail(location, VerifyReason::TypeInvalid { ty: Type::V128 });
+                }
+                self.expect_type(inst, args[0], Type::V128)?;
+                self.expect_type(inst, args[1], Type::V128)?;
+                self.expect_results(inst, &[Type::V128])
+            }
+            InstData::VectorShift { op, lanes, args } => {
+                if !op.legal(lanes) {
+                    return fail(location, VerifyReason::TypeInvalid { ty: Type::V128 });
+                }
+                self.expect_type(inst, args[0], Type::V128)?;
+                self.expect_int(inst, args[1])?;
+                self.expect_results(inst, &[Type::V128])
+            }
+            InstData::Splat { lanes, arg } => {
+                self.expect_type(inst, arg, lanes.lane())?;
+                self.expect_results(inst, &[Type::V128])
+            }
+            InstData::ExtractLane { lanes, lane, arg } => {
+                if u32::from(lane) >= lanes.count() {
+                    return fail(location, VerifyReason::CaseOutOfRange { case: u128::from(lane) });
+                }
+                self.expect_type(inst, arg, Type::V128)?;
+                self.expect_results(inst, &[lanes.lane()])
+            }
+            InstData::InsertLane { lanes, lane, args } => {
+                if u32::from(lane) >= lanes.count() {
+                    return fail(location, VerifyReason::CaseOutOfRange { case: u128::from(lane) });
+                }
+                self.expect_type(inst, args[0], Type::V128)?;
+                self.expect_type(inst, args[1], lanes.lane())?;
+                self.expect_results(inst, &[Type::V128])
+            }
+            InstData::Shuffle { args, mask } => {
+                let Some(bytes) = body.shuffles.get(mask as usize) else {
+                    return fail(location, VerifyReason::CaseOutOfRange { case: u128::from(mask) });
+                };
+                if let Some(byte) = bytes.iter().find(|byte| **byte >= 32) {
+                    return fail(location, VerifyReason::CaseOutOfRange { case: u128::from(*byte) });
+                }
+                self.expect_type(inst, args[0], Type::V128)?;
+                self.expect_type(inst, args[1], Type::V128)?;
+                self.expect_results(inst, &[Type::V128])
+            }
+            InstData::Movemask { lanes, arg } => {
+                if lanes == crate::vector::Lanes::I16x8 {
+                    return fail(location, VerifyReason::TypeInvalid { ty: Type::V128 });
+                }
+                self.expect_type(inst, arg, Type::V128)?;
+                self.expect_results(inst, &[Type::I32])
+            }
+            InstData::X86 { op, imm, args } => {
+                let values = body.list(args);
+                if values.len() != op.arity() {
+                    return fail(
+                        location,
+                        VerifyReason::ArgCount {
+                            expected: op.arity(),
+                            found: values.len(),
+                        },
+                    );
+                }
+                if !op.takes_imm() && imm != 0 {
+                    return fail(location, VerifyReason::CaseOutOfRange { case: u128::from(imm) });
+                }
+                let types = op.operand_types();
+                for (value, ty) in values.iter().zip(types.iter()) {
+                    self.expect_type(inst, *value, *ty)?;
+                }
+                self.expect_results(inst, &[op.result_type()])
+            }
             InstData::Invoke {
                 callee,
                 args,

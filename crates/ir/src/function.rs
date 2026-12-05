@@ -53,6 +53,7 @@ pub struct Body {
     pub block_calls: Vec<BlockCallData>,
     pub jump_tables: Vec<JumpTableData>,
     pub slots: Vec<StackSlotData>,
+    pub shuffles: Vec<[u8; 16]>,
 }
 
 impl Body {
@@ -115,6 +116,14 @@ impl Body {
         let call = BlockCall::new(self.block_calls.len());
         self.block_calls.push(BlockCallData { block, args });
         call
+    }
+
+    pub fn make_shuffle(&mut self, mask: [u8; 16]) -> u32 {
+        if let Some(index) = self.shuffles.iter().position(|existing| *existing == mask) {
+            return index as u32;
+        }
+        self.shuffles.push(mask);
+        self.shuffles.len() as u32 - 1
     }
 
     pub fn make_jump_table(&mut self, cases: Vec<(u128, BlockCall)>, default: BlockCall) -> JumpTable {
@@ -216,7 +225,16 @@ impl Body {
             | InstData::Fence { .. }
             | InstData::Unreachable
             | InstData::Trap => {}
-            InstData::Unary { arg, .. } | InstData::Cast { arg, .. } => f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Cast { arg, .. }
+            | InstData::Splat { arg, .. }
+            | InstData::ExtractLane { arg, .. }
+            | InstData::Movemask { arg, .. } => f(*arg),
+            InstData::Vector { args, .. }
+            | InstData::VectorShift { args, .. }
+            | InstData::InsertLane { args, .. }
+            | InstData::Shuffle { args, .. } => args.iter().for_each(|value| f(*value)),
+            InstData::X86 { args, .. } => self.list(*args).iter().for_each(|value| f(*value)),
             InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => f(*addr),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -259,7 +277,15 @@ impl Body {
 
     pub fn map_direct_args(data: &mut InstData, mut f: impl FnMut(Value) -> Value) {
         match data {
-            InstData::Unary { arg, .. } | InstData::Cast { arg, .. } => *arg = f(*arg),
+            InstData::Unary { arg, .. }
+            | InstData::Cast { arg, .. }
+            | InstData::Splat { arg, .. }
+            | InstData::ExtractLane { arg, .. }
+            | InstData::Movemask { arg, .. } => *arg = f(*arg),
+            InstData::Vector { args, .. }
+            | InstData::VectorShift { args, .. }
+            | InstData::InsertLane { args, .. }
+            | InstData::Shuffle { args, .. } => args.iter_mut().for_each(|value| *value = f(*value)),
             InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = f(*addr),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }

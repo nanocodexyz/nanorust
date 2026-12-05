@@ -92,6 +92,14 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
+            InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::Shuffle { .. }
+            | InstData::Movemask { .. }
+            | InstData::X86 { .. } => unsupported("vector instruction"),
             InstData::Invoke {
                 callee,
                 args,
@@ -214,7 +222,7 @@ impl Lower<'_> {
         if count >= JUMP_TABLE_CASES_MIN {
             let low = ty.sign_extend(data.cases[0].0);
             let high = ty.sign_extend(data.cases[data.cases.len() - 1].0);
-            let span = (high - low) as u128 + 1;
+            let span = if high >= low { (high - low) as u128 + 1 } else { u128::MAX };
             if span <= u128::from(count) * JUMP_TABLE_DENSITY && span <= u128::from(JUMP_TABLE_ENTRIES_MAX) && i32::try_from(low).is_ok() {
                 return self.lower_jump_table(ty, reg, low as i32, span as u32, &data);
             }

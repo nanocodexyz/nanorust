@@ -41,6 +41,7 @@ named_enum!(Type {
     F32 = "f32",
     F64 = "f64",
     Ptr = "ptr",
+    V128 = "v128",
 });
 
 impl Type {
@@ -52,7 +53,7 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 => 8,
-            Type::I128 => 16,
+            Type::I128 | Type::V128 => 16,
             Type::Ptr => Type::POINTER_BYTES,
         }
     }
@@ -66,7 +67,11 @@ impl Type {
     }
 
     pub fn is_int(self) -> bool {
-        !self.is_float()
+        !self.is_float() && !self.is_vector()
+    }
+
+    pub fn is_vector(self) -> bool {
+        self == Type::V128
     }
 
     pub fn mask(self) -> u128 {

@@ -53,7 +53,7 @@ fn c_type(ty: Type) -> &'static str {
         Type::I64 | Type::Ptr => "uint64_t",
         Type::F32 => "float",
         Type::F64 => "double",
-        Type::I128 => "unsigned __int128",
+        Type::I128 | Type::V128 => "unsigned __int128",
     }
 }
 

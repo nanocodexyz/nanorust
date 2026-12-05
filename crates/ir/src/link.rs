@@ -70,6 +70,7 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
                     sig: function.sig.clone(),
                     linkage: Linkage::Local,
                     visibility: function.visibility,
+                    target_features: function.target_features,
                     body: None,
                 });
                 names.insert(name, SymbolRef::Func(id));
@@ -110,6 +111,7 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
                         sig: function.sig.clone(),
                         linkage: function.linkage,
                         visibility: function.visibility,
+                        target_features: function.target_features,
                         body: None,
                     });
                     names.insert(function.name.clone(), SymbolRef::Func(id));

@@ -880,6 +880,49 @@ impl<'m, H: Host> Interp<'m, H> {
                     }
                     InstData::Unreachable => return Err(Trap::Unreachable),
                     InstData::Trap => return Err(Trap::Trap),
+                    InstData::Vector { op, lanes, args } => {
+                        let r = op.eval(lanes, get(&values, args[0]), get(&values, args[1]));
+                        set1(&mut values, r);
+                    }
+                    InstData::VectorShift { op, lanes, args } => {
+                        let amount = get(&values, args[1]) & ty_of(args[1]).mask();
+                        {
+                            let r = op.eval(lanes, get(&values, args[0]), amount);
+                            set1(&mut values, r);
+                        }
+                    }
+                    InstData::Splat { lanes, arg } => {
+                        let lane = get(&values, arg);
+                        let mut out = 0u128;
+                        for index in 0..lanes.count() {
+                            out = lanes.set(out, index, lane);
+                        }
+                        set1(&mut values, out);
+                    }
+                    InstData::ExtractLane { lanes, lane, arg } => {
+                        let r = lanes.get(get(&values, arg), u32::from(lane));
+                        set1(&mut values, r);
+                    }
+                    InstData::InsertLane { lanes, lane, args } => {
+                        let r = lanes.set(get(&values, args[0]), u32::from(lane), get(&values, args[1]));
+                        set1(&mut values, r);
+                    }
+                    InstData::Shuffle { args, mask } => {
+                        let r = nanorust_ir::shuffle(get(&values, args[0]), get(&values, args[1]), &body.shuffles[mask as usize]);
+                        set1(&mut values, r);
+                    }
+                    InstData::Movemask { lanes, arg } => {
+                        let vector = get(&values, arg);
+                        let mut out = 0u128;
+                        for index in 0..lanes.count() {
+                            out |= (lanes.get(vector, index) >> (lanes.lane_bits() - 1)) << index;
+                        }
+                        set1(&mut values, out);
+                    }
+                    InstData::X86 { op, imm, args } => {
+                        let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
+                        set1(&mut values, op.eval(&operands, imm));
+                    }
                     InstData::Invoke {
                         callee,
                         args,
