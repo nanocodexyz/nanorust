@@ -197,12 +197,39 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
     if let Some(trapped) = expected.iter().find(|call| call.result.is_err()) {
         return NativeOutcome::InterpTrap(format!("{}({:x?}) trapped: {:?}", trapped.name, trapped.args, trapped.result));
     }
-    let object = match native::compile_x86_64(module) {
-        Ok(object) => object,
-        Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
-        Err(native::NativeError::Failed(detail)) => return NativeOutcome::BackendFailed(detail),
-    };
-    let result = native::run_x86_64(dir, module, &object, calls);
+    let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
+    for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+        let object = match native::compile_x86_64(module, opt) {
+            Ok(object) => object,
+            Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
+            Err(native::NativeError::Failed(detail)) => return NativeOutcome::BackendFailed(format!("{opt:?}: {detail}")),
+        };
+        let again = native::compile_x86_64(module, opt);
+        if !matches!(&again, Ok(bytes) if *bytes == object) {
+            return NativeOutcome::BackendFailed(format!("{opt:?}: two compilations of the module give different objects"));
+        }
+        if objects.iter().all(|(_, existing)| *existing != object) {
+            objects.push((opt, object));
+        }
+    }
+    for (opt, object) in objects {
+        let checked = compare_native(module, calls, &expected, dir, opt, &object);
+        if !matches!(checked, NativeOutcome::Ran(_)) {
+            return checked;
+        }
+    }
+    NativeOutcome::Ran(expected.len())
+}
+
+fn compare_native(
+    module: &Module,
+    calls: &[(String, Vec<u128>)],
+    expected: &[Call],
+    dir: &std::path::Path,
+    opt: nanorust_backend::OptLevel,
+    object: &[u8],
+) -> NativeOutcome {
+    let result = native::run_x86_64(dir, module, object, calls);
     let _ = std::fs::remove_dir_all(dir);
     let (outcome, values) = match result {
         Ok(ran) => ran,
@@ -214,7 +241,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
         let want = call.result.as_ref().expect("no trap")[0];
         let Some(got) = values.get(index) else {
             return NativeOutcome::Crash(format!(
-                "{}({:x?}) produced no result: {} {}",
+                "{}({:x?}) at {opt:?} produced no result: {} {}",
                 call.name,
                 call.args,
                 outcome.status,
@@ -224,7 +251,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
         let got = canonical_result(ty, *got);
         if got != want {
             return NativeOutcome::Mismatch(format!(
-                "{}({:x?}) -> {ty}: interp {want:#x}, x86-64 {got:#x}",
+                "{}({:x?}) -> {ty}: interp {want:#x}, x86-64 {opt:?} {got:#x}",
                 call.name, call.args
             ));
         }

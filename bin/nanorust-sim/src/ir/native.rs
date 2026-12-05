@@ -1,8 +1,7 @@
 use crate::toolchain::{Outcome, run_command};
-use nanorust_backend::{CodeReloc, CompiledFunction, write_object};
-use nanorust_ir::{FuncId, Linkage, Module, Signature, SymbolRef, Type, Visibility};
-use nanorust_object::{RelocKind, Target};
-use nanorust_x86_64::{Compiler, RelocTarget};
+use nanorust_backend::{BackendError, OptLevel, compile_module};
+use nanorust_ir::{Module, Type};
+use nanorust_object::Target;
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
@@ -10,62 +9,18 @@ use std::time::Duration;
 
 pub const HARNESS_TIMEOUT_SECONDS: u64 = 60;
 pub const NATIVE_RUN_TIMEOUT_SECONDS: u64 = 10;
-pub const CODE_ALIGN_BYTES: u64 = 16;
 
 pub enum NativeError {
     Unsupported(String),
     Failed(String),
 }
 
-fn reloc_kind(kind: nanorust_x86_64::RelocKind) -> RelocKind {
-    match kind {
-        nanorust_x86_64::RelocKind::Pc32 => RelocKind::Pc32,
-        nanorust_x86_64::RelocKind::Plt32 => RelocKind::X86Plt32,
-        nanorust_x86_64::RelocKind::GotPcRel => RelocKind::X86GotPcRel,
-        nanorust_x86_64::RelocKind::GotPcRelX => RelocKind::X86GotPcRelX,
-        nanorust_x86_64::RelocKind::RexGotPcRelX => RelocKind::X86RexGotPcRelX,
+pub fn compile_x86_64(module: &Module, opt: OptLevel) -> Result<Vec<u8>, NativeError> {
+    match compile_module(module, Target::X86_64Linux, opt) {
+        Ok(bytes) => Ok(bytes),
+        Err(BackendError::Unsupported { what, .. }) => Err(NativeError::Unsupported(what)),
+        Err(error) => Err(NativeError::Failed(error.to_string())),
     }
-}
-
-pub fn compile_x86_64(module: &Module) -> Result<Vec<u8>, NativeError> {
-    let mut linked = module.clone();
-    let mut compiler = Compiler::new();
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
-    for index in 0..module.funcs.len() {
-        if module.funcs[index].body.is_none() {
-            compiled.push(None);
-            continue;
-        }
-        let code = compiler
-            .compile_function(module, FuncId::new(index))
-            .map_err(|unsupported| NativeError::Unsupported(unsupported.what))?;
-        let mut relocs = Vec::with_capacity(code.relocs.len());
-        for reloc in &code.relocs {
-            let target = match reloc.target {
-                RelocTarget::Symbol(symbol) => symbol,
-                RelocTarget::Extern(name) => {
-                    let func = match linked.func_by_name(name) {
-                        Some(func) => func,
-                        None => linked.declare_func(name, Signature::new(&[], &[]), Linkage::Import, Visibility::Default),
-                    };
-                    SymbolRef::Func(func)
-                }
-            };
-            relocs.push(CodeReloc {
-                offset: u64::from(reloc.offset),
-                kind: reloc_kind(reloc.kind),
-                target,
-                addend: reloc.addend,
-            });
-        }
-        compiled.push(Some(CompiledFunction {
-            code: code.code,
-            align: CODE_ALIGN_BYTES,
-            relocs,
-        }));
-    }
-    compiled.resize(linked.funcs.len(), None);
-    write_object(&linked, Target::X86_64Linux, &compiled).map_err(|error| NativeError::Failed(format!("write_object: {error}")))
 }
 
 fn c_type(ty: Type) -> &'static str {
