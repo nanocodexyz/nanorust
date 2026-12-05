@@ -1,3 +1,4 @@
+mod corpus_mode;
 mod ir;
 mod keys;
 mod machine;
@@ -154,6 +155,11 @@ struct Options {
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
     nir: Option<(PathBuf, bool)>,
+    corpus: Option<PathBuf>,
+    corpus_root: PathBuf,
+    repos: Vec<String>,
+    nanorust: PathBuf,
+    scoreboard: Option<PathBuf>,
     no_forge: bool,
     forge_strict: bool,
     passthrough: Vec<String>,
@@ -196,6 +202,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         backend: None,
         llvm_mc: None,
         nir: None,
+        corpus: None,
+        corpus_root: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("corpus"),
+        repos: Vec::new(),
+        nanorust: PathBuf::from("target/release/nanorust"),
+        scoreboard: None,
         no_forge: false,
         forge_strict: false,
         passthrough: Vec::new(),
@@ -234,6 +245,14 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
+            "--corpus" => options.corpus = Some(PathBuf::from(&value)),
+            "--corpus-root" => options.corpus_root = PathBuf::from(&value),
+            "--repos" => options.repos = value.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
+            "--nanorust" => options.nanorust = PathBuf::from(&value),
+            "--scoreboard" => {
+                options.scoreboard = Some(PathBuf::from(&value));
+                forwarded = false;
+            }
             "--nir" => options.nir = Some((PathBuf::from(&value), false)),
             "--nir-class" => options.nir = Some((PathBuf::from(&value), true)),
             _ => {
@@ -370,6 +389,7 @@ fn run_inline(options: &Options) -> ExitCode {
     } else {
         let configs: Vec<String> = settings.toolchain.configs().iter().map(|config| config.name()).collect();
         print!("{}", total.summary(options, &configs, failures));
+        score(options, &total, &configs, failures);
     }
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -475,11 +495,68 @@ fn orchestrate(options: &Options) -> ExitCode {
         print!("{block}");
     }
     print!("{}", collected.stats.summary(options, &configs, collected.violations.len()));
+    score(options, &collected.stats, &configs, collected.violations.len());
     if collected.violations.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn score(options: &Options, stats: &Stats, configs: &[String], failures: usize) {
+    let Some(path) = &options.scoreboard else { return };
+    let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
+    let detail = format!(
+        "{} programs, {} runs, {} ir modules, {} native calls, {} keys; configs {}",
+        stats.programs,
+        stats.runs,
+        stats.ir_modules,
+        stats.native_calls,
+        stats.keys,
+        configs.join(",")
+    );
+    let row = [
+        "sim".to_string(),
+        checks.join(","),
+        format!("seeds {}..{}", options.seeds.0, options.seeds.1),
+        format!("{failures} failures"),
+        detail,
+    ];
+    if let Err(error) = corpus_mode::append_scoreboard(path, &[row]) {
+        eprintln!("nanorust-sim: scoreboard: {error}");
+    }
+}
+
+fn run_corpus(options: &Options, corpus: &PathBuf) -> ExitCode {
+    let verdicts = match corpus_mode::run(corpus, &options.corpus_root, &options.repos, &options.nanorust) {
+        Ok(verdicts) => verdicts,
+        Err(error) => {
+            eprintln!("nanorust-sim: corpus: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let agree = verdicts.iter().filter(|verdict| verdict.result == "AGREE").count();
+    let missing = verdicts.iter().filter(|verdict| verdict.result == "MISSING").count();
+    let failing = verdicts.len() - agree - missing;
+    println!("corpus: {agree} agree, {failing} disagree or failed, {missing} missing checkouts");
+    if let Some(path) = &options.scoreboard {
+        let rows: Vec<[String; 5]> = verdicts
+            .iter()
+            .map(|verdict| {
+                [
+                    "corpus".to_string(),
+                    verdict.repo.clone(),
+                    verdict.what.clone(),
+                    verdict.result.clone(),
+                    verdict.detail.clone(),
+                ]
+            })
+            .collect();
+        if let Err(error) = corpus_mode::append_scoreboard(path, &rows) {
+            eprintln!("nanorust-sim: scoreboard: {error}");
+        }
+    }
+    if failing == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn emit(options: &Options, dir: &PathBuf) -> ExitCode {
@@ -579,7 +656,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }
@@ -591,6 +668,9 @@ fn main() -> ExitCode {
     *CANARY_NAME.lock().expect("canary name") = options.canary.name();
     if let Some(dir) = &options.emit {
         return emit(&options, dir);
+    }
+    if let Some(corpus) = &options.corpus {
+        return run_corpus(&options, corpus);
     }
     if let Some((path, machine)) = &options.nir {
         CURRENT.with(|current| current.set((u64::MAX, Check::Native)));
