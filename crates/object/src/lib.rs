@@ -694,6 +694,14 @@ impl Out {
     pub fn i64(&mut self, value: i64) {
         self.bytes.extend_from_slice(&value.to_le_bytes());
     }
+
+    pub fn name16(&mut self, name: &str) {
+        let mut field = [0u8; 16];
+        let bytes = name.as_bytes();
+        assert!(bytes.len() <= 16);
+        field[..bytes.len()].copy_from_slice(bytes);
+        self.bytes.extend_from_slice(&field);
+    }
 }
 
 pub(crate) struct StringTable {
