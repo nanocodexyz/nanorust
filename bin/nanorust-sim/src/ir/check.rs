@@ -201,28 +201,41 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
     if let Some(trapped) = expected.iter().find(|call| call.result.is_err()) {
         return NativeOutcome::InterpTrap(format!("{}({:x?}) trapped: {:?}", trapped.name, trapped.args, trapped.result));
     }
-    let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
-    for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
-        let object = match native::compile_x86_64(module, opt) {
-            Ok(object) => object,
-            Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
-            Err(native::NativeError::Failed(detail)) => return NativeOutcome::BackendFailed(format!("{opt:?}: {detail}")),
-        };
-        let again = native::compile_x86_64(module, opt);
-        if !matches!(&again, Ok(bytes) if *bytes == object) {
-            return NativeOutcome::BackendFailed(format!("{opt:?}: two compilations of the module give different objects"));
+    let mut ran = 0;
+    for target in native::targets() {
+        let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
+        for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+            let object = match native::compile_for(module, target, opt) {
+                Ok(object) => object,
+                Err(native::NativeError::Unsupported(what)) if ran > 0 => {
+                    let _ = what;
+                    return NativeOutcome::Ran(ran);
+                }
+                Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
+                Err(native::NativeError::Failed(detail)) => {
+                    return NativeOutcome::BackendFailed(format!("{} {opt:?}: {detail}", target.name()));
+                }
+            };
+            let again = native::compile_for(module, target, opt);
+            if !matches!(&again, Ok(bytes) if *bytes == object) {
+                return NativeOutcome::BackendFailed(format!(
+                    "{} {opt:?}: two compilations of the module give different objects",
+                    target.name()
+                ));
+            }
+            if objects.iter().all(|(_, existing)| *existing != object) {
+                objects.push((opt, object));
+            }
         }
-        if objects.iter().all(|(_, existing)| *existing != object) {
-            objects.push((opt, object));
+        for (opt, object) in objects {
+            let checked = compare_native(module, calls, &expected, dir, target, opt, &object);
+            match checked {
+                NativeOutcome::Ran(count) => ran += count,
+                other => return other,
+            }
         }
     }
-    for (opt, object) in objects {
-        let checked = compare_native(module, calls, &expected, dir, opt, &object);
-        if !matches!(checked, NativeOutcome::Ran(_)) {
-            return checked;
-        }
-    }
-    NativeOutcome::Ran(expected.len())
+    NativeOutcome::Ran(ran)
 }
 
 fn compare_native(
@@ -230,10 +243,11 @@ fn compare_native(
     calls: &[(String, Vec<u128>)],
     expected: &[Call],
     dir: &std::path::Path,
+    target: nanorust_object::Target,
     opt: nanorust_backend::OptLevel,
     object: &[u8],
 ) -> NativeOutcome {
-    let result = native::run_x86_64(dir, module, object, calls);
+    let result = native::run_on(target, dir, module, object, calls);
     let _ = std::fs::remove_dir_all(dir);
     let (outcome, values) = match result {
         Ok(ran) => ran,
@@ -245,9 +259,10 @@ fn compare_native(
         let want = call.result.as_ref().expect("no trap")[0];
         let Some(got) = values.get(index) else {
             return NativeOutcome::Crash(format!(
-                "{}({:x?}) at {opt:?} produced no result: {} {}",
+                "{}({:x?}) on {} at {opt:?} produced no result: {} {}",
                 call.name,
                 call.args,
+                target.name(),
                 outcome.status,
                 outcome.stderr.lines().next().unwrap_or("")
             ));
@@ -255,8 +270,10 @@ fn compare_native(
         let got = canonical_result(ty, *got);
         if got != want {
             return NativeOutcome::Mismatch(format!(
-                "{}({:x?}) -> {ty}: interp {want:#x}, x86-64 {opt:?} {got:#x}",
-                call.name, call.args
+                "{}({:x?}) -> {ty}: interp {want:#x}, {} {opt:?} {got:#x}",
+                call.name,
+                call.args,
+                target.name()
             ));
         }
     }

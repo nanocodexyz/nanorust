@@ -15,8 +15,30 @@ pub enum NativeError {
     Failed(String),
 }
 
-pub fn compile_x86_64(module: &Module, opt: OptLevel) -> Result<Vec<u8>, NativeError> {
-    match compile_module(module, Target::X86_64Linux, opt) {
+pub fn aarch64_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        [crate::toolchain::AARCH64_LINKER, crate::toolchain::AARCH64_QEMU]
+            .iter()
+            .all(|program| {
+                Command::new(program)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            })
+    })
+}
+
+pub fn targets() -> Vec<Target> {
+    let mut targets = vec![Target::X86_64Linux];
+    if aarch64_available() {
+        targets.push(Target::Aarch64Linux);
+    }
+    targets
+}
+
+pub fn compile_for(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, NativeError> {
+    match compile_module(module, target, opt) {
         Ok(bytes) => Ok(bytes),
         Err(BackendError::Unsupported { what, .. }) => Err(NativeError::Unsupported(what)),
         Err(error) => Err(NativeError::Failed(error.to_string())),
@@ -75,12 +97,22 @@ pub fn harness_source(module: &Module, calls: &[(String, Vec<u128>)]) -> String 
     out
 }
 
-pub fn run_x86_64(dir: &Path, module: &Module, object: &[u8], calls: &[(String, Vec<u128>)]) -> Result<(Outcome, Vec<u128>), NativeError> {
+pub fn run_on(
+    target: Target,
+    dir: &Path,
+    module: &Module,
+    object: &[u8],
+    calls: &[(String, Vec<u128>)],
+) -> Result<(Outcome, Vec<u128>), NativeError> {
+    let emulated = target == Target::Aarch64Linux;
     std::fs::create_dir_all(dir).map_err(|error| NativeError::Failed(format!("mkdir: {error}")))?;
     std::fs::write(dir.join("module.o"), object).map_err(|error| NativeError::Failed(format!("write: {error}")))?;
     std::fs::write(dir.join("harness.c"), harness_source(module, calls)).map_err(|error| NativeError::Failed(format!("write: {error}")))?;
-    let mut link = Command::new("cc");
+    let mut link = Command::new(if emulated { crate::toolchain::AARCH64_LINKER } else { "cc" });
     link.current_dir(dir).args(["-O0", "-o", "harness", "harness.c", "module.o", "-lm"]);
+    if emulated {
+        link.arg("-static");
+    }
     let linked = run_command(&mut link, Duration::from_secs(HARNESS_TIMEOUT_SECONDS)).map_err(NativeError::Failed)?;
     if linked.status != "exit 0" {
         return Err(NativeError::Failed(format!(
@@ -89,8 +121,19 @@ pub fn run_x86_64(dir: &Path, module: &Module, object: &[u8], calls: &[(String, 
             linked.stderr.lines().take(8).collect::<Vec<_>>().join(" | ")
         )));
     }
-    let mut run = Command::new(dir.join("harness"));
-    let outcome = run_command(&mut run, Duration::from_secs(NATIVE_RUN_TIMEOUT_SECONDS)).map_err(NativeError::Failed)?;
+    let mut run = if emulated {
+        let mut run = Command::new(crate::toolchain::AARCH64_QEMU);
+        run.arg(dir.join("harness"));
+        run
+    } else {
+        Command::new(dir.join("harness"))
+    };
+    let seconds = if emulated {
+        NATIVE_RUN_TIMEOUT_SECONDS * 4
+    } else {
+        NATIVE_RUN_TIMEOUT_SECONDS
+    };
+    let outcome = run_command(&mut run, Duration::from_secs(seconds)).map_err(NativeError::Failed)?;
     let values = outcome
         .stdout
         .lines()
