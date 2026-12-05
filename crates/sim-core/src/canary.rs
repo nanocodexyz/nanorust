@@ -15,6 +15,7 @@ pub enum Check {
 pub enum Canary {
     None,
     SimMiscompilesRelease,
+    SimMiscompilesNanorust,
     SimReducerKeepsEverything,
 }
 
@@ -47,12 +48,17 @@ impl Check {
 }
 
 impl Canary {
-    pub const PLANTED: &[Canary] = &[Canary::SimMiscompilesRelease, Canary::SimReducerKeepsEverything];
+    pub const PLANTED: &[Canary] = &[
+        Canary::SimMiscompilesRelease,
+        Canary::SimMiscompilesNanorust,
+        Canary::SimReducerKeepsEverything,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Canary::None => "none",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
+            Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
         }
     }
@@ -60,7 +66,7 @@ impl Canary {
     pub fn check(self) -> Check {
         match self {
             Canary::None => unreachable!("no planted bug"),
-            Canary::SimMiscompilesRelease => Check::RustPrograms,
+            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust => Check::RustPrograms,
             Canary::SimReducerKeepsEverything => Check::Reducer,
         }
     }

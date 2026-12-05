@@ -393,6 +393,7 @@ fn absorb(stdout: &str, collected: &mut Collected) -> Option<u64> {
         if let Some(seed) = line.strip_prefix("begin ") {
             last_begun = seed.parse::<u64>().ok();
         } else if line.starts_with("violation ") {
+            eprintln!("{}", line.chars().take(300).collect::<String>());
             block = Some((last_begun.unwrap_or(u64::MAX), format!("{line}\n")));
         } else {
             collected.stats.decode_line(line);

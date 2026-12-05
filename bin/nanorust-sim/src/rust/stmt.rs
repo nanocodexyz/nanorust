@@ -79,8 +79,13 @@ impl Gen {
         let hashed: Vec<String> = (0..fields.len())
             .map(|field| format!("        a = mix(a, self.f{field}.hsh());\n"))
             .collect();
+        let drop = if copy == "Clone" && self.chance(400) {
+            format!("\nimpl Drop for S{index} {{\n    fn drop(&mut self) {{\n        drop_note(self.hsh() ^ {index});\n    }}\n}}\n")
+        } else {
+            String::new()
+        };
         format!(
-            "#[derive({copy}, Debug, PartialEq)]\nstruct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n",
+            "#[derive({copy}, Debug, PartialEq)]\nstruct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n{drop}",
             declared.concat(),
             0x51 + index,
             hashed.concat()
@@ -230,7 +235,11 @@ impl Gen {
             declared.push("d: u32".to_string());
             scope.push(Var::value("d", Ty::Int(Int::U32), false));
         }
-        let count = self.between(0, PARAMS_MAX);
+        let count = if self.chance(150) {
+            self.between(5, 9)
+        } else {
+            self.between(0, PARAMS_MAX)
+        };
         let ref_mut_weight = if depth_max.is_none() && method_of.is_none() { 2 } else { 0 };
         for position in 0..count {
             let ty = self.ty(2);
@@ -349,7 +358,7 @@ impl Gen {
             self.budget -= 1;
             self.stmt(0, &mut body);
         }
-        body.push(Stmt::line("println!(\"{}\", *h);", Vec::new()));
+        body.push(Stmt::line("println!(\"{} {}\", *h, DROPS.load(Ordering::SeqCst));", Vec::new()));
         if self.chance(100) {
             body.push(Stmt::line("std::process::exit((*h % 3) as i32);", Vec::new()));
         }
@@ -455,6 +464,7 @@ impl Gen {
             traits,
             2 * nest,
             3,
+            4,
         ];
         for _ in 0..8 {
             let before = out.len();
@@ -482,6 +492,7 @@ impl Gen {
                 15 => self.closure_let(out),
                 16 => self.dyn_stmt(out),
                 18 => self.abi_stmt(out),
+                19 => self.library_stmt(out),
                 _ => self.loop_stmt(depth, out),
             }
             if out.len() > before {

@@ -124,6 +124,7 @@ impl Toolchain {
                 optimize: true,
             })
             && armed(Canary::SimMiscompilesRelease)
+            || config.backend == Backend::Nanorust && armed(Canary::SimMiscompilesNanorust)
         {
             source.replace("(h >> 29)", "(h >> 28)")
         } else {

@@ -28,6 +28,12 @@ fn mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ (h >> 29)
 }
 
+static DROPS: AtomicU64 = AtomicU64::new(0);
+
+fn drop_note(v: u64) {
+    let _ = DROPS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| Some(mix(d, v)));
+}
+
 fn cap(s: String) -> String {
     s.chars().take(48).collect()
 }
