@@ -96,6 +96,8 @@ pub enum Nanorust {
 
 pub struct Tools {
     pub toolchain: String,
+    pub cargo: PathBuf,
+    pub rustc: PathBuf,
     pub forge: Option<PathBuf>,
     pub forge_home: PathBuf,
     pub nanorust: Option<Nanorust>,
@@ -107,11 +109,26 @@ fn home() -> Fallible<PathBuf> {
         .ok_or_else(|| "HOME is not set".to_string())
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+fn toolchain_tool(toolchain: &str, name: &str) -> PathBuf {
+    let output = Command::new("rustup").args(["which", "--toolchain", toolchain, name]).output();
+    match output {
+        Ok(output) if output.status.success() => PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
+        _ => PathBuf::from(name),
+    }
+}
+
+fn forge_version(home: &Path) -> String {
+    let Ok(text) = std::fs::read_to_string(home.join("manifest.json")) else {
+        return "unknown".to_string();
+    };
+    let field = |key: &str| {
+        let needle = format!(r#""{key}": ""#);
+        text.find(&needle)
+            .and_then(|at| text[at + needle.len()..].split('"').next())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    format!("{} {}", field("version"), field("git_sha"))
 }
 
 fn version(program: &Path, args: &[&str]) -> String {
@@ -135,9 +152,7 @@ impl Tools {
                 None => home()?.join(".forge"),
             },
         };
-        let forge = forge
-            .or_else(|| on_path("forge"))
-            .or_else(|| Some(forge_home.join("bin/forge")).filter(|path| path.is_file()));
+        let forge = forge.or_else(|| Some(forge_home.join("bin/forge")).filter(|path| path.is_file()));
         let nanorust = match nanorust {
             Some(path) => {
                 let path = std::path::absolute(&path).map_err(|error| format!("nanorust {}: {error}", path.display()))?;
@@ -153,8 +168,12 @@ impl Tools {
             }
             None => None,
         };
+        let cargo = toolchain_tool(&toolchain, "cargo");
+        let rustc = toolchain_tool(&toolchain, "rustc");
         Ok(Tools {
             toolchain,
+            cargo,
+            rustc,
             forge,
             forge_home,
             nanorust,
@@ -173,18 +192,22 @@ impl Tools {
 
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        let mut rustc = Command::new("rustc");
-        rustc.env("RUSTUP_TOOLCHAIN", &self.toolchain);
-        let rustc_version = match rustc.arg("-V").output() {
-            Ok(output) => String::from_utf8_lossy(&output.stdout).trim().to_string(),
-            Err(error) => format!("unavailable ({error})"),
-        };
-        lines.push(format!("tool name=rustc toolchain={} version={rustc_version:?}", self.toolchain));
+        lines.push(format!(
+            "tool name=rustc toolchain={} path={} version={:?}",
+            self.toolchain,
+            self.rustc.display(),
+            version(&self.rustc, &["-V"])
+        ));
+        lines.push(format!(
+            "tool name=cargo path={} version={:?}",
+            self.cargo.display(),
+            version(&self.cargo, &["-V"])
+        ));
         match &self.forge {
             Some(path) => lines.push(format!(
                 "tool name=forge path={} version={:?}",
                 path.display(),
-                version(path, &["--version"])
+                forge_version(&self.forge_home)
             )),
             None => lines.push("tool name=forge path=none".to_string()),
         }
@@ -229,13 +252,14 @@ pub struct Dirs<'a> {
     pub cache: &'a Path,
 }
 
-pub fn clean(command: &mut Command, toolchain: &str, dirs: &Dirs) {
+pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
     for name in removed_env_names() {
         command.env_remove(name);
     }
     command
         .current_dir(dirs.source)
-        .env("RUSTUP_TOOLCHAIN", toolchain)
+        .env("RUSTUP_TOOLCHAIN", &tools.toolchain)
+        .env("RUSTC", &tools.rustc)
         .env("RUSTC_WRAPPER", "")
         .env("CARGO_BUILD_RUSTC_WRAPPER", "")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
@@ -258,9 +282,9 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
             Command::new(forge)
         }
         (Compiler::Nanorust, Some(Nanorust::Driver(path))) => Command::new(path),
-        _ => Command::new("cargo"),
+        _ => Command::new(&tools.cargo),
     };
-    clean(&mut command, &tools.toolchain, dirs);
+    clean(&mut command, tools, dirs);
     command.arg(verb_name);
     if profile == Profile::Release {
         command.arg("--release");
@@ -272,7 +296,11 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
     match compiler {
         Compiler::Llvm => {}
         Compiler::Forge => {
-            command.env("FORGE_HOME", &tools.forge_home).env("FORGE_STORE", dirs.store);
+            command
+                .env("FORGE_HOME", &tools.forge_home)
+                .env("FORGE_STORE", dirs.store)
+                .env("FORGE_CARGO", &tools.cargo)
+                .env("FORGE_RUSTC", &tools.rustc);
         }
         Compiler::Nanorust => match &tools.nanorust {
             Some(Nanorust::Driver(_)) => {
@@ -288,8 +316,8 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
 }
 
 pub fn fetch(tools: &Tools, dirs: &Dirs, args: &[String]) -> Command {
-    let mut command = Command::new("cargo");
-    clean(&mut command, &tools.toolchain, dirs);
+    let mut command = Command::new(&tools.cargo);
+    clean(&mut command, tools, dirs);
     command.arg("fetch");
     if args.iter().any(|arg| arg == "--locked") {
         command.arg("--locked");

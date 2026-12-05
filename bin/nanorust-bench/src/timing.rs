@@ -69,8 +69,8 @@ pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
     measure::quiet(&mut compiler::fetch(&options.tools, &dirs, &repo.build))?;
     for need in &repo.needs {
         if let Some(target) = need.strip_prefix("target:") {
-            let mut rustc = std::process::Command::new("rustc");
-            rustc.env("RUSTUP_TOOLCHAIN", &options.tools.toolchain).args(["--print", "sysroot"]);
+            let mut rustc = std::process::Command::new(&options.tools.rustc);
+            rustc.args(["--print", "sysroot"]);
             let output = rustc.output().map_err(|error| format!("rustc: {error}"))?;
             let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
             if !sysroot.join("lib/rustlib").join(target).is_dir() {
