@@ -2,11 +2,12 @@ use crate::abi::Abi;
 use crate::emit::{EMIT_SCRATCH, Frame, emit_function};
 use crate::encode::Encoder;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::minst::LANDING_PAD_NONE;
 use crate::minst::{float_preg, int_preg};
 use nanorust_codegen::{Allocation, Allocator, MachineEnv};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::RelocKind;
-use nanorust_object::unwind::{CallSite, Cfi};
+use nanorust_object::unwind::{Action, CallSite, Cfi};
 
 pub const ALLOCATABLE_INTS: [u8; 26] = [
     9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
@@ -17,6 +18,7 @@ pub const ALLOCATABLE_FLOATS: [u8; 31] = [
 pub const SCRATCH_INT: u8 = 17;
 pub const SCRATCH_FLOAT: u8 = 31;
 pub const FUNCTION_ALIGN_BYTES: u64 = 4;
+pub const PERSONALITY: &str = "rust_eh_personality";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CodeReloc {
@@ -82,12 +84,33 @@ impl Compiler {
             return unsupported("stack frame larger than the AArch64 frame limits");
         };
         self.encoder = Encoder::new();
-        let cfi = match emit_function(&lowered.func, &self.allocation, &frame, &mut self.encoder) {
-            Ok(cfi) => cfi,
+        let emitted = match emit_function(&lowered.func, &self.allocation, &frame, &mut self.encoder) {
+            Ok(emitted) => emitted,
             Err(error) => return unsupported(format!("encoding: {error}")),
         };
         if let Err(error) = self.encoder.finish() {
             return unsupported(format!("encoding: {error}"));
+        }
+        let mut call_sites = Vec::new();
+        if lowered.has_landing_pads {
+            for &(start, end, pad) in &emitted.calls {
+                let landing_pad = if pad == LANDING_PAD_NONE {
+                    None
+                } else {
+                    self.encoder.label_offset(emitted.labels[pad as usize])
+                };
+                let action = if lowered.catch_pads.binary_search(&pad).is_ok() {
+                    Action::CatchAll
+                } else {
+                    Action::Cleanup
+                };
+                call_sites.push(CallSite {
+                    start,
+                    length: end - start,
+                    landing_pad,
+                    action,
+                });
+            }
         }
         let relocs = self
             .encoder
@@ -103,9 +126,13 @@ impl Compiler {
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
             relocs,
-            cfi,
-            call_sites: Vec::new(),
-            personality: None,
+            cfi: emitted.cfi,
+            call_sites,
+            personality: if lowered.has_landing_pads {
+                Some(RelocTarget::Extern(PERSONALITY))
+            } else {
+                None
+            },
         })
     }
 }

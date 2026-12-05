@@ -1,3 +1,4 @@
+use crate::encode::Sym;
 use crate::encode::{EncodeError, Encoder, Label};
 use crate::inst::{
     AddOp, Addr, BitfieldOp, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicOp, MemOp, MemSize, MovOp, PairClass, PairMode, PairOp, Shift,
@@ -94,6 +95,7 @@ pub struct Emitter<'a> {
     pub encoder: &'a mut Encoder,
     pub frame: &'a Frame,
     pub cfi: Vec<(u32, Cfi)>,
+    pub calls: Vec<(u32, u32, u32)>,
 }
 
 impl Emitter<'_> {
@@ -582,6 +584,46 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    fn tls_address(&mut self, symbol: Sym, darwin: bool) -> Result<(), EncodeError> {
+        let x0 = Hw::x(0);
+        let x1 = Hw::x(1);
+        if darwin {
+            self.encoder
+                .emit_reloc(&Inst::Adrp { rd: x0, pages: 0 }, RelocKind::A64TlvPage21, symbol, 0)?;
+            let load = Inst::Mem {
+                op: MemOp::LdrX,
+                rt: x0,
+                addr: Addr::Scaled { base: x0, offset: 0 },
+            };
+            self.encoder.emit_reloc(&load, RelocKind::A64TlvLo12, symbol, 0)?;
+            self.put(Inst::Mem {
+                op: MemOp::LdrX,
+                rt: x1,
+                addr: Addr::Scaled { base: x0, offset: 0 },
+            })?;
+            return self.put(Inst::Blr { rn: x1 });
+        }
+        self.encoder
+            .emit_reloc(&Inst::Adrp { rd: x0, pages: 0 }, RelocKind::A64TlsDescPage21, symbol, 0)?;
+        let load = Inst::Mem {
+            op: MemOp::LdrX,
+            rt: x1,
+            addr: Addr::Scaled { base: x0, offset: 0 },
+        };
+        self.encoder.emit_reloc(&load, RelocKind::A64TlsDescLo12, symbol, 0)?;
+        let add = Inst::AddImm {
+            op: AddOp::Add,
+            flags: false,
+            size: Size::X,
+            rd: x0,
+            rn: x0,
+            imm12: 0,
+            shift12: false,
+        };
+        self.encoder.emit_reloc(&add, RelocKind::A64TlsDescAddLo12, symbol, 0)?;
+        self.encoder.emit_reloc(&Inst::Blr { rn: x1 }, RelocKind::A64TlsDescCall, symbol, 0)
+    }
+
     pub fn inst(&mut self, inst: &MInst, pregs: &[PReg], labels: &[Label], next_block: Option<u32>) -> Result<(), EncodeError> {
         match *inst {
             MInst::Op { inst, ops } => {
@@ -674,10 +716,16 @@ impl Emitter<'_> {
                 release,
                 [phys(old), phys(status), phys(addr), phys(expected), phys(new)],
             ),
-            MInst::Call { target, .. } => match target {
-                CallTarget::Symbol(symbol) => self.encoder.emit_reloc(&Inst::Bl { offset: 0 }, RelocKind::A64Call26, symbol, 0),
-                CallTarget::Reg(reg) => self.put(Inst::Blr { rn: phys(reg) }),
-            },
+            MInst::Call { target, landing_pad, .. } => {
+                let start = self.encoder.offset();
+                match target {
+                    CallTarget::Symbol(symbol) => self.encoder.emit_reloc(&Inst::Bl { offset: 0 }, RelocKind::A64Call26, symbol, 0)?,
+                    CallTarget::Reg(reg) => self.put(Inst::Blr { rn: phys(reg) })?,
+                }
+                self.calls.push((start, self.encoder.offset(), landing_pad));
+                Ok(())
+            }
+            MInst::TlsAddr { symbol, darwin, .. } => self.tls_address(symbol, darwin),
             MInst::Jump { target } => {
                 if next_block == Some(target) {
                     return Ok(());
@@ -707,17 +755,24 @@ impl Emitter<'_> {
     }
 }
 
+pub struct Emitted {
+    pub labels: Vec<Label>,
+    pub cfi: Vec<(u32, Cfi)>,
+    pub calls: Vec<(u32, u32, u32)>,
+}
+
 pub fn emit_function(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
     frame: &Frame,
     encoder: &mut Encoder,
-) -> Result<Vec<(u32, Cfi)>, EncodeError> {
+) -> Result<Emitted, EncodeError> {
     let labels: Vec<Label> = (0..func.blocks.len()).map(|_| encoder.label()).collect();
     let mut emitter = Emitter {
         encoder,
         frame,
         cfi: Vec::new(),
+        calls: Vec::new(),
     };
     emitter.prologue()?;
     let mut edits = allocation.edits.iter().peekable();
@@ -755,5 +810,9 @@ pub fn emit_function(
         }
     }
     assert!(edits.next().is_none(), "every edit is placed");
-    Ok(emitter.cfi)
+    Ok(Emitted {
+        labels,
+        cfi: emitter.cfi,
+        calls: emitter.calls,
+    })
 }

@@ -1,7 +1,7 @@
 use crate::abi::{Abi, ArgLoc, classify_params, classify_returns};
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MovOp, Shift};
-use crate::minst::{CallTarget, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
+use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
 use crate::regs::{Fp, Reg as Hw, Size};
 use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{
@@ -130,6 +130,10 @@ pub struct Lower<'a> {
     block_ids: Vec<u32>,
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, Vec<Value>)>,
+    pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
+    cleanup_targets: Vec<bool>,
+    pub has_landing_pads: bool,
+    catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     next_inst: Option<IrInst>,
     pub deferred: Option<Value>,
@@ -162,6 +166,10 @@ impl<'a> Lower<'a> {
             block_ids: vec![BLOCK_NONE; body.blocks.len()],
             block_positions: Vec::new(),
             pending_edges: Vec::new(),
+            pending_pads: Vec::new(),
+            cleanup_targets: vec![false; body.blocks.len()],
+            has_landing_pads: false,
+            catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             next_inst: None,
             deferred: None,
@@ -182,6 +190,10 @@ impl<'a> Lower<'a> {
                     let target = body.block_call(call).block;
                     lower.incoming[target.index()] += 1;
                     lower.incoming_call[target.index()] = Some(call);
+                }
+                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                    let target = body.block_call(cleanup).block;
+                    lower.cleanup_targets[target.index()] = true;
                 }
             }
         }
@@ -546,6 +558,10 @@ impl<'a> Lower<'a> {
         let layout = self.body.layout.clone();
         for (index, block) in layout.iter().enumerate() {
             self.lower_block(index as u32, *block)?;
+            let pads = std::mem::take(&mut self.pending_pads);
+            for (pad, cleanup) in pads {
+                self.lower_landing_pad(pad, cleanup)?;
+            }
             let pending = std::mem::take(&mut self.pending_edges);
             for (id, target, args) in pending {
                 self.begin(id, &[]);
@@ -560,11 +576,15 @@ impl<'a> Lower<'a> {
             }
         }
         self.patch_blocks();
+        let mut catch_pads: Vec<u32> = self.catch_pads.iter().map(|pad| self.block_positions[*pad as usize]).collect();
+        catch_pads.sort_unstable();
         Ok(LoweredFunction {
             func: self.func,
             symbols: self.symbols,
             slots: self.slots,
             outgoing_bytes: self.outgoing_bytes,
+            has_landing_pads: self.has_landing_pads,
+            catch_pads,
         })
     }
 
@@ -580,6 +600,7 @@ impl<'a> Lower<'a> {
                     *taken = positions[*taken as usize];
                     *not_taken = positions[*not_taken as usize];
                 }
+                MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => *landing_pad = positions[*landing_pad as usize],
                 _ => {}
             }
         }
@@ -605,6 +626,7 @@ impl<'a> Lower<'a> {
         if is_entry {
             self.lower_entry_params(block)?;
         } else if !self.uses_machine_params(block)
+            && !self.cleanup_targets[block.index()]
             && let Some(call) = self.incoming_call[block.index()]
         {
             self.copy_params_in(call)?;
@@ -710,6 +732,49 @@ impl<'a> Lower<'a> {
             let src = self.get(*arg)?;
             self.copy_vals(dst, src);
         }
+        Ok(())
+    }
+
+    pub fn defer_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) {
+        self.has_landing_pads = true;
+        self.pending_pads.push((pad, cleanup));
+    }
+
+    fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
+        self.begin(pad, &[]);
+        if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
+            self.catch_pads.push(pad);
+        }
+        let exception = self.int();
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: Reg::Virtual(exception),
+            src: int_reg(0),
+        });
+        let data = self.body.block_call(cleanup);
+        let target = self.block_ids[data.block.index()];
+        let params = self.body.block_params(data.block).to_vec();
+        let args = self.body.list(data.args).to_vec();
+        assert!(params.len() == args.len() + 1, "the cleanup block takes the exception first");
+        if self.uses_machine_params(data.block) {
+            let mut arg_regs: Vec<VReg> = vec![exception];
+            for arg in &args {
+                let vals = self.get(*arg)?;
+                vals.push_into(&mut arg_regs);
+            }
+            self.func.edge(target, &arg_regs);
+        } else {
+            let first = self.result_vals(params[0]).one();
+            self.copy(RegClass::Int, first, exception);
+            for (param, arg) in params[1..].iter().zip(args.iter()) {
+                let dst = self.result_vals(*param);
+                let src = self.get(*arg)?;
+                self.copy_vals(dst, src);
+            }
+            self.func.edge(target, &[]);
+        }
+        self.push(MInst::Jump { target });
+        self.end();
         Ok(())
     }
 
@@ -863,6 +928,17 @@ impl<'a> Lower<'a> {
     }
 
     pub fn emit_call(&mut self, target: CallTarget, sig: &Signature, args: &[Value], results: Option<IrInst>) -> Lowered<()> {
+        self.emit_call_with(target, sig, args, results, LANDING_PAD_NONE)
+    }
+
+    pub fn emit_call_with(
+        &mut self,
+        target: CallTarget,
+        sig: &Signature,
+        args: &[Value],
+        results: Option<IrInst>,
+        landing_pad: u32,
+    ) -> Lowered<()> {
         let uses = self.call_args(sig, args)?;
         let returns = classify_returns(&sig.returns)?;
         let mut defs = PRegSet::EMPTY;
@@ -882,6 +958,7 @@ impl<'a> Lower<'a> {
             uses,
             defs,
             clobbers: caller_saved(),
+            landing_pad,
         });
         let Some(inst) = results else {
             return Ok(());
@@ -1089,4 +1166,6 @@ pub struct LoweredFunction {
     pub symbols: Vec<RelocTarget>,
     pub slots: Vec<(u32, u32)>,
     pub outgoing_bytes: u32,
+    pub has_landing_pads: bool,
+    pub catch_pads: Vec<u32>,
 }

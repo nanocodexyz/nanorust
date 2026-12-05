@@ -524,7 +524,36 @@ impl Lower<'_> {
                 }
                 Ok(())
             }
-            InstData::TlsAddr { .. } => unsupported("thread-local address"),
+            InstData::TlsAddr { data } => {
+                let symbol = self.data_symbol(data);
+                let darwin = self.abi == crate::abi::Abi::Darwin;
+                let mut clobbers = nanorust_codegen::PRegSet::EMPTY;
+                for number in [1u8, 16, 17, 30] {
+                    clobbers.insert(crate::minst::int_preg(number));
+                }
+                self.push(MInst::TlsAddr { symbol, darwin, clobbers });
+                let offset = self.int();
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: Reg::Virtual(offset),
+                    src: crate::minst::int_reg(0),
+                });
+                let dst = self.result(inst, 0).one();
+                if darwin {
+                    self.copy(RegClass::Int, dst, offset);
+                } else {
+                    let thread = self.int();
+                    self.op(
+                        Inst::Mrs {
+                            rt: x(0),
+                            sysreg: crate::inst::SysReg::TpidrEl0,
+                        },
+                        &[def(thread)],
+                    );
+                    self.add3(AddOp::Add, false, Size::X, dst, thread, offset);
+                }
+                Ok(())
+            }
             InstData::Call { callee, args } => {
                 let args = self.body.list(args).to_vec();
                 let sig = self.callee_signature(callee);
@@ -638,7 +667,24 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
-            InstData::Invoke { .. } => unsupported("invoke"),
+            InstData::Invoke {
+                callee,
+                args,
+                normal,
+                cleanup,
+            } => {
+                let args = self.body.list(args).to_vec();
+                let pad = self.new_block_id();
+                let sig = self.callee_signature(callee);
+                let (target, skip) = self.call_target(callee, &args)?;
+                self.emit_call_with(target, sig, &args[skip..], Some(inst), pad)?;
+                let next = self.block_target(normal, false)?;
+                self.func.edge(pad, &[]);
+                self.defer_landing_pad(pad, cleanup);
+                self.push(MInst::Jump { target: next });
+                self.end();
+                Ok(())
+            }
         }
     }
 
@@ -2207,6 +2253,7 @@ impl Lower<'_> {
             uses,
             defs,
             clobbers: crate::lower::caller_saved(),
+            landing_pad: crate::minst::LANDING_PAD_NONE,
         });
         let (raw_lo, raw_hi) = (self.int(), self.int());
         self.push(MInst::Copy {

@@ -4,6 +4,7 @@ use crate::regs::{Cond, Reg as Hw};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass, VReg};
 
 pub const OPERANDS_MAX: usize = 4;
+pub const LANDING_PAD_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ops {
@@ -144,6 +145,12 @@ pub enum MInst {
         uses: PRegSet,
         defs: PRegSet,
         clobbers: PRegSet,
+        landing_pad: u32,
+    },
+    TlsAddr {
+        symbol: Sym,
+        darwin: bool,
+        clobbers: PRegSet,
     },
     Jump {
         target: u32,
@@ -218,6 +225,10 @@ impl MInst {
                 set_operands(f, *defs, Def);
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
+            MInst::TlsAddr { .. } => {
+                let mut reg = int_reg(0);
+                f(&mut reg, Def);
+            }
             MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Trap => {}
         }
     }
@@ -231,7 +242,7 @@ impl MachInst for MInst {
 
     fn clobbers(&self) -> PRegSet {
         match self {
-            MInst::Call { clobbers, .. } => *clobbers,
+            MInst::Call { clobbers, .. } | MInst::TlsAddr { clobbers, .. } => *clobbers,
             _ => PRegSet::EMPTY,
         }
     }
@@ -246,6 +257,7 @@ impl MachInst for MInst {
     fn branch_targets(&self, targets: &mut Vec<u32>) {
         match self {
             MInst::Jump { target } => targets.push(*target),
+            MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => targets.push(*landing_pad),
             MInst::CondJump { taken, not_taken, .. } => {
                 targets.push(*taken);
                 targets.push(*not_taken);
