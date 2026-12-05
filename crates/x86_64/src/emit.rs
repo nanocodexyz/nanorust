@@ -15,6 +15,8 @@ pub struct Frame {
     pub saved: Vec<Gpr>,
     pub slot_offsets: Vec<u32>,
     pub spill_slots: u32,
+    pub spill_base: u32,
+    pub align_max: u32,
     pub frame_bytes: u32,
 }
 
@@ -26,20 +28,22 @@ impl Frame {
             .filter(|gpr| used.contains(crate::minst::gpr_preg(*gpr)))
             .collect();
         let saved_bytes = 8 * saved.len() as u64;
-        let mut cursor = saved_bytes + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        let mut cursor = u64::from(outgoing_bytes).next_multiple_of(u64::from(SPILL_SLOT_BYTES));
+        let spill_base = cursor as u32;
+        cursor += u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        let mut align_max = STACK_ALIGN_BYTES;
         let mut slot_offsets = Vec::with_capacity(slots.len());
         for &(size, align) in slots {
             assert!(align.is_power_of_two());
-            assert!(align <= STACK_ALIGN_BYTES, "over-aligned slots are refused before layout");
-            cursor += u64::from(size);
+            align_max = align_max.max(align);
             cursor = cursor.next_multiple_of(u64::from(align.max(1)));
             slot_offsets.push(cursor as u32);
+            cursor += u64::from(size);
             if cursor > u64::from(FRAME_BYTES_MAX) {
                 return None;
             }
         }
-        cursor += u64::from(outgoing_bytes);
-        let total = cursor.next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        let total = (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         if total > u64::from(FRAME_BYTES_MAX) {
             return None;
         }
@@ -47,6 +51,8 @@ impl Frame {
             saved,
             slot_offsets,
             spill_slots,
+            spill_base,
+            align_max,
             frame_bytes: (total - saved_bytes) as u32,
         })
     }
@@ -57,13 +63,12 @@ impl Frame {
 
     pub fn spill_mem(&self, slot: u32) -> Mem {
         assert!(slot < self.spill_slots);
-        let offset = self.saved_bytes() + SPILL_SLOT_BYTES * (slot + 1);
-        Mem::base(Gpr::Rbp, -(offset as i32))
+        Mem::base(Gpr::Rsp, (self.spill_base + SPILL_SLOT_BYTES * slot) as i32)
     }
 
     pub fn slot_mem(&self, slot: u32, offset: i32) -> Mem {
         let base = self.slot_offsets[slot as usize] as i32;
-        Mem::base(Gpr::Rbp, offset - base)
+        Mem::base(Gpr::Rsp, base + offset)
     }
 }
 
@@ -149,6 +154,14 @@ impl Emitter<'_> {
                 width: Width::W64,
                 dst: Gpr::Rsp,
                 imm: self.frame.frame_bytes as i32,
+            });
+        }
+        if self.frame.align_max > STACK_ALIGN_BYTES {
+            self.put(Inst::AluRI {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: -(self.frame.align_max as i32),
             });
         }
     }

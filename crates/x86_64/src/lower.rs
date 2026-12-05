@@ -25,6 +25,7 @@ pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
 ];
 pub const XMM_COUNT: u8 = 16;
 pub const BLOCK_NONE: u32 = u32::MAX;
+pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsupported {
@@ -82,6 +83,7 @@ pub enum ArgLoc {
     Float(u8),
     Stack { offset: u32 },
     StackPair { offset: u32 },
+    ByVal { offset: u32, size: u32 },
 }
 
 pub struct AbiLayout {
@@ -95,8 +97,14 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
     let mut stack: u32 = 0;
     let mut locs = Vec::with_capacity(params.len());
     for param in params {
-        if let ParamKind::ByVal { .. } = param.kind {
-            return unsupported("byval parameter");
+        if let ParamKind::ByVal { size, align } = param.kind {
+            if align > 16 {
+                return unsupported(format!("byval parameter aligned to {align} bytes"));
+            }
+            stack = stack.next_multiple_of(align.max(8));
+            locs.push(ArgLoc::ByVal { offset: stack, size });
+            stack += size.next_multiple_of(8);
+            continue;
         }
         let loc = match param.ty {
             Type::F32 | Type::F64 => {
@@ -275,7 +283,7 @@ impl<'a> Lower<'a> {
             prev_inst: None,
         };
         for slot in &body.slots {
-            if slot.align > 16 {
+            if slot.align > FRAME_ALIGN_BYTES_MAX {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
             }
         }
@@ -725,6 +733,10 @@ impl<'a> Lower<'a> {
                         });
                     }
                 }
+                (ArgLoc::ByVal { offset, .. }, Vals::One(dst)) => self.push(MInst::Lea {
+                    dst: Reg::Virtual(dst),
+                    src: Amode::Incoming { offset: offset as i32 },
+                }),
                 (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
                     let offset = offset as i32;
                     self.push(MInst::Load {

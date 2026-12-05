@@ -303,6 +303,29 @@ impl Lower<'_> {
                         });
                     }
                 }
+                (ArgLoc::ByVal { offset, size }, Vals::One(pointer)) => {
+                    let copy = self.int();
+                    self.push(MInst::Lea {
+                        dst: virt(copy),
+                        src: Amode::Outgoing { offset: offset as i32 },
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rdi),
+                        src: virt(copy),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rsi),
+                        src: virt(pointer),
+                    });
+                    self.push(MInst::MovImm {
+                        width: Width::W64,
+                        dst: gpr_reg(Gpr::Rcx),
+                        imm: i64::from(size),
+                    });
+                    self.push(MInst::RepMovsb);
+                }
                 (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
                     let offset = offset as i32;
                     self.push(MInst::Store {
@@ -326,6 +349,15 @@ impl Lower<'_> {
                 dst,
                 src: virt(src),
             });
+        }
+        if sig.variadic.is_some() {
+            let vector_registers = layout.locs.iter().filter(|loc| matches!(loc, ArgLoc::Float(_))).count();
+            self.push(MInst::MovImm {
+                width: Width::W32,
+                dst: gpr_reg(Gpr::Rax),
+                imm: vector_registers as i64,
+            });
+            uses.insert(gpr_preg(Gpr::Rax));
         }
         let mut defs = PRegSet::EMPTY;
         for loc in &returns {
