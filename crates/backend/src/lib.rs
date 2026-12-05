@@ -1,5 +1,6 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionKind, SymbolId, SymbolKind};
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub use nanorust_object::Target;
@@ -12,11 +13,17 @@ pub enum OptLevel {
     Speed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum CodeTarget {
+    Symbol(SymbolRef),
+    Extern(String),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CodeReloc {
     pub offset: u64,
     pub kind: RelocKind,
-    pub target: SymbolRef,
+    pub target: CodeTarget,
     pub addend: i64,
 }
 
@@ -49,7 +56,7 @@ impl fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 pub trait CodeGenerator {
-    fn compile_function(&self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
 }
 
 struct NoCodeGenerator {
@@ -57,7 +64,7 @@ struct NoCodeGenerator {
 }
 
 impl CodeGenerator for NoCodeGenerator {
-    fn compile_function(&self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
         Err(BackendError::Unsupported {
             symbol: module.func(func).name.clone(),
             what: format!("no code generator for {} yet", self.target.name()),
@@ -65,13 +72,52 @@ impl CodeGenerator for NoCodeGenerator {
     }
 }
 
+struct X86Generator {
+    compiler: nanorust_x86_64::Compiler,
+}
+
+impl CodeGenerator for X86Generator {
+    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        let compiled = self
+            .compiler
+            .compile_function(module, func)
+            .map_err(|error| BackendError::Unsupported {
+                symbol: module.func(func).name.clone(),
+                what: error.what,
+            })?;
+        let relocs = compiled
+            .relocs
+            .iter()
+            .map(|reloc| CodeReloc {
+                offset: u64::from(reloc.offset),
+                kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
+                target: match reloc.target {
+                    nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
+                    nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
+                },
+                addend: reloc.addend,
+            })
+            .collect();
+        Ok(CompiledFunction {
+            code: compiled.code,
+            align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
+            relocs,
+        })
+    }
+}
+
 pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
-    Box::new(NoCodeGenerator { target })
+    match target {
+        Target::X86_64Linux => Box::new(X86Generator {
+            compiler: nanorust_x86_64::Compiler::new(),
+        }),
+        _ => Box::new(NoCodeGenerator { target }),
+    }
 }
 
 pub fn compile_module(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, BackendError> {
-    let generator = code_generator(target);
-    compile_module_with(module, target, opt, generator.as_ref())
+    let mut generator = code_generator(target);
+    compile_module_with(module, target, opt, generator.as_mut())
 }
 
 fn binding(linkage: Linkage) -> Binding {
@@ -90,7 +136,12 @@ fn visibility(visibility: Visibility) -> nanorust_object::Visibility {
     }
 }
 
-pub fn compile_module_with(module: &Module, target: Target, opt: OptLevel, generator: &dyn CodeGenerator) -> Result<Vec<u8>, BackendError> {
+pub fn compile_module_with(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    generator: &mut dyn CodeGenerator,
+) -> Result<Vec<u8>, BackendError> {
     verify_module(module).map_err(BackendError::Verify)?;
     let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
     for (index, function) in module.funcs.iter().enumerate() {
@@ -177,14 +228,35 @@ pub fn write_object(module: &Module, target: Target, compiled: &[Option<Compiled
         SymbolRef::Func(func) => func_symbols[func.index()],
         SymbolRef::Data(data) => data_symbols[data.index()],
     };
+    let mut externs: BTreeMap<String, SymbolId> = BTreeMap::new();
+    for code in compiled.iter().flatten() {
+        for reloc in &code.relocs {
+            let CodeTarget::Extern(name) = &reloc.target else {
+                continue;
+            };
+            if externs.contains_key(name) {
+                continue;
+            }
+            let symbol = match (module.func_by_name(name), module.data_by_name(name)) {
+                (Some(func), _) => func_symbols[func.index()],
+                (None, Some(data)) => data_symbols[data.index()],
+                (None, None) => object.import(name, SymbolKind::Func),
+            };
+            externs.insert(name.clone(), symbol);
+        }
+    }
     for (index, code) in compiled.iter().enumerate() {
         let (Some(code), Some((section, base))) = (code, func_sections[index]) else {
             continue;
         };
         for reloc in &code.relocs {
+            let symbol = match &reloc.target {
+                CodeTarget::Symbol(target) => symbol_of(*target),
+                CodeTarget::Extern(name) => externs[name],
+            };
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
-                symbol: symbol_of(reloc.target),
+                symbol,
                 addend: reloc.addend,
                 kind: reloc.kind,
             };

@@ -19,6 +19,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-x86-64",
 ]
 
 [[package]]
@@ -71,4 +72,12 @@ dependencies = [
  "nanorust-codegen",
  "nanorust-ir",
  "nanorust-object",
+]
+
+[[package]]
+name = "rustc_codegen_nanorust"
+version = "0.1.0"
+dependencies = [
+ "nanorust-backend",
+ "nanorust-ir",
 ]

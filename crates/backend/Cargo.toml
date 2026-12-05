@@ -10,3 +10,4 @@ name = "nanorust_backend"
 [dependencies]
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }
+nanorust-x86-64 = { path = "../x86_64" }
