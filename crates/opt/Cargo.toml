@@ -6,3 +6,7 @@ license.workspace = true
 
 [lib]
 name = "nanorust_opt"
+
+[dependencies]
+nanorust-ir = { path = "../ir" }
+nanorust-sim-core = { path = "../sim-core" }

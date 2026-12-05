@@ -181,6 +181,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             Check::Encodings,
             Check::Objects,
             Check::StoreKeys,
+            Check::Opt,
         ],
         jobs,
         canary: Canary::None,
@@ -307,6 +308,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
             Check::StoreKeys => keys::check(seed, &mut stats)?,
+            Check::Opt => ir::opt::check(seed, &mut stats)?,
         }
     }
     Ok(stats)
@@ -577,7 +579,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,native,encodings,objects] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE]"
             );
             return ExitCode::FAILURE;
         }

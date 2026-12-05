@@ -1,0 +1,1006 @@
+use crate::cfg::Cfg;
+use crate::util::{Repl, def_data, iconst, iconst_of};
+use nanorust_ir::{BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, MemFlags, Module, OverflowOp, Type, UnaryOp, Value};
+use nanorust_sim_core::{Canary, armed};
+
+pub const ADDRESS_CHAIN_MAX: u32 = 16;
+
+fn sx(ty: Type, value: u128) -> i128 {
+    ty.sign_extend(value)
+}
+
+fn mul_wide(a: u128, b: u128) -> (u128, u128) {
+    let mask = u128::from(u64::MAX);
+    let (a_lo, a_hi) = (a & mask, a >> 64);
+    let (b_lo, b_hi) = (b & mask, b >> 64);
+    let lo_lo = a_lo * b_lo;
+    let hi_lo = a_hi * b_lo;
+    let lo_hi = a_lo * b_hi;
+    let hi_hi = a_hi * b_hi;
+    let cross = (lo_lo >> 64) + (hi_lo & mask) + (lo_hi & mask);
+    let lo = (lo_lo & mask) | (cross << 64);
+    let hi = hi_hi + (hi_lo >> 64) + (lo_hi >> 64) + (cross >> 64);
+    (lo, hi)
+}
+
+fn mulhi(ty: Type, a: u128, b: u128, signed: bool) -> u128 {
+    let bits = ty.bits();
+    if bits < 128 {
+        if signed {
+            let product = sx(ty, a) * sx(ty, b);
+            return ((product >> bits) as u128) & ty.mask();
+        }
+        return (a * b) >> bits;
+    }
+    let (_, hi) = mul_wide(a, b);
+    if !signed {
+        return hi;
+    }
+    let mut hi = hi;
+    if (a as i128) < 0 {
+        hi = hi.wrapping_sub(b);
+    }
+    if (b as i128) < 0 {
+        hi = hi.wrapping_sub(a);
+    }
+    hi
+}
+
+pub fn eval_binary(ty: Type, amount_ty: Type, op: BinaryOp, a: u128, b: u128) -> Option<u128> {
+    let bits = ty.bits();
+    let mask = ty.mask();
+    let r = match op {
+        BinaryOp::Iadd => a.wrapping_add(b),
+        BinaryOp::Isub => a.wrapping_sub(b),
+        BinaryOp::Imul => a.wrapping_mul(b),
+        BinaryOp::Umulhi => mulhi(ty, a, b, false),
+        BinaryOp::Smulhi => mulhi(ty, a, b, true),
+        BinaryOp::Udiv | BinaryOp::Urem => {
+            if b == 0 {
+                return None;
+            }
+            if op == BinaryOp::Udiv { a / b } else { a % b }
+        }
+        BinaryOp::Sdiv | BinaryOp::Srem => {
+            if b == 0 {
+                return None;
+            }
+            let (x, y) = (sx(ty, a), sx(ty, b));
+            let min = if bits == 128 { i128::MIN } else { -(1i128 << (bits - 1)) };
+            if x == min && y == -1 {
+                return None;
+            }
+            (if op == BinaryOp::Sdiv { x / y } else { x % y }) as u128
+        }
+        BinaryOp::Band => a & b,
+        BinaryOp::Bor => a | b,
+        BinaryOp::Bxor => a ^ b,
+        BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr => {
+            let amount = ((b & amount_ty.mask()) % u128::from(bits)) as u32;
+            match op {
+                BinaryOp::Ishl => a << amount,
+                BinaryOp::Ushr => a >> amount,
+                BinaryOp::Sshr => (sx(ty, a) >> amount) as u128,
+                BinaryOp::Rotl | BinaryOp::Rotr if amount == 0 => a,
+                BinaryOp::Rotl => (a << amount) | (a >> (bits - amount)),
+                _ => (a >> amount) | (a << (bits - amount)),
+            }
+        }
+        _ => return None,
+    };
+    Some(r & mask)
+}
+
+fn eval_float_binary(ty: Type, op: BinaryOp, a: u64, b: u64) -> Option<u64> {
+    if ty == Type::F32 {
+        let (x, y) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+        let r = match op {
+            BinaryOp::Fadd => x + y,
+            BinaryOp::Fsub => x - y,
+            BinaryOp::Fmul => x * y,
+            BinaryOp::Fdiv => x / y,
+            BinaryOp::Fcopysign => x.copysign(y),
+            _ => return None,
+        };
+        if r.is_nan() || x.is_nan() || y.is_nan() {
+            return None;
+        }
+        return Some(u64::from(r.to_bits()));
+    }
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    let r = match op {
+        BinaryOp::Fadd => x + y,
+        BinaryOp::Fsub => x - y,
+        BinaryOp::Fmul => x * y,
+        BinaryOp::Fdiv => x / y,
+        BinaryOp::Fcopysign => x.copysign(y),
+        _ => return None,
+    };
+    if r.is_nan() || x.is_nan() || y.is_nan() {
+        return None;
+    }
+    Some(r.to_bits())
+}
+
+pub fn eval_unary(ty: Type, op: UnaryOp, value: u128) -> Option<u128> {
+    let bits = ty.bits();
+    let r = match op {
+        UnaryOp::Ineg => 0u128.wrapping_sub(value),
+        UnaryOp::Bnot => !value,
+        UnaryOp::Clz => {
+            if value == 0 {
+                u128::from(bits)
+            } else {
+                u128::from(value.leading_zeros() - (128 - bits))
+            }
+        }
+        UnaryOp::Ctz => {
+            if value == 0 {
+                u128::from(bits)
+            } else {
+                u128::from(value.trailing_zeros())
+            }
+        }
+        UnaryOp::Popcnt => u128::from(value.count_ones()),
+        UnaryOp::Bswap => value.swap_bytes() >> (128 - bits),
+        UnaryOp::Bitrev => value.reverse_bits() >> (128 - bits),
+        _ => return None,
+    };
+    Some(r & ty.mask())
+}
+
+pub fn eval_icmp(ty: Type, cond: IntCC, a: u128, b: u128) -> bool {
+    let (x, y) = (sx(ty, a), sx(ty, b));
+    match cond {
+        IntCC::Eq => a == b,
+        IntCC::Ne => a != b,
+        IntCC::Slt => x < y,
+        IntCC::Sle => x <= y,
+        IntCC::Sgt => x > y,
+        IntCC::Sge => x >= y,
+        IntCC::Ult => a < b,
+        IntCC::Ule => a <= b,
+        IntCC::Ugt => a > b,
+        IntCC::Uge => a >= b,
+    }
+}
+
+fn eval_fcmp(ty: Type, cond: FloatCC, a: u64, b: u64) -> bool {
+    let (x, y) = if ty == Type::F32 {
+        (f64::from(f32::from_bits(a as u32)), f64::from(f32::from_bits(b as u32)))
+    } else {
+        (f64::from_bits(a), f64::from_bits(b))
+    };
+    let unordered = x.is_nan() || y.is_nan();
+    match cond {
+        FloatCC::Oeq => x == y,
+        FloatCC::One => !unordered && x != y,
+        FloatCC::Olt => x < y,
+        FloatCC::Ole => x <= y,
+        FloatCC::Ogt => x > y,
+        FloatCC::Oge => x >= y,
+        FloatCC::Ueq => unordered || x == y,
+        FloatCC::Une => x != y,
+        FloatCC::Ult => unordered || x < y,
+        FloatCC::Ule => unordered || x <= y,
+        FloatCC::Ugt => unordered || x > y,
+        FloatCC::Uge => unordered || x >= y,
+        FloatCC::Ord => !unordered,
+        FloatCC::Uno => unordered,
+    }
+}
+
+pub fn eval_overflow(ty: Type, op: OverflowOp, a: u128, b: u128) -> (u128, bool) {
+    let bits = ty.bits();
+    let mask = ty.mask();
+    let (x, y) = (sx(ty, a), sx(ty, b));
+    let min = if bits == 128 { i128::MIN } else { -(1i128 << (bits - 1)) };
+    let max = if bits == 128 { i128::MAX } else { (1i128 << (bits - 1)) - 1 };
+    match op {
+        OverflowOp::Uadd => {
+            let (r, carry) = a.overflowing_add(b);
+            (r & mask, carry || r > mask)
+        }
+        OverflowOp::Usub => (a.wrapping_sub(b) & mask, b > a),
+        OverflowOp::Umul => {
+            let (lo, hi) = mul_wide(a, b);
+            (lo & mask, hi != 0 || lo > mask)
+        }
+        OverflowOp::Sadd => {
+            let (r, wrapped) = x.overflowing_add(y);
+            (r as u128 & mask, wrapped || r < min || r > max)
+        }
+        OverflowOp::Ssub => {
+            let (r, wrapped) = x.overflowing_sub(y);
+            (r as u128 & mask, wrapped || r < min || r > max)
+        }
+        OverflowOp::Smul => {
+            let (r, wrapped) = x.overflowing_mul(y);
+            (r as u128 & mask, wrapped || r < min || r > max)
+        }
+    }
+}
+
+enum Folded {
+    Int(u128),
+    Float(u64),
+}
+
+fn eval_cast(op: CastOp, from: Type, to: Type, value: u128) -> Option<Folded> {
+    let f32_of = |bits: u128| f32::from_bits(bits as u32);
+    let f64_of = |bits: u128| f64::from_bits(bits as u64);
+    let float_out = |bits: u64| -> Option<Folded> {
+        let nan = if to == Type::F32 {
+            f32::from_bits(bits as u32).is_nan()
+        } else {
+            f64::from_bits(bits).is_nan()
+        };
+        if nan { None } else { Some(Folded::Float(bits)) }
+    };
+    match op {
+        CastOp::Zext => Some(Folded::Int(value)),
+        CastOp::Sext => Some(Folded::Int(sx(from, value) as u128 & to.mask())),
+        CastOp::Trunc => Some(Folded::Int(value & to.mask())),
+        CastOp::Bitcast => {
+            if to.is_float() {
+                float_out(value as u64)
+            } else {
+                Some(Folded::Int(value & to.mask()))
+            }
+        }
+        CastOp::Fpromote => {
+            let x = f32_of(value);
+            if x.is_nan() {
+                return None;
+            }
+            float_out(f64::from(x).to_bits())
+        }
+        CastOp::Fdemote => {
+            let x = f64_of(value);
+            if x.is_nan() {
+                return None;
+            }
+            float_out(u64::from((x as f32).to_bits()))
+        }
+        CastOp::FtoUSat | CastOp::FtoSSat => {
+            let x = if from == Type::F32 {
+                f64::from(f32_of(value))
+            } else {
+                f64_of(value)
+            };
+            let signed = op == CastOp::FtoSSat;
+            let r: u128 = match (to.bits(), signed) {
+                (8, false) => u128::from(x as u8),
+                (16, false) => u128::from(x as u16),
+                (32, false) => u128::from(x as u32),
+                (64, false) => u128::from(x as u64),
+                (128, false) => x as u128,
+                (8, true) => (x as i8) as u128,
+                (16, true) => (x as i16) as u128,
+                (32, true) => (x as i32) as u128,
+                (64, true) => (x as i64) as u128,
+                _ => (x as i128) as u128,
+            };
+            Some(Folded::Int(r & to.mask()))
+        }
+        CastOp::UtoF | CastOp::StoF => {
+            let signed = op == CastOp::StoF;
+            if to == Type::F32 {
+                let r = if signed { sx(from, value) as f32 } else { value as f32 };
+                float_out(u64::from(r.to_bits()))
+            } else {
+                let r = if signed { sx(from, value) as f64 } else { value as f64 };
+                float_out(r.to_bits())
+            }
+        }
+    }
+}
+
+pub fn swap_cond(cond: IntCC) -> IntCC {
+    match cond {
+        IntCC::Eq => IntCC::Eq,
+        IntCC::Ne => IntCC::Ne,
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Uge => IntCC::Ule,
+    }
+}
+
+pub fn invert_cond(cond: IntCC) -> IntCC {
+    match cond {
+        IntCC::Eq => IntCC::Ne,
+        IntCC::Ne => IntCC::Eq,
+        IntCC::Slt => IntCC::Sge,
+        IntCC::Sle => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Sle,
+        IntCC::Sge => IntCC::Slt,
+        IntCC::Ult => IntCC::Uge,
+        IntCC::Ule => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ule,
+        IntCC::Uge => IntCC::Ult,
+    }
+}
+
+fn fconst_of(body: &Body, value: Value) -> Option<u64> {
+    match def_data(body, value) {
+        Some(InstData::Fconst { bits, .. }) => Some(bits),
+        _ => None,
+    }
+}
+
+fn is_commutative(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Umulhi | BinaryOp::Smulhi
+    )
+}
+
+enum Action {
+    Keep,
+    Remove,
+}
+
+struct Folder<'a> {
+    module: &'a Module,
+    repl: Repl,
+    changed: bool,
+}
+
+pub fn run(module: &Module, body: &mut Body) -> bool {
+    let cfg = Cfg::new(body);
+    let mut folder = Folder {
+        module,
+        repl: Repl::new(body),
+        changed: false,
+    };
+    for block in cfg.rpo.clone() {
+        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
+        let mut out = Vec::with_capacity(insts.len());
+        for inst in insts {
+            folder.repl.rewrite_inst(body, inst);
+            match folder.simplify(body, inst, &mut out) {
+                Action::Keep => out.push(inst),
+                Action::Remove => folder.changed = true,
+            }
+        }
+        body.blocks[block.index()].insts = out;
+    }
+    folder.repl.apply(body);
+    folder.changed
+}
+
+fn address_base(body: &Body, mut addr: Value, mut offset: i64) -> (Value, i64) {
+    for _ in 0..ADDRESS_CHAIN_MAX {
+        match def_data(body, addr) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => match iconst_of(body, args[1]) {
+                Some(imm) => {
+                    offset = offset.wrapping_add(Type::Ptr.sign_extend(imm) as i64);
+                    addr = args[0];
+                }
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    (addr, offset)
+}
+
+impl Folder<'_> {
+    fn replace(&mut self, body: &Body, inst: Inst, value: Value) -> Action {
+        let result = body.inst_results(inst)[0];
+        self.repl.set(result, value);
+        Action::Remove
+    }
+
+    fn mutate(&mut self, body: &mut Body, inst: Inst, data: InstData) -> Action {
+        body.insts[inst.index()] = data;
+        self.changed = true;
+        Action::Keep
+    }
+
+    fn const_result(&mut self, body: &mut Body, inst: Inst, ty: Type, imm: u128) -> Action {
+        let imm = imm & ty.mask();
+        self.mutate(body, inst, InstData::Iconst { ty, imm })
+    }
+
+    fn simplify(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>) -> Action {
+        let data = body.insts[inst.index()];
+        match data {
+            InstData::Unary { op, arg } => self.unary(body, inst, out, op, arg),
+            InstData::Binary { op, args } => self.binary(body, inst, out, op, args),
+            InstData::Icmp { cond, args } => self.icmp(body, inst, cond, args),
+            InstData::Fcmp { cond, args } => {
+                let ty = body.value_type(args[0]);
+                match (fconst_of(body, args[0]), fconst_of(body, args[1])) {
+                    (Some(a), Some(b)) => {
+                        let r = eval_fcmp(ty, cond, a, b);
+                        self.const_result(body, inst, Type::I8, u128::from(r))
+                    }
+                    _ => Action::Keep,
+                }
+            }
+            InstData::Select { args } => {
+                if args[1] == args[2] {
+                    return self.replace(body, inst, args[1]);
+                }
+                match iconst_of(body, args[0]) {
+                    Some(imm) => {
+                        let picked = if imm != 0 { args[1] } else { args[2] };
+                        self.replace(body, inst, picked)
+                    }
+                    None => Action::Keep,
+                }
+            }
+            InstData::Cast { op, to, arg } => self.cast(body, inst, op, to, arg),
+            InstData::Overflow { op, args } => self.overflow(body, inst, out, op, args),
+            InstData::Load { ty, flags, offset, addr } => {
+                let (base, total) = address_base(body, addr, i64::from(offset));
+                if !flags.volatile
+                    && let Some(folded) = self.const_load(body, ty, flags, base, total)
+                {
+                    return match folded {
+                        Folded::Int(imm) => self.const_result(body, inst, ty, imm),
+                        Folded::Float(bits) => self.mutate(body, inst, InstData::Fconst { ty, bits }),
+                    };
+                }
+                if base != addr
+                    && let Ok(offset) = i32::try_from(total)
+                {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Load {
+                            ty,
+                            flags,
+                            offset,
+                            addr: base,
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            InstData::Store { flags, offset, args } => {
+                let (base, total) = address_base(body, args[1], i64::from(offset));
+                if base != args[1]
+                    && let Ok(offset) = i32::try_from(total)
+                {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Store {
+                            flags,
+                            offset,
+                            args: [args[0], base],
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                if iconst_of(body, args[2]) == Some(0) {
+                    return Action::Remove;
+                }
+                Action::Keep
+            }
+            InstData::Call { callee, args } => {
+                if let Some((func, rest)) = self.devirtualize(body, callee, args) {
+                    return self.mutate(body, inst, InstData::Call { callee: func, args: rest });
+                }
+                Action::Keep
+            }
+            InstData::Invoke {
+                callee,
+                args,
+                normal,
+                cleanup,
+            } => {
+                if let Some((func, rest)) = self.devirtualize(body, callee, args) {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Invoke {
+                            callee: func,
+                            args: rest,
+                            normal,
+                            cleanup,
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => self.brif(body, inst, cond, then_dest, else_dest),
+            InstData::Switch { arg, table } => {
+                let data = &body.jump_tables[table.index()];
+                let dest = match iconst_of(body, arg) {
+                    Some(key) => match data.cases.binary_search_by_key(&key, |case| case.0) {
+                        Ok(index) => Some(data.cases[index].1),
+                        Err(_) => Some(data.default),
+                    },
+                    None if data.cases.is_empty() => Some(data.default),
+                    None => None,
+                };
+                match dest {
+                    Some(dest) => self.mutate(body, inst, InstData::Jump { dest }),
+                    None => Action::Keep,
+                }
+            }
+            _ => Action::Keep,
+        }
+    }
+
+    fn devirtualize(
+        &self,
+        body: &mut Body,
+        callee: nanorust_ir::Callee,
+        args: nanorust_ir::ValueList,
+    ) -> Option<(nanorust_ir::Callee, nanorust_ir::ValueList)> {
+        let nanorust_ir::Callee::Indirect(sig) = callee else { return None };
+        let list = body.list(args);
+        let target = *list.first()?;
+        let Some(InstData::FuncAddr { func }) = def_data(body, target) else {
+            return None;
+        };
+        if self.module.func(func).sig != *self.module.sig(sig) {
+            return None;
+        }
+        let rest: Vec<Value> = list[1..].to_vec();
+        let rest = body.make_list(&rest);
+        Some((nanorust_ir::Callee::Direct(func), rest))
+    }
+
+    fn const_load(&self, body: &Body, ty: Type, flags: MemFlags, base: Value, offset: i64) -> Option<Folded> {
+        let Some(InstData::DataAddr { data, offset: data_offset }) = def_data(body, base) else {
+            return None;
+        };
+        let object = self.module.data(data);
+        if object.mutable || object.tls {
+            return None;
+        }
+        let start = offset.checked_add(i64::from(data_offset))?;
+        let size = i64::from(ty.bytes());
+        if start < 0 || start % i64::from(flags.align()) != 0 || object.align < flags.align() {
+            return None;
+        }
+        let start = start as u64;
+        let end = start + size as u64;
+        let bytes: Vec<u8> = match object.init.as_ref()? {
+            DataInit::Zeros(len) => {
+                if end > *len {
+                    return None;
+                }
+                vec![0; size as usize]
+            }
+            DataInit::Bytes { bytes, relocs } => {
+                if end > bytes.len() as u64 {
+                    return None;
+                }
+                for reloc in relocs {
+                    let reloc_start = u64::from(reloc.offset);
+                    if reloc_start < end && start < reloc_start + 8 {
+                        return None;
+                    }
+                }
+                bytes[start as usize..end as usize].to_vec()
+            }
+        };
+        let mut buffer = [0u8; 16];
+        buffer[..bytes.len()].copy_from_slice(&bytes);
+        let value = u128::from_le_bytes(buffer);
+        if ty.is_float() {
+            let nan = if ty == Type::F32 {
+                f32::from_bits(value as u32).is_nan()
+            } else {
+                f64::from_bits(value as u64).is_nan()
+            };
+            if nan {
+                return None;
+            }
+            return Some(Folded::Float(value as u64));
+        }
+        Some(Folded::Int(value))
+    }
+
+    fn unary(&mut self, body: &mut Body, inst: Inst, _out: &mut [Inst], op: UnaryOp, arg: Value) -> Action {
+        let ty = body.value_type(arg);
+        if op.is_float() {
+            if let Some(bits) = fconst_of(body, arg) {
+                let folded = match (op, ty) {
+                    (UnaryOp::Fneg, Type::F32) => Some(u64::from((-f32::from_bits(bits as u32)).to_bits())),
+                    (UnaryOp::Fneg, _) => Some((-f64::from_bits(bits)).to_bits()),
+                    (UnaryOp::Fabs, Type::F32) => Some(u64::from(f32::from_bits(bits as u32).abs().to_bits())),
+                    (UnaryOp::Fabs, _) => Some(f64::from_bits(bits).abs().to_bits()),
+                    _ => None,
+                };
+                let nan = if ty == Type::F32 {
+                    f32::from_bits(bits as u32).is_nan()
+                } else {
+                    f64::from_bits(bits).is_nan()
+                };
+                if let Some(bits) = folded
+                    && !nan
+                {
+                    return self.mutate(body, inst, InstData::Fconst { ty, bits });
+                }
+            }
+            return Action::Keep;
+        }
+        if let Some(imm) = iconst_of(body, arg)
+            && let Some(r) = eval_unary(ty, op, imm)
+        {
+            return self.const_result(body, inst, ty, r);
+        }
+        if let Some(InstData::Unary { op: inner, arg: inner_arg }) = def_data(body, arg)
+            && inner == op
+            && matches!(op, UnaryOp::Bnot | UnaryOp::Ineg | UnaryOp::Bswap | UnaryOp::Bitrev)
+        {
+            return self.replace(body, inst, inner_arg);
+        }
+        Action::Keep
+    }
+
+    fn binary(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>, op: BinaryOp, args: [Value; 2]) -> Action {
+        let ty = body.value_type(args[0]);
+        if op.is_float() {
+            if let (Some(a), Some(b)) = (fconst_of(body, args[0]), fconst_of(body, args[1]))
+                && let Some(bits) = eval_float_binary(ty, op, a, b)
+            {
+                return self.mutate(body, inst, InstData::Fconst { ty, bits });
+            }
+            return Action::Keep;
+        }
+        let amount_ty = body.value_type(args[1]);
+        let (mut a, mut b) = (args[0], args[1]);
+        let (mut ca, mut cb) = (iconst_of(body, a), iconst_of(body, b));
+        if let (Some(x), Some(y)) = (ca, cb) {
+            if let Some(r) = eval_binary(ty, amount_ty, op, x, y) {
+                let r = if armed(Canary::OptFold) && op == BinaryOp::Isub { r ^ 1 } else { r };
+                return self.const_result(body, inst, ty, r);
+            }
+            return Action::Keep;
+        }
+        if is_commutative(op) && ca.is_some() {
+            std::mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut ca, &mut cb);
+            body.insts[inst.index()] = InstData::Binary { op, args: [a, b] };
+            self.changed = true;
+        }
+        let mask = ty.mask();
+        let bits = ty.bits();
+        if a == b {
+            match op {
+                BinaryOp::Isub | BinaryOp::Bxor => return self.const_result(body, inst, ty, 0),
+                BinaryOp::Band | BinaryOp::Bor => return self.replace(body, inst, a),
+                _ => {}
+            }
+        }
+        if ca == Some(0)
+            && matches!(
+                op,
+                BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr
+            )
+        {
+            return self.const_result(body, inst, ty, 0);
+        }
+        if ca == Some(mask) && matches!(op, BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr) {
+            return self.const_result(body, inst, ty, mask);
+        }
+        let Some(c) = cb else { return Action::Keep };
+        if op.is_shift() {
+            let amount = (c & amount_ty.mask()) % u128::from(bits);
+            if amount == 0 {
+                return self.replace(body, inst, a);
+            }
+            return Action::Keep;
+        }
+        match op {
+            BinaryOp::Iadd | BinaryOp::Isub => {
+                if c == 0 {
+                    return self.replace(body, inst, a);
+                }
+                let c = if op == BinaryOp::Isub { 0u128.wrapping_sub(c) & mask } else { c };
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(c2) = iconst_of(body, inner[1])
+                {
+                    let sum = c.wrapping_add(c2) & mask;
+                    if sum == 0 {
+                        return self.replace(body, inst, inner[0]);
+                    }
+                    let k = iconst(body, out, ty, sum);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [inner[0], k],
+                        },
+                    );
+                }
+                if op == BinaryOp::Isub {
+                    let k = iconst(body, out, ty, c);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [a, k],
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            BinaryOp::Imul => {
+                if c == 0 {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                if c == 1 {
+                    return self.replace(body, inst, a);
+                }
+                if c.is_power_of_two() {
+                    let k = iconst(body, out, ty, u128::from(c.trailing_zeros()));
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Ishl,
+                            args: [a, k],
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            BinaryOp::Udiv | BinaryOp::Sdiv => {
+                if c == 1 {
+                    return self.replace(body, inst, a);
+                }
+                if op == BinaryOp::Udiv && c.is_power_of_two() {
+                    let k = iconst(body, out, ty, u128::from(c.trailing_zeros()));
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Ushr,
+                            args: [a, k],
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            BinaryOp::Urem | BinaryOp::Srem => {
+                if c == 1 {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                if op == BinaryOp::Urem && c.is_power_of_two() {
+                    let k = iconst(body, out, ty, c - 1);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: [a, k],
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            BinaryOp::Band => {
+                if c == 0 {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                if c == mask {
+                    return self.replace(body, inst, a);
+                }
+                Action::Keep
+            }
+            BinaryOp::Bor => {
+                if c == 0 {
+                    return self.replace(body, inst, a);
+                }
+                if c == mask {
+                    return self.const_result(body, inst, ty, mask);
+                }
+                Action::Keep
+            }
+            BinaryOp::Bxor => {
+                if c == 0 {
+                    return self.replace(body, inst, a);
+                }
+                Action::Keep
+            }
+            BinaryOp::Umulhi | BinaryOp::Smulhi => {
+                if c == 0 {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                Action::Keep
+            }
+            _ => Action::Keep,
+        }
+    }
+
+    fn icmp(&mut self, body: &mut Body, inst: Inst, cond: IntCC, args: [Value; 2]) -> Action {
+        let ty = body.value_type(args[0]);
+        let (ca, cb) = (iconst_of(body, args[0]), iconst_of(body, args[1]));
+        if let (Some(a), Some(b)) = (ca, cb) {
+            let r = eval_icmp(ty, cond, a, b);
+            return self.const_result(body, inst, Type::I8, u128::from(r));
+        }
+        if args[0] == args[1] {
+            let r = matches!(cond, IntCC::Eq | IntCC::Sle | IntCC::Sge | IntCC::Ule | IntCC::Uge);
+            return self.const_result(body, inst, Type::I8, u128::from(r));
+        }
+        if ca.is_some() {
+            return self.mutate(
+                body,
+                inst,
+                InstData::Icmp {
+                    cond: swap_cond(cond),
+                    args: [args[1], args[0]],
+                },
+            );
+        }
+        if cb == Some(0) {
+            match cond {
+                IntCC::Ult => return self.const_result(body, inst, Type::I8, 0),
+                IntCC::Uge => return self.const_result(body, inst, Type::I8, 1),
+                _ => {}
+            }
+        }
+        if cb == Some(ty.mask()) {
+            match cond {
+                IntCC::Ugt => return self.const_result(body, inst, Type::I8, 0),
+                IntCC::Ule => return self.const_result(body, inst, Type::I8, 1),
+                _ => {}
+            }
+        }
+        Action::Keep
+    }
+
+    fn cast(&mut self, body: &mut Body, inst: Inst, op: CastOp, to: Type, arg: Value) -> Action {
+        let from = body.value_type(arg);
+        let constant = if from.is_float() {
+            fconst_of(body, arg).map(u128::from)
+        } else {
+            iconst_of(body, arg)
+        };
+        if let Some(value) = constant
+            && let Some(folded) = eval_cast(op, from, to, value)
+        {
+            return match folded {
+                Folded::Int(imm) => self.const_result(body, inst, to, imm),
+                Folded::Float(bits) => self.mutate(body, inst, InstData::Fconst { ty: to, bits }),
+            };
+        }
+        let Some(InstData::Cast {
+            op: inner, arg: inner_arg, ..
+        }) = def_data(body, arg)
+        else {
+            return Action::Keep;
+        };
+        let original = body.value_type(inner_arg);
+        match (inner, op) {
+            (CastOp::Bitcast, CastOp::Bitcast) if original == to => self.replace(body, inst, inner_arg),
+            (CastOp::Zext | CastOp::Sext, CastOp::Trunc) if original == to => self.replace(body, inst, inner_arg),
+            (CastOp::Zext | CastOp::Sext, CastOp::Trunc) if original.bits() < to.bits() => self.mutate(
+                body,
+                inst,
+                InstData::Cast {
+                    op: inner,
+                    to,
+                    arg: inner_arg,
+                },
+            ),
+            (CastOp::Zext | CastOp::Sext, CastOp::Trunc) if original.bits() > to.bits() => self.mutate(
+                body,
+                inst,
+                InstData::Cast {
+                    op: CastOp::Trunc,
+                    to,
+                    arg: inner_arg,
+                },
+            ),
+            (CastOp::Trunc, CastOp::Trunc) | (CastOp::Zext, CastOp::Zext) | (CastOp::Sext, CastOp::Sext) => {
+                self.mutate(body, inst, InstData::Cast { op, to, arg: inner_arg })
+            }
+            (CastOp::Zext, CastOp::Sext) => self.mutate(
+                body,
+                inst,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to,
+                    arg: inner_arg,
+                },
+            ),
+            _ => Action::Keep,
+        }
+    }
+
+    fn overflow(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>, op: OverflowOp, args: [Value; 2]) -> Action {
+        let ty = body.value_type(args[0]);
+        let (ca, cb) = (iconst_of(body, args[0]), iconst_of(body, args[1]));
+        let results = body.inst_results(inst).to_vec();
+        if let (Some(a), Some(b)) = (ca, cb) {
+            let (r, flag) = eval_overflow(ty, op, a, b);
+            let value = iconst(body, out, ty, r);
+            let flag = iconst(body, out, Type::I8, u128::from(flag));
+            self.repl.set(results[0], value);
+            self.repl.set(results[1], flag);
+            return Action::Remove;
+        }
+        let identity = match op {
+            OverflowOp::Uadd | OverflowOp::Sadd => cb == Some(0) || ca == Some(0),
+            OverflowOp::Usub | OverflowOp::Ssub => cb == Some(0),
+            OverflowOp::Umul | OverflowOp::Smul => cb == Some(1) || ca == Some(1),
+        };
+        if identity {
+            let kept = match op {
+                OverflowOp::Uadd | OverflowOp::Sadd if ca == Some(0) => args[1],
+                OverflowOp::Umul | OverflowOp::Smul if ca == Some(1) => args[1],
+                _ => args[0],
+            };
+            let flag = iconst(body, out, Type::I8, 0);
+            self.repl.set(results[0], kept);
+            self.repl.set(results[1], flag);
+            return Action::Remove;
+        }
+        Action::Keep
+    }
+
+    fn brif(
+        &mut self,
+        body: &mut Body,
+        inst: Inst,
+        cond: Value,
+        then_dest: nanorust_ir::BlockCall,
+        else_dest: nanorust_ir::BlockCall,
+    ) -> Action {
+        if let Some(imm) = iconst_of(body, cond) {
+            let dest = if imm != 0 { then_dest } else { else_dest };
+            return self.mutate(body, inst, InstData::Jump { dest });
+        }
+        let (then_data, else_data) = (body.block_call(then_dest), body.block_call(else_dest));
+        if then_data.block == else_data.block && body.list(then_data.args) == body.list(else_data.args) {
+            return self.mutate(body, inst, InstData::Jump { dest: then_dest });
+        }
+        match def_data(body, cond) {
+            Some(InstData::Icmp { cond: IntCC::Ne, args }) if iconst_of(body, args[1]) == Some(0) => self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: args[0],
+                    then_dest,
+                    else_dest,
+                },
+            ),
+            Some(InstData::Icmp { cond: IntCC::Eq, args }) if iconst_of(body, args[1]) == Some(0) => self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: args[0],
+                    then_dest: else_dest,
+                    else_dest: then_dest,
+                },
+            ),
+            Some(InstData::Cast { op: CastOp::Zext, arg, .. }) => self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: arg,
+                    then_dest,
+                    else_dest,
+                },
+            ),
+            _ => Action::Keep,
+        }
+    }
+}

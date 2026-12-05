@@ -184,6 +184,16 @@ pub fn compile_module_with(
     generator: &mut dyn CodeGenerator,
 ) -> Result<Vec<u8>, BackendError> {
     verify_module(module).map_err(BackendError::Verify)?;
+    let optimized;
+    let module = if opt == OptLevel::Speed {
+        let mut copy = module.clone();
+        nanorust_opt::optimize(&mut copy);
+        verify_module(&copy).map_err(BackendError::Verify)?;
+        optimized = copy;
+        &optimized
+    } else {
+        module
+    };
     let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
     for (index, function) in module.funcs.iter().enumerate() {
         if function.body.is_none() {

@@ -10,6 +10,7 @@ pub enum Check {
     Encodings,
     Objects,
     StoreKeys,
+    Opt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -18,6 +19,14 @@ pub enum Canary {
     SimMiscompilesRelease,
     SimMiscompilesNanorust,
     SimReducerKeepsEverything,
+    OptFold,
+    OptDce,
+    OptCfg,
+    OptSroa,
+    OptGvn,
+    OptInline,
+    OptCond,
+    OptLicm,
 }
 
 impl Check {
@@ -30,6 +39,7 @@ impl Check {
         Check::Encodings,
         Check::Objects,
         Check::StoreKeys,
+        Check::Opt,
     ];
 
     pub fn name(self) -> &'static str {
@@ -42,6 +52,7 @@ impl Check {
             Check::Encodings => "encodings",
             Check::Objects => "objects",
             Check::StoreKeys => "keys",
+            Check::Opt => "opt",
         }
     }
 
@@ -55,6 +66,14 @@ impl Canary {
         Canary::SimMiscompilesRelease,
         Canary::SimMiscompilesNanorust,
         Canary::SimReducerKeepsEverything,
+        Canary::OptFold,
+        Canary::OptDce,
+        Canary::OptCfg,
+        Canary::OptSroa,
+        Canary::OptGvn,
+        Canary::OptInline,
+        Canary::OptCond,
+        Canary::OptLicm,
     ];
 
     pub fn name(self) -> &'static str {
@@ -63,6 +82,14 @@ impl Canary {
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
+            Canary::OptFold => "opt-fold",
+            Canary::OptDce => "opt-dce",
+            Canary::OptCfg => "opt-cfg",
+            Canary::OptSroa => "opt-sroa",
+            Canary::OptGvn => "opt-gvn",
+            Canary::OptInline => "opt-inline",
+            Canary::OptCond => "opt-cond",
+            Canary::OptLicm => "opt-licm",
         }
     }
 
@@ -71,6 +98,14 @@ impl Canary {
             Canary::None => unreachable!("no planted bug"),
             Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust => Check::RustPrograms,
             Canary::SimReducerKeepsEverything => Check::Reducer,
+            Canary::OptFold
+            | Canary::OptDce
+            | Canary::OptCfg
+            | Canary::OptSroa
+            | Canary::OptGvn
+            | Canary::OptInline
+            | Canary::OptCond
+            | Canary::OptLicm => Check::Opt,
         }
     }
 

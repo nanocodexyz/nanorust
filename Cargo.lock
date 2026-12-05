@@ -22,6 +22,7 @@ dependencies = [
  "nanorust-aarch64",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-opt",
  "nanorust-x86-64",
 ]
 
@@ -51,6 +52,10 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-opt"
 version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-sim-core",
+]
 
 [[package]]
 name = "nanorust-sim"
@@ -62,6 +67,7 @@ dependencies = [
  "nanorust-interp",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-opt",
  "nanorust-sim-core",
  "nanorust-x86-64",
 ]
