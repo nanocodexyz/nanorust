@@ -1,0 +1,1013 @@
+use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp};
+use crate::regs::{Cond, Gpr, Precision, Width};
+
+pub const LABEL_UNBOUND: u32 = u32::MAX;
+pub const CODE_BYTES_MAX: u32 = 1 << 30;
+pub const JMP_LONG_BYTES: u32 = 5;
+pub const JCC_LONG_BYTES: u32 = 6;
+pub const BRANCH_SHORT_BYTES: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum RelocKind {
+    Pc32,
+    Plt32,
+    GotPcRel,
+    GotPcRelX,
+    RexGotPcRelX,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Reloc {
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub symbol: Symbol,
+    pub addend: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EncodeError {
+    CodeTooLarge { bytes: u64, bytes_max: u32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fixup {
+    at: u32,
+    end: u32,
+    label: Label,
+    addend: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Branch {
+    start: u32,
+    cond: Option<Cond>,
+    label: Label,
+    short: bool,
+}
+
+impl Branch {
+    fn long_bytes(&self) -> u32 {
+        match self.cond {
+            None => JMP_LONG_BYTES,
+            Some(_) => JCC_LONG_BYTES,
+        }
+    }
+
+    fn shrink_bytes(&self) -> u32 {
+        if self.short { self.long_bytes() - BRANCH_SHORT_BYTES } else { 0 }
+    }
+}
+
+#[derive(Default)]
+pub struct Encoder {
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+    labels: Vec<u32>,
+    fixups: Vec<Fixup>,
+    branches: Vec<Branch>,
+    removed_before: Vec<u32>,
+    finished: bool,
+}
+
+fn fits_i8(value: i64) -> bool {
+    (i8::MIN as i64..=i8::MAX as i64).contains(&value)
+}
+
+fn fits_i32(value: i64) -> bool {
+    (i32::MIN as i64..=i32::MAX as i64).contains(&value)
+}
+
+fn alu_code(op: AluOp) -> u8 {
+    op as u8
+}
+
+fn shift_code(op: ShiftOp) -> u8 {
+    match op {
+        ShiftOp::Rol => 0,
+        ShiftOp::Ror => 1,
+        ShiftOp::Shl => 4,
+        ShiftOp::Shr => 5,
+        ShiftOp::Sar => 7,
+    }
+}
+
+fn unary_code(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Not => 2,
+        UnaryOp::Neg => 3,
+        UnaryOp::Mul => 4,
+        UnaryOp::Imul => 5,
+        UnaryOp::Div => 6,
+        UnaryOp::Idiv => 7,
+    }
+}
+
+fn sse_code(op: SseOp) -> u8 {
+    match op {
+        SseOp::Add => 0x58,
+        SseOp::Sub => 0x5c,
+        SseOp::Mul => 0x59,
+        SseOp::Div => 0x5e,
+        SseOp::Min => 0x5d,
+        SseOp::Max => 0x5f,
+        SseOp::Sqrt => 0x51,
+    }
+}
+
+fn scalar_prefix(precision: Precision) -> u8 {
+    match precision {
+        Precision::F32 => 0xf3,
+        Precision::F64 => 0xf2,
+    }
+}
+
+fn packed_prefix(precision: Precision) -> &'static [u8] {
+    match precision {
+        Precision::F32 => &[],
+        Precision::F64 => &[0x66],
+    }
+}
+
+fn width_prefix(width: Width) -> &'static [u8] {
+    match width {
+        Width::W16 => &[0x66],
+        _ => &[],
+    }
+}
+
+fn byte_opcode(width: Width, opcode: u8) -> u8 {
+    match width {
+        Width::W8 => opcode - 1,
+        _ => opcode,
+    }
+}
+
+fn assert_imm_fits(width: Width, imm: i64) {
+    match width {
+        Width::W8 => assert!((-128..=255).contains(&imm), "imm8 out of range"),
+        Width::W16 => assert!((-32768..=65535).contains(&imm), "imm16 out of range"),
+        Width::W32 => assert!(fits_i32(imm) || (0..=u32::MAX as i64).contains(&imm)),
+        Width::W64 => assert!(fits_i32(imm), "imm32 out of range for a 64-bit operation"),
+    }
+}
+
+impl Encoder {
+    pub fn new() -> Encoder {
+        Encoder::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.relocs.clear();
+        self.labels.clear();
+        self.fixups.clear();
+        self.branches.clear();
+        self.removed_before.clear();
+        self.finished = false;
+    }
+
+    pub fn offset(&self) -> u32 {
+        self.bytes.len() as u32
+    }
+
+    pub fn label(&mut self) -> Label {
+        self.labels.push(LABEL_UNBOUND);
+        Label(self.labels.len() as u32 - 1)
+    }
+
+    pub fn labels_reserve(&mut self, count: u32) {
+        for _ in 0..count {
+            self.labels.push(LABEL_UNBOUND);
+        }
+    }
+
+    pub fn bind(&mut self, label: Label) {
+        assert!(!self.finished);
+        let slot = &mut self.labels[label.0 as usize];
+        assert!(*slot == LABEL_UNBOUND, "label bound twice");
+        *slot = self.bytes.len() as u32;
+    }
+
+    pub fn label_offset(&self, label: Label) -> u32 {
+        assert!(self.finished);
+        let offset = self.labels[label.0 as usize];
+        assert!(offset != LABEL_UNBOUND);
+        offset
+    }
+
+    pub fn final_offset(&self, offset: u32) -> u32 {
+        assert!(self.finished);
+        offset - self.removed_until(offset)
+    }
+
+    fn removed_until(&self, offset: u32) -> u32 {
+        let count = self.branches.partition_point(|branch| branch.start < offset);
+        self.removed_before[count]
+    }
+
+    fn put(&mut self, byte: u8) {
+        self.bytes.push(byte);
+    }
+
+    fn put_slice(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    fn put_imm(&mut self, width: Width, imm: i64) {
+        match width {
+            Width::W8 => self.put(imm as u8),
+            Width::W16 => self.put_slice(&(imm as u16).to_le_bytes()),
+            Width::W32 | Width::W64 => self.put_slice(&(imm as u32).to_le_bytes()),
+        }
+    }
+
+    fn rex(&mut self, w: bool, reg: u8, index: u8, base: u8, force: bool) {
+        let rex = 0x40 | (u8::from(w) << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
+        if rex != 0x40 || force {
+            self.put(rex);
+        }
+    }
+
+    fn modrm(&mut self, mode: u8, reg: u8, rm: u8) {
+        self.put((mode << 6) | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    fn op_rr(&mut self, prefixes: &[u8], w: bool, opcode: &[u8], reg: u8, rm: u8, force: bool) {
+        self.put_slice(prefixes);
+        self.rex(w, reg, 0, rm, force);
+        self.put_slice(opcode);
+        self.modrm(3, reg, rm);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn op_rm(&mut self, prefixes: &[u8], w: bool, opcode: &[u8], reg: u8, mem: &Mem, force: bool, trailing: u32) {
+        self.put_slice(prefixes);
+        let (index, base) = match *mem {
+            Mem::Base { base, index, .. } => (index.map_or(0, |(index, _)| index.number()), base.number()),
+            Mem::Symbol { .. } | Mem::Label { .. } => (0, 0),
+        };
+        self.rex(w, reg, index, base, force);
+        self.put_slice(opcode);
+        self.mem_operand(reg, mem, trailing);
+    }
+
+    fn mem_operand(&mut self, reg: u8, mem: &Mem, trailing: u32) {
+        match *mem {
+            Mem::Base { base, index, disp } => {
+                let mode = if disp == 0 && base.low() != 5 {
+                    0
+                } else if fits_i8(disp as i64) {
+                    1
+                } else {
+                    2
+                };
+                match index {
+                    Some((index, scale)) => {
+                        assert!(index != Gpr::Rsp, "rsp cannot be an index register");
+                        self.modrm(mode, reg, 4);
+                        self.put((scale.bits() << 6) | (index.low() << 3) | base.low());
+                    }
+                    None if base.low() == 4 => {
+                        self.modrm(mode, reg, 4);
+                        self.put(0x24);
+                    }
+                    None => self.modrm(mode, reg, base.low()),
+                }
+                match mode {
+                    0 => {}
+                    1 => self.put(disp as u8),
+                    _ => self.put_slice(&disp.to_le_bytes()),
+                }
+            }
+            Mem::Symbol { symbol, addend, access } => {
+                self.modrm(0, reg, 5);
+                let offset = self.offset();
+                self.put_slice(&[0; 4]);
+                let kind = match access {
+                    SymbolAccess::Direct => RelocKind::Pc32,
+                    SymbolAccess::Got => RelocKind::GotPcRel,
+                };
+                self.relocs.push(Reloc {
+                    offset,
+                    kind,
+                    symbol,
+                    addend: addend as i64 - 4 - trailing as i64,
+                });
+            }
+            Mem::Label { label, addend } => {
+                self.modrm(0, reg, 5);
+                let at = self.offset();
+                self.put_slice(&[0; 4]);
+                self.fixups.push(Fixup {
+                    at,
+                    end: at + 4 + trailing,
+                    label,
+                    addend,
+                });
+            }
+        }
+    }
+
+    fn relax_got(&mut self, before: usize, kind: RelocKind) {
+        if self.relocs.len() == before + 1 && self.relocs[before].kind == RelocKind::GotPcRel {
+            self.relocs[before].kind = kind;
+        }
+    }
+
+    pub fn emit(&mut self, inst: &Inst) {
+        assert!(!self.finished);
+        match *inst {
+            Inst::AluRR { op, width, dst, src } => {
+                let opcode = byte_opcode(width, alu_code(op) * 8 + 1);
+                let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[opcode],
+                    src.number(),
+                    dst.number(),
+                    force,
+                );
+            }
+            Inst::AluRI { op, width, dst, imm } => self.alu_ri(op, width, dst, imm),
+            Inst::AluRM { op, width, dst, src } => {
+                let opcode = byte_opcode(width, alu_code(op) * 8 + 3);
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], dst.number(), &src, force, 0);
+            }
+            Inst::AluMR { op, width, dst, src } => self.alu_mr(&[], op, width, &dst, src),
+            Inst::LockAluMR { op, width, dst, src } => {
+                assert!(op != AluOp::Cmp, "lock cmp is invalid");
+                self.alu_mr(&[0xf0], op, width, &dst, src);
+            }
+            Inst::AluMI { op, width, dst, imm } => self.alu_mi(op, width, &dst, imm),
+            Inst::TestRR { width, dst, src } => {
+                let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
+                let opcode = byte_opcode(width, 0x85);
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[opcode],
+                    src.number(),
+                    dst.number(),
+                    force,
+                );
+            }
+            Inst::TestRI { width, dst, imm } => self.test_ri(width, dst, imm),
+            Inst::MovRR { width, dst, src } => {
+                let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
+                let opcode = byte_opcode(width, 0x89);
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[opcode],
+                    src.number(),
+                    dst.number(),
+                    force,
+                );
+            }
+            Inst::MovRI { width, dst, imm } => self.mov_ri(width, dst, imm),
+            Inst::Load { width, dst, src } => {
+                let before = self.relocs.len();
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0x8b);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], dst.number(), &src, force, 0);
+                match width {
+                    Width::W64 => self.relax_got(before, RelocKind::RexGotPcRelX),
+                    Width::W32 if dst.high() == 0 => self.relax_got(before, RelocKind::GotPcRelX),
+                    _ => {}
+                }
+            }
+            Inst::Store { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0x89);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], src.number(), &dst, force, 0);
+            }
+            Inst::StoreI { width, dst, imm } => {
+                assert_imm_fits(width, imm as i64);
+                let opcode = byte_opcode(width, 0xc7);
+                let trailing = width.bytes().min(4);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], 0, &dst, false, trailing);
+                self.put_imm(width, imm as i64);
+            }
+            Inst::MovzxRR { from, to, dst, src } => {
+                let opcode = extend_opcode(from, to, false);
+                let force = from == ExtendFrom::W8 && src.needs_rex_as_byte();
+                self.op_rr(width_prefix(to), to == Width::W64, opcode, dst.number(), src.number(), force);
+            }
+            Inst::MovzxRM { from, to, dst, src } => {
+                let opcode = extend_opcode(from, to, false);
+                self.op_rm(width_prefix(to), to == Width::W64, opcode, dst.number(), &src, false, 0);
+            }
+            Inst::MovsxRR { from, to, dst, src } => {
+                let opcode = extend_opcode(from, to, true);
+                let force = from == ExtendFrom::W8 && src.needs_rex_as_byte();
+                self.op_rr(width_prefix(to), to == Width::W64, opcode, dst.number(), src.number(), force);
+            }
+            Inst::MovsxRM { from, to, dst, src } => {
+                let opcode = extend_opcode(from, to, true);
+                self.op_rm(width_prefix(to), to == Width::W64, opcode, dst.number(), &src, false, 0);
+            }
+            Inst::Lea { width, dst, src } => {
+                assert!(width != Width::W8, "lea has no byte form");
+                self.op_rm(width_prefix(width), width == Width::W64, &[0x8d], dst.number(), &src, false, 0);
+            }
+            _ => self.emit_rest(inst),
+        }
+    }
+
+    fn emit_rest(&mut self, inst: &Inst) {
+        match *inst {
+            Inst::ShiftRI { op, width, dst, amount } => {
+                assert!((amount as u32) < width.bits(), "shift amount exceeds the width");
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                if amount == 1 {
+                    let opcode = byte_opcode(width, 0xd1);
+                    self.op_rr(
+                        width_prefix(width),
+                        width == Width::W64,
+                        &[opcode],
+                        shift_code(op),
+                        dst.number(),
+                        force,
+                    );
+                } else {
+                    let opcode = byte_opcode(width, 0xc1);
+                    self.op_rr(
+                        width_prefix(width),
+                        width == Width::W64,
+                        &[opcode],
+                        shift_code(op),
+                        dst.number(),
+                        force,
+                    );
+                    self.put(amount);
+                }
+            }
+            Inst::ShiftRCl { op, width, dst } => {
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0xd3);
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[opcode],
+                    shift_code(op),
+                    dst.number(),
+                    force,
+                );
+            }
+            Inst::DoubleShiftRI {
+                op,
+                width,
+                dst,
+                src,
+                amount,
+            } => {
+                assert!(width != Width::W8, "double shifts have no byte form");
+                assert!((amount as u32) < width.bits());
+                let opcode = match op {
+                    DoubleShiftOp::Shld => 0xa4,
+                    DoubleShiftOp::Shrd => 0xac,
+                };
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, opcode],
+                    src.number(),
+                    dst.number(),
+                    false,
+                );
+                self.put(amount);
+            }
+            Inst::DoubleShiftRCl { op, width, dst, src } => {
+                assert!(width != Width::W8, "double shifts have no byte form");
+                let opcode = match op {
+                    DoubleShiftOp::Shld => 0xa5,
+                    DoubleShiftOp::Shrd => 0xad,
+                };
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, opcode],
+                    src.number(),
+                    dst.number(),
+                    false,
+                );
+            }
+            Inst::Unary { op, width, dst } => {
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0xf7);
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[opcode],
+                    unary_code(op),
+                    dst.number(),
+                    force,
+                );
+            }
+            Inst::ImulRR { width, dst, src } => {
+                assert!(width != Width::W8, "two-operand imul has no byte form");
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, 0xaf],
+                    dst.number(),
+                    src.number(),
+                    false,
+                );
+            }
+            Inst::ImulRM { width, dst, src } => {
+                assert!(width != Width::W8, "two-operand imul has no byte form");
+                self.op_rm(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, 0xaf],
+                    dst.number(),
+                    &src,
+                    false,
+                    0,
+                );
+            }
+            Inst::ImulRRI { width, dst, src, imm } => {
+                assert!(width != Width::W8, "three-operand imul has no byte form");
+                assert_imm_fits(width, imm as i64);
+                if fits_i8(imm as i64) {
+                    self.op_rr(width_prefix(width), width == Width::W64, &[0x6b], dst.number(), src.number(), false);
+                    self.put(imm as u8);
+                } else {
+                    self.op_rr(width_prefix(width), width == Width::W64, &[0x69], dst.number(), src.number(), false);
+                    self.put_imm(width, imm as i64);
+                }
+            }
+            Inst::SignExtendAccumulator { width } => match width {
+                Width::W8 => self.put_slice(&[0x66, 0x98]),
+                Width::W16 => self.put_slice(&[0x66, 0x99]),
+                Width::W32 => self.put(0x99),
+                Width::W64 => self.put_slice(&[0x48, 0x99]),
+            },
+            Inst::Setcc { cond, dst } => {
+                self.op_rr(&[], false, &[0x0f, 0x90 + cond.code()], 0, dst.number(), dst.needs_rex_as_byte());
+            }
+            Inst::CmovRR { cond, width, dst, src } => {
+                assert!(width != Width::W8, "cmov has no byte form");
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, 0x40 + cond.code()],
+                    dst.number(),
+                    src.number(),
+                    false,
+                );
+            }
+            Inst::CmovRM { cond, width, dst, src } => {
+                assert!(width != Width::W8, "cmov has no byte form");
+                self.op_rm(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, 0x40 + cond.code()],
+                    dst.number(),
+                    &src,
+                    false,
+                    0,
+                );
+            }
+            Inst::BitCount { op, width, dst, src } => {
+                assert!(width != Width::W8, "bit counts have no byte form");
+                let (rep, opcode): (&[u8], u8) = match op {
+                    BitCountOp::Bsf => (&[], 0xbc),
+                    BitCountOp::Bsr => (&[], 0xbd),
+                    BitCountOp::Tzcnt => (&[0xf3], 0xbc),
+                    BitCountOp::Lzcnt => (&[0xf3], 0xbd),
+                    BitCountOp::Popcnt => (&[0xf3], 0xb8),
+                };
+                self.put_slice(width_prefix(width));
+                self.op_rr(rep, width == Width::W64, &[0x0f, opcode], dst.number(), src.number(), false);
+            }
+            Inst::Bswap { width, dst } => {
+                assert!(width == Width::W32 || width == Width::W64, "bswap is 32 or 64 bits");
+                self.rex(width == Width::W64, 0, 0, dst.number(), false);
+                self.put_slice(&[0x0f, 0xc8 + dst.low()]);
+            }
+            Inst::Push { src } => {
+                self.rex(false, 0, 0, src.number(), false);
+                self.put(0x50 + src.low());
+            }
+            Inst::Pop { dst } => {
+                self.rex(false, 0, 0, dst.number(), false);
+                self.put(0x58 + dst.low());
+            }
+            Inst::XchgMR { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0x87);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], src.number(), &dst, force, 0);
+            }
+            Inst::LockXadd { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                self.put(0xf0);
+                let opcode = byte_opcode(width, 0xc1);
+                self.op_rm(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, opcode],
+                    src.number(),
+                    &dst,
+                    force,
+                    0,
+                );
+            }
+            Inst::LockCmpxchg { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                self.put(0xf0);
+                let opcode = byte_opcode(width, 0xb1);
+                self.op_rm(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, opcode],
+                    src.number(),
+                    &dst,
+                    force,
+                    0,
+                );
+            }
+            Inst::Mfence => self.put_slice(&[0x0f, 0xae, 0xf0]),
+            _ => self.emit_control(inst),
+        }
+    }
+
+    fn emit_control(&mut self, inst: &Inst) {
+        match *inst {
+            Inst::Jmp { target } => {
+                self.branches.push(Branch {
+                    start: self.offset(),
+                    cond: None,
+                    label: target,
+                    short: false,
+                });
+                self.put_slice(&[0xe9, 0, 0, 0, 0]);
+            }
+            Inst::Jcc { cond, target } => {
+                self.branches.push(Branch {
+                    start: self.offset(),
+                    cond: Some(cond),
+                    label: target,
+                    short: false,
+                });
+                self.put_slice(&[0x0f, 0x80 + cond.code(), 0, 0, 0, 0]);
+            }
+            Inst::JmpR { target } => self.op_rr(&[], false, &[0xff], 4, target.number(), false),
+            Inst::JmpM { target } => {
+                let before = self.relocs.len();
+                self.op_rm(&[], false, &[0xff], 4, &target, false, 0);
+                self.relax_got(before, RelocKind::GotPcRelX);
+            }
+            Inst::Call { target } => {
+                self.put(0xe8);
+                let offset = self.offset();
+                self.put_slice(&[0; 4]);
+                self.relocs.push(Reloc {
+                    offset,
+                    kind: RelocKind::Plt32,
+                    symbol: target,
+                    addend: -4,
+                });
+            }
+            Inst::CallR { target } => self.op_rr(&[], false, &[0xff], 2, target.number(), false),
+            Inst::CallM { target } => {
+                let before = self.relocs.len();
+                self.op_rm(&[], false, &[0xff], 2, &target, false, 0);
+                self.relax_got(before, RelocKind::GotPcRelX);
+            }
+            Inst::Ret => self.put(0xc3),
+            Inst::Ud2 => self.put_slice(&[0x0f, 0x0b]),
+            Inst::Int3 => self.put(0xcc),
+            Inst::Nop => self.put(0x90),
+            Inst::RepMovsb => self.put_slice(&[0xf3, 0xa4]),
+            Inst::RepStosb => self.put_slice(&[0xf3, 0xaa]),
+            _ => self.emit_sse(inst),
+        }
+    }
+
+    fn emit_sse(&mut self, inst: &Inst) {
+        match *inst {
+            Inst::SseRR { op, precision, dst, src } => {
+                self.op_rr(
+                    &[scalar_prefix(precision)],
+                    false,
+                    &[0x0f, sse_code(op)],
+                    dst.number(),
+                    src.number(),
+                    false,
+                );
+            }
+            Inst::SseRM { op, precision, dst, src } => {
+                self.op_rm(
+                    &[scalar_prefix(precision)],
+                    false,
+                    &[0x0f, sse_code(op)],
+                    dst.number(),
+                    &src,
+                    false,
+                    0,
+                );
+            }
+            Inst::MovapsRR { dst, src } => self.op_rr(&[], false, &[0x0f, 0x28], dst.number(), src.number(), false),
+            Inst::LoadScalar { precision, dst, src } => {
+                self.op_rm(&[scalar_prefix(precision)], false, &[0x0f, 0x10], dst.number(), &src, false, 0);
+            }
+            Inst::StoreScalar { precision, dst, src } => {
+                self.op_rm(&[scalar_prefix(precision)], false, &[0x0f, 0x11], src.number(), &dst, false, 0);
+            }
+            Inst::LoadVector { dst, src } => self.op_rm(&[], false, &[0x0f, 0x10], dst.number(), &src, false, 0),
+            Inst::StoreVector { dst, src } => self.op_rm(&[], false, &[0x0f, 0x11], src.number(), &dst, false, 0),
+            Inst::MovToXmm { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64);
+                self.op_rr(&[0x66], width == Width::W64, &[0x0f, 0x6e], dst.number(), src.number(), false);
+            }
+            Inst::MovFromXmm { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64);
+                self.op_rr(&[0x66], width == Width::W64, &[0x0f, 0x7e], src.number(), dst.number(), false);
+            }
+            Inst::Ucomi { precision, left, right } => {
+                self.op_rr(packed_prefix(precision), false, &[0x0f, 0x2e], left.number(), right.number(), false);
+            }
+            Inst::UcomiRM { precision, left, right } => {
+                self.op_rm(packed_prefix(precision), false, &[0x0f, 0x2e], left.number(), &right, false, 0);
+            }
+            Inst::CvtIntToFloat {
+                width,
+                precision,
+                dst,
+                src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64);
+                self.op_rr(
+                    &[scalar_prefix(precision)],
+                    width == Width::W64,
+                    &[0x0f, 0x2a],
+                    dst.number(),
+                    src.number(),
+                    false,
+                );
+            }
+            Inst::CvtFloatToInt {
+                width,
+                precision,
+                dst,
+                src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64);
+                self.op_rr(
+                    &[scalar_prefix(precision)],
+                    width == Width::W64,
+                    &[0x0f, 0x2c],
+                    dst.number(),
+                    src.number(),
+                    false,
+                );
+            }
+            Inst::CvtFloatToFloat { from, dst, src } => {
+                self.op_rr(&[scalar_prefix(from)], false, &[0x0f, 0x5a], dst.number(), src.number(), false);
+            }
+            Inst::Logic { op, precision, dst, src } => {
+                let opcode = match op {
+                    LogicOp::And => 0x54,
+                    LogicOp::Andn => 0x55,
+                    LogicOp::Or => 0x56,
+                    LogicOp::Xor => 0x57,
+                };
+                self.op_rr(packed_prefix(precision), false, &[0x0f, opcode], dst.number(), src.number(), false);
+            }
+            Inst::Pxor { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false),
+            _ => unreachable!("instruction kind handled by an earlier group"),
+        }
+    }
+
+    fn alu_ri(&mut self, op: AluOp, width: Width, dst: Gpr, imm: i32) {
+        assert_imm_fits(width, imm as i64);
+        let prefix = width_prefix(width);
+        let w = width == Width::W64;
+        if width == Width::W8 {
+            self.op_rr(prefix, w, &[0x80], alu_code(op), dst.number(), dst.needs_rex_as_byte());
+            self.put(imm as u8);
+        } else if fits_i8(imm as i64) {
+            self.op_rr(prefix, w, &[0x83], alu_code(op), dst.number(), false);
+            self.put(imm as u8);
+        } else if dst == Gpr::Rax {
+            self.put_slice(prefix);
+            self.rex(w, 0, 0, 0, false);
+            self.put(alu_code(op) * 8 + 5);
+            self.put_imm(width, imm as i64);
+        } else {
+            self.op_rr(prefix, w, &[0x81], alu_code(op), dst.number(), false);
+            self.put_imm(width, imm as i64);
+        }
+    }
+
+    fn alu_mr(&mut self, lock: &[u8], op: AluOp, width: Width, dst: &Mem, src: Gpr) {
+        self.put_slice(lock);
+        let opcode = byte_opcode(width, alu_code(op) * 8 + 1);
+        let force = width == Width::W8 && src.needs_rex_as_byte();
+        self.op_rm(width_prefix(width), width == Width::W64, &[opcode], src.number(), dst, force, 0);
+    }
+
+    fn alu_mi(&mut self, op: AluOp, width: Width, dst: &Mem, imm: i32) {
+        assert_imm_fits(width, imm as i64);
+        let prefix = width_prefix(width);
+        let w = width == Width::W64;
+        if width == Width::W8 {
+            self.op_rm(prefix, w, &[0x80], alu_code(op), dst, false, 1);
+            self.put(imm as u8);
+        } else if fits_i8(imm as i64) {
+            self.op_rm(prefix, w, &[0x83], alu_code(op), dst, false, 1);
+            self.put(imm as u8);
+        } else {
+            let trailing = width.bytes().min(4);
+            self.op_rm(prefix, w, &[0x81], alu_code(op), dst, false, trailing);
+            self.put_imm(width, imm as i64);
+        }
+    }
+
+    fn test_ri(&mut self, width: Width, dst: Gpr, imm: i32) {
+        assert_imm_fits(width, imm as i64);
+        let prefix = width_prefix(width);
+        let w = width == Width::W64;
+        if dst == Gpr::Rax {
+            self.put_slice(prefix);
+            self.rex(w, 0, 0, 0, false);
+            self.put(byte_opcode(width, 0xa9));
+        } else {
+            let force = width == Width::W8 && dst.needs_rex_as_byte();
+            self.op_rr(prefix, w, &[byte_opcode(width, 0xf7)], 0, dst.number(), force);
+        }
+        self.put_imm(width, imm as i64);
+    }
+
+    fn mov_ri(&mut self, width: Width, dst: Gpr, imm: i64) {
+        match width {
+            Width::W8 | Width::W16 | Width::W32 => {
+                assert_imm_fits(width, imm);
+                self.put_slice(width_prefix(width));
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                self.rex(false, 0, 0, dst.number(), force);
+                let base = if width == Width::W8 { 0xb0 } else { 0xb8 };
+                self.put(base + dst.low());
+                self.put_imm(width, imm);
+            }
+            Width::W64 => {
+                if (0..=u32::MAX as i64).contains(&imm) {
+                    self.rex(false, 0, 0, dst.number(), false);
+                    self.put(0xb8 + dst.low());
+                    self.put_slice(&(imm as u32).to_le_bytes());
+                } else if fits_i32(imm) {
+                    self.op_rr(&[], true, &[0xc7], 0, dst.number(), false);
+                    self.put_slice(&(imm as i32).to_le_bytes());
+                } else {
+                    self.rex(true, 0, 0, dst.number(), false);
+                    self.put(0xb8 + dst.low());
+                    self.put_slice(&imm.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> Result<(), EncodeError> {
+        assert!(!self.finished);
+        if self.bytes.len() as u64 > CODE_BYTES_MAX as u64 {
+            return Err(EncodeError::CodeTooLarge {
+                bytes: self.bytes.len() as u64,
+                bytes_max: CODE_BYTES_MAX,
+            });
+        }
+        self.relax();
+        self.finished = true;
+        self.patch();
+        Ok(())
+    }
+
+    fn compute_removed(&mut self) {
+        self.removed_before.clear();
+        let mut total = 0u32;
+        self.removed_before.push(0);
+        for branch in &self.branches {
+            total += branch.shrink_bytes();
+            self.removed_before.push(total);
+        }
+    }
+
+    fn target_offset(&self, label: Label) -> u32 {
+        let offset = self.labels[label.0 as usize];
+        assert!(offset != LABEL_UNBOUND, "branch to an unbound label");
+        offset
+    }
+
+    fn relax(&mut self) {
+        for branch in &mut self.branches {
+            branch.short = true;
+        }
+        loop {
+            self.compute_removed();
+            let mut changed = false;
+            for index in 0..self.branches.len() {
+                let branch = self.branches[index];
+                if !branch.short {
+                    continue;
+                }
+                let start = branch.start - self.removed_before[index];
+                let target_old = self.target_offset(branch.label);
+                let target = target_old - self.removed_until(target_old);
+                let rel = target as i64 - (start + BRANCH_SHORT_BYTES) as i64;
+                if !fits_i8(rel) {
+                    self.branches[index].short = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if self.removed_before.last().copied().unwrap_or(0) == 0 {
+            return;
+        }
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let old = std::mem::take(&mut self.bytes);
+        let mut bytes = Vec::with_capacity(old.len());
+        let mut cursor = 0usize;
+        for branch in &self.branches {
+            let start = branch.start as usize;
+            bytes.extend_from_slice(&old[cursor..start]);
+            let long = branch.long_bytes() as usize;
+            if branch.short {
+                match branch.cond {
+                    None => bytes.extend_from_slice(&[0xeb, 0]),
+                    Some(cond) => bytes.extend_from_slice(&[0x70 + cond.code(), 0]),
+                }
+            } else {
+                bytes.extend_from_slice(&old[start..start + long]);
+            }
+            cursor = start + long;
+        }
+        bytes.extend_from_slice(&old[cursor..]);
+        self.bytes = bytes;
+        for index in 0..self.relocs.len() {
+            let offset = self.relocs[index].offset;
+            self.relocs[index].offset = offset - self.removed_until(offset);
+        }
+        for index in 0..self.fixups.len() {
+            let fixup = self.fixups[index];
+            self.fixups[index].at = fixup.at - self.removed_until(fixup.at);
+            self.fixups[index].end = fixup.end - self.removed_until(fixup.end);
+        }
+        for index in 0..self.labels.len() {
+            let offset = self.labels[index];
+            if offset != LABEL_UNBOUND {
+                self.labels[index] = offset - self.removed_until(offset);
+            }
+        }
+    }
+
+    fn patch(&mut self) {
+        for index in 0..self.branches.len() {
+            let branch = self.branches[index];
+            let start = branch.start - self.removed_before[index];
+            let target = self.target_offset(branch.label) as i64;
+            if branch.short {
+                let rel = target - (start + BRANCH_SHORT_BYTES) as i64;
+                assert!(fits_i8(rel));
+                self.bytes[start as usize + 1] = rel as i8 as u8;
+            } else {
+                let end = start + branch.long_bytes();
+                let rel = target - end as i64;
+                assert!(fits_i32(rel));
+                let at = (end - 4) as usize;
+                self.bytes[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            }
+        }
+        for index in 0..self.fixups.len() {
+            let fixup = self.fixups[index];
+            let target = self.target_offset(fixup.label) as i64;
+            let rel = target + fixup.addend as i64 - fixup.end as i64;
+            assert!(fits_i32(rel));
+            let at = fixup.at as usize;
+            self.bytes[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+    }
+}
+
+fn extend_opcode(from: ExtendFrom, to: Width, signed: bool) -> &'static [u8] {
+    assert!(from.width() < to, "extension must widen");
+    match (from, signed) {
+        (ExtendFrom::W8, false) => &[0x0f, 0xb6],
+        (ExtendFrom::W16, false) => &[0x0f, 0xb7],
+        (ExtendFrom::W8, true) => &[0x0f, 0xbe],
+        (ExtendFrom::W16, true) => &[0x0f, 0xbf],
+        (ExtendFrom::W32, true) => {
+            assert!(to == Width::W64);
+            &[0x63]
+        }
+        (ExtendFrom::W32, false) => panic!("zero extension from 32 bits is a 32-bit mov"),
+    }
+}

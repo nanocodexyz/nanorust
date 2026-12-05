@@ -1,0 +1,500 @@
+use crate::encode::Encoder;
+use crate::inst::{
+    ALU_OPS, AluOp, BIT_COUNT_OPS, DoubleShiftOp, ExtendFrom, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS, Scale, Symbol, SymbolAccess,
+    UNARY_OPS,
+};
+use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
+
+pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 56;
+
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, bound: u64) -> u64 {
+        assert!(bound > 0);
+        self.next_u64() % bound
+    }
+
+    pub fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len() as u64) as usize]
+    }
+
+    pub fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.below(denominator) < numerator
+    }
+}
+
+pub struct EncodedSample {
+    pub instructions: Vec<Inst>,
+    pub bytes: Vec<u8>,
+    pub expected: Vec<String>,
+}
+
+fn gpr(rng: &mut Rng) -> Gpr {
+    rng.pick(&GPRS)
+}
+
+fn xmm(rng: &mut Rng) -> Xmm {
+    Xmm::new(rng.below(16) as u8)
+}
+
+fn index_gpr(rng: &mut Rng) -> Gpr {
+    loop {
+        let candidate = gpr(rng);
+        if candidate != Gpr::Rsp {
+            return candidate;
+        }
+    }
+}
+
+fn disp(rng: &mut Rng) -> i32 {
+    match rng.below(4) {
+        0 => 0,
+        1 => rng.below(256) as i32 - 128,
+        2 => rng.next_u64() as i32,
+        _ => (rng.below(64) as i32 - 32) * 8,
+    }
+}
+
+fn mem(rng: &mut Rng) -> Mem {
+    match rng.below(8) {
+        0 => Mem::Symbol {
+            symbol: Symbol(rng.below(8) as u32),
+            addend: rng.below(64) as i32,
+            access: if rng.chance(1, 2) {
+                SymbolAccess::Direct
+            } else {
+                SymbolAccess::Got
+            },
+        },
+        1..=4 => Mem::base(gpr(rng), disp(rng)),
+        _ => {
+            let scale = rng.pick(&[Scale::S1, Scale::S2, Scale::S4, Scale::S8]);
+            Mem::indexed(gpr(rng), index_gpr(rng), scale, disp(rng))
+        }
+    }
+}
+
+fn imm(rng: &mut Rng, width: Width) -> i32 {
+    let small = rng.chance(1, 2);
+    match width {
+        Width::W8 => rng.below(256) as i32 - 128,
+        _ if small => rng.below(256) as i32 - 128,
+        Width::W16 => rng.below(65536) as i32 - 32768,
+        Width::W32 | Width::W64 => rng.next_u64() as i32,
+    }
+}
+
+fn wide(rng: &mut Rng) -> Width {
+    rng.pick(&[Width::W16, Width::W32, Width::W64])
+}
+
+fn extension(rng: &mut Rng, signed: bool) -> (ExtendFrom, Width) {
+    loop {
+        let from = rng.pick(&[ExtendFrom::W8, ExtendFrom::W16, ExtendFrom::W32]);
+        let to = rng.pick(&[Width::W16, Width::W32, Width::W64]);
+        let valid = match from {
+            ExtendFrom::W8 => true,
+            ExtendFrom::W16 => to != Width::W16,
+            ExtendFrom::W32 => signed && to == Width::W64,
+        };
+        if valid {
+            return (from, to);
+        }
+    }
+}
+
+fn mov_imm(rng: &mut Rng, width: Width) -> i64 {
+    match width {
+        Width::W64 => match rng.below(3) {
+            0 => rng.next_u64() as u32 as i64,
+            1 => rng.next_u64() as i32 as i64,
+            _ => rng.next_u64() as i64,
+        },
+        Width::W32 => rng.next_u64() as u32 as i64,
+        _ => imm(rng, width) as i64,
+    }
+}
+
+pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
+    let width = rng.pick(&WIDTHS);
+    let precision = rng.pick(&[Precision::F32, Precision::F64]);
+    let op = rng.pick(&ALU_OPS);
+    match rng.below(SAMPLE_INSTRUCTION_KINDS) {
+        0 => Inst::AluRR {
+            op,
+            width,
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        1 => Inst::AluRI {
+            op,
+            width,
+            dst: gpr(rng),
+            imm: imm(rng, width),
+        },
+        2 => Inst::AluRM {
+            op,
+            width,
+            dst: gpr(rng),
+            src: mem(rng),
+        },
+        3 => Inst::AluMR {
+            op,
+            width,
+            dst: mem(rng),
+            src: gpr(rng),
+        },
+        4 => Inst::AluMI {
+            op,
+            width,
+            dst: mem(rng),
+            imm: imm(rng, width),
+        },
+        5 => {
+            let op = if op == AluOp::Cmp { AluOp::Add } else { op };
+            Inst::LockAluMR {
+                op,
+                width,
+                dst: mem(rng),
+                src: gpr(rng),
+            }
+        }
+        6 => Inst::TestRR {
+            width,
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        7 => Inst::TestRI {
+            width,
+            dst: gpr(rng),
+            imm: imm(rng, width),
+        },
+        8 => Inst::MovRR {
+            width,
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        9 => Inst::MovRI {
+            width,
+            dst: gpr(rng),
+            imm: mov_imm(rng, width),
+        },
+        10 => Inst::Load {
+            width,
+            dst: gpr(rng),
+            src: mem(rng),
+        },
+        11 => Inst::Store {
+            width,
+            dst: mem(rng),
+            src: gpr(rng),
+        },
+        12 => Inst::StoreI {
+            width,
+            dst: mem(rng),
+            imm: imm(rng, width),
+        },
+        13 => {
+            let (from, to) = extension(rng, false);
+            Inst::MovzxRR {
+                from,
+                to,
+                dst: gpr(rng),
+                src: gpr(rng),
+            }
+        }
+        14 => {
+            let (from, to) = extension(rng, false);
+            Inst::MovzxRM {
+                from,
+                to,
+                dst: gpr(rng),
+                src: mem(rng),
+            }
+        }
+        15 => {
+            let (from, to) = extension(rng, true);
+            Inst::MovsxRR {
+                from,
+                to,
+                dst: gpr(rng),
+                src: gpr(rng),
+            }
+        }
+        16 => {
+            let (from, to) = extension(rng, true);
+            Inst::MovsxRM {
+                from,
+                to,
+                dst: gpr(rng),
+                src: mem(rng),
+            }
+        }
+        17 => Inst::Lea {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            dst: gpr(rng),
+            src: mem(rng),
+        },
+        18 => Inst::ShiftRI {
+            op: rng.pick(&SHIFT_OPS),
+            width,
+            dst: gpr(rng),
+            amount: rng.below(width.bits() as u64) as u8,
+        },
+        19 => Inst::ShiftRCl {
+            op: rng.pick(&SHIFT_OPS),
+            width,
+            dst: gpr(rng),
+        },
+        20 => {
+            let width = wide(rng);
+            let op = rng.pick(&[DoubleShiftOp::Shld, DoubleShiftOp::Shrd]);
+            Inst::DoubleShiftRI {
+                op,
+                width,
+                dst: gpr(rng),
+                src: gpr(rng),
+                amount: rng.below(width.bits() as u64) as u8,
+            }
+        }
+        21 => Inst::DoubleShiftRCl {
+            op: rng.pick(&[DoubleShiftOp::Shld, DoubleShiftOp::Shrd]),
+            width: wide(rng),
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        22 => Inst::Unary {
+            op: rng.pick(&UNARY_OPS),
+            width,
+            dst: gpr(rng),
+        },
+        23 => Inst::ImulRR {
+            width: wide(rng),
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        24 => Inst::ImulRM {
+            width: wide(rng),
+            dst: gpr(rng),
+            src: mem(rng),
+        },
+        25 => {
+            let width = wide(rng);
+            Inst::ImulRRI {
+                width,
+                dst: gpr(rng),
+                src: gpr(rng),
+                imm: imm(rng, width),
+            }
+        }
+        26 => Inst::SignExtendAccumulator { width },
+        27 => Inst::Setcc {
+            cond: rng.pick(&CONDS),
+            dst: gpr(rng),
+        },
+        28 => Inst::CmovRR {
+            cond: rng.pick(&CONDS),
+            width: wide(rng),
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        29 => Inst::CmovRM {
+            cond: rng.pick(&CONDS),
+            width: wide(rng),
+            dst: gpr(rng),
+            src: mem(rng),
+        },
+        30 => Inst::BitCount {
+            op: rng.pick(&BIT_COUNT_OPS),
+            width: wide(rng),
+            dst: gpr(rng),
+            src: gpr(rng),
+        },
+        31 => Inst::Bswap {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            dst: gpr(rng),
+        },
+        32 => Inst::Push { src: gpr(rng) },
+        33 => Inst::Pop { dst: gpr(rng) },
+        34 => Inst::XchgMR {
+            width,
+            dst: mem(rng),
+            src: gpr(rng),
+        },
+        35 => Inst::LockXadd {
+            width,
+            dst: mem(rng),
+            src: gpr(rng),
+        },
+        36 => Inst::LockCmpxchg {
+            width,
+            dst: mem(rng),
+            src: gpr(rng),
+        },
+        37 => match rng.below(8) {
+            0 => Inst::Mfence,
+            1 => Inst::Ret,
+            2 => Inst::Ud2,
+            3 => Inst::Int3,
+            4 => Inst::Nop,
+            5 => Inst::RepMovsb,
+            6 => Inst::RepStosb,
+            _ => Inst::Call {
+                target: Symbol(rng.below(8) as u32),
+            },
+        },
+        38 => Inst::Jmp { target: rng.pick(labels) },
+        39 => Inst::Jcc {
+            cond: rng.pick(&CONDS),
+            target: rng.pick(labels),
+        },
+        40 => match rng.below(4) {
+            0 => Inst::JmpR { target: gpr(rng) },
+            1 => Inst::JmpM { target: mem(rng) },
+            2 => Inst::CallR { target: gpr(rng) },
+            _ => Inst::CallM { target: mem(rng) },
+        },
+        41 => Inst::SseRR {
+            op: rng.pick(&SSE_OPS),
+            precision,
+            dst: xmm(rng),
+            src: xmm(rng),
+        },
+        42 => Inst::SseRM {
+            op: rng.pick(&SSE_OPS),
+            precision,
+            dst: xmm(rng),
+            src: mem(rng),
+        },
+        43 => Inst::MovapsRR {
+            dst: xmm(rng),
+            src: xmm(rng),
+        },
+        44 => Inst::LoadScalar {
+            precision,
+            dst: xmm(rng),
+            src: mem(rng),
+        },
+        45 => Inst::StoreScalar {
+            precision,
+            dst: mem(rng),
+            src: xmm(rng),
+        },
+        46 => Inst::LoadVector {
+            dst: xmm(rng),
+            src: mem(rng),
+        },
+        47 => Inst::StoreVector {
+            dst: mem(rng),
+            src: xmm(rng),
+        },
+        48 => Inst::MovToXmm {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            dst: xmm(rng),
+            src: gpr(rng),
+        },
+        49 => Inst::MovFromXmm {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            dst: gpr(rng),
+            src: xmm(rng),
+        },
+        50 => Inst::Ucomi {
+            precision,
+            left: xmm(rng),
+            right: xmm(rng),
+        },
+        51 => Inst::UcomiRM {
+            precision,
+            left: xmm(rng),
+            right: mem(rng),
+        },
+        52 => Inst::CvtIntToFloat {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            precision,
+            dst: xmm(rng),
+            src: gpr(rng),
+        },
+        53 => Inst::CvtFloatToInt {
+            width: rng.pick(&[Width::W32, Width::W64]),
+            precision,
+            dst: gpr(rng),
+            src: xmm(rng),
+        },
+        54 => Inst::CvtFloatToFloat {
+            from: precision,
+            dst: xmm(rng),
+            src: xmm(rng),
+        },
+        _ => match rng.below(2) {
+            0 => Inst::Logic {
+                op: rng.pick(&LOGIC_OPS),
+                precision,
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            _ => Inst::Pxor {
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+        },
+    }
+}
+
+pub fn encode_sample(seed: u64, instruction_count: u32) -> EncodedSample {
+    assert!(instruction_count > 0);
+    assert!(instruction_count <= SAMPLE_INSTRUCTIONS_MAX);
+    let mut rng = Rng::new(seed);
+    let mut encoder = Encoder::new();
+    let labels: Vec<Label> = (0..=instruction_count).map(|_| encoder.label()).collect();
+    let mut instructions = Vec::with_capacity(instruction_count as usize);
+    let mut starts = Vec::with_capacity(instruction_count as usize + 1);
+    for index in 0..instruction_count as usize {
+        encoder.bind(labels[index]);
+        let inst = sample_instruction(&mut rng, &labels);
+        starts.push(encoder.offset());
+        encoder.emit(&inst);
+        instructions.push(inst);
+    }
+    encoder.bind(labels[instruction_count as usize]);
+    starts.push(encoder.offset());
+    let finished = encoder.finish();
+    assert!(finished.is_ok());
+    let mut expected = Vec::with_capacity(instructions.len());
+    for (index, inst) in instructions.iter().enumerate() {
+        let end = encoder.final_offset(starts[index + 1]) as i64;
+        let text = match *inst {
+            Inst::Jmp { target } => format!("jmp {}", encoder.label_offset(target) as i64 - end),
+            Inst::Jcc { cond, target } => format!("j{} {}", cond.suffix(), encoder.label_offset(target) as i64 - end),
+            _ => inst.to_string(),
+        };
+        expected.push(text);
+    }
+    EncodedSample {
+        instructions,
+        bytes: std::mem::take(&mut encoder.bytes),
+        expected,
+    }
+}
+
+pub fn llvm_mc_input(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 5);
+    for byte in bytes {
+        text.push_str(&format!("0x{byte:02x} "));
+    }
+    text.push('\n');
+    text
+}
