@@ -1,6 +1,7 @@
 use crate::{Stats, Violation};
-use nanorust::derive::{Facts, Identity, Kind, pre_key};
+use nanorust::derive::{Facts, Identity, Kind, manifest, matches, pre_key};
 use nanorust::invocation;
+use nanorust::key::Manifest;
 use nanorust::roots::{Root, Roots};
 use nanorust::sha256::{Digest, digest};
 use nanorust_sim_core::{Check, Prng};
@@ -137,6 +138,11 @@ fn generate(seed: u64, base: &str, shared: bool) -> World {
     let hash = format!("{:016x}", prng.next_u64());
     world.files.insert(format!("{ws}/Cargo.toml"), bytes(&mut prng));
     world.files.insert(format!("{ws}/src/lib.rs"), bytes(&mut prng));
+    world.files.insert(format!("{ws}/src/module.rs"), bytes(&mut prng));
+    world.files.insert(
+        format!("{cargo_home}/registry/src/index/dep-0.{}.0/src/lib.rs", prng.below(9)),
+        bytes(&mut prng),
+    );
     let mut args: Vec<String> = vec![
         "--crate-name".to_string(),
         name.clone(),
@@ -266,7 +272,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     colored.args.extend(["--color".to_string(), "never".to_string()]);
     same.push(("--color never added".to_string(), colored));
     for path in world.files.keys() {
-        if path.ends_with("/src/lib.rs") {
+        if path.ends_with(".rs") {
             continue;
         }
         let mut changed = world.clone();
@@ -319,5 +325,142 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         }
     }
     stats.keys += (same.len() + different.len()) as u64;
+    check_manifest(seed, &world, &generate(seed, moved_base, shared), stats)?;
+    check_normalize(seed, &world)
+}
+
+fn dep_info(world: &World) -> String {
+    let ws = world.ws();
+    let mut files: Vec<String> = vec!["src/lib.rs".to_string(), format!("{ws}/src/module.rs")];
+    files.extend(world.files.keys().filter(|path| path.contains("/registry/src/")).cloned());
+    files.push(format!("{}/lib/rustlib/src/rust/library/core/src/lib.rs", world.sysroot()));
+    let mut text = format!(
+        "{}/target/release/deps/{}.d: {}
+
+",
+        ws,
+        world.name,
+        files.join(" ")
+    );
+    for file in &files {
+        text.push_str(&format!(
+            "{file}:
+"
+        ));
+    }
+    text.push_str(&format!(
+        "
+# env-dep:CARGO_PKG_NAME={}
+# env-dep:CARGO_MANIFEST_DIR={ws}
+# env-dep:NANORUST_SIM_ABSENT
+",
+        world.name
+    ));
+    text
+}
+
+fn derive_manifest(world: &World, held: &[bool; 4]) -> Result<Manifest, String> {
+    manifest(&dep_info(world), &world.roots(), &world.ws(), held, 0, &WorldFacts(world))
+}
+
+fn check_manifest(seed: u64, world: &World, moved: &World, stats: &mut Stats) -> Result<(), Violation> {
+    let fail = |kind: &str, detail: String| violation(kind, seed, detail);
+    let original = derive_manifest(world, &[false; 4]).map_err(|error| fail("ManifestError", error))?;
+    let decoded = Manifest::decode(&original.encode()).map_err(|error| fail("ManifestCodec", format!("{error:?}")))?;
+    if decoded != original {
+        return Err(fail("ManifestCodec", "decode(encode(manifest)) differs".to_string()));
+    }
+    if original.files.iter().any(|(path, _)| path.contains("/lib/rustlib/")) {
+        return Err(fail("ManifestKeepsSysroot", "a sysroot file reached the manifest".to_string()));
+    }
+    if !matches(&original, &world.roots(), &world.ws(), &WorldFacts(world)) {
+        return Err(fail(
+            "ManifestUnstable",
+            "a fresh manifest does not match its own world".to_string(),
+        ));
+    }
+    let relocated = derive_manifest(moved, &[false; 4]).map_err(|error| fail("ManifestError", error))?;
+    if relocated != original {
+        return Err(fail(
+            "ManifestUnstable",
+            format!("moving the checkout from {} to {} changed the manifest", world.base, moved.base),
+        ));
+    }
+    if !matches(&original, &moved.roots(), &moved.ws(), &WorldFacts(moved)) {
+        return Err(fail(
+            "ManifestUnstable",
+            format!(
+                "the manifest from {} does not match the checkout moved to {}",
+                world.base, moved.base
+            ),
+        ));
+    }
+    let mut held = [false; 4];
+    held[Root::Ws as usize] = true;
+    let pinned = derive_manifest(world, &held).map_err(|error| fail("ManifestError", error))?;
+    if matches(&pinned, &moved.roots(), &moved.ws(), &WorldFacts(moved)) {
+        return Err(fail(
+            "ManifestBlind",
+            "a manifest pinned to the workspace matches a moved checkout".to_string(),
+        ));
+    }
+    let mut checked = 4;
+    for path in world.files.keys().filter(|path| path.ends_with(".rs")) {
+        let mut changed = world.clone();
+        changed.files.get_mut(path).expect("file").push(0x33);
+        if matches(&original, &changed.roots(), &changed.ws(), &WorldFacts(&changed)) {
+            return Err(fail("ManifestBlind", format!("changing {path} keeps the manifest matching")));
+        }
+        let mut removed = world.clone();
+        removed.files.remove(path);
+        if matches(&original, &removed.roots(), &removed.ws(), &WorldFacts(&removed)) {
+            return Err(fail("ManifestBlind", format!("deleting {path} keeps the manifest matching")));
+        }
+        checked += 2;
+    }
+    for (name, value) in [("CARGO_PKG_NAME", Some("other")), ("NANORUST_SIM_ABSENT", Some("now-set"))] {
+        let mut changed = world.clone();
+        changed.env.retain(|(key, _)| key != name);
+        if let Some(value) = value {
+            changed.env.push((name.to_string(), value.to_string()));
+        }
+        if matches(&original, &changed.roots(), &changed.ws(), &WorldFacts(&changed)) {
+            return Err(fail(
+                "ManifestBlind",
+                format!("changing env-dep {name} keeps the manifest matching"),
+            ));
+        }
+        checked += 1;
+    }
+    stats.keys += checked;
+    Ok(())
+}
+
+fn check_normalize(seed: u64, world: &World) -> Result<(), Violation> {
+    let roots = world.roots();
+    let ws = world.ws();
+    let texts = [
+        format!("{ws}2/src/lib.rs"),
+        format!("-L dependency={ws}/target/debug/deps --extern a={ws}x/liba.rlib"),
+        format!("{}/registry and {ws}", world.cargo_home()),
+        format!("prefix{ws}/not/a/root"),
+    ];
+    for text in texts {
+        let normalized = roots.normalize(&text);
+        if roots.expand(&normalized).as_deref() != Ok(text.as_str()) {
+            return Err(violation(
+                "NormalizeRoundTrip",
+                seed,
+                format!("expand(normalize({text:?})) = {:?}", roots.expand(&normalized)),
+            ));
+        }
+        if text.starts_with(&format!("{ws}2")) && normalized != text {
+            return Err(violation(
+                "NormalizeOverreach",
+                seed,
+                format!("{text:?} normalized to {normalized:?}: {ws} is only a prefix"),
+            ));
+        }
+    }
     Ok(())
 }
