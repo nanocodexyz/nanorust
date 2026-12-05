@@ -1,0 +1,345 @@
+use super::ast::{Expr, Int, Stmt, Ty};
+use super::expr::Gen;
+
+pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
+    use super::{mix, Hsh, DROPS};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn raw_clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn raw_noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(raw_clone, raw_noop, raw_noop, raw_noop);
+
+    pub fn noop_waker() -> Waker {
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    pub fn block_on<F: Future>(future: F) -> F::Output {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        let mut polls = 0u32;
+        loop {
+            polls += 1;
+            assert!(polls < 100_000, "future never finished");
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    pub fn join_all<T>(mut futures: Vec<Pin<Box<dyn Future<Output = T>>>>) -> Vec<T> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut results: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+        let mut pending = futures.len();
+        while pending > 0 {
+            for (index, future) in futures.iter_mut().enumerate() {
+                if results[index].is_some() {
+                    continue;
+                }
+                if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                    results[index] = Some(value);
+                    pending -= 1;
+                }
+            }
+        }
+        results.into_iter().map(|value| value.expect("finished")).collect()
+    }
+
+    pub struct YieldNow(pub u32);
+
+    impl Future for YieldNow {
+        type Output = u32;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
+            if self.0 == 0 {
+                Poll::Ready(7)
+            } else {
+                self.0 -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    pub async fn step(x: u64, yields: u32) -> u64 {
+        let k = YieldNow(yields).await;
+        x.wrapping_mul(u64::from(k) + 3).rotate_left(5)
+    }
+
+    pub async fn chain(x: u64, depth: u32) -> u64 {
+        let mut acc = x;
+        for level in 0..depth {
+            acc = step(acc ^ u64::from(level), level % 3).await;
+        }
+        acc
+    }
+
+    pub trait Visitor {
+        fn visit(&mut self, x: u64);
+        fn total(&self) -> u64;
+        fn visit_all<I: IntoIterator<Item = u64>>(&mut self, items: I)
+        where
+            Self: Sized,
+        {
+            for x in items {
+                self.visit(x);
+            }
+        }
+        fn visit_with<F: Fn(u64) -> u64>(&mut self, x: u64, f: F)
+        where
+            Self: Sized,
+        {
+            self.visit(f(x));
+        }
+    }
+
+    pub trait Named: Visitor {
+        fn tag(&self) -> u8;
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct SumVisitor(pub u64);
+
+    #[derive(Clone, Debug, Default)]
+    pub struct XorVisitor(pub u64, pub u32);
+
+    impl Visitor for SumVisitor {
+        fn visit(&mut self, x: u64) {
+            self.0 = self.0.wrapping_add(x);
+        }
+        fn total(&self) -> u64 {
+            self.0
+        }
+    }
+
+    impl Visitor for XorVisitor {
+        fn visit(&mut self, x: u64) {
+            self.0 = (self.0 ^ x).rotate_left(self.1 % 64);
+        }
+        fn total(&self) -> u64 {
+            self.0 ^ u64::from(self.1)
+        }
+    }
+
+    impl Named for XorVisitor {
+        fn tag(&self) -> u8 {
+            (self.1 % 251) as u8
+        }
+    }
+
+    impl dyn Visitor + '_ {
+        pub fn visit_twice(&mut self, x: u64) {
+            self.visit(x);
+            self.visit(x.rotate_left(1));
+        }
+    }
+
+    pub fn drive(visitor: &mut dyn Visitor, n: u64) -> u64 {
+        for i in 0..n {
+            visitor.visit(i.wrapping_mul(3));
+        }
+        visitor.visit_twice(n);
+        visitor.total()
+    }
+
+    pub fn upcast(named: &mut dyn Named) -> u64 {
+        let tag = named.tag();
+        let visitor: &mut dyn Visitor = named;
+        visitor.visit(u64::from(tag));
+        visitor.total()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Ring<const N: usize> {
+        pub items: [u64; N],
+        pub head: usize,
+    }
+
+    impl<const N: usize> Ring<N> {
+        pub fn new(seed: u64) -> Self {
+            Ring { items: std::array::from_fn(|i| seed.wrapping_add(i as u64)), head: 0 }
+        }
+        pub fn push(&mut self, x: u64) {
+            self.items[self.head % N] = x;
+            self.head += 1;
+        }
+        pub fn sum(&self) -> u64 {
+            self.items.iter().fold(N as u64, |a, x| mix(a, *x))
+        }
+    }
+
+    pub fn window_sums<const W: usize>(xs: &[u64]) -> Vec<u64> {
+        xs.windows(W).map(|w| w.iter().fold(0u64, |a, b| a.wrapping_add(*b))).collect()
+    }
+
+    pub fn rotate_array<T: Copy, const N: usize>(mut xs: [T; N], by: usize) -> [T; N] {
+        if N > 0 {
+            xs.rotate_left(by % N);
+        }
+        xs
+    }
+
+    pub struct Collatz {
+        pub n: u64,
+        pub left: u32,
+    }
+
+    impl Iterator for Collatz {
+        type Item = u64;
+        fn next(&mut self) -> Option<u64> {
+            if self.left == 0 || self.n <= 1 {
+                return None;
+            }
+            self.left -= 1;
+            self.n = if self.n % 2 == 0 { self.n / 2 } else { self.n.wrapping_mul(3).wrapping_add(1) };
+            Some(self.n)
+        }
+    }
+
+    pub fn evens<I: Iterator<Item = u64>>(it: I) -> impl Iterator<Item = u64> {
+        it.filter(|x| x % 2 == 0)
+    }
+
+    pub fn pairwise<T: Copy, I: IntoIterator<Item = T>>(it: I) -> impl Iterator<Item = (T, T)>
+    where
+        I::IntoIter: Clone,
+    {
+        let iter = it.into_iter();
+        iter.clone().zip(iter.skip(1))
+    }
+
+    pub fn checksum<I>(it: I) -> u64
+    where
+        I: IntoIterator,
+        I::Item: Hsh,
+    {
+        it.into_iter().fold(0x77, |a, x| mix(a, x.hsh()))
+    }
+
+    pub struct Bomb(pub u64, pub u64);
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            let _ = DROPS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| Some(mix(d, self.0)));
+            if !std::thread::panicking() && self.0 % self.1.max(2) == 0 {
+                panic!("bomb {}", self.0);
+            }
+        }
+    }
+}
+"#;
+
+impl Gen {
+    pub fn corpus_stmt(&mut self, out: &mut Vec<Stmt>) {
+        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3]) {
+            0 => self.async_block(out),
+            1 => self.async_join(out),
+            2 => self.visitors(out),
+            3 => self.const_generics(out),
+            4 => self.rotate(out),
+            5 => self.iterator_generics(out),
+            _ => self.drop_panics(out),
+        }
+    }
+
+    fn u64_expr(&mut self) -> Expr {
+        self.expr(&Ty::u64(), 2)
+    }
+
+    fn async_block(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let b = self.u64_expr();
+        let depth = self.between(0, 5);
+        out.push(Stmt::line(
+            format!("{{ let x: u64 = $0; let y: u64 = $1; *h = mix(*h, corpus::block_on(async move {{ let a = corpus::step(x, 2).await; let b = corpus::chain(a ^ y, {depth}).await; let c = async {{ a.wrapping_sub(b) }}.await; a.wrapping_add(b) ^ c }})); }}"),
+            vec![a, b],
+        ));
+    }
+
+    fn async_join(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let count = self.between(1, 6);
+        out.push(Stmt::line(
+            format!("{{ let x: u64 = $0; let futures: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = u64>>>> = (0..{count}u64).map(|i| Box::pin(corpus::chain(x.wrapping_add(i), (i % 4) as u32)) as std::pin::Pin<Box<dyn std::future::Future<Output = u64>>>).collect(); *h = mix(*h, g_fold(&corpus::join_all(futures), {count})); }}"),
+            vec![a],
+        ));
+    }
+
+    fn visitors(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let b = self.u64_expr();
+        let rounds = self.between(0, 9);
+        let template = format!(
+            "{{ let x: u64 = $0; let y: u64 = $1; let mut sum = corpus::SumVisitor(x); corpus::Visitor::visit_all(&mut sum, [y, 2, 3].into_iter().map(|v| v ^ 5)); corpus::Visitor::visit_with(&mut sum, y, |v| v.rotate_left(3)); let mut xor = corpus::XorVisitor(y, (x % 97) as u32); *h = mix(*h, corpus::upcast(&mut xor)); let mut visitors: Vec<Box<dyn corpus::Visitor>> = vec![Box::new(sum), Box::new(xor), Box::new(corpus::SumVisitor::default())]; for visitor in visitors.iter_mut() {{ *h = mix(*h, corpus::drive(visitor.as_mut(), {rounds})); }} }}"
+        );
+        out.push(Stmt::line(template, vec![a, b]));
+    }
+
+    fn const_generics(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let size = self.between(1, 9);
+        let window = self.between(1, 4);
+        let pushes = self.between(0, 20);
+        let vec = self.expr(&Ty::Vec(Box::new(Ty::u64())), 2);
+        out.push(Stmt::line(
+            format!("{{ let mut ring = corpus::Ring::<{size}>::new($0); for i in 0..{pushes}u64 {{ ring.push(i.wrapping_mul(ring.head as u64 + 1)); }} let xs: Vec<u64> = $1; *h = mix(*h, ring.sum() ^ g_fold(&corpus::window_sums::<{window}>(&xs), ring.head as u64)); }}"),
+            vec![a, vec],
+        ));
+    }
+
+    fn rotate(&mut self, out: &mut Vec<Stmt>) {
+        let int = self.int();
+        let length = self.length(0, 12);
+        let array = Ty::Array(Box::new(Ty::Int(int)), length);
+        let value = self.expr(&array, 2);
+        let by = self.expr(&Ty::usize(), 2);
+        out.push(Stmt::line(
+            format!(
+                "{{ let a: [{}; {length}] = $0; *h = mix(*h, corpus::rotate_array(a, $1).hsh()); }}",
+                int.name()
+            ),
+            vec![value, by],
+        ));
+    }
+
+    fn iterator_generics(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let steps = self.between(0, 40);
+        let vec = self.expr(&Ty::Vec(Box::new(Ty::Int(Int::U32))), 2);
+        let template = match self.prng.below(3) {
+            0 => format!(
+                "{{ let start: u64 = $0; let xs: Vec<u32> = $1; let c = corpus::Collatz {{ n: start % 1000 + 2, left: {steps} }}; let total = corpus::checksum(corpus::evens(c).zip(corpus::pairwise(xs.iter().copied())).map(|(e, (p, q))| e ^ u64::from(p) ^ u64::from(q).rotate_left(7))); *h = mix(*h, total); }}"
+            ),
+            1 => format!(
+                "{{ let start: u64 = $0; let xs: Vec<u32> = $1; let succ: Vec<u64> = std::iter::successors(Some(start | 1), |x| if *x > 1_000_000 {{ None }} else {{ Some(x.wrapping_mul(3)) }}).take({steps}).collect(); let mut n = 0u32; let counter: Vec<u32> = std::iter::from_fn(|| {{ n += 1; (n <= 5).then_some(n) }}).collect(); let scanned: Vec<u64> = xs.iter().scan(start, |acc, x| {{ *acc = acc.wrapping_add(u64::from(*x)); Some(*acc) }}).fuse().collect(); let cyc: u64 = counter.iter().cycle().take({steps} + 3).fold(0u64, |a, x| mix(a, u64::from(*x))); *h = mix(*h, corpus::checksum(succ) ^ corpus::checksum(scanned) ^ cyc); }}"
+            ),
+            _ => format!(
+                "{{ let start: u64 = $0; let xs: Vec<u32> = $1; let grouped: std::collections::BTreeMap<u32, Vec<u32>> = xs.iter().fold(std::collections::BTreeMap::new(), |mut m, x| {{ m.entry(x % 4).or_insert_with(Vec::new).push(*x); m }}); let flat: Vec<u64> = grouped.iter().flat_map(|(k, vs)| vs.iter().map(move |v| u64::from(*v) * u64::from(*k + 1))).collect(); let best = flat.iter().copied().max_by(|a, b| (a % 7).cmp(&(b % 7)).then(b.cmp(a))); let chunks: u64 = flat.chunks({}).map(|c| corpus::checksum(c.iter().copied())).fold(start, |a, b| a ^ b); *h = mix(*h, chunks ^ best.unwrap_or(1)); }}",
+                1 + steps % 5
+            ),
+        };
+        out.push(Stmt::line(template, vec![a, vec]));
+    }
+
+    fn drop_panics(&mut self, out: &mut Vec<Stmt>) {
+        let a = self.u64_expr();
+        let modulus = self.between(2, 5);
+        let template = match self.prng.below(3) {
+            0 => format!(
+                "{{ let x: u64 = $0; let r = std::panic::catch_unwind(move || {{ let _bomb = corpus::Bomb(x, {modulus}); x.wrapping_mul(3) }}); *h = mix(*h, r.unwrap_or(11)); }}"
+            ),
+            1 => format!(
+                "{{ let x: u64 = $0; let r = std::panic::catch_unwind(move || {{ let _outer = corpus::Bomb(x.wrapping_add(1), {modulus}); let _inner = corpus::Bomb(x, {modulus}); if x % 2 == 0 {{ panic!(\"first {{}}\", x); }} x }}); *h = mix(*h, r.map_or(13, |v| v ^ 1)); }}"
+            ),
+            _ => format!(
+                "{{ let x: u64 = $0; let r = std::panic::catch_unwind(move || {{ let bombs: Vec<corpus::Bomb> = (0..4u64).map(|i| corpus::Bomb(x.wrapping_add(i * {modulus}) | 1, 1 << 40)).collect(); drop(bombs); let _last = corpus::Bomb(x, {modulus}); x.rotate_left(9) }}); *h = mix(*h, r.unwrap_or(17)); }}"
+            ),
+        };
+        out.push(Stmt::line(template, vec![a]));
+    }
+}

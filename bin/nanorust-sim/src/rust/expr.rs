@@ -87,6 +87,7 @@ pub struct Gen {
     pub panics: bool,
     pub int_weights: [u64; 12],
     pub scale: u64,
+    pub corpus: bool,
 }
 
 impl Gen {
@@ -99,6 +100,7 @@ impl Gen {
             *weight = prng.between(1, *weight * 2);
         }
         let scale = *prng.pick(&[1, 1, 1, 2, 3]);
+        let corpus = prng.chance(700);
         if prng.chance(250) {
             int_weights[4] = 30;
             int_weights[10] = 30;
@@ -120,6 +122,7 @@ impl Gen {
             panics,
             int_weights,
             scale,
+            corpus,
         }
     }
 
