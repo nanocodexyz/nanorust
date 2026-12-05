@@ -1,0 +1,63 @@
+# nanorust (driver)
+
+`nanorust build|check|test|run|...` runs the pinned toolchain's own cargo with this binary as
+`RUSTC_WRAPPER`. Every rustc invocation then passes through `src/wrapper.rs`, which decides the
+backend, looks the compilation up in the store, and compiles and stores it on a miss.
+
+## Backend per crate
+
+`policy::choose` picks LLVM for build scripts, proc-macros, crates that only emit metadata,
+crates whose profile wants LLVM bitcode (LTO), crates listed in `NANORUST_LLVM_CRATES`, and every
+crate when no backend is installed for the toolchain being wrapped. Everything else gets
+`-Zcodegen-backend=<librustc_codegen_nanorust.so>`.
+
+`-Zcodegen-backend` is a tracked option: it changes the crate's SVH. A nanorust attempt is therefore
+buffered (cargo sees neither diagnostics nor the rmeta notification until it succeeded). On a
+refusal (`nanorust: unsupported: <construct>` in rustc's stderr), a panic, a signal or a failed link the
+crate is rebuilt with LLVM, streaming, and exactly one line is printed:
+
+    nanorust: warning: <crate> built with LLVM: <reason>
+
+The refusal is remembered under the backend's sha256, so the next miss of that crate goes straight
+to LLVM until a new backend is installed. A plain compile error (exit 1, no marker) is reported as is.
+
+## Store
+
+`~/.nanorust/store` (`NANORUST_STORE`), keyed like ccache's direct mode:
+
+| key | hash of | known |
+|---|---|---|
+| pre-key | `rustc -vV`, backend sha256, arguments and keyed env with roots replaced by placeholders, cwd, sha256 of every `--extern`, the package and workspace Cargo.toml, files named by linker arguments and native search paths, linker and libc for linked outputs | before rustc runs |
+| manifest | every file the dep-info names (`-Zbinary-dep-depinfo`: sources, loaded rlibs/rmetas, proc-macros) with its sha256, `env!` variables, and the roots the outputs hold | after rustc ran |
+| action key | pre-key and manifest digest | lookup |
+
+Roots are the workspace (git root of the cargo workspace), the target directory (where
+`CACHEDIR.TAG` is), cargo's home and the sysroot. The workspace is remapped to `/nanorust/ws` (and a
+target directory outside it to `/nanorust/target`) so outputs do not hold the checkout's path; panics in
+workspace crates name the same relative paths as before. After a compile, outputs are searched for each
+root's bytes; a root that is still there (`env!("CARGO_MANIFEST_DIR")`, a macro that wrote a path) pins
+the result to that root's exact path. A bitcode-only rlib is pinned to every root.
+
+Not cached: argument files, `-o`, emits other than link/metadata/dep-info, split debuginfo, profile
+inputs, target spec files, crates using proc macros known to read files rustc is not told about
+(`policy::UNTRACKED_PROC_MACROS`), native search directories over 4096 files or 2 GiB, linker arguments
+naming a directory, and compiles whose inputs changed while rustc ran.
+
+Layout: `blobs/aa/<sha256>` (read-only outputs), `actions/aa/<key>`, `manifests/aa/<pre-key>/<digest>`,
+`fallbacks/aa/<key>`, `stat/` (sha256 by device, inode, size and mtime), `tmp/`, `events.log`. Every write
+is tmp + rename; restores copy (copy_file_range, a reflink where the file system has them) so cargo
+sees fresh mtimes and nothing can write through into a blob.
+
+## Commands
+
+    nanorust setup [--source DIR]     build crates/rustc_codegen_nanorust, install it and this binary
+    nanorust doctor                   pass/warn/FAIL per check, including a probe program per backend
+    nanorust store stats|gc|verify    contents and hit rate; LRU eviction to --max-size; rehash everything
+
+Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
+`NANORUST_TOOLCHAIN`, `NANORUST_DEBUG=1` (one line per crate), `NANORUST_QUIET=1` (no summary).
+
+## For the simulator
+
+The lib (`nanorust::{sha256, invocation, roots, depinfo, key, layout, policy}`) is pure: no clock,
+environment or disk. Build-log lines are `<hit|miss|uncacheable|unstored|failed> <crate> <backend> <ms> <detail>`.
