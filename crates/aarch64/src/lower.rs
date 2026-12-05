@@ -1,0 +1,1092 @@
+use crate::abi::{Abi, ArgLoc, classify_params, classify_returns};
+use crate::encode::{Sym, logical_immediate};
+use crate::inst::{AddOp, Addr, BitfieldOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MovOp, Shift};
+use crate::minst::{CallTarget, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
+use crate::regs::{Fp, Reg as Hw, Size};
+use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
+use nanorust_ir::{
+    Block, Body, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, ValueDef,
+    Visibility,
+};
+use std::collections::BTreeMap;
+
+pub const BLOCK_NONE: u32 = u32::MAX;
+pub const SLOT_ALIGN_MAX_BYTES: u32 = 16;
+pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30];
+pub const CALLER_SAVED_FLOATS: [u8; 24] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+];
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unsupported {
+    pub what: String,
+}
+
+pub type Lowered<T> = Result<T, Unsupported>;
+
+pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
+    Err(Unsupported { what: what.into() })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum RelocTarget {
+    Symbol(SymbolRef),
+    Extern(&'static str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Vals {
+    One(VReg),
+    Two(VReg, VReg),
+}
+
+impl Vals {
+    pub fn one(self) -> VReg {
+        match self {
+            Vals::One(reg) => reg,
+            Vals::Two(..) => panic!("a 128-bit value used as one register"),
+        }
+    }
+
+    pub fn two(self) -> (VReg, VReg) {
+        match self {
+            Vals::Two(lo, hi) => (lo, hi),
+            Vals::One(_) => panic!("a scalar used as a register pair"),
+        }
+    }
+
+    pub fn push_into(self, out: &mut Vec<VReg>) {
+        match self {
+            Vals::One(reg) => out.push(reg),
+            Vals::Two(lo, hi) => {
+                out.push(lo);
+                out.push(hi);
+            }
+        }
+    }
+}
+
+pub fn size_of(ty: Type) -> Size {
+    match ty {
+        Type::I64 | Type::Ptr | Type::F64 => Size::X,
+        _ => Size::W,
+    }
+}
+
+pub fn fp_of(ty: Type) -> Fp {
+    match ty {
+        Type::F32 => Fp::S,
+        Type::F64 => Fp::D,
+        other => panic!("{other} is not a float type"),
+    }
+}
+
+pub fn caller_saved() -> PRegSet {
+    let mut set = PRegSet::EMPTY;
+    for number in CALLER_SAVED_INTS {
+        set.insert(int_preg(number));
+    }
+    for number in CALLER_SAVED_FLOATS {
+        set.insert(float_preg(number));
+    }
+    set
+}
+
+pub fn load_op(ty: Type) -> MemOp {
+    match ty {
+        Type::I8 => MemOp::Ldrb,
+        Type::I16 => MemOp::Ldrh,
+        Type::I32 => MemOp::LdrW,
+        Type::I64 | Type::Ptr | Type::I128 => MemOp::LdrX,
+        Type::F32 => MemOp::LdrS,
+        Type::F64 => MemOp::LdrD,
+    }
+}
+
+pub fn store_op(ty: Type) -> MemOp {
+    match ty {
+        Type::I8 => MemOp::Strb,
+        Type::I16 => MemOp::Strh,
+        Type::I32 => MemOp::StrW,
+        Type::I64 | Type::Ptr | Type::I128 => MemOp::StrX,
+        Type::F32 => MemOp::StrS,
+        Type::F64 => MemOp::StrD,
+    }
+}
+
+pub struct Lower<'a> {
+    pub module: &'a Module,
+    pub body: &'a Body,
+    pub sig: &'a Signature,
+    pub abi: Abi,
+    pub func: MachFunction<MInst>,
+    pub symbols: Vec<RelocTarget>,
+    symbol_ids: BTreeMap<RelocTarget, u32>,
+    pub slots: Vec<(u32, u32)>,
+    pub outgoing_bytes: u32,
+    vals: Vec<Option<Vals>>,
+    use_counts: Vec<u32>,
+    incoming: Vec<u32>,
+    block_ids: Vec<u32>,
+    pub block_positions: Vec<u32>,
+    pending_edges: Vec<(u32, u32, Vec<Value>)>,
+    incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
+    next_inst: Option<IrInst>,
+    pub deferred: Option<Value>,
+}
+
+impl<'a> Lower<'a> {
+    pub fn new(module: &'a Module, func: FuncId, abi: Abi) -> Lowered<Lower<'a>> {
+        let function = module.func(func);
+        let Some(body) = function.body.as_ref() else {
+            return unsupported("function without a body");
+        };
+        for slot in &body.slots {
+            if slot.align > SLOT_ALIGN_MAX_BYTES {
+                return unsupported(format!("stack slot aligned to {} bytes", slot.align));
+            }
+        }
+        let mut lower = Lower {
+            module,
+            body,
+            sig: &function.sig,
+            abi,
+            func: MachFunction::new(),
+            symbols: Vec::new(),
+            symbol_ids: BTreeMap::new(),
+            slots: body.slots.iter().map(|slot| (slot.size, slot.align)).collect(),
+            outgoing_bytes: 0,
+            vals: vec![None; body.values.len()],
+            use_counts: vec![0; body.values.len()],
+            incoming: vec![0; body.blocks.len()],
+            block_ids: vec![BLOCK_NONE; body.blocks.len()],
+            block_positions: Vec::new(),
+            pending_edges: Vec::new(),
+            incoming_call: vec![None; body.blocks.len()],
+            next_inst: None,
+            deferred: None,
+        };
+        for (index, block) in body.layout.iter().enumerate() {
+            lower.block_ids[block.index()] = index as u32;
+        }
+        lower.block_positions = vec![BLOCK_NONE; body.layout.len()];
+        for block in &body.layout {
+            for inst in &body.blocks[block.index()].insts {
+                body.for_each_arg(*inst, |value| {
+                    let value = body.resolve(value);
+                    lower.use_counts[value.index()] += 1;
+                });
+            }
+            if let Some(terminator) = body.terminator(*block) {
+                for call in body.successors(terminator) {
+                    let target = body.block_call(call).block;
+                    lower.incoming[target.index()] += 1;
+                    lower.incoming_call[target.index()] = Some(call);
+                }
+            }
+        }
+        Ok(lower)
+    }
+
+    pub fn new_block_id(&mut self) -> u32 {
+        self.block_positions.push(BLOCK_NONE);
+        self.block_positions.len() as u32 - 1
+    }
+
+    pub fn begin(&mut self, id: u32, params: &[VReg]) {
+        assert!(self.block_positions[id as usize] == BLOCK_NONE, "a block is started once");
+        let position = self.func.begin_block(params);
+        self.block_positions[id as usize] = position;
+    }
+
+    pub fn end(&mut self) {
+        self.func.end_block();
+    }
+
+    pub fn push(&mut self, inst: MInst) {
+        self.func.push(inst);
+    }
+
+    pub fn op(&mut self, inst: Inst, operands: &[Operand]) {
+        self.func.push(MInst::Op {
+            inst,
+            ops: Ops::new(operands),
+        });
+    }
+
+    pub fn int(&mut self) -> VReg {
+        self.func.vreg(RegClass::Int)
+    }
+
+    pub fn float(&mut self) -> VReg {
+        self.func.vreg(RegClass::Float)
+    }
+
+    pub fn symbol(&mut self, target: RelocTarget) -> Sym {
+        if let Some(id) = self.symbol_ids.get(&target) {
+            return Sym(*id);
+        }
+        let id = self.symbols.len() as u32;
+        self.symbols.push(target);
+        self.symbol_ids.insert(target, id);
+        Sym(id)
+    }
+
+    pub fn value_type(&self, value: Value) -> Type {
+        self.body.value_type(self.body.resolve(value))
+    }
+
+    fn fresh_vals(&mut self, ty: Type) -> Vals {
+        match ty {
+            Type::F32 | Type::F64 => Vals::One(self.float()),
+            Type::I128 => {
+                let lo = self.int();
+                let hi = self.int();
+                Vals::Two(lo, hi)
+            }
+            _ => Vals::One(self.int()),
+        }
+    }
+
+    pub fn result_vals(&mut self, value: Value) -> Vals {
+        let value = self.body.resolve(value);
+        if let Some(vals) = self.vals[value.index()] {
+            return vals;
+        }
+        let vals = self.fresh_vals(self.body.value_type(value));
+        self.vals[value.index()] = Some(vals);
+        vals
+    }
+
+    pub fn result(&mut self, inst: IrInst, index: usize) -> Vals {
+        let value = self.body.inst_results(inst)[index];
+        self.result_vals(value)
+    }
+
+    pub fn defining(&self, value: Value) -> Option<&'a InstData> {
+        let value = self.body.resolve(value);
+        match self.body.values[value.index()].def {
+            ValueDef::Result(inst, _) => Some(&self.body.insts[inst.index()]),
+            _ => None,
+        }
+    }
+
+    pub fn const_of(&self, value: Value) -> Option<u128> {
+        match self.defining(value) {
+            Some(InstData::Iconst { imm, .. }) => Some(*imm),
+            _ => None,
+        }
+    }
+
+    pub fn is_remat(&self, value: Value) -> bool {
+        matches!(
+            self.defining(value),
+            Some(
+                InstData::Iconst { .. }
+                    | InstData::Fconst { .. }
+                    | InstData::StackAddr { .. }
+                    | InstData::FuncAddr { .. }
+                    | InstData::DataAddr { .. }
+            )
+        )
+    }
+
+    pub fn get(&mut self, value: Value) -> Lowered<Vals> {
+        let value = self.body.resolve(value);
+        if self.is_remat(value) {
+            let data = *self.defining(value).expect("remat values have a definition");
+            let ty = self.body.value_type(value);
+            let vals = self.fresh_vals(ty);
+            self.materialize(&data, vals)?;
+            return Ok(vals);
+        }
+        Ok(self.result_vals(value))
+    }
+
+    pub fn get_one(&mut self, value: Value) -> Lowered<VReg> {
+        Ok(self.get(value)?.one())
+    }
+
+    pub fn get_two(&mut self, value: Value) -> Lowered<(VReg, VReg)> {
+        Ok(self.get(value)?.two())
+    }
+
+    pub fn use_count(&self, value: Value) -> u32 {
+        self.use_counts[self.body.resolve(value).index()]
+    }
+
+    pub fn next_inst(&self) -> Option<IrInst> {
+        self.next_inst
+    }
+
+    pub fn mov_imm(&mut self, dst: VReg, value: u64, size: Size) {
+        let value = if size == Size::W { value & 0xffff_ffff } else { value };
+        let chunks = if size == Size::W { 2 } else { 4 };
+        let halves: Vec<u16> = (0..chunks).map(|i| (value >> (16 * i)) as u16).collect();
+        let zeros = halves.iter().filter(|&&h| h == 0).count();
+        let ones = halves.iter().filter(|&&h| h == 0xffff).count();
+        if zeros < chunks - 1 && ones < chunks - 1 && logical_immediate(value, size).is_some() {
+            self.op(
+                Inst::LogicalImm {
+                    op: LogicImmOp::Orr,
+                    size,
+                    rd: x(0),
+                    rn: Hw::ZR,
+                    imm: value,
+                },
+                &[def(dst)],
+            );
+            return;
+        }
+        let inverted = ones > zeros;
+        let mut first = true;
+        for (index, half) in halves.iter().enumerate() {
+            let skip = if inverted { *half == 0xffff } else { *half == 0 };
+            if skip {
+                continue;
+            }
+            let shift = (16 * index) as u8;
+            if first {
+                let (op, imm16) = if inverted { (MovOp::Movn, !*half) } else { (MovOp::Movz, *half) };
+                self.op(
+                    Inst::MovWide {
+                        op,
+                        size,
+                        rd: x(0),
+                        imm16,
+                        shift,
+                    },
+                    &[def(dst)],
+                );
+                first = false;
+            } else {
+                self.op(
+                    Inst::MovWide {
+                        op: MovOp::Movk,
+                        size,
+                        rd: x(0),
+                        imm16: *half,
+                        shift,
+                    },
+                    &[crate::minst::mod_(dst)],
+                );
+            }
+        }
+        if first {
+            let (op, imm16) = if inverted { (MovOp::Movn, 0) } else { (MovOp::Movz, 0) };
+            self.op(
+                Inst::MovWide {
+                    op,
+                    size,
+                    rd: x(0),
+                    imm16,
+                    shift: 0,
+                },
+                &[def(dst)],
+            );
+        }
+    }
+
+    pub fn imm_reg(&mut self, value: u64, size: Size) -> VReg {
+        let dst = self.int();
+        self.mov_imm(dst, value, size);
+        dst
+    }
+
+    pub fn copy(&mut self, class: RegClass, dst: VReg, src: VReg) {
+        self.push(MInst::Copy {
+            class,
+            dst: Reg::Virtual(dst),
+            src: Reg::Virtual(src),
+        });
+    }
+
+    pub fn copy_vals(&mut self, dst: Vals, src: Vals) {
+        match (dst, src) {
+            (Vals::One(dst), Vals::One(src)) => {
+                let class = self.func.vreg_class(dst);
+                self.copy(class, dst, src);
+            }
+            (Vals::Two(dst_lo, dst_hi), Vals::Two(src_lo, src_hi)) => {
+                self.copy(RegClass::Int, dst_lo, src_lo);
+                self.copy(RegClass::Int, dst_hi, src_hi);
+            }
+            _ => panic!("copy between values of different shapes"),
+        }
+    }
+
+    pub fn materialize(&mut self, data: &InstData, vals: Vals) -> Lowered<()> {
+        match *data {
+            InstData::Iconst { ty, imm } => match vals {
+                Vals::Two(lo, hi) => {
+                    self.mov_imm(lo, imm as u64, Size::X);
+                    self.mov_imm(hi, (imm >> 64) as u64, Size::X);
+                }
+                Vals::One(dst) => self.mov_imm(dst, imm as u64, size_of(ty)),
+            },
+            InstData::Fconst { ty, bits } => {
+                let dst = vals.one();
+                let fp = fp_of(ty);
+                if let Some(imm8) = fmov_imm8(ty, bits) {
+                    self.op(Inst::FmovImm { ty: fp, rd: v(0), imm8 }, &[def(dst)]);
+                } else if bits == 0 {
+                    let size = size_of(ty);
+                    self.op(
+                        Inst::FmovFromGpr {
+                            ty: fp,
+                            size,
+                            rd: v(0),
+                            rn: Hw::ZR,
+                        },
+                        &[def(dst)],
+                    );
+                } else {
+                    let size = size_of(ty);
+                    let tmp = self.imm_reg(bits, size);
+                    self.op(
+                        Inst::FmovFromGpr {
+                            ty: fp,
+                            size,
+                            rd: v(0),
+                            rn: x(1),
+                        },
+                        &[def(dst), use_(tmp)],
+                    );
+                }
+            }
+            InstData::StackAddr { slot, offset } => {
+                self.push(MInst::SlotAddr {
+                    dst: Reg::Virtual(vals.one()),
+                    slot: slot.0,
+                    offset: i64::from(offset),
+                });
+            }
+            InstData::FuncAddr { func } => self.symbol_address(SymbolRef::Func(func), 0, vals.one()),
+            InstData::DataAddr { data, offset } => self.symbol_address(SymbolRef::Data(data), i64::from(offset), vals.one()),
+            _ => unreachable!("only constants and addresses are rematerialized"),
+        }
+        Ok(())
+    }
+
+    pub fn symbol_is_local(&self, target: SymbolRef) -> bool {
+        let (linkage, visibility, defined) = match target {
+            SymbolRef::Func(func) => {
+                let function = self.module.func(func);
+                (function.linkage, function.visibility, function.body.is_some())
+            }
+            SymbolRef::Data(data) => {
+                let object = self.module.data(data);
+                (object.linkage, object.visibility, object.init.is_some())
+            }
+        };
+        defined && (linkage == Linkage::Local || visibility == Visibility::Hidden)
+    }
+
+    pub fn symbol_address(&mut self, target: SymbolRef, offset: i64, dst: VReg) {
+        let symbol = self.symbol(RelocTarget::Symbol(target));
+        if self.symbol_is_local(target) && (-(1 << 20)..(1 << 20)).contains(&offset) {
+            self.push(MInst::SymAddr {
+                dst: Reg::Virtual(dst),
+                symbol,
+                addend: offset,
+                got: false,
+            });
+            return;
+        }
+        if offset == 0 {
+            self.push(MInst::SymAddr {
+                dst: Reg::Virtual(dst),
+                symbol,
+                addend: 0,
+                got: true,
+            });
+            return;
+        }
+        let base = self.int();
+        self.push(MInst::SymAddr {
+            dst: Reg::Virtual(base),
+            symbol,
+            addend: 0,
+            got: true,
+        });
+        self.add_offset(dst, base, offset);
+    }
+
+    pub fn add_offset(&mut self, dst: VReg, base: VReg, offset: i64) {
+        let magnitude = offset.unsigned_abs();
+        let op = if offset < 0 { AddOp::Sub } else { AddOp::Add };
+        if magnitude < 4096 {
+            let inst = Inst::AddImm {
+                op,
+                flags: false,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                imm12: magnitude as u16,
+                shift12: false,
+            };
+            self.op(inst, &[def(dst), use_(base)]);
+        } else {
+            let amount = self.imm_reg(offset as u64, Size::X);
+            let inst = Inst::AddShifted {
+                op: AddOp::Add,
+                flags: false,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            self.op(inst, &[def(dst), use_(base), use_(amount)]);
+        }
+    }
+
+    pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
+        let layout = self.body.layout.clone();
+        for (index, block) in layout.iter().enumerate() {
+            self.lower_block(index as u32, *block)?;
+            let pending = std::mem::take(&mut self.pending_edges);
+            for (id, target, args) in pending {
+                self.begin(id, &[]);
+                let mut arg_regs: Vec<VReg> = Vec::with_capacity(args.len());
+                for arg in &args {
+                    let vals = self.get(*arg)?;
+                    vals.push_into(&mut arg_regs);
+                }
+                self.func.edge(target, &arg_regs);
+                self.push(MInst::Jump { target });
+                self.end();
+            }
+        }
+        self.patch_blocks();
+        Ok(LoweredFunction {
+            func: self.func,
+            symbols: self.symbols,
+            slots: self.slots,
+            outgoing_bytes: self.outgoing_bytes,
+        })
+    }
+
+    fn patch_blocks(&mut self) {
+        let positions = &self.block_positions;
+        for position in positions {
+            assert!(*position != BLOCK_NONE, "every block id was started");
+        }
+        for inst in &mut self.func.insts {
+            match inst {
+                MInst::Jump { target } => *target = positions[*target as usize],
+                MInst::CondJump { taken, not_taken, .. } => {
+                    *taken = positions[*taken as usize];
+                    *not_taken = positions[*not_taken as usize];
+                }
+                _ => {}
+            }
+        }
+        for edge in &mut self.func.edges {
+            edge.block = positions[edge.block as usize];
+        }
+    }
+
+    fn uses_machine_params(&self, block: Block) -> bool {
+        self.incoming[block.index()] > 1
+    }
+
+    fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {
+        let mut params: Vec<VReg> = Vec::new();
+        let is_entry = id == 0;
+        if !is_entry && self.uses_machine_params(block) {
+            for param in self.body.block_params(block).to_vec() {
+                let vals = self.result_vals(param);
+                vals.push_into(&mut params);
+            }
+        }
+        self.begin(id, &params);
+        if is_entry {
+            self.lower_entry_params(block)?;
+        } else if !self.uses_machine_params(block)
+            && let Some(call) = self.incoming_call[block.index()]
+        {
+            self.copy_params_in(call)?;
+        }
+        let insts = self.body.blocks[block.index()].insts.clone();
+        for (index, inst) in insts.iter().enumerate() {
+            self.next_inst = insts.get(index + 1).copied();
+            self.lower_inst(*inst)?;
+        }
+        Ok(())
+    }
+
+    fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
+        let layout = classify_params(self.abi, &self.sig.params)?;
+        let params = self.body.block_params(block).to_vec();
+        assert!(params.len() == layout.locs.len());
+        for (param, loc) in params.iter().zip(layout.locs.iter()) {
+            let vals = self.result_vals(*param);
+            let ty = self.value_type(*param);
+            match (*loc, vals) {
+                (ArgLoc::Int(number), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: Reg::Virtual(dst),
+                    src: int_reg(number),
+                }),
+                (ArgLoc::IntPair(lo_number, hi_number), Vals::Two(lo, hi)) => {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(lo),
+                        src: int_reg(lo_number),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(hi),
+                        src: int_reg(hi_number),
+                    });
+                }
+                (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Float,
+                    dst: Reg::Virtual(dst),
+                    src: float_reg(number),
+                }),
+                (ArgLoc::Stack { offset }, Vals::One(dst)) => {
+                    self.push(MInst::ArgMem {
+                        op: load_op(ty),
+                        rt: Reg::Virtual(dst),
+                        offset,
+                        incoming: true,
+                    });
+                }
+                (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
+                    self.push(MInst::ArgMem {
+                        op: MemOp::LdrX,
+                        rt: Reg::Virtual(lo),
+                        offset,
+                        incoming: true,
+                    });
+                    self.push(MInst::ArgMem {
+                        op: MemOp::LdrX,
+                        rt: Reg::Virtual(hi),
+                        offset: offset + 8,
+                        incoming: true,
+                    });
+                }
+                _ => unreachable!("parameter shape matches its location"),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn block_target(&mut self, call: nanorust_ir::BlockCall, single_successor: bool) -> Lowered<u32> {
+        let data = self.body.block_call(call);
+        let target_id = self.block_ids[data.block.index()];
+        let args = self.body.list(data.args).to_vec();
+        if !self.uses_machine_params(data.block) {
+            self.func.edge(target_id, &[]);
+            return Ok(target_id);
+        }
+        if single_successor {
+            let mut arg_regs: Vec<VReg> = Vec::with_capacity(args.len());
+            for arg in &args {
+                let vals = self.get(*arg)?;
+                vals.push_into(&mut arg_regs);
+            }
+            self.func.edge(target_id, &arg_regs);
+            return Ok(target_id);
+        }
+        let edge_id = self.new_block_id();
+        self.func.edge(edge_id, &[]);
+        self.pending_edges.push((edge_id, target_id, args));
+        Ok(edge_id)
+    }
+
+    pub fn copy_params_in(&mut self, call: nanorust_ir::BlockCall) -> Lowered<()> {
+        let data = self.body.block_call(call);
+        if self.uses_machine_params(data.block) {
+            return Ok(());
+        }
+        let params = self.body.block_params(data.block).to_vec();
+        let args = self.body.list(data.args).to_vec();
+        for (param, arg) in params.iter().zip(args.iter()) {
+            let dst = self.result_vals(*param);
+            let src = self.get(*arg)?;
+            self.copy_vals(dst, src);
+        }
+        Ok(())
+    }
+
+    pub fn note_outgoing(&mut self, bytes: u32) {
+        self.outgoing_bytes = self.outgoing_bytes.max(bytes);
+    }
+
+    pub fn extern_symbol(&mut self, name: &'static str) -> Sym {
+        self.symbol(RelocTarget::Extern(name))
+    }
+
+    pub fn callee_signature(&self, callee: Callee) -> &'a Signature {
+        match callee {
+            Callee::Direct(func) => &self.module.func(func).sig,
+            Callee::Indirect(sig) => self.module.sig(sig),
+        }
+    }
+
+    pub fn data_symbol(&mut self, data: DataId) -> Sym {
+        self.symbol(RelocTarget::Symbol(SymbolRef::Data(data)))
+    }
+
+    pub fn extend_into(&mut self, dst: VReg, src: VReg, ty: Type, signed: bool, size: Size) {
+        let imms = match ty {
+            Type::I8 => 7,
+            Type::I16 => 15,
+            Type::I32 => 31,
+            _ => {
+                self.copy(RegClass::Int, dst, src);
+                return;
+            }
+        };
+        if !signed && ty == Type::I32 {
+            let inst = Inst::Logical {
+                op: LogicOp::Orr,
+                size: Size::W,
+                rd: x(0),
+                rn: Hw::ZR,
+                rm: x(1),
+                shift: Shift::Lsl,
+                amount: 0,
+            };
+            self.op(inst, &[def(dst), use_(src)]);
+            return;
+        }
+        let (op, size) = if signed {
+            (BitfieldOp::Sbfm, size)
+        } else {
+            (BitfieldOp::Ubfm, Size::W)
+        };
+        self.op(
+            Inst::Bitfield {
+                op,
+                size,
+                rd: x(0),
+                rn: x(1),
+                immr: 0,
+                imms,
+            },
+            &[def(dst), use_(src)],
+        );
+    }
+
+    pub fn extended(&mut self, src: VReg, ty: Type, signed: bool, size: Size) -> VReg {
+        if matches!(ty, Type::I64 | Type::Ptr) || (ty == Type::I32 && size == Size::W) {
+            return src;
+        }
+        let dst = self.int();
+        self.extend_into(dst, src, ty, signed, size);
+        dst
+    }
+
+    pub fn call_args(&mut self, sig: &Signature, args: &[Value]) -> Lowered<PRegSet> {
+        let layout = classify_params(self.abi, &sig.params)?;
+        assert!(args.len() == layout.locs.len());
+        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
+        let mut uses = PRegSet::EMPTY;
+        for (index, (arg, loc)) in args.iter().zip(layout.locs.iter()).enumerate() {
+            let vals = self.get(*arg)?;
+            let ty = self.value_type(*arg);
+            let kind = sig.params[index].kind;
+            match (*loc, vals) {
+                (ArgLoc::Int(number), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(kind, ty, reg);
+                    moves.push((int_reg(number), reg, RegClass::Int));
+                    uses.insert(int_preg(number));
+                }
+                (ArgLoc::IntPair(lo_number, hi_number), Vals::Two(lo, hi)) => {
+                    moves.push((int_reg(lo_number), lo, RegClass::Int));
+                    moves.push((int_reg(hi_number), hi, RegClass::Int));
+                    uses.insert(int_preg(lo_number));
+                    uses.insert(int_preg(hi_number));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((float_reg(number), reg, RegClass::Float));
+                    uses.insert(float_preg(number));
+                }
+                (ArgLoc::Stack { offset }, Vals::One(reg)) => {
+                    let reg = if ty.is_float() { reg } else { self.extend_for_abi(kind, ty, reg) };
+                    let op = match (self.abi, ty) {
+                        (Abi::Aapcs64, Type::F32) => MemOp::StrS,
+                        (Abi::Aapcs64, Type::F64) => MemOp::StrD,
+                        (Abi::Aapcs64, _) => MemOp::StrX,
+                        (Abi::Darwin, ty) => store_op(ty),
+                    };
+                    self.push(MInst::ArgMem {
+                        op,
+                        rt: Reg::Virtual(reg),
+                        offset,
+                        incoming: false,
+                    });
+                }
+                (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
+                    self.push(MInst::ArgMem {
+                        op: MemOp::StrX,
+                        rt: Reg::Virtual(lo),
+                        offset,
+                        incoming: false,
+                    });
+                    self.push(MInst::ArgMem {
+                        op: MemOp::StrX,
+                        rt: Reg::Virtual(hi),
+                        offset: offset + 8,
+                        incoming: false,
+                    });
+                }
+                _ => unreachable!("argument shape matches its location"),
+            }
+        }
+        self.note_outgoing(layout.stack_bytes);
+        for (dst, src, class) in moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: Reg::Virtual(src),
+            });
+        }
+        Ok(uses)
+    }
+
+    pub fn extend_for_abi(&mut self, kind: ParamKind, ty: Type, reg: VReg) -> VReg {
+        let signed = match kind {
+            ParamKind::Sext => true,
+            ParamKind::Zext => false,
+            _ => return reg,
+        };
+        if !matches!(ty, Type::I8 | Type::I16) {
+            return reg;
+        }
+        self.extended(reg, ty, signed, Size::W)
+    }
+
+    pub fn emit_call(&mut self, target: CallTarget, sig: &Signature, args: &[Value], results: Option<IrInst>) -> Lowered<()> {
+        let uses = self.call_args(sig, args)?;
+        let returns = classify_returns(&sig.returns)?;
+        let mut defs = PRegSet::EMPTY;
+        for loc in &returns {
+            match *loc {
+                ArgLoc::Int(number) => defs.insert(int_preg(number)),
+                ArgLoc::IntPair(lo, hi) => {
+                    defs.insert(int_preg(lo));
+                    defs.insert(int_preg(hi));
+                }
+                ArgLoc::Float(number) => defs.insert(float_preg(number)),
+                _ => unreachable!("returns live in registers"),
+            }
+        }
+        self.push(MInst::Call {
+            target,
+            uses,
+            defs,
+            clobbers: caller_saved(),
+        });
+        let Some(inst) = results else {
+            return Ok(());
+        };
+        for (index, loc) in returns.iter().enumerate() {
+            let vals = self.result(inst, index);
+            match (*loc, vals) {
+                (ArgLoc::Int(number), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: Reg::Virtual(dst),
+                    src: int_reg(number),
+                }),
+                (ArgLoc::IntPair(lo_number, hi_number), Vals::Two(lo, hi)) => {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(lo),
+                        src: int_reg(lo_number),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(hi),
+                        src: int_reg(hi_number),
+                    });
+                }
+                (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Float,
+                    dst: Reg::Virtual(dst),
+                    src: float_reg(number),
+                }),
+                _ => unreachable!("return shape matches its location"),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
+        let returns = classify_returns(&self.sig.returns)?;
+        let mut uses = PRegSet::EMPTY;
+        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::new();
+        for (arg, loc) in args.iter().zip(returns.iter()) {
+            let vals = self.get(*arg)?;
+            match (*loc, vals) {
+                (ArgLoc::Int(number), Vals::One(reg)) => {
+                    moves.push((int_reg(number), reg, RegClass::Int));
+                    uses.insert(int_preg(number));
+                }
+                (ArgLoc::IntPair(lo_number, hi_number), Vals::Two(lo, hi)) => {
+                    moves.push((int_reg(lo_number), lo, RegClass::Int));
+                    moves.push((int_reg(hi_number), hi, RegClass::Int));
+                    uses.insert(int_preg(lo_number));
+                    uses.insert(int_preg(hi_number));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((float_reg(number), reg, RegClass::Float));
+                    uses.insert(float_preg(number));
+                }
+                _ => unreachable!("return shape matches its location"),
+            }
+        }
+        for (dst, src, class) in moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: Reg::Virtual(src),
+            });
+        }
+        self.push(MInst::Ret { uses });
+        Ok(())
+    }
+
+    pub fn fp_unary(&mut self, op: FpUnOp, ty: Type, dst: VReg, src: VReg) {
+        self.op(
+            Inst::FpUnary {
+                op,
+                ty: fp_of(ty),
+                rd: v(0),
+                rn: v(1),
+            },
+            &[def(dst), use_(src)],
+        );
+    }
+
+    pub fn mem_addr(&mut self, addr: Value, offset: i64) -> Lowered<MemAddr> {
+        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(addr).copied() {
+            return Ok(MemAddr::Slot {
+                slot: slot.0,
+                offset: i64::from(base) + offset,
+            });
+        }
+        if let Some(InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args,
+        }) = self.defining(addr).copied()
+            && self.use_count(addr) == 1
+            && let Some(imm) = self.const_of(args[1])
+            && !self.is_remat(args[0])
+        {
+            let ty = self.value_type(args[1]);
+            let imm = ty.sign_extend(imm);
+            if let Ok(imm) = i64::try_from(imm)
+                && let Some(total) = imm.checked_add(offset)
+            {
+                let base = self.get_one(args[0])?;
+                return Ok(MemAddr::Base { base, offset: total });
+            }
+        }
+        let base = self.get_one(addr)?;
+        Ok(MemAddr::Base { base, offset })
+    }
+
+    pub fn mem(&mut self, op: MemOp, rt: VReg, addr: MemAddr) {
+        let load = op.info().load;
+        let rt_operand = if load { def(rt) } else { use_(rt) };
+        let vector = op.info().vector;
+        let rt_hw = if vector { v(0) } else { x(0) };
+        match addr {
+            MemAddr::Slot { slot, offset } => self.push(MInst::SlotMem {
+                op,
+                rt: Reg::Virtual(rt),
+                slot,
+                offset,
+            }),
+            MemAddr::Base { base, offset } => {
+                let scale = i64::from(op.info().access_bytes);
+                let address = if offset >= 0 && offset % scale == 0 && offset / scale < 4096 {
+                    Some(Addr::Scaled {
+                        base: x(1),
+                        offset: offset as u32,
+                    })
+                } else if (-256..256).contains(&offset) {
+                    Some(Addr::Unscaled {
+                        base: x(1),
+                        offset: offset as i16,
+                    })
+                } else {
+                    None
+                };
+                if let Some(address) = address {
+                    self.op(
+                        Inst::Mem {
+                            op,
+                            rt: rt_hw,
+                            addr: address,
+                        },
+                        &[rt_operand, use_(base)],
+                    );
+                } else {
+                    let index = self.imm_reg(offset as u64, Size::X);
+                    let address = Addr::Register {
+                        base: x(1),
+                        index: x(2),
+                        extend: crate::inst::IndexExtend::Lsl,
+                        shift: false,
+                    };
+                    self.op(
+                        Inst::Mem {
+                            op,
+                            rt: rt_hw,
+                            addr: address,
+                        },
+                        &[rt_operand, use_(base), use_(index)],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemAddr {
+    Slot { slot: u32, offset: i64 },
+    Base { base: VReg, offset: i64 },
+}
+
+pub fn fmov_imm8(ty: Type, bits: u64) -> Option<u8> {
+    let (sign, exponent, fraction) = match ty {
+        Type::F64 => {
+            if bits & ((1u64 << 48) - 1) != 0 {
+                return None;
+            }
+            ((bits >> 63) as u8, ((bits >> 52) & 0x7ff) as i32 - 1023, ((bits >> 48) & 0xf) as u8)
+        }
+        Type::F32 => {
+            let bits = bits as u32;
+            if bits & ((1u32 << 19) - 1) != 0 {
+                return None;
+            }
+            ((bits >> 31) as u8, ((bits >> 23) & 0xff) as i32 - 127, ((bits >> 19) & 0xf) as u8)
+        }
+        _ => return None,
+    };
+    if !(-3..=4).contains(&exponent) {
+        return None;
+    }
+    let (b, cd) = if exponent >= 1 {
+        (0u8, (exponent - 1) as u8)
+    } else {
+        (1u8, (exponent + 3) as u8)
+    };
+    Some((sign << 7) | (b << 6) | (cd << 4) | fraction)
+}
+
+pub struct LoweredFunction {
+    pub func: MachFunction<MInst>,
+    pub symbols: Vec<RelocTarget>,
+    pub slots: Vec<(u32, u32)>,
+    pub outgoing_bytes: u32,
+}

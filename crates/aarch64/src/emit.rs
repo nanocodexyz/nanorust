@@ -1,0 +1,759 @@
+use crate::encode::{EncodeError, Encoder, Label};
+use crate::inst::{
+    AddOp, Addr, BitfieldOp, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicOp, MemOp, MemSize, MovOp, PairClass, PairMode, PairOp, Shift,
+};
+use crate::minst::{CallTarget, MInst, RmwKind};
+use crate::regmap::map_regs;
+use crate::regs::{Cond, Fp, Reg as Hw, Size};
+use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
+use nanorust_object::RelocKind;
+use nanorust_object::unwind::Cfi;
+
+pub const SPILL_SLOT_BYTES: u32 = 8;
+pub const STACK_ALIGN_BYTES: u32 = 16;
+pub const FRAME_BYTES_MAX: u32 = 1 << 24;
+pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
+pub const EMIT_SCRATCH: u8 = 16;
+pub const INT_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
+pub const FLOAT_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
+pub const DWARF_FP: u16 = 29;
+pub const DWARF_LR: u16 = 30;
+pub const DWARF_V0: u16 = 64;
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub int_pairs: Vec<(u8, u8)>,
+    pub float_pairs: Vec<(u8, u8)>,
+    pub spill_base: u32,
+    pub slot_base: u32,
+    pub slot_offsets: Vec<u32>,
+    pub body_bytes: u32,
+}
+
+impl Frame {
+    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, used: PRegSet) -> Option<Frame> {
+        let int_pairs: Vec<(u8, u8)> = INT_PAIRS
+            .iter()
+            .copied()
+            .filter(|&(a, b)| used.contains(PReg::new(RegClass::Int, a)) || used.contains(PReg::new(RegClass::Int, b)))
+            .collect();
+        let float_pairs: Vec<(u8, u8)> = FLOAT_PAIRS
+            .iter()
+            .copied()
+            .filter(|&(a, b)| used.contains(PReg::new(RegClass::Float, a)) || used.contains(PReg::new(RegClass::Float, b)))
+            .collect();
+        let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        let spill_end = spill_base + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        if spill_end > u64::from(SPILL_AREA_MAX_BYTES) {
+            return None;
+        }
+        let slot_base = spill_end.next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        let mut cursor = 0u64;
+        let mut slot_offsets = Vec::with_capacity(slots.len());
+        for &(size, align) in slots {
+            assert!(align.is_power_of_two() && align <= STACK_ALIGN_BYTES);
+            cursor = cursor.next_multiple_of(u64::from(align.max(1)));
+            slot_offsets.push(cursor as u32);
+            cursor += u64::from(size);
+        }
+        let body = (slot_base + cursor).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        if body > u64::from(FRAME_BYTES_MAX) {
+            return None;
+        }
+        Some(Frame {
+            int_pairs,
+            float_pairs,
+            spill_base: spill_base as u32,
+            slot_base: slot_base as u32,
+            slot_offsets,
+            body_bytes: body as u32,
+        })
+    }
+
+    fn pair_count(&self) -> u32 {
+        (self.int_pairs.len() + self.float_pairs.len()) as u32
+    }
+
+    fn spill_offset(&self, slot: u32) -> u64 {
+        u64::from(self.spill_base) + u64::from(slot) * u64::from(SPILL_SLOT_BYTES)
+    }
+}
+
+fn hw(preg: PReg) -> Hw {
+    match preg.class() {
+        RegClass::Int => Hw::x(preg.hardware()),
+        RegClass::Float => Hw::v(preg.hardware()),
+    }
+}
+
+fn phys(reg: Reg) -> Hw {
+    hw(reg.as_physical().expect("allocated register"))
+}
+
+pub struct Emitter<'a> {
+    pub encoder: &'a mut Encoder,
+    pub frame: &'a Frame,
+    pub cfi: Vec<(u32, Cfi)>,
+}
+
+impl Emitter<'_> {
+    fn put(&mut self, inst: Inst) -> Result<(), EncodeError> {
+        self.encoder.emit(&inst)
+    }
+
+    fn mov_imm(&mut self, rd: Hw, value: u64) -> Result<(), EncodeError> {
+        let mut first = true;
+        for index in 0..4u8 {
+            let half = (value >> (16 * u32::from(index))) as u16;
+            if half == 0 && !(first && index == 3) {
+                continue;
+            }
+            let op = if first { MovOp::Movz } else { MovOp::Movk };
+            self.put(Inst::MovWide {
+                op,
+                size: Size::X,
+                rd,
+                imm16: half,
+                shift: 16 * index,
+            })?;
+            first = false;
+        }
+        Ok(())
+    }
+
+    fn base_mem(&mut self, op: MemOp, rt: Hw, base: Hw, offset: i64) -> Result<(), EncodeError> {
+        let scale = i64::from(op.info().access_bytes);
+        let addr = if offset >= 0 && offset % scale == 0 && offset / scale < 4096 {
+            Addr::Scaled {
+                base,
+                offset: offset as u32,
+            }
+        } else if (-256..256).contains(&offset) {
+            Addr::Unscaled {
+                base,
+                offset: offset as i16,
+            }
+        } else {
+            let scratch = Hw::x(EMIT_SCRATCH);
+            assert!(rt != scratch && base != scratch);
+            self.mov_imm(scratch, offset as u64)?;
+            Addr::Register {
+                base,
+                index: scratch,
+                extend: IndexExtend::Lsl,
+                shift: false,
+            }
+        };
+        self.put(Inst::Mem { op, rt, addr })
+    }
+
+    fn add_sp(&mut self, rd: Hw, base: Hw, offset: u64, subtract: bool) -> Result<(), EncodeError> {
+        let op = if subtract { AddOp::Sub } else { AddOp::Add };
+        if offset < 4096 {
+            return self.put(Inst::AddImm {
+                op,
+                flags: false,
+                size: Size::X,
+                rd,
+                rn: base,
+                imm12: offset as u16,
+                shift12: false,
+            });
+        }
+        if offset < (1 << 24) {
+            self.put(Inst::AddImm {
+                op,
+                flags: false,
+                size: Size::X,
+                rd,
+                rn: base,
+                imm12: (offset >> 12) as u16,
+                shift12: true,
+            })?;
+            if offset & 0xfff != 0 {
+                self.put(Inst::AddImm {
+                    op,
+                    flags: false,
+                    size: Size::X,
+                    rd,
+                    rn: rd,
+                    imm12: (offset & 0xfff) as u16,
+                    shift12: false,
+                })?;
+            }
+            return Ok(());
+        }
+        let scratch = Hw::x(EMIT_SCRATCH);
+        self.mov_imm(scratch, offset)?;
+        self.put(Inst::AddExtended {
+            op,
+            flags: false,
+            size: Size::X,
+            rd,
+            rn: base,
+            rm: scratch,
+            extend: Extend::Uxtx,
+            amount: 0,
+        })
+    }
+
+    fn mark(&mut self, cfi: Cfi) {
+        let offset = self.encoder.offset();
+        self.cfi.push((offset, cfi));
+    }
+
+    pub fn prologue(&mut self) -> Result<(), EncodeError> {
+        let pair = Inst::Pair {
+            op: PairOp::Stp,
+            class: PairClass::X,
+            rt: Hw::FP,
+            rt2: Hw::LR,
+            base: Hw::SP,
+            offset: -16,
+            mode: PairMode::PreIndex,
+        };
+        self.put(pair)?;
+        self.mark(Cfi::DefCfaOffset(16));
+        self.mark(Cfi::Offset {
+            register: DWARF_FP,
+            cfa_offset: -16,
+        });
+        self.mark(Cfi::Offset {
+            register: DWARF_LR,
+            cfa_offset: -8,
+        });
+        self.put(Inst::AddImm {
+            op: AddOp::Add,
+            flags: false,
+            size: Size::X,
+            rd: Hw::FP,
+            rn: Hw::SP,
+            imm12: 0,
+            shift12: false,
+        })?;
+        self.mark(Cfi::DefCfa {
+            register: DWARF_FP,
+            offset: 16,
+        });
+        let mut depth: i64 = 0;
+        let int_pairs = self.frame.int_pairs.clone();
+        let float_pairs = self.frame.float_pairs.clone();
+        for (first, second) in int_pairs {
+            let inst = Inst::Pair {
+                op: PairOp::Stp,
+                class: PairClass::X,
+                rt: Hw::x(second),
+                rt2: Hw::x(first),
+                base: Hw::SP,
+                offset: -16,
+                mode: PairMode::PreIndex,
+            };
+            self.put(inst)?;
+            self.mark(Cfi::Offset {
+                register: u16::from(first),
+                cfa_offset: -24 - 16 * depth,
+            });
+            self.mark(Cfi::Offset {
+                register: u16::from(second),
+                cfa_offset: -32 - 16 * depth,
+            });
+            depth += 1;
+        }
+        for (first, second) in float_pairs {
+            let inst = Inst::Pair {
+                op: PairOp::Stp,
+                class: PairClass::D,
+                rt: Hw::v(second),
+                rt2: Hw::v(first),
+                base: Hw::SP,
+                offset: -16,
+                mode: PairMode::PreIndex,
+            };
+            self.put(inst)?;
+            self.mark(Cfi::Offset {
+                register: DWARF_V0 + u16::from(first),
+                cfa_offset: -24 - 16 * depth,
+            });
+            self.mark(Cfi::Offset {
+                register: DWARF_V0 + u16::from(second),
+                cfa_offset: -32 - 16 * depth,
+            });
+            depth += 1;
+        }
+        if self.frame.body_bytes > 0 {
+            self.add_sp(Hw::SP, Hw::SP, u64::from(self.frame.body_bytes), true)?;
+        }
+        Ok(())
+    }
+
+    pub fn epilogue(&mut self) -> Result<(), EncodeError> {
+        let pairs = self.frame.pair_count();
+        self.put(Inst::AddImm {
+            op: AddOp::Sub,
+            flags: false,
+            size: Size::X,
+            rd: Hw::SP,
+            rn: Hw::FP,
+            imm12: (16 * pairs) as u16,
+            shift12: false,
+        })?;
+        let float_pairs = self.frame.float_pairs.clone();
+        let int_pairs = self.frame.int_pairs.clone();
+        for (first, second) in float_pairs.iter().rev() {
+            let inst = Inst::Pair {
+                op: PairOp::Ldp,
+                class: PairClass::D,
+                rt: Hw::v(*second),
+                rt2: Hw::v(*first),
+                base: Hw::SP,
+                offset: 16,
+                mode: PairMode::PostIndex,
+            };
+            self.put(inst)?;
+        }
+        for (first, second) in int_pairs.iter().rev() {
+            let inst = Inst::Pair {
+                op: PairOp::Ldp,
+                class: PairClass::X,
+                rt: Hw::x(*second),
+                rt2: Hw::x(*first),
+                base: Hw::SP,
+                offset: 16,
+                mode: PairMode::PostIndex,
+            };
+            self.put(inst)?;
+        }
+        let pair = Inst::Pair {
+            op: PairOp::Ldp,
+            class: PairClass::X,
+            rt: Hw::FP,
+            rt2: Hw::LR,
+            base: Hw::SP,
+            offset: 16,
+            mode: PairMode::PostIndex,
+        };
+        self.put(pair)?;
+        self.put(Inst::Ret { rn: Hw::LR })
+    }
+
+    fn copy(&mut self, class: RegClass, dst: Hw, src: Hw) -> Result<(), EncodeError> {
+        if dst == src {
+            return Ok(());
+        }
+        match class {
+            RegClass::Int => self.put(Inst::Logical {
+                op: LogicOp::Orr,
+                size: Size::X,
+                rd: dst,
+                rn: Hw::ZR,
+                rm: src,
+                shift: Shift::Lsl,
+                amount: 0,
+            }),
+            RegClass::Float => self.put(Inst::FpUnary {
+                op: FpUnOp::Fmov,
+                ty: Fp::D,
+                rd: dst,
+                rn: src,
+            }),
+        }
+    }
+
+    fn spill_op(class: RegClass, load: bool) -> MemOp {
+        match (class, load) {
+            (RegClass::Int, true) => MemOp::LdrX,
+            (RegClass::Int, false) => MemOp::StrX,
+            (RegClass::Float, true) => MemOp::LdrD,
+            (RegClass::Float, false) => MemOp::StrD,
+        }
+    }
+
+    pub fn location_move(&mut self, class: RegClass, from: Location, to: Location) -> Result<(), EncodeError> {
+        match (from, to) {
+            (Location::Reg(from), Location::Reg(to)) => self.copy(class, hw(to), hw(from)),
+            (Location::Slot(slot), Location::Reg(to)) => {
+                let offset = self.frame.spill_offset(slot) as i64;
+                self.base_mem(Self::spill_op(class, true), hw(to), Hw::SP, offset)
+            }
+            (Location::Reg(from), Location::Slot(slot)) => {
+                let offset = self.frame.spill_offset(slot) as i64;
+                self.base_mem(Self::spill_op(class, false), hw(from), Hw::SP, offset)
+            }
+            (Location::Slot(from), Location::Slot(to)) => {
+                let scratch = Hw::x(EMIT_SCRATCH);
+                let source = self.frame.spill_offset(from) as i64;
+                let target = self.frame.spill_offset(to) as i64;
+                self.base_mem(MemOp::LdrX, scratch, Hw::SP, source)?;
+                self.base_mem(MemOp::StrX, scratch, Hw::SP, target)
+            }
+        }
+    }
+
+    fn slot_offset(&self, slot: u32, offset: i64) -> i64 {
+        i64::from(self.frame.slot_base) + i64::from(self.frame.slot_offsets[slot as usize]) + offset
+    }
+
+    fn rmw_loop(&mut self, op: RmwKind, size: MemSize, acquire: bool, release: bool, regs: [Hw; 5]) -> Result<(), EncodeError> {
+        let [old, temp, status, addr, value] = regs;
+        let width = size.reg_size();
+        let retry = self.encoder.label();
+        self.encoder.bind(retry);
+        self.put(Inst::LoadExclusive {
+            acquire,
+            size,
+            rt: old,
+            rn: addr,
+        })?;
+        let logical = |op: LogicOp| Inst::Logical {
+            op,
+            size: width,
+            rd: temp,
+            rn: old,
+            rm: value,
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        match op {
+            RmwKind::Xchg => self.put(Inst::Logical {
+                op: LogicOp::Orr,
+                size: width,
+                rd: temp,
+                rn: Hw::ZR,
+                rm: value,
+                shift: Shift::Lsl,
+                amount: 0,
+            })?,
+            RmwKind::Add | RmwKind::Sub => {
+                let add = if op == RmwKind::Add { AddOp::Add } else { AddOp::Sub };
+                self.put(Inst::AddShifted {
+                    op: add,
+                    flags: false,
+                    size: width,
+                    rd: temp,
+                    rn: old,
+                    rm: value,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                })?;
+            }
+            RmwKind::And => self.put(logical(LogicOp::And))?,
+            RmwKind::Or => self.put(logical(LogicOp::Orr))?,
+            RmwKind::Xor => self.put(logical(LogicOp::Eor))?,
+            RmwKind::Nand => {
+                self.put(logical(LogicOp::And))?;
+                self.put(Inst::Logical {
+                    op: LogicOp::Orn,
+                    size: width,
+                    rd: temp,
+                    rn: Hw::ZR,
+                    rm: temp,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                })?;
+            }
+            RmwKind::Smax | RmwKind::Smin | RmwKind::Umax | RmwKind::Umin => {
+                let signed = matches!(op, RmwKind::Smax | RmwKind::Smin);
+                let cond = match op {
+                    RmwKind::Smax => Cond::Gt,
+                    RmwKind::Smin => Cond::Lt,
+                    RmwKind::Umax => Cond::Hi,
+                    _ => Cond::Lo,
+                };
+                match size {
+                    MemSize::B | MemSize::H => {
+                        let imms = if size == MemSize::B { 7 } else { 15 };
+                        let (left, extend) = if signed {
+                            self.put(Inst::Bitfield {
+                                op: BitfieldOp::Sbfm,
+                                size: Size::W,
+                                rd: temp,
+                                rn: old,
+                                immr: 0,
+                                imms,
+                            })?;
+                            (temp, if size == MemSize::B { Extend::Sxtb } else { Extend::Sxth })
+                        } else {
+                            (old, if size == MemSize::B { Extend::Uxtb } else { Extend::Uxth })
+                        };
+                        self.put(Inst::AddExtended {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::W,
+                            rd: Hw::ZR,
+                            rn: left,
+                            rm: value,
+                            extend,
+                            amount: 0,
+                        })?;
+                    }
+                    _ => self.put(Inst::AddShifted {
+                        op: AddOp::Sub,
+                        flags: true,
+                        size: width,
+                        rd: Hw::ZR,
+                        rn: old,
+                        rm: value,
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    })?,
+                }
+                self.put(Inst::CondSel {
+                    op: CselOp::Csel,
+                    size: width,
+                    rd: temp,
+                    rn: old,
+                    rm: value,
+                    cond,
+                })?;
+            }
+        }
+        self.put(Inst::StoreExclusive {
+            release,
+            size,
+            rs: status,
+            rt: temp,
+            rn: addr,
+        })?;
+        self.encoder.emit_to_label(
+            &Inst::Cbz {
+                nonzero: true,
+                size: Size::W,
+                rt: status,
+                offset: 0,
+            },
+            retry,
+        )
+    }
+
+    fn cas_loop(&mut self, size: MemSize, acquire: bool, release: bool, regs: [Hw; 5]) -> Result<(), EncodeError> {
+        let [old, status, addr, expected, new] = regs;
+        let retry = self.encoder.label();
+        let done = self.encoder.label();
+        self.encoder.bind(retry);
+        self.put(Inst::LoadExclusive {
+            acquire,
+            size,
+            rt: old,
+            rn: addr,
+        })?;
+        match size {
+            MemSize::B | MemSize::H => {
+                let extend = if size == MemSize::B { Extend::Uxtb } else { Extend::Uxth };
+                self.put(Inst::AddExtended {
+                    op: AddOp::Sub,
+                    flags: true,
+                    size: Size::W,
+                    rd: Hw::ZR,
+                    rn: old,
+                    rm: expected,
+                    extend,
+                    amount: 0,
+                })?;
+            }
+            _ => self.put(Inst::AddShifted {
+                op: AddOp::Sub,
+                flags: true,
+                size: size.reg_size(),
+                rd: Hw::ZR,
+                rn: old,
+                rm: expected,
+                shift: Shift::Lsl,
+                amount: 0,
+            })?,
+        }
+        self.encoder.emit_to_label(&Inst::BCond { cond: Cond::Ne, offset: 0 }, done)?;
+        self.put(Inst::StoreExclusive {
+            release,
+            size,
+            rs: status,
+            rt: new,
+            rn: addr,
+        })?;
+        self.encoder.emit_to_label(
+            &Inst::Cbz {
+                nonzero: true,
+                size: Size::W,
+                rt: status,
+                offset: 0,
+            },
+            retry,
+        )?;
+        self.encoder.bind(done);
+        Ok(())
+    }
+
+    pub fn inst(&mut self, inst: &MInst, pregs: &[PReg], labels: &[Label], next_block: Option<u32>) -> Result<(), EncodeError> {
+        match *inst {
+            MInst::Op { inst, ops } => {
+                assert!(pregs.len() == ops.len as usize);
+                let mapped = map_regs(&inst, &mut |placeholder| {
+                    let preg = pregs[placeholder.number() as usize];
+                    assert!(
+                        placeholder.is_vector() == (preg.class() == RegClass::Float),
+                        "placeholder class matches its operand"
+                    );
+                    hw(preg)
+                });
+                self.put(mapped)
+            }
+            MInst::Copy { class, dst, src } => self.copy(class, phys(dst), phys(src)),
+            MInst::SymAddr { dst, symbol, addend, got } => {
+                let dst = phys(dst);
+                if got {
+                    self.encoder
+                        .emit_reloc(&Inst::Adrp { rd: dst, pages: 0 }, RelocKind::A64GotPage21, symbol, 0)?;
+                    let load = Inst::Mem {
+                        op: MemOp::LdrX,
+                        rt: dst,
+                        addr: Addr::Scaled { base: dst, offset: 0 },
+                    };
+                    self.encoder.emit_reloc(&load, RelocKind::A64GotLo12, symbol, 0)
+                } else {
+                    self.encoder
+                        .emit_reloc(&Inst::Adrp { rd: dst, pages: 0 }, RelocKind::A64AdrPage21, symbol, addend)?;
+                    let add = Inst::AddImm {
+                        op: AddOp::Add,
+                        flags: false,
+                        size: Size::X,
+                        rd: dst,
+                        rn: dst,
+                        imm12: 0,
+                        shift12: false,
+                    };
+                    self.encoder.emit_reloc(&add, RelocKind::A64AddLo12, symbol, addend)
+                }
+            }
+            MInst::SlotAddr { dst, slot, offset } => {
+                let total = self.slot_offset(slot, offset);
+                if total >= 0 {
+                    self.add_sp(phys(dst), Hw::SP, total as u64, false)
+                } else {
+                    self.add_sp(phys(dst), Hw::SP, total.unsigned_abs(), true)
+                }
+            }
+            MInst::SlotMem { op, rt, slot, offset } => {
+                let total = self.slot_offset(slot, offset);
+                self.base_mem(op, phys(rt), Hw::SP, total)
+            }
+            MInst::ArgMem { op, rt, offset, incoming } => {
+                if incoming {
+                    self.base_mem(op, phys(rt), Hw::FP, 16 + i64::from(offset))
+                } else {
+                    self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
+                }
+            }
+            MInst::RmwLoop {
+                op,
+                size,
+                acquire,
+                release,
+                old,
+                temp,
+                status,
+                addr,
+                value,
+            } => self.rmw_loop(
+                op,
+                size,
+                acquire,
+                release,
+                [phys(old), phys(temp), phys(status), phys(addr), phys(value)],
+            ),
+            MInst::CasLoop {
+                size,
+                acquire,
+                release,
+                old,
+                status,
+                addr,
+                expected,
+                new,
+            } => self.cas_loop(
+                size,
+                acquire,
+                release,
+                [phys(old), phys(status), phys(addr), phys(expected), phys(new)],
+            ),
+            MInst::Call { target, .. } => match target {
+                CallTarget::Symbol(symbol) => self.encoder.emit_reloc(&Inst::Bl { offset: 0 }, RelocKind::A64Call26, symbol, 0),
+                CallTarget::Reg(reg) => self.put(Inst::Blr { rn: phys(reg) }),
+            },
+            MInst::Jump { target } => {
+                if next_block == Some(target) {
+                    return Ok(());
+                }
+                self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[target as usize])
+            }
+            MInst::CondJump { cond, taken, not_taken } => {
+                if next_block == Some(taken) {
+                    return self.encoder.emit_to_label(
+                        &Inst::BCond {
+                            cond: cond.invert(),
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    );
+                }
+                self.encoder
+                    .emit_to_label(&Inst::BCond { cond, offset: 0 }, labels[taken as usize])?;
+                if next_block != Some(not_taken) {
+                    self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
+                }
+                Ok(())
+            }
+            MInst::Ret { .. } => self.epilogue(),
+            MInst::Trap => self.put(Inst::Brk { imm: 1 }),
+        }
+    }
+}
+
+pub fn emit_function(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    frame: &Frame,
+    encoder: &mut Encoder,
+) -> Result<Vec<(u32, Cfi)>, EncodeError> {
+    let labels: Vec<Label> = (0..func.blocks.len()).map(|_| encoder.label()).collect();
+    let mut emitter = Emitter {
+        encoder,
+        frame,
+        cfi: Vec::new(),
+    };
+    emitter.prologue()?;
+    let mut edits = allocation.edits.iter().peekable();
+    for (block_index, block) in func.blocks.iter().enumerate() {
+        emitter.encoder.bind(labels[block_index]);
+        let next_block = if block_index + 1 < func.blocks.len() {
+            Some(block_index as u32 + 1)
+        } else {
+            None
+        };
+        for inst in block.insts_start..block.insts_end {
+            while let Some(edit) = edits.peek()
+                && edit.inst == inst
+                && !edit.after
+            {
+                emitter.location_move(edit.class, edit.from, edit.to)?;
+                edits.next();
+            }
+            let mut physical = func.insts[inst as usize];
+            let pregs = allocation.inst_pregs(inst);
+            let mut cursor = 0usize;
+            physical.visit(&mut |reg, _| {
+                *reg = Reg::Physical(pregs[cursor]);
+                cursor += 1;
+            });
+            assert!(cursor == pregs.len(), "operand order is stable");
+            emitter.inst(&physical, pregs, &labels, next_block)?;
+            while let Some(edit) = edits.peek()
+                && edit.inst == inst
+                && edit.after
+            {
+                emitter.location_move(edit.class, edit.from, edit.to)?;
+                edits.next();
+            }
+        }
+    }
+    assert!(edits.next().is_none(), "every edit is placed");
+    Ok(emitter.cfi)
+}

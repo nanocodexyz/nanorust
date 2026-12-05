@@ -9,3 +9,5 @@ name = "nanorust_aarch64"
 
 [dependencies]
 nanorust-object = { path = "../object" }
+nanorust-codegen = { path = "../codegen" }
+nanorust-ir = { path = "../ir" }
