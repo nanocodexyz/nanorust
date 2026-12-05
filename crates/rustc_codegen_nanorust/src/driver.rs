@@ -47,7 +47,7 @@ fn new_module(tcx: TyCtxt<'_>, module: Module) -> NanoModule {
         opt,
         dump: std::env::var_os("NANORUST_DUMP_IR").map(PathBuf::from),
         lower_only: env_flag("NANORUST_LOWER_ONLY"),
-        codegen: env_flag("NANORUST_CODEGEN"),
+        codegen: std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"),
     }
 }
 
@@ -75,9 +75,7 @@ fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name
         }
         nanorust_backend::write_object(&imports, module.target, &compiled).map_err(|error| error.to_string())?
     } else if !module.codegen {
-        return Err(format!(
-            "{UNSUPPORTED_PREFIX} machine code generation is off until it passes the simulator (NANORUST_CODEGEN=1 turns it on)"
-        ));
+        return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
         match nanorust_backend::compile_module(&module.module, module.target, module.opt) {
             Ok(bytes) => bytes,
