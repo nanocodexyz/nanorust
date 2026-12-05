@@ -6,3 +6,6 @@ license.workspace = true
 
 [lib]
 name = "nanorust_aarch64"
+
+[dependencies]
+nanorust-object = { path = "../object" }

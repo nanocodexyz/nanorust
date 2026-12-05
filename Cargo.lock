@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-aarch64"
 version = "0.1.0"
+dependencies = [
+ "nanorust-object",
+]
 
 [[package]]
 name = "nanorust-backend"
