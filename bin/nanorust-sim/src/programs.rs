@@ -13,6 +13,7 @@ pub const REDUCER_PROPERTY_TESTS_MAX: usize = 4000;
 pub const REDUCED_STATEMENTS_MAX: usize = 12;
 
 pub struct Settings {
+    pub tools: crate::machine::Tools,
     pub toolchain: Toolchain,
     pub work: PathBuf,
     pub keep: bool,

@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 nanorust-sim-core = { path = "../../crates/sim-core" }
+nanorust-ir = { path = "../../crates/ir" }
+nanorust-interp = { path = "../../crates/interp" }
+nanorust-aarch64 = { path = "../../crates/aarch64" }
+nanorust-object = { path = "../../crates/object" }
+nanorust-x86-64 = { path = "../../crates/x86_64" }

@@ -1,3 +1,5 @@
+mod ir;
+mod machine;
 mod programs;
 mod rust;
 mod toolchain;
@@ -26,6 +28,11 @@ pub struct Stats {
     pub runs: u64,
     pub abnormal_exits: u64,
     pub reductions: u64,
+    pub ir_modules: u64,
+    pub ir_calls: u64,
+    pub encoded: u64,
+    pub object_bytes: u64,
+    pub skipped: std::collections::BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub notes: Vec<String>,
 }
@@ -36,6 +43,11 @@ impl Stats {
         self.runs += other.runs;
         self.abnormal_exits += other.abnormal_exits;
         self.reductions += other.reductions;
+        self.ir_modules += other.ir_modules;
+        self.ir_calls += other.ir_calls;
+        self.encoded += other.encoded;
+        self.object_bytes += other.object_bytes;
+        self.skipped.extend(other.skipped);
         for (construct, count) in other.unsupported {
             *self.unsupported.entry(construct).or_insert(0) += count;
         }
@@ -56,6 +68,7 @@ struct Options {
     rustc: Option<PathBuf>,
     forge: Option<PathBuf>,
     backend: Option<PathBuf>,
+    llvm_mc: Option<PathBuf>,
     no_forge: bool,
     forge_strict: bool,
 }
@@ -74,7 +87,13 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     let jobs = std::thread::available_parallelism().map_or(1, |count| count.get());
     let mut options = Options {
         seeds: (0, 1),
-        checks: vec![Check::RustPrograms, Check::Reducer],
+        checks: vec![
+            Check::RustPrograms,
+            Check::Reducer,
+            Check::IrModules,
+            Check::Encodings,
+            Check::Objects,
+        ],
         jobs,
         canary: Canary::None,
         canaries: false,
@@ -85,6 +104,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         rustc: None,
         forge: None,
         backend: None,
+        llvm_mc: None,
         no_forge: false,
         forge_strict: false,
     };
@@ -114,6 +134,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--rustc" => options.rustc = Some(PathBuf::from(&value)),
             "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
+            "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
             other => {
                 takes_value = false;
                 match other {
@@ -154,7 +175,10 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
         match check {
             Check::RustPrograms => programs::check(seed, settings, &mut stats)?,
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
-            Check::IrModules | Check::Encodings | Check::Objects | Check::StoreKeys => {}
+            Check::IrModules => ir::check::check(seed, &mut stats)?,
+            Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
+            Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
+            Check::StoreKeys => {}
         }
     }
     Ok(stats)
@@ -195,7 +219,9 @@ fn run_seeds(options: &Options) -> ExitCode {
         toolchain.forge = None;
     }
     let work = std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
+    let tools = machine::Tools::discover(options.llvm_mc.clone(), &toolchain.rustc);
     let settings = programs::Settings {
+        tools,
         toolchain,
         work: work.clone(),
         keep: options.keep,
@@ -253,7 +279,7 @@ fn run_seeds(options: &Options) -> ExitCode {
     let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
     let configs: Vec<String> = settings.toolchain.configs().iter().map(|config| config.name()).collect();
     println!(
-        "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {failures} failures",
+        "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} encoded instructions, {} object bytes, {failures} failures",
         options.seeds.0,
         options.seeds.1,
         checks.join(","),
@@ -261,8 +287,15 @@ fn run_seeds(options: &Options) -> ExitCode {
         total.programs,
         total.runs,
         total.abnormal_exits,
-        total.reductions
+        total.reductions,
+        total.ir_modules,
+        total.ir_calls,
+        total.encoded,
+        total.object_bytes
     );
+    for skipped in &total.skipped {
+        println!("skipped {skipped}");
+    }
     for (construct, count) in &total.unsupported {
         println!("unsupported {count}x: {construct}");
     }
@@ -333,7 +366,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH]"
             );
             return ExitCode::FAILURE;
         }
