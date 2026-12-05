@@ -48,6 +48,46 @@ pub struct Prepared {
     pub checkout: checkout::Checkout,
 }
 
+fn on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
+}
+
+fn missing(options: &Options, need: &str) -> Fallible<()> {
+    let Some((kind, name)) = need.split_once(':') else {
+        return Err(format!("need {need:?} is not kind:name"));
+    };
+    let present = match kind {
+        "target" => {
+            let output = std::process::Command::new(&options.tools.rustc)
+                .args(["--print", "sysroot"])
+                .output()
+                .map_err(|error| format!("rustc: {error}"))?;
+            let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            sysroot.join("lib/rustlib").join(name).is_dir()
+        }
+        "program" => on_path(name),
+        "library" => {
+            let output = std::process::Command::new("ldconfig")
+                .arg("-p")
+                .output()
+                .map_err(|error| format!("ldconfig: {error}"))?;
+            String::from_utf8_lossy(&output.stdout).contains(&format!("{name}."))
+        }
+        _ => return Err(format!("need {need:?}: kind is not target, program or library")),
+    };
+    if present {
+        return Ok(());
+    }
+    match kind {
+        "target" => Err(format!(
+            "needs target {name}: rustup target add --toolchain {} {name}",
+            options.tools.toolchain
+        )),
+        _ => Err(format!("needs {kind} {name}")),
+    }
+}
+
 pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
     let checkout = match checkout::prepare(&options.work, repo) {
         Ok(checkout) => checkout,
@@ -68,18 +108,7 @@ pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
     };
     measure::quiet(&mut compiler::fetch(&options.tools, &dirs, &repo.build))?;
     for need in &repo.needs {
-        if let Some(target) = need.strip_prefix("target:") {
-            let mut rustc = std::process::Command::new(&options.tools.rustc);
-            rustc.args(["--print", "sysroot"]);
-            let output = rustc.output().map_err(|error| format!("rustc: {error}"))?;
-            let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-            if !sysroot.join("lib/rustlib").join(target).is_dir() {
-                return Err(format!(
-                    "needs target {target}: rustup target add --toolchain {} {target}",
-                    options.tools.toolchain
-                ));
-            }
-        }
+        missing(options, need)?;
     }
     Ok(Prepared { checkout })
 }

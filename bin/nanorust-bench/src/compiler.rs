@@ -24,6 +24,7 @@ pub const REMOVED_ENV_NAMES: [&str; 9] = [
     "XDG_CACHE_HOME",
 ];
 pub const NANORUST_STORE_ENV: &str = "NANORUST_STORE";
+pub const NANORUST_DRIVER_DEFAULT: &str = "target/release/nanorust";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Compiler {
@@ -54,7 +55,7 @@ impl Compiler {
         match self {
             Compiler::Llvm => None,
             Compiler::Forge => Some("forge: warning:"),
-            Compiler::Nanorust => Some("nanorust: fallback"),
+            Compiler::Nanorust => Some("nanorust: warning:"),
         }
     }
 }
@@ -86,6 +87,7 @@ impl Profile {
 pub enum Verb {
     Build,
     Test,
+    Run,
 }
 
 #[derive(Clone, Debug)]
@@ -166,7 +168,10 @@ impl Tools {
                     Some(Nanorust::Driver(path))
                 }
             }
-            None => None,
+            None => Some(PathBuf::from(NANORUST_DRIVER_DEFAULT))
+                .filter(|path| path.is_file())
+                .and_then(|path| std::path::absolute(path).ok())
+                .map(Nanorust::Driver),
         };
         let cargo = toolchain_tool(&toolchain, "cargo");
         let rustc = toolchain_tool(&toolchain, "rustc");
@@ -272,6 +277,7 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
     let verb_name = match verb {
         Verb::Build => "build",
         Verb::Test => "test",
+        Verb::Run => "run",
     };
     let mut command = match (compiler, &tools.nanorust) {
         (Compiler::Forge, _) => {
@@ -304,7 +310,9 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
         }
         Compiler::Nanorust => match &tools.nanorust {
             Some(Nanorust::Driver(_)) => {
-                command.env(NANORUST_STORE_ENV, dirs.store);
+                command
+                    .env(NANORUST_STORE_ENV, dirs.store)
+                    .env("NANORUST_TOOLCHAIN", &tools.toolchain);
             }
             Some(Nanorust::Backend(path)) => {
                 command.env("RUSTFLAGS", format!("-Zcodegen-backend={}", path.display()));

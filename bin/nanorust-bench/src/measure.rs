@@ -74,12 +74,19 @@ pub struct Sample {
     pub exit: Exit,
 }
 
-pub fn run(mut command: Command, log: &Path, timeout: Duration) -> Fallible<Sample> {
+pub fn run(command: Command, log: &Path, timeout: Duration) -> Fallible<Sample> {
+    run_split(command, log, None, timeout)
+}
+
+pub fn run_split(mut command: Command, log: &Path, stdout: Option<&Path>, timeout: Duration) -> Fallible<Sample> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir).map_err(|error| format!("log dir {}: {error}", dir.display()))?;
     }
-    let out = File::create(log).map_err(|error| format!("log {}: {error}", log.display()))?;
-    let err = out.try_clone().map_err(|error| format!("log {}: {error}", log.display()))?;
+    let err = File::create(log).map_err(|error| format!("log {}: {error}", log.display()))?;
+    let out = match stdout {
+        Some(path) => File::create(path).map_err(|error| format!("stdout {}: {error}", path.display()))?,
+        None => err.try_clone().map_err(|error| format!("log {}: {error}", log.display()))?,
+    };
     command.stdin(Stdio::null()).stdout(out).stderr(err).process_group(0);
     let cpu_before = children_cpu_us();
     let start = Instant::now();

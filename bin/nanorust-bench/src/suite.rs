@@ -92,7 +92,74 @@ fn count(report: &Report, outcome: Outcome) -> usize {
     report.tests.values().filter(|&&value| value == outcome).count()
 }
 
-fn run_one(options: &Options, repo: &Repo, source: &Path, compiler: Compiler) -> Fallible<(measure::Sample, Report)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ran {
+    pub exit: measure::Exit,
+    pub bytes: u64,
+    pub hash: u64,
+}
+
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+pub const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+pub const LLVM_RUN_ATTEMPTS: u64 = 2;
+
+pub const DURATION_UNITS: [&str; 6] = ["ns", "us", "µs", "ms", "s", "m"];
+pub const DURATION_MASK: &str = "<duration>";
+
+fn duration_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+        end += 1;
+    }
+    if end == start || !bytes[start].is_ascii_digit() {
+        return None;
+    }
+    let rest = &text[end..];
+    let unit = DURATION_UNITS
+        .iter()
+        .filter(|unit| rest.starts_with(**unit))
+        .max_by_key(|unit| unit.len())?;
+    let after = end + unit.len();
+    let boundary = text[after..]
+        .chars()
+        .next()
+        .is_none_or(|next| !next.is_alphanumeric() && next != '_');
+    boundary.then_some(after)
+}
+
+pub fn mask_durations(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut masked = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        let starts_number =
+            bytes[index].is_ascii_digit() && (index == 0 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_'));
+        if starts_number && let Some(end) = duration_end(text, index) {
+            masked.push_str(DURATION_MASK);
+            index = end;
+            continue;
+        }
+        let next = text[index..].chars().next().expect("index is on a char boundary");
+        masked.push(next);
+        index += next.len_utf8();
+    }
+    masked
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(FNV_OFFSET, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME))
+}
+
+struct Finished {
+    sample: measure::Sample,
+    report: Report,
+    ran: Vec<Vec<Ran>>,
+}
+
+fn run_one(options: &Options, repo: &Repo, source: &Path, compiler: Compiler) -> Fallible<Finished> {
     let root = options.work.join("tests").join(&repo.name).join(compiler.name());
     crate::checkout::remove(&root)?;
     let target = root.join("target");
@@ -104,17 +171,40 @@ fn run_one(options: &Options, repo: &Repo, source: &Path, compiler: Compiler) ->
         store: &store,
         cache: &cache,
     };
+    let logs = options.work.join("logs").join(&repo.name);
     let command = compiler::command(&options.tools, compiler, Profile::Debug, Verb::Test, &dirs, &repo.test);
-    let log = options
-        .work
-        .join("logs")
-        .join(&repo.name)
-        .join(format!("{}-test.log", compiler.name()));
+    let log = logs.join(format!("{}-test.log", compiler.name()));
     let sample = measure::run(command, &log, options.timeout)?;
     let text = std::fs::read(&log).map_err(|error| format!("log {}: {error}", log.display()))?;
     let report = parse(&String::from_utf8_lossy(&text), compiler.fallback_marker());
+    let attempts = if compiler == Compiler::Llvm { LLVM_RUN_ATTEMPTS } else { 1 };
+    let mut ran = Vec::new();
+    for (index, spec) in repo.runs.iter().enumerate() {
+        let mut tries = Vec::new();
+        for attempt in 0..attempts {
+            let command = compiler::command(&options.tools, compiler, Profile::Debug, Verb::Run, &dirs, spec);
+            let log = logs.join(format!("{}-run{index}-{attempt}.log", compiler.name()));
+            let out = logs.join(format!("{}-run{index}-{attempt}.out", compiler.name()));
+            let sample = measure::run_split(command, &log, Some(&out), options.timeout)?;
+            let bytes = std::fs::read(&out).map_err(|error| format!("stdout {}: {error}", out.display()))?;
+            tries.push(Ran {
+                exit: sample.exit,
+                bytes: bytes.len() as u64,
+                hash: fnv(mask_durations(&String::from_utf8_lossy(&bytes)).as_bytes()),
+            });
+        }
+        ran.push(tries);
+    }
     crate::checkout::remove(&root)?;
-    Ok((sample, report))
+    Ok(Finished { sample, report, ran })
+}
+
+fn same(left: &Ran, right: &Ran) -> bool {
+    left.exit == right.exit && left.hash == right.hash
+}
+
+fn yes(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
@@ -138,8 +228,29 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
             }
         };
         let mut baseline: Option<Report> = None;
+        let mut llvm_ran: Vec<Vec<Ran>> = Vec::new();
         for &compiler in &compilers {
-            let (sample, report) = run_one(options, repo, &prepared.checkout.source, compiler)?;
+            let Finished { sample, report, ran } = run_one(options, repo, &prepared.checkout.source, compiler)?;
+            for (index, tries) in ran.iter().enumerate() {
+                let first = tries[0];
+                let mut line = format!(
+                    "run repo={} compiler={} spec={index} exit={} stdout_bytes={} stdout_fnv={:016x}",
+                    repo.name,
+                    compiler.name(),
+                    first.exit.text(),
+                    first.bytes,
+                    first.hash
+                );
+                if compiler == Compiler::Llvm {
+                    line.push_str(&format!(" llvm_repeatable={}", yes(tries.iter().all(|other| same(other, &first)))));
+                } else if let Some(llvm) = llvm_ran.get(index) {
+                    line.push_str(&format!(" same_as_llvm={}", yes(same(&llvm[0], &first))));
+                }
+                lines.push(line);
+            }
+            if compiler == Compiler::Llvm {
+                llvm_ran = ran;
+            }
             let mut regressions = Vec::new();
             let mut fixed = 0;
             if let Some(baseline) = &baseline {

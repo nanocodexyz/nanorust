@@ -26,6 +26,7 @@ pub struct Repo {
     pub test: Vec<String>,
     pub siblings: Vec<Sibling>,
     pub needs: Vec<String>,
+    pub runs: Vec<Vec<String>>,
 }
 
 fn is_commit(text: &str) -> bool {
@@ -77,6 +78,7 @@ fn repo(number: usize, line: &str) -> Fallible<Repo> {
         test: Vec::new(),
         siblings: Vec::new(),
         needs: Vec::new(),
+        runs: Vec::new(),
     };
     for field in fields {
         let Some((key, value)) = field.split_once('=') else {
@@ -98,6 +100,7 @@ fn repo(number: usize, line: &str) -> Fallible<Repo> {
             "test" => repo.test = args(value),
             "sibling" => repo.siblings.push(sibling(value)?),
             "needs" => repo.needs = args(value),
+            "run" => repo.runs.push(args(value)),
             _ => return Err(format!("line {number}: unknown field {key:?}")),
         }
     }
