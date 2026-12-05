@@ -244,14 +244,23 @@ impl Lower<'_> {
         );
     }
 
-        fn tst_imm(&mut self, size: Size, a: VReg, imm: u64) {
+    fn tst_imm(&mut self, size: Size, a: VReg, imm: u64) {
         let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
         if imm & width_mask == width_mask {
             self.cmp_imm(size, a, 0);
             return;
         }
         assert!(logical_immediate(imm, size).is_some(), "test mask is a bitmask immediate");
-        self.op(Inst::LogicalImm { op: LogicImmOp::Ands, size, rd: Hw::ZR, rn: x(0), imm }, &[use_(a)]);
+        self.op(
+            Inst::LogicalImm {
+                op: LogicImmOp::Ands,
+                size,
+                rd: Hw::ZR,
+                rn: x(0),
+                imm,
+            },
+            &[use_(a)],
+        );
     }
 
     fn cmp_rr(&mut self, size: Size, a: VReg, b: VReg) {
