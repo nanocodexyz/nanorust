@@ -181,9 +181,11 @@ fn emit(stdout: &[u8], stderr: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile(
     rustc: &str,
     args: &[String],
+    llvm_args: &[String],
     extra: &[String],
     choice: &Choice,
     backend: Option<&Path>,
@@ -194,7 +196,7 @@ fn compile(
         && let Some(reason) = remembered
     {
         eprintln!("{}", policy::warning_line(crate_name, reason));
-        return match run_streaming(rustc, args, extra) {
+        return match run_streaming(rustc, llvm_args, extra) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
                 stdout,
@@ -252,7 +254,7 @@ fn compile(
         };
         let line = policy::warning_line(crate_name, &reason);
         eprintln!("{line}");
-        return match run_streaming(rustc, args, extra) {
+        return match run_streaming(rustc, llvm_args, extra) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
                 stdout,
@@ -272,7 +274,7 @@ fn compile(
             }
         };
     }
-    match run_streaming(rustc, args, extra) {
+    match run_streaming(rustc, llvm_args, extra) {
         Ok((code, stdout, stderr)) => Compiled {
             code,
             stdout,
@@ -299,6 +301,7 @@ struct Prepared {
     cwd: String,
     pre_key: Digest,
     relocatable: Digest,
+    strip_lto: bool,
 }
 
 pub fn find_upwards(start: &Path, marker: &str) -> Option<PathBuf> {
@@ -458,6 +461,7 @@ fn prepare(
     choice: &Choice,
     backend: Option<&Path>,
     cwd: &str,
+    strip_lto: bool,
 ) -> Result<Prepared, String> {
     if let Some(reason) = &invocation.uncacheable {
         return Err(reason.to_string());
@@ -477,6 +481,7 @@ fn prepare(
             let digest = store.file_digest(path).map_err(|error| format!("backend: {error}"))?;
             format!("nanorust {digest}")
         }
+        Choice::Llvm(_) if strip_lto => "llvm without lto".to_string(),
         Choice::Llvm(_) => "llvm".to_string(),
     };
     let identity = Identity {
@@ -491,6 +496,7 @@ fn prepare(
         cwd: cwd.to_string(),
         pre_key: derived.pre_key,
         relocatable: derived.relocatable,
+        strip_lto,
     })
 }
 
@@ -587,7 +593,7 @@ fn record(
         });
     }
     outputs.sort_by(|left, right| left.name.cmp(&right.name));
-    if invocation.bitcode_only {
+    if invocation.bitcode_only && compiled.backend == Backend::Llvm && !prepared.strip_lto {
         held = [true; 4];
     }
     let dep_info_text = dep_info_text.ok_or("no dep-info")?;
@@ -709,6 +715,10 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         )
     };
     let backend = config.backend.as_deref();
+    let backend_active =
+        !user_backend && config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches;
+    let strip_lto = backend_active && (invocation.lto || invocation.bitcode_only);
+    let llvm_args = if strip_lto { invocation::without_lto(args) } else { args.to_vec() };
     let cwd = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string));
     let store = config.store.as_deref().and_then(|root| match Store::open(root) {
         Ok(store) => Some(store),
@@ -720,7 +730,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         }
     });
     let prepared = match (&store, &toolchain, &cwd) {
-        (Some(store), Ok(toolchain), Some(cwd)) => prepare(store, &invocation, toolchain, &choice, backend, cwd),
+        (Some(store), Ok(toolchain), Some(cwd)) => prepare(store, &invocation, toolchain, &choice, backend, cwd, strip_lto),
         (None, _, _) => Err("store disabled".to_string()),
         (_, Err(error), _) => Err(error.to_string()),
         (_, _, None) => Err("working directory is not UTF-8".to_string()),
@@ -802,7 +812,16 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
-            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name, remembered.as_deref());
+            let compiled = compile(
+                rustc,
+                args,
+                &llvm_args,
+                &extra,
+                &choice,
+                backend,
+                &invocation.crate_name,
+                remembered.as_deref(),
+            );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             let fallback = compiled
@@ -841,7 +860,16 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             0
         }
         (Err(reason), _) => {
-            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name, remembered.as_deref());
+            let compiled = compile(
+                rustc,
+                args,
+                &llvm_args,
+                &extra,
+                &choice,
+                backend,
+                &invocation.crate_name,
+                remembered.as_deref(),
+            );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             let event = if compiled.code == 0 { "uncacheable" } else { "failed" };

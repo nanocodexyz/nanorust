@@ -386,12 +386,6 @@ impl Invocation {
         self.crate_types.contains(&CrateType::ProcMacro)
     }
 
-    pub fn wants_bitcode(&self) -> bool {
-        self.lto
-            || self.bitcode_only
-            || (self.embed_bitcode && self.crate_types.iter().any(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib)))
-    }
-
     pub fn generates_code(&self) -> bool {
         self.emits.contains(&Emit::Link)
     }
@@ -437,6 +431,31 @@ impl Invocation {
         outputs.dedup();
         outputs
     }
+}
+
+fn lto_setting(setting: &str) -> bool {
+    let name = setting.split('=').next().unwrap_or("").replace('_', "-");
+    name == "lto" || name == "linker-plugin-lto"
+}
+
+pub fn without_lto(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if (arg == "-C" || arg == "--codegen") && args.get(index + 1).is_some_and(|setting| lto_setting(setting)) {
+            index += 2;
+            continue;
+        }
+        let joined = arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen="));
+        if joined.is_some_and(|setting| !setting.is_empty() && lto_setting(setting)) {
+            index += 1;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    out
 }
 
 pub fn host_triple() -> &'static str {

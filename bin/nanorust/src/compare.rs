@@ -62,9 +62,16 @@ fn without_thread_id(line: &str) -> String {
     format!("{}thread '{}'{}", &line[..start], &after[..close], &rest[digits + 1..])
 }
 
+fn cargo_running(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    line.len() > trimmed.len() && trimmed.starts_with("Running ")
+}
+
 pub fn normalize_stderr(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let program = lines.iter().rposition(|line| cargo_running(line)).map_or(0, |index| index + 1);
     let mut out = String::new();
-    for line in text.lines() {
+    for line in &lines[program..] {
         if cargo_status(line) || line.starts_with("nanorust:") {
             continue;
         }
