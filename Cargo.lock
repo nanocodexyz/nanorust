@@ -25,6 +25,9 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-interp"
 version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+]
 
 [[package]]
 name = "nanorust-ir"
