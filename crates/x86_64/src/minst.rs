@@ -295,6 +295,9 @@ pub enum MInst {
     RepStosb,
     Std,
     Cld,
+    FloatZero {
+        dst: Reg,
+    },
 }
 
 fn alu_dst_kind(op: AluOp) -> OperandKind {
@@ -399,7 +402,7 @@ impl MInst {
                     fixed(f, Gpr::Rdx, Def);
                 }
             }
-            MInst::Setcc { dst, .. } => f(dst, Def),
+            MInst::Setcc { dst, .. } | MInst::FloatZero { dst } => f(dst, Def),
             MInst::Xchg { src, dst, .. } | MInst::LockXadd { src, dst, .. } => {
                 f(src, Mod);
                 dst.visit(f);
@@ -457,6 +460,17 @@ impl MachInst for MInst {
         match self {
             MInst::Copy { dst, src, .. } => Some((*dst, *src)),
             _ => None,
+        }
+    }
+
+    fn branch_targets(&self, targets: &mut Vec<u32>) {
+        match self {
+            MInst::Jmp { target } => targets.push(*target),
+            MInst::Jcc { taken, not_taken, .. } => {
+                targets.push(*taken);
+                targets.push(*not_taken);
+            }
+            _ => {}
         }
     }
 

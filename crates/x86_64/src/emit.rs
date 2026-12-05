@@ -533,6 +533,12 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::FloatZero { dst } => self.put(Inst::Logic {
+                op: LogicOp::Xor,
+                precision: Precision::F32,
+                dst: xmm(dst),
+                src: xmm(dst),
+            }),
             MInst::Cld => self.put(Inst::Cld),
             _ => unreachable!("integer instructions are emitted by inst"),
         }

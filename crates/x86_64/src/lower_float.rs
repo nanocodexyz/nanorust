@@ -17,12 +17,7 @@ impl Lower<'_> {
     pub fn float_const(&mut self, ty: Type, bits: u64) -> VReg {
         let dst = self.float();
         if bits == 0 {
-            self.push(MInst::Logic {
-                op: LogicOp::Xor,
-                precision: Precision::F32,
-                dst: virt(dst),
-                src: virt(dst),
-            });
+            self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
             return dst;
         }
         let tmp = self.imm_reg(bits as i64);

@@ -450,12 +450,7 @@ impl<'a> Lower<'a> {
             InstData::Fconst { ty, bits } => {
                 let dst = vals.one();
                 if bits == 0 {
-                    self.push(MInst::Logic {
-                        op: crate::inst::LogicOp::Xor,
-                        precision: Precision::F32,
-                        dst: Reg::Virtual(dst),
-                        src: Reg::Virtual(dst),
-                    });
+                    self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
                 } else {
                     let tmp = self.imm_reg(bits as i64);
                     self.push(MInst::MovToXmm {
@@ -732,6 +727,7 @@ impl<'a> Lower<'a> {
         let target_id = self.block_ids[data.block.index()];
         let args = self.body.list(data.args).to_vec();
         if !self.uses_machine_params(data.block) {
+            self.func.edge(target_id, &[]);
             return Ok(target_id);
         }
         if single_successor {
@@ -744,6 +740,7 @@ impl<'a> Lower<'a> {
             return Ok(target_id);
         }
         let edge_id = self.new_block_id();
+        self.func.edge(edge_id, &[]);
         self.pending_edges.push((edge_id, target_id, args));
         Ok(edge_id)
     }

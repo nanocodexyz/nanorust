@@ -45,6 +45,7 @@ pub trait MachInst {
     fn clobbers(&self) -> PRegSet;
     fn copy_regs(&self) -> Option<(Reg, Reg)>;
     fn is_terminator(&self) -> bool;
+    fn branch_targets(&self, targets: &mut Vec<u32>);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -179,8 +180,21 @@ impl<I: MachInst> MachFunction<I> {
 
     pub fn verify_edges(&self) {
         assert!(!self.open_block);
+        let mut targets: Vec<u32> = Vec::new();
+        let mut successors: Vec<u32> = Vec::new();
         for (index, block) in self.blocks.iter().enumerate() {
             let edges = self.block_edges(index as u32);
+            targets.clear();
+            for inst in &self.insts[block.insts_start as usize..block.insts_end as usize] {
+                inst.branch_targets(&mut targets);
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            successors.clear();
+            successors.extend(edges.iter().map(|edge| edge.block));
+            successors.sort_unstable();
+            successors.dedup();
+            assert!(targets == successors, "block {index} edges match its branch targets");
             for edge in edges {
                 assert!((edge.block as usize) < self.blocks.len(), "edge to a missing block");
                 let params = self.block_params(edge.block);

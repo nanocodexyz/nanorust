@@ -142,6 +142,10 @@ impl Allocator {
         Allocator::default()
     }
 
+    pub fn interval(&self, vreg: crate::reg::VReg) -> (u32, u32) {
+        (self.start[vreg.index()], self.end[vreg.index()])
+    }
+
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         func.verify_edges();
         for class in REG_CLASSES {
