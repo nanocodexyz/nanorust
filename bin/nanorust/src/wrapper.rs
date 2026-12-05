@@ -31,6 +31,36 @@ fn exec_plain(rustc: &str, args: &[String]) -> i32 {
     1
 }
 
+fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
+    let output = match Command::new(rustc).args(args).output() {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("nanorust: cannot run {rustc}: {error}");
+            return 1;
+        }
+    };
+    let _ = std::io::stderr().write_all(&output.stderr);
+    let mut stdout = output.stdout;
+    if output.status.success() {
+        let config = Config::from_env();
+        let backend = match (&config.mode, &config.backend) {
+            (policy::Mode::Llvm, _) | (_, None) => "llvm".to_string(),
+            (policy::Mode::Auto, Some(path)) => match fs::read(path) {
+                Ok(bytes) => format!("nanorust {}", nanorust::sha256::digest(&bytes)),
+                Err(_) => "llvm".to_string(),
+            },
+        };
+        let mut llvm_crates = config.llvm_crates.clone();
+        llvm_crates.sort();
+        if !stdout.ends_with(b"\n") && !stdout.is_empty() {
+            stdout.push(b'\n');
+        }
+        stdout.extend_from_slice(format!("nanorust-backend: {backend}\nnanorust-llvm-crates: {}\n", llvm_crates.join(",")).as_bytes());
+    }
+    let _ = std::io::stdout().write_all(&stdout);
+    status_code(output.status)
+}
+
 struct Compiled {
     code: i32,
     stdout: Vec<u8>,
@@ -576,6 +606,7 @@ fn log_event(
 pub fn run(rustc: &str, args: &[String]) -> i32 {
     let invocation = match invocation::parse(args) {
         Ok(invocation) => invocation,
+        Err(_) if args.iter().any(|arg| arg == "-vV") => return version_with_backend(rustc, args),
         Err(_) => return exec_plain(rustc, args),
     };
     let config = Config::from_env();
