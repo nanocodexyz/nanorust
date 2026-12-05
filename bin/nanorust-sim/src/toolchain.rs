@@ -13,6 +13,34 @@ pub enum Backend {
     Llvm,
     Forge,
     Nanorust,
+    LlvmAarch64,
+    NanorustAarch64,
+}
+
+pub const AARCH64_TARGET: &str = "aarch64-unknown-linux-gnu";
+pub const AARCH64_LINKER: &str = "aarch64-linux-gnu-gcc";
+pub const AARCH64_QEMU: &str = "qemu-aarch64";
+pub const AARCH64_SYSROOT: &str = "/usr/aarch64-linux-gnu";
+pub const ELF_MACHINE_AARCH64: u16 = 183;
+
+impl Backend {
+    pub fn is_nanorust(self) -> bool {
+        matches!(self, Backend::Nanorust | Backend::NanorustAarch64)
+    }
+
+    pub fn is_aarch64(self) -> bool {
+        matches!(self, Backend::LlvmAarch64 | Backend::NanorustAarch64)
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Backend::Llvm => "llvm",
+            Backend::Forge => "forge",
+            Backend::Nanorust => "nanorust",
+            Backend::LlvmAarch64 => "llvm-a64",
+            Backend::NanorustAarch64 => "nanorust-a64",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -28,12 +56,7 @@ impl Config {
     };
 
     pub fn name(self) -> String {
-        let backend = match self.backend {
-            Backend::Llvm => "llvm",
-            Backend::Forge => "forge",
-            Backend::Nanorust => "nanorust",
-        };
-        format!("{backend}-{}", if self.optimize { "O3" } else { "O0" })
+        format!("{}-{}", self.backend.short(), if self.optimize { "O3" } else { "O0" })
     }
 }
 
@@ -53,15 +76,10 @@ pub struct Split {
 
 impl Split {
     pub fn name(self) -> String {
-        let short = |backend: Backend| match backend {
-            Backend::Llvm => "llvm",
-            Backend::Forge => "forge",
-            Backend::Nanorust => "nanorust",
-        };
         format!(
             "lib-{}+bin-{}-{}",
-            short(self.library),
-            short(self.binary),
+            self.library.short(),
+            self.binary.short(),
             if self.optimize { "O3" } else { "O0" }
         )
     }
@@ -69,6 +87,7 @@ impl Split {
 
 #[derive(Clone, Debug)]
 pub struct Toolchain {
+    pub aarch64: bool,
     pub rustc: PathBuf,
     pub forge: Option<PathBuf>,
     pub nanorust: Option<PathBuf>,
@@ -113,7 +132,22 @@ impl Toolchain {
             let default = PathBuf::from("target/release/librustc_codegen_nanorust.so");
             default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
         });
-        Ok(Toolchain { rustc, forge, nanorust })
+        let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+        let aarch64 = sysroot.join("lib/rustlib").join(AARCH64_TARGET).exists()
+            && Command::new(AARCH64_LINKER)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+            && Command::new(AARCH64_QEMU)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success());
+        Ok(Toolchain {
+            aarch64,
+            rustc,
+            forge,
+            nanorust,
+        })
     }
 
     pub fn configs(&self) -> Vec<Config> {
@@ -144,12 +178,28 @@ impl Toolchain {
                 optimize: true,
             });
         }
+        if self.aarch64 {
+            configs.push(Config {
+                backend: Backend::LlvmAarch64,
+                optimize: false,
+            });
+            if self.nanorust.is_some() {
+                configs.push(Config {
+                    backend: Backend::NanorustAarch64,
+                    optimize: false,
+                });
+                configs.push(Config {
+                    backend: Backend::NanorustAarch64,
+                    optimize: true,
+                });
+            }
+        }
         configs
     }
 
     fn mutated(&self, backend: Backend, optimize: bool, source: &str) -> String {
         let release = backend == Backend::Llvm && optimize && armed(Canary::SimMiscompilesRelease);
-        let nanorust = backend == Backend::Nanorust && armed(Canary::SimMiscompilesNanorust);
+        let nanorust = backend.is_nanorust() && armed(Canary::SimMiscompilesNanorust);
         if release || nanorust {
             source.replace("(h >> 29)", "(h >> 28)")
         } else {
@@ -171,13 +221,18 @@ impl Toolchain {
             .arg("-C")
             .arg(format!("codegen-units={}", build.codegen_units))
             .args(arguments);
+        if backend.is_aarch64() {
+            command
+                .args(["--target", AARCH64_TARGET, "-C"])
+                .arg(format!("linker={AARCH64_LINKER}"));
+        }
         match backend {
-            Backend::Llvm => {}
+            Backend::Llvm | Backend::LlvmAarch64 => {}
             Backend::Forge => {
                 let forge = self.forge.as_ref().expect("forge configured");
                 command.arg(format!("-Zcodegen-backend={}", forge.display()));
             }
-            Backend::Nanorust => {
+            Backend::Nanorust | Backend::NanorustAarch64 => {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
                 command
                     .arg(format!("-Zcodegen-backend={}", nanorust.display()))
@@ -194,7 +249,7 @@ impl Toolchain {
         }
         if output.status != "exit 0" {
             let detail = format!("{}\n{}", output.status, output.stderr);
-            if backend == Backend::Nanorust
+            if backend.is_nanorust()
                 && let Some(marker) = ["nanorust: unsupported:", "Unsupported"]
                     .into_iter()
                     .find(|marker| detail.contains(marker))
@@ -256,7 +311,13 @@ impl Toolchain {
     }
 
     pub fn run(&self, binary: &Path, timeout: Duration) -> Result<Outcome, String> {
-        let mut command = Command::new(binary);
+        let mut command = if elf_machine(binary) == Some(ELF_MACHINE_AARCH64) {
+            let mut command = Command::new(AARCH64_QEMU);
+            command.args(["-L", AARCH64_SYSROOT]).arg(binary);
+            command
+        } else {
+            Command::new(binary)
+        };
         command.env("RUST_BACKTRACE", "0").env_remove("RUST_LIB_BACKTRACE");
         let mut outcome = run_command(&mut command, timeout)?;
         outcome.stderr = normalize_stderr(&outcome.stderr);
@@ -268,6 +329,13 @@ fn first_line_with(text: &str, needle: &str) -> String {
     let line = text.lines().find(|line| line.contains(needle)).unwrap_or(needle).trim();
     let line = line.split(" (in ").next().unwrap_or(line);
     line.trim_start_matches("error: ").to_string()
+}
+
+pub fn elf_machine(path: &Path) -> Option<u16> {
+    let mut header = [0u8; 20];
+    let mut file = std::fs::File::open(path).ok()?;
+    file.read_exact(&mut header).ok()?;
+    (header[..4] == *b"ELF").then(|| u16::from_le_bytes([header[18], header[19]]))
 }
 
 pub fn normalize_stderr(stderr: &str) -> String {
