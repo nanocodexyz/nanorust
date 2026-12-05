@@ -1,6 +1,6 @@
 use crate::toolchain::run_command;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -158,7 +158,7 @@ pub fn workspace_head() -> String {
     head(Path::new("."))
 }
 
-pub fn append_scoreboard(path: &PathBuf, rows: &[[String; 5]]) -> Result<(), String> {
+pub fn append_scoreboard(path: &Path, rows: &[[String; 5]]) -> Result<(), String> {
     let fresh = !path.exists();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;

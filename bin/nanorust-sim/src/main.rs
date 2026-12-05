@@ -527,7 +527,7 @@ fn score(options: &Options, stats: &Stats, configs: &[String], failures: usize) 
     }
 }
 
-fn run_corpus(options: &Options, corpus: &PathBuf) -> ExitCode {
+fn run_corpus(options: &Options, corpus: &std::path::Path) -> ExitCode {
     let verdicts = match corpus_mode::run(corpus, &options.corpus_root, &options.repos, &options.nanorust) {
         Ok(verdicts) => verdicts,
         Err(error) => {
