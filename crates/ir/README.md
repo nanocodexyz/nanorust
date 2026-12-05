@@ -61,4 +61,4 @@ Other forms: `fconst.f64 0x3ff0000000000000`, `select.i32 vc, va, vb`, `zext.i64
 
 ## API
 
-`FunctionBuilder` builds a body with on-the-fly SSA for variables (Braun et al.): `declare_var`, `def_var`, `use_var`, `seal_block` once every predecessor is known, `finish`. `verify_module` returns a typed `VerifyError`; `parse_module` a typed `ParseError` with its line.
+`FunctionBuilder::new(&sig)` builds a body (call result types are passed explicitly, so it borrows nothing from the module) with on-the-fly SSA for variables (Braun et al.): `declare_var`, `def_var`, `use_var`, `seal_block` once every predecessor is known, `finish`. `verify_module` returns a typed `VerifyError`; `parse_module` a typed `ParseError` with its line.

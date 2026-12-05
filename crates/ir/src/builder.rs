@@ -1,15 +1,14 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, SigId, StackSlot, Value};
 use crate::function::{Body, ValueDef};
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
-use crate::module::{Module, Signature};
+use crate::module::Signature;
 use crate::types::Type;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Variable(pub u32);
 
-pub struct FunctionBuilder<'m> {
-    pub module: &'m Module,
+pub struct FunctionBuilder {
     pub body: Body,
     current: Option<Block>,
     variables: Vec<Type>,
@@ -20,10 +19,9 @@ pub struct FunctionBuilder<'m> {
     variable_params: Vec<u32>,
 }
 
-impl<'m> FunctionBuilder<'m> {
-    pub fn new(module: &'m Module, sig: &Signature) -> FunctionBuilder<'m> {
+impl FunctionBuilder {
+    pub fn new(sig: &Signature) -> FunctionBuilder {
         let mut builder = FunctionBuilder {
-            module,
             body: Body::default(),
             current: None,
             variables: Vec::new(),
@@ -368,33 +366,31 @@ impl<'m> FunctionBuilder<'m> {
         self.ins1(InstData::TlsAddr { data }, Type::Ptr)
     }
 
-    fn callee_returns(&self, callee: Callee) -> Vec<Type> {
-        match callee {
-            Callee::Direct(func) => self.module.func(func).sig.return_types(),
-            Callee::Indirect(sig) => self.module.sig(sig).return_types(),
-        }
+    pub fn call(&mut self, func: FuncId, args: &[Value], returns: &[Type]) -> Vec<Value> {
+        self.call_with(Callee::Direct(func), args, returns)
     }
 
-    pub fn call(&mut self, func: FuncId, args: &[Value]) -> Vec<Value> {
-        self.call_with(Callee::Direct(func), args)
-    }
-
-    pub fn call_indirect(&mut self, sig: SigId, callee: Value, args: &[Value]) -> Vec<Value> {
+    pub fn call_indirect(&mut self, sig: SigId, callee: Value, args: &[Value], returns: &[Type]) -> Vec<Value> {
         let mut all = Vec::with_capacity(args.len() + 1);
         all.push(callee);
         all.extend_from_slice(args);
-        self.call_with(Callee::Indirect(sig), &all)
+        self.call_with(Callee::Indirect(sig), &all, returns)
     }
 
-    fn call_with(&mut self, callee: Callee, args: &[Value]) -> Vec<Value> {
-        let returns = self.callee_returns(callee);
+    pub fn call_with(&mut self, callee: Callee, args: &[Value], returns: &[Type]) -> Vec<Value> {
         let args = self.body.make_list(args);
-        let inst = self.ins(InstData::Call { callee, args }, &returns);
+        let inst = self.ins(InstData::Call { callee, args }, returns);
         self.body.inst_results(inst).to_vec()
     }
 
-    pub fn invoke(&mut self, callee: Callee, args: &[Value], normal: (Block, &[Value]), cleanup: (Block, &[Value])) -> Vec<Value> {
-        let returns = self.callee_returns(callee);
+    pub fn invoke(
+        &mut self,
+        callee: Callee,
+        args: &[Value],
+        returns: &[Type],
+        normal: (Block, &[Value]),
+        cleanup: (Block, &[Value]),
+    ) -> Vec<Value> {
         let args = self.body.make_list(args);
         let normal = self.body.make_block_call(normal.0, normal.1);
         let cleanup = self.body.make_block_call(cleanup.0, cleanup.1);
@@ -405,7 +401,7 @@ impl<'m> FunctionBuilder<'m> {
                 normal,
                 cleanup,
             },
-            &returns,
+            returns,
         );
         self.body.inst_results(inst).to_vec()
     }
