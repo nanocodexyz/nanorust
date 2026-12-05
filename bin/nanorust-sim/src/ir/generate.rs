@@ -24,7 +24,31 @@ pub struct Generated {
     pub exports: Vec<FuncId>,
 }
 
+#[derive(Clone, Copy)]
+struct Features {
+    wide: bool,
+    floats: bool,
+    rounding: bool,
+    frem: bool,
+}
+
+impl Features {
+    fn scalars(self) -> Vec<Type> {
+        SCALARS
+            .iter()
+            .copied()
+            .filter(|ty| (self.wide || *ty != Type::I128) && (self.floats || !ty.is_float()))
+            .collect()
+    }
+
+    fn abi_scalars(self) -> Vec<Type> {
+        ABI_SCALARS.iter().copied().filter(|ty| self.floats || !ty.is_float()).collect()
+    }
+}
+
 struct FunctionGen<'a> {
+    features: Features,
+    scalars: Vec<Type>,
     prng: &'a mut Prng,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
@@ -34,19 +58,23 @@ struct FunctionGen<'a> {
     cost: u64,
 }
 
-fn int_types() -> [Type; 5] {
-    [Type::I8, Type::I16, Type::I32, Type::I64, Type::I128]
-}
-
 pub fn generate(seed: u64) -> Generated {
     let mut prng = Prng::new(seed);
+    let features = Features {
+        wide: prng.chance(500),
+        floats: prng.chance(700),
+        rounding: prng.chance(500),
+        frem: prng.chance(500),
+    };
+    let scalars = features.scalars();
+    let abi_scalars = features.abi_scalars();
     let mut module = Module::new();
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64)> = Vec::new();
     let mut exports = Vec::new();
     for index in 0..count {
         let export = index + 1 == count || prng.chance(400);
-        let palette: &[Type] = if export { &ABI_SCALARS } else { &SCALARS };
+        let palette: &[Type] = if export { &abi_scalars } else { &scalars };
         let params: Vec<Type> = (0..prng.between(0, PARAMS_MAX)).map(|_| *prng.pick(palette)).collect();
         let returns: Vec<Type> = if export {
             vec![*prng.pick(palette)]
@@ -60,6 +88,8 @@ pub fn generate(seed: u64) -> Generated {
         let entry = builder.entry_block();
         let pool: Vec<Value> = builder.block_params(entry).to_vec();
         let mut function = FunctionGen {
+            features,
+            scalars: scalars.clone(),
             prng: &mut prng,
             pool,
             slots: Vec::new(),
@@ -179,8 +209,17 @@ impl FunctionGen<'_> {
         builder.binary(BinaryOp::Bor, shifted, one)
     }
 
+    fn scalar(&mut self) -> Type {
+        self.scalars[self.prng.index(self.scalars.len())]
+    }
+
+    fn int_type(&mut self) -> Type {
+        let ints: Vec<Type> = self.scalars.iter().copied().filter(|ty| ty.is_int()).collect();
+        ints[self.prng.index(ints.len())]
+    }
+
     fn condition(&mut self, builder: &mut FunctionBuilder) -> Value {
-        let ty = *self.prng.pick(&SCALARS);
+        let ty = self.scalar();
         let a = self.value(builder, ty);
         let b = self.value(builder, ty);
         if ty.is_float() {
@@ -194,7 +233,7 @@ impl FunctionGen<'_> {
 
     fn inst(&mut self, builder: &mut FunctionBuilder) {
         self.cost += self.multiplier;
-        let ty = *self.prng.pick(&SCALARS);
+        let ty = self.scalar();
         let slots = if self.slots.is_empty() { 0 } else { 3 };
         let calls = if self.callees.is_empty() || self.calls >= CALLS_PER_FUNCTION_MAX {
             0
@@ -264,16 +303,19 @@ impl FunctionGen<'_> {
     fn binary(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Value {
         let a = self.value(builder, ty);
         if ty.is_float() {
-            let op = *self.prng.pick(&[
+            let mut ops = vec![
                 BinaryOp::Fadd,
                 BinaryOp::Fsub,
                 BinaryOp::Fmul,
                 BinaryOp::Fdiv,
-                BinaryOp::Frem,
                 BinaryOp::Fmin,
                 BinaryOp::Fmax,
                 BinaryOp::Fcopysign,
-            ]);
+            ];
+            if self.features.frem {
+                ops.push(BinaryOp::Frem);
+            }
+            let op = ops[self.prng.index(ops.len())];
             let b = self.value(builder, ty);
             return match op {
                 BinaryOp::Fmin | BinaryOp::Fmax => {
@@ -321,15 +363,11 @@ impl FunctionGen<'_> {
     fn unary(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Value {
         let a = self.value(builder, ty);
         let op = if ty.is_float() {
-            *self.prng.pick(&[
-                UnaryOp::Fneg,
-                UnaryOp::Fabs,
-                UnaryOp::Sqrt,
-                UnaryOp::Floor,
-                UnaryOp::Ceil,
-                UnaryOp::Ftrunc,
-                UnaryOp::Nearest,
-            ])
+            let mut ops = vec![UnaryOp::Fneg, UnaryOp::Fabs, UnaryOp::Sqrt];
+            if self.features.rounding {
+                ops.extend([UnaryOp::Floor, UnaryOp::Ceil, UnaryOp::Ftrunc, UnaryOp::Nearest]);
+            }
+            ops[self.prng.index(ops.len())]
         } else {
             *self.prng.pick(&[
                 UnaryOp::Ineg,
@@ -348,7 +386,7 @@ impl FunctionGen<'_> {
     }
 
     fn cast(&mut self, builder: &mut FunctionBuilder, to: Type) -> Value {
-        let from = *self.prng.pick(&SCALARS);
+        let from = self.scalar();
         let value = self.value(builder, from);
         match (from.is_float(), to.is_float()) {
             (false, false) => {
@@ -403,9 +441,7 @@ impl FunctionGen<'_> {
     }
 
     fn merge_types(&mut self) -> Vec<Type> {
-        (0..self.prng.between(0, MERGE_PARAMS_MAX))
-            .map(|_| *self.prng.pick(&SCALARS))
-            .collect()
+        (0..self.prng.between(0, MERGE_PARAMS_MAX)).map(|_| self.scalar()).collect()
     }
 
     fn values_for(&mut self, builder: &mut FunctionBuilder, types: &[Type]) -> Vec<Value> {
@@ -452,7 +488,7 @@ impl FunctionGen<'_> {
 
     fn switch(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let types = self.merge_types();
-        let ty = *self.prng.pick(&int_types());
+        let ty = self.int_type();
         let scrutinee = self.value(builder, ty);
         let mask = builder.iconst(ty, 7);
         let arg = builder.binary(BinaryOp::Band, scrutinee, mask);

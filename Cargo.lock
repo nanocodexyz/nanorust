@@ -54,6 +54,7 @@ name = "nanorust-sim"
 version = "0.1.0"
 dependencies = [
  "nanorust-aarch64",
+ "nanorust-backend",
  "nanorust-interp",
  "nanorust-ir",
  "nanorust-object",

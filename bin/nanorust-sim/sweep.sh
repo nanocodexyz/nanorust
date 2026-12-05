@@ -9,4 +9,9 @@ cargo build --release --quiet -p nanorust-sim
 SIM=target/release/nanorust-sim
 "$SIM" --seeds "0..$SEEDS" --check reducer,ir,encodings,objects
 "$SIM" --seeds "0..$RUST_SEEDS" --check rust $FORGE_FLAG
+if [ "${SIM_NATIVE_STRICT:-0}" = "1" ]; then
+  "$SIM" --seeds "0..$SEEDS" --check native --no-reduce
+else
+  "$SIM" --seeds "0..$SEEDS" --check native --no-reduce | grep -E '^seeds' || true
+fi
 "$SIM" --canaries

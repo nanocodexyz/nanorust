@@ -5,14 +5,16 @@ mod rust;
 mod toolchain;
 
 use nanorust_sim_core::{Canary, Check, arm};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const CANARY_SEEDS_MAX: u64 = 8;
 pub const REDUCE_TESTS_DEFAULT: usize = 400;
+pub const SEED_TIMEOUT_SECONDS: u64 = 900;
+pub const CHUNK_SEEDS_MAX: u64 = 256;
 
 pub struct Violation {
     pub check: Check,
@@ -30,28 +32,105 @@ pub struct Stats {
     pub reductions: u64,
     pub ir_modules: u64,
     pub ir_calls: u64,
+    pub native_calls: u64,
     pub encoded: u64,
     pub object_bytes: u64,
-    pub skipped: std::collections::BTreeSet<String>,
+    pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub notes: Vec<String>,
 }
 
 impl Stats {
-    fn add(&mut self, other: Stats) {
-        self.programs += other.programs;
-        self.runs += other.runs;
-        self.abnormal_exits += other.abnormal_exits;
-        self.reductions += other.reductions;
-        self.ir_modules += other.ir_modules;
-        self.ir_calls += other.ir_calls;
-        self.encoded += other.encoded;
-        self.object_bytes += other.object_bytes;
-        self.skipped.extend(other.skipped);
+    fn counters(&mut self) -> [(&'static str, &mut u64); 9] {
+        [
+            ("programs", &mut self.programs),
+            ("runs", &mut self.runs),
+            ("abnormal_exits", &mut self.abnormal_exits),
+            ("reductions", &mut self.reductions),
+            ("ir_modules", &mut self.ir_modules),
+            ("ir_calls", &mut self.ir_calls),
+            ("native_calls", &mut self.native_calls),
+            ("encoded", &mut self.encoded),
+            ("object_bytes", &mut self.object_bytes),
+        ]
+    }
+
+    fn add(&mut self, mut other: Stats) {
+        for ((_, mine), (_, theirs)) in self.counters().into_iter().zip(other.counters()) {
+            *mine += *theirs;
+        }
         for (construct, count) in other.unsupported {
             *self.unsupported.entry(construct).or_insert(0) += count;
         }
         self.notes.extend(other.notes);
+        self.skipped.extend(other.skipped);
+    }
+
+    fn encode(&mut self) -> String {
+        let counters: Vec<String> = self.counters().into_iter().map(|(name, value)| format!("{name}={value}")).collect();
+        let mut out = format!("stats {}\n", counters.join(" "));
+        for (construct, count) in &self.unsupported {
+            out.push_str(&format!("unsupported {count} {construct}\n"));
+        }
+        for note in &self.notes {
+            out.push_str(&format!("note {note}\n"));
+        }
+        for skipped in &self.skipped {
+            out.push_str(&format!("skipped {skipped}\n"));
+        }
+        out
+    }
+
+    fn decode_line(&mut self, line: &str) {
+        if let Some(rest) = line.strip_prefix("stats ") {
+            for pair in rest.split_whitespace() {
+                let Some((name, value)) = pair.split_once('=') else { continue };
+                let value: u64 = value.parse().unwrap_or(0);
+                for (counter, slot) in self.counters() {
+                    if counter == name {
+                        *slot += value;
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("unsupported ") {
+            if let Some((count, construct)) = rest.split_once(' ') {
+                *self.unsupported.entry(construct.to_string()).or_insert(0) += count.parse::<u64>().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("note ") {
+            self.notes.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("skipped ") {
+            self.skipped.insert(rest.to_string());
+        }
+    }
+
+    fn summary(&self, options: &Options, configs: &[String], failures: usize) -> String {
+        let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
+        let mut out = format!(
+            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {failures} failures\n",
+            options.seeds.0,
+            options.seeds.1,
+            checks.join(","),
+            configs.join(","),
+            self.programs,
+            self.runs,
+            self.abnormal_exits,
+            self.reductions,
+            self.ir_modules,
+            self.ir_calls,
+            self.native_calls,
+            self.encoded,
+            self.object_bytes
+        );
+        for (construct, count) in &self.unsupported {
+            out.push_str(&format!("unsupported {count}x: {construct}\n"));
+        }
+        for note in &self.notes {
+            out.push_str(&format!("{note}\n"));
+        }
+        for skipped in &self.skipped {
+            out.push_str(&format!("skipped {skipped}\n"));
+        }
+        out
     }
 }
 
@@ -61,6 +140,7 @@ struct Options {
     jobs: usize,
     canary: Canary,
     canaries: bool,
+    child: bool,
     emit: Option<PathBuf>,
     keep: bool,
     reduce: bool,
@@ -69,15 +149,17 @@ struct Options {
     forge: Option<PathBuf>,
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
+    nir: Option<(PathBuf, bool)>,
     no_forge: bool,
     forge_strict: bool,
+    passthrough: Vec<String>,
 }
 
 thread_local! {
-    static CURRENT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    static CURRENT: std::cell::Cell<(u64, Check)> = const { std::cell::Cell::new((u64::MAX, Check::RustPrograms)) };
 }
 
-static REPLAY: Mutex<String> = Mutex::new(String::new());
+static CANARY_NAME: Mutex<&'static str> = Mutex::new("none");
 
 fn parse_number(text: &str) -> Result<u64, String> {
     text.parse::<u64>().map_err(|_| format!("not a number: {text}"))
@@ -91,12 +173,14 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             Check::RustPrograms,
             Check::Reducer,
             Check::IrModules,
+            Check::Native,
             Check::Encodings,
             Check::Objects,
         ],
         jobs,
         canary: Canary::None,
         canaries: false,
+        child: false,
         emit: None,
         keep: false,
         reduce: true,
@@ -105,21 +189,31 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         forge: None,
         backend: None,
         llvm_mc: None,
+        nir: None,
         no_forge: false,
         forge_strict: false,
+        passthrough: Vec::new(),
     };
     let mut index = 0;
     while index < arguments.len() {
+        let flag = arguments[index].as_str();
         let value = arguments.get(index + 1).cloned().unwrap_or_default();
         let mut takes_value = true;
-        match arguments[index].as_str() {
+        let mut forwarded = true;
+        match flag {
             "--seed" => {
                 let seed = parse_number(&value)?;
                 options.seeds = (seed, seed + 1);
+                forwarded = false;
             }
             "--seeds" => {
                 let (low, high) = value.split_once("..").ok_or("--seeds takes A..B")?;
                 options.seeds = (parse_number(low)?, parse_number(high)?);
+                forwarded = false;
+            }
+            "--jobs" => {
+                options.jobs = usize::try_from(parse_number(&value)?.max(1)).map_err(|_| "jobs too large")?;
+                forwarded = false;
             }
             "--check" => {
                 options.checks = value
@@ -127,7 +221,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .map(|name| Check::from_name(name).ok_or_else(|| format!("unknown check {name}")))
                     .collect::<Result<Vec<_>, _>>()?;
             }
-            "--jobs" => options.jobs = usize::try_from(parse_number(&value)?.max(1)).map_err(|_| "jobs too large")?,
             "--canary" => options.canary = Canary::from_name(&value).ok_or_else(|| format!("unknown canary {value}"))?,
             "--emit" => options.emit = Some(PathBuf::from(&value)),
             "--reduce-budget" => options.reduce_budget = usize::try_from(parse_number(&value)?).map_err(|_| "budget too large")?,
@@ -135,16 +228,28 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
-            other => {
+            "--nir" => options.nir = Some((PathBuf::from(&value), false)),
+            "--nir-class" => options.nir = Some((PathBuf::from(&value), true)),
+            _ => {
                 takes_value = false;
-                match other {
+                match flag {
                     "--canaries" => options.canaries = true,
+                    "--child" => {
+                        options.child = true;
+                        forwarded = false;
+                    }
                     "--keep" => options.keep = true,
                     "--no-reduce" => options.reduce = false,
                     "--no-forge" => options.no_forge = true,
                     "--forge-strict" => options.forge_strict = true,
-                    _ => return Err(format!("unknown argument {other}")),
+                    other => return Err(format!("unknown argument {other}")),
                 }
+            }
+        }
+        if forwarded {
+            options.passthrough.push(flag.to_string());
+            if takes_value {
+                options.passthrough.push(value);
             }
         }
         index += if takes_value { 2 } else { 1 };
@@ -155,11 +260,11 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn replay(seed: u64, check: Check, canary: Canary) -> String {
-    let canary = if canary == Canary::None {
+fn replay(seed: u64, check: Check, canary: &str) -> String {
+    let canary = if canary == "none" {
         String::new()
     } else {
-        format!(" --canary {}", canary.name())
+        format!(" --canary {canary}")
     };
     format!(
         "cargo run --release -p nanorust-sim -- --seed {seed} --check {}{canary}",
@@ -167,21 +272,205 @@ fn replay(seed: u64, check: Check, canary: Canary) -> String {
     )
 }
 
+fn settings(options: &Options) -> Result<programs::Settings, String> {
+    let mut toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.forge.clone(), options.backend.clone())?;
+    if options.no_forge {
+        toolchain.forge = None;
+    }
+    let tools = machine::Tools::discover(options.llvm_mc.clone(), &toolchain.rustc);
+    Ok(programs::Settings {
+        tools,
+        toolchain,
+        work: std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id())),
+        keep: options.keep,
+        reduce: options.reduce,
+        reduce_budget: options.reduce_budget,
+        forge_strict: options.forge_strict,
+    })
+}
+
 fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Result<Stats, Violation> {
-    CURRENT.with(|current| current.set(seed));
     let mut stats = Stats::default();
     for check in &options.checks {
-        *REPLAY.lock().expect("replay lock") = replay(seed, *check, options.canary);
+        CURRENT.with(|current| current.set((seed, *check)));
         match check {
             Check::RustPrograms => programs::check(seed, settings, &mut stats)?,
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
             Check::IrModules => ir::check::check(seed, &mut stats)?,
+            Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
             Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
             Check::StoreKeys => {}
         }
     }
     Ok(stats)
+}
+
+fn violation_block(violation: Violation, canary: Canary) -> String {
+    let mut out = format!(
+        "violation check={:?} kind={} seed={} canary={}: {}\nreplay: {}\n",
+        violation.check,
+        violation.kind,
+        violation.seed,
+        canary.name(),
+        violation.detail,
+        replay(violation.seed, violation.check, canary.name())
+    );
+    if let Some(reproducer) = violation.reproducer {
+        let path = std::env::temp_dir().join(format!("nanorust-sim-reproducer-{}-{}.txt", violation.check.name(), violation.seed));
+        let _ = std::fs::write(&path, &reproducer);
+        if reproducer.len() <= 16_000 {
+            out.push_str(&format!("reproducer ({}):\n{reproducer}", path.display()));
+            if !reproducer.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&format!("reproducer: {}\n", path.display()));
+        }
+    }
+    out
+}
+
+fn run_inline(options: &Options) -> ExitCode {
+    let settings = match settings(options) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("nanorust-sim: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut total = Stats::default();
+    let mut failures = 0;
+    for seed in options.seeds.0..options.seeds.1 {
+        if options.child {
+            println!("begin {seed}");
+        }
+        match run_seed(seed, options, &settings) {
+            Ok(stats) => total.add(stats),
+            Err(violation) => {
+                failures += 1;
+                print!("{}", violation_block(violation, options.canary));
+                println!("end-violation");
+            }
+        }
+    }
+    if !options.keep {
+        let _ = std::fs::remove_dir_all(&settings.work);
+    }
+    if options.child {
+        print!("{}", total.encode());
+    } else {
+        let configs: Vec<String> = settings.toolchain.configs().iter().map(|config| config.name()).collect();
+        print!("{}", total.summary(options, &configs, failures));
+    }
+    if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+struct Collected {
+    stats: Stats,
+    violations: BTreeMap<u64, String>,
+}
+
+fn absorb(stdout: &str, collected: &mut Collected) -> Option<u64> {
+    let mut last_begun = None;
+    let mut block: Option<(u64, String)> = None;
+    for line in stdout.lines() {
+        if let Some((seed, text)) = &mut block {
+            if line == "end-violation" {
+                collected.violations.insert(*seed, std::mem::take(text));
+                block = None;
+            } else {
+                text.push_str(line);
+                text.push('\n');
+            }
+            continue;
+        }
+        if let Some(seed) = line.strip_prefix("begin ") {
+            last_begun = seed.parse::<u64>().ok();
+        } else if line.starts_with("violation ") {
+            block = Some((last_begun.unwrap_or(u64::MAX), format!("{line}\n")));
+        } else {
+            collected.stats.decode_line(line);
+        }
+    }
+    if let Some((seed, text)) = block {
+        collected.violations.insert(seed, text);
+    }
+    last_begun
+}
+
+fn orchestrate(options: &Options) -> ExitCode {
+    let executable = std::env::current_exe().expect("current executable");
+    let configs = match settings(options) {
+        Ok(settings) => settings.toolchain.configs().iter().map(|config| config.name()).collect::<Vec<_>>(),
+        Err(error) => {
+            eprintln!("nanorust-sim: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let count = options.seeds.1 - options.seeds.0;
+    let jobs = options.jobs as u64;
+    let chunk = (count / (jobs * 4)).clamp(1, CHUNK_SEEDS_MAX);
+    let mut ranges = VecDeque::new();
+    let mut low = options.seeds.0;
+    while low < options.seeds.1 {
+        let high = (low + chunk).min(options.seeds.1);
+        ranges.push_back((low, high));
+        low = high;
+    }
+    let queue = Mutex::new(ranges);
+    let collected = Mutex::new(Collected {
+        stats: Stats::default(),
+        violations: BTreeMap::new(),
+    });
+    std::thread::scope(|scope| {
+        for _ in 0..options.jobs {
+            scope.spawn(|| {
+                loop {
+                    let Some((low, high)) = queue.lock().expect("queue lock").pop_front() else { return };
+                    let mut command = Command::new(&executable);
+                    command.args(&options.passthrough).args(["--child", "--jobs", "1", "--seeds", &format!("{low}..{high}")]);
+                    command.stderr(Stdio::null());
+                    let timeout = Duration::from_secs(SEED_TIMEOUT_SECONDS * (high - low));
+                    let outcome = toolchain::run_command(&mut command, timeout);
+                    let mut collected = collected.lock().expect("collected lock");
+                    let outcome = match outcome {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            collected.violations.insert(low, format!("violation check=Harness kind=Spawn seed={low}: {error}\n"));
+                            continue;
+                        }
+                    };
+                    let last_begun = absorb(&outcome.stdout, &mut collected);
+                    if outcome.status == "exit 0" || outcome.status == "exit 1" && outcome.stdout.lines().any(|line| line.starts_with("stats ")) {
+                        continue;
+                    }
+                    let failed = last_begun.unwrap_or(low);
+                    collected.violations.entry(failed).or_insert_with(|| {
+                        format!(
+                            "violation check=Harness kind=ChildDied seed={failed} canary={}: child ended with {}\nreplay: cargo run --release -p nanorust-sim -- --seed {failed} {}\n",
+                            options.canary.name(),
+                            outcome.status,
+                            options.passthrough.join(" ")
+                        )
+                    });
+                    if failed + 1 < high {
+                        queue.lock().expect("queue lock").push_back((failed + 1, high));
+                    }
+                }
+            });
+        }
+    });
+    let collected = collected.into_inner().expect("collected");
+    for block in collected.violations.values() {
+        print!("{block}");
+    }
+    print!("{}", collected.stats.summary(options, &configs, collected.violations.len()));
+    if collected.violations.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn emit(options: &Options, dir: &PathBuf) -> ExitCode {
@@ -191,118 +480,21 @@ fn emit(options: &Options, dir: &PathBuf) -> ExitCode {
     }
     for seed in options.seeds.0..options.seeds.1 {
         let program = rust::stmt::generate(seed);
-        let path = dir.join(format!("seed-{seed}.rs"));
         let header = format!("// overflow-checks={}\n", if program.overflow_checks { "on" } else { "off" });
-        if let Err(error) = std::fs::write(&path, header + &program.source()) {
-            eprintln!("nanorust-sim: {}: {error}", path.display());
-            return ExitCode::FAILURE;
+        let module = ir::generate::generate(seed).module;
+        let writes = [
+            (dir.join(format!("seed-{seed}.rs")), header + &program.source()),
+            (dir.join(format!("seed-{seed}.nir")), nanorust_ir::print_module(&module)),
+        ];
+        for (path, text) in writes {
+            if let Err(error) = std::fs::write(&path, text) {
+                eprintln!("nanorust-sim: {}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
         }
     }
     println!("emitted seeds {}..{} to {}", options.seeds.0, options.seeds.1, dir.display());
     ExitCode::SUCCESS
-}
-
-fn run_seeds(options: &Options) -> ExitCode {
-    let forge = if options.no_forge {
-        Some(PathBuf::from("/nonexistent"))
-    } else {
-        options.forge.clone()
-    };
-    let mut toolchain = match toolchain::Toolchain::discover(options.rustc.clone(), forge, options.backend.clone()) {
-        Ok(toolchain) => toolchain,
-        Err(error) => {
-            eprintln!("nanorust-sim: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if options.no_forge {
-        toolchain.forge = None;
-    }
-    let work = std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
-    let tools = machine::Tools::discover(options.llvm_mc.clone(), &toolchain.rustc);
-    let settings = programs::Settings {
-        tools,
-        toolchain,
-        work: work.clone(),
-        keep: options.keep,
-        reduce: options.reduce,
-        reduce_budget: options.reduce_budget,
-        forge_strict: options.forge_strict,
-    };
-    let next = AtomicU64::new(options.seeds.0);
-    let results: Mutex<BTreeMap<u64, Result<Stats, Violation>>> = Mutex::new(BTreeMap::new());
-    std::thread::scope(|scope| {
-        for _ in 0..options.jobs {
-            scope.spawn(|| {
-                loop {
-                    let seed = next.fetch_add(1, Ordering::SeqCst);
-                    if seed >= options.seeds.1 {
-                        return;
-                    }
-                    let result = run_seed(seed, options, &settings);
-                    results.lock().expect("results lock").insert(seed, result);
-                }
-            });
-        }
-    });
-    if !options.keep {
-        let _ = std::fs::remove_dir_all(&work);
-    }
-    let results = results.into_inner().expect("results");
-    let mut total = Stats::default();
-    let mut failures = 0;
-    for (seed, result) in results {
-        match result {
-            Ok(stats) => total.add(stats),
-            Err(violation) => {
-                failures += 1;
-                println!(
-                    "violation check={:?} kind={} seed={seed} canary={}: {}",
-                    violation.check,
-                    violation.kind,
-                    options.canary.name(),
-                    violation.detail
-                );
-                println!("replay: {}", replay(seed, violation.check, options.canary));
-                if let Some(reproducer) = violation.reproducer {
-                    let path = std::env::temp_dir().join(format!("nanorust-sim-reproducer-{seed}.rs"));
-                    let _ = std::fs::write(&path, &reproducer);
-                    if reproducer.len() <= 16_000 {
-                        println!("reproducer ({}):\n{reproducer}", path.display());
-                    } else {
-                        println!("reproducer: {}", path.display());
-                    }
-                }
-            }
-        }
-    }
-    let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
-    let configs: Vec<String> = settings.toolchain.configs().iter().map(|config| config.name()).collect();
-    println!(
-        "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} encoded instructions, {} object bytes, {failures} failures",
-        options.seeds.0,
-        options.seeds.1,
-        checks.join(","),
-        configs.join(","),
-        total.programs,
-        total.runs,
-        total.abnormal_exits,
-        total.reductions,
-        total.ir_modules,
-        total.ir_calls,
-        total.encoded,
-        total.object_bytes
-    );
-    for skipped in &total.skipped {
-        println!("skipped {skipped}");
-    }
-    for (construct, count) in &total.unsupported {
-        println!("unsupported {count}x: {construct}");
-    }
-    for note in &total.notes {
-        println!("{note}");
-    }
-    if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 fn run_canaries() -> ExitCode {
@@ -323,6 +515,8 @@ fn run_canaries() -> ExitCode {
                     canary.check().name(),
                     "--no-reduce",
                     "--no-forge",
+                    "--jobs",
+                    "1",
                 ])
                 .args(["--seeds", &format!("0..{seeds}")])
                 .stdout(Stdio::piped())
@@ -353,11 +547,21 @@ fn run_canaries() -> ExitCode {
 fn main() -> ExitCode {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let seed = CURRENT.with(|current| current.get());
-        println!("violation check=Panic seed={seed}: {info}");
-        if let Ok(replay) = REPLAY.lock() {
-            println!("replay: {replay}");
-        }
+        let (seed, check) = CURRENT.with(|current| current.get());
+        let canary = CANARY_NAME.lock().map(|name| *name).unwrap_or("none");
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_default();
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        println!("violation check={check:?} kind=Panic seed={seed} canary={canary}: panicked at {location}: {payload}");
+        println!("replay: {}", replay(seed, check, canary));
+        println!("end-violation");
         default_hook(info);
     }));
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -366,7 +570,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,native,encodings,objects] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE]"
             );
             return ExitCode::FAILURE;
         }
@@ -375,8 +579,19 @@ fn main() -> ExitCode {
         return run_canaries();
     }
     arm(options.canary);
+    *CANARY_NAME.lock().expect("canary name") = options.canary.name();
     if let Some(dir) = &options.emit {
         return emit(&options, dir);
     }
-    run_seeds(&options)
+    if let Some((path, machine)) = &options.nir {
+        CURRENT.with(|current| current.set((u64::MAX, Check::Native)));
+        let work = std::env::temp_dir().join(format!("nanorust-sim-{}", std::process::id()));
+        let passed = ir::check::run_nir_file(path, &work, *machine);
+        let _ = std::fs::remove_dir_all(&work);
+        return if passed || *machine { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    if options.child || options.jobs == 1 || options.seeds.1 - options.seeds.0 == 1 {
+        return run_inline(&options);
+    }
+    orchestrate(&options)
 }

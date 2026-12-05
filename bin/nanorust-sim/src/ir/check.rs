@@ -1,4 +1,5 @@
 use super::generate::{arguments, generate};
+use super::native;
 use crate::{Stats, Violation};
 use nanorust_interp::{BasicHost, Interp, Trap};
 use nanorust_ir::{Module, Type, parse_module, print_module, verify_module};
@@ -8,8 +9,9 @@ pub const FUEL: u64 = 2_000_000;
 pub const CALLS_PER_EXPORT: u64 = 3;
 
 fn violation(kind: &str, seed: u64, detail: String, module: &Module) -> Violation {
+    let native = kind.starts_with("Native") || kind.starts_with("Backend");
     Violation {
-        check: Check::IrModules,
+        check: if native { Check::Native } else { Check::IrModules },
         kind: kind.to_string(),
         seed,
         detail,
@@ -146,4 +148,193 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     stats.ir_modules += 1;
     stats.ir_calls += first.len() as u64;
     Ok(())
+}
+
+pub enum NativeOutcome {
+    Ran(usize),
+    Invalid(String),
+    InterpTrap(String),
+    Unsupported(String),
+    BackendFailed(String),
+    Harness(String),
+    Crash(String),
+    Mismatch(String),
+}
+
+impl NativeOutcome {
+    pub fn class(&self) -> String {
+        match self {
+            NativeOutcome::Ran(_) => "ok".to_string(),
+            NativeOutcome::Invalid(_) => "invalid".to_string(),
+            NativeOutcome::InterpTrap(_) => "trap".to_string(),
+            NativeOutcome::Unsupported(_) => "unsupported".to_string(),
+            NativeOutcome::BackendFailed(_) => "backend-failed".to_string(),
+            NativeOutcome::Harness(_) => "harness".to_string(),
+            NativeOutcome::Crash(_) => "crash".to_string(),
+            NativeOutcome::Mismatch(_) => "mismatch".to_string(),
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match self {
+            NativeOutcome::Ran(calls) => format!("{calls} calls agree"),
+            NativeOutcome::Invalid(detail)
+            | NativeOutcome::InterpTrap(detail)
+            | NativeOutcome::Unsupported(detail)
+            | NativeOutcome::BackendFailed(detail)
+            | NativeOutcome::Harness(detail)
+            | NativeOutcome::Crash(detail)
+            | NativeOutcome::Mismatch(detail) => detail.clone(),
+        }
+    }
+}
+
+pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std::path::Path) -> NativeOutcome {
+    if let Err(error) = verify_module(module) {
+        return NativeOutcome::Invalid(format!("{error:?}"));
+    }
+    let expected = interpret(module, calls);
+    if let Some(trapped) = expected.iter().find(|call| call.result.is_err()) {
+        return NativeOutcome::InterpTrap(format!("{}({:x?}) trapped: {:?}", trapped.name, trapped.args, trapped.result));
+    }
+    let object = match native::compile_x86_64(module) {
+        Ok(object) => object,
+        Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
+        Err(native::NativeError::Failed(detail)) => return NativeOutcome::BackendFailed(detail),
+    };
+    let result = native::run_x86_64(dir, module, &object, calls);
+    let _ = std::fs::remove_dir_all(dir);
+    let (outcome, values) = match result {
+        Ok(ran) => ran,
+        Err(native::NativeError::Unsupported(what)) | Err(native::NativeError::Failed(what)) => return NativeOutcome::Harness(what),
+    };
+    for (index, call) in expected.iter().enumerate() {
+        let func = module.func_by_name(&call.name).expect("export");
+        let ty = module.func(func).sig.return_types()[0];
+        let want = call.result.as_ref().expect("no trap")[0];
+        let Some(got) = values.get(index) else {
+            return NativeOutcome::Crash(format!(
+                "{}({:x?}) produced no result: {} {}",
+                call.name,
+                call.args,
+                outcome.status,
+                outcome.stderr.lines().next().unwrap_or("")
+            ));
+        };
+        let got = canonical_result(ty, *got);
+        if got != want {
+            return NativeOutcome::Mismatch(format!(
+                "{}({:x?}) -> {ty}: interp {want:#x}, x86-64 {got:#x}",
+                call.name, call.args
+            ));
+        }
+    }
+    NativeOutcome::Ran(expected.len())
+}
+
+pub fn nir_text(module: &Module, calls: &[(String, Vec<u128>)], seed: u64) -> String {
+    let mut out = format!("; nanorust-sim native reproducer from seed {seed}: cargo run --release -p nanorust-sim -- --nir FILE\n");
+    for (name, args) in calls {
+        let args: Vec<String> = args.iter().map(|arg| format!("{arg:#x}")).collect();
+        out.push_str(&format!("; call {name} {}\n", args.join(" ")));
+    }
+    out.push_str(&print_module(module));
+    out
+}
+
+pub type Calls = Vec<(String, Vec<u128>)>;
+
+pub fn parse_nir(text: &str) -> Result<(Module, Calls), String> {
+    let mut calls = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("; call ") else { continue };
+        let mut words = rest.split_whitespace();
+        let name = words.next().ok_or("call without a name")?.to_string();
+        let args = words
+            .map(|word| u128::from_str_radix(word.trim_start_matches("0x"), 16).map_err(|_| format!("bad argument {word}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        calls.push((name, args));
+    }
+    let module = parse_module(text).map_err(|error| format!("parse: {error:?}"))?;
+    for (name, args) in &calls {
+        let func = module.func_by_name(name).ok_or_else(|| format!("no function {name}"))?;
+        if module.func(func).sig.params.len() != args.len() {
+            return Err(format!("{name} takes {} arguments", module.func(func).sig.params.len()));
+        }
+    }
+    Ok((module, calls))
+}
+
+pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let generated = generate(seed);
+    let module = &generated.module;
+    let calls = calls_for(seed, module, &generated.exports);
+    let text = nir_text(module, &calls, seed);
+    let (class, detail) = super::reduce::classify(&text, &settings.work, &format!("seed-{seed}"));
+    let kind = match class.split_whitespace().next().unwrap_or("") {
+        "ok" => {
+            stats.native_calls += detail
+                .split_whitespace()
+                .next()
+                .and_then(|count| count.parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok(());
+        }
+        "unsupported" => {
+            *stats.unsupported.entry(format!("x86_64: {detail}")).or_insert(0) += 1;
+            return Ok(());
+        }
+        "mismatch" => "NativeMismatch",
+        "crash" => "NativeCrash",
+        "panic" => "NativePanic",
+        "backend-failed" => "BackendFailed",
+        "trap" => "InterpTrap",
+        "invalid" => "NativeInvalidModule",
+        "harness" => "NativeHarness",
+        _ => "NativeDied",
+    };
+    let mut found = violation(kind, seed, format!("{class}: {detail}"), module);
+    let reducible = matches!(
+        kind,
+        "NativeMismatch" | "NativeCrash" | "NativePanic" | "BackendFailed" | "NativeDied"
+    );
+    found.reproducer = Some(if settings.reduce && reducible {
+        let (reduced, tests) = super::reduce::reduce_nir(&text, &settings.work.join(format!("reduce-{seed}")), settings.reduce_budget * 4);
+        found.detail.push_str(&format!(
+            " (reduced from {} to {} lines in {tests} tests)",
+            text.lines().count(),
+            reduced.lines().count()
+        ));
+        reduced
+    } else {
+        text
+    });
+    Err(found)
+}
+
+pub fn run_nir_file(path: &std::path::Path, work: &std::path::Path, machine: bool) -> bool {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            println!("class harness");
+            println!("detail {}: {error}", path.display());
+            return false;
+        }
+    };
+    let (module, calls) = match parse_nir(&text) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            println!("class invalid");
+            println!("detail {error}");
+            return false;
+        }
+    };
+    let outcome = native_outcome(&module, &calls, &work.join("nir"));
+    if machine {
+        println!("class {}", outcome.class());
+        println!("detail {}", outcome.detail().replace('\n', " "));
+    } else {
+        println!("{}: {}", outcome.class(), outcome.detail());
+    }
+    matches!(outcome, NativeOutcome::Ran(_))
 }
