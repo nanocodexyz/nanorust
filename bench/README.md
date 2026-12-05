@@ -11,7 +11,7 @@ target/release/nanorust-bench test                             # cargo test with
 target/release/nanorust-bench census --markdown                # MIR feature census of every crate the corpus compiles
 ```
 
-Flags: `--repos a,b`, `--compilers llvm,forge,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,worktree`, `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--forge PATH`, `--forge-home DIR`, `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so`, which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`.
+Flags: `--repos a,b`, `--compilers llvm,forge,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,worktree`, `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--forge PATH`, `--forge-home DIR`, `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so`, which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`, `--jobs N` (cargo, Forge and test-harness parallelism, for shared machines).
 
 A compiler that is not installed is skipped with a `skip compiler=` line. Forge installs with `curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh`. libkrun needs `rustup target add --toolchain nightly-2026-11-13 x86_64-unknown-linux-musl` and libclang, nanofactory needs clang; a repository whose `needs` are missing is skipped with what is missing.
 

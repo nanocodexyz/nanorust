@@ -103,6 +103,7 @@ pub struct Tools {
     pub forge: Option<PathBuf>,
     pub forge_home: PathBuf,
     pub nanorust: Option<Nanorust>,
+    pub jobs: Option<u64>,
 }
 
 fn home() -> Fallible<PathBuf> {
@@ -146,7 +147,13 @@ fn version(program: &Path, args: &[&str]) -> String {
 }
 
 impl Tools {
-    pub fn discover(toolchain: String, forge: Option<PathBuf>, forge_home: Option<PathBuf>, nanorust: Option<PathBuf>) -> Fallible<Tools> {
+    pub fn discover(
+        toolchain: String,
+        forge: Option<PathBuf>,
+        forge_home: Option<PathBuf>,
+        nanorust: Option<PathBuf>,
+        jobs: Option<u64>,
+    ) -> Fallible<Tools> {
         let forge_home = match forge_home {
             Some(dir) => dir,
             None => match std::env::var_os("FORGE_HOME") {
@@ -182,6 +189,7 @@ impl Tools {
             forge,
             forge_home,
             nanorust,
+            jobs,
         })
     }
 
@@ -222,8 +230,9 @@ impl Tools {
             None => lines.push("tool name=nanorust path=none".to_string()),
         }
         lines.push(format!(
-            "machine cpus={} os={} arch={}",
+            "machine cpus={} jobs={} os={} arch={}",
             cpus(),
+            self.jobs.map(|jobs| jobs.to_string()).unwrap_or_else(|| "default".to_string()),
             std::env::consts::OS,
             std::env::consts::ARCH
         ));
@@ -271,6 +280,12 @@ pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
         .env("CARGO_TARGET_DIR", dirs.target)
         .env("CARGO_TERM_COLOR", "never")
         .env("XDG_CACHE_HOME", dirs.cache);
+    if let Some(jobs) = tools.jobs {
+        command
+            .env("CARGO_BUILD_JOBS", jobs.to_string())
+            .env("FORGE_JOBS", jobs.to_string())
+            .env("RUST_TEST_THREADS", jobs.to_string());
+    }
 }
 
 pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, dirs: &Dirs, args: &[String]) -> Command {
