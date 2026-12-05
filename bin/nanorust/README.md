@@ -57,7 +57,22 @@ toolchain and the variables cargo gives build scripts, plus a manifest of what c
 `rerun-if-changed` paths (files, trees, or missing), the whole package when the script declares none, and the
 `rerun-if-env-changed` variables. OUT_DIR is stored file by file; UTF-8 files, stdout and stderr are relocated
 between checkouts, binary files that hold a root pin the run. A miss runs the real script at its own path,
-so `current_exe()` is what cargo gives it. `NANORUST_SCRIPTS=0` turns this off.
+so `current_exe()` is what cargo gives it.
+
+Every stored output also has an identity: the hash of its compilation's pre-key and manifest computed with
+each input's identity in place of its digest, without pins. Compilations of the same sources against
+dependencies that differ only by the checkout's path share identities, so a build script that links a pinned
+crate still reuses its run in a new checkout. Compiled crates are still keyed by bytes (a crate built against
+another checkout's pinned dependency would record that dependency's SVH). `NANORUST_SCRIPTS=0` turns this off.
+
+## Verify
+
+    nanorust verify [--timeout S] test|run [cargo args] [-- program args]
+
+builds and runs the command twice, every crate with LLVM and then with nanorust (fallbacks allowed), in
+`target/nanorust-verify/{llvm,nanorust}`, and compares exit status and timeouts; for `test` every libtest result by
+name, otherwise stdout exactly and stderr without cargo's status lines, with measured durations and panic
+thread ids masked. One AGREE/DISAGREE line names the crates nanorust compiled and the fallbacks.
 
 ## Commands
 
