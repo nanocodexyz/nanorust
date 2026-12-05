@@ -29,6 +29,7 @@ pub struct Frame {
     pub slot_base: u32,
     pub slot_offsets: Vec<u32>,
     pub body_bytes: u32,
+    pub realign_bytes: u32,
 }
 
 impl Frame {
@@ -48,11 +49,12 @@ impl Frame {
         if spill_end > u64::from(SPILL_AREA_MAX_BYTES) {
             return None;
         }
-        let slot_base = spill_end.next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        let max_align = slots.iter().map(|&(_, align)| align).max().unwrap_or(1).max(STACK_ALIGN_BYTES);
+        let slot_base = spill_end.next_multiple_of(u64::from(max_align));
         let mut cursor = 0u64;
         let mut slot_offsets = Vec::with_capacity(slots.len());
         for &(size, align) in slots {
-            assert!(align.is_power_of_two() && align <= STACK_ALIGN_BYTES);
+            assert!(align.is_power_of_two() && align <= max_align);
             cursor = cursor.next_multiple_of(u64::from(align.max(1)));
             slot_offsets.push(cursor as u32);
             cursor += u64::from(size);
@@ -61,6 +63,7 @@ impl Frame {
         if body > u64::from(FRAME_BYTES_MAX) {
             return None;
         }
+        let realign_bytes = if max_align > STACK_ALIGN_BYTES { max_align } else { 0 };
         Some(Frame {
             int_pairs,
             float_pairs,
@@ -68,6 +71,7 @@ impl Frame {
             slot_base: slot_base as u32,
             slot_offsets,
             body_bytes: body as u32,
+            realign_bytes,
         })
     }
 
@@ -284,6 +288,26 @@ impl Emitter<'_> {
         }
         if self.frame.body_bytes > 0 {
             self.add_sp(Hw::SP, Hw::SP, u64::from(self.frame.body_bytes), true)?;
+        }
+        if self.frame.realign_bytes > 0 {
+            let scratch = Hw::x(EMIT_SCRATCH);
+            self.put(Inst::AddImm {
+                op: AddOp::Add,
+                flags: false,
+                size: Size::X,
+                rd: scratch,
+                rn: Hw::SP,
+                imm12: 0,
+                shift12: false,
+            })?;
+            let mask = !(u64::from(self.frame.realign_bytes) - 1);
+            self.put(Inst::LogicalImm {
+                op: crate::inst::LogicImmOp::And,
+                size: Size::X,
+                rd: Hw::SP,
+                rn: scratch,
+                imm: mask,
+            })?;
         }
         Ok(())
     }
