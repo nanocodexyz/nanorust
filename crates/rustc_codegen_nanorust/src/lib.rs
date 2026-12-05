@@ -46,7 +46,8 @@ pub struct NanorustBackend;
 
 pub fn target_of(llvm_target: &str) -> Option<nanorust_backend::Target> {
     match llvm_target {
-        "x86_64-unknown-linux-gnu" => Some(nanorust_backend::Target::X86_64Linux),
+        "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => Some(nanorust_backend::Target::X86_64Linux),
+        "aarch64-unknown-linux-musl" => Some(nanorust_backend::Target::Aarch64Linux),
         "aarch64-unknown-linux-gnu" => Some(nanorust_backend::Target::Aarch64Linux),
         "arm64-apple-macosx" | "aarch64-apple-darwin" => Some(nanorust_backend::Target::Aarch64Darwin),
         other if other.starts_with("arm64-apple-macosx") => Some(nanorust_backend::Target::Aarch64Darwin),
