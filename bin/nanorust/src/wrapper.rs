@@ -109,7 +109,39 @@ fn emit(stdout: &[u8], stderr: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 
-fn compile(rustc: &str, args: &[String], extra: &[String], choice: &Choice, backend: Option<&Path>, crate_name: &str) -> Compiled {
+fn compile(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    choice: &Choice,
+    backend: Option<&Path>,
+    crate_name: &str,
+    remembered: Option<&str>,
+) -> Compiled {
+    if *choice == Choice::Nanorust
+        && let Some(reason) = remembered
+    {
+        eprintln!("{}", policy::warning_line(crate_name, reason));
+        return match run_streaming(rustc, args, extra) {
+            Ok((code, stdout, stderr)) => Compiled {
+                code,
+                stdout,
+                stderr,
+                backend: Backend::Llvm,
+                fallback: Some(reason.to_string()),
+            },
+            Err(error) => {
+                eprintln!("nanorust: cannot run {rustc}: {error}");
+                Compiled {
+                    code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    backend: Backend::Llvm,
+                    fallback: Some(reason.to_string()),
+                }
+            }
+        };
+    }
     if *choice == Choice::Nanorust {
         let backend = backend.expect("nanorust choice has a backend");
         let mut with_backend = extra.to_vec();
@@ -187,6 +219,7 @@ fn compile(rustc: &str, args: &[String], extra: &[String], choice: &Choice, back
 }
 
 struct Prepared {
+    args: Vec<String>,
     roots: Roots,
     cwd: String,
     pre_key: Digest,
@@ -393,6 +426,7 @@ fn prepare(
         linker: &linker,
     });
     Ok(Prepared {
+        args,
         roots,
         cwd: cwd.to_string(),
         pre_key,
@@ -652,6 +686,36 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         }
     }
     let store_ref = store.as_ref();
+    let fallback_memo = match (&choice, store_ref, backend) {
+        (Choice::Nanorust, Some(store), Some(path)) => store.file_digest(path).ok().map(|digest| {
+            let args = match &prepared {
+                Ok(prepared) => prepared.args.clone(),
+                Err(_) => key::key_args(&invocation.args),
+            };
+            store.layout.fallback(&key::fallback_key(&digest, &invocation.crate_name, &args))
+        }),
+        _ => None,
+    };
+    let remembered = fallback_memo
+        .as_ref()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| text.trim().to_string())
+        .filter(|reason| !reason.is_empty());
+    let remember = |compiled: &Compiled| {
+        if remembered.is_none()
+            && let (Some(path), Some(reason)) = (&fallback_memo, &compiled.fallback)
+        {
+            let _ = write_atomic(
+                path,
+                format!(
+                    "{reason}
+"
+                )
+                .as_bytes(),
+                0o644,
+            );
+        }
+    };
     match (&prepared, store_ref) {
         (Ok(prepared), Some(store)) => {
             if let Some((action_key, action)) = lookup(store, prepared) {
@@ -683,7 +747,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
-            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name);
+            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name, remembered.as_deref());
+            remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             let fallback = compiled
                 .fallback
@@ -717,7 +782,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             0
         }
         (Err(reason), _) => {
-            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name);
+            let compiled = compile(rustc, args, &extra, &choice, backend, &invocation.crate_name, remembered.as_deref());
+            remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             let event = if compiled.code == 0 { "uncacheable" } else { "failed" };
             let fallback = compiled

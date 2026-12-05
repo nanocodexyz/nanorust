@@ -169,6 +169,17 @@ pub fn action_key(pre: &Digest, manifest: &Digest) -> Digest {
     hasher.finish()
 }
 
+pub fn fallback_key(backend: &Digest, crate_name: &str, args: &[String]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.field("schema", SCHEMA.as_bytes());
+    hasher.field("backend", &backend.0);
+    hasher.field("crate", crate_name.as_bytes());
+    for arg in args {
+        hasher.field("arg", arg.as_bytes());
+    }
+    hasher.finish()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Llvm,

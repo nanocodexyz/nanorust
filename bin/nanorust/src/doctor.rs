@@ -23,7 +23,7 @@ impl Report {
             Verdict::Warn => "warn",
             Verdict::Fail => "FAIL",
         };
-        println!("{word:<4}  {check:<12} {detail}");
+        println!("{word:<4}  {check:<14} {detail}");
         self.worst = self.worst.max(verdict);
     }
 }

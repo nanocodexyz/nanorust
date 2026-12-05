@@ -50,6 +50,14 @@ impl Layout {
         self.manifest_dir(pre_key).join(manifest.hex())
     }
 
+    pub fn fallbacks(&self) -> PathBuf {
+        self.root.join("fallbacks")
+    }
+
+    pub fn fallback(&self, key: &Digest) -> PathBuf {
+        fanned(self.fallbacks(), key)
+    }
+
     pub fn stats(&self) -> PathBuf {
         self.root.join("stat")
     }
