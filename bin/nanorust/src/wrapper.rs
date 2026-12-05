@@ -407,7 +407,7 @@ fn prepare(
     })
 }
 
-fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action)> {
+fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
         if manifest.digest() != manifest_digest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &Machine { store }) {
@@ -415,7 +415,7 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action)> {
         }
         let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
         if let Ok(Some(action)) = store.read_action(&action_key) {
-            return Some((action_key, action));
+            return Some((action_key, action, key::program_identity(&prepared.pre_key, &manifest)));
         }
     }
     None
@@ -470,7 +470,13 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
     Ok((expand(&action.stdout)?, expand(&action.stderr)?))
 }
 
-fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<String, String> {
+fn record(
+    store: &Store,
+    invocation: &Invocation,
+    prepared: &Prepared,
+    compiled: &Compiled,
+    started: SystemTime,
+) -> Result<(String, Digest), String> {
     let clock = Instant::now();
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     let mut held = [false; 4];
@@ -532,15 +538,15 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
     if !pins.is_empty() {
         detail.push_str(&format!(" pinned={}", pins.join(",")));
     }
-    Ok(detail)
+    Ok((detail, key::program_identity(&prepared.pre_key, &manifest)))
 }
 
-fn launch_through_store(invocation: &Invocation, prepared: &Prepared) {
+fn launch_through_store(invocation: &Invocation, prepared: &Prepared, program: &Digest) {
     if !invocation.is_build_script() || !invocation.links() || std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0") {
         return;
     }
     let script = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir)).join(invocation.stem());
-    if let Err(error) = crate::buildscript::install_launcher(&script) {
+    if let Err(error) = crate::buildscript::install_launcher(&script, program) {
         eprintln!("nanorust: warning: cannot wrap build script {}: {error}", script.display());
     }
 }
@@ -656,14 +662,14 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     };
     match (&prepared, store_ref) {
         (Ok(prepared), Some(store)) => {
-            if let Some((action_key, action)) = lookup(store, prepared) {
+            if let Some((action_key, action, program)) = lookup(store, prepared) {
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
                         if let Some(reason) = &action.fallback {
                             eprintln!("{}", policy::warning_line(&invocation.crate_name, reason));
                         }
-                        launch_through_store(&invocation, prepared);
+                        launch_through_store(&invocation, prepared, &program);
                         emit(&stdout, &stderr);
                         let detail = action
                             .fallback
@@ -699,9 +705,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 return compiled.code;
             }
             let recorded = record(store, &invocation, prepared, &compiled, started);
-            launch_through_store(&invocation, prepared);
+            if let Ok((_, program)) = &recorded {
+                launch_through_store(&invocation, prepared, program);
+            }
             match recorded {
-                Ok(detail) => log_event(
+                Ok((detail, _)) => log_event(
                     &config,
                     Some(store),
                     "miss",

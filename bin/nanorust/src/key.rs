@@ -469,12 +469,26 @@ impl ScriptRun {
     }
 }
 
-pub fn script_key(toolchain: &str, executable: &Digest, env: &[(String, String)]) -> Digest {
+pub fn program_identity(pre_key: &Digest, manifest: &Manifest) -> Digest {
+    let unpinned = Manifest {
+        files: manifest.files.clone(),
+        env: manifest.env.clone(),
+        pins: Vec::new(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.field("schema", SCHEMA.as_bytes());
+    hasher.field("kind", b"program");
+    hasher.field("pre-key", &pre_key.0);
+    hasher.field("manifest", &unpinned.digest().0);
+    hasher.finish()
+}
+
+pub fn script_key(toolchain: &str, program: &Digest, env: &[(String, String)]) -> Digest {
     let mut hasher = Sha256::new();
     hasher.field("schema", SCHEMA.as_bytes());
     hasher.field("kind", b"build-script-run");
     hasher.field("toolchain", toolchain.as_bytes());
-    hasher.field("executable", &executable.0);
+    hasher.field("program", &program.0);
     assert!(env.windows(2).all(|pair| pair[0].0 < pair[1].0));
     for (name, value) in env {
         hasher.field("env-name", name.as_bytes());

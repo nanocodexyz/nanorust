@@ -20,7 +20,7 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-pub fn install_launcher(script: &Path) -> std::io::Result<()> {
+pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut real = script.as_os_str().to_owned();
     real.push(REAL_SUFFIX);
@@ -30,7 +30,7 @@ pub fn install_launcher(script: &Path) -> std::io::Result<()> {
         return fs::rename(&real, script);
     };
     let text = format!(
-        "#!/bin/sh\n[ -x {exe} ] && exec {exe} __run-build-script {real} \"$@\"\nexec {real} \"$@\"\n",
+        "#!/bin/sh\n[ -x {exe} ] && exec {exe} __run-build-script {real} {program} \"$@\"\nexec {real} \"$@\"\n",
         exe = quote(exe),
         real = quote(real_text)
     );
@@ -99,7 +99,7 @@ struct Context {
     pre_key: Digest,
 }
 
-fn prepare(config: &Config, real: &str) -> Result<Context, String> {
+fn prepare(config: &Config, program: &Digest) -> Result<Context, String> {
     let root = config.store.as_ref().ok_or("store disabled")?;
     let store = Store::open(root).map_err(|error| error.to_string())?;
     let package = std::env::current_dir()
@@ -130,9 +130,9 @@ fn prepare(config: &Config, real: &str) -> Result<Context, String> {
         }
     }
     let roots = Roots::new(&unique).map_err(|error| error.to_string())?;
-    let executable = store.file_digest(Path::new(real)).map_err(|error| error.to_string())?;
+
     let env = derive::script_env(&roots, &Machine { store: &store });
-    let pre_key = key::script_key(&toolchain.version, &executable, &env);
+    let pre_key = key::script_key(&toolchain.version, program, &env);
     Ok(Context {
         store,
         roots,
@@ -370,14 +370,18 @@ fn log(config: &Config, context: Option<&Context>, event: &str, ms: u128, detail
     }
 }
 
-pub fn run(real: &str, args: &[String]) -> i32 {
+pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
     let config = Config::from_env();
+    let Some(program) = Digest::from_hex(program) else {
+        eprintln!("nanorust: build script launcher names no program digest");
+        return exec_real(real, args);
+    };
     if std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0") {
         return exec_real(real, args);
     }
     let clock = Instant::now();
     let started = SystemTime::now();
-    let context = match prepare(&config, real) {
+    let context = match prepare(&config, &program) {
         Ok(context) => context,
         Err(reason) => {
             log(&config, None, "uncacheable", 0, &reason);
