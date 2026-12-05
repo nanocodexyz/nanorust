@@ -894,7 +894,13 @@ impl<'m, H: Host> Interp<'m, H> {
                                 }
                                 flow = Some(self.take_edge(body, &values, normal));
                             }
-                            Err(Trap::Unwind { .. }) => flow = Some(self.take_edge(body, &values, cleanup)),
+                            Err(Trap::Unwind { exception }) => {
+                                let Flow::Next(block, mut args) = self.take_edge(body, &values, cleanup) else {
+                                    unreachable!("edges lead to blocks");
+                                };
+                                args.insert(0, u128::from(exception));
+                                flow = Some(Flow::Next(block, args));
+                            }
                             Err(other) => return Err(other),
                         }
                     }

@@ -506,9 +506,36 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block_call(&self, inst: Inst, call: BlockCall, allow_invoke_results: bool) -> Result<(), VerifyError> {
+        self.check_block_call_from(inst, call, allow_invoke_results, 0)
+    }
+
+    fn check_block_call_from(&self, inst: Inst, call: BlockCall, allow_invoke_results: bool, skip: usize) -> Result<(), VerifyError> {
         let body = self.body;
         let data = body.block_calls[call.index()];
-        let params = body.block_params(data.block);
+        let all_params = body.block_params(data.block);
+        if all_params.len() < skip {
+            return fail(
+                self.at_inst(inst),
+                VerifyReason::ArgCount {
+                    expected: skip,
+                    found: all_params.len(),
+                },
+            );
+        }
+        for param in &all_params[..skip] {
+            let found = body.value_type(*param);
+            if found != Type::Ptr {
+                return fail(
+                    self.at_inst(inst),
+                    VerifyReason::TypeMismatch {
+                        value: *param,
+                        expected: Type::Ptr,
+                        found,
+                    },
+                );
+            }
+        }
+        let params = &all_params[skip..];
         let args = body.list(data.args);
         if params.len() != args.len() {
             return fail(
@@ -834,7 +861,7 @@ impl<'a> Checker<'a> {
                     return fail(location, VerifyReason::InvokeNormalShared { block: normal_block });
                 }
                 self.check_block_call(inst, normal, true)?;
-                self.check_block_call(inst, cleanup, false)
+                self.check_block_call_from(inst, cleanup, false, 1)
             }
         }
     }
