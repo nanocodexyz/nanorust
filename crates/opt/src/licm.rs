@@ -1,6 +1,7 @@
+use crate::alias::{Loc, Memory, Root, escapes, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, incoming_edges, remove_unreachable, set_call};
-use nanorust_ir::{Block, Body, Inst, InstData, Value};
+use nanorust_ir::{Block, Body, Inst, InstData, MemFlags, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LOOP_BLOCKS_MAX: usize = 4096;
@@ -162,6 +163,11 @@ fn round(body: &mut Body) -> (bool, bool) {
             }
         }
         if candidates.is_empty() {
+            if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
+                && promote(body, &cfg, lp, &in_loop, pre, &defined_in)
+            {
+                return (true, true);
+            }
             continue;
         }
         let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop) else {
@@ -184,4 +190,195 @@ fn round(body: &mut Body) -> (bool, bool) {
         changed = true;
     }
     (changed, false)
+}
+
+#[derive(Clone, Copy)]
+struct Access {
+    inst: Inst,
+    addr: Value,
+    offset: i32,
+    ty: Type,
+    flags: MemFlags,
+    store: bool,
+    loc: Loc,
+}
+
+fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, defined_in: &[u32]) -> bool {
+    if body.slots.is_empty() {
+        return false;
+    }
+    let mut accesses: Vec<Access> = Vec::new();
+    for block in &lp.blocks {
+        for inst in &body.blocks[block.index()].insts {
+            let (addr, offset, ty, flags, store) = match body.insts[inst.index()] {
+                InstData::Load { ty, flags, offset, addr } => (addr, offset, ty, flags, false),
+                InstData::Store { flags, offset, args } => (args[1], offset, body.value_type(args[0]), flags, true),
+                InstData::Call { .. }
+                | InstData::Invoke { .. }
+                | InstData::Memcpy { .. }
+                | InstData::Memmove { .. }
+                | InstData::Memset { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. } => return false,
+                _ => continue,
+            };
+            if flags.volatile {
+                return false;
+            }
+            let (root, base) = root_of(body, addr, i64::from(offset));
+            let loc = Loc {
+                root,
+                offset: base,
+                size: ty.bytes(),
+            };
+            accesses.push(Access {
+                inst: *inst,
+                addr,
+                offset,
+                ty,
+                flags,
+                store,
+                loc,
+            });
+        }
+    }
+    let mut reaches = vec![false; body.blocks.len()];
+    let mut work = vec![lp.header];
+    reaches[lp.header.index()] = true;
+    while let Some(block) = work.pop() {
+        for pred in cfg.preds(block) {
+            if !reaches[pred.index()] {
+                reaches[pred.index()] = true;
+                work.push(*pred);
+            }
+        }
+    }
+    let mut early = vec![false; body.slots.len()];
+    let escaped = escapes(body, cfg, &mut |slot, block| {
+        if reaches[block.index()] {
+            early[slot as usize] = true;
+        }
+    });
+    let memory = Memory { escaped: early };
+    let invariant = |value: Value| -> bool {
+        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+        block_of == u32::MAX || !in_loop[block_of as usize]
+    };
+    for candidate in &accesses {
+        let Root::Slot(slot) = candidate.loc.root else { continue };
+        if !escaped[slot as usize] || !invariant(candidate.addr) {
+            continue;
+        }
+        let size = i64::from(body.slots[slot as usize].size);
+        if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
+            continue;
+        }
+        let same = |other: &Access| other.addr == candidate.addr && other.offset == candidate.offset && other.ty == candidate.ty;
+        let group: Vec<Access> = accesses.iter().copied().filter(|other| same(other)).collect();
+        if !group.iter().any(|access| access.store) || !group.iter().any(|access| !access.store) {
+            continue;
+        }
+        if accesses
+            .iter()
+            .any(|other| !same(other) && memory.may_alias(other.loc, candidate.loc))
+        {
+            continue;
+        }
+        let align_log2 = group.iter().map(|access| access.flags.align_log2).min().expect("non-empty group");
+        let outer = MemFlags {
+            align_log2,
+            volatile: false,
+        };
+        let ty = candidate.ty;
+        let inner = MemFlags::aligned(ty.bytes());
+        let shadow = body.make_slot(ty.bytes(), ty.bytes());
+        let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+        let shadow_addr = body.append_inst(pre, InstData::StackAddr { slot: shadow, offset: 0 }, &[Type::Ptr]);
+        let shadow_addr = body.inst_results(shadow_addr)[0];
+        let first = body.append_inst(
+            pre,
+            InstData::Load {
+                ty,
+                flags: outer,
+                offset: candidate.offset,
+                addr: candidate.addr,
+            },
+            &[ty],
+        );
+        let first = body.inst_results(first)[0];
+        body.append_inst(
+            pre,
+            InstData::Store {
+                flags: inner,
+                offset: 0,
+                args: [first, shadow_addr],
+            },
+            &[],
+        );
+        body.blocks[pre.index()].insts.push(term);
+        for access in &group {
+            body.insts[access.inst.index()] = match body.insts[access.inst.index()] {
+                InstData::Load { ty, .. } => InstData::Load {
+                    ty,
+                    flags: inner,
+                    offset: 0,
+                    addr: shadow_addr,
+                },
+                InstData::Store { args, .. } => InstData::Store {
+                    flags: inner,
+                    offset: 0,
+                    args: [args[0], shadow_addr],
+                },
+                other => other,
+            };
+        }
+        let mut exits: Vec<nanorust_ir::BlockCall> = Vec::new();
+        for block in &lp.blocks {
+            let Some(term) = body.terminator(*block) else { continue };
+            crate::cfg::for_each_successor(body, term, |call| {
+                if !in_loop[body.block_calls[call.index()].block.index()] {
+                    exits.push(call);
+                }
+            });
+        }
+        for call in exits {
+            let data = body.block_call(call);
+            let target = data.block;
+            let args = body.list(data.args).to_vec();
+            let exit = body.make_block();
+            body.blocks[exit.index()].cold = body.blocks[target.index()].cold;
+            let types: Vec<Type> = body.block_params(target).iter().map(|param| body.value_type(*param)).collect();
+            let params: Vec<Value> = types.iter().map(|ty| body.append_block_param(exit, *ty)).collect();
+            let value = body.append_inst(
+                exit,
+                InstData::Load {
+                    ty,
+                    flags: inner,
+                    offset: 0,
+                    addr: shadow_addr,
+                },
+                &[ty],
+            );
+            let value = body.inst_results(value)[0];
+            let stored = if armed(Canary::OptLicm) { first } else { value };
+            body.append_inst(
+                exit,
+                InstData::Store {
+                    flags: outer,
+                    offset: candidate.offset,
+                    args: [stored, candidate.addr],
+                },
+                &[],
+            );
+            let dest = body.make_block_call(target, &params);
+            body.append_inst(exit, InstData::Jump { dest }, &[]);
+            set_call(body, call, exit, &args);
+            body.layout.push(exit);
+        }
+        return true;
+    }
+    false
 }

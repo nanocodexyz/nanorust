@@ -11,6 +11,7 @@ pub fn run(body: &mut Body) -> bool {
         round |= thread(body);
         round |= remove_unreachable(body);
         round |= merge(body);
+        round |= forward_params(body);
         if !round {
             break;
         }
@@ -135,6 +136,61 @@ fn merge(body: &mut Body) -> bool {
             remove_block(body, next);
             changed = true;
         }
+    }
+    repl.apply(body);
+    changed
+}
+
+fn forward_params(body: &mut Body) -> bool {
+    let incoming = incoming_edges(body);
+    let entry = body.entry();
+    let mut repl = Repl::new(body);
+    let mut changed = false;
+    for block in body.layout.clone() {
+        let edges = &incoming[block.index()];
+        if block == entry || edges.is_empty() || edges.iter().any(|edge| edge.cleanup) || body.blocks[block.index()].params.is_empty() {
+            continue;
+        }
+        let params = body.blocks[block.index()].params.clone();
+        let mut keep = vec![true; params.len()];
+        for (index, param) in params.iter().enumerate() {
+            let mut unique: Option<Value> = None;
+            let mut single = true;
+            for edge in edges {
+                let arg = repl.get(body.block_call_args(edge.call)[index]);
+                if arg == *param {
+                    continue;
+                }
+                match unique {
+                    None => unique = Some(arg),
+                    Some(value) if value == arg => {}
+                    Some(_) => {
+                        single = false;
+                        break;
+                    }
+                }
+            }
+            if let (true, Some(value)) = (single, unique) {
+                repl.set(*param, value);
+                keep[index] = false;
+            }
+        }
+        if keep.iter().all(|flag| *flag) {
+            continue;
+        }
+        changed = true;
+        for edge in edges {
+            let args: Vec<Value> = body
+                .block_call_args(edge.call)
+                .iter()
+                .zip(&keep)
+                .filter(|(_, keep)| **keep)
+                .map(|(value, _)| *value)
+                .collect();
+            let list = body.make_list(&args);
+            body.block_calls[edge.call.index()].args = list;
+        }
+        crate::util::remove_params(body, block, &keep);
     }
     repl.apply(body);
     changed

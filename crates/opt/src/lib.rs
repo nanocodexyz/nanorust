@@ -1,3 +1,4 @@
+mod alias;
 mod cfg;
 mod cfgopt;
 mod compact;
@@ -125,7 +126,11 @@ fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer);
-    changed |= step(module, body, Pass::Licm, observer);
+    let hoisted = step(module, body, Pass::Licm, observer);
+    changed |= hoisted;
+    if hoisted {
+        step(module, body, Pass::Sroa, observer);
+    }
     if changed {
         step(module, body, Pass::Fold, observer);
         step(module, body, Pass::Gvn, observer);
