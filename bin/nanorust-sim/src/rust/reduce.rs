@@ -167,6 +167,7 @@ pub fn zero_literal(ty: &Ty) -> Option<Expr> {
             let parts: Option<Vec<String>> = items.iter().map(|item| zero_literal(item).map(|expr| expr.text())).collect();
             format!("({},)", parts?.join(", "))
         }
+        Ty::NonZero(int) => format!("NonZero::<{}>::MIN", int.name()),
         Ty::Struct(_) | Ty::Enum(_) | Ty::Dyn(_) | Ty::Closure(_, _) => return None,
     };
     Some(Expr::atom(ty.clone(), text))

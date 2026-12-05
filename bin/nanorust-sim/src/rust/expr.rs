@@ -85,6 +85,7 @@ pub struct Gen {
     pub h_ok: bool,
     pub overflow_checks: bool,
     pub panics: bool,
+    pub int_weights: [u64; 12],
 }
 
 impl Gen {
@@ -92,6 +93,14 @@ impl Gen {
         let mut prng = Prng::new(seed);
         let overflow_checks = prng.chance(500);
         let panics = prng.chance(300);
+        let mut int_weights = [10, 5, 9, 10, 3, 6, 5, 5, 10, 8, 3, 3];
+        for weight in int_weights.iter_mut() {
+            *weight = prng.between(1, *weight * 2);
+        }
+        if prng.chance(250) {
+            int_weights[4] = 30;
+            int_weights[10] = 30;
+        }
         Gen {
             prng,
             structs: Vec::new(),
@@ -107,6 +116,7 @@ impl Gen {
             h_ok: false,
             overflow_checks,
             panics,
+            int_weights,
         }
     }
 
@@ -137,7 +147,7 @@ impl Gen {
 
     pub fn is_copy(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char => true,
+            Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::NonZero(_) => true,
             Ty::Tuple(items) => items.iter().all(|item| self.is_copy(item)),
             Ty::Array(item, _) => self.is_copy(item),
             Ty::Struct(index) => self.structs[*index].iter().all(|field| self.is_copy(field)),
@@ -151,7 +161,7 @@ impl Gen {
 
     pub fn is_ord(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String => true,
+            Ty::Int(_) | Ty::Bool | Ty::Char | Ty::String | Ty::NonZero(_) => true,
             Ty::Tuple(items) => items.iter().all(|item| self.is_ord(item)),
             Ty::Array(item, _) | Ty::Option(item) | Ty::Vec(item) | Ty::Boxed(item) => self.is_ord(item),
             _ => false,
@@ -163,7 +173,7 @@ impl Gen {
     }
 
     pub fn int(&mut self) -> Int {
-        let weights = [10, 5, 9, 10, 3, 6, 5, 5, 10, 8, 3, 3];
+        let weights = self.int_weights;
         Int::ALL[self.prng.weighted(&weights)]
     }
 
@@ -187,6 +197,7 @@ impl Gen {
             4,
             2 * nested,
             2 * nested,
+            2,
         ];
         match self.prng.weighted(&weights) {
             0 => Ty::Int(self.int()),
@@ -199,6 +210,10 @@ impl Gen {
                 Ty::Tuple((0..length).map(|_| self.ty(depth - 1)).collect())
             }
             6 => {
+                if self.chance(150) {
+                    let length = self.length(8, 32);
+                    return Ty::Array(Box::new(Ty::Int(self.int())), length);
+                }
                 let length = self.length(1, ARRAY_LENGTH_MAX);
                 Ty::Array(Box::new(self.ty(depth - 1)), length)
             }
@@ -209,7 +224,8 @@ impl Gen {
             11 => Ty::Vec(Box::new(self.ty(depth - 1))),
             12 => Ty::String,
             13 => Ty::BTreeMap(self.int(), Box::new(self.ty(depth - 1))),
-            _ => Ty::HashMap(self.int(), Box::new(self.ty(depth - 1))),
+            14 => Ty::HashMap(self.int(), Box::new(self.ty(depth - 1))),
+            _ => Ty::NonZero(self.int()),
         }
     }
 
@@ -380,6 +396,16 @@ impl Gen {
                     vec![k, v],
                 )
             }
+            Ty::NonZero(int) => {
+                if self.chance(500) {
+                    Expr::atom(ty.clone(), format!("NonZero::<{}>::MIN", int.name()))
+                } else {
+                    Expr::atom(
+                        ty.clone(),
+                        format!("NonZero::<{}>::new({}).unwrap()", int.name(), self.prng.between(1, 100)),
+                    )
+                }
+            }
             Ty::Dyn(_) | Ty::Closure(_, _) => unreachable!("no literal of {}", ty.name()),
         }
     }
@@ -516,7 +542,7 @@ impl Gen {
             return self.leaf(ty);
         }
         for _ in 0..TRIES_MAX {
-            let made = match self.prng.weighted(&[70, 4, 3, 4, 3, 3, 2, 2, 3]) {
+            let made = match self.prng.weighted(&[70, 4, 3, 4, 3, 3, 2, 2, 3, 2]) {
                 0 => self.specific(ty, depth),
                 1 => self.if_expr(ty, depth),
                 2 => self.call_expr(ty, depth),
@@ -525,13 +551,14 @@ impl Gen {
                 5 => self.match_enum_expr(ty, depth),
                 6 => self.closure_call(ty, depth),
                 7 => self.method_expr(ty, depth),
-                _ => {
+                8 => {
                     if *ty == Ty::u64() {
                         self.trait_expr(depth)
                     } else {
                         None
                     }
                 }
+                _ => self.by_value_expr(ty, depth),
             };
             if let Some(made) = made {
                 return made;
@@ -592,6 +619,7 @@ impl Gen {
                     vec![source, v],
                 ))
             }
+            Ty::NonZero(int) => Some(self.nonzero_expr(*int, depth)),
             Ty::Dyn(_) | Ty::Closure(_, _) => None,
         }
     }
@@ -828,7 +856,7 @@ impl Gen {
         let signed = if int.signed() { 3 } else { 0 };
         let unsigned = if int.signed() { 0 } else { 3 };
         let weights = [
-            12, 10, 8, plain, 8, 6, 6, 4, 6, 4, 4, signed, unsigned, 6, 3, 3, 10, 3, 3, 4, 3, 4, 3, 3,
+            12, 10, 8, plain, 8, 6, 6, 4, 6, 4, 4, signed, unsigned, 6, 3, 3, 10, 3, 3, 4, 3, 4, 3, 3, 2, 2,
         ];
         let choice = self.prng.weighted(&weights);
         let a = self.int_operand(int, depth);
@@ -986,6 +1014,22 @@ impl Gen {
             22 => {
                 let b = self.int_operand(int, depth);
                 Expr::op(ty, "g_max($0, $1)", vec![a, b])
+            }
+            24 => {
+                let other = self.int();
+                let inner = self.nonzero_expr(other, depth - 1);
+                Expr::op(ty, format!("($0.get() as {})", int.name()), vec![inner])
+            }
+            25 => {
+                let fieldless: Vec<usize> = (0..self.enums.len())
+                    .filter(|index| self.enums[*index].iter().all(|variant| variant.fields.is_empty()))
+                    .collect();
+                if fieldless.is_empty() {
+                    return None;
+                }
+                let index = fieldless[self.prng.index(fieldless.len())];
+                let inner = self.expr(&Ty::Enum(index), depth - 1);
+                Expr::op(ty, format!("($0 as {})", int.name()), vec![inner])
             }
             _ => {
                 if self.chance(500) {

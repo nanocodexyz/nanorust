@@ -81,6 +81,7 @@ pub enum Ty {
     HashMap(Int, Box<Ty>),
     Dyn(usize),
     Closure(Box<Ty>, Box<Ty>),
+    NonZero(Int),
 }
 
 impl Ty {
@@ -114,6 +115,7 @@ impl Ty {
             Ty::HashMap(key, value) => format!("FMap<{}, {}>", key.name(), value.name()),
             Ty::Dyn(index) => format!("Box<dyn T{index}>"),
             Ty::Closure(argument, result) => format!("impl Fn({}) -> {}", argument.name(), result.name()),
+            Ty::NonZero(int) => format!("NonZero<{}>", int.name()),
         }
     }
 

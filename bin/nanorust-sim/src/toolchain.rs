@@ -197,7 +197,9 @@ impl Toolchain {
 }
 
 fn first_line_with(text: &str, needle: &str) -> String {
-    text.lines().find(|line| line.contains(needle)).unwrap_or(needle).trim().to_string()
+    let line = text.lines().find(|line| line.contains(needle)).unwrap_or(needle).trim();
+    let line = line.split(" (in ").next().unwrap_or(line);
+    line.trim_start_matches("error: ").to_string()
 }
 
 pub fn normalize_stderr(stderr: &str) -> String {

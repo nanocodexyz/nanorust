@@ -63,7 +63,11 @@ impl Gen {
 
     fn struct_def(&mut self) -> String {
         let index = self.structs.len();
-        let count = self.between(1, FIELDS_MAX);
+        let count = if self.chance(200) {
+            self.between(6, 10)
+        } else {
+            self.between(1, FIELDS_MAX)
+        };
         let fields: Vec<Ty> = (0..count).map(|_| self.ty(2)).collect();
         self.structs.push(fields.clone());
         let copy = if self.is_copy(&Ty::Struct(index)) { "Clone, Copy" } else { "Clone" };
@@ -85,10 +89,11 @@ impl Gen {
 
     fn enum_def(&mut self) -> String {
         let index = self.enums.len();
-        let count = self.between(1, 4);
+        let fieldless = self.chance(200);
+        let count = if fieldless { self.between(2, 6) } else { self.between(1, 4) };
         let mut variants = Vec::new();
         for _ in 0..count {
-            let fields_count = if self.chance(300) { 0 } else { self.between(1, 3) };
+            let fields_count = if fieldless || self.chance(300) { 0 } else { self.between(1, 3) };
             let fields: Vec<Ty> = (0..fields_count).map(|_| self.ty(2)).collect();
             let named = !fields.is_empty() && self.chance(300);
             variants.push(Variant { fields, named });
@@ -97,7 +102,29 @@ impl Gen {
         let copy = if self.is_copy(&Ty::Enum(index)) { "Clone, Copy" } else { "Clone" };
         let mut declared = String::new();
         let mut arms = String::new();
+        let repr = if fieldless && self.chance(600) {
+            Some(
+                *self
+                    .prng
+                    .pick(&[Int::U8, Int::I8, Int::I16, Int::U32, Int::I32, Int::I64, Int::U64]),
+            )
+        } else {
+            None
+        };
+        let mut discriminant: i128 = repr.map_or(0, |int| {
+            if int.signed() {
+                -(self.prng.below(50) as i128)
+            } else {
+                self.prng.below(50) as i128
+            }
+        });
         for (choice, variant) in variants.iter().enumerate() {
+            if variant.fields.is_empty() && repr.is_some() {
+                declared.push_str(&format!("    V{choice} = {discriminant},\n"));
+                discriminant += 1 + self.prng.below(20) as i128;
+                arms.push_str(&format!("            E{index}::V{choice} => {},\n", 0x1000 + choice));
+                continue;
+            }
             if variant.fields.is_empty() {
                 declared.push_str(&format!("    V{choice},\n"));
                 arms.push_str(&format!("            E{index}::V{choice} => {},\n", 0x1000 + choice));
@@ -131,8 +158,9 @@ impl Gen {
                 ));
             }
         }
+        let repr = repr.map_or(String::new(), |int| format!("#[repr({})]\n", int.name()));
         format!(
-            "#[derive({copy}, Debug, PartialEq)]\nenum E{index} {{\n{declared}}}\n\nimpl Hsh for E{index} {{\n    fn hsh(&self) -> u64 {{\n        match self {{\n{arms}        }}\n    }}\n}}\n"
+            "{repr}#[derive({copy}, Debug, PartialEq)]\nenum E{index} {{\n{declared}}}\n\nimpl Hsh for E{index} {{\n    fn hsh(&self) -> u64 {{\n        match self {{\n{arms}        }}\n    }}\n}}\n"
         )
     }
 
@@ -426,6 +454,7 @@ impl Gen {
             3,
             traits,
             2 * nest,
+            3,
         ];
         for _ in 0..8 {
             let before = out.len();
@@ -452,6 +481,7 @@ impl Gen {
                 14 => self.panic_stmt(out),
                 15 => self.closure_let(out),
                 16 => self.dyn_stmt(out),
+                18 => self.abi_stmt(out),
                 _ => self.loop_stmt(depth, out),
             }
             if out.len() > before {

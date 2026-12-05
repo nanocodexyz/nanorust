@@ -1,7 +1,12 @@
 pub const PRELUDE: &str = r#"#![allow(unused, dead_code, unused_mut, unused_variables, unused_assignments, unreachable_code, unused_parens, non_snake_case)]
 #![allow(arithmetic_overflow, unconditional_panic, overflowing_literals, unused_must_use)]
 use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::num::NonZero;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Fnv(u64);
@@ -40,6 +45,11 @@ macro_rules! hsh_small {
     ($($t:ty),*) => { $(impl Hsh for $t { fn hsh(&self) -> u64 { *self as u64 } })* };
 }
 hsh_small!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+macro_rules! hsh_nonzero {
+    ($($t:ty),*) => { $(impl Hsh for NonZero<$t> { fn hsh(&self) -> u64 { mix(self.get().hsh(), 0x2e) } })* };
+}
+hsh_nonzero!(u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 impl Hsh for u128 {
     fn hsh(&self) -> u64 {
@@ -180,6 +190,16 @@ fn g_dyn(x: &dyn Hsh) -> u64 {
 
 fn g_max<T: PartialOrd + Copy>(a: T, b: T) -> T {
     if a > b { a } else { b }
+}
+
+#[inline(never)]
+fn g_id<T>(x: T) -> T {
+    x
+}
+
+#[inline(never)]
+fn g_pick2<T>(a: T, b: T, first: bool) -> T {
+    if first { a } else { b }
 }
 
 fn g_apply<F: Fn(u64) -> u64>(f: F, x: u64) -> u64 {

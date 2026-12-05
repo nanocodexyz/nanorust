@@ -1,3 +1,4 @@
+pub mod abi;
 pub mod ast;
 pub mod expr;
 pub mod prelude;
