@@ -221,6 +221,119 @@ pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
         it.into_iter().fold(0x77, |a, x| mix(a, x.hsh()))
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Problem {
+        Parse(String),
+        Range { value: i64, limit: i64 },
+        Empty,
+    }
+
+    impl std::fmt::Display for Problem {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Problem::Parse(text) => write!(f, "cannot parse {text:?}"),
+                Problem::Range { value, limit } => write!(f, "{value} exceeds {limit}"),
+                Problem::Empty => f.write_str("empty input"),
+            }
+        }
+    }
+
+    impl std::error::Error for Problem {}
+
+    impl From<std::num::ParseIntError> for Problem {
+        fn from(error: std::num::ParseIntError) -> Problem {
+            Problem::Parse(error.to_string())
+        }
+    }
+
+    pub fn parse_all(text: &str, limit: i64) -> Result<Vec<i64>, Problem> {
+        if text.trim().is_empty() {
+            return Err(Problem::Empty);
+        }
+        let mut out = Vec::new();
+        for part in text.split(',') {
+            let value: i64 = part.trim().parse()?;
+            if value.abs() > limit {
+                return Err(Problem::Range { value, limit });
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    pub fn total(text: &str, limit: i64) -> Result<i64, Box<dyn std::error::Error>> {
+        let values = parse_all(text, limit)?;
+        let first = values.first().copied().ok_or("no first value")?;
+        Ok(values.iter().fold(first, |a, b| a.wrapping_mul(3).wrapping_add(*b)))
+    }
+
+    pub trait Store {
+        type Key: Copy + Ord + Hsh;
+        type Value: Clone + Hsh;
+        fn put(&mut self, key: Self::Key, value: Self::Value) -> Option<Self::Value>;
+        fn keys(&self) -> Vec<Self::Key>;
+        fn digest(&self) -> u64 {
+            self.keys().iter().fold(0x51, |a, k| mix(a, k.hsh()))
+        }
+    }
+
+    #[derive(Default)]
+    pub struct VecStore<V> {
+        pub entries: Vec<(u32, V)>,
+    }
+
+    impl<V: Clone + Hsh> Store for VecStore<V> {
+        type Key = u32;
+        type Value = V;
+        fn put(&mut self, key: u32, value: V) -> Option<V> {
+            match self.entries.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(index) => Some(std::mem::replace(&mut self.entries[index].1, value)),
+                Err(index) => {
+                    self.entries.insert(index, (key, value));
+                    None
+                }
+            }
+        }
+        fn keys(&self) -> Vec<u32> {
+            self.entries.iter().map(|(k, _)| *k).collect()
+        }
+    }
+
+    pub fn fill<S: Store<Key = u32>>(store: &mut S, values: impl IntoIterator<Item = S::Value>) -> u64 {
+        let mut replaced = 0u64;
+        for (index, value) in values.into_iter().enumerate() {
+            if let Some(old) = store.put((index % 5) as u32, value) {
+                replaced = mix(replaced, old.hsh());
+            }
+        }
+        replaced ^ store.digest()
+    }
+
+    pub struct Pairs<I: Iterator> {
+        pub inner: I,
+    }
+
+    impl<I: Iterator> Iterator for Pairs<I> {
+        type Item = (I::Item, I::Item);
+        fn next(&mut self) -> Option<Self::Item> {
+            let first = self.inner.next()?;
+            let second = self.inner.next()?;
+            Some((first, second))
+        }
+    }
+
+    pub fn adder(k: u64) -> impl Fn(u64) -> u64 {
+        move |x| x.wrapping_add(k)
+    }
+
+    pub fn compose<A, B, C>(f: impl Fn(A) -> B, g: impl Fn(B) -> C) -> impl Fn(A) -> C {
+        move |x| g(f(x))
+    }
+
+    pub fn shout(text: &str) -> std::borrow::Cow<'_, str> {
+        if text.chars().any(|c| c.is_lowercase()) { std::borrow::Cow::Owned(text.to_uppercase()) } else { std::borrow::Cow::Borrowed(text) }
+    }
+
     pub struct Bomb(pub u64, pub u64);
 
     impl Drop for Bomb {
@@ -236,7 +349,9 @@ pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
 
 impl Gen {
     pub fn corpus_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3]) {
+        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3, 3, 3]) {
+            7 => self.errors(out),
+            8 => self.associated(out),
             0 => self.async_block(out),
             1 => self.async_join(out),
             2 => self.visitors(out),
@@ -324,6 +439,26 @@ impl Gen {
             ),
         };
         out.push(Stmt::line(template, vec![a, vec]));
+    }
+
+    fn errors(&mut self, out: &mut Vec<Stmt>) {
+        let values = self.expr(&Ty::Vec(Box::new(Ty::Int(Int::I16))), 2);
+        let limit = self.between(0, 40_000);
+        let junk = self.prng.pick(&["", "7", "3,x", "1, 2, 3", " ", "-5,40000", "12,-3,9"]).to_string();
+        out.push(Stmt::line(
+            format!("{{ let values: Vec<i16> = $0; let text = values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(\",\"); for input in [text.as_str(), {junk:?}] {{ match corpus::parse_all(input, {limit}) {{ Ok(parsed) => *h = mix(*h, g_fold(&parsed, 1)), Err(problem @ corpus::Problem::Range {{ .. }}) => *h = mix(*h, problem.to_string().hsh()), Err(other) => *h = mix(*h, format!(\"{{other}} {{other:?}}\").hsh()) }} match corpus::total(input, {limit}) {{ Ok(value) => *h = mix(*h, value as u64), Err(error) => *h = mix(*h, error.to_string().len() as u64) }} }} let shouted = corpus::shout(&text); *h = mix(*h, shouted.hsh() ^ matches!(shouted, std::borrow::Cow::Borrowed(_)) as u64); }}"),
+            vec![values],
+        ));
+    }
+
+    fn associated(&mut self, out: &mut Vec<Stmt>) {
+        let ty = self.ty(1);
+        let values = self.expr(&Ty::Vec(Box::new(ty.clone())), 2);
+        let k = self.u64_expr();
+        out.push(Stmt::line(
+            format!("{{ let values: Vec<{}> = $0; let mut store: corpus::VecStore<{}> = corpus::VecStore {{ entries: Vec::new() }}; *h = mix(*h, corpus::fill(&mut store, values.clone())); let pairs = corpus::Pairs {{ inner: values.iter() }}.map(|(a, b)| g_pair(a, b)).fold(0u64, mix); let f = corpus::compose(corpus::adder($1), |x: u64| x.rotate_left(7)); let g = corpus::compose(f, corpus::adder(3)); *h = mix(*h, pairs ^ g(store.entries.len() as u64)); }}", ty.name(), ty.name()),
+            vec![values, k],
+        ));
     }
 
     fn drop_panics(&mut self, out: &mut Vec<Stmt>) {
