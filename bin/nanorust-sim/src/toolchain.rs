@@ -41,6 +41,7 @@ impl Config {
 pub struct Build {
     pub overflow_checks: bool,
     pub codegen_units: u32,
+    pub debuginfo: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,7 +161,9 @@ impl Toolchain {
         let mut command = Command::new(&self.rustc);
         command
             .current_dir(dir)
-            .args(["--edition", "2024", "--cap-lints", "allow", "-C", "debuginfo=0"])
+            .args(["--edition", "2024", "--cap-lints", "allow"])
+            .arg("-C")
+            .arg(format!("debuginfo={}", build.debuginfo))
             .arg("-C")
             .arg(format!("opt-level={}", if optimize { 3 } else { 0 }))
             .arg("-C")

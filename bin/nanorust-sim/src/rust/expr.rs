@@ -86,6 +86,7 @@ pub struct Gen {
     pub overflow_checks: bool,
     pub panics: bool,
     pub int_weights: [u64; 12],
+    pub scale: u64,
 }
 
 impl Gen {
@@ -97,6 +98,7 @@ impl Gen {
         for weight in int_weights.iter_mut() {
             *weight = prng.between(1, *weight * 2);
         }
+        let scale = *prng.pick(&[1, 1, 1, 2, 3]);
         if prng.chance(250) {
             int_weights[4] = 30;
             int_weights[10] = 30;
@@ -117,6 +119,7 @@ impl Gen {
             overflow_checks,
             panics,
             int_weights,
+            scale,
         }
     }
 

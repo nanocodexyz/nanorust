@@ -295,6 +295,7 @@ pub enum Item {
 pub struct Program {
     pub overflow_checks: bool,
     pub codegen_units: u32,
+    pub debuginfo: u32,
     pub items: Vec<Item>,
 }
 

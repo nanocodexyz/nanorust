@@ -40,7 +40,7 @@ impl Gen {
         for _ in 0..traits {
             items.extend(self.trait_def());
         }
-        let functions = self.between(1, FUNCTIONS_MAX);
+        let functions = self.between(1, FUNCTIONS_MAX * self.scale);
         for _ in 0..functions {
             if !self.structs.is_empty() && self.chance(250) {
                 let owner = self.prng.index(self.structs.len());
@@ -56,9 +56,11 @@ impl Gen {
         }
         items.push(Item::Function(self.main()));
         let codegen_units = *self.prng.pick(&[1, 1, 4, 16]);
+        let debuginfo = *self.prng.pick(&[0, 0, 1, 2]);
         Program {
             overflow_checks: self.overflow_checks,
             codegen_units,
+            debuginfo,
             items,
         }
     }
@@ -292,7 +294,7 @@ impl Gen {
         self.budget = budget;
         self.frozen.clear();
         self.hidden.clear();
-        let statements = self.between(1, 8);
+        let statements = self.between(1, 8 * self.scale);
         let recurse_at = depth_max.map(|_| self.prng.below(statements));
         let mut body = Vec::new();
         self.scopes.push(Vec::new());
@@ -346,13 +348,13 @@ impl Gen {
         self.frozen.clear();
         self.hidden.clear();
         self.h_ok = true;
-        self.budget = MAIN_COST_MAX;
+        self.budget = MAIN_COST_MAX * self.scale;
         self.scopes.push(Vec::new());
         let mut body = vec![
             Stmt::line(format!("let mut hv: u64 = {};", self.prng.next_u64()), Vec::new()),
             Stmt::line("let h = &mut hv;", Vec::new()),
         ];
-        let statements = self.between(4, 24);
+        let statements = self.between(4, 24 * self.scale);
         for _ in 0..statements {
             if self.budget < 4 {
                 break;

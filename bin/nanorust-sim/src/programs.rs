@@ -88,6 +88,7 @@ pub fn build(program: &Program) -> Build {
     Build {
         overflow_checks: program.overflow_checks,
         codegen_units: program.codegen_units,
+        debuginfo: program.debuginfo,
     }
 }
 
