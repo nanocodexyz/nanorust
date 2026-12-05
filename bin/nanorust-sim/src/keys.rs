@@ -193,7 +193,12 @@ fn generate(seed: u64, base: &str, shared: bool) -> World {
     if prng.chance(300) {
         let script = format!("{ws}/link.x");
         world.files.insert(script.clone(), bytes(&mut prng));
-        args.extend(["-C".to_string(), format!("link-arg=-Wl,-T,{script}")]);
+        let spelled = if prng.chance(500) {
+            format!("link-arg=-T{script}")
+        } else {
+            format!("link-arg=-Wl,-T,{script}")
+        };
+        args.extend(["-C".to_string(), spelled]);
     }
     if prng.chance(500) {
         let plugin = "/opt/nanorust/lib/librustc_codegen_nanorust.so".to_string();

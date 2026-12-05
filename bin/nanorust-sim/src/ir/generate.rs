@@ -368,6 +368,7 @@ impl FunctionGen<'_> {
                 let bytes = ty.bytes();
                 let offset = self.prng.below(u64::from(SLOT_BYTES / bytes)) as u32 * bytes;
                 let value = self.value(builder, ty);
+                let value = if ty.is_float() { self.canonical(builder, value) } else { value };
                 let addr = self.region_addr(builder, region, 0);
                 builder.store(MemFlags::aligned(bytes), value, addr, i32::try_from(offset).expect("small"));
                 return;
