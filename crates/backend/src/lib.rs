@@ -1,1 +1,210 @@
+use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
+use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionKind, SymbolId, SymbolKind};
+use std::fmt;
 
+pub use nanorust_object::Target;
+
+pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum OptLevel {
+    None,
+    Speed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CodeReloc {
+    pub offset: u64,
+    pub kind: RelocKind,
+    pub target: SymbolRef,
+    pub addend: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct CompiledFunction {
+    pub code: Vec<u8>,
+    pub align: u64,
+    pub relocs: Vec<CodeReloc>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BackendError {
+    Verify(VerifyError),
+    Unsupported { symbol: String, what: String },
+    BadCode { symbol: String, what: String },
+    Object(ObjectError),
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackendError::Verify(error) => write!(f, "invalid IR: {error}"),
+            BackendError::Unsupported { symbol, what } => write!(f, "unsupported in {symbol}: {what}"),
+            BackendError::BadCode { symbol, what } => write!(f, "bad code for {symbol}: {what}"),
+            BackendError::Object(error) => write!(f, "object writer: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+pub trait CodeGenerator {
+    fn compile_function(&self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
+}
+
+struct NoCodeGenerator {
+    target: Target,
+}
+
+impl CodeGenerator for NoCodeGenerator {
+    fn compile_function(&self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        Err(BackendError::Unsupported {
+            symbol: module.func(func).name.clone(),
+            what: format!("no code generator for {} yet", self.target.name()),
+        })
+    }
+}
+
+pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
+    Box::new(NoCodeGenerator { target })
+}
+
+pub fn compile_module(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, BackendError> {
+    let generator = code_generator(target);
+    compile_module_with(module, target, opt, generator.as_ref())
+}
+
+fn binding(linkage: Linkage) -> Binding {
+    match linkage {
+        Linkage::Import | Linkage::Export => Binding::Global,
+        Linkage::Local => Binding::Local,
+        Linkage::Weak => Binding::Weak,
+    }
+}
+
+fn visibility(visibility: Visibility) -> nanorust_object::Visibility {
+    match visibility {
+        Visibility::Default => nanorust_object::Visibility::Default,
+        Visibility::Hidden => nanorust_object::Visibility::Hidden,
+        Visibility::Protected => nanorust_object::Visibility::Protected,
+    }
+}
+
+pub fn compile_module_with(module: &Module, target: Target, opt: OptLevel, generator: &dyn CodeGenerator) -> Result<Vec<u8>, BackendError> {
+    verify_module(module).map_err(BackendError::Verify)?;
+    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+    for (index, function) in module.funcs.iter().enumerate() {
+        if function.body.is_none() {
+            compiled.push(None);
+            continue;
+        }
+        let code = generator.compile_function(module, FuncId::new(index), opt)?;
+        if !code.align.is_power_of_two() || code.align > FUNCTION_ALIGN_BYTES_MAX {
+            return Err(BackendError::BadCode {
+                symbol: function.name.clone(),
+                what: format!("alignment {}", code.align),
+            });
+        }
+        for reloc in &code.relocs {
+            if reloc.offset >= code.code.len() as u64 {
+                return Err(BackendError::BadCode {
+                    symbol: function.name.clone(),
+                    what: format!("relocation at {}", reloc.offset),
+                });
+            }
+        }
+        compiled.push(Some(code));
+    }
+    write_object(module, target, &compiled)
+}
+
+pub fn write_object(module: &Module, target: Target, compiled: &[Option<CompiledFunction>]) -> Result<Vec<u8>, BackendError> {
+    assert!(compiled.len() == module.funcs.len(), "one compile result per function");
+    let mut object = Object::new(target);
+    let mut func_symbols: Vec<SymbolId> = Vec::with_capacity(module.funcs.len());
+    let mut func_sections = Vec::with_capacity(module.funcs.len());
+    for (function, code) in module.funcs.iter().zip(compiled) {
+        let Some(code) = code else {
+            func_symbols.push(object.import(&function.name, SymbolKind::Func));
+            func_sections.push(None);
+            continue;
+        };
+        let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, code.align);
+        let offset = object.append(section, &code.code, code.align);
+        let symbol = object.define(
+            &function.name,
+            binding(function.linkage),
+            SymbolKind::Func,
+            section,
+            offset,
+            code.code.len() as u64,
+        );
+        object.symbol_mut(symbol).visibility = visibility(function.visibility);
+        func_symbols.push(symbol);
+        func_sections.push(Some((section, offset)));
+    }
+    let mut data_symbols: Vec<SymbolId> = Vec::with_capacity(module.datas.len());
+    let mut data_sections = Vec::with_capacity(module.datas.len());
+    for data in &module.datas {
+        let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
+        let Some(init) = &data.init else {
+            data_symbols.push(object.import(&data.name, kind));
+            data_sections.push(None);
+            continue;
+        };
+        let align = u64::from(data.align);
+        let (prefix, section_kind) = match (init, data.tls, data.mutable) {
+            (DataInit::Zeros(_), true, _) => (".tbss", SectionKind::TlsZeroFill),
+            (DataInit::Bytes { .. }, true, _) => (".tdata", SectionKind::TlsData),
+            (DataInit::Zeros(_), false, true) => (".bss", SectionKind::ZeroFill),
+            (DataInit::Zeros(_), false, false) => (".rodata", SectionKind::ReadOnly),
+            (DataInit::Bytes { .. }, false, true) => (".data", SectionKind::Data),
+            (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
+            (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
+        };
+        let section = object.add_section(&format!("{prefix}.{}", data.name), section_kind, align);
+        let offset = match init {
+            DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
+            DataInit::Zeros(size) => object.append(section, &vec![0u8; *size as usize], align),
+            DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
+        };
+        let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
+        object.symbol_mut(symbol).visibility = visibility(data.visibility);
+        data_symbols.push(symbol);
+        data_sections.push(Some((section, offset)));
+    }
+    let symbol_of = |target: SymbolRef| match target {
+        SymbolRef::Func(func) => func_symbols[func.index()],
+        SymbolRef::Data(data) => data_symbols[data.index()],
+    };
+    for (index, code) in compiled.iter().enumerate() {
+        let (Some(code), Some((section, base))) = (code, func_sections[index]) else {
+            continue;
+        };
+        for reloc in &code.relocs {
+            let relocation = Relocation {
+                offset_bytes: base + reloc.offset,
+                symbol: symbol_of(reloc.target),
+                addend: reloc.addend,
+                kind: reloc.kind,
+            };
+            object.add_relocation(section, relocation);
+        }
+    }
+    for (index, data) in module.datas.iter().enumerate() {
+        let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
+            continue;
+        };
+        for reloc in relocs {
+            let relocation = Relocation {
+                offset_bytes: base + u64::from(reloc.offset),
+                symbol: symbol_of(reloc.target),
+                addend: reloc.addend,
+                kind: RelocKind::Abs64,
+            };
+            object.add_relocation(section, relocation);
+        }
+    }
+    object.validate().map_err(BackendError::Object)?;
+    object.write().map_err(BackendError::Object)
+}

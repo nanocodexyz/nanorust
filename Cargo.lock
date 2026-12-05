@@ -13,6 +13,10 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-backend"
 version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-object",
+]
 
 [[package]]
 name = "nanorust-bench"
