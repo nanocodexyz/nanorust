@@ -597,6 +597,8 @@ impl Encoder {
                 self.rex(false, 0, 0, dst.number(), false);
                 self.put(0x58 + dst.low());
             }
+            Inst::PushM { src } => self.op_rm(&[], false, &[0xff], 6, &src, false, 0),
+            Inst::PopM { dst } => self.op_rm(&[], false, &[0x8f], 0, &dst, false, 0),
             Inst::XchgMR { width, dst, src } => {
                 let force = width == Width::W8 && src.needs_rex_as_byte();
                 let opcode = byte_opcode(width, 0x87);
@@ -684,6 +686,8 @@ impl Encoder {
             Inst::Nop => self.put(0x90),
             Inst::RepMovsb => self.put_slice(&[0xf3, 0xa4]),
             Inst::RepStosb => self.put_slice(&[0xf3, 0xaa]),
+            Inst::Std => self.put(0xfd),
+            Inst::Cld => self.put(0xfc),
             _ => self.emit_sse(inst),
         }
     }
@@ -779,6 +783,15 @@ impl Encoder {
                 self.op_rr(packed_prefix(precision), false, &[0x0f, opcode], dst.number(), src.number(), false);
             }
             Inst::Pxor { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false),
+            Inst::CmpScalar {
+                predicate,
+                precision,
+                dst,
+                src,
+            } => {
+                self.op_rr(&[scalar_prefix(precision)], false, &[0x0f, 0xc2], dst.number(), src.number(), false);
+                self.put(predicate.code());
+            }
             _ => unreachable!("instruction kind handled by an earlier group"),
         }
     }

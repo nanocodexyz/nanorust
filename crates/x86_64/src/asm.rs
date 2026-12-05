@@ -240,6 +240,8 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::Bswap { width, dst } => write!(f, "bswap {}", gpr(dst, width)),
         Inst::Push { src } => write!(f, "push {}", gpr(src, Width::W64)),
         Inst::Pop { dst } => write!(f, "pop {}", gpr(dst, Width::W64)),
+        Inst::PushM { src } => write!(f, "push {}", mem(&src, Width::W64)),
+        Inst::PopM { dst } => write!(f, "pop {}", mem(&dst, Width::W64)),
         Inst::XchgMR { width, dst, src } => write!(f, "xchg {}, {}", mem(&dst, width), gpr(src, width)),
         Inst::LockXadd { width, dst, src } => write!(f, "lock xadd {}, {}", mem(&dst, width), gpr(src, width)),
         Inst::LockCmpxchg { width, dst, src } => write!(f, "lock cmpxchg {}, {}", mem(&dst, width), gpr(src, width)),
@@ -257,6 +259,8 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::Nop => f.write_str("nop"),
         Inst::RepMovsb => f.write_str("rep movsb byte ptr es:[rdi], byte ptr [rsi]"),
         Inst::RepStosb => f.write_str("rep stosb byte ptr es:[rdi], al"),
+        Inst::Std => f.write_str("std"),
+        Inst::Cld => f.write_str("cld"),
         _ => fmt_sse(inst, f),
     }
 }
@@ -294,6 +298,12 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         },
         Inst::Logic { op, precision, dst, src } => write!(f, "{}{} {dst}, {src}", logic_name(op), packed_suffix(precision)),
         Inst::Pxor { dst, src } => write!(f, "pxor {dst}, {src}"),
+        Inst::CmpScalar {
+            predicate,
+            precision,
+            dst,
+            src,
+        } => write!(f, "cmp{}{} {dst}, {src}", predicate.name(), scalar_suffix(precision)),
         _ => unreachable!("instruction kind handled by an earlier group"),
     }
 }

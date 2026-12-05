@@ -1,0 +1,624 @@
+use crate::encode::Encoder;
+use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem};
+use crate::minst::{Amode, CallTarget, Extend, MInst};
+use crate::regs::{Gpr, Precision, Width, Xmm};
+use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
+
+pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+pub const SPILL_SLOT_BYTES: u32 = 8;
+pub const STACK_ALIGN_BYTES: u32 = 16;
+pub const FRAME_BYTES_MAX: u32 = 1 << 30;
+
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub saved: Vec<Gpr>,
+    pub slot_offsets: Vec<u32>,
+    pub spill_slots: u32,
+    pub frame_bytes: u32,
+}
+
+impl Frame {
+    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, used: PRegSet) -> Option<Frame> {
+        let saved: Vec<Gpr> = CALLEE_SAVED
+            .iter()
+            .copied()
+            .filter(|gpr| used.contains(crate::minst::gpr_preg(*gpr)))
+            .collect();
+        let saved_bytes = 8 * saved.len() as u64;
+        let mut cursor = saved_bytes + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        let mut slot_offsets = Vec::with_capacity(slots.len());
+        for &(size, align) in slots {
+            assert!(align.is_power_of_two());
+            assert!(align <= STACK_ALIGN_BYTES, "over-aligned slots are refused before layout");
+            cursor += u64::from(size);
+            cursor = cursor.next_multiple_of(u64::from(align.max(1)));
+            slot_offsets.push(cursor as u32);
+            if cursor > u64::from(FRAME_BYTES_MAX) {
+                return None;
+            }
+        }
+        cursor += u64::from(outgoing_bytes);
+        let total = cursor.next_multiple_of(u64::from(STACK_ALIGN_BYTES));
+        if total > u64::from(FRAME_BYTES_MAX) {
+            return None;
+        }
+        Some(Frame {
+            saved,
+            slot_offsets,
+            spill_slots,
+            frame_bytes: (total - saved_bytes) as u32,
+        })
+    }
+
+    fn saved_bytes(&self) -> u32 {
+        8 * self.saved.len() as u32
+    }
+
+    pub fn spill_mem(&self, slot: u32) -> Mem {
+        assert!(slot < self.spill_slots);
+        let offset = self.saved_bytes() + SPILL_SLOT_BYTES * (slot + 1);
+        Mem::base(Gpr::Rbp, -(offset as i32))
+    }
+
+    pub fn slot_mem(&self, slot: u32, offset: i32) -> Mem {
+        let base = self.slot_offsets[slot as usize] as i32;
+        Mem::base(Gpr::Rbp, offset - base)
+    }
+}
+
+fn gpr(reg: Reg) -> Gpr {
+    let preg = reg.as_physical().expect("allocated register");
+    assert!(preg.class() == RegClass::Int);
+    Gpr::from_number(preg.hardware())
+}
+
+fn xmm(reg: Reg) -> Xmm {
+    let preg = reg.as_physical().expect("allocated register");
+    assert!(preg.class() == RegClass::Float);
+    Xmm::new(preg.hardware())
+}
+
+fn preg_gpr(preg: PReg) -> Gpr {
+    assert!(preg.class() == RegClass::Int);
+    Gpr::from_number(preg.hardware())
+}
+
+fn preg_xmm(preg: PReg) -> Xmm {
+    assert!(preg.class() == RegClass::Float);
+    Xmm::new(preg.hardware())
+}
+
+pub struct Emitter<'a> {
+    pub encoder: &'a mut Encoder,
+    pub frame: &'a Frame,
+}
+
+impl Emitter<'_> {
+    fn mem(&self, amode: &Amode) -> Mem {
+        match *amode {
+            Amode::Base { base, index, disp } => Mem::Base {
+                base: gpr(base),
+                index: index.map(|(index, scale)| (gpr(index), scale)),
+                disp,
+            },
+            Amode::Slot { slot, offset } => self.frame.slot_mem(slot, offset),
+            Amode::Incoming { offset } => Mem::base(Gpr::Rbp, 16 + offset),
+            Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
+            Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
+            Amode::Label { label, addend } => Mem::Label { label, addend },
+        }
+    }
+
+    fn put(&mut self, inst: Inst) {
+        self.encoder.emit(&inst);
+    }
+
+    pub fn prologue(&mut self) {
+        self.put(Inst::Push { src: Gpr::Rbp });
+        self.put(Inst::MovRR {
+            width: Width::W64,
+            dst: Gpr::Rbp,
+            src: Gpr::Rsp,
+        });
+        for index in 0..self.frame.saved.len() {
+            let src = self.frame.saved[index];
+            self.put(Inst::Push { src });
+        }
+        if self.frame.frame_bytes > 0 {
+            self.put(Inst::AluRI {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                imm: self.frame.frame_bytes as i32,
+            });
+        }
+    }
+
+    pub fn epilogue(&mut self) {
+        if self.frame.saved.is_empty() {
+            self.put(Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                src: Gpr::Rbp,
+            });
+        } else {
+            let disp = -(self.frame.saved_bytes() as i32);
+            self.put(Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::Rsp,
+                src: Mem::base(Gpr::Rbp, disp),
+            });
+            for index in (0..self.frame.saved.len()).rev() {
+                let dst = self.frame.saved[index];
+                self.put(Inst::Pop { dst });
+            }
+        }
+        self.put(Inst::Pop { dst: Gpr::Rbp });
+        self.put(Inst::Ret);
+    }
+
+    pub fn location_move(&mut self, class: RegClass, from: Location, to: Location) {
+        match (from, to) {
+            (Location::Reg(from), Location::Reg(to)) => match class {
+                RegClass::Int => self.put(Inst::MovRR {
+                    width: Width::W64,
+                    dst: preg_gpr(to),
+                    src: preg_gpr(from),
+                }),
+                RegClass::Float => self.put(Inst::MovapsRR {
+                    dst: preg_xmm(to),
+                    src: preg_xmm(from),
+                }),
+            },
+            (Location::Slot(slot), Location::Reg(to)) => {
+                let src = self.frame.spill_mem(slot);
+                match class {
+                    RegClass::Int => self.put(Inst::Load {
+                        width: Width::W64,
+                        dst: preg_gpr(to),
+                        src,
+                    }),
+                    RegClass::Float => self.put(Inst::LoadScalar {
+                        precision: Precision::F64,
+                        dst: preg_xmm(to),
+                        src,
+                    }),
+                }
+            }
+            (Location::Reg(from), Location::Slot(slot)) => {
+                let dst = self.frame.spill_mem(slot);
+                match class {
+                    RegClass::Int => self.put(Inst::Store {
+                        width: Width::W64,
+                        dst,
+                        src: preg_gpr(from),
+                    }),
+                    RegClass::Float => self.put(Inst::StoreScalar {
+                        precision: Precision::F64,
+                        dst,
+                        src: preg_xmm(from),
+                    }),
+                }
+            }
+            (Location::Slot(from), Location::Slot(to)) => {
+                let src = self.frame.spill_mem(from);
+                let dst = self.frame.spill_mem(to);
+                self.put(Inst::PushM { src });
+                self.put(Inst::PopM { dst });
+            }
+        }
+    }
+
+    pub fn inst(&mut self, inst: &MInst, next_block: Option<u32>) {
+        match *inst {
+            MInst::Alu { op, width, dst, src } => self.put(Inst::AluRR {
+                op,
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
+            MInst::AluImm { op, width, dst, imm } => self.put(Inst::AluRI {
+                op,
+                width,
+                dst: gpr(dst),
+                imm,
+            }),
+            MInst::AluMem { op, width, dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::AluRM {
+                    op,
+                    width,
+                    dst: gpr(dst),
+                    src,
+                });
+            }
+            MInst::Test { width, left, right } => self.put(Inst::TestRR {
+                width,
+                dst: gpr(left),
+                src: gpr(right),
+            }),
+            MInst::TestImm { width, left, imm } => self.put(Inst::TestRI {
+                width,
+                dst: gpr(left),
+                imm,
+            }),
+            MInst::Copy { class, dst, src } => {
+                if dst != src {
+                    match class {
+                        RegClass::Int => self.put(Inst::MovRR {
+                            width: Width::W64,
+                            dst: gpr(dst),
+                            src: gpr(src),
+                        }),
+                        RegClass::Float => self.put(Inst::MovapsRR {
+                            dst: xmm(dst),
+                            src: xmm(src),
+                        }),
+                    }
+                }
+            }
+            MInst::MovImm { width, dst, imm } => {
+                if imm == 0 {
+                    self.put(Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: gpr(dst),
+                        src: gpr(dst),
+                    });
+                } else {
+                    let width = if width == Width::W64 { Width::W64 } else { Width::W32 };
+                    let imm = if width == Width::W32 { imm as u32 as i64 } else { imm };
+                    self.put(Inst::MovRI { width, dst: gpr(dst), imm });
+                }
+            }
+            MInst::Load { width, extend, dst, src } => {
+                let src = self.mem(&src);
+                let dst = gpr(dst);
+                let inst = match (width, extend) {
+                    (Width::W64, _) => Inst::Load { width, dst, src },
+                    (Width::W32, Extend::Sign) => Inst::MovsxRM {
+                        from: ExtendFrom::W32,
+                        to: Width::W64,
+                        dst,
+                        src,
+                    },
+                    (Width::W32, _) => Inst::Load { width, dst, src },
+                    (Width::W16, Extend::Sign) => Inst::MovsxRM {
+                        from: ExtendFrom::W16,
+                        to: Width::W64,
+                        dst,
+                        src,
+                    },
+                    (Width::W16, _) => Inst::MovzxRM {
+                        from: ExtendFrom::W16,
+                        to: Width::W32,
+                        dst,
+                        src,
+                    },
+                    (Width::W8, Extend::Sign) => Inst::MovsxRM {
+                        from: ExtendFrom::W8,
+                        to: Width::W64,
+                        dst,
+                        src,
+                    },
+                    (Width::W8, _) => Inst::MovzxRM {
+                        from: ExtendFrom::W8,
+                        to: Width::W32,
+                        dst,
+                        src,
+                    },
+                };
+                self.put(inst);
+            }
+            MInst::Store { width, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::Store { width, dst, src: gpr(src) });
+            }
+            MInst::StoreImm { width, imm, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::StoreI { width, dst, imm });
+            }
+            MInst::Extend {
+                signed,
+                from,
+                to,
+                dst,
+                src,
+            } => self.extend(signed, from, to, gpr(dst), gpr(src)),
+            MInst::Lea { dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::Lea {
+                    width: Width::W64,
+                    dst: gpr(dst),
+                    src,
+                });
+            }
+            MInst::Shift { op, width, dst, amount } => self.put(Inst::ShiftRI {
+                op,
+                width,
+                dst: gpr(dst),
+                amount,
+            }),
+            MInst::ShiftCl { op, width, dst } => self.put(Inst::ShiftRCl { op, width, dst: gpr(dst) }),
+            MInst::DoubleShift {
+                op,
+                width,
+                dst,
+                src,
+                amount,
+            } => self.put(Inst::DoubleShiftRI {
+                op,
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+                amount,
+            }),
+            MInst::DoubleShiftCl { op, width, dst, src } => self.put(Inst::DoubleShiftRCl {
+                op,
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
+            MInst::Unary { op, width, dst } | MInst::MulDiv { op, width, src: dst } => self.put(Inst::Unary { op, width, dst: gpr(dst) }),
+            MInst::Imul { width, dst, src } => self.put(Inst::ImulRR {
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
+            MInst::ImulImm { width, dst, src, imm } => self.put(Inst::ImulRRI {
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+                imm,
+            }),
+            MInst::SignExtendAccumulator { width } => self.put(Inst::SignExtendAccumulator { width }),
+            MInst::Setcc { cond, dst } => self.put(Inst::Setcc { cond, dst: gpr(dst) }),
+            MInst::Cmov { cond, width, dst, src } => self.put(Inst::CmovRR {
+                cond,
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
+            MInst::BitScan { op, width, dst, src } => self.put(Inst::BitCount {
+                op,
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
+            MInst::Bswap { width, dst } => self.put(Inst::Bswap { width, dst: gpr(dst) }),
+            MInst::Xchg { width, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::XchgMR { width, dst, src: gpr(src) });
+            }
+            MInst::LockXadd { width, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::LockXadd { width, dst, src: gpr(src) });
+            }
+            MInst::LockCmpxchg { width, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::LockCmpxchg { width, dst, src: gpr(src) });
+            }
+            MInst::LockAlu { op, width, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::LockAluMR {
+                    op,
+                    width,
+                    dst,
+                    src: gpr(src),
+                });
+            }
+            MInst::Mfence => self.put(Inst::Mfence),
+            MInst::Jmp { target } => {
+                if next_block != Some(target) {
+                    self.put(Inst::Jmp { target: Label(target) });
+                }
+            }
+            MInst::Jcc { cond, taken, not_taken } => {
+                if next_block == Some(taken) {
+                    self.put(Inst::Jcc {
+                        cond: cond.invert(),
+                        target: Label(not_taken),
+                    });
+                } else {
+                    self.put(Inst::Jcc {
+                        cond,
+                        target: Label(taken),
+                    });
+                    if next_block != Some(not_taken) {
+                        self.put(Inst::Jmp { target: Label(not_taken) });
+                    }
+                }
+            }
+            MInst::Call { target, .. } => match target {
+                CallTarget::Symbol(symbol) => self.put(Inst::Call { target: symbol }),
+                CallTarget::Reg(reg) => self.put(Inst::CallR { target: gpr(reg) }),
+            },
+            MInst::Ret { .. } => self.epilogue(),
+            MInst::Trap => self.put(Inst::Ud2),
+            _ => self.float_inst(inst),
+        }
+    }
+
+    fn float_inst(&mut self, inst: &MInst) {
+        match *inst {
+            MInst::Sse { op, precision, dst, src } => self.put(Inst::SseRR {
+                op,
+                precision,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::FloatLoad { precision, dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::LoadScalar {
+                    precision,
+                    dst: xmm(dst),
+                    src,
+                });
+            }
+            MInst::FloatStore { precision, src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::StoreScalar {
+                    precision,
+                    dst,
+                    src: xmm(src),
+                });
+            }
+            MInst::MovToXmm { width, dst, src } => self.put(Inst::MovToXmm {
+                width,
+                dst: xmm(dst),
+                src: gpr(src),
+            }),
+            MInst::MovFromXmm { width, dst, src } => self.put(Inst::MovFromXmm {
+                width,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::Ucomi { precision, left, right } => self.put(Inst::Ucomi {
+                precision,
+                left: xmm(left),
+                right: xmm(right),
+            }),
+            MInst::CvtIntToFloat {
+                width,
+                precision,
+                dst,
+                src,
+            } => {
+                self.put(Inst::Logic {
+                    op: LogicOp::Xor,
+                    precision: Precision::F32,
+                    dst: xmm(dst),
+                    src: xmm(dst),
+                });
+                self.put(Inst::CvtIntToFloat {
+                    width,
+                    precision,
+                    dst: xmm(dst),
+                    src: gpr(src),
+                });
+            }
+            MInst::CvtFloatToInt {
+                width,
+                precision,
+                dst,
+                src,
+            } => self.put(Inst::CvtFloatToInt {
+                width,
+                precision,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::CvtFloatToFloat { from, dst, src } => self.put(Inst::CvtFloatToFloat {
+                from,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::Logic { op, precision, dst, src } => self.put(Inst::Logic {
+                op,
+                precision,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::CmpScalar {
+                predicate,
+                precision,
+                dst,
+                src,
+            } => self.put(Inst::CmpScalar {
+                predicate,
+                precision,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::RepMovsb => self.put(Inst::RepMovsb),
+            MInst::RepStosb => self.put(Inst::RepStosb),
+            MInst::Std => self.put(Inst::Std),
+            MInst::Cld => self.put(Inst::Cld),
+            _ => unreachable!("integer instructions are emitted by inst"),
+        }
+    }
+
+    fn extend(&mut self, signed: bool, from: Width, to: Width, dst: Gpr, src: Gpr) {
+        assert!(from < to);
+        let inst = match (signed, from) {
+            (false, Width::W32) => Inst::MovRR {
+                width: Width::W32,
+                dst,
+                src,
+            },
+            (false, Width::W8) => Inst::MovzxRR {
+                from: ExtendFrom::W8,
+                to: Width::W32,
+                dst,
+                src,
+            },
+            (false, Width::W16) => Inst::MovzxRR {
+                from: ExtendFrom::W16,
+                to: Width::W32,
+                dst,
+                src,
+            },
+            (true, Width::W8) => Inst::MovsxRR {
+                from: ExtendFrom::W8,
+                to: to.max(Width::W32),
+                dst,
+                src,
+            },
+            (true, Width::W16) => Inst::MovsxRR {
+                from: ExtendFrom::W16,
+                to: to.max(Width::W32),
+                dst,
+                src,
+            },
+            (true, Width::W32) => Inst::MovsxRR {
+                from: ExtendFrom::W32,
+                to: Width::W64,
+                dst,
+                src,
+            },
+            (_, Width::W64) => unreachable!("nothing extends from 64 bits"),
+        };
+        self.put(inst);
+    }
+}
+
+pub fn emit_function(func: &MachFunction<MInst>, allocation: &Allocation, frame: &Frame, encoder: &mut Encoder) {
+    encoder.labels_reserve(func.blocks.len() as u32);
+    let mut emitter = Emitter { encoder, frame };
+    emitter.prologue();
+    let mut edits = allocation.edits.iter().peekable();
+    for (block_index, block) in func.blocks.iter().enumerate() {
+        emitter.encoder.bind(Label(block_index as u32));
+        let next_block = if block_index + 1 < func.blocks.len() {
+            Some(block_index as u32 + 1)
+        } else {
+            None
+        };
+        for inst in block.insts_start..block.insts_end {
+            while let Some(edit) = edits.peek()
+                && edit.inst == inst
+                && !edit.after
+            {
+                emitter.location_move(edit.class, edit.from, edit.to);
+                edits.next();
+            }
+            let mut physical = func.insts[inst as usize];
+            let pregs = allocation.inst_pregs(inst);
+            let mut cursor = 0usize;
+            physical.visit(&mut |reg, _| {
+                *reg = Reg::Physical(pregs[cursor]);
+                cursor += 1;
+            });
+            assert!(cursor == pregs.len(), "operand order is stable");
+            emitter.inst(&physical, next_block);
+            while let Some(edit) = edits.peek()
+                && edit.inst == inst
+                && edit.after
+            {
+                emitter.location_move(edit.class, edit.from, edit.to);
+                edits.next();
+            }
+        }
+    }
+    assert!(edits.next().is_none(), "every edit is placed");
+}

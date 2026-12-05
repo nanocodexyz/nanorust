@@ -1,11 +1,20 @@
 pub mod asm;
+pub mod compile;
+pub mod emit;
 pub mod encode;
 pub mod inst;
+pub mod lower;
+mod lower_float;
+mod lower_inst;
+mod lower_int;
+pub mod minst;
 pub mod regs;
 pub mod sample;
 
 pub use asm::normalize_disassembly;
+pub use compile::{CodeReloc, CompiledCode, Compiler, compile_function, machine_env};
 pub use encode::{EncodeError, Encoder, Reloc, RelocKind};
 pub use inst::{Inst, Label, Mem, Scale, Symbol, SymbolAccess};
+pub use lower::{RelocTarget, Unsupported};
 pub use regs::{Cond, Gpr, Precision, Width, Xmm};
 pub use sample::{EncodedSample, encode_sample, llvm_mc_input};

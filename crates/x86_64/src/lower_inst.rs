@@ -1,0 +1,1164 @@
+use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
+use crate::lower::{
+    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width, precision, unsupported,
+};
+use crate::minst::{Amode, Extend, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
+use crate::regs::{Cond, Gpr, Width};
+use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
+use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
+
+fn virt(reg: VReg) -> Reg {
+    Reg::Virtual(reg)
+}
+
+impl Lower<'_> {
+    pub fn result(&mut self, inst: Inst, index: usize) -> Vals {
+        let value = self.body.inst_results(inst)[index];
+        self.result_vals(value)
+    }
+
+    pub fn lower_inst(&mut self, inst: Inst) -> Lowered<()> {
+        let data = self.body.insts[inst.index()];
+        match data {
+            InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::FuncAddr { .. }
+            | InstData::DataAddr { .. } => Ok(()),
+            InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
+            InstData::Binary { op, args } => self.lower_binary(inst, op, args),
+            InstData::Overflow { op, args } => self.lower_overflow(inst, op, args),
+            InstData::Icmp { cond, args } => {
+                if self.icmp_fuses(inst) {
+                    return Ok(());
+                }
+                let flag = self.emit_icmp(cond, args)?;
+                let dst = self.result(inst, 0).one();
+                self.push(MInst::Setcc {
+                    cond: flag,
+                    dst: virt(dst),
+                });
+                Ok(())
+            }
+            InstData::Fcmp { cond, args } => self.lower_fcmp(inst, cond, args),
+            InstData::Select { args } => self.lower_select(inst, args),
+            InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
+            InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
+            InstData::Store { offset, args, .. } => self.lower_store(args[0], args[1], offset),
+            InstData::TlsAddr { .. } => unsupported("thread-local address"),
+            InstData::Call { callee, args } => {
+                let args = self.body.list(args).to_vec();
+                self.lower_call(inst, callee, &args)
+            }
+            InstData::Memcpy { args } => self.lower_memcpy(args),
+            InstData::Memmove { args } => self.lower_memmove(args),
+            InstData::Memset { args } => self.lower_memset(args),
+            InstData::AtomicLoad { ty, addr, .. } => self.lower_load(inst, ty, 0, addr),
+            InstData::AtomicStore { order, args } => self.lower_atomic_store(order, args),
+            InstData::AtomicRmw { ty, op, args, .. } => self.lower_atomic_rmw(inst, ty, op, args),
+            InstData::AtomicCas { ty, args, .. } => self.lower_atomic_cas(inst, ty, args),
+            InstData::Fence { order } => {
+                if order == AtomicOrdering::SeqCst {
+                    self.push(MInst::Mfence);
+                }
+                Ok(())
+            }
+            InstData::Jump { dest } => {
+                let target = self.block_target(dest, true)?;
+                self.push(MInst::Jmp { target });
+                self.end();
+                Ok(())
+            }
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => self.lower_brif(cond, then_dest, else_dest),
+            InstData::Switch { arg, table } => self.lower_switch(arg, table),
+            InstData::Return { args } => {
+                let args = self.body.list(args).to_vec();
+                self.lower_return(&args)
+            }
+            InstData::Unreachable | InstData::Trap => {
+                self.push(MInst::Trap);
+                self.end();
+                Ok(())
+            }
+            InstData::Invoke { .. } => unsupported("invoke with a cleanup edge"),
+        }
+    }
+
+    fn icmp_fuses(&self, inst: Inst) -> bool {
+        let Some(next) = self.next_inst() else {
+            return false;
+        };
+        let result = self.body.inst_results(inst)[0];
+        if self.use_count(result) != 1 {
+            return false;
+        }
+        match self.body.insts[next.index()] {
+            InstData::Brif { cond, .. } => self.body.resolve(cond) == result,
+            _ => false,
+        }
+    }
+
+    pub fn emit_icmp(&mut self, cond: IntCC, args: [Value; 2]) -> Lowered<Cond> {
+        let ty = self.value_type(args[0]);
+        if ty == Type::I128 {
+            return self.emit_icmp_wide(cond, args);
+        }
+        let width = int_width(ty);
+        let left = self.get_one(args[0])?;
+        if let Some(imm) = self.imm32_of(args[1]) {
+            self.push(MInst::AluImm {
+                op: AluOp::Cmp,
+                width,
+                dst: virt(left),
+                imm,
+            });
+        } else {
+            let right = self.get_one(args[1])?;
+            self.push(MInst::Alu {
+                op: AluOp::Cmp,
+                width,
+                dst: virt(left),
+                src: virt(right),
+            });
+        }
+        Ok(int_cond(cond))
+    }
+
+    fn lower_brif(&mut self, cond: Value, then_dest: nanorust_ir::BlockCall, else_dest: nanorust_ir::BlockCall) -> Lowered<()> {
+        let taken = self.block_target(then_dest, false)?;
+        let not_taken = self.block_target(else_dest, false)?;
+        let fused = match self.defining(cond) {
+            Some(InstData::Icmp { cond: code, args }) if self.use_count(cond) == 1 && self.fused_here(cond) => Some((*code, *args)),
+            _ => None,
+        };
+        let flag = match fused {
+            Some((code, args)) => self.emit_icmp(code, args)?,
+            None => {
+                let ty = self.value_type(cond);
+                let reg = if ty == Type::I128 {
+                    let (lo, hi) = self.get_two(cond)?;
+                    let merged = self.int();
+                    self.copy(RegClass::Int, merged, lo);
+                    self.push(MInst::Alu {
+                        op: AluOp::Or,
+                        width: Width::W64,
+                        dst: virt(merged),
+                        src: virt(hi),
+                    });
+                    merged
+                } else {
+                    self.get_one(cond)?
+                };
+                let width = if ty == Type::I128 { Width::W64 } else { int_width(ty) };
+                self.push(MInst::Test {
+                    width,
+                    left: virt(reg),
+                    right: virt(reg),
+                });
+                Cond::Ne
+            }
+        };
+        self.push(MInst::Jcc {
+            cond: flag,
+            taken,
+            not_taken,
+        });
+        self.end();
+        Ok(())
+    }
+
+    fn fused_here(&self, cond: Value) -> bool {
+        let cond = self.body.resolve(cond);
+        let nanorust_ir::ValueDef::Result(def, _) = self.body.values[cond.index()].def else {
+            return false;
+        };
+        self.prev_inst() == Some(def)
+    }
+
+    fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
+        let ty = self.value_type(arg);
+        if ty == Type::I128 {
+            return unsupported("switch on a 128-bit value");
+        }
+        let width = int_width(ty);
+        let data = self.body.jump_tables[table.index()].clone();
+        let reg = self.get_one(arg)?;
+        for (case, call) in &data.cases {
+            let taken = self.block_target(*call, false)?;
+            let next = self.new_block_id();
+            self.func.edge(next, &[]);
+            let imm = ty.sign_extend(*case);
+            match i32::try_from(imm) {
+                Ok(imm) => self.push(MInst::AluImm {
+                    op: AluOp::Cmp,
+                    width,
+                    dst: virt(reg),
+                    imm,
+                }),
+                Err(_) => {
+                    let wide = self.imm_reg(imm as i64);
+                    self.push(MInst::Alu {
+                        op: AluOp::Cmp,
+                        width,
+                        dst: virt(reg),
+                        src: virt(wide),
+                    });
+                }
+            }
+            self.push(MInst::Jcc {
+                cond: Cond::E,
+                taken,
+                not_taken: next,
+            });
+            self.end();
+            self.begin(next, &[]);
+        }
+        let target = self.block_target(data.default, true)?;
+        self.push(MInst::Jmp { target });
+        self.end();
+        Ok(())
+    }
+
+    fn extend_for_abi(&mut self, kind: ParamKind, ty: Type, reg: VReg) -> VReg {
+        let signed = match kind {
+            ParamKind::Zext => false,
+            ParamKind::Sext => true,
+            _ => return reg,
+        };
+        if !matches!(ty, Type::I8 | Type::I16) {
+            return reg;
+        }
+        let dst = self.int();
+        self.push(MInst::Extend {
+            signed,
+            from: int_width(ty),
+            to: Width::W32,
+            dst: virt(dst),
+            src: virt(reg),
+        });
+        dst
+    }
+
+    fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<()> {
+        let sig = self.callee_signature(callee);
+        let layout = classify_params(&sig.params)?;
+        let returns = classify_returns(&sig.returns)?;
+        let (target, skip) = self.call_target(callee, args)?;
+        let args = &args[skip..];
+        assert!(args.len() == layout.locs.len());
+        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
+        let mut uses = PRegSet::EMPTY;
+        for (index, (arg, loc)) in args.iter().zip(layout.locs.iter()).enumerate() {
+            let vals = self.get(*arg)?;
+            let ty = self.value_type(*arg);
+            match (*loc, vals) {
+                (ArgLoc::Int(gpr), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(sig.params[index].kind, ty, reg);
+                    moves.push((gpr_reg(gpr), reg, RegClass::Int));
+                    uses.insert(gpr_preg(gpr));
+                }
+                (ArgLoc::IntPair(lo_gpr, hi_gpr), Vals::Two(lo, hi)) => {
+                    moves.push((gpr_reg(lo_gpr), lo, RegClass::Int));
+                    moves.push((gpr_reg(hi_gpr), hi, RegClass::Int));
+                    uses.insert(gpr_preg(lo_gpr));
+                    uses.insert(gpr_preg(hi_gpr));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((xmm_reg(number), reg, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                (ArgLoc::Stack { offset }, Vals::One(reg)) => {
+                    let dst = Amode::Outgoing { offset: offset as i32 };
+                    if ty.is_float() {
+                        self.push(MInst::FloatStore {
+                            precision: precision(ty),
+                            src: virt(reg),
+                            dst,
+                        });
+                    } else {
+                        let reg = self.extend_for_abi(sig.params[index].kind, ty, reg);
+                        self.push(MInst::Store {
+                            width: Width::W64,
+                            src: virt(reg),
+                            dst,
+                        });
+                    }
+                }
+                (ArgLoc::StackPair { offset }, Vals::Two(lo, hi)) => {
+                    let offset = offset as i32;
+                    self.push(MInst::Store {
+                        width: Width::W64,
+                        src: virt(lo),
+                        dst: Amode::Outgoing { offset },
+                    });
+                    self.push(MInst::Store {
+                        width: Width::W64,
+                        src: virt(hi),
+                        dst: Amode::Outgoing { offset: offset + 8 },
+                    });
+                }
+                _ => unreachable!("argument shape matches its location"),
+            }
+        }
+        self.note_outgoing(layout.stack_bytes);
+        for (dst, src, class) in moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: virt(src),
+            });
+        }
+        let mut defs = PRegSet::EMPTY;
+        for loc in &returns {
+            match *loc {
+                ArgLoc::Int(gpr) => defs.insert(gpr_preg(gpr)),
+                ArgLoc::IntPair(lo, hi) => {
+                    defs.insert(gpr_preg(lo));
+                    defs.insert(gpr_preg(hi));
+                }
+                ArgLoc::Float(number) => defs.insert(xmm_preg(number)),
+                _ => unreachable!("returns live in registers"),
+            }
+        }
+        self.push(MInst::Call {
+            target,
+            uses,
+            defs,
+            clobbers: caller_saved(),
+        });
+        for (index, loc) in returns.iter().enumerate() {
+            let vals = self.result(inst, index);
+            match (*loc, vals) {
+                (ArgLoc::Int(gpr), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: virt(dst),
+                    src: gpr_reg(gpr),
+                }),
+                (ArgLoc::IntPair(lo_gpr, hi_gpr), Vals::Two(lo, hi)) => {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(lo),
+                        src: gpr_reg(lo_gpr),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(hi),
+                        src: gpr_reg(hi_gpr),
+                    });
+                }
+                (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
+                    class: RegClass::Float,
+                    dst: virt(dst),
+                    src: xmm_reg(number),
+                }),
+                _ => unreachable!("return shape matches its location"),
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
+        let returns = classify_returns(&self.sig.returns)?;
+        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
+        let mut uses = PRegSet::EMPTY;
+        for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
+            let vals = self.get(*arg)?;
+            let ty = self.value_type(*arg);
+            match (*loc, vals) {
+                (ArgLoc::Int(gpr), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(self.sig.returns[index].kind, ty, reg);
+                    moves.push((gpr_reg(gpr), reg, RegClass::Int));
+                    uses.insert(gpr_preg(gpr));
+                }
+                (ArgLoc::IntPair(lo_gpr, hi_gpr), Vals::Two(lo, hi)) => {
+                    moves.push((gpr_reg(lo_gpr), lo, RegClass::Int));
+                    moves.push((gpr_reg(hi_gpr), hi, RegClass::Int));
+                    uses.insert(gpr_preg(lo_gpr));
+                    uses.insert(gpr_preg(hi_gpr));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((xmm_reg(number), reg, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                _ => unreachable!("return shape matches its location"),
+            }
+        }
+        if returns.is_empty() && self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret) {
+            let entry = self.body.entry();
+            let pointer = self.body.block_params(entry)[0];
+            let reg = self.get_one(pointer)?;
+            moves.push((gpr_reg(Gpr::Rax), reg, RegClass::Int));
+            uses.insert(gpr_preg(Gpr::Rax));
+        }
+        for (dst, src, class) in moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: virt(src),
+            });
+        }
+        self.push(MInst::Ret { uses });
+        self.end();
+        Ok(())
+    }
+
+    fn offset_amode(amode: Amode, delta: i32) -> Amode {
+        match amode {
+            Amode::Base { base, index, disp } => Amode::Base {
+                base,
+                index,
+                disp: disp + delta,
+            },
+            Amode::Slot { slot, offset } => Amode::Slot {
+                slot,
+                offset: offset + delta,
+            },
+            Amode::Incoming { offset } => Amode::Incoming { offset: offset + delta },
+            Amode::Outgoing { offset } => Amode::Outgoing { offset: offset + delta },
+            Amode::Symbol { symbol, addend, access } => Amode::Symbol {
+                symbol,
+                addend: addend + delta,
+                access,
+            },
+            Amode::Label { label, addend } => Amode::Label {
+                label,
+                addend: addend + delta,
+            },
+        }
+    }
+
+    fn lower_load(&mut self, inst: Inst, ty: Type, offset: i32, addr: Value) -> Lowered<()> {
+        if offset.checked_add(8).is_none() {
+            return unsupported("load offset near the i32 limit");
+        }
+        let amode = self.amode(addr, offset)?;
+        let vals = self.result(inst, 0);
+        match vals {
+            Vals::Two(lo, hi) => {
+                self.push(MInst::Load {
+                    width: Width::W64,
+                    extend: Extend::None,
+                    dst: virt(lo),
+                    src: amode,
+                });
+                self.push(MInst::Load {
+                    width: Width::W64,
+                    extend: Extend::None,
+                    dst: virt(hi),
+                    src: Self::offset_amode(amode, 8),
+                });
+            }
+            Vals::One(dst) if ty.is_float() => self.push(MInst::FloatLoad {
+                precision: precision(ty),
+                dst: virt(dst),
+                src: amode,
+            }),
+            Vals::One(dst) => self.push(MInst::Load {
+                width: int_width(ty),
+                extend: Extend::None,
+                dst: virt(dst),
+                src: amode,
+            }),
+        }
+        Ok(())
+    }
+
+    fn lower_store(&mut self, value: Value, addr: Value, offset: i32) -> Lowered<()> {
+        if offset.checked_add(8).is_none() {
+            return unsupported("store offset near the i32 limit");
+        }
+        let ty = self.value_type(value);
+        if ty != Type::I128
+            && !ty.is_float()
+            && let Some(imm) = self.imm32_of(value)
+        {
+            let amode = self.amode(addr, offset)?;
+            self.push(MInst::StoreImm {
+                width: int_width(ty),
+                imm,
+                dst: amode,
+            });
+            return Ok(());
+        }
+        let vals = self.get(value)?;
+        let amode = self.amode(addr, offset)?;
+        match vals {
+            Vals::Two(lo, hi) => {
+                self.push(MInst::Store {
+                    width: Width::W64,
+                    src: virt(lo),
+                    dst: amode,
+                });
+                self.push(MInst::Store {
+                    width: Width::W64,
+                    src: virt(hi),
+                    dst: Self::offset_amode(amode, 8),
+                });
+            }
+            Vals::One(reg) if ty.is_float() => self.push(MInst::FloatStore {
+                precision: precision(ty),
+                src: virt(reg),
+                dst: amode,
+            }),
+            Vals::One(reg) => self.push(MInst::Store {
+                width: int_width(ty),
+                src: virt(reg),
+                dst: amode,
+            }),
+        }
+        Ok(())
+    }
+
+    fn length_reg(&mut self, len: Value) -> Lowered<VReg> {
+        let ty = self.value_type(len);
+        let reg = match ty {
+            Type::I128 => self.get_two(len)?.0,
+            _ => self.get_one(len)?,
+        };
+        if matches!(ty, Type::I64 | Type::Ptr | Type::I128) {
+            return Ok(reg);
+        }
+        let dst = self.int();
+        self.push(MInst::Extend {
+            signed: false,
+            from: int_width(ty),
+            to: Width::W64,
+            dst: virt(dst),
+            src: virt(reg),
+        });
+        Ok(dst)
+    }
+
+    fn lower_memcpy(&mut self, args: [Value; 3]) -> Lowered<()> {
+        let dst = self.get_one(args[0])?;
+        let src = self.get_one(args[1])?;
+        let len = self.length_reg(args[2])?;
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdi),
+            src: virt(dst),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rsi),
+            src: virt(src),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(len),
+        });
+        self.push(MInst::RepMovsb);
+        Ok(())
+    }
+
+    fn lower_memset(&mut self, args: [Value; 3]) -> Lowered<()> {
+        let dst = self.get_one(args[0])?;
+        let byte = self.get_one(args[1])?;
+        let len = self.length_reg(args[2])?;
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdi),
+            src: virt(dst),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rax),
+            src: virt(byte),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(len),
+        });
+        self.push(MInst::RepStosb);
+        Ok(())
+    }
+
+    fn lower_memmove(&mut self, args: [Value; 3]) -> Lowered<()> {
+        let dst = self.get_one(args[0])?;
+        let src = self.get_one(args[1])?;
+        let len = self.length_reg(args[2])?;
+        let distance = self.int();
+        self.copy(RegClass::Int, distance, dst);
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W64,
+            dst: virt(distance),
+            src: virt(src),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Cmp,
+            width: Width::W64,
+            dst: virt(distance),
+            src: virt(len),
+        });
+        let forward = self.new_block_id();
+        let backward = self.new_block_id();
+        let done = self.new_block_id();
+        self.func.edge(forward, &[]);
+        self.func.edge(backward, &[]);
+        self.push(MInst::Jcc {
+            cond: Cond::Ae,
+            taken: forward,
+            not_taken: backward,
+        });
+        self.end();
+        self.begin(backward, &[]);
+        let last_dst = self.int();
+        let last_src = self.int();
+        let index = Some((virt(len), crate::inst::Scale::S1));
+        self.push(MInst::Lea {
+            dst: virt(last_dst),
+            src: Amode::Base {
+                base: virt(dst),
+                index,
+                disp: -1,
+            },
+        });
+        self.push(MInst::Lea {
+            dst: virt(last_src),
+            src: Amode::Base {
+                base: virt(src),
+                index,
+                disp: -1,
+            },
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdi),
+            src: virt(last_dst),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rsi),
+            src: virt(last_src),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(len),
+        });
+        self.push(MInst::Std);
+        self.push(MInst::RepMovsb);
+        self.push(MInst::Cld);
+        self.func.edge(done, &[]);
+        self.push(MInst::Jmp { target: done });
+        self.end();
+        self.begin(forward, &[]);
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdi),
+            src: virt(dst),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rsi),
+            src: virt(src),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(len),
+        });
+        self.push(MInst::RepMovsb);
+        self.func.edge(done, &[]);
+        self.push(MInst::Jmp { target: done });
+        self.end();
+        self.begin(done, &[]);
+        Ok(())
+    }
+
+    fn lower_atomic_store(&mut self, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
+        let ty = self.value_type(args[0]);
+        if ty == Type::I128 {
+            return unsupported("128-bit atomic store");
+        }
+        if order != AtomicOrdering::SeqCst {
+            return self.lower_store(args[0], args[1], 0);
+        }
+        let value = self.get_one(args[0])?;
+        let amode = self.amode(args[1], 0)?;
+        let tmp = self.int();
+        self.copy(RegClass::Int, tmp, value);
+        self.push(MInst::Xchg {
+            width: int_width(ty),
+            src: virt(tmp),
+            dst: amode,
+        });
+        Ok(())
+    }
+
+    fn lower_atomic_rmw(&mut self, inst: Inst, ty: Type, op: RmwOp, args: [Value; 2]) -> Lowered<()> {
+        if ty == Type::I128 {
+            return unsupported("128-bit atomic read-modify-write");
+        }
+        let width = int_width(ty);
+        let value = self.get_one(args[1])?;
+        let amode = self.amode(args[0], 0)?;
+        let dst = self.result(inst, 0).one();
+        match op {
+            RmwOp::Xchg | RmwOp::Add | RmwOp::Sub => {
+                self.copy(RegClass::Int, dst, value);
+                if op == RmwOp::Sub {
+                    self.unary(XUnary::Neg, Width::W64, dst);
+                }
+                if op == RmwOp::Xchg {
+                    self.push(MInst::Xchg {
+                        width,
+                        src: virt(dst),
+                        dst: amode,
+                    });
+                } else {
+                    self.push(MInst::LockXadd {
+                        width,
+                        src: virt(dst),
+                        dst: amode,
+                    });
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let old = self.int();
+        self.push(MInst::Load {
+            width,
+            extend: Extend::None,
+            dst: virt(old),
+            src: amode,
+        });
+        let head = self.new_block_id();
+        let done = self.new_block_id();
+        self.func.edge(head, &[]);
+        self.push(MInst::Jmp { target: head });
+        self.end();
+        self.begin(head, &[]);
+        let new = self.int();
+        self.copy(RegClass::Int, new, old);
+        match op {
+            RmwOp::And | RmwOp::Nand => {
+                self.push(MInst::Alu {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: virt(new),
+                    src: virt(value),
+                });
+                if op == RmwOp::Nand {
+                    self.unary(XUnary::Not, Width::W64, new);
+                }
+            }
+            RmwOp::Or => self.push(MInst::Alu {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: virt(new),
+                src: virt(value),
+            }),
+            RmwOp::Xor => self.push(MInst::Alu {
+                op: AluOp::Xor,
+                width: Width::W64,
+                dst: virt(new),
+                src: virt(value),
+            }),
+            RmwOp::Smax | RmwOp::Smin | RmwOp::Umax | RmwOp::Umin => {
+                self.push(MInst::Alu {
+                    op: AluOp::Cmp,
+                    width,
+                    dst: virt(new),
+                    src: virt(value),
+                });
+                let cond = match op {
+                    RmwOp::Smax => Cond::L,
+                    RmwOp::Smin => Cond::G,
+                    RmwOp::Umax => Cond::B,
+                    _ => Cond::A,
+                };
+                self.push(MInst::Cmov {
+                    cond,
+                    width: Width::W64,
+                    dst: virt(new),
+                    src: virt(value),
+                });
+            }
+            _ => unreachable!("handled above"),
+        }
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rax),
+            src: virt(old),
+        });
+        self.push(MInst::LockCmpxchg {
+            width,
+            src: virt(new),
+            dst: amode,
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(old),
+            src: gpr_reg(Gpr::Rax),
+        });
+        self.func.edge(head, &[]);
+        self.func.edge(done, &[]);
+        self.push(MInst::Jcc {
+            cond: Cond::Ne,
+            taken: head,
+            not_taken: done,
+        });
+        self.end();
+        self.begin(done, &[]);
+        self.copy(RegClass::Int, dst, old);
+        Ok(())
+    }
+
+    fn lower_atomic_cas(&mut self, inst: Inst, ty: Type, args: [Value; 3]) -> Lowered<()> {
+        if ty == Type::I128 {
+            return unsupported("128-bit compare-and-swap");
+        }
+        let width = int_width(ty);
+        let expected = self.get_one(args[1])?;
+        let replacement = self.get_one(args[2])?;
+        let amode = self.amode(args[0], 0)?;
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rax),
+            src: virt(expected),
+        });
+        self.push(MInst::LockCmpxchg {
+            width,
+            src: virt(replacement),
+            dst: amode,
+        });
+        let old = self.result(inst, 0).one();
+        let flag = self.result(inst, 1).one();
+        self.push(MInst::Setcc {
+            cond: Cond::E,
+            dst: virt(flag),
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: virt(old),
+            src: gpr_reg(Gpr::Rax),
+        });
+        Ok(())
+    }
+
+    pub fn shift_amount_to_rcx(&mut self, amount: Value, bits: u32) -> Lowered<()> {
+        let ty = self.value_type(amount);
+        let reg = if ty == Type::I128 {
+            self.get_two(amount)?.0
+        } else {
+            self.get_one(amount)?
+        };
+        if bits >= 32 {
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rcx),
+                src: virt(reg),
+            });
+            return Ok(());
+        }
+        let masked = self.int();
+        self.copy(RegClass::Int, masked, reg);
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(masked),
+            imm: bits as i32 - 1,
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(masked),
+        });
+        Ok(())
+    }
+
+    pub fn widen(&mut self, signed: bool, ty: Type, reg: VReg) -> VReg {
+        let from = int_width(ty);
+        if from == Width::W64 {
+            return reg;
+        }
+        let dst = self.int();
+        self.push(MInst::Extend {
+            signed,
+            from,
+            to: Width::W64,
+            dst: virt(dst),
+            src: virt(reg),
+        });
+        dst
+    }
+
+    pub fn widen32(&mut self, signed: bool, ty: Type, reg: VReg) -> VReg {
+        let from = int_width(ty);
+        if from >= Width::W32 {
+            return reg;
+        }
+        let dst = self.int();
+        self.push(MInst::Extend {
+            signed,
+            from,
+            to: Width::W32,
+            dst: virt(dst),
+            src: virt(reg),
+        });
+        dst
+    }
+
+    pub fn lower_unary_int(&mut self, inst: Inst, op: UnaryOp, arg: Value) -> Lowered<()> {
+        let ty = self.value_type(arg);
+        if ty == Type::I128 {
+            return self.lower_unary_wide(inst, op, arg);
+        }
+        let src = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let bits = ty.bits();
+        match op {
+            UnaryOp::Ineg | UnaryOp::Bnot => {
+                self.copy(RegClass::Int, dst, src);
+                let op = if op == UnaryOp::Ineg { XUnary::Neg } else { XUnary::Not };
+                self.unary(op, op_width(ty), dst);
+            }
+            UnaryOp::Clz => {
+                let wide = self.widen32(false, ty, src);
+                let width = op_width(ty);
+                let scan = self.int();
+                let fallback = self.imm_reg(if width == Width::W64 { 127 } else { 63 });
+                self.push(MInst::BitScan {
+                    op: BitCountOp::Bsr,
+                    width,
+                    dst: virt(scan),
+                    src: virt(wide),
+                });
+                self.push(MInst::Cmov {
+                    cond: Cond::E,
+                    width,
+                    dst: virt(scan),
+                    src: virt(fallback),
+                });
+                let top = if width == Width::W64 { 63 } else { 31 };
+                self.push(MInst::AluImm {
+                    op: AluOp::Xor,
+                    width,
+                    dst: virt(scan),
+                    imm: top,
+                });
+                if bits < 32 {
+                    self.push(MInst::AluImm {
+                        op: AluOp::Sub,
+                        width: Width::W32,
+                        dst: virt(scan),
+                        imm: 32 - bits as i32,
+                    });
+                }
+                self.copy(RegClass::Int, dst, scan);
+            }
+            UnaryOp::Ctz => {
+                let width = op_width(ty);
+                if bits < 32 {
+                    let wide = self.int();
+                    self.copy(RegClass::Int, wide, src);
+                    self.push(MInst::AluImm {
+                        op: AluOp::Or,
+                        width: Width::W32,
+                        dst: virt(wide),
+                        imm: 1 << bits,
+                    });
+                    self.push(MInst::BitScan {
+                        op: BitCountOp::Bsf,
+                        width: Width::W32,
+                        dst: virt(dst),
+                        src: virt(wide),
+                    });
+                } else {
+                    let fallback = self.imm_reg(bits as i64);
+                    self.push(MInst::BitScan {
+                        op: BitCountOp::Bsf,
+                        width,
+                        dst: virt(dst),
+                        src: virt(src),
+                    });
+                    self.push(MInst::Cmov {
+                        cond: Cond::E,
+                        width,
+                        dst: virt(dst),
+                        src: virt(fallback),
+                    });
+                }
+            }
+            UnaryOp::Popcnt => {
+                let wide = self.widen(false, ty, src);
+                self.popcount64(dst, wide);
+            }
+            UnaryOp::Bswap => match bits {
+                8 => self.copy(RegClass::Int, dst, src),
+                16 => {
+                    self.copy(RegClass::Int, dst, src);
+                    self.push(MInst::Shift {
+                        op: ShiftOp::Rol,
+                        width: Width::W16,
+                        dst: virt(dst),
+                        amount: 8,
+                    });
+                }
+                _ => {
+                    self.copy(RegClass::Int, dst, src);
+                    self.push(MInst::Bswap {
+                        width: op_width(ty),
+                        dst: virt(dst),
+                    });
+                }
+            },
+            UnaryOp::Bitrev => {
+                let wide = self.widen(false, ty, src);
+                self.bit_reverse64(dst, wide);
+                if bits < 64 {
+                    self.push(MInst::Shift {
+                        op: ShiftOp::Shr,
+                        width: Width::W64,
+                        dst: virt(dst),
+                        amount: (64 - bits) as u8,
+                    });
+                }
+            }
+            _ => unreachable!("float unary operations are lowered elsewhere"),
+        }
+        Ok(())
+    }
+
+    pub fn popcount64(&mut self, dst: VReg, src: VReg) {
+        let x = self.int();
+        let t = self.int();
+        self.copy(RegClass::Int, x, src);
+        self.copy(RegClass::Int, t, src);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: virt(t),
+            amount: 1,
+        });
+        let m1 = self.imm_reg(0x5555_5555_5555_5555);
+        self.push(MInst::Alu {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: virt(t),
+            src: virt(m1),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(t),
+        });
+        let m2 = self.imm_reg(0x3333_3333_3333_3333);
+        let u = self.int();
+        self.copy(RegClass::Int, u, x);
+        self.push(MInst::Alu {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: virt(u),
+            src: virt(m2),
+        });
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: virt(x),
+            amount: 2,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(m2),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(u),
+        });
+        let v = self.int();
+        self.copy(RegClass::Int, v, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: virt(v),
+            amount: 4,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(v),
+        });
+        let m4 = self.imm_reg(0x0f0f_0f0f_0f0f_0f0f);
+        self.push(MInst::Alu {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(m4),
+        });
+        let h01 = self.imm_reg(0x0101_0101_0101_0101);
+        self.push(MInst::Imul {
+            width: Width::W64,
+            dst: virt(x),
+            src: virt(h01),
+        });
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: virt(x),
+            amount: 56,
+        });
+        self.copy(RegClass::Int, dst, x);
+    }
+
+    pub fn bit_reverse64(&mut self, dst: VReg, src: VReg) {
+        let x = self.int();
+        self.copy(RegClass::Int, x, src);
+        let steps: [(u8, i64); 3] = [(1, 0x5555_5555_5555_5555), (2, 0x3333_3333_3333_3333), (4, 0x0f0f_0f0f_0f0f_0f0f)];
+        for (shift, mask) in steps {
+            let mask = self.imm_reg(mask);
+            let high = self.int();
+            self.copy(RegClass::Int, high, x);
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: virt(high),
+                amount: shift,
+            });
+            self.push(MInst::Alu {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: virt(high),
+                src: virt(mask),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: virt(x),
+                src: virt(mask),
+            });
+            self.push(MInst::Shift {
+                op: ShiftOp::Shl,
+                width: Width::W64,
+                dst: virt(x),
+                amount: shift,
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: virt(x),
+                src: virt(high),
+            });
+        }
+        self.push(MInst::Bswap {
+            width: Width::W64,
+            dst: virt(x),
+        });
+        self.copy(RegClass::Int, dst, x);
+    }
+}

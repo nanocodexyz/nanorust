@@ -1,0 +1,115 @@
+use crate::emit::{Frame, emit_function};
+use crate::encode::{Encoder, RelocKind};
+use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::minst::{gpr_preg, xmm_preg};
+use crate::regs::Gpr;
+use nanorust_codegen::{Allocation, Allocator, MachineEnv, RegClass};
+use nanorust_ir::{FuncId, Module};
+
+pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
+    Gpr::Rax,
+    Gpr::Rcx,
+    Gpr::Rdx,
+    Gpr::Rsi,
+    Gpr::Rdi,
+    Gpr::R8,
+    Gpr::R9,
+    Gpr::R10,
+    Gpr::Rbx,
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+];
+pub const SCRATCH_GPR: Gpr = Gpr::R11;
+pub const SCRATCH_XMM: u8 = 15;
+pub const FUNCTION_ALIGN_BYTES: u64 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CodeReloc {
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub target: RelocTarget,
+    pub addend: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct CompiledCode {
+    pub code: Vec<u8>,
+    pub relocs: Vec<CodeReloc>,
+}
+
+pub fn machine_env() -> MachineEnv {
+    let ints = ALLOCATABLE_GPRS.iter().map(|gpr| gpr_preg(*gpr)).collect();
+    let floats = (0..SCRATCH_XMM).map(xmm_preg).collect();
+    let _ = RegClass::Int;
+    MachineEnv {
+        order: [ints, floats],
+        scratch: [gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)],
+    }
+}
+
+pub struct Compiler {
+    env: MachineEnv,
+    allocator: Allocator,
+    allocation: Allocation,
+    encoder: Encoder,
+}
+
+impl Default for Compiler {
+    fn default() -> Self {
+        Compiler::new()
+    }
+}
+
+impl Compiler {
+    pub fn new() -> Compiler {
+        Compiler {
+            env: machine_env(),
+            allocator: Allocator::new(),
+            allocation: Allocation::default(),
+            encoder: Encoder::new(),
+        }
+    }
+
+    pub fn lower(&self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
+        Lower::new(module, func)?.lower_function()
+    }
+
+    pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
+        let lowered = self.lower(module, func)?;
+        self.allocator.allocate(&lowered.func, &self.env, &mut self.allocation);
+        let Some(frame) = Frame::layout(
+            &lowered.slots,
+            self.allocation.spill_slots,
+            lowered.outgoing_bytes,
+            self.allocation.used,
+        ) else {
+            return unsupported("stack frame larger than FRAME_BYTES_MAX");
+        };
+        self.encoder.clear();
+        emit_function(&lowered.func, &self.allocation, &frame, &mut self.encoder);
+        if self.encoder.finish().is_err() {
+            return unsupported("function code larger than CODE_BYTES_MAX");
+        }
+        let relocs = self
+            .encoder
+            .relocs
+            .iter()
+            .map(|reloc| CodeReloc {
+                offset: reloc.offset,
+                kind: reloc.kind,
+                target: lowered.symbols[reloc.symbol.0 as usize],
+                addend: reloc.addend,
+            })
+            .collect();
+        Ok(CompiledCode {
+            code: self.encoder.bytes.clone(),
+            relocs,
+        })
+    }
+}
+
+pub fn compile_function(module: &Module, func: FuncId) -> Lowered<CompiledCode> {
+    Compiler::new().compile_function(module, func)
+}

@@ -343,6 +343,12 @@ pub enum Inst {
     Pop {
         dst: Gpr,
     },
+    PushM {
+        src: Mem,
+    },
+    PopM {
+        dst: Mem,
+    },
     XchgMR {
         width: Width,
         dst: Mem,
@@ -387,6 +393,8 @@ pub enum Inst {
     Nop,
     RepMovsb,
     RepStosb,
+    Std,
+    Cld,
     SseRR {
         op: SseOp,
         precision: Precision,
@@ -468,4 +476,44 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    CmpScalar {
+        predicate: FloatPredicate,
+        precision: Precision,
+        dst: Xmm,
+        src: Xmm,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum FloatPredicate {
+    Eq,
+    Lt,
+    Le,
+    Unord,
+    Neq,
+    Nlt,
+    Nle,
+    Ord,
+}
+
+pub const FLOAT_PREDICATES: [FloatPredicate; 8] = [
+    FloatPredicate::Eq,
+    FloatPredicate::Lt,
+    FloatPredicate::Le,
+    FloatPredicate::Unord,
+    FloatPredicate::Neq,
+    FloatPredicate::Nlt,
+    FloatPredicate::Nle,
+    FloatPredicate::Ord,
+];
+
+impl FloatPredicate {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn name(self) -> &'static str {
+        const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
+        NAMES[self as usize]
+    }
 }

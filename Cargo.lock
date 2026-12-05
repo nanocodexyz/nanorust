@@ -62,3 +62,7 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-x86-64"
 version = "0.1.0"
+dependencies = [
+ "nanorust-codegen",
+ "nanorust-ir",
+]

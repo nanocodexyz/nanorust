@@ -1,0 +1,466 @@
+use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp};
+use crate::regs::{Cond, Gpr, Precision, Width};
+use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
+
+pub fn gpr_preg(gpr: Gpr) -> PReg {
+    PReg::new(RegClass::Int, gpr.number())
+}
+
+pub fn xmm_preg(number: u8) -> PReg {
+    PReg::new(RegClass::Float, number)
+}
+
+pub fn gpr_reg(gpr: Gpr) -> Reg {
+    Reg::Physical(gpr_preg(gpr))
+}
+
+pub fn xmm_reg(number: u8) -> Reg {
+    Reg::Physical(xmm_preg(number))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Amode {
+    Base { base: Reg, index: Option<(Reg, Scale)>, disp: i32 },
+    Slot { slot: u32, offset: i32 },
+    Incoming { offset: i32 },
+    Outgoing { offset: i32 },
+    Symbol { symbol: Symbol, addend: i32, access: SymbolAccess },
+    Label { label: Label, addend: i32 },
+}
+
+impl Amode {
+    pub fn base(base: Reg, disp: i32) -> Amode {
+        Amode::Base { base, index: None, disp }
+    }
+
+    fn visit(&mut self, f: &mut impl FnMut(&mut Reg, OperandKind)) {
+        if let Amode::Base { base, index, .. } = self {
+            f(base, OperandKind::Use);
+            if let Some((index, _)) = index {
+                f(index, OperandKind::Use);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Extend {
+    None,
+    Zero,
+    Sign,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallTarget {
+    Symbol(Symbol),
+    Reg(Reg),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MInst {
+    Alu {
+        op: AluOp,
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    AluImm {
+        op: AluOp,
+        width: Width,
+        dst: Reg,
+        imm: i32,
+    },
+    AluMem {
+        op: AluOp,
+        width: Width,
+        dst: Reg,
+        src: Amode,
+    },
+    Test {
+        width: Width,
+        left: Reg,
+        right: Reg,
+    },
+    TestImm {
+        width: Width,
+        left: Reg,
+        imm: i32,
+    },
+    Copy {
+        class: RegClass,
+        dst: Reg,
+        src: Reg,
+    },
+    MovImm {
+        width: Width,
+        dst: Reg,
+        imm: i64,
+    },
+    Load {
+        width: Width,
+        extend: Extend,
+        dst: Reg,
+        src: Amode,
+    },
+    Store {
+        width: Width,
+        src: Reg,
+        dst: Amode,
+    },
+    StoreImm {
+        width: Width,
+        imm: i32,
+        dst: Amode,
+    },
+    Extend {
+        signed: bool,
+        from: Width,
+        to: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    Lea {
+        dst: Reg,
+        src: Amode,
+    },
+    Shift {
+        op: ShiftOp,
+        width: Width,
+        dst: Reg,
+        amount: u8,
+    },
+    ShiftCl {
+        op: ShiftOp,
+        width: Width,
+        dst: Reg,
+    },
+    DoubleShift {
+        op: DoubleShiftOp,
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        amount: u8,
+    },
+    DoubleShiftCl {
+        op: DoubleShiftOp,
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    Unary {
+        op: UnaryOp,
+        width: Width,
+        dst: Reg,
+    },
+    MulDiv {
+        op: UnaryOp,
+        width: Width,
+        src: Reg,
+    },
+    Imul {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    ImulImm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        imm: i32,
+    },
+    SignExtendAccumulator {
+        width: Width,
+    },
+    Setcc {
+        cond: Cond,
+        dst: Reg,
+    },
+    Cmov {
+        cond: Cond,
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    BitScan {
+        op: BitCountOp,
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    Bswap {
+        width: Width,
+        dst: Reg,
+    },
+    Xchg {
+        width: Width,
+        src: Reg,
+        dst: Amode,
+    },
+    LockXadd {
+        width: Width,
+        src: Reg,
+        dst: Amode,
+    },
+    LockCmpxchg {
+        width: Width,
+        src: Reg,
+        dst: Amode,
+    },
+    LockAlu {
+        op: AluOp,
+        width: Width,
+        src: Reg,
+        dst: Amode,
+    },
+    Mfence,
+    Jmp {
+        target: u32,
+    },
+    Jcc {
+        cond: Cond,
+        taken: u32,
+        not_taken: u32,
+    },
+    Call {
+        target: CallTarget,
+        uses: PRegSet,
+        defs: PRegSet,
+        clobbers: PRegSet,
+    },
+    Ret {
+        uses: PRegSet,
+    },
+    Trap,
+    Sse {
+        op: SseOp,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    FloatLoad {
+        precision: Precision,
+        dst: Reg,
+        src: Amode,
+    },
+    FloatStore {
+        precision: Precision,
+        src: Reg,
+        dst: Amode,
+    },
+    MovToXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    MovFromXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    Ucomi {
+        precision: Precision,
+        left: Reg,
+        right: Reg,
+    },
+    CvtIntToFloat {
+        width: Width,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtFloatToInt {
+        width: Width,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtFloatToFloat {
+        from: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    Logic {
+        op: LogicOp,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    CmpScalar {
+        predicate: FloatPredicate,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    RepMovsb,
+    RepStosb,
+    Std,
+    Cld,
+}
+
+fn alu_dst_kind(op: AluOp) -> OperandKind {
+    if op == AluOp::Cmp { OperandKind::Use } else { OperandKind::Mod }
+}
+
+fn fixed(f: &mut impl FnMut(&mut Reg, OperandKind), gpr: Gpr, kind: OperandKind) {
+    let mut reg = gpr_reg(gpr);
+    f(&mut reg, kind);
+    assert!(reg == gpr_reg(gpr), "fixed operands keep their register");
+}
+
+fn set_operands(f: &mut impl FnMut(&mut Reg, OperandKind), set: PRegSet, kind: OperandKind) {
+    for preg in set.iter() {
+        let mut reg = Reg::Physical(preg);
+        f(&mut reg, kind);
+        assert!(reg == Reg::Physical(preg), "fixed operands keep their register");
+    }
+}
+
+impl MInst {
+    pub fn visit(&mut self, f: &mut impl FnMut(&mut Reg, OperandKind)) {
+        use OperandKind::{Def, Mod, Use};
+        match self {
+            MInst::Alu { op, dst, src, .. } => {
+                f(dst, alu_dst_kind(*op));
+                f(src, Use);
+            }
+            MInst::AluImm { op, dst, .. } => f(dst, alu_dst_kind(*op)),
+            MInst::AluMem { op, dst, src, .. } => {
+                f(dst, alu_dst_kind(*op));
+                src.visit(f);
+            }
+            MInst::Test { left, right, .. } => {
+                f(left, Use);
+                f(right, Use);
+            }
+            MInst::TestImm { left, .. } => f(left, Use),
+            MInst::Copy { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::MovImm { dst, .. } => f(dst, Def),
+            MInst::Load { dst, src, .. } | MInst::FloatLoad { dst, src, .. } | MInst::Lea { dst, src } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::Store { src, dst, .. } | MInst::FloatStore { src, dst, .. } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::StoreImm { dst, .. } => dst.visit(f),
+            MInst::Extend { dst, src, .. }
+            | MInst::MovToXmm { dst, src, .. }
+            | MInst::MovFromXmm { dst, src, .. }
+            | MInst::CvtIntToFloat { dst, src, .. }
+            | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::ImulImm { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::Shift { dst, .. } | MInst::Unary { dst, .. } | MInst::Bswap { dst, .. } => f(dst, Mod),
+            MInst::ShiftCl { dst, .. } => {
+                f(dst, Mod);
+                fixed(f, Gpr::Rcx, Use);
+            }
+            MInst::DoubleShift { dst, src, .. } => {
+                f(dst, Mod);
+                f(src, Use);
+            }
+            MInst::DoubleShiftCl { dst, src, .. } => {
+                f(dst, Mod);
+                f(src, Use);
+                fixed(f, Gpr::Rcx, Use);
+            }
+            MInst::MulDiv { op, src, width } => {
+                f(src, Use);
+                fixed(f, Gpr::Rax, Mod);
+                let divides = matches!(op, UnaryOp::Div | UnaryOp::Idiv);
+                if *width != Width::W8 {
+                    fixed(f, Gpr::Rdx, if divides { Mod } else { Def });
+                }
+            }
+            MInst::BitScan { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::Imul { dst, src, .. }
+            | MInst::Cmov { dst, src, .. }
+            | MInst::Sse { dst, src, .. }
+            | MInst::Logic { dst, src, .. }
+            | MInst::CmpScalar { dst, src, .. } => {
+                f(dst, Mod);
+                f(src, Use);
+            }
+            MInst::SignExtendAccumulator { width } => {
+                if *width == Width::W8 {
+                    fixed(f, Gpr::Rax, Mod);
+                } else {
+                    fixed(f, Gpr::Rax, Use);
+                    fixed(f, Gpr::Rdx, Def);
+                }
+            }
+            MInst::Setcc { dst, .. } => f(dst, Def),
+            MInst::Xchg { src, dst, .. } | MInst::LockXadd { src, dst, .. } => {
+                f(src, Mod);
+                dst.visit(f);
+            }
+            MInst::LockCmpxchg { src, dst, .. } => {
+                f(src, Use);
+                dst.visit(f);
+                fixed(f, Gpr::Rax, Mod);
+            }
+            MInst::LockAlu { src, dst, .. } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::Ucomi { left, right, .. } => {
+                f(left, Use);
+                f(right, Use);
+            }
+            MInst::Call { target, uses, defs, .. } => {
+                if let CallTarget::Reg(reg) = target {
+                    f(reg, Use);
+                }
+                set_operands(f, *uses, Use);
+                set_operands(f, *defs, Def);
+            }
+            MInst::Ret { uses } => set_operands(f, *uses, Use),
+            MInst::RepMovsb => {
+                fixed(f, Gpr::Rdi, Mod);
+                fixed(f, Gpr::Rsi, Mod);
+                fixed(f, Gpr::Rcx, Mod);
+            }
+            MInst::RepStosb => {
+                fixed(f, Gpr::Rdi, Mod);
+                fixed(f, Gpr::Rcx, Mod);
+                fixed(f, Gpr::Rax, Use);
+            }
+            MInst::Mfence | MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Trap | MInst::Std | MInst::Cld => {}
+        }
+    }
+}
+
+impl MachInst for MInst {
+    fn collect_operands(&self, operands: &mut Vec<Operand>) {
+        let mut copy = *self;
+        copy.visit(&mut |reg, kind| operands.push(Operand { reg: *reg, kind }));
+    }
+
+    fn clobbers(&self) -> PRegSet {
+        match self {
+            MInst::Call { clobbers, .. } => *clobbers,
+            _ => PRegSet::EMPTY,
+        }
+    }
+
+    fn copy_regs(&self) -> Option<(Reg, Reg)> {
+        match self {
+            MInst::Copy { dst, src, .. } => Some((*dst, *src)),
+            _ => None,
+        }
+    }
+
+    fn is_terminator(&self) -> bool {
+        matches!(self, MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap)
+    }
+}

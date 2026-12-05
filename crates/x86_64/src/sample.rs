@@ -1,12 +1,12 @@
 use crate::encode::Encoder;
 use crate::inst::{
-    ALU_OPS, AluOp, BIT_COUNT_OPS, DoubleShiftOp, ExtendFrom, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS, Scale, Symbol, SymbolAccess,
-    UNARY_OPS,
+    ALU_OPS, AluOp, BIT_COUNT_OPS, DoubleShiftOp, ExtendFrom, FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS, Scale,
+    Symbol, SymbolAccess, UNARY_OPS,
 };
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 56;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 58;
 
 pub struct Rng(u64);
 
@@ -345,7 +345,9 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: mem(rng),
             src: gpr(rng),
         },
-        37 => match rng.below(8) {
+        37 => match rng.below(10) {
+            8 => Inst::Std,
+            9 => Inst::Cld,
             0 => Inst::Mfence,
             1 => Inst::Ret,
             2 => Inst::Ud2,
@@ -436,6 +438,16 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
         },
         54 => Inst::CvtFloatToFloat {
             from: precision,
+            dst: xmm(rng),
+            src: xmm(rng),
+        },
+        56 => match rng.below(2) {
+            0 => Inst::PushM { src: mem(rng) },
+            _ => Inst::PopM { dst: mem(rng) },
+        },
+        57 => Inst::CmpScalar {
+            predicate: rng.pick(&FLOAT_PREDICATES),
+            precision,
             dst: xmm(rng),
             src: xmm(rng),
         },
