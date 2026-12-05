@@ -22,7 +22,41 @@ impl Hasher for Fnv {
     }
 }
 
-pub type FMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv>>;
+#[derive(Clone, PartialEq)]
+pub struct FMap<K: std::hash::Hash + Eq, V>(pub HashMap<K, V, BuildHasherDefault<Fnv>>);
+
+impl<K: std::hash::Hash + Eq, V> Default for FMap<K, V> {
+    fn default() -> Self {
+        FMap(HashMap::default())
+    }
+}
+
+impl<K: std::hash::Hash + Eq, V> std::ops::Deref for FMap<K, V> {
+    type Target = HashMap<K, V, BuildHasherDefault<Fnv>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K: std::hash::Hash + Eq, V> std::ops::DerefMut for FMap<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<K: std::hash::Hash + Eq, V> FromIterator<(K, V)> for FMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        FMap(iter.into_iter().collect())
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Ord + std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for FMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut entries: Vec<(&K, &V)> = self.0.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        f.debug_map().entries(entries).finish()
+    }
+}
 
 pub fn mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ (h >> 29)
@@ -168,9 +202,9 @@ impl<K: Hsh, V: Hsh> Hsh for BTreeMap<K, V> {
     }
 }
 
-impl<K: Hsh, V: Hsh> Hsh for FMap<K, V> {
+impl<K: Hsh + std::hash::Hash + Eq, V: Hsh> Hsh for FMap<K, V> {
     fn hsh(&self) -> u64 {
-        self.iter().fold(0xcccc, |a, (k, v)| mix(mix(a, k.hsh()), v.hsh()))
+        self.iter().fold(0xcccc, |a, (k, v)| a.wrapping_add(mix(k.hsh(), v.hsh())))
     }
 }
 

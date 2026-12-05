@@ -726,7 +726,12 @@ impl Gen {
                         mutable: false,
                     },
                 ];
-                (format!("for ({key_name}, {item}) in {root}.iter()"), extra, CONTAINER_LENGTH_MAX)
+                let source = if matches!(var.ty, Ty::HashMap(_, _)) {
+                    format!("{{ let mut entries: Vec<_> = {root}.iter().collect(); entries.sort_by_key(|(k, _)| **k); entries }}")
+                } else {
+                    format!("{root}.iter()")
+                };
+                (format!("for ({key_name}, {item}) in {source}"), extra, CONTAINER_LENGTH_MAX)
             }
             _ => unreachable!("collection"),
         };
