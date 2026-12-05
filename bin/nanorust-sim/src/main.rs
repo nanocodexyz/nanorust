@@ -300,6 +300,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
         CURRENT.with(|current| current.set((seed, *check)));
         match check {
             Check::RustPrograms => programs::check(seed, settings, &mut stats)?,
+            Check::RustCrates => programs::check_crates(seed, settings, &mut stats)?,
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
             Check::IrModules => ir::check::check(seed, &mut stats)?,
             Check::Native => ir::check::check_native(seed, settings, &mut stats)?,

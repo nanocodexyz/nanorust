@@ -37,6 +37,35 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    pub overflow_checks: bool,
+    pub codegen_units: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub library: Backend,
+    pub binary: Backend,
+    pub optimize: bool,
+}
+
+impl Split {
+    pub fn name(self) -> String {
+        let short = |backend: Backend| match backend {
+            Backend::Llvm => "llvm",
+            Backend::Forge => "forge",
+            Backend::Nanorust => "nanorust",
+        };
+        format!(
+            "lib-{}+bin-{}-{}",
+            short(self.library),
+            short(self.binary),
+            if self.optimize { "O3" } else { "O0" }
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Toolchain {
     pub rustc: PathBuf,
@@ -117,43 +146,29 @@ impl Toolchain {
         configs
     }
 
-    pub fn compile(&self, config: Config, dir: &Path, source: &str, overflow_checks: bool) -> Result<PathBuf, CompileError> {
-        let source = if config
-            == (Config {
-                backend: Backend::Llvm,
-                optimize: true,
-            })
-            && armed(Canary::SimMiscompilesRelease)
-            || config.backend == Backend::Nanorust && armed(Canary::SimMiscompilesNanorust)
-        {
+    fn mutated(&self, backend: Backend, optimize: bool, source: &str) -> String {
+        let release = backend == Backend::Llvm && optimize && armed(Canary::SimMiscompilesRelease);
+        let nanorust = backend == Backend::Nanorust && armed(Canary::SimMiscompilesNanorust);
+        if release || nanorust {
             source.replace("(h >> 29)", "(h >> 28)")
         } else {
             source.to_string()
-        };
-        let name = config.name();
-        let source_name = format!("{name}/main.rs");
-        std::fs::create_dir_all(dir.join(&name)).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
-        std::fs::write(dir.join(&source_name), source).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
-        let binary = dir.join(&name).join("main");
+        }
+    }
+
+    fn invoke(&self, backend: Backend, optimize: bool, build: &Build, dir: &Path, arguments: &[&str]) -> Result<(), CompileError> {
         let mut command = Command::new(&self.rustc);
         command
-            .current_dir(dir.join(&name))
-            .args([
-                "--edition",
-                "2024",
-                "--crate-name",
-                "main",
-                "--cap-lints",
-                "allow",
-                "-C",
-                "debuginfo=0",
-            ])
+            .current_dir(dir)
+            .args(["--edition", "2024", "--cap-lints", "allow", "-C", "debuginfo=0"])
             .arg("-C")
-            .arg(format!("opt-level={}", if config.optimize { 3 } else { 0 }))
+            .arg(format!("opt-level={}", if optimize { 3 } else { 0 }))
             .arg("-C")
-            .arg(format!("overflow-checks={}", if overflow_checks { "on" } else { "off" }))
-            .args(["-o", "main", "main.rs"]);
-        match config.backend {
+            .arg(format!("overflow-checks={}", if build.overflow_checks { "on" } else { "off" }))
+            .arg("-C")
+            .arg(format!("codegen-units={}", build.codegen_units))
+            .args(arguments);
+        match backend {
             Backend::Llvm => {}
             Backend::Forge => {
                 let forge = self.forge.as_ref().expect("forge configured");
@@ -176,7 +191,7 @@ impl Toolchain {
         }
         if output.status != "exit 0" {
             let detail = format!("{}\n{}", output.status, output.stderr);
-            if config.backend == Backend::Nanorust
+            if backend == Backend::Nanorust
                 && let Some(marker) = ["nanorust: unsupported:", "Unsupported"]
                     .into_iter()
                     .find(|marker| detail.contains(marker))
@@ -185,7 +200,56 @@ impl Toolchain {
             }
             return Err(CompileError::Failed(detail));
         }
-        Ok(binary)
+        Ok(())
+    }
+
+    pub fn compile(&self, config: Config, dir: &Path, source: &str, build: &Build) -> Result<PathBuf, CompileError> {
+        let source = self.mutated(config.backend, config.optimize, source);
+        let dir = dir.join(config.name());
+        std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
+        std::fs::write(dir.join("main.rs"), source).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+        self.invoke(
+            config.backend,
+            config.optimize,
+            build,
+            &dir,
+            &["--crate-name", "main", "-o", "main", "main.rs"],
+        )?;
+        Ok(dir.join("main"))
+    }
+
+    pub fn compile_split(&self, split: Split, dir: &Path, library: &str, binary: &str, build: &Build) -> Result<PathBuf, CompileError> {
+        let dir = dir.join(split.name());
+        std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
+        std::fs::write(dir.join("gen.rs"), self.mutated(split.library, split.optimize, library))
+            .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+        std::fs::write(dir.join("main.rs"), self.mutated(split.binary, split.optimize, binary))
+            .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+        self.invoke(
+            split.library,
+            split.optimize,
+            build,
+            &dir,
+            &["--crate-type", "lib", "--crate-name", "genlib", "-o", "libgenlib.rlib", "gen.rs"],
+        )?;
+        self.invoke(
+            split.binary,
+            split.optimize,
+            build,
+            &dir,
+            &[
+                "--crate-name",
+                "main",
+                "--extern",
+                "genlib=libgenlib.rlib",
+                "-L",
+                ".",
+                "-o",
+                "main",
+                "main.rs",
+            ],
+        )?;
+        Ok(dir.join("main"))
     }
 
     pub fn run(&self, binary: &Path, timeout: Duration) -> Result<Outcome, String> {

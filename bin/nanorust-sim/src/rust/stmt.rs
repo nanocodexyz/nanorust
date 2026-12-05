@@ -55,8 +55,10 @@ impl Gen {
             }
         }
         items.push(Item::Function(self.main()));
+        let codegen_units = *self.prng.pick(&[1, 1, 4, 16]);
         Program {
             overflow_checks: self.overflow_checks,
+            codegen_units,
             items,
         }
     }
@@ -74,7 +76,7 @@ impl Gen {
         let declared: Vec<String> = fields
             .iter()
             .enumerate()
-            .map(|(field, ty)| format!("    f{field}: {},\n", ty.name()))
+            .map(|(field, ty)| format!("    pub f{field}: {},\n", ty.name()))
             .collect();
         let hashed: Vec<String> = (0..fields.len())
             .map(|field| format!("        a = mix(a, self.f{field}.hsh());\n"))
@@ -85,7 +87,7 @@ impl Gen {
             String::new()
         };
         format!(
-            "#[derive({copy}, Debug, PartialEq)]\nstruct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n{drop}",
+            "#[derive({copy}, Debug, PartialEq)]\npub struct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n{drop}",
             declared.concat(),
             0x51 + index,
             hashed.concat()
@@ -165,14 +167,14 @@ impl Gen {
         }
         let repr = repr.map_or(String::new(), |int| format!("#[repr({})]\n", int.name()));
         format!(
-            "{repr}#[derive({copy}, Debug, PartialEq)]\nenum E{index} {{\n{declared}}}\n\nimpl Hsh for E{index} {{\n    fn hsh(&self) -> u64 {{\n        match self {{\n{arms}        }}\n    }}\n}}\n"
+            "{repr}#[derive({copy}, Debug, PartialEq)]\npub enum E{index} {{\n{declared}}}\n\nimpl Hsh for E{index} {{\n    fn hsh(&self) -> u64 {{\n        match self {{\n{arms}        }}\n    }}\n}}\n"
         )
     }
 
     fn trait_def(&mut self) -> Vec<Item> {
         let index = self.traits.len();
         let mut items = vec![Item::Text(format!(
-            "trait T{index} {{\n    fn t{index}(&self, x: u64) -> u64;\n}}\n\nfn gt{index}<T: T{index}>(t: &T, x: u64) -> u64 {{\n    t.t{index}(x) ^ t.t{index}(x >> 1).rotate_left(9)\n}}\n"
+            "pub trait T{index} {{\n    fn t{index}(&self, x: u64) -> u64;\n}}\n\npub fn gt{index}<T: T{index}>(t: &T, x: u64) -> u64 {{\n    t.t{index}(x) ^ t.t{index}(x >> 1).rotate_left(9)\n}}\n"
         ))];
         let mut implementors: Vec<Ty> = Vec::new();
         let count = self.between(1, 3);
@@ -272,7 +274,7 @@ impl Gen {
         }
         declared.push("h: &mut u64".to_string());
         let ret = self.ty(2);
-        let signature = format!("fn {name}({}) -> {}", declared.join(", "), ret.name());
+        let signature = format!("pub fn {name}({}) -> {}", declared.join(", "), ret.name());
         let levels = depth_max.map_or(1, |depth| depth + 1);
         let total = 1u64 << self.between(4, 12);
         let budget = (total / levels).max(4);

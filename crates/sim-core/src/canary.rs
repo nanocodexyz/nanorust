@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Check {
     RustPrograms,
+    RustCrates,
     Reducer,
     IrModules,
     Native,
@@ -22,6 +23,7 @@ pub enum Canary {
 impl Check {
     pub const ALL: &[Check] = &[
         Check::RustPrograms,
+        Check::RustCrates,
         Check::Reducer,
         Check::IrModules,
         Check::Native,
@@ -33,6 +35,7 @@ impl Check {
     pub fn name(self) -> &'static str {
         match self {
             Check::RustPrograms => "rust",
+            Check::RustCrates => "crates",
             Check::Reducer => "reducer",
             Check::IrModules => "ir",
             Check::Native => "native",

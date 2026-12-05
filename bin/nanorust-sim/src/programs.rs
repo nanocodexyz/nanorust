@@ -1,7 +1,7 @@
 use crate::rust::ast::Program;
 use crate::rust::reduce::{Reducer, count_exprs, expr_at, statements};
 use crate::rust::stmt::generate;
-use crate::toolchain::{Backend, CompileError, Config, Outcome, Toolchain};
+use crate::toolchain::{Backend, Build, CompileError, Config, Outcome, Split, Toolchain};
 use crate::{Stats, Violation};
 use nanorust_sim_core::{Check, Prng};
 use std::path::{Path, PathBuf};
@@ -79,12 +79,64 @@ fn difference(expected: &Outcome, actual: &Outcome) -> String {
 enum Wanted {
     Mismatch(Config),
     CompileFailure(Config),
+    SplitMismatch(Split),
+    SplitCompileFailure(Split),
+}
+
+pub fn build(program: &Program) -> Build {
+    Build {
+        overflow_checks: program.overflow_checks,
+        codegen_units: program.codegen_units,
+    }
+}
+
+fn split_reference(split: Split) -> Split {
+    Split {
+        library: Backend::Llvm,
+        binary: Backend::Llvm,
+        optimize: split.optimize,
+    }
+}
+
+fn interesting_split(settings: &Settings, dir: &Path, program: &Program, wanted: Wanted) -> bool {
+    let (library, binary) = program.split_sources();
+    let timeout = Duration::from_secs(REDUCE_RUN_TIMEOUT_SECONDS);
+    let split = match wanted {
+        Wanted::SplitMismatch(split) | Wanted::SplitCompileFailure(split) => split,
+        _ => unreachable!("split wanted"),
+    };
+    let Ok(reference) = settings
+        .toolchain
+        .compile_split(split_reference(split), dir, &library, &binary, &build(program))
+    else {
+        return false;
+    };
+    let Ok(expected) = settings.toolchain.run(&reference, timeout) else {
+        return false;
+    };
+    if expected.status == "timeout" || expected.status.starts_with("signal") {
+        return false;
+    }
+    match settings.toolchain.compile_split(split, dir, &library, &binary, &build(program)) {
+        Ok(path) => {
+            matches!(wanted, Wanted::SplitMismatch(_))
+                && settings
+                    .toolchain
+                    .run(&path, timeout)
+                    .is_ok_and(|actual| actual.status != "timeout" && actual != expected)
+        }
+        Err(CompileError::Failed(_)) => matches!(wanted, Wanted::SplitCompileFailure(_)),
+        Err(_) => false,
+    }
 }
 
 fn interesting(settings: &Settings, dir: &Path, program: &Program, wanted: Wanted) -> bool {
+    if matches!(wanted, Wanted::SplitMismatch(_) | Wanted::SplitCompileFailure(_)) {
+        return interesting_split(settings, dir, program, wanted);
+    }
     let source = program.source();
     let timeout = Duration::from_secs(REDUCE_RUN_TIMEOUT_SECONDS);
-    let Ok(reference) = settings.toolchain.compile(Config::REFERENCE, dir, &source, program.overflow_checks) else {
+    let Ok(reference) = settings.toolchain.compile(Config::REFERENCE, dir, &source, &build(program)) else {
         return false;
     };
     let Ok(expected) = settings.toolchain.run(&reference, timeout) else {
@@ -95,7 +147,7 @@ fn interesting(settings: &Settings, dir: &Path, program: &Program, wanted: Wante
     }
     match wanted {
         Wanted::Mismatch(config) => {
-            let Ok(binary) = settings.toolchain.compile(config, dir, &source, program.overflow_checks) else {
+            let Ok(binary) = settings.toolchain.compile(config, dir, &source, &build(program)) else {
                 return false;
             };
             let Ok(actual) = settings.toolchain.run(&binary, timeout) else {
@@ -103,9 +155,10 @@ fn interesting(settings: &Settings, dir: &Path, program: &Program, wanted: Wante
             };
             actual.status != "timeout" && actual != expected
         }
+        Wanted::SplitMismatch(_) | Wanted::SplitCompileFailure(_) => unreachable!("handled above"),
         Wanted::CompileFailure(config) => {
             matches!(
-                settings.toolchain.compile(config, dir, &source, program.overflow_checks),
+                settings.toolchain.compile(config, dir, &source, &build(program)),
                 Err(CompileError::Failed(_))
             )
         }
@@ -141,7 +194,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
 
 fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, source: &str, stats: &mut Stats) -> Result<(), Violation> {
     let timeout = Duration::from_secs(RUN_TIMEOUT_SECONDS);
-    let reference = match settings.toolchain.compile(Config::REFERENCE, dir, source, program.overflow_checks) {
+    let reference = match settings.toolchain.compile(Config::REFERENCE, dir, source, &build(program)) {
         Ok(binary) => binary,
         Err(error) => {
             let mut found = violation(
@@ -171,7 +224,7 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
         stats.abnormal_exits += 1;
     }
     for config in settings.toolchain.configs().into_iter().skip(1) {
-        let binary = match settings.toolchain.compile(config, dir, source, program.overflow_checks) {
+        let binary = match settings.toolchain.compile(config, dir, source, &build(program)) {
             Ok(binary) => binary,
             Err(CompileError::Unsupported(construct)) => {
                 *stats.unsupported.entry(construct).or_insert(0) += 1;
@@ -251,6 +304,142 @@ fn reduced_or_original(settings: &Settings, dir: &Path, program: &Program, wante
         if program.overflow_checks { "on" } else { "off" }
     ));
     reduced.source()
+}
+
+pub fn check_crates(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
+    if settings.toolchain.nanorust.is_none() {
+        stats.skipped.insert("crates: no nanorust plugin".to_string());
+        return Ok(());
+    }
+    let program = generate(seed);
+    let (library, binary) = program.split_sources();
+    let optimize = seed % 2 == 1;
+    let dir = settings.work.join(format!("crates-{seed}"));
+    let result = check_split_program(seed, settings, &dir, &program, &library, &binary, optimize, stats);
+    if result.is_ok() && !settings.keep {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_split_program(
+    seed: u64,
+    settings: &Settings,
+    dir: &Path,
+    program: &Program,
+    library: &str,
+    binary: &str,
+    optimize: bool,
+    stats: &mut Stats,
+) -> Result<(), Violation> {
+    let timeout = Duration::from_secs(RUN_TIMEOUT_SECONDS);
+    let crates = |kind: &str, detail: String| Violation {
+        check: nanorust_sim_core::Check::RustCrates,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: None,
+    };
+    let reference_split = Split {
+        library: Backend::Llvm,
+        binary: Backend::Llvm,
+        optimize,
+    };
+    let reference = match settings
+        .toolchain
+        .compile_split(reference_split, dir, library, binary, &build(program))
+    {
+        Ok(path) => path,
+        Err(error) => {
+            let mut found = crates(
+                "GeneratorInvalid",
+                format!("rustc rejected the split program: {}", first_lines(&format!("{error:?}"), 12)),
+            );
+            found.reproducer = Some(format!("// gen.rs\n{library}\n// main.rs\n{binary}"));
+            return Err(found);
+        }
+    };
+    let expected = settings
+        .toolchain
+        .run(&reference, timeout)
+        .map_err(|error| crates("Harness", error))?;
+    if expected.status == "timeout" || expected.status.starts_with("signal") {
+        return Err(crates(
+            "GeneratorUnbounded",
+            format!("reference run ended with {}", describe(&expected)),
+        ));
+    }
+    stats.programs += 1;
+    let splits = [
+        Split {
+            library: Backend::Nanorust,
+            binary: Backend::Llvm,
+            optimize,
+        },
+        Split {
+            library: Backend::Llvm,
+            binary: Backend::Nanorust,
+            optimize,
+        },
+        Split {
+            library: Backend::Nanorust,
+            binary: Backend::Nanorust,
+            optimize,
+        },
+    ];
+    for split in splits {
+        let path = match settings.toolchain.compile_split(split, dir, library, binary, &build(program)) {
+            Ok(path) => path,
+            Err(CompileError::Unsupported(construct)) => {
+                *stats.unsupported.entry(construct).or_insert(0) += 1;
+                continue;
+            }
+            Err(CompileError::Timeout) => return Err(crates("CompilerTimeout", format!("{} did not finish compiling", split.name()))),
+            Err(CompileError::Failed(detail)) => {
+                let mut found = crates("CompilerFailed", format!("{}: {}", split.name(), first_lines(&detail, 12)));
+                found.reproducer = Some(reduced_split(
+                    settings,
+                    dir,
+                    program,
+                    Wanted::SplitCompileFailure(split),
+                    &mut found,
+                ));
+                return Err(found);
+            }
+        };
+        stats.runs += 1;
+        let actual = settings.toolchain.run(&path, timeout).map_err(|error| crates("Harness", error))?;
+        if actual != expected {
+            let mut found = crates(
+                "Mismatch",
+                format!("{} vs {}: {}", reference_split.name(), split.name(), difference(&expected, &actual)),
+            );
+            found.reproducer = Some(reduced_split(settings, dir, program, Wanted::SplitMismatch(split), &mut found));
+            return Err(found);
+        }
+    }
+    Ok(())
+}
+
+fn reduced_split(settings: &Settings, dir: &Path, program: &Program, wanted: Wanted, found: &mut Violation) -> String {
+    let reduced = if settings.reduce {
+        let (reduced, tests) = minimize(settings, dir, program, wanted);
+        found.detail.push_str(&format!(
+            " (reduced from {} to {} statements in {tests} tests)",
+            statements(program),
+            statements(&reduced)
+        ));
+        reduced
+    } else {
+        program.clone()
+    };
+    let (library, binary) = reduced.split_sources();
+    format!(
+        "// overflow-checks={} codegen-units={}\n// gen.rs (rustc --crate-type lib --crate-name genlib)\n{library}\n// main.rs (rustc --extern genlib=libgenlib.rlib)\n{binary}",
+        if reduced.overflow_checks { "on" } else { "off" },
+        reduced.codegen_units
+    )
 }
 
 pub fn check_reducer(seed: u64, stats: &mut Stats) -> Result<(), Violation> {

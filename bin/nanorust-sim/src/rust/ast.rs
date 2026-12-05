@@ -294,13 +294,33 @@ pub enum Item {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub overflow_checks: bool,
+    pub codegen_units: u32,
     pub items: Vec<Item>,
 }
 
 impl Program {
     pub fn source(&self) -> String {
+        Program::print(self.items.iter())
+    }
+
+    pub fn split_sources(&self) -> (String, String) {
+        let main = self.items.len() - 1;
+        assert!(
+            matches!(&self.items[main], Item::Function(function) if function.signature == "fn main()"),
+            "main comes last"
+        );
+        let library = Program::print(self.items[..main].iter());
+        let header = match &self.items[0] {
+            Item::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        let binary = format!("{header}\nuse genlib::*;\n\n{}", Program::print(self.items[main..].iter()));
+        (library, binary)
+    }
+
+    fn print<'a>(items: impl Iterator<Item = &'a Item>) -> String {
         let mut out = String::new();
-        for item in &self.items {
+        for item in items {
             match item {
                 Item::Text(text) => out.push_str(text),
                 Item::Function(function) => function.print(0, &mut out),

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
-struct Fnv(u64);
+pub struct Fnv(pub u64);
 
 impl Hasher for Fnv {
     fn finish(&self) -> u64 {
@@ -22,28 +22,28 @@ impl Hasher for Fnv {
     }
 }
 
-type FMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv>>;
+pub type FMap<K, V> = HashMap<K, V, BuildHasherDefault<Fnv>>;
 
-fn mix(h: u64, v: u64) -> u64 {
+pub fn mix(h: u64, v: u64) -> u64 {
     (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ (h >> 29)
 }
 
-static DROPS: AtomicU64 = AtomicU64::new(0);
+pub static DROPS: AtomicU64 = AtomicU64::new(0);
 
-fn drop_note(v: u64) {
+pub fn drop_note(v: u64) {
     let _ = DROPS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |d| Some(mix(d, v)));
 }
 
-fn cap(s: String) -> String {
+pub fn cap(s: String) -> String {
     s.chars().take(48).collect()
 }
 
-fn vcap<T>(mut v: Vec<T>) -> Vec<T> {
+pub fn vcap<T>(mut v: Vec<T>) -> Vec<T> {
     v.truncate(48);
     v
 }
 
-trait Hsh {
+pub trait Hsh {
     fn hsh(&self) -> u64;
 }
 
@@ -174,45 +174,45 @@ impl<K: Hsh, V: Hsh> Hsh for FMap<K, V> {
     }
 }
 
-fn g_fold<T: Hsh>(xs: &[T], seed: u64) -> u64 {
+pub fn g_fold<T: Hsh>(xs: &[T], seed: u64) -> u64 {
     xs.iter().fold(seed, |a, x| mix(a, x.hsh()))
 }
 
-fn g_pick<T: Clone>(xs: &[T], i: usize, fallback: T) -> T {
+pub fn g_pick<T: Clone>(xs: &[T], i: usize, fallback: T) -> T {
     if xs.is_empty() { fallback } else { xs[i % xs.len()].clone() }
 }
 
-fn g_pair<A: Hsh, B: Hsh>(a: &A, b: &B) -> u64 {
+pub fn g_pair<A: Hsh, B: Hsh>(a: &A, b: &B) -> u64 {
     mix(a.hsh(), b.hsh().rotate_left(7))
 }
 
-fn g_count<T: PartialEq>(xs: &[T], probe: &T) -> usize {
+pub fn g_count<T: PartialEq>(xs: &[T], probe: &T) -> usize {
     xs.iter().filter(|x| *x == probe).count()
 }
 
-fn g_dyn(x: &dyn Hsh) -> u64 {
+pub fn g_dyn(x: &dyn Hsh) -> u64 {
     x.hsh() ^ 0x5555
 }
 
-fn g_max<T: PartialOrd + Copy>(a: T, b: T) -> T {
+pub fn g_max<T: PartialOrd + Copy>(a: T, b: T) -> T {
     if a > b { a } else { b }
 }
 
 #[inline(never)]
-fn g_id<T>(x: T) -> T {
+pub fn g_id<T>(x: T) -> T {
     x
 }
 
 #[inline(never)]
-fn g_pick2<T>(a: T, b: T, first: bool) -> T {
+pub fn g_pick2<T>(a: T, b: T, first: bool) -> T {
     if first { a } else { b }
 }
 
-fn g_apply<F: Fn(u64) -> u64>(f: F, x: u64) -> u64 {
+pub fn g_apply<F: Fn(u64) -> u64>(f: F, x: u64) -> u64 {
     f(f(x))
 }
 
-fn g_swap<A: Clone, B: Clone>(pair: &(A, B)) -> (B, A) {
+pub fn g_swap<A: Clone, B: Clone>(pair: &(A, B)) -> (B, A) {
     (pair.1.clone(), pair.0.clone())
 }
 
