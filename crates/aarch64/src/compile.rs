@@ -1,5 +1,5 @@
 use crate::abi::Abi;
-use crate::emit::{EMIT_SCRATCH, Frame, emit_function};
+use crate::emit::{EMIT_SCRATCH, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
 use crate::minst::LANDING_PAD_NONE;
@@ -75,12 +75,28 @@ impl Compiler {
         let lowered = self.lower(module, func)?;
         lowered.func.verify_edges();
         self.allocator.allocate(&lowered.func, &self.env, &mut self.allocation);
-        let Some(frame) = Frame::layout(
+        let mut frame = Frame::layout(
             &lowered.slots,
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
             self.allocation.used,
-        ) else {
+            lowered.has_calls,
+            false,
+        );
+        if frame.is_none() {
+            let mut narrow = machine_env();
+            narrow.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
+            self.allocator.allocate(&lowered.func, &narrow, &mut self.allocation);
+            frame = Frame::layout(
+                &lowered.slots,
+                self.allocation.spill_slots,
+                lowered.outgoing_bytes,
+                self.allocation.used,
+                lowered.has_calls,
+                true,
+            );
+        }
+        let Some(frame) = frame else {
             return unsupported("stack frame larger than the AArch64 frame limits");
         };
         self.encoder = Encoder::new();

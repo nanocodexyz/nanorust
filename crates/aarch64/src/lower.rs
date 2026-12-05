@@ -136,7 +136,13 @@ pub struct Lower<'a> {
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     next_inst: Option<IrInst>,
-    pub deferred: Option<Value>,
+    pub deferred: std::collections::BTreeSet<Value>,
+    pub flag_conds: BTreeMap<Value, crate::regs::Cond>,
+    pub capture_flag: Option<VReg>,
+    pub captured: Option<crate::regs::Cond>,
+    pub block_insts: Vec<IrInst>,
+    pub inst_index: usize,
+    pub has_calls: bool,
 }
 
 impl<'a> Lower<'a> {
@@ -172,7 +178,13 @@ impl<'a> Lower<'a> {
             catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             next_inst: None,
-            deferred: None,
+            deferred: std::collections::BTreeSet::new(),
+            flag_conds: BTreeMap::new(),
+            capture_flag: None,
+            captured: None,
+            block_insts: Vec::new(),
+            inst_index: 0,
+            has_calls: false,
         };
         for (index, block) in body.layout.iter().enumerate() {
             lower.block_ids[block.index()] = index as u32;
@@ -558,10 +570,6 @@ impl<'a> Lower<'a> {
         let layout = self.body.layout.clone();
         for (index, block) in layout.iter().enumerate() {
             self.lower_block(index as u32, *block)?;
-            let pads = std::mem::take(&mut self.pending_pads);
-            for (pad, cleanup) in pads {
-                self.lower_landing_pad(pad, cleanup)?;
-            }
             let pending = std::mem::take(&mut self.pending_edges);
             for (id, target, args) in pending {
                 self.begin(id, &[]);
@@ -575,6 +583,10 @@ impl<'a> Lower<'a> {
                 self.end();
             }
         }
+        let pads = std::mem::take(&mut self.pending_pads);
+        for (pad, cleanup) in pads {
+            self.lower_landing_pad(pad, cleanup)?;
+        }
         self.patch_blocks();
         let mut catch_pads: Vec<u32> = self.catch_pads.iter().map(|pad| self.block_positions[*pad as usize]).collect();
         catch_pads.sort_unstable();
@@ -585,6 +597,7 @@ impl<'a> Lower<'a> {
             outgoing_bytes: self.outgoing_bytes,
             has_landing_pads: self.has_landing_pads,
             catch_pads,
+            has_calls: self.has_calls || self.has_landing_pads,
         })
     }
 
@@ -601,6 +614,10 @@ impl<'a> Lower<'a> {
                     *not_taken = positions[*not_taken as usize];
                 }
                 MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => *landing_pad = positions[*landing_pad as usize],
+                MInst::CbzJump { taken, not_taken, .. } => {
+                    *taken = positions[*taken as usize];
+                    *not_taken = positions[*not_taken as usize];
+                }
                 _ => {}
             }
         }
@@ -632,8 +649,10 @@ impl<'a> Lower<'a> {
             self.copy_params_in(call)?;
         }
         let insts = self.body.blocks[block.index()].insts.clone();
+        self.block_insts = insts.clone();
         for (index, inst) in insts.iter().enumerate() {
             self.next_inst = insts.get(index + 1).copied();
+            self.inst_index = index;
             self.lower_inst(*inst)?;
         }
         Ok(())
@@ -958,6 +977,7 @@ impl<'a> Lower<'a> {
                 _ => unreachable!("returns live in registers"),
             }
         }
+        self.has_calls = true;
         self.push(MInst::Call {
             target,
             uses,
@@ -1173,4 +1193,5 @@ pub struct LoweredFunction {
     pub outgoing_bytes: u32,
     pub has_landing_pads: bool,
     pub catch_pads: Vec<u32>,
+    pub has_calls: bool,
 }

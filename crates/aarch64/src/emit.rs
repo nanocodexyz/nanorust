@@ -15,6 +15,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 24;
 pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
 pub const EMIT_SCRATCH: u8 = 16;
+pub const WIDE_SCRATCH: u8 = 15;
 pub const INT_PAIRS: [(u8, u8); 5] = [(19, 20), (21, 22), (23, 24), (25, 26), (27, 28)];
 pub const FLOAT_PAIRS: [(u8, u8); 4] = [(8, 9), (10, 11), (12, 13), (14, 15)];
 pub const DWARF_FP: u16 = 29;
@@ -30,10 +31,19 @@ pub struct Frame {
     pub slot_offsets: Vec<u32>,
     pub body_bytes: u32,
     pub realign_bytes: u32,
+    pub frameless: bool,
+    pub wide: bool,
 }
 
 impl Frame {
-    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, used: PRegSet) -> Option<Frame> {
+    pub fn layout(
+        slots: &[(u32, u32)],
+        spill_slots: u32,
+        outgoing_bytes: u32,
+        used: PRegSet,
+        has_calls: bool,
+        wide: bool,
+    ) -> Option<Frame> {
         let int_pairs: Vec<(u8, u8)> = INT_PAIRS
             .iter()
             .copied()
@@ -46,7 +56,7 @@ impl Frame {
             .collect();
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         let spill_end = spill_base + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
-        if spill_end > u64::from(SPILL_AREA_MAX_BYTES) {
+        if spill_end > u64::from(SPILL_AREA_MAX_BYTES) && !wide {
             return None;
         }
         let max_align = slots.iter().map(|&(_, align)| align).max().unwrap_or(1).max(STACK_ALIGN_BYTES);
@@ -64,6 +74,7 @@ impl Frame {
             return None;
         }
         let realign_bytes = if max_align > STACK_ALIGN_BYTES { max_align } else { 0 };
+        let frameless = !has_calls && body == 0 && realign_bytes == 0 && int_pairs.is_empty() && float_pairs.is_empty();
         Some(Frame {
             int_pairs,
             float_pairs,
@@ -72,6 +83,8 @@ impl Frame {
             slot_offsets,
             body_bytes: body as u32,
             realign_bytes,
+            frameless,
+            wide,
         })
     }
 
@@ -140,7 +153,13 @@ impl Emitter<'_> {
                 offset: offset as i16,
             }
         } else {
-            let scratch = Hw::x(EMIT_SCRATCH);
+            let first = Hw::x(EMIT_SCRATCH);
+            let scratch = if rt == first || base == first {
+                assert!(self.frame.wide, "a second scratch register exists for wide frames");
+                Hw::x(WIDE_SCRATCH)
+            } else {
+                first
+            };
             assert!(rt != scratch && base != scratch);
             self.mov_imm(scratch, offset as u64)?;
             Addr::Register {
@@ -209,6 +228,9 @@ impl Emitter<'_> {
     }
 
     pub fn prologue(&mut self) -> Result<(), EncodeError> {
+        if self.frame.frameless {
+            return Ok(());
+        }
         let pair = Inst::Pair {
             op: PairOp::Stp,
             class: PairClass::X,
@@ -313,6 +335,9 @@ impl Emitter<'_> {
     }
 
     pub fn epilogue(&mut self) -> Result<(), EncodeError> {
+        if self.frame.frameless {
+            return self.put(Inst::Ret { rn: Hw::LR });
+        }
         let pairs = self.frame.pair_count();
         self.put(Inst::AddImm {
             op: AddOp::Sub,
@@ -702,7 +727,9 @@ impl Emitter<'_> {
                 self.base_mem(op, phys(rt), Hw::SP, total)
             }
             MInst::ArgMem { op, rt, offset, incoming } => {
-                if incoming {
+                if incoming && self.frame.frameless {
+                    self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
+                } else if incoming {
                     self.base_mem(op, phys(rt), Hw::FP, 16 + i64::from(offset))
                 } else {
                     self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
@@ -768,6 +795,39 @@ impl Emitter<'_> {
                 }
                 self.encoder
                     .emit_to_label(&Inst::BCond { cond, offset: 0 }, labels[taken as usize])?;
+                if next_block != Some(not_taken) {
+                    self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
+                }
+                Ok(())
+            }
+            MInst::CbzJump {
+                nonzero,
+                size,
+                rt,
+                taken,
+                not_taken,
+            } => {
+                let rt = phys(rt);
+                if next_block == Some(taken) {
+                    return self.encoder.emit_to_label(
+                        &Inst::Cbz {
+                            nonzero: !nonzero,
+                            size,
+                            rt,
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    );
+                }
+                self.encoder.emit_to_label(
+                    &Inst::Cbz {
+                        nonzero,
+                        size,
+                        rt,
+                        offset: 0,
+                    },
+                    labels[taken as usize],
+                )?;
                 if next_block != Some(not_taken) {
                     self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
                 }

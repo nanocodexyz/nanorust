@@ -97,6 +97,11 @@ fn ordering_releases(order: AtomicOrdering) -> bool {
 
 impl Lower<'_> {
     fn cset(&mut self, dst: VReg, cond: Cond) {
+        if self.capture_flag == Some(dst) {
+            self.capture_flag = None;
+            self.captured = Some(cond);
+            return;
+        }
         let inst = Inst::CondSel {
             op: CselOp::Csinc,
             size: Size::W,
@@ -421,16 +426,16 @@ impl Lower<'_> {
     }
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
+        let resolved = self.body.resolve(cond);
+        if let Some(flag) = self.flag_conds.remove(&resolved) {
+            return Ok(Some(flag));
+        }
         if self.use_count(cond) != 1 {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if self.deferred == Some(self.body.resolve(cond)) => {
-                self.deferred = None;
-                Ok(Some(self.compare(cc, args[0], args[1])?))
-            }
-            Some(InstData::Fcmp { cond: cc, args }) if self.deferred == Some(self.body.resolve(cond)) => {
-                self.deferred = None;
+            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(&resolved) => Ok(Some(self.compare(cc, args[0], args[1])?)),
+            Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(&resolved) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
                 };
@@ -451,6 +456,28 @@ impl Lower<'_> {
         {
             return false;
         }
+        let later = self.block_insts[self.inst_index + 1..].to_vec();
+        for next in later {
+            let consumer = match self.body.insts[next.index()] {
+                InstData::Brif { cond, .. } => Some(cond),
+                InstData::Select { args } => Some(args[0]),
+                _ => None,
+            };
+            if let Some(consumer) = consumer
+                && self.body.resolve(consumer) == result
+            {
+                self.deferred.insert(result);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn overflow_fuses(&self, inst: IrInst) -> bool {
+        let flag = self.body.inst_results(inst)[1];
+        if self.use_count(flag) != 1 {
+            return false;
+        }
         let Some(next) = self.next_inst() else {
             return false;
         };
@@ -459,11 +486,7 @@ impl Lower<'_> {
             InstData::Select { args } => args[0],
             _ => return false,
         };
-        if self.body.resolve(consumer) != result {
-            return false;
-        }
-        self.deferred = Some(result);
-        true
+        self.body.resolve(consumer) == flag
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
@@ -476,7 +499,20 @@ impl Lower<'_> {
             | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
             InstData::Binary { op, args } => self.lower_binary(inst, op, args),
-            InstData::Overflow { op, args } => self.lower_overflow(inst, op, args),
+            InstData::Overflow { op, args } => {
+                if !self.overflow_fuses(inst) {
+                    return self.lower_overflow(inst, op, args);
+                }
+                let flag = self.result(inst, 1).one();
+                self.capture_flag = Some(flag);
+                self.captured = None;
+                self.lower_overflow(inst, op, args)?;
+                self.capture_flag = None;
+                let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
+                let value = self.body.resolve(self.body.inst_results(inst)[1]);
+                self.flag_conds.insert(value, cond);
+                Ok(())
+            }
             InstData::Icmp { cond, args } => {
                 if self.defer_compare(inst) {
                     return Ok(());
@@ -537,6 +573,7 @@ impl Lower<'_> {
                 for number in [1u8, 16, 17, 30] {
                     clobbers.insert(crate::minst::int_preg(number));
                 }
+                self.has_calls = true;
                 self.push(MInst::TlsAddr { symbol, darwin, clobbers });
                 let offset = self.int();
                 self.push(MInst::Copy {
@@ -647,7 +684,23 @@ impl Lower<'_> {
                 then_dest,
                 else_dest,
             } => {
-                let test = match self.deferred_condition(cond)? {
+                let ty = self.value_type(cond);
+                let fused = self.deferred_condition(cond)?;
+                if fused.is_none() && matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+                    let rt = self.get_one(cond)?;
+                    let taken = self.block_target(then_dest, false)?;
+                    let not_taken = self.block_target(else_dest, false)?;
+                    self.push(MInst::CbzJump {
+                        nonzero: true,
+                        size: size_of(ty),
+                        rt: Reg::Virtual(rt),
+                        taken,
+                        not_taken,
+                    });
+                    self.end();
+                    return Ok(());
+                }
+                let test = match fused {
                     Some(test) => test,
                     None => self.test_nonzero(cond)?,
                 };
@@ -1066,6 +1119,10 @@ impl Lower<'_> {
                     } else {
                         (AddOp::Add, value as u64)
                     };
+                    if magnitude == 0 {
+                        self.copy(RegClass::Int, dst, a);
+                        return Ok(());
+                    }
                     if magnitude < 4096 {
                         self.rr(
                             Inst::AddImm {
@@ -2257,6 +2314,7 @@ impl Lower<'_> {
         let mut defs = nanorust_codegen::PRegSet::EMPTY;
         defs.insert(crate::minst::int_preg(0));
         defs.insert(crate::minst::int_preg(1));
+        self.has_calls = true;
         self.push(MInst::Call {
             target: CallTarget::Symbol(symbol),
             uses,

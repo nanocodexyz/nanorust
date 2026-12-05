@@ -160,6 +160,13 @@ pub enum MInst {
         taken: u32,
         not_taken: u32,
     },
+    CbzJump {
+        nonzero: bool,
+        size: crate::regs::Size,
+        rt: Reg,
+        taken: u32,
+        not_taken: u32,
+    },
     Ret {
         uses: PRegSet,
     },
@@ -229,6 +236,7 @@ impl MInst {
                 let mut reg = int_reg(0);
                 f(&mut reg, Def);
             }
+            MInst::CbzJump { rt, .. } => f(rt, Use),
             MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Trap => {}
         }
     }
@@ -258,7 +266,7 @@ impl MachInst for MInst {
         match self {
             MInst::Jump { target } => targets.push(*target),
             MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => targets.push(*landing_pad),
-            MInst::CondJump { taken, not_taken, .. } => {
+            MInst::CondJump { taken, not_taken, .. } | MInst::CbzJump { taken, not_taken, .. } => {
                 targets.push(*taken);
                 targets.push(*not_taken);
             }
@@ -267,6 +275,9 @@ impl MachInst for MInst {
     }
 
     fn is_terminator(&self) -> bool {
-        matches!(self, MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Ret { .. } | MInst::Trap)
+        matches!(
+            self,
+            MInst::Jump { .. } | MInst::CondJump { .. } | MInst::CbzJump { .. } | MInst::Ret { .. } | MInst::Trap
+        )
     }
 }
