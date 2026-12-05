@@ -204,10 +204,12 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
                     return unsupported("static whose initializer fails to evaluate");
                 };
                 let id = data_for_static(mcx, def_id)?;
-                let freeze = tcx
-                    .type_of(def_id)
-                    .skip_binder()
-                    .is_freeze(tcx, ty::TypingEnv::fully_monomorphized());
+                let nested = matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Static { nested: true, .. });
+                let freeze = nested
+                    || tcx
+                        .type_of(def_id)
+                        .skip_binder()
+                        .is_freeze(tcx, ty::TypingEnv::fully_monomorphized());
                 let mutable = tcx.is_mutable_static(def_id) || !freeze || alloc.inner().mutability == Mutability::Mut;
                 mcx.module.datas[id.index()].mutable = mutable;
                 (id, alloc)

@@ -880,6 +880,181 @@ pub fn lower_llvm_intrinsic<'tcx>(
             }
             Ok(true)
         }
+        "llvm.x86.avx2.pmadd.ub.sw" | "llvm.x86.ssse3.pmadd.ub.sw.128" => {
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for pair in 0..bytes / 2 {
+                let mut sum = imm(fx, Type::I32, 0);
+                for half in 0..2 {
+                    let x = ld(fx, a, Type::I8, pair * 2 + half);
+                    let y = ld(fx, b, Type::I8, pair * 2 + half);
+                    let x = fx.convert_int(x, Type::I32, false)?;
+                    let y = fx.convert_int(y, Type::I32, true)?;
+                    let product = fx.b.binary(BinaryOp::Imul, x, y);
+                    sum = fx.b.binary(BinaryOp::Iadd, sum, product);
+                }
+                let clamped = saturate(fx, sum, -32768, 32767, Type::I32, Type::I16)?;
+                st(fx, out, pair * 2, clamped);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse2.pavg.b" | "llvm.x86.avx2.pavg.b" | "llvm.x86.sse2.pavg.w" | "llvm.x86.avx2.pavg.w" => {
+            let ty = if name.ends_with(".b") { Type::I8 } else { Type::I16 };
+            let step = u64::from(ty.bytes());
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes / step {
+                let x = ld(fx, a, ty, index * step);
+                let y = ld(fx, b, ty, index * step);
+                let x = fx.convert_int(x, Type::I32, false)?;
+                let y = fx.convert_int(y, Type::I32, false)?;
+                let one = imm(fx, Type::I32, 1);
+                let sum = add(fx, &[x, y, one]);
+                let half = fx.b.binary(BinaryOp::Ushr, sum, one);
+                let half = fx.convert_int(half, ty, false)?;
+                st(fx, out, index * step, half);
+            }
+            Ok(true)
+        }
+        "llvm.x86.rdtscp" => {
+            let slot = fx.stack_slot(16, 8)?;
+            let clock = fx.mcx.lib_func("clock_gettime", &[Type::I32, Type::Ptr], &[Type::I32])?;
+            let monotonic = imm(fx, Type::I32, 1);
+            fx.b.call(clock, &[monotonic, slot], &[Type::I32]);
+            let seconds = ld(fx, slot, Type::I64, 0);
+            let nanos = ld(fx, slot, Type::I64, 8);
+            let billion = imm(fx, Type::I64, 1_000_000_000);
+            let scaled = fx.b.binary(BinaryOp::Imul, seconds, billion);
+            let ticks = fx.b.binary(BinaryOp::Iadd, scaled, nanos);
+            let tsc = dest.place_field(fx, rustc_abi::FieldIdx::from_u32(0))?;
+            let aux = dest.place_field(fx, rustc_abi::FieldIdx::from_u32(1))?;
+            let ticks = fx.convert_int_or_bits(ticks, operand_scalar(fx, tsc.layout)?)?;
+            tsc.write_cvalue(fx, CValue::by_val(ticks, tsc.layout))?;
+            let zero = imm(fx, operand_scalar(fx, aux.layout)?, 0);
+            aux.write_cvalue(fx, CValue::by_val(zero, aux.layout))?;
+            Ok(true)
+        }
+        "llvm.x86.sha1msg1" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let w0 = ld(fx, a, Type::I32, 12);
+            let w1 = ld(fx, a, Type::I32, 8);
+            let w2 = ld(fx, a, Type::I32, 4);
+            let w3 = ld(fx, a, Type::I32, 0);
+            let w4 = ld(fx, b, Type::I32, 12);
+            let w5 = ld(fx, b, Type::I32, 8);
+            for (lane, (x, y)) in [(w5, w3), (w4, w2), (w3, w1), (w2, w0)].into_iter().enumerate() {
+                let value = fx.b.binary(BinaryOp::Bxor, x, y);
+                st(fx, out, lane as u64 * 4, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sha1msg2" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let w13 = ld(fx, b, Type::I32, 8);
+            let w14 = ld(fx, b, Type::I32, 4);
+            let w15 = ld(fx, b, Type::I32, 0);
+            let rol1 = |fx: &mut FunctionCx<'_, 'tcx>, x: Value, y: Value| {
+                let mixed = fx.b.binary(BinaryOp::Bxor, x, y);
+                let one = imm(fx, Type::I32, 1);
+                fx.b.binary(BinaryOp::Rotl, mixed, one)
+            };
+            let a3 = ld(fx, a, Type::I32, 12);
+            let a2 = ld(fx, a, Type::I32, 8);
+            let a1 = ld(fx, a, Type::I32, 4);
+            let a0 = ld(fx, a, Type::I32, 0);
+            let w16 = rol1(fx, a3, w13);
+            let w17 = rol1(fx, a2, w14);
+            let w18 = rol1(fx, a1, w15);
+            let w19 = rol1(fx, a0, w16);
+            for (lane, value) in [w19, w18, w17, w16].into_iter().enumerate() {
+                st(fx, out, lane as u64 * 4, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sha1nexte" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let a3 = ld(fx, a, Type::I32, 12);
+            let thirty = imm(fx, Type::I32, 30);
+            let rotated = fx.b.binary(BinaryOp::Rotl, a3, thirty);
+            for lane in 0..4u64 {
+                let value = ld(fx, b, Type::I32, lane * 4);
+                let value = if lane == 3 {
+                    fx.b.binary(BinaryOp::Iadd, value, rotated)
+                } else {
+                    value
+                };
+                st(fx, out, lane * 4, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sha1rnds4" => {
+            let abcd = vec_ptr(fx, values[0])?;
+            let we = vec_ptr(fx, values[1])?;
+            let selector = values[2].load_scalar(fx)?;
+            let selector = fx.convert_int(selector, Type::I32, false)?;
+            let three = imm(fx, Type::I32, 3);
+            let selector = fx.b.binary(BinaryOp::Band, selector, three);
+            let (out, _) = dest.addr()?;
+            let mut a = ld(fx, abcd, Type::I32, 12);
+            let mut b = ld(fx, abcd, Type::I32, 8);
+            let mut c = ld(fx, abcd, Type::I32, 4);
+            let mut d = ld(fx, abcd, Type::I32, 0);
+            let mut e: Option<Value> = None;
+            let words: Vec<Value> = [12u64, 8, 4, 0].iter().map(|offset| ld(fx, we, Type::I32, *offset)).collect();
+            let constants = [0x5a82_7999u128, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
+            let mut k = imm(fx, Type::I32, constants[0]);
+            for (index, constant) in constants.iter().enumerate().skip(1) {
+                let value = imm(fx, Type::I32, *constant);
+                let code = imm(fx, Type::I32, index as u128);
+                let pick = fx.b.icmp(IntCC::Eq, selector, code);
+                k = fx.b.select(pick, value, k);
+            }
+            for word in words {
+                let bc = fx.b.binary(BinaryOp::Band, b, c);
+                let not_b = fx.b.unary(UnaryOp::Bnot, b);
+                let nbd = fx.b.binary(BinaryOp::Band, not_b, d);
+                let choose = fx.b.binary(BinaryOp::Bxor, bc, nbd);
+                let parity = xor3(fx, b, c, d);
+                let bd = fx.b.binary(BinaryOp::Band, b, d);
+                let cd = fx.b.binary(BinaryOp::Band, c, d);
+                let majority = xor3(fx, bc, bd, cd);
+                let mut f = choose;
+                for (code, candidate) in [(1u128, parity), (2, majority), (3, parity)] {
+                    let code = imm(fx, Type::I32, code);
+                    let pick = fx.b.icmp(IntCC::Eq, selector, code);
+                    f = fx.b.select(pick, candidate, f);
+                }
+                let five = imm(fx, Type::I32, 5);
+                let rotated = fx.b.binary(BinaryOp::Rotl, a, five);
+                let mut terms = vec![f, rotated, word, k];
+                if let Some(e) = e {
+                    terms.push(e);
+                }
+                let next_a = add(fx, &terms);
+                let thirty = imm(fx, Type::I32, 30);
+                let next_c = fx.b.binary(BinaryOp::Rotl, b, thirty);
+                e = Some(d);
+                d = c;
+                c = next_c;
+                b = a;
+                a = next_a;
+            }
+            st(fx, out, 12, a);
+            st(fx, out, 8, b);
+            st(fx, out, 4, c);
+            st(fx, out, 0, d);
+            Ok(true)
+        }
         "llvm.x86.sha256msg1" => {
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
@@ -962,4 +1137,11 @@ pub fn lower_llvm_intrinsic<'tcx>(
         }
         _ => Ok(false),
     }
+}
+
+fn operand_scalar<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout::TyAndLayout<'tcx>) -> R<Type> {
+    let BackendRepr::Scalar(scalar) = layout.backend_repr else {
+        return unsupported(format!("non-scalar intrinsic result field {}", layout.ty));
+    };
+    crate::module::scalar_type(fx.tcx, scalar)
 }

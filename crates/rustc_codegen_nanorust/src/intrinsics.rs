@@ -72,6 +72,12 @@ pub fn lower_intrinsic<'tcx>(
             return Ok(None);
         }
         "cold_path" | "assume" => None,
+        "float_to_int_unchecked" => {
+            let values = operands(fx, args)?;
+            let result = crate::num::cast(fx, values[0], layout)?;
+            dest.write_cvalue(fx, result)?;
+            None
+        }
         "assert_inhabited" | "assert_zero_valid" | "assert_mem_uninitialized_valid" => {
             let ty = generic.type_at(0);
             let Some(requirement) = ValidityRequirement::from_intrinsic(name) else {
