@@ -809,6 +809,8 @@ impl Encoder {
                 self.op_rr(packed_prefix(precision), false, &[0x0f, opcode], dst.number(), src.number(), false);
             }
             Inst::Pxor { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0xef], dst.number(), src.number(), false),
+            Inst::Punpcklqdq { dst, src } => self.op_rr(&[0x66], false, &[0x0f, 0x6c], dst.number(), src.number(), false),
+            Inst::Movhlps { dst, src } => self.op_rr(&[], false, &[0x0f, 0x12], dst.number(), src.number(), false),
             Inst::CmpScalar {
                 predicate,
                 precision,

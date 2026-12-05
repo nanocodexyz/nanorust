@@ -570,6 +570,14 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::Punpcklqdq { dst, src } => self.put(Inst::Punpcklqdq {
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::Movhlps { dst, src } => self.put(Inst::Movhlps {
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
             MInst::TlsGetAddr { symbol, get_addr, .. } => self.put(Inst::TlsGd { symbol, get_addr }),
             MInst::FloatZero { dst } => self.put(Inst::Logic {
                 op: LogicOp::Xor,

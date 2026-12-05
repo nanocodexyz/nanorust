@@ -299,6 +299,8 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         },
         Inst::Logic { op, precision, dst, src } => write!(f, "{}{} {dst}, {src}", logic_name(op), packed_suffix(precision)),
         Inst::Pxor { dst, src } => write!(f, "pxor {dst}, {src}"),
+        Inst::Punpcklqdq { dst, src } => write!(f, "punpcklqdq {dst}, {src}"),
+        Inst::Movhlps { dst, src } => write!(f, "movhlps {dst}, {src}"),
         Inst::CmpScalar {
             predicate,
             precision,

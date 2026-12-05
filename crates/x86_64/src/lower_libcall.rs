@@ -66,6 +66,67 @@ impl Lower<'_> {
         }
     }
 
+    pub fn pack_vector(&mut self, vals: crate::lower::Vals) -> VReg {
+        let packed = self.float();
+        match vals {
+            crate::lower::Vals::One(reg) => {
+                self.push(MInst::MovToXmm {
+                    width: Width::W64,
+                    dst: virt(packed),
+                    src: virt(reg),
+                });
+            }
+            crate::lower::Vals::Two(lo, hi) => {
+                let high = self.float();
+                self.push(MInst::MovToXmm {
+                    width: Width::W64,
+                    dst: virt(packed),
+                    src: virt(lo),
+                });
+                self.push(MInst::MovToXmm {
+                    width: Width::W64,
+                    dst: virt(high),
+                    src: virt(hi),
+                });
+                self.push(MInst::Punpcklqdq {
+                    dst: virt(packed),
+                    src: virt(high),
+                });
+            }
+        }
+        packed
+    }
+
+    pub fn unpack_vector(&mut self, packed: VReg, vals: crate::lower::Vals) {
+        match vals {
+            crate::lower::Vals::One(reg) => {
+                self.push(MInst::MovFromXmm {
+                    width: Width::W64,
+                    dst: virt(reg),
+                    src: virt(packed),
+                });
+            }
+            crate::lower::Vals::Two(lo, hi) => {
+                let high = self.float();
+                self.push(MInst::MovFromXmm {
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(packed),
+                });
+                self.copy(RegClass::Float, high, packed);
+                self.push(MInst::Movhlps {
+                    dst: virt(high),
+                    src: virt(packed),
+                });
+                self.push(MInst::MovFromXmm {
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(high),
+                });
+            }
+        }
+    }
+
     pub fn lower_wide_divide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;

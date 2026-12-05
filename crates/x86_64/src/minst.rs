@@ -301,6 +301,14 @@ pub enum MInst {
     FloatZero {
         dst: Reg,
     },
+    Punpcklqdq {
+        dst: Reg,
+        src: Reg,
+    },
+    Movhlps {
+        dst: Reg,
+        src: Reg,
+    },
     TlsGetAddr {
         symbol: Symbol,
         get_addr: Symbol,
@@ -393,6 +401,10 @@ impl MInst {
             MInst::BitScan { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
+            }
+            MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } => {
+                f(dst, Mod);
+                f(src, Use);
             }
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }

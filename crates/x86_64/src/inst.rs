@@ -480,6 +480,14 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    Punpcklqdq {
+        dst: Xmm,
+        src: Xmm,
+    },
+    Movhlps {
+        dst: Xmm,
+        src: Xmm,
+    },
     CmpScalar {
         predicate: FloatPredicate,
         precision: Precision,

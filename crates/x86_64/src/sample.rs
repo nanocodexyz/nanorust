@@ -6,7 +6,7 @@ use crate::inst::{
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 58;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 59;
 
 pub struct Rng(u64);
 
@@ -450,6 +450,16 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             precision,
             dst: xmm(rng),
             src: xmm(rng),
+        },
+        58 => match rng.below(2) {
+            0 => Inst::Punpcklqdq {
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            _ => Inst::Movhlps {
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
         },
         _ => match rng.below(2) {
             0 => Inst::Logic {

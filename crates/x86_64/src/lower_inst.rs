@@ -282,6 +282,11 @@ impl Lower<'_> {
                     uses.insert(gpr_preg(lo_gpr));
                     uses.insert(gpr_preg(hi_gpr));
                 }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.pack_vector(vals);
+                    moves.push((xmm_reg(number), packed, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
                 (ArgLoc::Float(number), Vals::One(reg)) => {
                     moves.push((xmm_reg(number), reg, RegClass::Float));
                     uses.insert(xmm_preg(number));
@@ -368,6 +373,7 @@ impl Lower<'_> {
                     defs.insert(gpr_preg(hi));
                 }
                 ArgLoc::Float(number) => defs.insert(xmm_preg(number)),
+                ArgLoc::Vector(number) => defs.insert(xmm_preg(number)),
                 _ => unreachable!("returns live in registers"),
             }
         }
@@ -398,6 +404,15 @@ impl Lower<'_> {
                         src: gpr_reg(hi_gpr),
                     });
                 }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.float();
+                    self.push(MInst::Copy {
+                        class: RegClass::Float,
+                        dst: virt(packed),
+                        src: xmm_reg(number),
+                    });
+                    self.unpack_vector(packed, vals);
+                }
                 (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Float,
                     dst: virt(dst),
@@ -427,6 +442,11 @@ impl Lower<'_> {
                     moves.push((gpr_reg(hi_gpr), hi, RegClass::Int));
                     uses.insert(gpr_preg(lo_gpr));
                     uses.insert(gpr_preg(hi_gpr));
+                }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.pack_vector(vals);
+                    moves.push((xmm_reg(number), packed, RegClass::Float));
+                    uses.insert(xmm_preg(number));
                 }
                 (ArgLoc::Float(number), Vals::One(reg)) => {
                     moves.push((xmm_reg(number), reg, RegClass::Float));

@@ -84,6 +84,7 @@ pub enum ArgLoc {
     Stack { offset: u32 },
     StackPair { offset: u32 },
     ByVal { offset: u32, size: u32 },
+    Vector(u8),
 }
 
 pub struct AbiLayout {
@@ -104,6 +105,11 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
             stack = stack.next_multiple_of(align.max(8));
             locs.push(ArgLoc::ByVal { offset: stack, size });
             stack += size.next_multiple_of(8);
+            continue;
+        }
+        if param.kind == ParamKind::Vector && next_float < FLOAT_ARG_REGS {
+            next_float += 1;
+            locs.push(ArgLoc::Vector(next_float - 1));
             continue;
         }
         let loc = match param.ty {
@@ -148,6 +154,14 @@ pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
     let mut next_float = 0u8;
     let mut locs = Vec::with_capacity(returns.len());
     for ret in returns {
+        if ret.kind == ParamKind::Vector {
+            if next_float >= FLOAT_RET_REGS {
+                return unsupported("more than two vector or float return values");
+            }
+            next_float += 1;
+            locs.push(ArgLoc::Vector(next_float - 1));
+            continue;
+        }
         let loc = match ret.ty {
             Type::F32 | Type::F64 => {
                 if next_float >= FLOAT_RET_REGS {
@@ -709,6 +723,15 @@ impl<'a> Lower<'a> {
                         dst: Reg::Virtual(hi),
                         src: gpr_reg(hi_gpr),
                     });
+                }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.float();
+                    self.push(MInst::Copy {
+                        class: RegClass::Float,
+                        dst: Reg::Virtual(packed),
+                        src: xmm_reg(number),
+                    });
+                    self.unpack_vector(packed, vals);
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Float,
