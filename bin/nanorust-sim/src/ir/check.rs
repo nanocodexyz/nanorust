@@ -174,8 +174,8 @@ impl NativeOutcome {
             NativeOutcome::Unsupported(_) => "unsupported".to_string(),
             NativeOutcome::BackendFailed(_) => "backend-failed".to_string(),
             NativeOutcome::Harness(_) => "harness".to_string(),
-            NativeOutcome::Crash(_) => "crash".to_string(),
-            NativeOutcome::Mismatch(_) => "mismatch".to_string(),
+            NativeOutcome::Crash(detail) => format!("crash {}", detail.split('(').next().unwrap_or("")),
+            NativeOutcome::Mismatch(detail) => format!("mismatch {}", detail.split('(').next().unwrap_or("")),
         }
     }
 

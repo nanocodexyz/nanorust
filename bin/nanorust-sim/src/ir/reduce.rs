@@ -71,6 +71,14 @@ fn is_instruction(line: &str) -> bool {
     line.starts_with("    ") && !line.trim_start().starts_with(';')
 }
 
+fn deletable(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let writes_memory = ["store ", "memset ", "memcpy ", "memmove "]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix));
+    is_instruction(line) && !is_terminator(line) && !writes_memory
+}
+
 fn is_terminator(line: &str) -> bool {
     let trimmed = line.trim_start();
     ["jump ", "brif ", "switch ", "return", "trap", "unreachable", "invoke "]
@@ -201,15 +209,13 @@ impl Reducer<'_> {
 
     fn deletions(&mut self, current: &mut String) -> bool {
         let mut progress = false;
-        let count = current.lines().filter(|line| is_instruction(line) && !is_terminator(line)).count();
+        let count = current.lines().filter(|line| deletable(line)).count();
         let mut size = count.max(1);
         while size >= 1 && self.tests < self.budget {
             let mut start = 0;
             loop {
                 let lines: Vec<String> = current.lines().map(str::to_string).collect();
-                let deletable: Vec<usize> = (0..lines.len())
-                    .filter(|index| is_instruction(&lines[*index]) && !is_terminator(&lines[*index]))
-                    .collect();
+                let deletable: Vec<usize> = (0..lines.len()).filter(|index| deletable(&lines[*index])).collect();
                 if start >= deletable.len() || self.tests >= self.budget {
                     break;
                 }

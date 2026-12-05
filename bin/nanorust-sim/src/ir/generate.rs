@@ -59,6 +59,7 @@ struct FunctionGen<'a> {
     calls: u32,
     multiplier: u64,
     cost: u64,
+    tiny: bool,
 }
 
 pub fn generate(seed: u64) -> Generated {
@@ -90,6 +91,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut exports = Vec::new();
     for index in 0..count {
         let export = index + 1 == count || prng.chance(400);
+        let tiny = !export && prng.chance(300);
         let palette: &[Type] = if export { &abi_scalars } else { &scalars };
         let params: Vec<Type> = (0..prng.between(0, PARAMS_MAX)).map(|_| *prng.pick(palette)).collect();
         let returns: Vec<Type> = if export {
@@ -115,6 +117,7 @@ pub fn generate(seed: u64) -> Generated {
             calls: 0,
             multiplier: 1,
             cost: 0,
+            tiny,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         for _ in 0..slots {
@@ -337,7 +340,10 @@ impl FunctionGen<'_> {
         } else {
             2
         };
-        let made = match self.prng.weighted(&[12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory]) {
+        let made = match self
+            .prng
+            .weighted(&[12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory])
+        {
             0 => self.binary(builder, ty),
             1 => self.unary(builder, ty),
             2 => {
@@ -397,6 +403,20 @@ impl FunctionGen<'_> {
                 self.calls += 1;
                 self.pool.extend(results);
                 return;
+            }
+            12 => {
+                let region = self.prng.index(self.region_count());
+                let bytes = ty.bytes();
+                let offset = self.prng.below(u64::from(SLOT_BYTES / bytes)) * u64::from(bytes);
+                let base = self.region_addr(builder, region, 0);
+                let delta = builder.iconst(Type::Ptr, u128::from(offset));
+                let addr = builder.binary(BinaryOp::Iadd, base, delta);
+                let value = self.value(builder, ty);
+                let value = if ty.is_float() { self.canonical(builder, value) } else { value };
+                builder.store(MemFlags::aligned(bytes), value, addr, 0);
+                let again = builder.iconst(Type::Ptr, u128::from(offset));
+                let other = builder.binary(BinaryOp::Iadd, base, again);
+                builder.load(ty, MemFlags::aligned(bytes), other, 0)
             }
             11 => {
                 let destination = self.prng.index(self.region_count());
@@ -554,9 +574,9 @@ impl FunctionGen<'_> {
     }
 
     fn region(&mut self, builder: &mut FunctionBuilder, depth: u32) {
-        let count = self.prng.between(1, INSTS_PER_REGION_MAX);
+        let count = self.prng.between(1, if self.tiny { 4 } else { INSTS_PER_REGION_MAX });
         for _ in 0..count {
-            let nested = if depth < REGION_DEPTH_MAX { 1 } else { 0 };
+            let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
             match self.prng.weighted(&[20, 2 * nested, 2 * nested, nested]) {
                 0 => self.inst(builder),
                 1 => self.diamond(builder, depth),
@@ -638,10 +658,24 @@ impl FunctionGen<'_> {
     fn counted_loop(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let mut types = self.merge_types();
         types.push(Type::I64);
-        let iterations = self.prng.between(0, LOOP_ITERATIONS_MAX);
+        let dynamic = self.prng.chance(400);
+        let iterations = if dynamic { 7 } else { self.prng.between(0, LOOP_ITERATIONS_MAX) };
         if self.multiplier * (iterations + 1) > LOOP_MULTIPLIER_MAX {
             return;
         }
+        let bound = if dynamic {
+            let ty = self.int_type();
+            let raw = self.value(builder, ty);
+            let narrow = match ty.bits() {
+                32 => raw,
+                bits if bits > 32 => builder.cast(CastOp::Trunc, Type::I32, raw),
+                _ => builder.cast(CastOp::Zext, Type::I32, raw),
+            };
+            let mask = builder.iconst(Type::I32, 7);
+            Some(builder.binary(BinaryOp::Band, narrow, mask))
+        } else {
+            None
+        };
         let saved = self.pool.len();
         let header = builder.create_block();
         let counter = builder.append_block_param(header, Type::I32);
@@ -655,7 +689,10 @@ impl FunctionGen<'_> {
         initial.push(start);
         builder.jump(header, &initial);
         builder.switch_to_block(header);
-        let limit = builder.iconst(Type::I32, u128::from(iterations));
+        let limit = match bound {
+            Some(bound) => bound,
+            None => builder.iconst(Type::I32, u128::from(iterations)),
+        };
         let more = builder.icmp(IntCC::Ult, counter, limit);
         builder.brif(more, body, &[], exit, &carried);
         builder.switch_to_block(body);
