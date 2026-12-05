@@ -123,8 +123,19 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
     store.note_written(&installed, &digest);
+    let commit = Command::new("rustup")
+        .args(["run", &toolchain, "rustc", "-vV"])
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|version| crate::config::commit_of(&version).map(str::to_string))
+        .unwrap_or_default();
     let pointer = home.join("backend").join("current");
-    if let Err(error) = write_atomic(&pointer, format!("{}\n{toolchain}\n", installed.display()).as_bytes(), 0o644) {
+    if let Err(error) = write_atomic(
+        &pointer,
+        format!("{}\n{toolchain}\n{commit}\n", installed.display()).as_bytes(),
+        0o644,
+    ) {
         eprintln!("nanorust setup: {error}");
         return 1;
     }

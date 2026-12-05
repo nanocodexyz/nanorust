@@ -25,6 +25,7 @@ pub struct Config {
     pub store: Option<PathBuf>,
     pub mode: Mode,
     pub backend: Option<PathBuf>,
+    pub backend_commit: Option<String>,
     pub llvm_crates: Vec<String>,
     pub build_log: Option<PathBuf>,
     pub debug: bool,
@@ -46,6 +47,19 @@ pub fn installed_backend(home: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(pointer).ok()?;
     let path = PathBuf::from(text.lines().next()?.trim());
     path.is_file().then_some(path)
+}
+
+pub fn installed_commit(home: &Path) -> Option<String> {
+    let pointer = home.join("backend").join("current");
+    let text = std::fs::read_to_string(pointer).ok()?;
+    text.lines()
+        .nth(2)
+        .map(|line| line.trim().to_string())
+        .filter(|commit| !commit.is_empty())
+}
+
+pub fn commit_of(version: &str) -> Option<&str> {
+    version.lines().find_map(|line| line.strip_prefix("commit-hash: ")).map(str::trim)
 }
 
 pub fn installed_toolchain(home: &Path) -> String {
@@ -78,9 +92,9 @@ impl Config {
             Ok("llvm") => Mode::Llvm,
             _ => Mode::Auto,
         };
-        let backend = match env::var_os("NANORUST_BACKEND") {
-            Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
-            _ => installed_backend(&home),
+        let (backend, backend_commit) = match env::var_os("NANORUST_BACKEND") {
+            Some(path) if !path.is_empty() => (Some(PathBuf::from(path)), None),
+            _ => (installed_backend(&home), installed_commit(&home)),
         };
         let llvm_crates = env::var("NANORUST_LLVM_CRATES")
             .unwrap_or_default()
@@ -97,6 +111,7 @@ impl Config {
             store,
             mode,
             backend,
+            backend_commit,
             llvm_crates,
             build_log,
             debug: flag("NANORUST_DEBUG"),

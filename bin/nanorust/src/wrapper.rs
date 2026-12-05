@@ -645,6 +645,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let config = Config::from_env();
     let clock = Instant::now();
     let started = SystemTime::now();
+    let toolchain = toolchain::identify(&config.home, Path::new(rustc));
+    let backend_matches = match (&config.backend_commit, &toolchain) {
+        (Some(commit), Ok(toolchain)) => crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
+        (Some(_), Err(_)) => false,
+        (None, _) => true,
+    };
     let user_backend = invocation.codegen_backend.is_some();
     let choice = if user_backend {
         Choice::Llvm(LlvmReason::Requested)
@@ -652,7 +658,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         policy::choose(
             &invocation,
             config.mode,
-            config.backend.as_ref().is_some_and(|path| path.is_file()),
+            config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches,
             &config.llvm_crates,
         )
     };
@@ -667,7 +673,6 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             None
         }
     });
-    let toolchain = toolchain::identify(&config.home, Path::new(rustc));
     let prepared = match (&store, &toolchain, &cwd) {
         (Some(store), Ok(toolchain), Some(cwd)) => prepare(store, &invocation, toolchain, &choice, backend, cwd),
         (None, _, _) => Err("store disabled".to_string()),
