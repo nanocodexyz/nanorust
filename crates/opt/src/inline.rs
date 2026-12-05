@@ -329,6 +329,10 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
         cloner.slots.push(body.make_slot(slot.size, slot.align));
     }
     let entry = callee.entry();
+    let mut args = args;
+    if armed(Canary::OptInline) && args.len() >= 2 && body.value_type(args[0]) == body.value_type(args[1]) {
+        args.swap(0, 1);
+    }
     for (param, arg) in callee.block_params(entry).iter().zip(&args) {
         cloner.values[param.index()] = *arg;
     }

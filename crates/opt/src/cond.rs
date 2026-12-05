@@ -177,6 +177,7 @@ pub fn run(body: &mut Body) -> bool {
                         }
                         _ => false,
                     };
+                    let safe = safe || (armed(Canary::OptCond) && one);
                     if safe {
                         let results = body.inst_results(inst).to_vec();
                         let ty = body.value_type(args[0]);

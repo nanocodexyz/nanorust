@@ -665,7 +665,7 @@ impl Folder<'_> {
         let (mut ca, mut cb) = (iconst_of(body, a), iconst_of(body, b));
         if let (Some(x), Some(y)) = (ca, cb) {
             if let Some(r) = eval_binary(ty, amount_ty, op, x, y) {
-                let r = if armed(Canary::OptFold) && op == BinaryOp::Isub { r ^ 1 } else { r };
+                let r = if armed(Canary::OptFold) { r ^ 1 } else { r };
                 return self.const_result(body, inst, ty, r);
             }
             return Action::Keep;
