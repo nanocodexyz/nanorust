@@ -50,8 +50,9 @@ impl Repl {
             _ => {}
         }
         if data.is_terminator() {
-            for call in body.successors(inst) {
-                let range = body.block_calls[call.index()].args.range();
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            crate::cfg::for_each_successor(body, inst, |call| ranges.push(body.block_calls[call.index()].args.range()));
+            for range in ranges {
                 self.rewrite_list(body, range);
             }
         }
@@ -188,8 +189,38 @@ pub struct Edge {
     pub invoke: bool,
 }
 
-pub fn incoming_edges(body: &Body) -> Vec<Vec<Edge>> {
-    let mut incoming: Vec<Vec<Edge>> = (0..body.blocks.len()).map(|_| Vec::new()).collect();
+pub struct Incoming {
+    start: Vec<u32>,
+    edges: Vec<Edge>,
+}
+
+impl std::ops::Index<usize> for Incoming {
+    type Output = [Edge];
+
+    fn index(&self, block: usize) -> &[Edge] {
+        &self.edges[self.start[block] as usize..self.start[block + 1] as usize]
+    }
+}
+
+pub fn incoming_edges(body: &Body) -> Incoming {
+    let count = body.blocks.len();
+    let mut start = vec![0u32; count + 1];
+    for block in &body.layout {
+        let Some(term) = body.terminator(*block) else { continue };
+        crate::cfg::for_each_successor(body, term, |call| start[body.block_calls[call.index()].block.index() + 1] += 1);
+    }
+    for block in 0..count {
+        start[block + 1] += start[block];
+    }
+    let mut fill = start.clone();
+    let mut edges: Vec<Edge> = (0..start[count])
+        .map(|_| Edge {
+            from: Block(0),
+            call: BlockCall(0),
+            cleanup: false,
+            invoke: false,
+        })
+        .collect();
     for block in &body.layout {
         let Some(term) = body.terminator(*block) else { continue };
         let cleanup_call = match body.insts[term.index()] {
@@ -197,17 +228,18 @@ pub fn incoming_edges(body: &Body) -> Vec<Vec<Edge>> {
             _ => None,
         };
         let invoke = cleanup_call.is_some();
-        for call in body.successors(term) {
-            let target = body.block_calls[call.index()].block;
-            incoming[target.index()].push(Edge {
+        crate::cfg::for_each_successor(body, term, |call| {
+            let target = body.block_calls[call.index()].block.index();
+            edges[fill[target] as usize] = Edge {
                 from: *block,
                 call,
                 cleanup: cleanup_call == Some(call),
                 invoke,
-            });
-        }
+            };
+            fill[target] += 1;
+        });
     }
-    incoming
+    Incoming { start, edges }
 }
 
 pub fn remove_unreachable(body: &mut Body) -> bool {
@@ -215,20 +247,87 @@ pub fn remove_unreachable(body: &mut Body) -> bool {
     let mut stack = vec![body.entry()];
     seen[body.entry().index()] = true;
     while let Some(block) = stack.pop() {
-        for succ in body.successor_blocks(block) {
+        crate::cfg::for_each_successor_block(body, block, |succ| {
             if !seen[succ.index()] {
                 seen[succ.index()] = true;
                 stack.push(succ);
             }
+        });
+    }
+    if body.layout.iter().all(|block| seen[block.index()]) {
+        return false;
+    }
+    let layout = std::mem::take(&mut body.layout);
+    let mut kept = Vec::with_capacity(layout.len());
+    for block in layout {
+        if seen[block.index()] {
+            kept.push(block);
+            continue;
         }
+        let data = &mut body.blocks[block.index()];
+        for value in data.params.drain(..) {
+            body.values[value.index()].def = ValueDef::Unused;
+        }
+        data.insts.clear();
     }
-    let dead: Vec<Block> = body.layout.iter().copied().filter(|block| !seen[block.index()]).collect();
-    for block in &dead {
-        remove_block(body, *block);
-    }
-    !dead.is_empty()
+    body.layout = kept;
+    true
 }
 
 pub fn placed_insts(body: &Body) -> usize {
     body.layout.iter().map(|block| body.blocks[block.index()].insts.len()).sum()
 }
+
+pub const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buffer = [0u8; 8];
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(buffer));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.add(value as u64);
+        self.add((value >> 64) as u64);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;

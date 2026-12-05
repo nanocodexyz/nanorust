@@ -103,7 +103,7 @@ fn thread(body: &mut Body) -> bool {
 fn merge(body: &mut Body) -> bool {
     let incoming = incoming_edges(body);
     let entry = body.entry();
-    let mut edges_in: Vec<usize> = incoming.iter().map(|edges| edges.len()).collect();
+    let mut edges_in: Vec<usize> = (0..body.blocks.len()).map(|block| incoming[block].len()).collect();
     let mut repl = Repl::new(body);
     let mut changed = false;
     for block in body.layout.clone() {

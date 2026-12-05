@@ -61,10 +61,8 @@ pub fn run(body: &mut Body) -> bool {
     let layout = body.layout.clone();
     for block in &layout {
         let before = body.blocks[block.index()].insts.len();
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let kept: Vec<_> = insts.into_iter().filter(|inst| live_inst[inst.index()]).collect();
-        changed |= kept.len() != before;
-        body.blocks[block.index()].insts = kept;
+        body.blocks[block.index()].insts.retain(|inst| live_inst[inst.index()]);
+        changed |= body.blocks[block.index()].insts.len() != before;
     }
     let entry = body.entry();
     for block in &layout {

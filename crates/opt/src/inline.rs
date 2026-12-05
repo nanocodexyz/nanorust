@@ -429,3 +429,31 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
     body.layout.splice(at + 1..at + 1, inserted);
     cont
 }
+
+pub fn is_stub(body: &Body) -> bool {
+    body.layout.len() == 1 && body.blocks[body.layout[0].index()].insts.len() == 1 && {
+        let inst = body.blocks[body.layout[0].index()].insts[0];
+        matches!(body.insts[inst.index()], InstData::Unreachable)
+    }
+}
+
+pub fn strip_dead_locals(module: &mut Module) {
+    let graph = call_graph(module);
+    for (index, function) in module.funcs.iter_mut().enumerate() {
+        if function.linkage != Linkage::Local || graph.sites[index] != 0 || graph.address_taken[index] {
+            continue;
+        }
+        let Some(body) = &function.body else { continue };
+        if is_stub(body) {
+            continue;
+        }
+        let mut stub = Body::default();
+        let entry = stub.make_block();
+        stub.layout.push(entry);
+        for ty in function.sig.param_types() {
+            stub.append_block_param(entry, ty);
+        }
+        stub.append_inst(entry, InstData::Unreachable, &[]);
+        function.body = Some(stub);
+    }
+}

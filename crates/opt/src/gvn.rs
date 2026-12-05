@@ -100,10 +100,12 @@ impl Memory {
     }
 }
 
-fn escaped_slots(body: &Body) -> Vec<bool> {
+fn escaped_slots(body: &Body, cfg: &Cfg) -> Vec<bool> {
     let mut escaped = vec![false; body.slots.len()];
+    if body.slots.is_empty() {
+        return escaped;
+    }
     let mut addr: Vec<Option<u32>> = vec![None; body.values.len()];
-    let cfg = Cfg::new(body);
     for block in &cfg.rpo {
         for inst in &body.blocks[block.index()].insts {
             let data = body.insts[inst.index()];
@@ -138,14 +140,15 @@ pub fn run(_module: &Module, body: &mut Body) -> bool {
     remove_unreachable(body);
     let cfg = Cfg::new(body);
     let memory = Memory {
-        escaped: escaped_slots(body),
+        escaped: escaped_slots(body, &cfg),
     };
     let mut repl = Repl::new(body);
-    let mut table: HashMap<InstData, Inst> = HashMap::new();
+    let mut table: HashMap<InstData, Inst, crate::util::FxBuild> = HashMap::default();
     let mut undo: Vec<(InstData, Option<Inst>)> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
     let mut exit_state: Vec<Option<Vec<Avail>>> = vec![None; body.blocks.len()];
     let mut changed = false;
+    let mut scratch: Vec<Inst> = Vec::new();
     let mut stack: Vec<(Block, bool)> = vec![(body.entry(), false)];
     while let Some((block, leaving)) = stack.pop() {
         if leaving {
@@ -168,10 +171,12 @@ pub fn run(_module: &Module, body: &mut Body) -> bool {
             Some(parent) if cfg.edges_in[block.index()] == 1 => exit_state[parent.index()].clone().unwrap_or_default(),
             _ => Vec::new(),
         };
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
         let mut dead_stores: Vec<Inst> = Vec::new();
-        for inst in insts {
+        for inst in scratch.iter().copied() {
             repl.rewrite_inst(body, inst);
             let data = canonical(body.insts[inst.index()]);
             body.insts[inst.index()] = data;
@@ -329,7 +334,7 @@ pub fn run(_module: &Module, body: &mut Body) -> bool {
         }
         exit_state[block.index()] = Some(avail);
         stack.push((block, true));
-        for child in cfg.children[block.index()].iter().rev() {
+        for child in cfg.children(block).iter().rev() {
             stack.push((*child, false));
         }
     }

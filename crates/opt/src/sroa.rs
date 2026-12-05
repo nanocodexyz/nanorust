@@ -309,10 +309,13 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
         }
         tiles(&a.fields[slot as usize], off as u32, len)
     };
+    let mut scratch: Vec<Inst> = Vec::new();
     for block in body.layout.clone() {
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let mut out = Vec::with_capacity(insts.len());
-        for inst in insts {
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
             let Some(memop) = by_inst.get(&inst) else {
                 out.push(inst);
                 continue;
@@ -550,6 +553,7 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
         out.extend(insts);
         body.blocks[entry.index()].insts = out;
     }
+    let mut scratch: Vec<Inst> = Vec::new();
     let mut stack: Vec<(Block, bool)> = vec![(entry, false)];
     let mut saved: Vec<Vec<(usize, Value)>> = Vec::new();
     while let Some((block, leaving)) = stack.pop() {
@@ -565,9 +569,11 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
             undo.push((*var, current[*var]));
             current[*var] = value;
         }
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let mut out = Vec::with_capacity(insts.len());
-        for inst in insts {
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
             repl.rewrite_inst(body, inst);
             match body.insts[inst.index()] {
                 InstData::Load { addr, offset, ty, .. } => {
@@ -619,7 +625,7 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
         }
         saved.push(undo);
         stack.push((block, true));
-        for child in cfg.children[block.index()].iter().rev() {
+        for child in cfg.children(block).iter().rev() {
             stack.push((*child, false));
         }
     }

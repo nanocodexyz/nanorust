@@ -14,7 +14,8 @@ struct Loop {
 fn find_loops(body: &Body, cfg: &Cfg) -> Vec<Loop> {
     let mut loops: Vec<Loop> = Vec::new();
     for header in &cfg.rpo {
-        let latches: Vec<Block> = cfg.preds[header.index()]
+        let latches: Vec<Block> = cfg
+            .preds(*header)
             .iter()
             .copied()
             .filter(|pred| cfg.dominates(*header, *pred))
@@ -32,7 +33,7 @@ fn find_loops(body: &Body, cfg: &Cfg) -> Vec<Loop> {
             }
             in_loop[block.index()] = true;
             blocks.push(block);
-            for pred in &cfg.preds[block.index()] {
+            for pred in cfg.preds(block) {
                 if !in_loop[pred.index()] {
                     work.push(*pred);
                 }
@@ -47,12 +48,8 @@ fn find_loops(body: &Body, cfg: &Cfg) -> Vec<Loop> {
 }
 
 fn existing_preheader(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Option<Block> {
-    let outside: Vec<Block> = cfg.preds[lp.header.index()]
-        .iter()
-        .copied()
-        .filter(|pred| !in_loop[pred.index()])
-        .collect();
-    if outside.len() != 1 || cfg.edges_in[lp.header.index()] as usize != cfg.preds[lp.header.index()].len() {
+    let outside: Vec<Block> = cfg.preds(lp.header).iter().copied().filter(|pred| !in_loop[pred.index()]).collect();
+    if outside.len() != 1 || cfg.edges_in[lp.header.index()] as usize != cfg.preds(lp.header).len() {
         return None;
     }
     let pred = outside[0];

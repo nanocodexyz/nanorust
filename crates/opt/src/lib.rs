@@ -108,8 +108,32 @@ fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observe
     changed
 }
 
-const EARLY: &[Pass] = &[Pass::Cfg, Pass::Fold, Pass::Sroa, Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg];
-const LATE: &[Pass] = &[Pass::Cond, Pass::Fold, Pass::Gvn, Pass::Licm, Pass::Dce, Pass::Cfg];
+fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
+    step(module, body, Pass::Cfg, observer);
+    step(module, body, Pass::Fold, observer);
+    if step(module, body, Pass::Sroa, observer) {
+        step(module, body, Pass::Fold, observer);
+    }
+    step(module, body, Pass::Gvn, observer);
+    step(module, body, Pass::Dce, observer);
+    step(module, body, Pass::Cfg, observer);
+    step(module, body, Pass::Compact, observer);
+}
+
+fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
+    if inline::is_stub(body) {
+        return;
+    }
+    let mut changed = step(module, body, Pass::Cond, observer);
+    changed |= step(module, body, Pass::Licm, observer);
+    if changed {
+        step(module, body, Pass::Fold, observer);
+        step(module, body, Pass::Gvn, observer);
+        step(module, body, Pass::Dce, observer);
+        step(module, body, Pass::Cfg, observer);
+        step(module, body, Pass::Compact, observer);
+    }
+}
 
 pub fn optimize(module: &mut Module) {
     optimize_observed(module, &mut Quiet);
@@ -125,27 +149,15 @@ fn resolve_all(module: &mut Module) {
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
-    observer.before(Pass::Inline);
     inline::run(module, &mut |module: &Module, _func: FuncId, body: &mut Body| {
-        for pass in EARLY {
-            step(module, body, *pass, &mut Quiet);
-        }
+        early(module, body, observer);
     });
-    observer.after(Pass::Inline, true);
+    inline::strip_dead_locals(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
-        for _ in 0..LATE_ROUNDS_MAX {
-            let mut changed = false;
-            for pass in LATE {
-                changed |= step(module, &mut body, *pass, observer);
-            }
-            if !changed {
-                break;
-            }
-        }
-        step(module, &mut body, Pass::Compact, observer);
+        late(module, &mut body, observer);
         module.funcs[index].body = Some(body);
     }
 }

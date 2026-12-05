@@ -96,7 +96,7 @@ fn edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, bool)> {
     if cfg.edges_in[block.index()] != 1 {
         return None;
     }
-    let pred = cfg.preds[block.index()][0];
+    let pred = cfg.preds(block)[0];
     let term = body.terminator(pred)?;
     match body.insts[term.index()] {
         InstData::Brif {
@@ -125,6 +125,7 @@ pub fn run(body: &mut Body) -> bool {
     let mut marks: Vec<(usize, usize)> = Vec::new();
     let mut repl = Repl::new(body);
     let mut changed = false;
+    let mut scratch: Vec<Inst> = Vec::new();
     let mut stack: Vec<(Block, bool)> = vec![(body.entry(), false)];
     while let Some((block, leaving)) = stack.pop() {
         if leaving {
@@ -138,9 +139,11 @@ pub fn run(body: &mut Body) -> bool {
             let cond = repl.get(cond);
             learn(body, &mut facts, cond, truth);
         }
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
-        for inst in insts {
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
             repl.rewrite_inst(body, inst);
             match body.insts[inst.index()] {
                 InstData::Icmp { cond, args } => {
@@ -196,7 +199,7 @@ pub fn run(body: &mut Body) -> bool {
         }
         body.blocks[block.index()].insts = out;
         stack.push((block, true));
-        for child in cfg.children[block.index()].iter().rev() {
+        for child in cfg.children(block).iter().rev() {
             stack.push((*child, false));
         }
     }

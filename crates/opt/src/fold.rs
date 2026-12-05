@@ -358,10 +358,13 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         repl: Repl::new(body),
         changed: false,
     };
+    let mut scratch: Vec<Inst> = Vec::new();
     for block in cfg.rpo.clone() {
-        let insts = std::mem::take(&mut body.blocks[block.index()].insts);
-        let mut out = Vec::with_capacity(insts.len());
-        for inst in insts {
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
             folder.repl.rewrite_inst(body, inst);
             match folder.simplify(body, inst, &mut out) {
                 Action::Keep => out.push(inst),
