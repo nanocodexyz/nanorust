@@ -39,6 +39,9 @@ pub trait Facts {
     fn list(&self, directory: &str) -> Vec<(String, u64)>;
     fn modified_nanos(&self, path: &str) -> Result<i128, String>;
     fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String>;
+    fn identity(&self, digest: &Digest) -> Digest {
+        *digest
+    }
 }
 
 pub fn keyed_variable(name: &str) -> bool {
@@ -81,6 +84,7 @@ pub struct Identity<'a> {
 
 pub struct Derived {
     pub pre_key: Digest,
+    pub relocatable: Digest,
     pub args: Vec<String>,
 }
 
@@ -173,7 +177,43 @@ pub fn pre_key(invocation: &Invocation, roots: &Roots, cwd: &str, identity: &Ide
         inputs: &inputs,
         linker: identity.linker,
     });
-    Ok(Derived { pre_key, args })
+    let identified: Vec<(String, Digest)> = inputs.iter().map(|(path, digest)| (path.clone(), facts.identity(digest))).collect();
+    let relocatable = key::pre_key(&PreKeyInput {
+        toolchain: identity.toolchain,
+        backend: identity.backend,
+        args: &args,
+        cwd: &normalized_cwd,
+        env: &env,
+        inputs: &identified,
+        linker: identity.linker,
+    });
+    Ok(Derived {
+        pre_key,
+        relocatable,
+        args,
+    })
+}
+
+pub fn program(relocatable: &Digest, manifest: &Manifest, facts: &dyn Facts) -> Digest {
+    let identified = Manifest {
+        files: manifest
+            .files
+            .iter()
+            .map(|(path, digest)| (path.clone(), facts.identity(digest)))
+            .collect(),
+        env: manifest.env.clone(),
+        pins: Vec::new(),
+    };
+    key::program_identity(relocatable, &identified)
+}
+
+pub fn output_identity(program: &Digest, name: &str) -> Digest {
+    let mut hasher = crate::sha256::Sha256::new();
+    hasher.field("schema", key::SCHEMA.as_bytes());
+    hasher.field("kind", b"output");
+    hasher.field("program", &program.0);
+    hasher.field("name", name.as_bytes());
+    hasher.finish()
 }
 
 pub fn round_trip(roots: &Roots, text: &str) -> Result<String, String> {

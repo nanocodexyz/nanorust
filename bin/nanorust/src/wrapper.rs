@@ -250,6 +250,7 @@ struct Prepared {
     roots: Roots,
     cwd: String,
     pre_key: Digest,
+    relocatable: Digest,
 }
 
 pub fn find_upwards(start: &Path, marker: &str) -> Option<PathBuf> {
@@ -388,6 +389,13 @@ impl Facts for Machine<'_> {
         Ok(files)
     }
 
+    fn identity(&self, digest: &Digest) -> Digest {
+        fs::read_to_string(self.store.layout.identity(digest))
+            .ok()
+            .and_then(|text| Digest::from_hex(text.trim()))
+            .unwrap_or(*digest)
+    }
+
     fn modified_nanos(&self, path: &str) -> Result<i128, String> {
         fs::metadata(path)
             .map(|metadata| mtime_nanos(&metadata))
@@ -434,6 +442,7 @@ fn prepare(
         roots,
         cwd: cwd.to_string(),
         pre_key: derived.pre_key,
+        relocatable: derived.relocatable,
     })
 }
 
@@ -445,7 +454,9 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)
         }
         let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
         if let Ok(Some(action)) = store.read_action(&action_key) {
-            return Some((action_key, action, key::program_identity(&prepared.pre_key, &manifest)));
+            let program = derive::program(&prepared.relocatable, &manifest, &Machine { store });
+            note_identities(store, &program, &action);
+            return Some((action_key, action, program));
         }
     }
     None
@@ -568,7 +579,27 @@ fn record(
     if !pins.is_empty() {
         detail.push_str(&format!(" pinned={}", pins.join(",")));
     }
-    Ok((detail, key::program_identity(&prepared.pre_key, &manifest)))
+    let program = derive::program(&prepared.relocatable, &manifest, &Machine { store });
+    note_identities(store, &program, &action);
+    Ok((detail, program))
+}
+
+fn note_identities(store: &Store, program: &Digest, action: &Action) {
+    for output in &action.outputs {
+        let path = store.layout.identity(&output.digest);
+        let identity = derive::output_identity(program, &output.name).hex();
+        if fs::read_to_string(&path).ok().as_deref().map(str::trim) != Some(identity.as_str()) {
+            let _ = write_atomic(
+                &path,
+                format!(
+                    "{identity}
+"
+                )
+                .as_bytes(),
+                0o644,
+            );
+        }
+    }
 }
 
 fn launch_through_store(invocation: &Invocation, prepared: &Prepared, program: &Digest) {
