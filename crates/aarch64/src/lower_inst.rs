@@ -1216,7 +1216,10 @@ impl Lower<'_> {
                     let amount = (imm % u128::from(bits)) as u8;
                     self.shift_const(op, ty, dst, a, amount);
                 } else {
-                    let b = self.get_one(args[1])?;
+                    let b = match self.get(args[1])? {
+                        Vals::One(reg) => reg,
+                        Vals::Two(lo, _) => lo,
+                    };
                     self.shift_var(op, ty, dst, a, b);
                 }
             }
