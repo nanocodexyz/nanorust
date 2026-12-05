@@ -148,6 +148,48 @@ impl Store {
         Ok(digest)
     }
 
+    pub fn ingest(&self, path: &Path, roots: &nanorust::roots::Roots, held: &mut [bool; 4]) -> Result<(Digest, u64), StoreError> {
+        let temporary = self.layout.tmp().join(temporary_name("ingest"));
+        let result = (|| -> Result<(Digest, u64), StoreError> {
+            fs::copy(path, &temporary).map_err(io_at(path))?;
+            let mut file = fs::File::open(&temporary).map_err(io_at(&temporary))?;
+            let mut hasher = Sha256::new();
+            let overlap = nanorust::roots::ROOT_BYTES_MAX;
+            let mut window: Vec<u8> = Vec::with_capacity(HASH_CHUNK_BYTES + overlap);
+            let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+            let mut total = 0u64;
+            loop {
+                let read = file.read(&mut buffer).map_err(io_at(&temporary))?;
+                if read == 0 {
+                    break;
+                }
+                total += read as u64;
+                hasher.update(&buffer[..read]);
+                window.extend_from_slice(&buffer[..read]);
+                roots.held_in(&window, held);
+                let keep = window.len().min(overlap);
+                window.drain(..window.len() - keep);
+            }
+            let digest = hasher.finish();
+            let blob = self.layout.blob(&digest);
+            if blob.is_file() {
+                let _ = fs::remove_file(&temporary);
+            } else {
+                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
+                let parent = blob.parent().expect("blob has a parent");
+                fs::create_dir_all(parent).map_err(io_at(parent))?;
+                fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
+            }
+            Ok((digest, total))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        let (digest, total) = result?;
+        self.note_written(path, &digest);
+        Ok((digest, total))
+    }
+
     pub fn read_blob(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let path = self.layout.blob(digest);
         fs::read(&path).map_err(io_at(&path))

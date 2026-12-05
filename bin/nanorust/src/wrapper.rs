@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 pub const NATIVE_FILES_MAX: usize = 4096;
+pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
@@ -314,28 +315,58 @@ fn prepare(
         }
         let real = absolute(cwd, &search.path);
         let normalized = normalize(&real);
-        if !normalized.starts_with("<<") || normalized.starts_with(Root::Sysroot.placeholder()) {
-            if links || static_library {
-                return Err(format!("native search path {real} outside the build"));
-            }
+        let inside = normalized.starts_with("<<") && !normalized.starts_with(Root::Sysroot.placeholder());
+        if !inside && !links && !static_library {
             continue;
         }
-        let mut files: Vec<PathBuf> = match fs::read_dir(&real) {
+        let mut files: Vec<(PathBuf, u64)> = match fs::read_dir(&real) {
             Ok(entries) => entries
                 .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
+                .filter_map(|entry| {
+                    let metadata = fs::metadata(entry.path()).ok()?;
+                    metadata.is_file().then(|| (entry.path(), metadata.len()))
+                })
                 .collect(),
             Err(_) => Vec::new(),
         };
         if files.len() > NATIVE_FILES_MAX {
             return Err(format!("native search path {real} has over {NATIVE_FILES_MAX} files"));
         }
+        let total: u64 = files.iter().map(|(_, bytes)| bytes).sum();
+        if total > NATIVE_DIRECTORY_BYTES_MAX {
+            return Err(format!("native search path {real} holds over {NATIVE_DIRECTORY_BYTES_MAX} bytes"));
+        }
         files.sort();
-        for file in files {
+        for (file, _) in files {
             let digest = store.file_digest(&file).map_err(|error| error.to_string())?;
             let text = file.to_str().ok_or("native file name is not UTF-8")?;
             inputs.push((normalize(text), digest));
+        }
+    }
+    for argument in &invocation.link_args {
+        for token in argument.split([',', '=', ' ', ':']) {
+            if !token.contains('/') {
+                continue;
+            }
+            let real = absolute(cwd, token);
+            let path = Path::new(&real);
+            if path.is_dir() {
+                return Err(format!("linker argument names directory {real}"));
+            }
+            if path.is_file() {
+                let digest = store.file_digest(path).map_err(|error| error.to_string())?;
+                inputs.push((normalize(&real), digest));
+            }
+        }
+    }
+    for manifest in [std::env::var("CARGO_MANIFEST_PATH").ok(), Some(format!("{cwd}/Cargo.toml"))]
+        .into_iter()
+        .flatten()
+    {
+        let path = Path::new(&manifest);
+        if path.is_file() {
+            let digest = store.file_digest(path).map_err(|error| error.to_string())?;
+            inputs.push((normalize(&manifest), digest));
         }
     }
     let linker = if links {
@@ -464,7 +495,8 @@ fn normalize_round_trip(roots: &Roots, text: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<(), String> {
+fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<String, String> {
+    let clock = Instant::now();
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     let mut held = [false; 4];
     let mut outputs = Vec::new();
@@ -476,14 +508,11 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
             continue;
         }
         let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let bytes = fs::read(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        prepared.roots.held_in(&bytes, &mut held);
-        let digest = store.put_blob(&bytes).map_err(|error| error.to_string())?;
-        store.note_written(&path, &digest);
+        let (digest, bytes) = store.ingest(&path, &prepared.roots, &mut held).map_err(|error| error.to_string())?;
         outputs.push(Output {
             name,
             digest,
-            bytes: bytes.len() as u64,
+            bytes,
             executable: metadata.permissions().mode() & 0o111 != 0,
         });
     }
@@ -541,7 +570,12 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
     store
         .write_manifest(&prepared.pre_key, &manifest)
         .map_err(|error| error.to_string())?;
-    Ok(())
+    let pins: Vec<&str> = manifest.pins.iter().map(|(root, _)| root.name()).collect();
+    let mut detail = format!("store={}ms", clock.elapsed().as_millis());
+    if !pins.is_empty() {
+        detail.push_str(&format!(" pinned={}", pins.join(",")));
+    }
+    Ok(detail)
 }
 
 fn log_event(
@@ -661,7 +695,15 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 return compiled.code;
             }
             match record(store, &invocation, prepared, &compiled, started) {
-                Ok(()) => log_event(&config, Some(store), "miss", &invocation, compiled.backend, elapsed, &fallback),
+                Ok(detail) => log_event(
+                    &config,
+                    Some(store),
+                    "miss",
+                    &invocation,
+                    compiled.backend,
+                    elapsed,
+                    &format!("{detail} {fallback}"),
+                ),
                 Err(reason) => log_event(
                     &config,
                     Some(store),
