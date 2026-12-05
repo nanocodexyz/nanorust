@@ -1,4 +1,5 @@
 mod ir;
+mod keys;
 mod machine;
 mod programs;
 mod rust;
@@ -35,13 +36,14 @@ pub struct Stats {
     pub native_calls: u64,
     pub encoded: u64,
     pub object_bytes: u64,
+    pub keys: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub notes: Vec<String>,
 }
 
 impl Stats {
-    fn counters(&mut self) -> [(&'static str, &mut u64); 9] {
+    fn counters(&mut self) -> [(&'static str, &mut u64); 10] {
         [
             ("programs", &mut self.programs),
             ("runs", &mut self.runs),
@@ -52,6 +54,7 @@ impl Stats {
             ("native_calls", &mut self.native_calls),
             ("encoded", &mut self.encoded),
             ("object_bytes", &mut self.object_bytes),
+            ("keys", &mut self.keys),
         ]
     }
 
@@ -106,7 +109,7 @@ impl Stats {
     fn summary(&self, options: &Options, configs: &[String], failures: usize) -> String {
         let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
         let mut out = format!(
-            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {failures} failures\n",
+            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {failures} failures\n",
             options.seeds.0,
             options.seeds.1,
             checks.join(","),
@@ -119,7 +122,8 @@ impl Stats {
             self.ir_calls,
             self.native_calls,
             self.encoded,
-            self.object_bytes
+            self.object_bytes,
+            self.keys
         );
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count}x: {construct}\n"));
@@ -176,6 +180,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             Check::Native,
             Check::Encodings,
             Check::Objects,
+            Check::StoreKeys,
         ],
         jobs,
         canary: Canary::None,
@@ -300,7 +305,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
             Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
-            Check::StoreKeys => {}
+            Check::StoreKeys => keys::check(seed, &mut stats)?,
         }
     }
     Ok(stats)

@@ -173,8 +173,12 @@ impl Toolchain {
         }
         if output.status != "exit 0" {
             let detail = format!("{}\n{}", output.status, output.stderr);
-            if config.backend == Backend::Nanorust && detail.contains("Unsupported") {
-                return Err(CompileError::Unsupported(first_line_with(&detail, "Unsupported")));
+            if config.backend == Backend::Nanorust
+                && let Some(marker) = ["nanorust: unsupported:", "Unsupported"]
+                    .into_iter()
+                    .find(|marker| detail.contains(marker))
+            {
+                return Err(CompileError::Unsupported(first_line_with(&detail, marker)));
             }
             return Err(CompileError::Failed(detail));
         }
