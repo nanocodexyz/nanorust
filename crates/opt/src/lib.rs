@@ -109,20 +109,28 @@ fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observe
     changed
 }
 
+fn branchy(body: &Body) -> bool {
+    body.layout.len() > 1
+}
+
 fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
-    step(module, body, Pass::Cfg, observer);
+    if branchy(body) {
+        step(module, body, Pass::Cfg, observer);
+    }
     step(module, body, Pass::Fold, observer);
     if step(module, body, Pass::Sroa, observer) {
         step(module, body, Pass::Fold, observer);
     }
     step(module, body, Pass::Gvn, observer);
     step(module, body, Pass::Dce, observer);
-    step(module, body, Pass::Cfg, observer);
+    if branchy(body) {
+        step(module, body, Pass::Cfg, observer);
+    }
     step(module, body, Pass::Compact, observer);
 }
 
 fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
-    if inline::is_stub(body) {
+    if inline::is_stub(body) || !branchy(body) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer);

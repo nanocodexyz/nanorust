@@ -8,16 +8,42 @@ pub fn run(body: &mut Body) -> bool {
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
-        round |= thread(body);
-        round |= remove_unreachable(body);
+        if has_forwarders(body) && thread(body) {
+            round = true;
+            remove_unreachable(body);
+        }
         round |= merge(body);
-        round |= forward_params(body);
         if !round {
             break;
         }
         changed = true;
     }
+    if body
+        .layout
+        .iter()
+        .skip(1)
+        .any(|block| !body.blocks[block.index()].params.is_empty())
+    {
+        changed |= forward_params(body);
+    }
     changed
+}
+
+fn has_forwarders(body: &Body) -> bool {
+    body.layout.iter().skip(1).any(|block| {
+        let insts = &body.blocks[block.index()].insts;
+        insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. } | InstData::Brif { .. })
+    })
+}
+
+fn edge_counts(body: &Body) -> Vec<usize> {
+    let mut counts = vec![0usize; body.blocks.len()];
+    for block in &body.layout {
+        if let Some(term) = body.terminator(*block) {
+            crate::cfg::for_each_successor(body, term, |call| counts[body.block_calls[call.index()].block.index()] += 1);
+        }
+    }
+    counts
 }
 
 fn param_index(body: &Body, block: Block, value: Value) -> Option<usize> {
@@ -102,9 +128,8 @@ fn thread(body: &mut Body) -> bool {
 }
 
 fn merge(body: &mut Body) -> bool {
-    let incoming = incoming_edges(body);
     let entry = body.entry();
-    let mut edges_in: Vec<usize> = (0..body.blocks.len()).map(|block| incoming[block].len()).collect();
+    let mut edges_in = edge_counts(body);
     let mut repl = Repl::new(body);
     let mut changed = false;
     for block in body.layout.clone() {
