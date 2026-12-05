@@ -377,6 +377,11 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         symtab.u8((bind << 4) | kind);
         symtab.u8(other);
         symtab.u16(section);
+        let value = if nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue) {
+            value ^ 1
+        } else {
+            value
+        };
         symtab.u64(value);
         symtab.u64(size);
         shndx.u32(extended);

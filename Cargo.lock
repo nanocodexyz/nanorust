@@ -16,6 +16,7 @@ dependencies = [
  "nanorust-codegen",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-sim-core",
 ]
 
 [[package]]
@@ -51,6 +52,9 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-object"
 version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
 
 [[package]]
 name = "nanorust-opt"

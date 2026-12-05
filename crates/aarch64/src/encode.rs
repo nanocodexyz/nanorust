@@ -221,6 +221,7 @@ fn encode_mem(op: MemOp, rt: Reg, addr: Addr) -> Encoded {
             let option = match extend {
                 IndexExtend::Uxtw => 2,
                 IndexExtend::Lsl => 3,
+                IndexExtend::Sxtw if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64ExtendOption) => 7,
                 IndexExtend::Sxtw => 6,
                 IndexExtend::Sxtx => 7,
             };

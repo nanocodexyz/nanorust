@@ -30,6 +30,8 @@ pub enum Canary {
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
+    ObjectElfSymbolValue,
+    Aarch64ExtendOption,
 }
 
 impl Check {
@@ -80,6 +82,8 @@ impl Canary {
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
+        Canary::ObjectElfSymbolValue,
+        Canary::Aarch64ExtendOption,
     ];
 
     pub fn name(self) -> &'static str {
@@ -99,6 +103,8 @@ impl Canary {
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
+            Canary::ObjectElfSymbolValue => "object-elf-symbol-value",
+            Canary::Aarch64ExtendOption => "aarch64-extend-option",
         }
     }
 
@@ -116,6 +122,8 @@ impl Canary {
             | Canary::OptCond
             | Canary::OptLicm => Check::Opt,
             Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
+            Canary::ObjectElfSymbolValue => Check::Objects,
+            Canary::Aarch64ExtendOption => Check::Encodings,
         }
     }
 
