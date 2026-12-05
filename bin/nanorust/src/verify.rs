@@ -64,14 +64,33 @@ fn run_captured(mut command: Command, timeout: Duration) -> Result<Outcome, Stri
     })
 }
 
+fn keep_log(log: &Path, directory: &Path) -> PathBuf {
+    let kept = directory.join("nanorust-events.log");
+    if let Ok(text) = fs::read_to_string(log) {
+        let _ = fs::create_dir_all(directory);
+        if let Ok(mut file) = fs::File::options().create(true).append(true).open(&kept) {
+            use std::io::Write as _;
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+    let _ = fs::remove_file(log);
+    kept
+}
+
 fn read_log(log: &Path, side: &mut Side) {
     let Ok(text) = fs::read_to_string(log) else { return };
+    side.nanorust_crates.clear();
+    side.llvm_crates.clear();
+    side.fallbacks.clear();
     for line in text.lines() {
         let parts: Vec<&str> = line.splitn(5, ' ').collect();
         if parts.len() < 4 || parts[1].starts_with("build_script_run:") {
             continue;
         }
         let name = parts[1].to_string();
+        side.nanorust_crates.remove(&name);
+        side.llvm_crates.remove(&name);
+        side.fallbacks.remove(&name);
         if parts[2] == "nanorust" {
             side.nanorust_crates.insert(name.clone());
         } else {
@@ -115,6 +134,9 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
         run_seconds: 0.0,
     };
     let directory = target.join(if llvm { "llvm" } else { "nanorust" });
+    if !directory.join("nanorust-events.log").is_file() {
+        let _ = fs::remove_dir_all(&directory);
+    }
     if let Some(build) = build_args(args) {
         let mut prepared = match cargo_command(&build, llvm, false) {
             Ok(prepared) => prepared,
@@ -127,9 +149,9 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
         let clock = Instant::now();
         let built = run_captured(prepared.command, timeout);
         side.build_seconds = clock.elapsed().as_secs_f64();
-        read_log(&prepared.log, &mut side);
         side.summary = summarize(&prepared.log).unwrap_or_default();
-        let _ = fs::remove_file(&prepared.log);
+        let kept = keep_log(&prepared.log, &directory);
+        read_log(&kept, &mut side);
         match built {
             Ok(outcome) if outcome.exit == 0 => {}
             Ok(outcome) => {
@@ -163,8 +185,8 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
         Err(error) => side.build_failed = Some(error),
     }
     side.run_seconds = clock.elapsed().as_secs_f64();
-    read_log(&prepared.log, &mut side);
-    let _ = fs::remove_file(&prepared.log);
+    let kept = keep_log(&prepared.log, &directory);
+    read_log(&kept, &mut side);
     side
 }
 
