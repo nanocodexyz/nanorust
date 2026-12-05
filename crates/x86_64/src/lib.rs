@@ -12,7 +12,7 @@ pub mod regs;
 pub mod sample;
 
 pub use asm::normalize_disassembly;
-pub use compile::{CodeReloc, CompiledCode, Compiler, compile_function, machine_env};
+pub use compile::{CodeReloc, CompiledCode, Compiler, compile_function, machine_env, object_reloc_kind};
 pub use encode::{EncodeError, Encoder, Reloc, RelocKind};
 pub use inst::{Inst, Label, Mem, Scale, Symbol, SymbolAccess};
 pub use lower::{RelocTarget, Unsupported};

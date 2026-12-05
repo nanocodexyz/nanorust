@@ -10,3 +10,4 @@ name = "nanorust_x86_64"
 [dependencies]
 nanorust-codegen = { path = "../codegen" }
 nanorust-ir = { path = "../ir" }
+nanorust-object = { path = "../object" }

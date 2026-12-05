@@ -110,6 +110,20 @@ impl Compiler {
     }
 }
 
+pub fn object_reloc_kind(kind: RelocKind) -> nanorust_object::RelocKind {
+    match kind {
+        RelocKind::Pc32 => nanorust_object::RelocKind::Pc32,
+        RelocKind::Plt32 => nanorust_object::RelocKind::X86Plt32,
+        RelocKind::GotPcRel => nanorust_object::RelocKind::X86GotPcRel,
+        RelocKind::GotPcRelX => nanorust_object::RelocKind::X86GotPcRelX,
+        RelocKind::RexGotPcRelX => nanorust_object::RelocKind::X86RexGotPcRelX,
+    }
+}
+
+thread_local! {
+    static COMPILER: std::cell::RefCell<Compiler> = std::cell::RefCell::new(Compiler::new());
+}
+
 pub fn compile_function(module: &Module, func: FuncId) -> Lowered<CompiledCode> {
-    Compiler::new().compile_function(module, func)
+    COMPILER.with(|compiler| compiler.borrow_mut().compile_function(module, func))
 }
