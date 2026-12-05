@@ -19,6 +19,7 @@ dependencies = [
 name = "nanorust-backend"
 version = "0.1.0"
 dependencies = [
+ "nanorust-aarch64",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-x86-64",

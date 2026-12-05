@@ -63,19 +63,6 @@ pub trait CodeGenerator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
 }
 
-struct NoCodeGenerator {
-    target: Target,
-}
-
-impl CodeGenerator for NoCodeGenerator {
-    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
-        Err(BackendError::Unsupported {
-            symbol: module.func(func).name.clone(),
-            what: format!("no code generator for {} yet", self.target.name()),
-        })
-    }
-}
-
 struct X86Generator {
     compiler: nanorust_x86_64::Compiler,
 }
@@ -117,12 +104,55 @@ impl CodeGenerator for X86Generator {
     }
 }
 
+struct Aarch64Generator {
+    compiler: nanorust_aarch64::Compiler,
+}
+
+impl CodeGenerator for Aarch64Generator {
+    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        let compiled = self
+            .compiler
+            .compile_function(module, func)
+            .map_err(|error| BackendError::Unsupported {
+                symbol: module.func(func).name.clone(),
+                what: error.what,
+            })?;
+        let target_of = |target: nanorust_aarch64::RelocTarget| match target {
+            nanorust_aarch64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
+            nanorust_aarch64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
+        };
+        let relocs = compiled
+            .relocs
+            .iter()
+            .map(|reloc| CodeReloc {
+                offset: u64::from(reloc.offset),
+                kind: reloc.kind,
+                target: target_of(reloc.target),
+                addend: reloc.addend,
+            })
+            .collect();
+        Ok(CompiledFunction {
+            code: compiled.code,
+            align: nanorust_aarch64::compile::FUNCTION_ALIGN_BYTES,
+            relocs,
+            cfi: compiled.cfi,
+            call_sites: compiled.call_sites,
+            personality: compiled.personality.map(target_of),
+        })
+    }
+}
+
 pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
     match target {
         Target::X86_64Linux => Box::new(X86Generator {
             compiler: nanorust_x86_64::Compiler::new(),
         }),
-        _ => Box::new(NoCodeGenerator { target }),
+        Target::Aarch64Linux => Box::new(Aarch64Generator {
+            compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64),
+        }),
+        Target::Aarch64Darwin => Box::new(Aarch64Generator {
+            compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Darwin),
+        }),
     }
 }
 
