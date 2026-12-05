@@ -1082,6 +1082,17 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     return Ok(());
                 }
                 let cases: Vec<(u128, Block)> = cases.iter().map(|(value, bb)| (value & ty.mask(), self.block(*bb))).collect();
+                if ty == Type::I128 {
+                    for (value, block) in cases {
+                        let constant = self.b.iconst(ty, value);
+                        let equal = self.b.icmp(IntCC::Eq, discr, constant);
+                        let next = self.b.create_block();
+                        self.b.brif(equal, block, &[], next, &[]);
+                        self.b.switch_to_block(next);
+                    }
+                    self.b.jump(otherwise, &[]);
+                    return Ok(());
+                }
                 self.b.switch(discr, &cases, otherwise);
                 Ok(())
             }

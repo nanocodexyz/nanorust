@@ -763,6 +763,38 @@ pub fn lower_llvm_intrinsic<'tcx>(
             fx.b.memcpy(out, pointer, size);
             Ok(true)
         }
+        "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for pair in 0..bytes / 4 {
+                let mut sum = imm(fx, Type::I32, 0);
+                for half in 0..2 {
+                    let x = ld(fx, a, Type::I16, pair * 4 + half * 2);
+                    let y = ld(fx, b, Type::I16, pair * 4 + half * 2);
+                    let x = fx.convert_int(x, Type::I32, true)?;
+                    let y = fx.convert_int(y, Type::I32, true)?;
+                    let product = fx.b.binary(BinaryOp::Imul, x, y);
+                    sum = fx.b.binary(BinaryOp::Iadd, sum, product);
+                }
+                st(fx, out, pair * 4, sum);
+            }
+            Ok(true)
+        }
+        "llvm.x86.rdtsc" => {
+            let slot = fx.stack_slot(16, 8)?;
+            let clock = fx.mcx.lib_func("clock_gettime", &[Type::I32, Type::Ptr], &[Type::I32])?;
+            let monotonic = imm(fx, Type::I32, 1);
+            fx.b.call(clock, &[monotonic, slot], &[Type::I32]);
+            let seconds = ld(fx, slot, Type::I64, 0);
+            let nanos = ld(fx, slot, Type::I64, 8);
+            let billion = imm(fx, Type::I64, 1_000_000_000);
+            let scaled = fx.b.binary(BinaryOp::Imul, seconds, billion);
+            let ticks = fx.b.binary(BinaryOp::Iadd, scaled, nanos);
+            write_scalar(fx, dest, ticks)?;
+            Ok(true)
+        }
         "llvm.x86.sha256msg1" => {
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
