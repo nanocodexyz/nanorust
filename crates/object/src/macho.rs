@@ -72,6 +72,7 @@ pub(crate) fn arm64_type(kind: RelocKind) -> Option<u32> {
         RelocKind::A64GotLo12 => 6,
         RelocKind::A64TlvPage21 => 8,
         RelocKind::A64TlvLo12 => 9,
+        RelocKind::PointerToGotPc32 => 7,
         _ => return None,
     })
 }
@@ -149,6 +150,9 @@ pub(crate) fn segment_section(object: &Object, name: &str, kind: SectionKind) ->
 pub(crate) fn section_flags(kind: SectionKind, section: &str) -> u32 {
     if section == "__thread_vars" {
         return S_THREAD_LOCAL_VARIABLES;
+    }
+    if section == "__compact_unwind" {
+        return S_REGULAR | S_ATTR_DEBUG;
     }
     match kind {
         SectionKind::Text => S_REGULAR | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,

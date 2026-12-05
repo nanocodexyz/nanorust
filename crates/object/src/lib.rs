@@ -2,6 +2,7 @@ mod elf;
 mod macho;
 pub mod read;
 pub mod sim;
+pub mod unwind;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -241,10 +242,11 @@ pub enum RelocKind {
     A64TlsDescCall,
     A64TlvPage21,
     A64TlvLo12,
+    PointerToGotPc32,
 }
 
 impl RelocKind {
-    pub const ALL: [RelocKind; 43] = [
+    pub const ALL: [RelocKind; 44] = [
         RelocKind::Abs64,
         RelocKind::Abs32,
         RelocKind::Abs32Signed,
@@ -288,6 +290,7 @@ impl RelocKind {
         RelocKind::A64TlsDescCall,
         RelocKind::A64TlvPage21,
         RelocKind::A64TlvLo12,
+        RelocKind::PointerToGotPc32,
     ];
 
     pub fn width_bytes(self) -> u64 {
@@ -369,6 +372,10 @@ pub enum ObjectError {
     UnterminatedStrings {
         section: String,
     },
+    BadFrame {
+        function: String,
+        what: String,
+    },
 }
 
 impl fmt::Display for ObjectError {
@@ -410,6 +417,7 @@ impl fmt::Display for ObjectError {
             ObjectError::BadAlignment { what, align_bytes } => write!(f, "object: {what} has alignment {align_bytes}, not a power of two"),
             ObjectError::TooLarge { what, count, max } => write!(f, "object: {count} {what} exceeds the limit {max}"),
             ObjectError::UnterminatedStrings { section } => write!(f, "object: string section {section} does not end in a NUL byte"),
+            ObjectError::BadFrame { function, what } => write!(f, "object: unwind frame of {function}: {what}"),
         }
     }
 }
@@ -422,6 +430,7 @@ pub struct Object {
     pub sections: Vec<Section>,
     pub symbols: Vec<Symbol>,
     pub groups: Vec<Group>,
+    pub frames: Vec<unwind::Frame>,
     pub darwin_min_version: DarwinVersion,
     pub darwin_sdk_version: DarwinVersion,
     imports: BTreeMap<String, SymbolId>,
@@ -434,6 +443,7 @@ impl Object {
             sections: Vec::new(),
             symbols: Vec::new(),
             groups: Vec::new(),
+            frames: Vec::new(),
             darwin_min_version: DarwinVersion {
                 major: 11,
                 minor: 0,
@@ -575,6 +585,11 @@ impl Object {
         self.sections[section.index()].group = Some(group);
     }
 
+    pub fn add_frame(&mut self, frame: unwind::Frame) {
+        assert!(frame.function.index() < self.symbols.len());
+        self.frames.push(frame);
+    }
+
     pub fn validate(&self) -> Result<(), ObjectError> {
         let mut defined: BTreeMap<&str, usize> = BTreeMap::new();
         for (index, symbol) in self.symbols.iter().enumerate() {
@@ -650,11 +665,24 @@ impl Object {
         Ok(())
     }
 
+    pub fn lowered(&self) -> Result<Object, ObjectError> {
+        let lowered = unwind::lower_frames(self)?;
+        lowered.validate()?;
+        Ok(lowered)
+    }
+
     pub fn write(&self) -> Result<Vec<u8>, ObjectError> {
         self.validate()?;
-        match self.target.format() {
-            Format::Elf => elf::write(self),
-            Format::MachO => macho::write(self),
+        let lowered;
+        let object = if self.frames.is_empty() {
+            self
+        } else {
+            lowered = self.lowered()?;
+            &lowered
+        };
+        match object.target.format() {
+            Format::Elf => elf::write(object),
+            Format::MachO => macho::write(object),
         }
     }
 }
