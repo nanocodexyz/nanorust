@@ -33,6 +33,8 @@ pub enum Canary {
     ObjectElfSymbolValue,
     Aarch64ExtendOption,
     X86EncodeRexBase,
+    AllocatorIgnoresClobbers,
+    AllocatorBackEdgeLiveness,
 }
 
 impl Check {
@@ -86,6 +88,8 @@ impl Canary {
         Canary::ObjectElfSymbolValue,
         Canary::Aarch64ExtendOption,
         Canary::X86EncodeRexBase,
+        Canary::AllocatorIgnoresClobbers,
+        Canary::AllocatorBackEdgeLiveness,
     ];
 
     pub fn name(self) -> &'static str {
@@ -108,6 +112,8 @@ impl Canary {
             Canary::ObjectElfSymbolValue => "object-elf-symbol-value",
             Canary::Aarch64ExtendOption => "aarch64-extend-option",
             Canary::X86EncodeRexBase => "x86-encode-rex-base",
+            Canary::AllocatorIgnoresClobbers => "allocator-ignores-clobbers",
+            Canary::AllocatorBackEdgeLiveness => "allocator-back-edge-liveness",
         }
     }
 
@@ -127,6 +133,7 @@ impl Canary {
             Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
+            Canary::AllocatorIgnoresClobbers | Canary::AllocatorBackEdgeLiveness => Check::Native,
         }
     }
 

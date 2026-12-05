@@ -323,7 +323,10 @@ impl Allocator {
                 for index in preds_first..preds_last {
                     let pred = self.preds[index];
                     let pred_end = self.block_end[pred as usize];
-                    self.end[vreg] = self.end[vreg].max(pred_end);
+                    let back_edge = pred >= block;
+                    if !(back_edge && nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorBackEdgeLiveness)) {
+                        self.end[vreg] = self.end[vreg].max(pred_end);
+                    }
                     if self.block_def_mark[pred as usize] != stamp && self.block_mark[pred as usize] != stamp {
                         self.block_mark[pred as usize] = stamp;
                         self.worklist.push(pred);
@@ -392,7 +395,11 @@ impl Allocator {
                         self.fixed_open[slot].1 = self.fixed_open[slot].1.max(def_at);
                     }
                 }
-                let clobbers = func.insts[inst as usize].clobbers();
+                let clobbers = if nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresClobbers) {
+                    PRegSet::EMPTY
+                } else {
+                    func.insts[inst as usize].clobbers()
+                };
                 if !clobbers.is_empty() {
                     let def_at = use_position(inst, block_index as u32) + 1;
                     for preg in clobbers.iter() {

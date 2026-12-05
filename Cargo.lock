@@ -41,6 +41,9 @@ version = "0.1.0"
 [[package]]
 name = "nanorust-codegen"
 version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
 
 [[package]]
 name = "nanorust-interp"

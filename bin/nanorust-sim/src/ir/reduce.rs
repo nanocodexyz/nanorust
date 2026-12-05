@@ -41,6 +41,10 @@ pub fn classify(text: &str, work: &Path, tag: &str) -> (String, String) {
     let executable = std::env::current_exe().expect("current executable");
     let mut command = Command::new(executable);
     command.arg("--nir-class").arg(&path);
+    let canary = nanorust_sim_core::armed_canary();
+    if canary != nanorust_sim_core::Canary::None {
+        command.arg("--canary").arg(canary.name());
+    }
     let result = match run_command(&mut command, Duration::from_secs(CLASSIFY_TIMEOUT_SECONDS)) {
         Ok(outcome) => classify_output(&outcome.stdout, &outcome.status),
         Err(error) => ("harness".to_string(), error),
