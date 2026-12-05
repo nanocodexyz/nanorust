@@ -38,6 +38,7 @@ pub trait Facts {
     fn kind(&self, path: &str) -> Kind;
     fn list(&self, directory: &str) -> Vec<(String, u64)>;
     fn modified_nanos(&self, path: &str) -> Result<i128, String>;
+    fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String>;
 }
 
 pub fn keyed_variable(name: &str) -> bool {
@@ -227,12 +228,156 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
             return false;
         }
     }
+    let skip: Vec<&str> = roots.get(Root::Target).into_iter().collect();
     for (path, digest) in &manifest.files {
         let Ok(real) = roots.expand(path) else { return false };
-        match facts.digest(&absolute(cwd, &real)) {
-            Ok(found) if found == *digest => {}
-            _ => return false,
+        let real = absolute(cwd, &real);
+        let found = match real.strip_suffix('/') {
+            Some(directory) => tree_digest(directory, &skip, facts),
+            None if *digest == MISSING => {
+                if facts.kind(&real) != Kind::Missing {
+                    return false;
+                }
+                Ok(MISSING)
+            }
+            None => facts.digest(&real),
+        };
+        if found.as_ref() != Ok(digest) {
+            return false;
         }
     }
     true
+}
+
+pub const MISSING: Digest = Digest([0; crate::sha256::DIGEST_BYTES]);
+pub const TREE_FILES_MAX: usize = 20000;
+
+pub fn tree_digest(directory: &str, skip: &[&str], facts: &dyn Facts) -> Result<Digest, String> {
+    let files = facts.walk(directory, skip)?;
+    if files.len() > TREE_FILES_MAX {
+        return Err(format!("{directory} has over {TREE_FILES_MAX} files"));
+    }
+    assert!(files.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut hasher = crate::sha256::Sha256::new();
+    hasher.field("schema", key::SCHEMA.as_bytes());
+    hasher.field("kind", b"tree");
+    for relative in &files {
+        hasher.field("path", relative.as_bytes());
+        hasher.field("digest", &facts.digest(&format!("{directory}/{relative}"))?.0);
+    }
+    Ok(hasher.finish())
+}
+
+pub fn script_keyed_variable(name: &str) -> bool {
+    if matches!(name, "CARGO_MAKEFLAGS" | "NUM_JOBS" | "RUSTC_WRAPPER" | "CARGO_HTTP_CAINFO") || name.starts_with("CARGO_TERM_") {
+        return false;
+    }
+    name.starts_with("CARGO_")
+        || name.starts_with("DEP_")
+        || matches!(
+            name,
+            "CARGO"
+                | "OUT_DIR"
+                | "TARGET"
+                | "HOST"
+                | "OPT_LEVEL"
+                | "PROFILE"
+                | "DEBUG"
+                | "RUSTC"
+                | "RUSTDOC"
+                | "RUSTC_LINKER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "PATH"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+        )
+}
+
+pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in facts.variables() {
+        if script_keyed_variable(&name) {
+            env.insert(name, roots.normalize(&value));
+        }
+    }
+    env.into_iter().collect()
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Directives {
+    pub changed: Vec<String>,
+    pub env: Vec<String>,
+}
+
+pub fn directives(stdout: &str) -> Directives {
+    let mut found = Directives::default();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else {
+            continue;
+        };
+        if let Some(path) = rest.strip_prefix("rerun-if-changed=") {
+            found.changed.push(path.to_string());
+        } else if let Some(name) = rest.strip_prefix("rerun-if-env-changed=") {
+            found.env.push(name.to_string());
+        }
+    }
+    found.changed.sort();
+    found.changed.dedup();
+    found.env.sort();
+    found.env.dedup();
+    found
+}
+
+pub fn entry(real: &str, skip: &[&str], facts: &dyn Facts) -> Result<(bool, Digest), String> {
+    match facts.kind(real) {
+        Kind::Missing => Ok((false, MISSING)),
+        Kind::File => Ok((false, facts.digest(real)?)),
+        Kind::Directory => Ok((true, tree_digest(real, skip, facts)?)),
+    }
+}
+
+pub fn script_manifest(
+    found: &Directives,
+    roots: &Roots,
+    package: &str,
+    held: &[bool; 4],
+    started_nanos: i128,
+    facts: &dyn Facts,
+) -> Result<Manifest, String> {
+    let skip: Vec<&str> = roots.get(Root::Target).into_iter().collect();
+    let mut files: BTreeMap<String, Digest> = BTreeMap::new();
+    let watched: Vec<String> = if found.changed.is_empty() {
+        vec![package.to_string()]
+    } else {
+        found.changed.clone()
+    };
+    for path in &watched {
+        let real = absolute(package, path);
+        if facts.kind(&real) == Kind::File && facts.modified_nanos(&real)? > started_nanos {
+            return Err(format!("{real} changed while the build script ran"));
+        }
+        let (directory, digest) = entry(&real, &skip, facts)?;
+        let mut name = round_trip(roots, &real)?;
+        if directory {
+            name.push('/');
+        }
+        files.insert(name, digest);
+    }
+    let mut env: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for name in &found.env {
+        env.insert(
+            name.clone(),
+            facts.variable(name).map(|value| roots.normalize(&depinfo::escape_env(&value))),
+        );
+    }
+    let pins: Vec<(Root, String)> = Root::ALL
+        .into_iter()
+        .filter(|root| held[*root as usize])
+        .filter_map(|root| roots.get(root).map(|path| (root, path.to_string())))
+        .collect();
+    Ok(Manifest {
+        files: files.into_iter().collect(),
+        env: env.into_iter().collect(),
+        pins,
+    })
 }

@@ -222,7 +222,7 @@ struct Prepared {
     pre_key: Digest,
 }
 
-fn find_upwards(start: &Path, marker: &str) -> Option<PathBuf> {
+pub fn find_upwards(start: &Path, marker: &str) -> Option<PathBuf> {
     start
         .ancestors()
         .find(|directory| directory.join(marker).exists())
@@ -278,8 +278,8 @@ fn discover_roots(invocation: &Invocation, toolchain: &Toolchain, cwd: &str) -> 
     Roots::new(&unique).map_err(|error| error.to_string())
 }
 
-struct Machine<'a> {
-    store: &'a Store,
+pub struct Machine<'a> {
+    pub store: &'a Store,
 }
 
 impl Facts for Machine<'_> {
@@ -319,6 +319,43 @@ impl Facts for Machine<'_> {
         };
         files.sort();
         files
+    }
+
+    fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String> {
+        let mut files = Vec::new();
+        let mut pending = vec![String::new()];
+        while let Some(relative) = pending.pop() {
+            let current = if relative.is_empty() {
+                directory.to_string()
+            } else {
+                format!("{directory}/{relative}")
+            };
+            let entries = fs::read_dir(&current).map_err(|error| format!("{current}: {error}"))?;
+            for entry in entries.filter_map(Result::ok) {
+                let Ok(name) = entry.file_name().into_string() else {
+                    return Err(format!("{current} has a name that is not UTF-8"));
+                };
+                let path = if relative.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{relative}/{name}")
+                };
+                let full = format!("{directory}/{path}");
+                if name == ".git" || skip.iter().any(|skipped| under(&full, skipped)) {
+                    continue;
+                }
+                match fs::metadata(&full) {
+                    Ok(metadata) if metadata.is_dir() => pending.push(path),
+                    Ok(metadata) if metadata.is_file() => files.push(path),
+                    _ => {}
+                }
+                if files.len() > derive::TREE_FILES_MAX {
+                    return Err(format!("{directory} has over {} files", derive::TREE_FILES_MAX));
+                }
+            }
+        }
+        files.sort();
+        Ok(files)
     }
 
     fn modified_nanos(&self, path: &str) -> Result<i128, String> {
@@ -498,6 +535,16 @@ fn record(store: &Store, invocation: &Invocation, prepared: &Prepared, compiled:
     Ok(detail)
 }
 
+fn launch_through_store(invocation: &Invocation, prepared: &Prepared) {
+    if !invocation.is_build_script() || !invocation.links() || std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0") {
+        return;
+    }
+    let script = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir)).join(invocation.stem());
+    if let Err(error) = crate::buildscript::install_launcher(&script) {
+        eprintln!("nanorust: warning: cannot wrap build script {}: {error}", script.display());
+    }
+}
+
 fn log_event(
     config: &Config,
     store: Option<&Store>,
@@ -616,6 +663,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         if let Some(reason) = &action.fallback {
                             eprintln!("{}", policy::warning_line(&invocation.crate_name, reason));
                         }
+                        launch_through_store(&invocation, prepared);
                         emit(&stdout, &stderr);
                         let detail = action
                             .fallback
@@ -650,7 +698,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 log_event(&config, Some(store), "failed", &invocation, compiled.backend, elapsed, &fallback);
                 return compiled.code;
             }
-            match record(store, &invocation, prepared, &compiled, started) {
+            let recorded = record(store, &invocation, prepared, &compiled, started);
+            launch_through_store(&invocation, prepared);
+            match recorded {
                 Ok(detail) => log_event(
                     &config,
                     Some(store),

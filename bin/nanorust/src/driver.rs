@@ -63,6 +63,9 @@ struct Summary {
     backends: BTreeMap<String, u64>,
     fallbacks: Vec<String>,
     compile_ms: u128,
+    script_runs: u64,
+    script_hits: u64,
+    script_ms: u128,
 }
 
 fn summarize(log: &Path) -> Option<String> {
@@ -74,6 +77,15 @@ fn summarize(log: &Path) -> Option<String> {
             continue;
         };
         let detail = parts.next().unwrap_or("");
+        if crate_name.starts_with("build_script_run:") {
+            summary.script_runs += 1;
+            if event == "hit" {
+                summary.script_hits += 1;
+            } else {
+                summary.script_ms += ms.parse::<u128>().unwrap_or(0);
+            }
+            continue;
+        }
         *summary.events.entry(event.to_string()).or_default() += 1;
         if event != "hit" {
             *summary.backends.entry(backend.to_string()).or_default() += 1;
@@ -84,7 +96,7 @@ fn summarize(log: &Path) -> Option<String> {
         }
     }
     let total: u64 = summary.events.values().sum();
-    if total == 0 {
+    if total == 0 && summary.script_runs == 0 {
         return None;
     }
     let count = |name: &str| summary.events.get(name).copied().unwrap_or(0);
@@ -103,6 +115,14 @@ fn summarize(log: &Path) -> Option<String> {
             "; compiled: {} ({:.1}s summed)",
             backends.join(", "),
             summary.compile_ms as f64 / 1000.0
+        ));
+    }
+    if summary.script_runs > 0 {
+        line.push_str(&format!(
+            "; build scripts: {} of {} runs restored ({:.1}s run)",
+            summary.script_hits,
+            summary.script_runs,
+            summary.script_ms as f64 / 1000.0
         ));
     }
     summary.fallbacks.sort();

@@ -1,3 +1,4 @@
+mod buildscript;
 mod config;
 mod doctor;
 mod driver;
@@ -67,6 +68,7 @@ fn run(args: &[String]) -> i32 {
             println!("nanorust {}", env!("CARGO_PKG_VERSION"));
             0
         }
+        Some("__run-build-script") if args.len() >= 2 => buildscript::run(&args[1], &args[2..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),

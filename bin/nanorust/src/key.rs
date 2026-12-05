@@ -350,3 +350,135 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 }
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScriptFile {
+    pub path: String,
+    pub digest: Digest,
+    pub bytes: u64,
+    pub executable: bool,
+    pub relocated: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScriptRun {
+    pub directories: Vec<String>,
+    pub files: Vec<ScriptFile>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+const SCRIPT_HEADER: &str = "nanorust-script v1";
+
+fn relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\n')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+impl ScriptRun {
+    pub fn encode(&self) -> Vec<u8> {
+        assert!(self.directories.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(self.files.windows(2).all(|pair| pair[0].path < pair[1].path));
+        let mut out = Vec::new();
+        out.extend_from_slice(SCRIPT_HEADER.as_bytes());
+        out.push(b'\n');
+        for directory in &self.directories {
+            assert!(relative_path(directory));
+            out.extend_from_slice(format!("dir {directory}\n").as_bytes());
+        }
+        for file in &self.files {
+            assert!(relative_path(&file.path));
+            let mode = if file.executable { "x" } else { "-" };
+            let kind = if file.relocated { "t" } else { "b" };
+            out.extend_from_slice(format!("file {} {} {mode} {kind} {}\n", file.digest.hex(), file.bytes, file.path).as_bytes());
+        }
+        out.extend_from_slice(format!("stdout {}\n", self.stdout.len()).as_bytes());
+        out.extend_from_slice(&self.stdout);
+        out.extend_from_slice(format!("\nstderr {}\n", self.stderr.len()).as_bytes());
+        out.extend_from_slice(&self.stderr);
+        out.push(b'\n');
+        assert!(out.len() <= RECORD_BYTES_MAX);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<ScriptRun, RecordError> {
+        if bytes.len() > RECORD_BYTES_MAX {
+            return Err(RecordError::TooLarge(bytes.len()));
+        }
+        let mut reader = Reader { bytes, at: 0, line: 0 };
+        if reader.line()? != SCRIPT_HEADER.as_bytes() {
+            return Err(RecordError::Header);
+        }
+        let mut run = ScriptRun {
+            directories: Vec::new(),
+            files: Vec::new(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        loop {
+            let number = reader.line + 1;
+            let line = std::str::from_utf8(reader.line()?).map_err(|_| RecordError::Line(number))?;
+            let (kind, rest) = line.split_once(' ').ok_or(RecordError::Line(number))?;
+            match kind {
+                "dir" if relative_path(rest) => run.directories.push(rest.to_string()),
+                "file" => {
+                    let mut parts = rest.splitn(5, ' ');
+                    let digest = parts.next().and_then(Digest::from_hex).ok_or(RecordError::Digest(number))?;
+                    let bytes = parts.next().and_then(|text| text.parse().ok()).ok_or(RecordError::Length(number))?;
+                    let executable = match parts.next() {
+                        Some("x") => true,
+                        Some("-") => false,
+                        _ => return Err(RecordError::Line(number)),
+                    };
+                    let relocated = match parts.next() {
+                        Some("t") => true,
+                        Some("b") => false,
+                        _ => return Err(RecordError::Line(number)),
+                    };
+                    let path = parts.next().filter(|path| relative_path(path)).ok_or(RecordError::Line(number))?;
+                    run.files.push(ScriptFile {
+                        path: path.to_string(),
+                        digest,
+                        bytes,
+                        executable,
+                        relocated,
+                    });
+                }
+                "stdout" => {
+                    let length: usize = rest.parse().map_err(|_| RecordError::Length(number))?;
+                    run.stdout = reader.take(length)?.to_vec();
+                    reader.newline()?;
+                    let number = reader.line + 1;
+                    let line = std::str::from_utf8(reader.line()?).map_err(|_| RecordError::Line(number))?;
+                    let length: usize = line
+                        .strip_prefix("stderr ")
+                        .and_then(|text| text.parse().ok())
+                        .ok_or(RecordError::Length(number))?;
+                    run.stderr = reader.take(length)?.to_vec();
+                    reader.newline()?;
+                    if reader.at != bytes.len() {
+                        return Err(RecordError::Line(reader.line + 1));
+                    }
+                    return Ok(run);
+                }
+                _ => return Err(RecordError::Line(number)),
+            }
+        }
+    }
+}
+
+pub fn script_key(toolchain: &str, executable: &Digest, env: &[(String, String)]) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.field("schema", SCHEMA.as_bytes());
+    hasher.field("kind", b"build-script-run");
+    hasher.field("toolchain", toolchain.as_bytes());
+    hasher.field("executable", &executable.0);
+    assert!(env.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    for (name, value) in env {
+        hasher.field("env-name", name.as_bytes());
+        hasher.field("env-value", value.as_bytes());
+    }
+    hasher.finish()
+}

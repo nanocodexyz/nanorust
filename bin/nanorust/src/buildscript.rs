@@ -1,0 +1,416 @@
+use crate::config::Config;
+use crate::store::{Store, StoreError, append_line, io_at, temporary_name, write_atomic};
+use crate::toolchain;
+use crate::wrapper::{Machine, cargo_home, find_upwards, workspace_root};
+use nanorust::derive::{self, Directives};
+use nanorust::key::{self, Manifest, ScriptFile, ScriptRun};
+use nanorust::roots::{Root, Roots, plain};
+use nanorust::sha256::Digest;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Instant, SystemTime};
+
+pub const REAL_SUFFIX: &str = ".nanorust-real";
+pub const OUT_FILES_MAX: usize = 20000;
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+pub fn install_launcher(script: &Path) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut real = script.as_os_str().to_owned();
+    real.push(REAL_SUFFIX);
+    let real = PathBuf::from(real);
+    fs::rename(script, &real)?;
+    let (Some(exe), Some(real_text)) = (exe.to_str(), real.to_str()) else {
+        return fs::rename(&real, script);
+    };
+    let text = format!(
+        "#!/bin/sh\n[ -x {exe} ] && exec {exe} __run-build-script {real} \"$@\"\nexec {real} \"$@\"\n",
+        exe = quote(exe),
+        real = quote(real_text)
+    );
+    let parent = script.parent().expect("build script has a directory");
+    let temporary = parent.join(temporary_name("launcher"));
+    fs::write(&temporary, text)?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+    fs::rename(&temporary, script)
+}
+
+struct InPlace {
+    launcher: PathBuf,
+    parked: PathBuf,
+    real: PathBuf,
+}
+
+impl InPlace {
+    fn swap(real: &str) -> Option<InPlace> {
+        let launcher = PathBuf::from(real.strip_suffix(REAL_SUFFIX)?);
+        let mut parked = launcher.as_os_str().to_owned();
+        parked.push(".nanorust-launcher");
+        let parked = PathBuf::from(parked);
+        fs::rename(&launcher, &parked).ok()?;
+        if fs::rename(real, &launcher).is_err() {
+            let _ = fs::rename(&parked, &launcher);
+            return None;
+        }
+        Some(InPlace {
+            launcher,
+            parked,
+            real: PathBuf::from(real),
+        })
+    }
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        let _ = fs::rename(&self.launcher, &self.real);
+        let _ = fs::rename(&self.parked, &self.launcher);
+    }
+}
+
+fn run_real(real: &str, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let in_place = InPlace::swap(real);
+    let program = in_place
+        .as_ref()
+        .map_or_else(|| PathBuf::from(real), |swapped| swapped.launcher.clone());
+    run_teed(&program, args)
+}
+
+fn exec_real(real: &str, args: &[String]) -> i32 {
+    match run_real(real, args) {
+        Ok((code, _, _)) => code,
+        Err(error) => {
+            eprintln!("nanorust: cannot run build script {real}: {error}");
+            1
+        }
+    }
+}
+
+struct Context {
+    store: Store,
+    roots: Roots,
+    package: String,
+    out_dir: String,
+    pre_key: Digest,
+}
+
+fn prepare(config: &Config, real: &str) -> Result<Context, String> {
+    let root = config.store.as_ref().ok_or("store disabled")?;
+    let store = Store::open(root).map_err(|error| error.to_string())?;
+    let package = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .to_str()
+        .ok_or("package directory is not UTF-8")?
+        .to_string();
+    let out_dir = std::env::var("OUT_DIR").map_err(|_| "no OUT_DIR")?;
+    let rustc = std::env::var("RUSTC").map_err(|_| "no RUSTC")?;
+    let toolchain = toolchain::identify(&config.home, Path::new(&rustc)).map_err(|error| error.to_string())?;
+    let cargo_home = plain(&cargo_home());
+    let mut given: Vec<(Root, String)> = Vec::new();
+    let ws = match std::env::var("NANORUST_WS") {
+        Ok(ws) if !ws.is_empty() => Some(ws),
+        _ => workspace_root(Path::new(&package), &cargo_home),
+    };
+    if let Some(ws) = ws {
+        given.push((Root::Ws, plain(&ws)));
+    }
+    let target = find_upwards(Path::new(&out_dir), "CACHEDIR.TAG").ok_or("no CACHEDIR.TAG above OUT_DIR")?;
+    given.push((Root::Target, plain(target.to_str().ok_or("target directory is not UTF-8")?)));
+    given.push((Root::CargoHome, cargo_home));
+    given.push((Root::Sysroot, plain(&toolchain.sysroot)));
+    let mut unique: Vec<(Root, String)> = Vec::new();
+    for (root, path) in given {
+        if !unique.iter().any(|(_, seen)| *seen == path) {
+            unique.push((root, path));
+        }
+    }
+    let roots = Roots::new(&unique).map_err(|error| error.to_string())?;
+    let executable = store.file_digest(Path::new(real)).map_err(|error| error.to_string())?;
+    let env = derive::script_env(&roots, &Machine { store: &store });
+    let pre_key = key::script_key(&toolchain.version, &executable, &env);
+    Ok(Context {
+        store,
+        roots,
+        package,
+        out_dir,
+        pre_key,
+    })
+}
+
+fn lookup(context: &Context) -> Option<ScriptRun> {
+    let machine = Machine { store: &context.store };
+    for (manifest_digest, path) in context.store.manifests(&context.pre_key) {
+        let Ok(manifest) = context.store.read_manifest(&path) else {
+            continue;
+        };
+        if manifest.digest() != manifest_digest || !derive::matches(&manifest, &context.roots, &context.package, &machine) {
+            continue;
+        }
+        let action = context.store.layout.action(&key::action_key(&context.pre_key, &manifest_digest));
+        if let Some(run) = fs::read(&action).ok().and_then(|bytes| ScriptRun::decode(&bytes).ok()) {
+            if let Ok(file) = fs::File::open(&action) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+            return Some(run);
+        }
+    }
+    None
+}
+
+fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), String> {
+    for file in &run.files {
+        if !context.store.has_blob(&file.digest) {
+            return Err(format!("blob {} missing", file.digest));
+        }
+    }
+    let out_dir = Path::new(&context.out_dir);
+    for directory in &run.directories {
+        let path = out_dir.join(directory);
+        fs::create_dir_all(&path).map_err(|error| io_at(&path)(error).to_string())?;
+    }
+    for file in &run.files {
+        let path = out_dir.join(&file.path);
+        let parent = path.parent().expect("output file has a parent");
+        fs::create_dir_all(parent).map_err(|error| io_at(parent)(error).to_string())?;
+        if file.relocated {
+            let text = String::from_utf8(context.store.read_blob(&file.digest).map_err(|error| error.to_string())?)
+                .map_err(|_| "relocated file is not UTF-8")?;
+            let text = context.roots.expand(&text).map_err(|root| format!("{} names {root}", file.path))?;
+            write_atomic(&path, text.as_bytes(), if file.executable { 0o755 } else { 0o644 }).map_err(|error| error.to_string())?;
+        } else {
+            context
+                .store
+                .restore_blob(&file.digest, file.bytes, &path, file.executable)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    let expand = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "stored output is not UTF-8")?;
+        Ok(context
+            .roots
+            .expand(text)
+            .map_err(|root| format!("output names {root}"))?
+            .into_bytes())
+    };
+    Ok((expand(&run.stdout)?, expand(&run.stderr)?))
+}
+
+fn walk_out_dir(root: &Path, relative: &str, directories: &mut Vec<String>, files: &mut Vec<String>) -> Result<(), String> {
+    let directory = if relative.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(relative)
+    };
+    let entries = fs::read_dir(&directory).map_err(|error| io_at(&directory)(error).to_string())?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        names.push(entry.file_name().into_string().map_err(|_| "file name in OUT_DIR is not UTF-8")?);
+    }
+    names.sort();
+    for name in names {
+        let path = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        if name.contains('\n') {
+            return Err("file name in OUT_DIR has a newline".to_string());
+        }
+        let metadata = fs::symlink_metadata(root.join(&path)).map_err(|error| error.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("OUT_DIR holds a symlink {path}"));
+        }
+        if metadata.is_dir() {
+            directories.push(path.clone());
+            walk_out_dir(root, &path, directories, files)?;
+        } else if metadata.is_file() {
+            files.push(path);
+        } else {
+            return Err(format!("OUT_DIR holds a special file {path}"));
+        }
+        if files.len() + directories.len() > OUT_FILES_MAX {
+            return Err(format!("OUT_DIR holds over {OUT_FILES_MAX} entries"));
+        }
+    }
+    Ok(())
+}
+
+fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) -> Result<String, String> {
+    let out_dir = Path::new(&context.out_dir);
+    let mut directories = Vec::new();
+    let mut names = Vec::new();
+    walk_out_dir(out_dir, "", &mut directories, &mut names)?;
+    let mut held = [false; 4];
+    let mut files = Vec::new();
+    for name in names {
+        let path = out_dir.join(&name);
+        let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
+        let executable = metadata.permissions().mode() & 0o111 != 0;
+        let bytes = fs::read(&path).map_err(|error| io_at(&path)(error).to_string())?;
+        let relocated = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| derive::round_trip(&context.roots, text).ok());
+        let file = match relocated {
+            Some(text) => {
+                let digest = context.store.put_blob(text.as_bytes()).map_err(|error| error.to_string())?;
+                ScriptFile {
+                    path: name,
+                    digest,
+                    bytes: text.len() as u64,
+                    executable,
+                    relocated: true,
+                }
+            }
+            None => {
+                context.roots.held_in(&bytes, &mut held);
+                let digest = context.store.put_blob(&bytes).map_err(|error| error.to_string())?;
+                ScriptFile {
+                    path: name,
+                    digest,
+                    bytes: bytes.len() as u64,
+                    executable,
+                    relocated: false,
+                }
+            }
+        };
+        files.push(file);
+    }
+    let stdout_text = std::str::from_utf8(stdout).map_err(|_| "build script stdout is not UTF-8")?;
+    let stderr_text = std::str::from_utf8(stderr).map_err(|_| "build script stderr is not UTF-8")?;
+    let found: Directives = derive::directives(stdout_text);
+    let started_nanos = started
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i128);
+    let manifest: Manifest = derive::script_manifest(
+        &found,
+        &context.roots,
+        &context.package,
+        &held,
+        started_nanos,
+        &Machine { store: &context.store },
+    )?;
+    let run = ScriptRun {
+        directories,
+        files,
+        stdout: derive::round_trip(&context.roots, stdout_text)?.into_bytes(),
+        stderr: derive::round_trip(&context.roots, stderr_text)?.into_bytes(),
+    };
+    let manifest_digest = manifest.digest();
+    let action = context.store.layout.action(&key::action_key(&context.pre_key, &manifest_digest));
+    write_atomic(&action, &run.encode(), 0o444).map_err(|error: StoreError| error.to_string())?;
+    context
+        .store
+        .write_manifest(&context.pre_key, &manifest)
+        .map_err(|error| error.to_string())?;
+    let pins: Vec<&str> = manifest.pins.iter().map(|(root, _)| root.name()).collect();
+    let watched = if found.changed.is_empty() {
+        "package".to_string()
+    } else {
+        format!("{} paths", found.changed.len())
+    };
+    Ok(if pins.is_empty() {
+        format!("watches {watched}")
+    } else {
+        format!("watches {watched} pinned={}", pins.join(","))
+    })
+}
+
+fn run_teed(program: &Path, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut child_err = child.stderr.take().expect("piped stderr");
+    let err_thread = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buffer = [0u8; 8192];
+        while let Ok(read) = child_err.read(&mut buffer) {
+            if read == 0 {
+                break;
+            }
+            let _ = std::io::stderr().write_all(&buffer[..read]);
+            all.extend_from_slice(&buffer[..read]);
+        }
+        all
+    });
+    let mut child_out = child.stdout.take().expect("piped stdout");
+    let mut stdout = Vec::new();
+    let mut buffer = [0u8; 8192];
+    while let Ok(read) = child_out.read(&mut buffer) {
+        if read == 0 {
+            break;
+        }
+        let _ = std::io::stdout().write_all(&buffer[..read]);
+        stdout.extend_from_slice(&buffer[..read]);
+    }
+    let _ = std::io::stdout().flush();
+    let status = child.wait()?;
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok((status.code().unwrap_or(101), stdout, stderr))
+}
+
+fn log(config: &Config, context: Option<&Context>, event: &str, ms: u128, detail: &str) {
+    let name = std::env::var("CARGO_PKG_NAME").unwrap_or_default().replace('-', "_");
+    let line = format!("{event} build_script_run:{name} llvm {ms} {}", detail.replace('\n', " "));
+    if let Some(path) = &config.build_log {
+        append_line(path, &line);
+    }
+    if let Some(context) = context {
+        context.store.append_event(&line);
+    }
+    if config.debug {
+        eprintln!("nanorust: debug: {line}");
+    }
+}
+
+pub fn run(real: &str, args: &[String]) -> i32 {
+    let config = Config::from_env();
+    if std::env::var("NANORUST_SCRIPTS").is_ok_and(|value| value == "0") {
+        return exec_real(real, args);
+    }
+    let clock = Instant::now();
+    let started = SystemTime::now();
+    let context = match prepare(&config, real) {
+        Ok(context) => context,
+        Err(reason) => {
+            log(&config, None, "uncacheable", 0, &reason);
+            return exec_real(real, args);
+        }
+    };
+    if let Some(stored) = lookup(&context) {
+        match restore(&context, &stored) {
+            Ok((stdout, stderr)) => {
+                let _ = std::io::stdout().write_all(&stdout);
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().write_all(&stderr);
+                log(&config, Some(&context), "hit", clock.elapsed().as_millis(), "");
+                return 0;
+            }
+            Err(reason) => log(&config, Some(&context), "restore-failed", 0, &reason),
+        }
+    }
+    let (code, stdout, stderr) = match run_real(real, args) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("nanorust: cannot run build script {real}: {error}");
+            return 1;
+        }
+    };
+    let elapsed = clock.elapsed().as_millis();
+    if code != 0 {
+        log(&config, Some(&context), "failed", elapsed, "");
+        return code;
+    }
+    match record(&context, &stdout, &stderr, started) {
+        Ok(detail) => log(&config, Some(&context), "miss", elapsed, &detail),
+        Err(reason) => log(&config, Some(&context), "unstored", elapsed, &reason),
+    }
+    0
+}
