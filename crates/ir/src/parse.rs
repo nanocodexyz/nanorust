@@ -48,6 +48,7 @@ enum Token {
     Str(Vec<u8>),
     Punct(char),
     Arrow,
+    Ellipsis,
 }
 
 impl fmt::Display for Token {
@@ -59,6 +60,7 @@ impl fmt::Display for Token {
             Token::Str(_) => write!(f, "string"),
             Token::Punct(c) => write!(f, "{c}"),
             Token::Arrow => write!(f, "->"),
+            Token::Ellipsis => write!(f, "..."),
         }
     }
 }
@@ -179,6 +181,11 @@ fn tokenize(text: &str) -> Result<Vec<(Token, u32)>, ParseError> {
                 }
             }
             tokens.push((Token::Str(value), line));
+            continue;
+        }
+        if byte == b'.' && bytes.get(at + 1) == Some(&b'.') && bytes.get(at + 2) == Some(&b'.') {
+            tokens.push((Token::Ellipsis, line));
+            at += 3;
             continue;
         }
         if b"(){}[],:=+".contains(&byte) {
@@ -460,31 +467,40 @@ impl Parser {
         Ok(AbiParam { ty, kind })
     }
 
-    fn parse_params(&mut self) -> Result<Vec<AbiParam>, ParseError> {
+    fn parse_params(&mut self) -> Result<(Vec<AbiParam>, Option<u32>), ParseError> {
         self.punct('(')?;
         let mut params = Vec::new();
+        let mut variadic = None;
+        let mut first = true;
         while !self.is_punct(')') {
-            if !params.is_empty() {
+            if !first {
                 self.punct(',')?;
+            }
+            first = false;
+            if self.peek() == Some(&Token::Ellipsis) && variadic.is_none() {
+                self.at += 1;
+                variadic = Some(params.len() as u32);
+                continue;
             }
             params.push(self.parse_param()?);
         }
         self.punct(')')?;
-        Ok(params)
+        Ok((params, variadic))
     }
 
     fn parse_sig(&mut self) -> Result<Signature, ParseError> {
         let call_conv = self.named("calling convention", CallConv::from_name)?;
-        let params = self.parse_params()?;
+        let (params, variadic) = self.parse_params()?;
         match self.next("->")? {
             Token::Arrow => {}
             other => return self.unexpected("->", other),
         }
-        let returns = self.parse_params()?;
+        let (returns, _) = self.parse_params()?;
         Ok(Signature {
             call_conv,
             params,
             returns,
+            variadic,
         })
     }
 

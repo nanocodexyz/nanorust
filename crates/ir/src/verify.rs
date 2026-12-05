@@ -119,6 +119,9 @@ fn check_sig(location: Location, sig: &Signature) -> Result<(), VerifyError> {
             },
         );
     }
+    if sig.variadic.is_some_and(|fixed| fixed as usize > sig.params.len()) {
+        return fail(location, VerifyReason::ParamKindInvalid { index: sig.params.len() });
+    }
     for (index, param) in sig.params.iter().enumerate() {
         let valid = match param.kind {
             ParamKind::Plain => true,

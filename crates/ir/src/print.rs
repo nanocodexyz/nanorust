@@ -46,7 +46,10 @@ fn param_text(param: &AbiParam) -> String {
 }
 
 fn sig_text(sig: &Signature) -> String {
-    let params: Vec<String> = sig.params.iter().map(param_text).collect();
+    let mut params: Vec<String> = sig.params.iter().map(param_text).collect();
+    if let Some(fixed) = sig.variadic {
+        params.insert((fixed as usize).min(params.len()), "...".to_string());
+    }
     let returns: Vec<String> = sig.returns.iter().map(param_text).collect();
     format!("{} ({}) -> ({})", sig.call_conv, params.join(", "), returns.join(", "))
 }

@@ -49,6 +49,7 @@ pub struct Signature {
     pub call_conv: CallConv,
     pub params: Vec<AbiParam>,
     pub returns: Vec<AbiParam>,
+    pub variadic: Option<u32>,
 }
 
 impl Signature {
@@ -57,6 +58,7 @@ impl Signature {
             call_conv: CallConv::C,
             params: params.iter().map(|ty| AbiParam::new(*ty)).collect(),
             returns: returns.iter().map(|ty| AbiParam::new(*ty)).collect(),
+            variadic: None,
         }
     }
 
