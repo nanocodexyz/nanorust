@@ -18,6 +18,7 @@ struct Side {
     nanorust_crates: BTreeSet<String>,
     llvm_crates: BTreeSet<String>,
     fallbacks: BTreeSet<String>,
+    reasons: std::collections::BTreeMap<String, String>,
     summary: String,
     build_seconds: f64,
     run_seconds: f64,
@@ -96,8 +97,13 @@ fn read_log(log: &Path, side: &mut Side) {
         } else {
             side.llvm_crates.insert(name.clone());
         }
-        if parts.get(4).is_some_and(|detail| detail.contains("fallback: ")) {
-            side.fallbacks.insert(name);
+        if let Some(reason) = parts
+            .get(4)
+            .and_then(|detail| detail.split_once("fallback: "))
+            .map(|(_, reason)| reason.trim())
+        {
+            side.fallbacks.insert(name.clone());
+            side.reasons.insert(name, reason.to_string());
         }
     }
 }
@@ -129,6 +135,7 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
         nanorust_crates: BTreeSet::new(),
         llvm_crates: BTreeSet::new(),
         fallbacks: BTreeSet::new(),
+        reasons: std::collections::BTreeMap::new(),
         summary: String::new(),
         build_seconds: 0.0,
         run_seconds: 0.0,
@@ -248,6 +255,11 @@ pub fn run(args: &[String]) -> i32 {
     );
     for difference in &differences {
         println!("  {difference}");
+    }
+    for name in &nanorust.fallbacks {
+        if let Some(reason) = nanorust.reasons.get(name) {
+            println!("  fallback {name}: {reason}");
+        }
     }
     if differences.is_empty() { 0 } else { 1 }
 }
