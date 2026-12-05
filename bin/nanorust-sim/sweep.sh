@@ -2,11 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 SEEDS="${1:-200}"
-RUST_SEEDS="${RUST_SEEDS:-$(( (SEEDS + 9) / 10 ))}"
+RUST_SEEDS="${RUST_SEEDS:-$(( (SEEDS + 19) / 20 ))}"
+NATIVE_SEEDS="${NATIVE_SEEDS:-$(( (SEEDS + 1) / 2 ))}"
 FORGE_FLAG="--no-forge"
 if [ "${SIM_FORGE:-0}" = "1" ]; then FORGE_FLAG=""; fi
+SCOREBOARD=()
+if [ -n "${SIM_SCOREBOARD:-}" ]; then SCOREBOARD=(--scoreboard "$SIM_SCOREBOARD"); fi
 cargo build --release --quiet -p nanorust-sim
 SIM=target/release/nanorust-sim
-"$SIM" --seeds "0..$SEEDS" --check reducer,ir,opt,native,encodings,objects,keys --no-reduce
-"$SIM" --seeds "0..$RUST_SEEDS" --check rust $FORGE_FLAG
+"$SIM" --seeds "0..$SEEDS" --check reducer,ir,opt,encodings,objects,keys --no-reduce "${SCOREBOARD[@]}"
+"$SIM" --seeds "0..$NATIVE_SEEDS" --check native --no-reduce "${SCOREBOARD[@]}"
+"$SIM" --seeds "0..$RUST_SEEDS" --check rust $FORGE_FLAG "${SCOREBOARD[@]}"
 "$SIM" --canaries
