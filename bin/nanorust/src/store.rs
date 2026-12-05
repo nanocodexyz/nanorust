@@ -231,7 +231,7 @@ impl Store {
 
     pub fn touch_action(&self, key: &Digest) {
         let path = self.layout.action(key);
-        if let Ok(file) = fs::File::options().append(true).open(&path) {
+        if let Ok(file) = fs::File::open(&path) {
             let _ = file.set_modified(SystemTime::now());
         }
     }
@@ -271,8 +271,9 @@ impl Store {
         let digest = nanorust::sha256::digest(text.as_bytes());
         let path = self.layout.manifest(pre_key, &digest);
         if path.is_file() {
-            let file = fs::File::options().append(true).open(&path).map_err(io_at(&path))?;
-            let _ = file.set_modified(SystemTime::now());
+            if let Ok(file) = fs::File::open(&path) {
+                let _ = file.set_modified(SystemTime::now());
+            }
         } else {
             write_atomic(&path, text.as_bytes(), 0o444)?;
         }

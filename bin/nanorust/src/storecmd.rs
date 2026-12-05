@@ -7,8 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+macro_rules! say {
+    ($($argument:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($argument)*);
+    }};
+}
+
 pub const GC_SIZE_DEFAULT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-pub const GC_GRACE: Duration = Duration::from_secs(3600);
+pub const GC_GRACE: Duration = Duration::from_secs(600);
 pub const STAT_RECORD_AGE_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
 
 fn files_two_deep(directory: &Path) -> Vec<(PathBuf, fs::Metadata)> {
@@ -110,10 +117,10 @@ fn stats(store: &Store) -> i32 {
         .filter_map(|(path, _)| fs::read_dir(path).ok())
         .map(|entries| entries.count())
         .sum();
-    println!("store      {}", store.layout.root.display());
-    println!("blobs      {} ({})", blobs.len(), human_bytes(blob_bytes));
-    println!("actions    {}", actions.len());
-    println!("manifests  {manifests} under {} pre-keys", keys.len());
+    say!("store      {}", store.layout.root.display());
+    say!("blobs      {} ({})", blobs.len(), human_bytes(blob_bytes));
+    say!("actions    {}", actions.len());
+    say!("manifests  {manifests} under {} pre-keys", keys.len());
     let mut events: BTreeMap<String, u64> = BTreeMap::new();
     let mut backends: BTreeMap<String, u64> = BTreeMap::new();
     let mut saved_ms = 0u128;
@@ -132,13 +139,13 @@ fn stats(store: &Store) -> i32 {
         }
     }
     let line: Vec<String> = events.iter().map(|(event, count)| format!("{count} {event}")).collect();
-    println!("events     {}", if line.is_empty() { "none".to_string() } else { line.join(", ") });
+    say!("events     {}", if line.is_empty() { "none".to_string() } else { line.join(", ") });
     let line: Vec<String> = backends.iter().map(|(backend, count)| format!("{count} {backend}")).collect();
-    println!("compiled   {}", if line.is_empty() { "none".to_string() } else { line.join(", ") });
+    say!("compiled   {}", if line.is_empty() { "none".to_string() } else { line.join(", ") });
     let hits = events.get("hit").copied().unwrap_or(0);
     let total: u64 = events.values().sum();
     if total > 0 {
-        println!(
+        say!(
             "hit rate   {:.1}% ({hits} of {total}; restores took {:.1}s summed)",
             hits as f64 * 100.0 / total as f64,
             saved_ms as f64 / 1000.0
@@ -233,7 +240,7 @@ fn gc(store: &Store, limit: u64) -> i32 {
             }
         }
     }
-    println!(
+    say!(
         "removed {removed_actions} actions, {removed_blobs} blobs ({}), {removed_manifests} manifests, {removed_stats} stat records; {} referenced, limit {}",
         human_bytes(freed),
         human_bytes(live_bytes),
@@ -247,7 +254,7 @@ fn verify(store: &Store, repair: bool) -> i32 {
     let mut checked = 0u64;
     let mut report = |what: String, path: &Path| {
         problems += 1;
-        println!("{what}: {}", path.display());
+        say!("{what}: {}", path.display());
         if repair {
             let _ = fs::remove_file(path);
         }
@@ -293,7 +300,7 @@ fn verify(store: &Store, repair: bool) -> i32 {
             }
         }
     }
-    println!(
+    say!(
         "checked {checked} files, {problems} problems{}",
         if repair && problems > 0 { " (removed)" } else { "" }
     );
