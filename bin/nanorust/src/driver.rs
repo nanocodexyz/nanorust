@@ -1,0 +1,203 @@
+use crate::config::{Config, installed_toolchain, nanorust_home};
+use crate::wrapper::{cargo_home, workspace_root};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Debug)]
+pub struct Environment {
+    pub toolchain: String,
+    pub sysroot: PathBuf,
+}
+
+pub fn locate_toolchain(toolchain: &str) -> Result<Environment, String> {
+    let output = Command::new("rustup")
+        .args(["run", toolchain, "rustc", "--print", "sysroot"])
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .map_err(|error| format!("cannot run rustup: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "toolchain {toolchain} unavailable: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    if !sysroot.join("bin").join("rustc").is_file() {
+        return Err(format!("{} has no bin/rustc", sysroot.display()));
+    }
+    Ok(Environment {
+        toolchain: toolchain.to_string(),
+        sysroot,
+    })
+}
+
+pub fn chosen_toolchain() -> String {
+    match std::env::var("NANORUST_TOOLCHAIN") {
+        Ok(name) if !name.is_empty() => name,
+        _ => installed_toolchain(&nanorust_home()),
+    }
+}
+
+fn workspace_of(cargo: &Path, cwd: &Path, manifest_path: Option<&str>) -> Option<String> {
+    let mut command = Command::new(cargo);
+    command
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .current_dir(cwd);
+    if let Some(path) = manifest_path {
+        command.args(["--manifest-path", path]);
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let manifest = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    workspace_root(manifest.parent()?, &nanorust::roots::plain(&cargo_home()))
+}
+
+#[derive(Default)]
+struct Summary {
+    events: BTreeMap<String, u64>,
+    backends: BTreeMap<String, u64>,
+    fallbacks: Vec<String>,
+    compile_ms: u128,
+}
+
+fn summarize(log: &Path) -> Option<String> {
+    let text = fs::read_to_string(log).ok()?;
+    let mut summary = Summary::default();
+    for line in text.lines() {
+        let mut parts = line.splitn(5, ' ');
+        let (Some(event), Some(crate_name), Some(backend), Some(ms)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let detail = parts.next().unwrap_or("");
+        *summary.events.entry(event.to_string()).or_default() += 1;
+        if event != "hit" {
+            *summary.backends.entry(backend.to_string()).or_default() += 1;
+            summary.compile_ms += ms.parse::<u128>().unwrap_or(0);
+        }
+        if detail.contains("fallback: ") {
+            summary.fallbacks.push(crate_name.to_string());
+        }
+    }
+    let total: u64 = summary.events.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let count = |name: &str| summary.events.get(name).copied().unwrap_or(0);
+    let mut line = format!(
+        "nanorust: {total} crates: {} restored, {} compiled and stored, {} not cacheable",
+        count("hit"),
+        count("miss"),
+        count("uncacheable") + count("unstored")
+    );
+    if count("failed") > 0 {
+        line.push_str(&format!(", {} failed", count("failed")));
+    }
+    let backends: Vec<String> = summary.backends.iter().map(|(name, count)| format!("{count} {name}")).collect();
+    if !backends.is_empty() {
+        line.push_str(&format!(
+            "; compiled: {} ({:.1}s summed)",
+            backends.join(", "),
+            summary.compile_ms as f64 / 1000.0
+        ));
+    }
+    summary.fallbacks.sort();
+    summary.fallbacks.dedup();
+    if !summary.fallbacks.is_empty() {
+        line.push_str(&format!("; LLVM fallback: {}", summary.fallbacks.join(" ")));
+    }
+    Some(line)
+}
+
+pub fn cargo(args: &[String]) -> i32 {
+    let mut cargo_args = Vec::with_capacity(args.len());
+    let mut llvm = false;
+    let mut no_store = false;
+    let mut passthrough = false;
+    for arg in args {
+        if !passthrough && arg == "--llvm" {
+            llvm = true;
+        } else if !passthrough && arg == "--no-store" {
+            no_store = true;
+        } else {
+            if arg == "--" {
+                passthrough = true;
+            }
+            cargo_args.push(arg.clone());
+        }
+    }
+    let environment = match locate_toolchain(&chosen_toolchain()) {
+        Ok(environment) => environment,
+        Err(error) => {
+            eprintln!("nanorust: {error}\nnanorust: run 'nanorust doctor'");
+            return 1;
+        }
+    };
+    let cargo = environment.sysroot.join("bin").join("cargo");
+    let rustc = environment.sysroot.join("bin").join("rustc");
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("nanorust: cannot find own executable: {error}");
+            return 1;
+        }
+    };
+    if let Ok(wrapper) = std::env::var("RUSTC_WRAPPER")
+        && !wrapper.is_empty()
+        && Path::new(&wrapper) != exe
+    {
+        eprintln!("nanorust: warning: RUSTC_WRAPPER={wrapper} replaced by nanorust");
+    }
+    let config = Config::from_env();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest_path = cargo_args
+        .iter()
+        .position(|arg| arg == "--manifest-path")
+        .and_then(|index| cargo_args.get(index + 1))
+        .map(String::as_str);
+    let ws = workspace_of(&cargo, &cwd, manifest_path);
+    let logs = config.home.join("logs");
+    let _ = fs::create_dir_all(&logs);
+    let log = logs.join(format!("build-{}.log", std::process::id()));
+    let _ = fs::remove_file(&log);
+    let mut command = Command::new(&cargo);
+    command
+        .args(&cargo_args)
+        .env("RUSTUP_TOOLCHAIN", &environment.toolchain)
+        .env("RUSTC", &rustc)
+        .env("RUSTC_WRAPPER", &exe)
+        .env("NANORUST_WRAPPER", "1")
+        .env("NANORUST_BUILD_LOG", &log)
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    if let Some(ws) = &ws {
+        command.env("NANORUST_WS", ws);
+    }
+    if llvm {
+        command.env("NANORUST_MODE", "llvm");
+    }
+    if no_store {
+        command.env("NANORUST_NO_STORE", "1");
+    }
+    if config.backend.is_none() && !llvm && config.debug {
+        eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
+    }
+    let clock = Instant::now();
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("nanorust: cannot run {}: {error}", cargo.display());
+            return 1;
+        }
+    };
+    if std::env::var("NANORUST_QUIET").is_err()
+        && let Some(line) = summarize(&log)
+    {
+        eprintln!("{line}; wall {:.2}s", clock.elapsed().as_secs_f64());
+    }
+    let _ = fs::remove_file(&log);
+    status.code().unwrap_or(1)
+}

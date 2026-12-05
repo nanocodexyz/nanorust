@@ -1,1 +1,75 @@
-fn main() {}
+mod config;
+mod doctor;
+mod driver;
+mod setup;
+mod store;
+mod storecmd;
+mod toolchain;
+mod wrapper;
+
+const USAGE: &str = "usage: nanorust <command> [args]
+  build | check | test | run | bench | doc | <any cargo command>
+                         run cargo with nanorust as the codegen backend and the store
+      --llvm             compile every crate with LLVM
+      --no-store         neither restore from nor add to the store
+  setup [--source DIR]   build the backend and install it into ~/.nanorust
+  doctor                 check the toolchain, backend and store
+  store stats            what the store holds and how builds used it
+  store gc [--max-size SIZE]
+                         evict the least recently used results (default 20G)
+  store verify [--repair]
+                         rehash every blob and check every record
+environment:
+  NANORUST_HOME          state directory (default ~/.nanorust)
+  NANORUST_STORE         store directory (default $NANORUST_HOME/store)
+  NANORUST_BACKEND       path to librustc_codegen_nanorust.so
+  NANORUST_LLVM_CRATES   comma-separated crates to build with LLVM ('*' for all)
+  NANORUST_TOOLCHAIN     rustup toolchain (default: the one setup recorded)
+  NANORUST_DEBUG=1       print one line per crate";
+
+fn main() {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let Some(args) = raw
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_string))
+        .collect::<Option<Vec<String>>>()
+    else {
+        eprintln!("nanorust: arguments are not UTF-8");
+        if std::env::var_os("NANORUST_WRAPPER").is_some() && !raw.is_empty() {
+            use std::os::unix::process::CommandExt;
+            let error = std::process::Command::new(&raw[0]).args(&raw[1..]).exec();
+            eprintln!("nanorust: {error}");
+        }
+        std::process::exit(1);
+    };
+    let code = run(&args);
+    std::process::exit(code);
+}
+
+fn run(args: &[String]) -> i32 {
+    if let Some(first) = args.first()
+        && (wrapper::rustc_like(first) || (std::env::var_os("NANORUST_WRAPPER").is_some() && first.contains('/')))
+    {
+        if wrapper::rustc_like(first) {
+            return wrapper::run(first, &args[1..]);
+        }
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(first).args(&args[1..]).exec();
+        eprintln!("nanorust: cannot run {first}: {error}");
+        return 1;
+    }
+    match args.first().map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => {
+            println!("{USAGE}");
+            if args.is_empty() { 2 } else { 0 }
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("nanorust {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("setup") => setup::run(&args[1..]),
+        Some("doctor") => doctor::run(&args[1..]),
+        Some("store") => storecmd::run(&args[1..]),
+        Some(_) => driver::cargo(args),
+    }
+}
