@@ -223,6 +223,11 @@ fn layout(world: &mut World, rec: &Record, memo: &mut HashMap<u32, u32>, id: u32
         _ => {}
     }
     let my = world.layouts.len() as u32;
+    let flags = if rec.u32(S::LayTy, row) != NONE && rec.rows(S::LayFlags) > row {
+        Some(rec.u8(S::LayFlags, row))
+    } else {
+        None
+    };
     world.layouts.push(Layout {
         size,
         align,
@@ -231,6 +236,7 @@ fn layout(world: &mut World, rec: &Record, memo: &mut HashMap<u32, u32>, id: u32
         variant,
         tag,
         variants,
+        flags,
     });
     memo.insert(id, my);
     Some(my)

@@ -1380,7 +1380,44 @@ impl<'a> Cx<'a> {
                 let cx = self.loops.pop().expect("loop");
                 if cx.breaks { Ok(var) } else { Ok(Tys::NEVER) }
             }
-            N::ExprFor => unsupported("for loop (needs IntoIterator from the exports)", expr),
+            N::ExprFor => {
+                let children = self.src.children(expr);
+                let (label, rest) = self.split_label(&children);
+                if rest.len() != 3 {
+                    return unsupported("for loop shape", expr);
+                }
+                let (pat, iter, body) = (rest[0], rest[1], rest[2]);
+                let iter_ty = self.check_expr(iter, Expect::None)?;
+                let iter_ty = self.zonk(iter_ty);
+                if self.has_unresolved(iter_ty) || self.world.tys.has_param(iter_ty) {
+                    return unsupported("for loop over a generic or uninferred iterator", expr);
+                }
+                let Some((_, item)) = self.world.for_types(iter_ty) else {
+                    return unsupported("for loop iterator types", expr);
+                };
+                let Some(into_iter) = self.world.lang_def("into_iter") else {
+                    return unsupported("IntoIterator::into_iter lang item", expr);
+                };
+                let scope = self.scopes.len();
+                self.check_pat(pat, item, 0)?;
+                self.loops.push(LoopCx {
+                    label,
+                    ty: Tys::UNIT,
+                    breaks: false,
+                    is_loop: false,
+                    is_block: false,
+                });
+                let saved = self.diverges;
+                let ty = self.check_block(body, Expect::Has(Tys::UNIT))?;
+                self.coerce(body, ty, Tys::UNIT)?;
+                self.diverges = saved;
+                self.loops.pop();
+                self.scopes.truncate(scope);
+                self.set_res(expr, Res::Def(into_iter));
+                let args = self.world.tys.tuple(&[iter_ty]);
+                self.set_args(expr, args);
+                Ok(Tys::UNIT)
+            }
             N::ExprBreak => {
                 let children = self.src.children(expr);
                 let (label, rest) = self.split_label(&children);
@@ -1449,7 +1486,57 @@ impl<'a> Cx<'a> {
                 }
             }
             N::ExprStruct => self.check_struct_expr(expr),
-            N::ExprRange => unsupported("range expression (needs core::ops from the exports)", expr),
+            N::ExprRange => {
+                let children = self.src.children(expr);
+                let inclusive =
+                    (self.src.lo(expr)..self.src.hi(expr)).any(|token| self.src.tok(token) == T::Eq && self.src.tok(token - 1) == T::Dot);
+                let (lo, hi) = match children.len() {
+                    2 => (Some(children[0]), Some(children[1])),
+                    1 if self.src.lo(children[0]) == self.src.lo(expr) => (Some(children[0]), None),
+                    1 => (None, Some(children[0])),
+                    _ => (None, None),
+                };
+                let elem = match expect {
+                    Expect::Has(e) => {
+                        let s = self.shallow(e);
+                        if self.world.tys.kind(s) == K::Adt && self.world.tys.args_of(s).len() == 1 {
+                            self.world.tys.arg(s, 0)
+                        } else {
+                            self.fresh(K::Var)
+                        }
+                    }
+                    _ => self.fresh(K::Var),
+                };
+                for bound in [lo, hi].into_iter().flatten() {
+                    let ty = self.check_expr(bound, Expect::Has(elem))?;
+                    self.coerce(bound, ty, elem)?;
+                }
+                let lang = match (lo.is_some(), hi.is_some(), inclusive) {
+                    (true, true, false) => "Range",
+                    (true, false, false) => "RangeFrom",
+                    (false, true, false) => "RangeTo",
+                    (false, true, true) => "RangeToInclusive",
+                    (true, true, true) => "RangeInclusive",
+                    _ => return unsupported("range kind", expr),
+                };
+                let Some(def) = self.world.lang_def(lang) else {
+                    return unsupported("range lang item", expr);
+                };
+                if !self.world.load_adt(def) {
+                    return unsupported("range type from the records", expr);
+                }
+                if inclusive && lo.is_some() {
+                    let Some(new) = self.world.lang_def("range_inclusive_new") else {
+                        return unsupported("RangeInclusive::new lang item", expr);
+                    };
+                    self.set_res(expr, Res::Def(new));
+                    let args = self.world.tys.tuple(&[elem]);
+                    self.set_args(expr, args);
+                } else {
+                    self.set_res(expr, Res::Def(def));
+                }
+                Ok(self.world.tys.adt(def, &[elem]))
+            }
             N::ExprTry => {
                 let inner = self.src.children(expr)[0];
                 let ty = self.check_expr(inner, Expect::None)?;

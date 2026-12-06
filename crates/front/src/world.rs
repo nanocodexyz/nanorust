@@ -138,6 +138,7 @@ pub struct Layout {
     pub variant: u32,
     pub tag: Option<(Scalar, u64, Encoding)>,
     pub variants: Vec<u32>,
+    pub flags: Option<u8>,
 }
 
 impl Layout {
@@ -151,6 +152,7 @@ impl Layout {
             variant: NONE,
             tag: None,
             variants: Vec::new(),
+            flags: None,
         }
     }
 

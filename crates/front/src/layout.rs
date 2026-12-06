@@ -96,6 +96,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             variant: NONE,
             tag: None,
             variants: Vec::new(),
+            flags: None,
         },
         K::Str | K::Slice => {
             let elem_align = if kind == K::Str {
@@ -113,6 +114,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 variant: NONE,
                 tag: None,
                 variants: Vec::new(),
+                flags: None,
             }
         }
         K::Array => {
@@ -132,6 +134,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 variant: NONE,
                 tag: None,
                 variants: Vec::new(),
+                flags: None,
             }
         }
         K::Tuple => {
@@ -162,6 +165,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             variant: NONE,
             tag: None,
             variants: Vec::new(),
+            flags: None,
         },
         _ => return unsupported("layout of this type", NONE),
     })
@@ -232,6 +236,7 @@ fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<
         variant,
         tag: None,
         variants: Vec::new(),
+        flags: None,
     })
 }
 
@@ -246,6 +251,7 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
             variant: NONE,
             tag: None,
             variants: Vec::new(),
+            flags: None,
         });
     }
     let discrs: Vec<i128> = variants.iter().map(|variant| world.def_discr[*variant as usize] as i128).collect();
@@ -313,6 +319,7 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
         variant: NONE,
         tag: Some((tag, 0, Encoding::Direct)),
         variants: ids,
+        flags: None,
     })
 }
 

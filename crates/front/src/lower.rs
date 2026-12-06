@@ -47,7 +47,7 @@ pub struct Ctx {
 
 #[derive(Clone, Copy, Debug)]
 enum Owned {
-    Local { addr: Value, flag: Variable, ty: Ty },
+    Local { addr: Value, flag: Variable, ty: Ty, local: u32 },
     Temp { addr: Value, ty: Ty },
 }
 
@@ -77,6 +77,7 @@ pub struct Lower<'a> {
     temps: Vec<Owned>,
     flags: HashMap<u32, Variable>,
     no_temps: u32,
+    moves: HashMap<u32, u8>,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -278,6 +279,7 @@ impl<'a> Lower<'a> {
             temps: Vec::new(),
             flags: HashMap::new(),
             no_temps: 0,
+            moves: HashMap::new(),
         })
     }
 
@@ -319,11 +321,51 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn flag_value(&mut self, flag: Variable) -> Value {
-        if nanorust_sim_core::armed(nanorust_sim_core::Canary::FrontDropIgnoresMoves) {
-            return self.b.iconst(Type::I8, 1);
+    fn drop_local(&mut self, addr: Value, flag: Variable, ty: Ty, local: u32, pad: Option<Block>) -> R<()> {
+        let mut state = self.moves.get(&local).copied().unwrap_or(0);
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::FrontDropIgnoresMoves) && state != 0 {
+            state = 0;
         }
-        self.b.use_var(flag)
+        match state {
+            1 => Ok(()),
+            0 => self.drop_glue(addr, ty, pad),
+            _ => {
+                let live = self.b.use_var(flag);
+                let drop_block = self.b.create_block();
+                let join = self.b.create_block();
+                self.b.brif(live, drop_block, &[], join, &[]);
+                self.b.switch_to_block(drop_block);
+                self.drop_glue(addr, ty, pad)?;
+                self.b.jump(join, &[]);
+                self.b.switch_to_block(join);
+                Ok(())
+            }
+        }
+    }
+
+    fn merge_moves(&self, states: &[HashMap<u32, u8>]) -> HashMap<u32, u8> {
+        let mut out: HashMap<u32, u8> = HashMap::new();
+        let mut keys: Vec<u32> = states.iter().flat_map(|state| state.keys().copied()).collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let values: Vec<u8> = states.iter().map(|state| state.get(&key).copied().unwrap_or(0)).collect();
+            let first = values[0];
+            out.insert(key, if values.iter().all(|value| *value == first) { first } else { 2 });
+        }
+        out
+    }
+
+    fn mark_loop_maybe(&mut self, node: u32) {
+        let first = self.src.first(node);
+        for child in first..=node {
+            if self.src.kind(child) == N::ExprPath
+                && let Res::Local(local) = self.t.res(child)
+                && self.flags.contains_key(&local)
+            {
+                self.moves.insert(local, 2);
+            }
+        }
     }
 
     fn drop_list(&mut self, list: &[Owned], in_cleanup: bool) -> R<()> {
@@ -331,16 +373,7 @@ impl<'a> Lower<'a> {
             let pad = if in_cleanup { None } else { self.pad_for(&list[index + 1..])? };
             match *owned {
                 Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
-                Owned::Local { addr, flag, ty } => {
-                    let live = self.flag_value(flag);
-                    let drop_block = self.b.create_block();
-                    let join = self.b.create_block();
-                    self.b.brif(live, drop_block, &[], join, &[]);
-                    self.b.switch_to_block(drop_block);
-                    self.drop_glue(addr, ty, pad)?;
-                    self.b.jump(join, &[]);
-                    self.b.switch_to_block(join);
-                }
+                Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad)?,
             }
         }
         Ok(())
@@ -800,7 +833,11 @@ impl<'a> Lower<'a> {
             let one = self.b.iconst(Type::I8, 1);
             self.b.def_var(flag, one);
             self.flags.insert(local, flag);
-            self.scopes.last_mut().expect("a drop scope").push(Owned::Local { addr, flag, ty });
+            self.moves.insert(local, 0);
+            self.scopes
+                .last_mut()
+                .expect("a drop scope")
+                .push(Owned::Local { addr, flag, ty, local });
         }
         Ok(())
     }
@@ -865,15 +902,8 @@ impl<'a> Lower<'a> {
                 let mut rest: Vec<Owned> = list[index + 1..].to_vec();
                 rest.extend(self.live_owned(0));
                 let pad = self.pad_for(&rest)?;
-                if let Owned::Local { addr, flag, ty } = list[index] {
-                    let live = self.flag_value(flag);
-                    let drop_block = self.b.create_block();
-                    let join = self.b.create_block();
-                    self.b.brif(live, drop_block, &[], join, &[]);
-                    self.b.switch_to_block(drop_block);
-                    self.drop_glue(addr, ty, pad)?;
-                    self.b.jump(join, &[]);
-                    self.b.switch_to_block(join);
+                if let Owned::Local { addr, flag, ty, local } = list[index] {
+                    self.drop_local(addr, flag, ty, local, pad)?;
                 }
                 index += 1;
             }
@@ -1251,6 +1281,7 @@ impl<'a> Lower<'a> {
                     if let Some(flag) = self.flags.get(&local).copied() {
                         let zero = self.b.iconst(Type::I8, 0);
                         self.b.def_var(flag, zero);
+                        self.moves.insert(local, 1);
                     }
                     Ok(value)
                 }
@@ -1297,18 +1328,12 @@ impl<'a> Lower<'a> {
                     };
                     let held = self.hold_temp(value, lhs_ty)?;
                     let pad = self.cleanup_pad()?;
-                    let live = self.b.use_var(flag);
-                    let drop_block = self.b.create_block();
-                    let join = self.b.create_block();
-                    self.b.brif(live, drop_block, &[], join, &[]);
-                    self.b.switch_to_block(drop_block);
-                    self.drop_glue(addr, lhs_ty, pad)?;
-                    self.b.jump(join, &[]);
-                    self.b.switch_to_block(join);
+                    self.drop_local(addr, flag, lhs_ty, local, pad)?;
                     self.release_temps(1);
                     self.store(place, held, lhs_ty)?;
                     let one = self.b.iconst(Type::I8, 1);
                     self.b.def_var(flag, one);
+                    self.moves.insert(local, 0);
                     return Ok(V::Zst);
                 }
                 self.store(place, value, lhs_ty)?;
@@ -1339,6 +1364,32 @@ impl<'a> Lower<'a> {
             }
             N::ExprCast => self.cast(expr, ty),
             N::ExprTry => self.lower_try(expr, ty),
+            N::ExprFor => self.lower_for(expr),
+            N::ExprRange => {
+                let children = self.src.children(expr);
+                let Res::Def(def) = self.t.res(expr) else {
+                    return unsupported("range resolution", expr);
+                };
+                let mut values = Vec::new();
+                for child in &children {
+                    let child_ty = self.node_ty(*child);
+                    let value = self.operand(*child)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    values.push((value, child_ty));
+                }
+                if self.world.kind(def) == DefKind::Struct {
+                    let fields: Vec<V> = values.into_iter().map(|(value, _)| value).collect();
+                    if fields.len() != self.world.def_fields[def as usize].len() {
+                        return unsupported("range fields", expr);
+                    }
+                    return self.construct(ty, def, &fields);
+                }
+                let args = self.node_args(expr);
+                let abi = self.abi_for(def, args, expr)?;
+                self.call_args(&abi, &values, ty)
+            }
             N::ExprRef => {
                 let inner = self.src.children(expr)[0];
                 let (place, inner_ty) = self.adjusted_place(inner)?;
@@ -1451,6 +1502,7 @@ impl<'a> Lower<'a> {
             N::ExprIf => self.lower_if(expr, ty),
             N::ExprMatch => self.lower_match(expr, ty),
             N::ExprWhile => {
+                self.mark_loop_maybe(expr);
                 let children = self.src.children(expr);
                 let rest: Vec<u32> = children.iter().copied().filter(|child| self.src.kind(*child) != N::Label).collect();
                 let header = self.b.create_block();
@@ -1475,6 +1527,7 @@ impl<'a> Lower<'a> {
                 Ok(V::Zst)
             }
             N::ExprLoop => {
+                self.mark_loop_maybe(expr);
                 let children = self.src.children(expr);
                 let body = *children.last().expect("loop body");
                 let header = self.b.create_block();
@@ -1966,7 +2019,10 @@ impl<'a> Lower<'a> {
                 self.b.brif(lhs, join, &[lhs], rhs_block, &[]);
             }
             self.b.switch_to_block(rhs_block);
+            let before = self.moves.clone();
             let rhs = self.operand(children[1])?;
+            let after = self.moves.clone();
+            self.moves = self.merge_moves(&[before, after]);
             if !self.dead() {
                 let rhs = self.scalar(rhs, Tys::BOOL)?;
                 self.b.jump(join, &[rhs]);
@@ -2337,6 +2393,110 @@ impl<'a> Lower<'a> {
         self.call_args(&abi, &values, ty)
     }
 
+    fn lower_for(&mut self, expr: u32) -> R<V> {
+        self.mark_loop_maybe(expr);
+        let children = self.src.children(expr);
+        let rest: Vec<u32> = children.iter().copied().filter(|child| self.src.kind(*child) != N::Label).collect();
+        let (pat, iter, body) = (rest[0], rest[1], rest[2]);
+        let iter_ty = self.node_ty(iter);
+        let Some((into_iter_ty, item_ty)) = self.world.for_types(iter_ty) else {
+            return unsupported("for loop iterator types", expr);
+        };
+        let (Some(into_iter), Some(next), Some(option), Some(some)) = (
+            self.world.lang_def("into_iter"),
+            self.world.lang_def("next"),
+            self.world.prelude_def("Option", true),
+            self.world.prelude_def("Some", false),
+        ) else {
+            return unsupported("iterator lang items", expr);
+        };
+        let value = self.operand(iter)?;
+        if self.dead() {
+            return Ok(V::Zst);
+        }
+        let held = self.hold_temp(value, iter_ty)?;
+        let into_args = self.world.tys.tuple(&[iter_ty]);
+        let into_abi = self.abi_for(into_iter, into_args, expr)?;
+        let released: Vec<Value> = match held {
+            V::Mem(addr) => vec![addr],
+            _ => Vec::new(),
+        };
+        self.release_held(&released);
+        let iterator = self.call_args(&into_abi, &[(held, iter_ty)], into_iter_ty)?;
+        if self.dead() {
+            return Ok(V::Zst);
+        }
+        let lay = self.lay(into_iter_ty)?;
+        let addr = self.slot(lay.size.max(1), lay.align)?;
+        self.store(Place::Mem(addr, None), iterator, into_iter_ty)?;
+        self.scopes.push(Vec::new());
+        if self.needs_drop(into_iter_ty)? {
+            let flag = self.b.declare_var(Type::I8);
+            let one = self.b.iconst(Type::I8, 1);
+            self.b.def_var(flag, one);
+            let local = u32::MAX - self.scopes.len() as u32;
+            self.moves.insert(local, 0);
+            self.scopes.last_mut().expect("iterator scope").push(Owned::Local {
+                addr,
+                flag,
+                ty: into_iter_ty,
+                local,
+            });
+        }
+        let header = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.jump(header, &[]);
+        self.b.switch_to_block(header);
+        let result = (|| -> R<()> {
+            let next_args = self.world.tys.tuple(&[into_iter_ty]);
+            let next_abi = self.abi_for(next, next_args, expr)?;
+            let option_ty = self.world.tys.adt(option, &[item_ty]);
+            let ref_ty = self.world.tys.reference(into_iter_ty, true);
+            let found = self.call_args(&next_abi, &[(V::Scalar(addr), ref_ty)], option_ty)?;
+            let place = self.spill(found, option_ty)?;
+            let body_block = self.b.create_block();
+            match self.variant_test(place, option_ty, some)? {
+                Some(test) => self.b.brif(test, body_block, &[], exit, &[]),
+                None => return unsupported("Option layout without a tag", expr),
+            }
+            self.b.switch_to_block(body_block);
+            self.scopes.push(Vec::new());
+            let item_place = self.project_field_any(place, option_ty, some, 0, expr)?;
+            let item = self.read(item_place, item_ty)?;
+            self.bind_irrefutable(pat, item, item_ty)?;
+            self.loops.push(LoopTarget {
+                depth: self.scopes.len() - 1,
+                brk: exit,
+                cont: header,
+                dest: None,
+            });
+            let body_result = self.lower_block(body);
+            self.loops.pop();
+            body_result?;
+            if !self.dead() {
+                self.flush_temps()?;
+                let depth = self.scopes.len() - 1;
+                self.drop_to(depth)?;
+                self.b.jump(header, &[]);
+            }
+            self.scopes.pop();
+            Ok(())
+        })();
+        self.b.switch_to_block(exit);
+        result?;
+        let scope = self.scopes.pop().expect("iterator scope");
+        let list: Vec<Owned> = scope.iter().rev().copied().collect();
+        for (index, owned) in list.iter().enumerate() {
+            let mut remaining: Vec<Owned> = list[index + 1..].to_vec();
+            remaining.extend(self.live_owned(0));
+            let pad = self.pad_for(&remaining)?;
+            if let Owned::Local { addr, ty, .. } = *owned {
+                self.drop_glue(addr, ty, pad)?;
+            }
+        }
+        Ok(V::Zst)
+    }
+
     fn lower_try(&mut self, expr: u32, output: Ty) -> R<V> {
         let inner = self.src.children(expr)[0];
         let operand_ty = self.node_ty(inner);
@@ -2437,7 +2597,12 @@ impl<'a> Lower<'a> {
             return Ok(abi.clone());
         }
         let Some(mono) = self.world.ext_mono(def, args) else {
-            return unsupported("callee instance missing from the previous build and its dependencies", node);
+            let _ = node;
+            return Err(Error::Missing(format!(
+                "callee instance missing from the previous build and its dependencies: {}{}",
+                self.world.path(def),
+                self.world.ty_name(args)
+            )));
         };
         let mono = self.world.mono[mono as usize].clone();
         let func = match self.module.func_by_name(&mono.symbol) {
@@ -2518,6 +2683,8 @@ impl<'a> Lower<'a> {
         let join = self.b.create_block();
         let dest = self.dest(ty)?;
         self.cond(cond, else_block)?;
+        let start = self.moves.clone();
+        let mut reached = Vec::new();
         if !self.dead() {
             let value = self.lower_block(then)?;
             if !self.dead() {
@@ -2527,8 +2694,10 @@ impl<'a> Lower<'a> {
                     self.store(dest, value, ty)?;
                 }
                 self.b.jump(join, &[]);
+                reached.push(self.moves.clone());
             }
         }
+        self.moves = start.clone();
         self.b.switch_to_block(else_block);
         if let Some(els) = els {
             let value = self.operand(els)?;
@@ -2537,10 +2706,13 @@ impl<'a> Lower<'a> {
                     self.store(dest, value, ty)?;
                 }
                 self.b.jump(join, &[]);
+                reached.push(self.moves.clone());
             }
         } else {
             self.b.jump(join, &[]);
+            reached.push(self.moves.clone());
         }
+        self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
         self.b.switch_to_block(join);
         if self.world.tys.kind(ty) == K::Never {
             self.b.unreachable();
@@ -2565,7 +2737,10 @@ impl<'a> Lower<'a> {
         }
         let join = self.b.create_block();
         let dest = self.dest(ty)?;
+        let start = self.moves.clone();
+        let mut reached = Vec::new();
         for arm in &children[1..] {
+            self.moves = start.clone();
             let parts = self.src.children(*arm);
             let next = self.b.create_block();
             self.test_pat(parts[0], place, scrut_ty, next)?;
@@ -2590,10 +2765,12 @@ impl<'a> Lower<'a> {
                         self.store(dest, value, ty)?;
                     }
                     self.b.jump(join, &[]);
+                    reached.push(self.moves.clone());
                 }
             }
             self.b.switch_to_block(next);
         }
+        self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
         self.b.unreachable();
         self.b.switch_to_block(join);
         if self.world.tys.kind(ty) == K::Never {

@@ -544,11 +544,40 @@ impl World {
     }
 
     pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Vec<TraitCandidate> {
+        let found = self.trait_candidates_keyed(ty, name, trait_filter, false);
+        if !found.is_empty() || trait_filter.is_none() {
+            return found;
+        }
+        self.trait_candidates_keyed(ty, name, trait_filter, true)
+    }
+
+    fn blanket_rows(&self, trait_hash: u128) -> Vec<(u16, u32)> {
         let mut out = Vec::new();
-        let Some(key) = self.simple_key(ty) else {
-            return out;
+        for (id, rec) in self.ext.recs.iter().enumerate() {
+            for order in rec.trait_impls(trait_hash) {
+                let row = rec.u32(S::ImplOrder, order);
+                if rec.u128(S::ImplSimple, row as usize) == 0 && rec.def_flags(rec.u32(S::ImplDef, row as usize)) & schema::DEF_FOREIGN == 0
+                {
+                    out.push((id as u16, row));
+                }
+            }
+        }
+        out
+    }
+
+    fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Vec<TraitCandidate> {
+        let mut out = Vec::new();
+        let impls = if blanket {
+            match trait_filter {
+                Some(trait_hash) => self.blanket_rows(trait_hash),
+                None => Vec::new(),
+            }
+        } else {
+            let Some(key) = self.simple_key(ty) else {
+                return out;
+            };
+            self.trait_impl_rows_by_self(key)
         };
-        let impls = self.trait_impl_rows_by_self(key);
         for (rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
             let row = row as usize;
@@ -670,6 +699,92 @@ impl World {
             found = Some(self.tys.subst(target, &binds));
         }
         found.map(|target| (target, true))
+    }
+
+    pub fn impl_assoc_type(&mut self, impl_rec: (u16, u32), name: &str, binds: &[Ty]) -> Option<Ty> {
+        let (rec_id, row) = impl_rec;
+        let rec = self.ext.recs[rec_id as usize];
+        let mut value = None;
+        for assoc in rec.list(rec.u32(S::ImplAssoc, row as usize)).collect::<Vec<_>>() {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_TYPE && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let ty_id = rec.def_type(rec.u32(S::AssocDef, assoc));
+                if ty_id != NONE {
+                    value = self.rec_ty(rec_id, ty_id);
+                }
+            }
+        }
+        let value = value?;
+        Some(self.tys.subst(value, binds))
+    }
+
+    pub fn trait_hash_of(&mut self, path: &str) -> Option<u128> {
+        let def = self.path_def(path)?;
+        self.def_hash.get(&def).copied()
+    }
+
+    pub fn for_types(&mut self, iter_ty: Ty) -> Option<(Ty, Ty)> {
+        let into_iterator = self.trait_hash_of("core::iter::IntoIterator")?;
+        let iterator = *self.ext.lang.get("iterator")?;
+        let into_iter = self.normalize(into_iterator, iter_ty, "IntoIter")?;
+        let item = self.normalize(iterator, into_iter, "Item")?;
+        Some((into_iter, item))
+    }
+
+    pub fn normalize(&mut self, trait_hash: u128, ty: Ty, assoc: &str) -> Option<Ty> {
+        let mut found = None;
+        for blanket in [false, true] {
+            let rows = if blanket {
+                self.blanket_rows(trait_hash)
+            } else {
+                let key = self.simple_key(ty)?;
+                self.trait_impl_rows_by_self(key)
+            };
+            for (rec_id, row) in rows {
+                let rec = self.ext.recs[rec_id as usize];
+                let trait_row = rec.u32(S::ImplTrait, row as usize);
+                if trait_row == NONE || rec.def_hash(trait_row) != trait_hash {
+                    continue;
+                }
+                if rec.u32(S::ImplFlags, row as usize) & schema::IMPL_NEGATIVE != 0 {
+                    continue;
+                }
+                let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize)) else {
+                    continue;
+                };
+                let mut binds = Vec::new();
+                if !self.match_ty(self_ty, ty, &mut binds) {
+                    continue;
+                }
+                let Some(impl_def) = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize))) else {
+                    continue;
+                };
+                let kinds = self.param_kinds(impl_def).unwrap_or_default();
+                binds.resize(kinds.len().max(binds.len()), Ty::NONE);
+                let mut complete = true;
+                for (index, bind) in binds.iter_mut().enumerate() {
+                    if bind.is_none() {
+                        if kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
+                            *bind = Tys::REGION;
+                        } else {
+                            complete = false;
+                        }
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = self.impl_assoc_type((rec_id, row), assoc, &binds);
+                found?;
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
@@ -881,6 +996,13 @@ impl World {
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
         if let Some(found) = self.ext.drop_memo.get(&ty) {
             return Some(*found);
+        }
+        if let Some(id) = self.layout_of.get(&ty)
+            && let Some(flags) = self.layouts[*id as usize].flags
+        {
+            let found = flags & schema::LAYOUT_NEEDS_DROP != 0;
+            self.ext.drop_memo.insert(ty, found);
+            return Some(found);
         }
         self.ext.drop_memo.insert(ty, false);
         let kind = self.tys.kind(ty);

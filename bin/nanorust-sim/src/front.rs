@@ -513,10 +513,18 @@ impl Gen {
                     } else {
                         String::new()
                     };
-                    let _ = write!(
-                        out,
-                        "{pad}let mut {counter}: u32 = 0;\n{pad}{label}while {counter} < {trips} {{\n{pad}    {counter} += 1;\n{exit}{body}{pad}}}\n"
-                    );
+                    if self.rng.chance(500) {
+                        let inclusive = if self.rng.chance(300) { "=" } else { "" };
+                        let _ = write!(
+                            out,
+                            "{pad}{label}for {counter} in 0..{inclusive}{trips}u32 {{\n{pad}    let _ = {counter};\n{exit}{body}{pad}}}\n"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "{pad}let mut {counter}: u32 = 0;\n{pad}{label}while {counter} < {trips} {{\n{pad}    {counter} += 1;\n{exit}{body}{pad}}}\n"
+                        );
+                    }
                 }
                 6 => {
                     let ty = *self.rng.pick(&INTS);
@@ -549,6 +557,10 @@ impl Gen {
                     let index = self.expr(Ty::Usize);
                     let value = self.expr(ty);
                     let _ = writeln!(out, "{pad}{name}[{index} % {len}] = {value};");
+                }
+                7 if self.has_v && self.loop_depth < 2 && self.rng.chance(300) => {
+                    let item = self.fresh();
+                    let _ = writeln!(out, "{pad}for {item} in v {{\n{pad}    out(*{item} as u64);\n{pad}}}");
                 }
                 7 if self.rng.chance(300) => {
                     self.next_guard += 1;
