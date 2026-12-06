@@ -48,6 +48,8 @@ pub enum Canary {
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
     AsmSibScale,
+    X86FrameRealign,
+    X86MagicDivide,
 }
 
 impl Check {
@@ -116,6 +118,8 @@ impl Canary {
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
         Canary::AsmSibScale,
+        Canary::X86FrameRealign,
+        Canary::X86MagicDivide,
     ];
 
     pub fn name(self) -> &'static str {
@@ -153,6 +157,8 @@ impl Canary {
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::AsmSibScale => "asm-sib-scale",
+            Canary::X86FrameRealign => "x86-frame-realign",
+            Canary::X86MagicDivide => "x86-magic-divide",
         }
     }
 
@@ -189,7 +195,9 @@ impl Canary {
             | Canary::AllocatorIgnoresInactive
             | Canary::AllocatorSkipsClobberRestore
             | Canary::X86MirrorKeepsDefs
-            | Canary::X86LayoutFallthrough => Check::Native,
+            | Canary::X86LayoutFallthrough
+            | Canary::X86FrameRealign
+            | Canary::X86MagicDivide => Check::Native,
         }
     }
 

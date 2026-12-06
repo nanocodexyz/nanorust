@@ -313,7 +313,12 @@ impl Lower<'_> {
             return Ok(false);
         }
         let shift = 128 - (magnitude - 1).leading_zeros();
-        let magic = (((1u128 << bits) * ((1u128 << shift) - magnitude)) / magnitude + 1) & ((1u128 << bits) - 1);
+        let rounding = if nanorust_sim_core::armed(nanorust_sim_core::Canary::X86MagicDivide) {
+            0
+        } else {
+            1
+        };
+        let magic = (((1u128 << bits) * ((1u128 << shift) - magnitude)) / magnitude + rounding) & ((1u128 << bits) - 1);
         let high = self.int();
         if width == Width::W64 {
             let factor = self.imm_reg(magic as u64 as i64);

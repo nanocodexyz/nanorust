@@ -373,7 +373,7 @@ impl Emitter<'_> {
                 imm: self.frame.frame_bytes as i32,
             });
         }
-        if self.frame.align_max > STACK_ALIGN_BYTES {
+        if self.frame.align_max > STACK_ALIGN_BYTES && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86FrameRealign) {
             self.put(Inst::AluRI {
                 op: AluOp::And,
                 width: Width::W64,
