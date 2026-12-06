@@ -112,6 +112,7 @@ pub struct Allocator {
     fixed_open: Vec<(u32, u32)>,
     hint_preg: Vec<u8>,
     hint_vreg: Vec<u32>,
+    hint_param: Vec<u32>,
     homes: Vec<Home>,
     regular: Vec<(u32, u32)>,
     tiny: BinaryHeap<Reverse<(u32, u32, u32)>>,
@@ -658,6 +659,7 @@ impl Allocator {
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.hint_preg, vreg_count, PREG_NONE);
         reset(&mut self.hint_vreg, vreg_count, VREG_NONE);
+        reset(&mut self.hint_param, vreg_count, VREG_NONE);
         for inst in &func.insts {
             let Some((dst, src)) = inst.copy_regs() else {
                 continue;
@@ -679,6 +681,9 @@ impl Allocator {
                 for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
                     if self.hint_vreg[param.index()] == VREG_NONE {
                         self.hint_vreg[param.index()] = arg.0;
+                    }
+                    if self.hint_param[arg.index()] == VREG_NONE {
+                        self.hint_param[arg.index()] = param.0;
                     }
                 }
             }
@@ -842,8 +847,8 @@ impl Allocator {
         self.blocked = blocked;
     }
 
-    fn hinted(&self, vreg: u32, class: RegClass) -> [Option<PReg>; 2] {
-        let mut out = [None, None];
+    fn hinted(&self, vreg: u32, class: RegClass) -> [Option<PReg>; 3] {
+        let mut out = [None, None, None];
         let hint = self.hint_preg[vreg as usize];
         if hint != PREG_NONE {
             let preg = PReg::from_index(hint as usize);
@@ -851,12 +856,13 @@ impl Allocator {
                 out[0] = Some(preg);
             }
         }
-        let other = self.hint_vreg[vreg as usize];
-        if other != VREG_NONE
-            && let Home::Reg(preg) = self.homes[other as usize]
-            && preg.class() == class
-        {
-            out[1] = Some(preg);
+        for (slot, other) in [(1, self.hint_param[vreg as usize]), (2, self.hint_vreg[vreg as usize])] {
+            if other != VREG_NONE
+                && let Home::Reg(preg) = self.homes[other as usize]
+                && preg.class() == class
+            {
+                out[slot] = Some(preg);
+            }
         }
         out
     }

@@ -1,6 +1,7 @@
+use crate::inst::Scale;
 use crate::inst::{AluOp, DoubleShiftOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{Lower, Lowered, Vals, int_width, op_width, unsupported};
-use crate::minst::{MInst, gpr_reg};
+use crate::minst::{Amode, MInst, gpr_reg};
 use crate::regs::{Cond, Gpr, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{BinaryOp, CastOp, Inst, InstData, IntCC, OverflowOp, Type, UnaryOp, Value};
@@ -39,11 +40,16 @@ impl Lower<'_> {
         let dst = self.result(inst, 0).one();
         if let Some(alu) = alu_of(op) {
             let commutative = alu != AluOp::Sub;
-            let (left, right) = if commutative && self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_none() {
+            let constant_left = self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_none();
+            let dying_right = self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1;
+            let (left, right) = if commutative && (constant_left || dying_right) {
                 (args[1], args[0])
             } else {
                 (args[0], args[1])
             };
+            if alu == AluOp::Add && self.use_count(left) > 1 {
+                return self.add_three_address(dst, left, right);
+            }
             return self.alu_into(alu, op_width(ty), dst, left, right);
         }
         match op {
@@ -77,9 +83,28 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn add_three_address(&mut self, dst: VReg, left: Value, right: Value) -> Lowered<()> {
+        let base = self.get_one(left)?;
+        let src = match self.imm32_of(right) {
+            Some(imm) => Amode::base(virt(base), imm),
+            None => {
+                let index = self.get_one(right)?;
+                Amode::Base {
+                    base: virt(base),
+                    index: Some((virt(index), Scale::S1)),
+                    disp: 0,
+                }
+            }
+        };
+        self.push(MInst::Lea { dst: virt(dst), src });
+        Ok(())
+    }
+
     fn lower_imul(&mut self, ty: Type, dst: VReg, args: [Value; 2]) -> Lowered<()> {
         let width = op_width(ty);
-        let (left, right) = if self.imm32_of(args[0]).is_some() {
+        let (left, right) = if self.imm32_of(args[0]).is_some()
+            || (self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1)
+        {
             (args[1], args[0])
         } else {
             (args[0], args[1])
