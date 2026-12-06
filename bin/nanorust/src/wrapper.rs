@@ -1524,6 +1524,17 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
+        if crate::fastpath::enabled()
+            && let Some(target) = prepared.roots.get(Root::Target)
+        {
+            let directory = crate::fastpath::export_directory(target);
+            if fs::create_dir_all(&directory).is_ok() {
+                unsafe {
+                    std::env::set_var("NANORUST_EXPORT", &directory);
+                    std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
+                }
+            }
+        }
         if invocation.incremental.is_none()
             && let Some(target) = prepared.roots.get(Root::Target)
         {
@@ -1627,10 +1638,40 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 }
             }
             let tables = syntax_table_path(store, prepared);
-            let edit = match fs::read(&tables) {
-                Ok(previous) if !prepared.syntax.is_empty() => crate::neutral::classify(&previous, &prepared.syntax),
-                _ => None,
-            };
+            let previous_table = fs::read(&tables).ok().filter(|_| !prepared.syntax.is_empty());
+            let edit = previous_table
+                .as_ref()
+                .and_then(|previous| crate::neutral::classify(previous, &prepared.syntax));
+            if crate::fastpath::enabled()
+                && let (Some(crate::neutral::EditClass::Functions(_)), Some(previous), Some(incremental), Some(target)) =
+                    (&edit, &previous_table, &invocation.incremental, prepared.roots.get(Root::Target))
+                && let Some(session) =
+                    crate::fastpath::latest_session(Path::new(&absolute(&prepared.cwd, incremental)), &invocation.crate_name)
+            {
+                let changed = crate::neutral::changed_functions(previous, &prepared.syntax);
+                let root_file = absolute(&prepared.cwd, &invocation.source);
+                let overflow = invocation
+                    .args
+                    .iter()
+                    .any(|arg| arg == "overflow-checks=on" || arg == "debug-assertions=on" || arg.ends_with("overflow-checks=on"));
+                match crate::fastpath::dry_run(&session, &crate::fastpath::export_directory(target), &root_file, &changed, overflow) {
+                    Ok(run) => {
+                        eprintln!(
+                            "nanorust: fastpath dry run: {}: {} bodies ours, {} refused; {} of {} changed functions refused; {} ms",
+                            invocation.crate_name,
+                            run.accepted,
+                            run.refused,
+                            run.changed_refused.len(),
+                            run.changed,
+                            run.millis
+                        );
+                        for line in run.changed_refused.iter().take(crate::fastpath::REASONS_SHOWN_MAX) {
+                            eprintln!("nanorust: fastpath refused {line}");
+                        }
+                    }
+                    Err(error) => eprintln!("nanorust: fastpath dry run: {}: {error}", invocation.crate_name),
+                }
+            }
             let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default();
             let lineage = crate::incremental::begin(
                 store,

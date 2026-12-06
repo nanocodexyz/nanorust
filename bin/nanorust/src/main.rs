@@ -3,6 +3,7 @@ mod config;
 mod direct;
 mod doctor;
 mod driver;
+mod fastpath;
 mod fnstore;
 mod http;
 mod incremental;

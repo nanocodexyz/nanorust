@@ -6,6 +6,9 @@ version = 4
 name = "nanorust"
 version = "0.1.0"
 dependencies = [
+ "nanorust-export",
+ "nanorust-front",
+ "nanorust-ir",
  "nanorust-sim-core",
  "nanorust-syntax",
 ]

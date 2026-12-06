@@ -82,6 +82,27 @@ impl EditClass {
     }
 }
 
+pub fn changed_functions(previous: &[u8], current: &[u8]) -> Vec<String> {
+    let (Ok(old), Ok(new)) = (crate_table::Record::parse(previous), crate_table::Record::parse(current)) else {
+        return Vec::new();
+    };
+    let mut changes = Vec::new();
+    crate_table::diff(&old, &new, &mut changes);
+    let mut names: Vec<String> = changes
+        .iter()
+        .filter(|(_, change)| {
+            matches!(
+                change,
+                nanorust_syntax::identity::Change::Body | nanorust_syntax::identity::Change::Layout
+            )
+        })
+        .filter_map(|(key, _)| last_segment(key).strip_prefix("fn ").map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn classify(previous: &[u8], current: &[u8]) -> Option<EditClass> {
     let old = crate_table::Record::parse(previous).ok()?;
     let new = crate_table::Record::parse(current).ok()?;

@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 nanorust-sim-core = { path = "../../crates/sim-core" }
 nanorust-syntax = { path = "../../crates/syntax" }
+nanorust-front = { path = "../../crates/front" }
+nanorust-export = { path = "../../crates/export" }
+nanorust-ir = { path = "../../crates/ir" }
 
 [lib]
 path = "src/lib.rs"

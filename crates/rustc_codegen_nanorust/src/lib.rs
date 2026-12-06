@@ -136,6 +136,7 @@ impl CodegenBackend for NanorustBackend {
         }
         export::session(tcx);
         export::beside(tcx);
+        front::write_panics(tcx);
         if tcx.sess.lto() != rustc_session::config::Lto::No {
             driver::since_start("front end done");
         }

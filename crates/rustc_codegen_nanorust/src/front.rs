@@ -75,20 +75,7 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     let root_text = root_path.local_path()?.to_str()?.to_string();
     let source = std::fs::read_to_string(&root_text).ok()?;
     let root = nanorust_front::program::parse_file(&root_text, source).ok()?;
-    let mcx = ModuleCx::new(tcx);
-    let mut panics = HashMap::new();
-    for item_name in PANIC_LANG_ITEMS {
-        let Some(item) = rustc_attr_ir::LangItem::from_name(rustc_span::Symbol::intern(item_name)) else {
-            continue;
-        };
-        let Some(def) = tcx.lang_items().get(item) else { continue };
-        let instance = Instance::mono(tcx, def);
-        let symbol = mcx.symbol_name(instance);
-        let Ok(sig) = crate::abi::signature(tcx, mcx.fn_abi(instance)) else {
-            continue;
-        };
-        panics.insert(item_name.to_string(), (symbol, sig));
-    }
+    let panics = panic_symbols(tcx);
     let start = std::time::Instant::now();
     let mut loader = load;
     let overflow_checks = tcx.sess.overflow_checks();
@@ -121,6 +108,48 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
             eprintln!("nanorust-front: refused the crate: {}", error.what());
             None
         }
+    }
+}
+
+fn panic_symbols(tcx: TyCtxt<'_>) -> HashMap<String, (String, Signature)> {
+    let mcx = ModuleCx::new(tcx);
+    let mut panics = HashMap::new();
+    for item_name in PANIC_LANG_ITEMS {
+        let Some(item) = rustc_attr_ir::LangItem::from_name(rustc_span::Symbol::intern(item_name)) else {
+            continue;
+        };
+        let Some(def) = tcx.lang_items().get(item) else { continue };
+        let instance = Instance::mono(tcx, def);
+        let symbol = mcx.symbol_name(instance);
+        let Ok(sig) = crate::abi::signature(tcx, mcx.fn_abi(instance)) else {
+            continue;
+        };
+        panics.insert(item_name.to_string(), (symbol, sig));
+    }
+    panics
+}
+
+pub const PANICS_FILE: &str = "nanorust-panics.txt";
+
+pub fn write_panics(tcx: TyCtxt<'_>) {
+    if !crate::env_flag("NANORUST_FASTPATH") {
+        return;
+    }
+    let Some(session) = tcx.incr_comp_session else { return };
+    let mut entries: Vec<(String, (String, Signature))> = panic_symbols(tcx).into_iter().collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut text = String::new();
+    for (name, (symbol, sig)) in &entries {
+        text.push_str(&format!(
+            "{name}	{symbol}	{}
+",
+            crate::export::sig_text(sig)
+        ));
+    }
+    let path = session.new_session_directory.join(PANICS_FILE);
+    let temporary = path.with_extension("tmp");
+    if std::fs::write(&temporary, text).is_ok() {
+        let _ = std::fs::rename(&temporary, &path);
     }
 }
 
