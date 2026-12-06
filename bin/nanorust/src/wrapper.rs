@@ -396,6 +396,7 @@ fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &s
     } else {
         match policy::classify(attempt.raw, &String::from_utf8_lossy(&attempt.stderr)) {
             Failure::Source => {
+                show_held(&attempt);
                 return Compiled {
                     code: attempt.code,
                     stdout: attempt.stdout,
