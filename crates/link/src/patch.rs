@@ -19,6 +19,7 @@ const EH_HDR_HEADER_BYTES: u64 = 12;
 const EH_HDR_ENTRY_BYTES: u64 = 8;
 const EH_HDR_COUNT_OFFSET: usize = 8;
 const TRAMPOLINE_BYTES: u64 = 5;
+const SCRATCH_BYTES: u64 = 8;
 const OPCODE_JUMP: u8 = 0xe9;
 const UNPLACED: u64 = u64::MAX;
 
@@ -171,6 +172,7 @@ struct Changed<'a> {
     addresses: Vec<u64>,
     kept: Vec<bool>,
     old_functions: Vec<(u32, u64, u32)>,
+    reused: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -179,6 +181,8 @@ struct Patch {
     dynamics: Dynamics,
     fdes: Vec<(u64, u64)>,
     trampolines: Vec<u64>,
+    reused: Vec<(u64, u64)>,
+    scratch: u64,
 }
 
 fn class_of(flags: u64) -> usize {
@@ -406,6 +410,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
             anchored[sym.shndx as usize] = true;
             addresses[sym.shndx as usize] = start;
+            entry.reused.push((start, record.slot as u64 + sym.value));
         }
         let mut reused = anchored.clone();
         let old_placed: FastMap<u64, state::Placed> = (entry.record.placed_first..entry.record.placed_first + entry.record.placed_count)
@@ -424,6 +429,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             if let Some(old) = old {
                 addresses[section] = old.address;
                 reused[section] = true;
+                entry.reused.push((old.address, old.slot));
             } else if header.flags & elf::SHF_TLS != 0 {
                 return Err("a thread-local section is new or grew".to_string());
             } else {
@@ -792,6 +798,11 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         patcher.frames(changed, &definitions, owner, &mut patch)?;
     }
     patcher.trampolines(changed, &mut patch)?;
+    patch.reused = changed.iter().flat_map(|entry| entry.reused.iter().copied()).collect();
+    patch.reused.sort_unstable();
+    if !patch.reused.is_empty() {
+        patch.scratch = patcher.grow(2, SCRATCH_BYTES, SCRATCH_BYTES)?;
+    }
     Ok(patch)
 }
 
@@ -804,6 +815,17 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     patch.fdes.sort_unstable();
     if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
         return Err("no room for new unwind entries".to_string());
+    }
+    if !patch.reused.is_empty() && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsStaleRelocations) {
+        let reused = &patch.reused;
+        for index in 0..header.rela_used as usize {
+            let at = header.rela_dyn as usize + index * elf::RELA_BYTES;
+            let offset = elf::u64_at(out, at);
+            let position = reused.partition_point(|&(start, _)| start <= offset);
+            if position > 0 && offset < reused[position - 1].0 + reused[position - 1].1 {
+                put_u64(out, at, patch.scratch);
+            }
+        }
     }
     for (address, bytes) in &patch.writes {
         let start = *address as usize;
@@ -891,6 +913,7 @@ pub fn try_patch(
                 addresses: Vec::new(),
                 kept: Vec::new(),
                 old_functions: Vec::new(),
+                reused: Vec::new(),
             });
         }
         mark("patch_parse");
