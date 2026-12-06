@@ -1,5 +1,5 @@
 use crate::cfg::Cfg;
-use crate::util::{Repl, iconst_of, incoming_edges, new_value, remove_unreachable, zero};
+use crate::util::{Repl, iconst_of, new_value, remove_unreachable, zero};
 use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
@@ -498,10 +498,12 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
     };
     let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); var_count];
     let mut global = vec![false; var_count];
+    let mut stored = vec![false; var_count];
+    let mut touched: Vec<usize> = Vec::new();
     for block in &cfg.rpo {
-        let mut stored = vec![false; 0];
-        stored.resize(var_count, false);
-        let mut touched: Vec<usize> = Vec::new();
+        for var in touched.drain(..) {
+            stored[var] = false;
+        }
         for inst in &body.blocks[block.index()].insts {
             match body.insts[inst.index()] {
                 InstData::Load { addr, offset, .. } => {
@@ -525,21 +527,21 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
                 _ => {}
             }
         }
-        let _ = touched;
     }
     let frontiers = cfg.frontiers();
     let mut params_at: Vec<Vec<usize>> = vec![Vec::new(); body.blocks.len()];
     let mut placed = vec![u32::MAX; body.blocks.len()];
     let entry = body.entry();
+    let mut work: Vec<Block> = Vec::new();
+    let mut in_work = vec![u32::MAX; body.blocks.len()];
     for var in 0..var_count {
         if !global[var] {
             continue;
         }
-        let mut work: Vec<Block> = def_blocks[var].clone();
-        let mut in_work = vec![false; 0];
-        in_work.resize(body.blocks.len(), false);
+        work.clear();
+        work.extend_from_slice(&def_blocks[var]);
         for block in &work {
-            in_work[block.index()] = true;
+            in_work[block.index()] = var as u32;
         }
         while let Some(block) = work.pop() {
             for frontier in &frontiers[block.index()] {
@@ -548,14 +550,13 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
                 }
                 placed[frontier.index()] = var as u32;
                 params_at[frontier.index()].push(var);
-                if !in_work[frontier.index()] {
-                    in_work[frontier.index()] = true;
+                if in_work[frontier.index()] != var as u32 {
+                    in_work[frontier.index()] = var as u32;
                     work.push(*frontier);
                 }
             }
         }
     }
-    let incoming = incoming_edges(body);
     let mut param_values: Vec<Vec<Value>> = vec![Vec::new(); body.blocks.len()];
     for block in &cfg.rpo {
         for var in &params_at[block.index()] {
@@ -563,7 +564,6 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
             param_values[block.index()].push(value);
         }
     }
-    let _ = incoming;
     let mut repl = Repl::new(body);
     let mut current: Vec<Value> = Vec::with_capacity(var_count);
     {

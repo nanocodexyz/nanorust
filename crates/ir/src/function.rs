@@ -148,11 +148,20 @@ impl Body {
     pub fn make_inst(&mut self, data: InstData, result_types: &[Type]) -> Inst {
         let inst = Inst::new(self.insts.len());
         self.insts.push(data);
-        let mut values = Vec::with_capacity(result_types.len());
+        let start = self.pool.len();
+        assert!(start + result_types.len() < u32::MAX as usize, "value pool overflow");
         for (index, ty) in result_types.iter().enumerate() {
-            values.push(self.make_value(*ty, ValueDef::Result(inst, index as u32)));
+            let value = self.make_value(*ty, ValueDef::Result(inst, index as u32));
+            self.pool.push(value);
         }
-        let list = self.make_list(&values);
+        let list = if result_types.is_empty() {
+            ValueList::EMPTY
+        } else {
+            ValueList {
+                start: start as u32,
+                len: result_types.len() as u32,
+            }
+        };
         self.results.push(list);
         inst
     }

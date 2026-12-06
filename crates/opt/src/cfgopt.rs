@@ -217,10 +217,9 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     let cfg = if repair { Some(Cfg::new(body)) } else { None };
     let incoming_edges = incoming_edges(body);
     let entry = body.entry();
-    let escaping = values_used_elsewhere(body);
     let mut decisions: Vec<Decision> = Vec::new();
     for block in body.layout.clone() {
-        if block == entry || body.blocks[block.index()].catch || (escaping[block.index()] && !repair) {
+        if block == entry || body.blocks[block.index()].catch {
             continue;
         }
         if !candidate(body, block) {
@@ -234,11 +233,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
         let only_terminator = rest.is_empty();
         let data = body.insts[term.index()];
         for edge in &incoming_edges[block.index()] {
-            if edge.invoke
-                || edge.from == block
-                || decisions.len() >= THREAD_COPIES_MAX
-                || (escaping[block.index()] && only_terminator && matches!(data, InstData::Jump { .. }))
-            {
+            if edge.invoke || edge.from == block || decisions.len() >= THREAD_COPIES_MAX {
                 continue;
             }
             let edge_args = body.block_call_args(edge.call).to_vec();
@@ -270,6 +265,16 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
             });
         }
     }
+    if decisions.is_empty() {
+        return false;
+    }
+    let escaping = values_used_elsewhere(body);
+    decisions.retain(|decision| {
+        let block = decision.block;
+        let insts = &body.blocks[block.index()].insts;
+        let jump_only = insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. });
+        !escaping[block.index()] || (repair && !jump_only)
+    });
     if let Some(first) = decisions
         .iter()
         .find(|decision| escaping[decision.block.index()])

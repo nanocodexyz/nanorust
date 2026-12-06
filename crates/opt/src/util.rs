@@ -4,13 +4,15 @@ pub const REPL_CHAIN_MAX: usize = 1 << 20;
 
 pub struct Repl {
     map: Vec<Value>,
+    capacity: usize,
     pub changed: bool,
 }
 
 impl Repl {
     pub fn new(body: &Body) -> Repl {
         Repl {
-            map: (0..body.values.len()).map(Value::new).collect(),
+            map: Vec::new(),
+            capacity: body.values.len(),
             changed: false,
         }
     }
@@ -30,7 +32,8 @@ impl Repl {
         assert!(from != to, "value replaced by itself");
         if from.index() >= self.map.len() {
             let start = self.map.len();
-            self.map.extend((start..=from.index()).map(Value::new));
+            let end = self.capacity.max(from.index() + 1);
+            self.map.extend((start..end).map(Value::new));
         }
         assert!(self.map[from.index()] == from, "value replaced twice");
         self.map[from.index()] = to;
@@ -49,13 +52,32 @@ impl Repl {
             InstData::Invoke { args, .. } | InstData::X86 { args, .. } => self.rewrite_list(body, args.range()),
             _ => {}
         }
-        if data.is_terminator() {
-            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-            crate::cfg::for_each_successor(body, inst, |call| ranges.push(body.block_calls[call.index()].args.range()));
-            for range in ranges {
-                self.rewrite_list(body, range);
+        match data {
+            InstData::Jump { dest } => self.rewrite_call(body, dest),
+            InstData::Brif { then_dest, else_dest, .. } => {
+                self.rewrite_call(body, then_dest);
+                self.rewrite_call(body, else_dest);
             }
+            InstData::Invoke { normal, cleanup, .. } => {
+                self.rewrite_call(body, normal);
+                self.rewrite_call(body, cleanup);
+            }
+            InstData::Switch { table, .. } => {
+                let count = body.jump_tables[table.index()].cases.len();
+                for index in 0..count {
+                    let call = body.jump_tables[table.index()].cases[index].1;
+                    self.rewrite_call(body, call);
+                }
+                let default = body.jump_tables[table.index()].default;
+                self.rewrite_call(body, default);
+            }
+            _ => {}
         }
+    }
+
+    fn rewrite_call(&self, body: &mut Body, call: BlockCall) {
+        let range = body.block_calls[call.index()].args.range();
+        self.rewrite_list(body, range);
     }
 
     fn rewrite_list(&self, body: &mut Body, range: std::ops::Range<usize>) {

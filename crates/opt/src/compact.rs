@@ -7,7 +7,16 @@ pub fn run(body: &mut Body) -> bool {
     let mut values: Vec<Value> = vec![Value(u32::MAX); old.values.len()];
     let mut blocks: Vec<Block> = vec![Block(u32::MAX); old.blocks.len()];
     let mut slots: Vec<StackSlot> = vec![StackSlot(u32::MAX); old.slots.len()];
-    let mut out = Body::default();
+    let mut out = Body {
+        values: Vec::with_capacity(old.values.len()),
+        insts: Vec::with_capacity(old.insts.len()),
+        results: Vec::with_capacity(old.results.len()),
+        blocks: Vec::with_capacity(old.layout.len()),
+        layout: Vec::with_capacity(old.layout.len()),
+        pool: Vec::with_capacity(old.pool.len()),
+        block_calls: Vec::with_capacity(old.block_calls.len()),
+        ..Body::default()
+    };
     for (index, block) in old.layout.iter().enumerate() {
         blocks[block.index()] = Block::new(index);
         out.blocks.push(nanorust_ir::BlockData {
@@ -63,14 +72,16 @@ pub fn run(body: &mut Body) -> bool {
         for inst in &old.blocks[block.index()].insts {
             let mut data = old.insts[inst.index()];
             Body::map_direct_args(&mut data, map);
-            let list = |out: &mut Body, list: ValueList| -> ValueList {
-                let mapped: Vec<Value> = old.list(list).iter().map(|value| map(*value)).collect();
-                out.make_list(&mapped)
-            };
+            let list = |out: &mut Body, list: ValueList| -> ValueList { mapped_list(out, old.list(list), map) };
             let call = |out: &mut Body, call: nanorust_ir::BlockCall| -> nanorust_ir::BlockCall {
                 let data: BlockCallData = old.block_call(call);
-                let args: Vec<Value> = old.list(data.args).iter().map(|value| map(*value)).collect();
-                out.make_block_call(blocks[data.block.index()], &args)
+                let args = mapped_list(out, old.list(data.args), map);
+                let call = nanorust_ir::BlockCall::new(out.block_calls.len());
+                out.block_calls.push(BlockCallData {
+                    block: blocks[data.block.index()],
+                    args,
+                });
+                call
             };
             data = match data {
                 InstData::StackAddr { slot, offset } => InstData::StackAddr {
@@ -136,8 +147,7 @@ pub fn run(body: &mut Body) -> bool {
                 }
                 other => other,
             };
-            let results: Vec<Value> = old.inst_results(*inst).iter().map(|value| map(*value)).collect();
-            let results = out.make_list(&results);
+            let results = mapped_list(&mut out, old.inst_results(*inst), map);
             let new_inst = Inst::new(out.insts.len());
             out.insts.push(data);
             out.results.push(results);
@@ -148,4 +158,17 @@ pub fn run(body: &mut Body) -> bool {
     let changed = out.values.len() != old.values.len() || out.insts.len() != old.insts.len() || out.slots.len() != old.slots.len();
     *body = out;
     changed
+}
+
+fn mapped_list(out: &mut Body, values: &[Value], map: impl Fn(Value) -> Value) -> ValueList {
+    if values.is_empty() {
+        return ValueList::EMPTY;
+    }
+    let start = out.pool.len();
+    assert!(start + values.len() < u32::MAX as usize, "value pool overflow");
+    out.pool.extend(values.iter().map(|value| map(*value)));
+    ValueList {
+        start: start as u32,
+        len: values.len() as u32,
+    }
 }
