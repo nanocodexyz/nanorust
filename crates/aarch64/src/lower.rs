@@ -147,6 +147,7 @@ pub struct Lower<'a> {
     pub inst_index: usize,
     pub has_calls: bool,
     pub vector: bool,
+    pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
     forward: Vec<Block>,
     reachable: Vec<bool>,
 }
@@ -194,6 +195,7 @@ impl<'a> Lower<'a> {
             inst_index: 0,
             has_calls: false,
             vector,
+            recent_compare: None,
             forward: (0..body.blocks.len()).map(Block::new).collect(),
             reachable: vec![false; body.blocks.len()],
         };
@@ -702,6 +704,7 @@ impl<'a> Lower<'a> {
         }
         let insts = self.body.blocks[block.index()].insts.clone();
         self.block_insts = insts.clone();
+        self.recent_compare = None;
         for (index, inst) in insts.iter().enumerate() {
             self.next_inst = insts.get(index + 1).copied();
             self.inst_index = index;

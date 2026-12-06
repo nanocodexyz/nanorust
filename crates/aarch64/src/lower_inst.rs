@@ -441,10 +441,21 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn note_compare(&mut self, inst: IrInst, test: Cond) {
+        let value = self.body.resolve(self.body.inst_results(inst)[0]);
+        self.recent_compare = Some((value, test, self.inst_index));
+    }
+
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.body.resolve(cond);
         if let Some(flag) = self.flag_conds.remove(&resolved) {
             return Ok(Some(flag));
+        }
+        if let Some((value, test, index)) = self.recent_compare
+            && value == resolved
+            && index + 1 == self.inst_index
+        {
+            return Ok(Some(test));
         }
         if self.use_count(cond) != 1 {
             return Ok(None);
@@ -536,6 +547,7 @@ impl Lower<'_> {
                 let test = self.compare(cond, args[0], args[1])?;
                 let dst = self.result(inst, 0).one();
                 self.cset(dst, test);
+                self.note_compare(inst, test);
                 Ok(())
             }
             InstData::Fcmp { cond, args } => {
@@ -545,7 +557,10 @@ impl Lower<'_> {
                 self.fcompare(args[0], args[1])?;
                 let dst = self.result(inst, 0).one();
                 match float_cond(cond) {
-                    FloatTest::One(test) => self.cset(dst, test),
+                    FloatTest::One(test) => {
+                        self.cset(dst, test);
+                        self.note_compare(inst, test);
+                    }
                     FloatTest::Either(first, second) => {
                         let a = self.int();
                         let b = self.int();
