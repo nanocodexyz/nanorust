@@ -127,7 +127,7 @@ fn build_args(args: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Path, timeout: Duration) -> Side {
+fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, gate: Option<&str>, target: &Path, timeout: Duration) -> Side {
     let mut side = Side {
         llvm,
         outcome: None,
@@ -153,6 +153,9 @@ fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Pa
             }
         };
         prepared.command.env("CARGO_TARGET_DIR", &directory).env("NANORUST_QUIET", "1");
+        if let Some(gate) = gate {
+            prepared.command.env("NANORUST_OPT_GATE", gate);
+        }
         let clock = Instant::now();
         let built = run_captured(prepared.command, timeout);
         side.build_seconds = clock.elapsed().as_secs_f64();
@@ -186,6 +189,9 @@ fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Pa
         }
     };
     prepared.command.env("CARGO_TARGET_DIR", &directory).env("NANORUST_QUIET", "1");
+    if let Some(gate) = gate {
+        prepared.command.env("NANORUST_OPT_GATE", gate);
+    }
     let clock = Instant::now();
     match run_captured(prepared.command, timeout) {
         Ok(outcome) => side.outcome = Some(outcome),
@@ -216,7 +222,7 @@ fn bisect(rest: &[String], kind: compare::Kind, reference: &Outcome, suspects: &
         *steps += 1;
         let mut llvm_crates: Vec<String> = all.iter().filter(|name| !only.contains(name)).cloned().collect();
         llvm_crates.extend(user.iter().cloned());
-        let trial = side(rest, false, Some(&llvm_crates), target, timeout);
+        let trial = side(rest, false, Some(&llvm_crates), None, target, timeout);
         let outcome = trial.outcome.as_ref()?;
         let differences = compare::compare(kind, reference, outcome);
         println!(
@@ -266,9 +272,141 @@ fn bisect(rest: &[String], kind: compare::Kind, reference: &Outcome, suspects: &
             "nanorust verify: bisect: {} alone on nanorust disagrees with LLVM ({steps} trials)",
             candidates[0]
         );
+        let mut llvm_crates: Vec<String> = all.iter().filter(|name| **name != candidates[0]).cloned().collect();
+        llvm_crates.extend(user.iter().cloned());
+        return bisect_functions(rest, kind, reference, &candidates[0], &llvm_crates, target, timeout);
     } else {
         println!("nanorust verify: bisect: narrowed to {} in {steps} trials", candidates.join(","));
     }
+    1
+}
+
+fn gate_differs(
+    rest: &[String],
+    kind: compare::Kind,
+    reference: &Outcome,
+    llvm_crates: &[String],
+    gate: &str,
+    target: &Path,
+    timeout: Duration,
+) -> Option<bool> {
+    let trial = side(rest, false, Some(llvm_crates), Some(gate), target, timeout);
+    let outcome = trial.outcome.as_ref()?;
+    let differences = compare::compare(kind, reference, outcome);
+    println!(
+        "nanorust verify: bisect gate {gate}: {}",
+        if differences.is_empty() {
+            "agree".to_string()
+        } else {
+            format!("DISAGREE ({})", differences[0])
+        }
+    );
+    Some(!differences.is_empty())
+}
+
+fn bisect_functions(
+    rest: &[String],
+    kind: compare::Kind,
+    reference: &Outcome,
+    crate_name: &str,
+    llvm_crates: &[String],
+    target: &Path,
+    timeout: Duration,
+) -> i32 {
+    let report = std::env::current_dir().unwrap_or_default().join(target).join("gate-report");
+    let _ = fs::remove_dir_all(&report);
+    let report_text = report.display().to_string();
+    let differs = |gate: String| {
+        gate_differs(
+            rest,
+            kind,
+            reference,
+            llvm_crates,
+            &format!("{gate},report={report_text}"),
+            target,
+            timeout,
+        )
+    };
+    if differs("below=0".to_string()) != Some(true) {
+        println!("nanorust verify: bisect: {crate_name} does not disagree under the optimizer gate; stopping at the crate");
+        return 1;
+    }
+    let mut functions: Vec<(u64, String)> = fs::read_to_string(report.join(format!("{crate_name}.names")))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (hash, name) = line.split_once(' ')?;
+            Some((u64::from_str_radix(hash, 16).ok()?, name.to_string()))
+        })
+        .collect();
+    functions.sort();
+    functions.dedup();
+    if functions.is_empty() {
+        println!("nanorust verify: bisect: the plugin reported no functions for {crate_name}");
+        return 1;
+    }
+    if differs(format!("below={}", u64::MAX)) != Some(false) {
+        println!("nanorust verify: bisect: {crate_name} disagrees with every function unoptimized; not an optimizer difference");
+        return 1;
+    }
+    let below = |index: usize| functions.get(index).map_or(u64::MAX, |(hash, _)| *hash);
+    let (mut low, mut high) = (0usize, functions.len());
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        match differs(format!("below={}", below(middle))) {
+            Some(true) => low = middle,
+            Some(false) => high = middle,
+            None => {
+                println!("nanorust verify: bisect stopped: a trial build failed");
+                return 2;
+            }
+        }
+    }
+    let culprit = functions[low].1.clone();
+    println!("nanorust verify: bisect: optimizing {culprit} alone makes {crate_name} disagree");
+    let _ = differs(format!("only={culprit}"));
+    let total = fs::read_dir(&report)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".steps"))
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+                .map(|text| text.lines().filter(|line| !line.is_empty()).count())
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    let (mut good, mut bad) = (0usize, total);
+    while bad - good > 1 {
+        let middle = good + (bad - good) / 2;
+        match differs(format!("only={culprit},steps={middle}")) {
+            Some(true) => bad = middle,
+            Some(false) => good = middle,
+            None => {
+                println!("nanorust verify: bisect stopped: a trial build failed");
+                return 2;
+            }
+        }
+    }
+    let _ = differs(format!("only={culprit},steps={bad}"));
+    let pass = fs::read_dir(&report)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".steps"))
+                .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+                .find_map(|text| {
+                    text.lines()
+                        .filter(|line| !line.is_empty())
+                        .nth(bad.saturating_sub(1))
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| "?".to_string());
+    println!(
+        "nanorust verify: bisect: pass application {bad} of {total} in {culprit} ({pass}) is the first that makes {crate_name} disagree"
+    );
     1
 }
 
@@ -301,8 +439,8 @@ pub fn run(args: &[String]) -> i32 {
     };
     let kind = compare::kind_of(subcommand);
     let target = PathBuf::from("target").join("nanorust-verify");
-    let llvm = side(rest, true, None, &target, timeout);
-    let nanorust = side(rest, false, None, &target, timeout);
+    let llvm = side(rest, true, None, None, &target, timeout);
+    let nanorust = side(rest, false, None, None, &target, timeout);
     for side in [&llvm, &nanorust] {
         let name = if side.llvm { "llvm" } else { "nanorust" };
         if let Some(error) = &side.build_failed {

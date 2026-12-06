@@ -31,6 +31,7 @@ mod export_check;
 mod export_check_mir;
 mod export_mir;
 mod fncache;
+mod gate;
 mod intrinsics;
 mod lower;
 mod lto;

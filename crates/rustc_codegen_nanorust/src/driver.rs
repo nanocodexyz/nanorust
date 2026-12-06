@@ -120,6 +120,9 @@ fn new_module(
         rustc_session::config::OptLevel::No => OptLevel::None,
         _ => OptLevel::Speed,
     };
+    if crate::gate::active() {
+        crate::gate::report_names(tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).as_str(), &module);
+    }
     NanoModule {
         module,
         target,
@@ -377,7 +380,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 OptLevel::None => BOUND_NS_PER_INST_GENERATE,
                 _ => BOUND_NS_PER_INST_GENERATE + BOUND_NS_PER_INST_OPTIMIZE,
             };
-            let compiled = match crate::fncache::open() {
+            let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
                 Some((store, salt)) => {
                     crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
                 }
@@ -385,6 +388,9 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             };
             if let Ok(bytes) = &compiled {
                 component("codegen", start, insts * per_inst + object_bound_ns(bytes));
+            }
+            if crate::gate::active() {
+                crate::gate::report_steps(&name);
             }
             compiled
         };

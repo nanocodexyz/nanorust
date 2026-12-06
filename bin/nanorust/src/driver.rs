@@ -267,6 +267,7 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool, ir_libraries: bool) -
         "NANORUST_RUSTC_FLAGS",
         "NANORUST_ATTEMPT_SECONDS",
         "NANORUST_HOST_UNITS",
+        "NANORUST_OPT_GATE",
     ] {
         hasher.field(name, std::env::var(name).unwrap_or_default().as_bytes());
     }

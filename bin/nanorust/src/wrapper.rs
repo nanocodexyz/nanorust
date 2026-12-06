@@ -94,9 +94,10 @@ fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
         let attempt = attempt_limit().as_secs();
         stdout.extend_from_slice(
             format!(
-                "nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\nnanorust-ir-libraries: {}\n",
+                "nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\nnanorust-ir-libraries: {}\nnanorust-opt-gate: {}\n",
                 llvm_crates.join(","),
-                std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
+                std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0"),
+                std::env::var("NANORUST_OPT_GATE").unwrap_or_default()
             )
                 .as_bytes(),
         );
@@ -741,7 +742,10 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         Choice::Nanorust => {
             let path = plan.backend.expect("nanorust choice has a backend");
             let digest = store.file_digest(path).map_err(|error| format!("backend: {error}"))?;
-            format!("nanorust {digest} {}", plan.frontend.join(" "))
+            match std::env::var("NANORUST_OPT_GATE") {
+                Ok(gate) if !gate.is_empty() => format!("nanorust {digest} {} gate {gate}", plan.frontend.join(" ")),
+                _ => format!("nanorust {digest} {}", plan.frontend.join(" ")),
+            }
         }
         Choice::Llvm(_) if plan.strip_lto => "llvm without lto".to_string(),
         Choice::Llvm(_) => "llvm".to_string(),

@@ -131,7 +131,71 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
     }
 }
 
+pub struct Gate {
+    pub below: u64,
+    pub only: Option<String>,
+    pub steps: u64,
+}
+
+static GATE: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+static GATED_STEPS: std::sync::Mutex<Vec<Pass>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    static GATE_STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(GATE_OPEN) };
+}
+
+const GATE_OPEN: u8 = 0;
+const GATE_SHUT: u8 = 1;
+const GATE_COUNTED: u8 = 2;
+
+pub fn set_gate(gate: Gate) {
+    let _ = GATE.set(gate);
+}
+
+pub fn gated_steps() -> Vec<Pass> {
+    GATED_STEPS.lock().map(|steps| steps.clone()).unwrap_or_default()
+}
+
+pub fn name_hash(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn enter(name: &str) {
+    let Some(gate) = GATE.get() else { return };
+    let state = if gate.only.as_deref() == Some(name) {
+        GATE_COUNTED
+    } else if name_hash(name) < gate.below {
+        GATE_SHUT
+    } else {
+        GATE_OPEN
+    };
+    GATE_STATE.with(|cell| cell.set(state));
+}
+
+fn gate_allows(pass: Pass) -> bool {
+    let Some(gate) = GATE.get() else { return true };
+    match GATE_STATE.with(std::cell::Cell::get) {
+        GATE_SHUT => false,
+        GATE_COUNTED => {
+            let mut steps = GATED_STEPS.lock().expect("gate lock");
+            if steps.len() as u64 >= gate.steps {
+                return false;
+            }
+            steps.push(pass);
+            true
+        }
+        _ => true,
+    }
+}
+
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
+    if !gate_allows(pass) {
+        return false;
+    }
     observer.before(pass);
     let changed = run_function_pass(module, body, pass, noalias);
     observer.after(pass, changed);
@@ -212,6 +276,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     resolve_all(module);
     inline::run_parallel(module, threads, &|module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
+        enter(&module.func(func).name);
         early(module, body, &mut Quiet, &noalias);
     });
     inline::strip_dead_locals(module);
@@ -237,6 +302,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             };
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
+                            enter(&shared.func(func).name);
                             late(shared, body, &mut Quiet, &noalias);
                         }
                     }
@@ -253,6 +319,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
     inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
+        enter(&module.func(func).name);
         early(module, body, observer, &noalias);
     });
     inline::strip_dead_locals(module);
@@ -261,6 +328,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             continue;
         };
         let noalias = noalias_params(module, FuncId::new(index));
+        enter(&module.funcs[index].name);
         late(module, &mut body, observer, &noalias);
         module.funcs[index].body = Some(body);
     }
