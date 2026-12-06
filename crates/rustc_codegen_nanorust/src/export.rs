@@ -1,5 +1,4 @@
 use crate::abi;
-use crate::module::ModuleCx;
 use nanorust_export::schema::{self, NONE, TAG_CONST, TAG_PRED, TAG_REGION, TAG_TY, tagged};
 use nanorust_export::{Builder, S};
 use rustc_abi::{BackendRepr, FieldIdx, FieldsShape, Float, Integer, Primitive, Scalar, TagEncoding, Variants};
@@ -147,6 +146,7 @@ pub struct Cx<'tcx> {
     pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
     pub allocs: HashMap<rustc_middle::mir::interpret::AllocId, u32>,
     layout_flags: u8,
+    layout_infos: HashMap<Ty<'tcx>, Option<LayoutInfo<'tcx>>>,
     side: crate::export_check::Side<'tcx>,
 }
 
@@ -163,6 +163,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
         mir_consts: HashMap::new(),
         allocs: HashMap::new(),
         layout_flags: 0,
+        layout_infos: HashMap::new(),
         side: crate::export_check::Side {
             tys: Vec::new(),
             instances: Vec::new(),
@@ -1082,47 +1083,47 @@ impl<'tcx> Cx<'tcx> {
         self.b.scalar(prim_code(value), union, start, end)
     }
 
+    fn prefetch_layouts(&mut self, roots: Vec<Ty<'tcx>>) {
+        let tcx = self.tcx;
+        let mut queued: HashSet<Ty<'tcx>> = HashSet::new();
+        let mut frontier: Vec<Ty<'tcx>> = roots
+            .into_iter()
+            .filter(|ty| !self.layout_infos.contains_key(ty) && queued.insert(*ty))
+            .collect();
+        while !frontier.is_empty() {
+            let infos: Vec<(Ty<'tcx>, Option<LayoutInfo<'tcx>>)> =
+                rustc_data_structures::sync::par_map(std::mem::take(&mut frontier), |ty| (ty, layout_info(tcx, ty)));
+            for (ty, info) in infos {
+                if let Some(info) = &info {
+                    for &child in &info.children {
+                        if !self.layout_infos.contains_key(&child) && queued.insert(child) {
+                            frontier.push(child);
+                        }
+                    }
+                }
+                self.layout_infos.insert(ty, info);
+            }
+        }
+    }
+
     fn layout(&mut self, ty: Ty<'tcx>) -> u32 {
         if let Some(&id) = self.layouts.get(&ty) {
             return id;
         }
-        let tcx = self.tcx;
-        let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
-        let Ok(layout) = cx.layout_of(ty) else {
-            self.layouts.insert(ty, NONE);
-            return NONE;
+        let info = match self.layout_infos.get(&ty) {
+            Some(info) => info.clone(),
+            None => layout_info(self.tcx, ty),
         };
         self.layouts.insert(ty, NONE);
-        for at in 0..layout.fields.count() {
-            let field = layout.field(&cx, at);
-            self.layout(field.ty);
-        }
-        if let Variants::Multiple { variants, .. } = &layout.variants {
-            for index in variants.indices() {
-                let variant = layout.for_variant(&cx, index);
-                for at in 0..variant.fields.count() {
-                    let field = variant.field(&cx, at);
-                    self.layout(field.ty);
-                }
-            }
+        let Some(info) = info else {
+            return NONE;
+        };
+        for &child in &info.children {
+            self.layout(child);
         }
         let ty_id = self.ty(ty);
-        let typing_env = TypingEnv::fully_monomorphized();
-        let mut flags = 0u8;
-        if ty.needs_drop(tcx, typing_env) {
-            flags |= schema::LAYOUT_NEEDS_DROP;
-        }
-        if tcx.type_is_copy_modulo_regions(typing_env, ty) {
-            flags |= schema::LAYOUT_COPY;
-        }
-        if ty.is_freeze(tcx, typing_env) {
-            flags |= schema::LAYOUT_FREEZE;
-        }
-        if ty.is_unpin(tcx, typing_env) {
-            flags |= schema::LAYOUT_UNPIN;
-        }
-        self.layout_flags = flags;
-        let id = self.layout_data(ty_id, layout.layout.0.0);
+        self.layout_flags = info.flags;
+        let id = self.layout_data(ty_id, info.layout.layout.0.0);
         self.layouts.insert(ty, id);
         id
     }
@@ -1316,60 +1317,41 @@ impl<'tcx> Cx<'tcx> {
     fn emit_monos(&mut self, mono_items: Vec<MonoItem<'tcx>>, locals: bool) {
         let tcx = self.tcx;
         let typing_env = TypingEnv::fully_monomorphized();
-        let mcx = ModuleCx::new(tcx);
-        let mut items: Vec<(String, MonoItem<'tcx>)> = Vec::new();
         let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
         let start = Instant::now();
-        let mut locals_time = std::time::Duration::ZERO;
-        let mut abi_time = std::time::Duration::ZERO;
-        let mut layout_time = std::time::Duration::ZERO;
-        for item in mono_items {
-            let symbol = match item {
-                MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
-                MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
-                MonoItem::GlobalAsm(_) => continue,
-            };
-            items.push((symbol, item));
+        let mono_items: Vec<MonoItem<'tcx>> = mono_items
+            .into_iter()
+            .filter(|item| !matches!(item, MonoItem::GlobalAsm(_)))
+            .collect();
+        let mut items: Vec<Prepared<'tcx>> = rustc_data_structures::sync::par_map(mono_items, |item| prepare(tcx, item, locals));
+        items.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        let mut roots: Vec<Ty<'tcx>> = Vec::new();
+        for prepared in &items {
+            roots.extend(prepared.locals.iter().copied());
+            if let Some(fn_abi) = prepared.fn_abi {
+                roots.extend(std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()).map(|arg| arg.layout.ty));
+            }
         }
-        items.sort_by(|a, b| a.0.cmp(&b.0));
-        let symbols_time = start.elapsed();
+        self.prefetch_layouts(roots);
+        let prepared_time = start.elapsed();
         let count = items.len();
-        for (symbol, item) in items {
-            let symbol = self.b.str(&symbol);
-            match item {
+        for prepared in items {
+            let symbol = self.b.str(&prepared.symbol);
+            match prepared.item {
                 MonoItem::Fn(instance) => {
-                    if locals && instance.def_id().is_local() {
-                        let local_start = Instant::now();
-                        let mir = tcx.instance_mir(instance.def);
-                        let mut tys = Vec::with_capacity(mir.local_decls.len());
-                        for local in mir.local_decls.iter() {
-                            tys.push(instance.instantiate_mir_and_normalize_erasing_regions(
-                                tcx,
-                                typing_env,
-                                ty::EarlyBinder::bind(tcx, local.ty),
-                            ));
-                        }
-                        let layout_start = Instant::now();
-                        locals_time += layout_start - local_start;
-                        for ty in tys {
-                            self.layout(ty);
-                        }
-                        layout_time += layout_start.elapsed();
+                    for ty in prepared.locals {
+                        self.layout(ty);
                     }
-                    let abi_start = Instant::now();
+                    let Some(fn_abi) = prepared.fn_abi else {
+                        continue;
+                    };
                     let def = self.def(instance.def_id());
                     let list = self.args(instance.args);
                     let kind = match instance.def {
                         ty::InstanceKind::Item(_) => schema::MONO_ITEM,
                         _ => schema::MONO_SHIM,
                     };
-                    let fn_abi = mcx.fn_abi(instance);
-                    let sig_text = match abi::signature(tcx, fn_abi) {
-                        Ok(sig) => sig_text(&sig),
-                        Err(_) => String::new(),
-                    };
-                    let sig = self.b.str(&sig_text);
-                    abi_time += abi_start.elapsed();
+                    let sig = self.b.str(&prepared.sig);
                     let mut args = Vec::with_capacity(fn_abi.args.len() + 1);
                     for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
                         let layout = self.layout(arg.layout.ty);
@@ -1433,14 +1415,13 @@ impl<'tcx> Cx<'tcx> {
         }
         if timing {
             eprintln!(
-                "nanorust-export: timing monos={count} symbols={:.1}ms locals={:.1}ms layouts={:.1}ms abi={:.1}ms total={:.1}ms",
-                symbols_time.as_secs_f64() * 1000.0,
-                locals_time.as_secs_f64() * 1000.0,
-                layout_time.as_secs_f64() * 1000.0,
-                abi_time.as_secs_f64() * 1000.0,
-                start.elapsed().as_secs_f64() * 1000.0
+                "nanorust-export: timing monos={count} prepared={:.1}ms total={:.1}ms parallel={}",
+                prepared_time.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0,
+                rustc_data_structures::sync::is_dyn_thread_safe()
             );
         }
+        let _ = typing_env;
     }
 }
 
@@ -1476,6 +1457,87 @@ fn ir_type_code(ty: nanorust_ir::Type) -> u8 {
         .position(|candidate| *candidate == ty)
         .map(|at| at as u8)
         .unwrap_or(u8::MAX)
+}
+
+#[derive(Clone)]
+pub struct LayoutInfo<'tcx> {
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    flags: u8,
+    children: Vec<Ty<'tcx>>,
+}
+
+fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LayoutInfo<'tcx>> {
+    let typing_env = TypingEnv::fully_monomorphized();
+    let cx = LayoutCx::new(tcx, typing_env);
+    let layout = cx.layout_of(ty).ok()?;
+    let mut children = Vec::with_capacity(layout.fields.count());
+    for at in 0..layout.fields.count() {
+        children.push(layout.field(&cx, at).ty);
+    }
+    if let Variants::Multiple { variants, .. } = &layout.variants {
+        for index in variants.indices() {
+            let variant = layout.for_variant(&cx, index);
+            for at in 0..variant.fields.count() {
+                children.push(variant.field(&cx, at).ty);
+            }
+        }
+    }
+    let mut flags = 0u8;
+    if ty.needs_drop(tcx, typing_env) {
+        flags |= schema::LAYOUT_NEEDS_DROP;
+    }
+    if tcx.type_is_copy_modulo_regions(typing_env, ty) {
+        flags |= schema::LAYOUT_COPY;
+    }
+    if ty.is_freeze(tcx, typing_env) {
+        flags |= schema::LAYOUT_FREEZE;
+    }
+    if ty.is_unpin(tcx, typing_env) {
+        flags |= schema::LAYOUT_UNPIN;
+    }
+    Some(LayoutInfo { layout, flags, children })
+}
+
+pub struct Prepared<'tcx> {
+    symbol: String,
+    item: MonoItem<'tcx>,
+    fn_abi: Option<&'tcx rustc_target::callconv::FnAbi<'tcx, Ty<'tcx>>>,
+    sig: String,
+    locals: Vec<Ty<'tcx>>,
+}
+
+fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepared<'tcx> {
+    use rustc_middle::ty::layout::FnAbiOf;
+    let typing_env = TypingEnv::fully_monomorphized();
+    match item {
+        MonoItem::Fn(instance) => {
+            let symbol = tcx.symbol_name(instance).name.to_string();
+            let fn_abi = crate::module::LayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
+            let sig = abi::signature(tcx, fn_abi).map(|sig| sig_text(&sig)).unwrap_or_default();
+            let mut tys = Vec::new();
+            if locals && instance.def_id().is_local() {
+                let mir = tcx.instance_mir(instance.def);
+                for local in mir.local_decls.iter() {
+                    tys.push(instance.instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, ty::EarlyBinder::bind(tcx, local.ty)));
+                }
+            }
+            Prepared {
+                symbol,
+                item,
+                fn_abi: Some(fn_abi),
+                sig,
+                locals: tys,
+            }
+        }
+        MonoItem::Static(def) => Prepared {
+            symbol: tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
+            item,
+            fn_abi: None,
+            sig: String::new(),
+            locals: Vec::new(),
+        },
+        MonoItem::GlobalAsm(_) => unreachable!("global asm is filtered out"),
+    }
 }
 
 pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
