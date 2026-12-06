@@ -664,50 +664,57 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut live_funcs = vec![false; funcs.len()];
     let mut live_datas = vec![false; datas.len()];
     let mut work: Vec<SymbolRef> = Vec::new();
+    let mut visit = |target: SymbolRef, work: &mut Vec<SymbolRef>| {
+        let live = match target {
+            SymbolRef::Func(func) => &mut live_funcs[func.index()],
+            SymbolRef::Data(data) => &mut live_datas[data.index()],
+        };
+        if !*live {
+            *live = true;
+            work.push(target);
+        }
+    };
     for (index, function) in funcs.iter().enumerate() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            work.push(SymbolRef::Func(FuncId::new(index)));
+            visit(SymbolRef::Func(FuncId::new(index)), &mut work);
         }
     }
     for (index, item) in datas.iter().enumerate() {
         if (item.linkage != Linkage::Local && item.linkage != Linkage::Import) || item.data().section.is_some() {
-            work.push(SymbolRef::Data(DataId::new(index)));
+            visit(SymbolRef::Data(DataId::new(index)), &mut work);
         }
     }
     for name in &roots {
         if let Some(target) = names.get(name) {
-            work.push(target);
+            visit(target, &mut work);
         }
     }
     while let Some(item) = work.pop() {
         match item {
-            SymbolRef::Func(func) => {
-                if live_funcs[func.index()] {
-                    continue;
-                }
-                live_funcs[func.index()] = true;
-                match funcs[func.index()].src {
-                    Src::Image(source) => work.extend_from_slice(image.refs_of(source as usize)),
-                    Src::Own(source) => {
-                        let body = own.funcs[source as usize].body.as_ref().expect("own source has a body");
-                        body_refs(body, |target| work.push(own_to_m(target)));
+            SymbolRef::Func(func) => match funcs[func.index()].src {
+                Src::Image(source) => {
+                    for target in image.refs_of(source as usize) {
+                        visit(*target, &mut work);
                     }
-                    Src::None => {}
                 }
-            }
+                Src::Own(source) => {
+                    let body = own.funcs[source as usize].body.as_ref().expect("own source has a body");
+                    body_refs(body, |target| visit(own_to_m(target), &mut work));
+                }
+                Src::None => {}
+            },
             SymbolRef::Data(data) => {
-                if live_datas[data.index()] {
-                    continue;
-                }
-                live_datas[data.index()] = true;
                 if let Some(DataInit::Bytes { relocs, .. }) = &datas[data.index()].data().init
                     && !armed(Canary::LtoFastSkipsDataRefs)
                 {
-                    work.extend(relocs.iter().map(|reloc| reloc.target));
+                    for reloc in relocs {
+                        visit(reloc.target, &mut work);
+                    }
                 }
             }
         }
     }
+    drop(visit);
     let mut func_of_m = vec![DEAD; funcs.len()];
     let mut data_of_m = vec![DEAD; datas.len()];
     let mut shell = Module::new();

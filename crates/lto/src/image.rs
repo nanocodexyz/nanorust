@@ -5,7 +5,52 @@ use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRe
 use std::collections::{BTreeMap, HashMap};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 3;
+pub const IMAGE_VERSION: u32 = 4;
+pub const EMPTY_SLOT: u32 = u32::MAX;
+const DATA_TAG: u32 = 1 << 31;
+
+fn table_size(symbols: usize) -> usize {
+    (symbols * 2).max(2).next_power_of_two()
+}
+
+fn name_hash(name: &str) -> u64 {
+    nanorust_fncache::digest(name.as_bytes()).0[0]
+}
+
+fn encode_symbol(target: SymbolRef) -> u32 {
+    match target {
+        SymbolRef::Func(func) => func.0,
+        SymbolRef::Data(data) => data.0 | DATA_TAG,
+    }
+}
+
+fn decode_symbol(slot: u32) -> SymbolRef {
+    if slot & DATA_TAG != 0 {
+        SymbolRef::Data(nanorust_ir::DataId(slot & !DATA_TAG))
+    } else {
+        SymbolRef::Func(FuncId(slot))
+    }
+}
+
+fn lookup_in<'a>(names: &[u32], name: &str, name_of: impl Fn(SymbolRef) -> &'a str) -> Option<SymbolRef> {
+    if names.is_empty() {
+        return None;
+    }
+    let mask = names.len() - 1;
+    let mut slot = name_hash(name) as usize & mask;
+    for _ in 0..names.len() {
+        let entry = names[slot];
+        if entry == EMPTY_SLOT {
+            return None;
+        }
+        let target = decode_symbol(entry);
+        if name_of(target) == name {
+            return Some(target);
+        }
+        slot = (slot + 1) & mask;
+    }
+    None
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShellFunc {
@@ -34,7 +79,7 @@ pub struct Image {
     pub precompiled: BTreeMap<String, Precompiled>,
     pub func_kept: Vec<bool>,
     pub data_kept: Vec<bool>,
-    pub names: Vec<SymbolRef>,
+    pub names: Vec<u32>,
 }
 
 impl Image {
@@ -46,10 +91,7 @@ impl Image {
     }
 
     pub fn lookup(&self, name: &str) -> Option<SymbolRef> {
-        self.names
-            .binary_search_by(|candidate| self.name_of(*candidate).cmp(name))
-            .ok()
-            .map(|at| self.names[at])
+        lookup_in(&self.names, name, |target| self.name_of(target))
     }
 
     pub fn refs_of(&self, func: usize) -> &[SymbolRef] {
@@ -98,15 +140,19 @@ pub fn summarize(
     }
     let func_kept = funcs.iter().map(|function| always_kept(&function.name)).collect();
     let data_kept = module.datas.iter().map(|data| always_kept(&data.name)).collect();
-    let mut names: Vec<SymbolRef> = (0..funcs.len())
-        .map(|index| SymbolRef::Func(FuncId::new(index)))
-        .chain((0..module.datas.len()).map(|index| SymbolRef::Data(nanorust_ir::DataId::new(index))))
-        .collect();
-    let name_of = |target: &SymbolRef| match target {
-        SymbolRef::Func(func) => funcs[func.index()].name.as_str(),
-        SymbolRef::Data(data) => module.datas[data.index()].name.as_str(),
-    };
-    names.sort_by(|a, b| name_of(a).cmp(name_of(b)));
+    let symbols = funcs.len() + module.datas.len();
+    let mut names: Vec<u32> = vec![EMPTY_SLOT; table_size(symbols)];
+    let mask = names.len() - 1;
+    let all = (0..funcs.len())
+        .map(|index| (SymbolRef::Func(FuncId::new(index)), funcs[index].name.as_str()))
+        .chain((0..module.datas.len()).map(|index| (SymbolRef::Data(nanorust_ir::DataId::new(index)), module.datas[index].name.as_str())));
+    for (target, name) in all {
+        let mut slot = name_hash(name) as usize & mask;
+        while names[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        names[slot] = encode_symbol(target);
+    }
     Image {
         target: context.target,
         opt: context.opt,
@@ -173,8 +219,8 @@ pub fn encode_image(image: &Image, chunk_items: usize) -> Vec<u8> {
         out.u8(u8::from(*kept));
     }
     out.u32(image.names.len() as u32);
-    for target in &image.names {
-        out.symbol(*target);
+    for slot in &image.names {
+        out.u32(*slot);
     }
     out.bytes
 }
@@ -356,51 +402,19 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
         data_kept.push(reader.flag()?);
     }
     let count = reader.count(4)?;
-    if count != funcs.len() + datas.len() {
-        return Err("LTO image name index has the wrong length".to_string());
+    if count != table_size(funcs.len() + datas.len()) {
+        return Err("LTO image name table has the wrong size".to_string());
     }
     let mut names = Vec::with_capacity(count);
     for _ in 0..count {
-        let target = reader.symbol()?;
-        if !in_range(&target) {
-            return Err("LTO image name index out of range".to_string());
+        let slot = reader.u32()?;
+        if slot != EMPTY_SLOT && !in_range(&decode_symbol(slot)) {
+            return Err("LTO image name table out of range".to_string());
         }
-        names.push(target);
+        names.push(slot);
     }
     if reader.at != bytes.len() {
         return Err("trailing bytes after LTO image".to_string());
-    }
-    let name_of = |target: &SymbolRef| match target {
-        SymbolRef::Func(func) => funcs[func.index()].name.as_str(),
-        SymbolRef::Data(data) => datas[data.index()].name.as_str(),
-    };
-    let sorted = |range: std::ops::Range<usize>| names[range].windows(2).all(|pair| name_of(&pair[0]) < name_of(&pair[1]));
-    let spans: Vec<std::ops::Range<usize>> = (0..names.len().saturating_sub(1))
-        .step_by(CHUNK_ITEMS)
-        .map(|start| start..(start + CHUNK_ITEMS + 1).min(names.len()))
-        .collect();
-    let all_sorted = if threads <= 1 {
-        spans.iter().all(|span| sorted(span.clone()))
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            for _ in 0..threads.min(spans.len().max(1)) {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(span) = spans.get(index) else { break };
-                        if !sorted(span.clone()) {
-                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                });
-            }
-        });
-        !failed.load(std::sync::atomic::Ordering::Relaxed)
-    };
-    if !all_sorted {
-        return Err("LTO image name index is not strictly sorted".to_string());
     }
     Ok(Image {
         target,
