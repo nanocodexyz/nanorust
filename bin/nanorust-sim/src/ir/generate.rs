@@ -126,11 +126,10 @@ pub fn generate(seed: u64) -> Generated {
             function.slots.push(slot);
         }
         for slot in function.slots.clone() {
-            let zero = builder.iconst(Type::I64, 0);
-            for offset in (0..SLOT_BYTES).step_by(8) {
-                let addr = builder.stack_addr(slot, 0);
-                builder.store(MemFlags::aligned(8), zero, addr, i32::try_from(offset).expect("small"));
-            }
+            let addr = builder.stack_addr(slot, 0);
+            let zero = builder.iconst(Type::I8, 0);
+            let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+            builder.memset(addr, zero, length);
         }
         function.region(&mut builder, 0);
         let mut observed = function.pool.clone();

@@ -176,7 +176,13 @@ impl Reducer<'_> {
                 }
                 let trimmed = line.trim_start();
                 let Some((name, rest)) = trimmed.split_once(" = ") else { continue };
-                if name.contains(',') || rest.starts_with("iconst") || rest.starts_with("fconst") || rest.starts_with("slot") {
+                if name.contains(',')
+                    || rest.starts_with("iconst")
+                    || rest.starts_with("fconst")
+                    || rest.starts_with("slot")
+                    || rest.ends_with("_addr")
+                    || rest.contains("_addr ")
+                {
                     continue;
                 }
                 let Some(number) = name.strip_prefix('v').and_then(|digits| digits.parse::<usize>().ok()) else {
@@ -328,6 +334,74 @@ impl Reducer<'_> {
         self.accept(current, candidate)
     }
 
+    fn params(&mut self, current: &mut String) -> bool {
+        let mut progress = false;
+        let mut cursor = 0;
+        loop {
+            let lines: Vec<String> = current.lines().map(str::to_string).collect();
+            let Some(header) = (cursor..lines.len())
+                .find(|index| lines[*index].starts_with("block") && lines[*index].contains('(') && !lines[*index].starts_with("block0"))
+            else {
+                return progress;
+            };
+            let line = &lines[header];
+            let block = line[..line.find('(').expect("params")].to_string();
+            let inner = &line[line.find('(').expect("params") + 1..line.rfind(')').unwrap_or(line.len())];
+            let params: Vec<&str> = inner.split(", ").filter(|param| !param.is_empty()).collect();
+            let start_of_function = (0..header).rev().find(|index| lines[*index].starts_with("func ")).unwrap_or(0);
+            let end_of_function = (header..lines.len()).find(|index| lines[*index] == "}").unwrap_or(lines.len());
+            let mut removed = false;
+            for position in (0..params.len()).rev() {
+                let Some((name, ty)) = params[position].split_once(": ") else {
+                    continue;
+                };
+                let constant = if ty.starts_with('f') {
+                    format!("    {name} = fconst.{ty} 0x0")
+                } else {
+                    format!("    {name} = iconst.{ty} 0")
+                };
+                let mut changed: Vec<String> = Vec::with_capacity(lines.len() + 1);
+                for (index, text) in lines.iter().enumerate() {
+                    if index == header {
+                        let kept: Vec<&str> = params
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| *index != position)
+                            .map(|(_, param)| *param)
+                            .collect();
+                        changed.push(if kept.is_empty() {
+                            format!("{block}:")
+                        } else {
+                            format!("{block}({}):", kept.join(", "))
+                        });
+                        changed.push(constant.clone());
+                    } else if index > start_of_function && index < end_of_function && is_instruction(text) {
+                        changed.push(without_argument(text, &block, position));
+                    } else {
+                        changed.push(text.clone());
+                    }
+                }
+                let candidate: String = changed
+                    .iter()
+                    .map(|text| {
+                        format!(
+                            "{text}
+"
+                        )
+                    })
+                    .collect();
+                if self.accept(current, candidate) {
+                    progress = true;
+                    removed = true;
+                    break;
+                }
+            }
+            if !removed {
+                cursor = header + 1;
+            }
+        }
+    }
+
     fn blocks(&mut self, current: &mut String) -> bool {
         let mut progress = false;
         let mut position = 0;
@@ -354,6 +428,33 @@ impl Reducer<'_> {
             }
         }
     }
+}
+
+fn without_argument(line: &str, block: &str, position: usize) -> String {
+    let needle = format!("{block}(");
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(found) = rest.find(&needle) {
+        let boundary = found == 0 || !rest.as_bytes()[found - 1].is_ascii_alphanumeric();
+        let start = found + needle.len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        if !boundary {
+            continue;
+        }
+        let Some(end) = rest.find(')') else { break };
+        let arguments: Vec<&str> = rest[..end].split(", ").collect();
+        let kept: Vec<&str> = arguments
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != position)
+            .map(|(_, argument)| *argument)
+            .collect();
+        out.push_str(&kept.join(", "));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out.replace(&format!("{block}()"), block)
 }
 
 fn reachable_blocks(body: &nanorust_ir::Body) -> Vec<bool> {
@@ -408,6 +509,7 @@ pub fn reduce_nir(text: &str, work: &Path, budget: usize) -> (String, usize) {
         progress |= reducer.functions(&mut current);
         progress |= reducer.terminators(&mut current);
         progress |= reducer.unreachable(&mut current);
+        progress |= reducer.params(&mut current);
         progress |= reducer.blocks(&mut current);
         progress |= reducer.deletions(&mut current);
         progress |= reducer.constants(&mut current);
