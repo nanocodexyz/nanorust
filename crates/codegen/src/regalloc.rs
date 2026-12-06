@@ -108,6 +108,7 @@ pub struct Allocator {
     tiny: BinaryHeap<Reverse<(u32, u32, u32)>>,
     union: Vec<Vec<(u32, u32, u32)>>,
     union_touched: PRegSet,
+    union_end: Vec<u32>,
     fixed_touched: PRegSet,
     clobber_touched: PRegSet,
     now: u32,
@@ -131,7 +132,7 @@ pub struct Allocator {
     live_in_blocks: Vec<u32>,
     slot_ends: Vec<(RegClass, u32)>,
     edge_pending: Vec<Move>,
-    loop_depth: Vec<u32>,
+    loop_weight: Vec<u64>,
     weight: Vec<u64>,
     edge_out: Vec<Move>,
 }
@@ -448,17 +449,14 @@ impl Allocator {
             for &block in &live_in_blocks[live_in_starts[vreg] as usize..live_in_starts[vreg + 1] as usize] {
                 self.live_in_stamp[block as usize] = stamp;
                 self.range_blocks.push(block);
-                let preds_first = self.preds_start[block as usize] as usize;
-                let preds_last = self.preds_start[block as usize + 1] as usize;
-                for pred_index in preds_first..preds_last {
-                    let pred = self.preds[pred_index];
-                    if !(back_edges_dropped && pred >= block) {
-                        self.range_blocks.push(pred);
-                    }
-                }
             }
+            let mut previous = u32::MAX;
             for index in occurrence_first..occurrence_last {
-                self.range_blocks.push(self.occurrence_list[index].0);
+                let block = self.occurrence_list[index].0;
+                if block != previous && self.live_in_stamp[block as usize] != stamp {
+                    self.range_blocks.push(block);
+                }
+                previous = block;
             }
             self.range_blocks.sort_unstable();
             self.range_blocks.dedup();
@@ -634,7 +632,7 @@ impl Allocator {
 
     fn build_weights<I: MachInst>(&mut self, func: &MachFunction<I>) {
         let block_count = func.blocks.len();
-        reset(&mut self.loop_depth, block_count + 1, 0);
+        reset(&mut self.loop_weight, block_count + 1, 1);
         let mut delta = std::mem::take(&mut self.delta);
         reset(&mut delta, block_count + 1, 0);
         for block in 0..block_count as u32 {
@@ -648,7 +646,7 @@ impl Allocator {
         let mut depth = 0i64;
         for block in 0..block_count {
             depth += delta[block];
-            self.loop_depth[block] = depth.clamp(0, i64::from(LOOP_DEPTH_WEIGHTED_MAX)) as u32;
+            self.loop_weight[block] = LOOP_USE_WEIGHT.pow(depth.clamp(0, i64::from(LOOP_DEPTH_WEIGHTED_MAX)) as u32);
         }
         self.delta = delta;
         let vreg_count = func.vreg_classes.len();
@@ -663,8 +661,7 @@ impl Allocator {
             let mut uses = 0u64;
             for index in first..last {
                 let inst = self.operand_inst[self.refs[index] as usize];
-                let depth = self.loop_depth[self.inst_block[inst as usize] as usize];
-                uses += LOOP_USE_WEIGHT.pow(depth);
+                uses += self.loop_weight[self.inst_block[inst as usize] as usize];
             }
             let length: u64 = self.ranges[self.vreg_ranges(vreg as u32)]
                 .iter()
@@ -712,6 +709,9 @@ impl Allocator {
 
     fn fixed_conflict(&self, preg: PReg) -> bool {
         let fixed = &self.fixed[preg.index()];
+        if fixed.last().is_none_or(|last| last.1 < self.current[0].0) {
+            return false;
+        }
         self.current.iter().any(|&(from, to)| {
             let at = fixed.partition_point(|range| range.1 < from);
             at < fixed.len() && fixed[at].0 <= to
@@ -720,6 +720,9 @@ impl Allocator {
 
     fn clobber_conflict(&self, preg: PReg) -> bool {
         let points = &self.clobber_points[preg.index()];
+        if points.last().is_none_or(|last| last.0 < self.current[0].0) {
+            return false;
+        }
         self.current.iter().any(|&(from, to)| {
             let at = points.partition_point(|point| point.0 < from);
             at < points.len() && points[at].0 <= to
@@ -727,6 +730,9 @@ impl Allocator {
     }
 
     fn union_conflict(&self, preg: PReg) -> bool {
+        if self.union_end[preg.index()] < self.current[0].0 {
+            return false;
+        }
         let list = &self.union[preg.index()];
         let future = !nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresInactive);
         self.current.iter().any(|&(from, to)| {
@@ -744,6 +750,8 @@ impl Allocator {
             } else {
                 self.ranges[index]
             };
+            let end = &mut self.union_end[preg.index()];
+            *end = (*end).max(to);
             if list.last().is_none_or(|last| last.0 < from) {
                 list.push((from, to, owner));
             } else {
@@ -782,8 +790,7 @@ impl Allocator {
                 if position == from || position == to {
                     return None;
                 }
-                let depth = self.loop_depth[self.inst_block[inst as usize] as usize];
-                cost = cost.saturating_add(2 * LOOP_USE_WEIGHT.pow(depth));
+                cost = cost.saturating_add(2 * self.loop_weight[self.inst_block[inst as usize] as usize]);
                 at += 1;
             }
         }
@@ -851,6 +858,7 @@ impl Allocator {
         for preg in self.union_touched.iter() {
             self.union[preg.index()].clear();
         }
+        reset(&mut self.union_end, PREG_COUNT, 0);
         self.union_touched = PRegSet::EMPTY;
         self.now = 0;
         self.call_saves.clear();
