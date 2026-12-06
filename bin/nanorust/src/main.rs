@@ -42,6 +42,10 @@ environment:
   NANORUST_HOST_OPT=0    leave crates that build scripts and proc macros link unoptimized
   NANORUST_HOST_UNITS=llvm
                          compile build scripts and proc macros with LLVM
+  NANORUST_INCREMENTAL_STORE=0
+                         neither seed rustc's incremental state from the store nor snapshot it
+  NANORUST_STORE_MAX_SIZE
+                         size the background store gc keeps the store under (default 20G)
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {
@@ -98,6 +102,7 @@ fn run(args: &[String]) -> i32 {
         }
         Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
         Some("__push") => mirror::run_push(&args[1..]),
+        Some("__incremental-snapshot") => incremental::run_snapshot(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),

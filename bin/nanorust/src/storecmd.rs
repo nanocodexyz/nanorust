@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::store::{Store, StoreError};
 use nanorust::key::{self, Manifest};
+use nanorust::retain;
 use nanorust::sha256::Digest;
 use std::collections::BTreeMap;
 use std::fs;
@@ -295,50 +296,75 @@ fn old(metadata: &fs::Metadata, age: Duration) -> bool {
         .is_some_and(|elapsed| elapsed >= age)
 }
 
-fn gc(store: &Store, limit: u64) -> i32 {
-    let blobs: BTreeMap<Digest, (PathBuf, fs::Metadata)> = files_two_deep(&store.layout.blobs())
+pub fn gc(store: &Store, limit: u64) -> i32 {
+    let now = SystemTime::now();
+    let age = |metadata: &fs::Metadata| {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .unwrap_or(Duration::ZERO)
+    };
+    let files: BTreeMap<Digest, (PathBuf, fs::Metadata)> = files_two_deep(&store.layout.blobs())
         .into_iter()
         .filter_map(|(path, metadata)| Some((digest_of(&path)?, (path, metadata))))
         .collect();
-    let mut actions: Vec<(SystemTime, Digest, PathBuf, Vec<Digest>)> = Vec::new();
+    let blobs: BTreeMap<Digest, retain::Blob> = files
+        .iter()
+        .map(|(digest, (_, metadata))| {
+            (
+                *digest,
+                retain::Blob {
+                    bytes: metadata.len(),
+                    age: age(metadata),
+                },
+            )
+        })
+        .collect();
+    let mut entries: Vec<retain::Entry> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     for (path, metadata) in files_two_deep(&store.layout.actions()) {
         let Some(key) = digest_of(&path) else { continue };
         let referenced = fs::read(&path).ok().and_then(|bytes| key::action_blobs(&bytes)).unwrap_or_default();
-        actions.push((metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH), key, path, referenced));
+        entries.push(retain::Entry {
+            kind: retain::Kind::Action,
+            key,
+            age: age(&metadata),
+            blobs: referenced,
+        });
+        paths.push(path);
     }
-    actions.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
-    let mut references: BTreeMap<Digest, u64> = BTreeMap::new();
-    for (_, _, _, referenced) in &actions {
-        for digest in referenced {
-            *references.entry(*digest).or_default() += 1;
-        }
+    for (path, metadata) in files_two_deep(&crate::incremental::records_dir(store)) {
+        let Some(key) = digest_of(&path) else { continue };
+        let referenced = crate::incremental::read_record(&path)
+            .map(|record| crate::incremental::blobs_of(&record))
+            .unwrap_or_default();
+        entries.push(retain::Entry {
+            kind: retain::Kind::Incremental,
+            key,
+            age: age(&metadata),
+            blobs: referenced,
+        });
+        paths.push(path);
     }
-    let mut live_bytes: u64 = references
-        .keys()
-        .filter_map(|digest| blobs.get(digest))
-        .map(|(_, metadata)| metadata.len())
-        .sum();
-    let mut removed_actions = 0u64;
-    for (_, _, path, referenced) in &actions {
-        if live_bytes <= limit {
-            break;
-        }
-        if fs::remove_file(path).is_err() {
-            continue;
-        }
-        removed_actions += 1;
-        for digest in referenced {
-            let count = references.get_mut(digest).expect("counted reference");
-            *count -= 1;
-            if *count == 0 {
-                live_bytes -= blobs.get(digest).map_or(0, |(_, metadata)| metadata.len());
-            }
-        }
+    let plan = retain::entries_to_remove(&entries, &blobs, limit);
+    let mut removed = vec![false; entries.len()];
+    for index in plan.expired.iter().chain(&plan.evicted) {
+        removed[*index] = fs::remove_file(&paths[*index]).is_ok();
     }
+    let gone = |kind: retain::Kind| {
+        (0..entries.len())
+            .filter(|index| removed[*index] && entries[*index].kind == kind)
+            .count()
+    };
+    let (removed_actions, removed_records) = (gone(retain::Kind::Action), gone(retain::Kind::Incremental));
+    let expired_records = plan.expired.iter().filter(|index| removed[**index]).count();
+    let live_bytes = plan.live_bytes;
     let mut removed_blobs = 0u64;
     let mut freed = 0u64;
-    for (digest, (path, metadata)) in &blobs {
-        if references.get(digest).copied().unwrap_or(0) == 0 && old(metadata, GC_GRACE) && fs::remove_file(path).is_ok() {
+    for digest in retain::blobs_to_remove(&entries, &removed, &blobs) {
+        let (path, metadata) = &files[&digest];
+        if fs::remove_file(path).is_ok() {
             removed_blobs += 1;
             freed += metadata.len();
         }
@@ -371,7 +397,7 @@ fn gc(store: &Store, limit: u64) -> i32 {
         }
     }
     say!(
-        "removed {removed_actions} actions, {removed_blobs} blobs ({}), {removed_manifests} manifests, {removed_stats} stat records; {} referenced, limit {}",
+        "removed {removed_actions} actions, {removed_records} incremental records ({expired_records} unused for 3 days), {removed_blobs} blobs ({}), {removed_manifests} manifests, {removed_stats} stat records; {} referenced, limit {}",
         human_bytes(freed),
         human_bytes(live_bytes),
         human_bytes(limit)

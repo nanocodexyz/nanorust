@@ -1095,7 +1095,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 && compiled.code == 0
                 && compiled.backend == Backend::Nanorust
             {
-                crate::incremental::finish(store, lineage, elapsed);
+                crate::incremental::finish(lineage, elapsed);
             }
             let fallback = compiled
                 .fallback

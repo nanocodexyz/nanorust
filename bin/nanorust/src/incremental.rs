@@ -4,12 +4,17 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 pub const SCHEMA: &str = "nanorust-incremental-v1";
 pub const SNAPSHOT_MILLIS_MIN: u128 = 1000;
 pub const SESSION_FILES_MAX: usize = 65536;
 pub const RECORD_BYTES_MAX: u64 = 16 * 1024 * 1024;
+pub const SEED_THREADS_MAX: usize = 8;
+pub const STAGING_HINT: &str = "nanorust-snapshot";
+pub const STAGING_AGE_MAX: Duration = Duration::from_secs(3600);
+pub const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub const GC_LOCK_AGE_MAX: Duration = Duration::from_secs(3600);
 
 pub fn ws_remap(ws: &str, cwd: &str, remapped: &str) -> String {
     if Path::new(ws) == Path::new(cwd) {
@@ -20,7 +25,7 @@ pub fn ws_remap(ws: &str, cwd: &str, remapped: &str) -> String {
 }
 
 pub fn enabled() -> bool {
-    std::env::var("NANORUST_INCREMENTAL_STORE").is_ok_and(|value| value == "1")
+    std::env::var("NANORUST_INCREMENTAL_STORE").map_or(true, |value| value != "0")
 }
 
 pub struct Lineage {
@@ -36,11 +41,19 @@ struct Session {
     name: String,
 }
 
-struct Record {
+pub struct Record {
     crate_directory: String,
     session: String,
     lock: String,
     files: Vec<(String, Digest, u64)>,
+}
+
+struct Pinned {
+    staging: PathBuf,
+    crate_directory: String,
+    session: String,
+    lock: String,
+    files: usize,
 }
 
 pub struct Identity<'a> {
@@ -74,7 +87,7 @@ pub fn begin(
         args,
     };
     let lineage = lineage(&identity, crate_name, incremental, cwd);
-    let clock = std::time::Instant::now();
+    let clock = Instant::now();
     match seed(store, &lineage) {
         Ok(true) => eprintln!(
             "nanorust: {crate_name}: incremental state seeded from the store in {}ms",
@@ -86,19 +99,31 @@ pub fn begin(
     Some(lineage)
 }
 
-pub fn finish(store: &Store, lineage: &Lineage, elapsed_millis: u128) {
+pub fn finish(lineage: &Lineage, elapsed_millis: u128) {
     if elapsed_millis < SNAPSHOT_MILLIS_MIN {
         return;
     }
-    let clock = std::time::Instant::now();
-    match snapshot(store, lineage) {
-        Ok(files) if files > 0 && std::env::var_os("NANORUST_DEBUG").is_some() => eprintln!(
-            "nanorust: debug: incremental snapshot of {} ({files} files) in {}ms",
+    let clock = Instant::now();
+    let pinned = match pin(lineage) {
+        Ok(Some(pinned)) => pinned,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("nanorust: incremental snapshot skipped: {error}");
+            return;
+        }
+    };
+    if !spawn_snapshot(&lineage.key, &pinned) {
+        let _ = fs::remove_dir_all(&pinned.staging);
+        eprintln!("nanorust: incremental snapshot skipped: cannot start the snapshot process");
+        return;
+    }
+    if std::env::var_os("NANORUST_DEBUG").is_some() {
+        eprintln!(
+            "nanorust: debug: incremental snapshot of {} ({} files) pinned in {}ms",
             lineage.prefix.trim_end_matches('-'),
+            pinned.files,
             clock.elapsed().as_millis()
-        ),
-        Ok(_) => {}
-        Err(error) => eprintln!("nanorust: incremental snapshot skipped: {error}"),
+        );
     }
 }
 
@@ -131,9 +156,13 @@ pub fn lineage(identity: &Identity<'_>, crate_name: &str, incremental: &str, cwd
     }
 }
 
+pub fn records_dir(store: &Store) -> PathBuf {
+    store.layout.root.join("incremental")
+}
+
 fn record_path(store: &Store, key: &Digest) -> PathBuf {
     let hex = key.hex();
-    store.layout.root.join("incremental").join(&hex[..2]).join(hex)
+    records_dir(store).join(&hex[..2]).join(hex)
 }
 
 fn finalized(name: &str) -> bool {
@@ -221,6 +250,48 @@ fn decode(text: &str) -> Option<Record> {
     })
 }
 
+pub fn read_record(path: &Path) -> Option<Record> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > RECORD_BYTES_MAX {
+        return None;
+    }
+    decode(&fs::read_to_string(path).ok()?)
+}
+
+pub fn blobs_of(record: &Record) -> Vec<Digest> {
+    record.files.iter().map(|(_, digest, _)| *digest).collect()
+}
+
+fn copy_parallel(jobs: &[(PathBuf, PathBuf, u64)]) -> Result<(), StoreError> {
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by(|left, right| jobs[*right].2.cmp(&jobs[*left].2).then(left.cmp(right)));
+    let threads = jobs.len().clamp(1, SEED_THREADS_MAX);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|worker| {
+                let mine: Vec<usize> = order.iter().copied().skip(worker).step_by(threads).collect();
+                scope.spawn(move || -> Result<(), StoreError> {
+                    for index in mine {
+                        let (source, destination, bytes) = &jobs[index];
+                        fs::copy(source, destination).map_err(io_at(destination))?;
+                        fs::set_permissions(destination, fs::Permissions::from_mode(0o644)).map_err(io_at(destination))?;
+                        let length = fs::metadata(destination).map_err(io_at(destination))?.len();
+                        if length != *bytes {
+                            return Err(StoreError::Corrupt(source.clone(), format!("{length} bytes, record says {bytes}")));
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().expect("seed copy worker does not panic"))
+            .collect::<Result<Vec<()>, StoreError>>()
+            .map(drop)
+    })
+}
+
 pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
     let path = record_path(store, &lineage.key);
     let text = match fs::metadata(&path) {
@@ -244,16 +315,12 @@ pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
     let session = staging.join(&record.session);
     let result = (|| -> Result<(), StoreError> {
         fs::create_dir_all(&session).map_err(io_at(&session))?;
-        for (name, digest, bytes) in &record.files {
-            let destination = session.join(name);
-            let blob = store.layout.blob(digest);
-            fs::copy(&blob, &destination).map_err(io_at(&destination))?;
-            fs::set_permissions(&destination, fs::Permissions::from_mode(0o644)).map_err(io_at(&destination))?;
-            let length = fs::metadata(&destination).map_err(io_at(&destination))?.len();
-            if length != *bytes {
-                return Err(StoreError::Corrupt(blob, format!("{length} bytes, record says {bytes}")));
-            }
-        }
+        let jobs: Vec<(PathBuf, PathBuf, u64)> = record
+            .files
+            .iter()
+            .map(|(name, digest, bytes)| (store.layout.blob(digest), session.join(name), *bytes))
+            .collect();
+        copy_parallel(&jobs)?;
         let lock = staging.join(&record.lock);
         fs::write(&lock, b"").map_err(io_at(&lock))?;
         fs::rename(&staging, &crate_directory).map_err(io_at(&crate_directory))
@@ -261,21 +328,144 @@ pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
+    if result.is_ok()
+        && let Ok(file) = fs::File::open(&path)
+    {
+        let _ = file.set_modified(SystemTime::now());
+    }
     result.map(|()| true)
 }
 
-pub fn snapshot(store: &Store, lineage: &Lineage) -> Result<usize, StoreError> {
+fn staging_name(name: &str) -> bool {
+    name.starts_with(&format!(".{STAGING_HINT}.")) && name.ends_with(".tmp") && plain_name(name)
+}
+
+fn older_than(path: &Path, age: Duration) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|elapsed| elapsed >= age)
+}
+
+fn sweep_staging(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if staging_name(&name) && older_than(&entry.path(), STAGING_AGE_MAX) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn pin(lineage: &Lineage) -> Result<Option<Pinned>, StoreError> {
     let after = sessions(&lineage.directory, &lineage.prefix);
     let changed: Vec<&Session> = after.iter().filter(|session| !lineage.before.contains(session)).collect();
     let [session] = changed.as_slice() else {
-        return Ok(0);
+        return Ok(None);
     };
     let Some(lock) = lock_name(&session.name) else {
-        return Ok(0);
+        return Ok(None);
     };
+    sweep_staging(&lineage.directory);
     let directory = lineage.directory.join(&session.crate_directory).join(&session.name);
+    let staging = lineage.directory.join(temporary_name(STAGING_HINT));
+    fs::create_dir(&staging).map_err(io_at(&staging))?;
+    let linked = (|| -> Result<usize, StoreError> {
+        let mut files = 0usize;
+        for entry in fs::read_dir(&directory).map_err(io_at(&directory))?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !plain_name(&name) || !entry.path().is_file() || files >= SESSION_FILES_MAX {
+                return Ok(0);
+            }
+            let destination = staging.join(&name);
+            if fs::hard_link(entry.path(), &destination).is_err() {
+                fs::copy(entry.path(), &destination).map_err(io_at(&destination))?;
+            }
+            files += 1;
+        }
+        Ok(files)
+    })();
+    match linked {
+        Ok(files) if files > 0 => Ok(Some(Pinned {
+            staging,
+            crate_directory: session.crate_directory.clone(),
+            session: session.name.clone(),
+            lock,
+            files,
+        })),
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&staging);
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging);
+            Err(error)
+        }
+    }
+}
+
+fn spawn_snapshot(key: &Digest, pinned: &Pinned) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(staging) = pinned.staging.to_str() else { return false };
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(exe)
+        .args([
+            "__incremental-snapshot",
+            &key.hex(),
+            staging,
+            &pinned.crate_directory,
+            &pinned.session,
+            &pinned.lock,
+        ])
+        .env_remove("NANORUST_WRAPPER")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .is_ok()
+}
+
+pub fn run_snapshot(args: &[String]) -> i32 {
+    let [key, staging, crate_directory, session, lock] = args else {
+        return 2;
+    };
+    let staging = PathBuf::from(staging);
+    let staged = staging.file_name().and_then(|name| name.to_str()).is_some_and(staging_name);
+    let Some(key) = Digest::from_hex(key).filter(|_| staged) else {
+        return 2;
+    };
+    if !plain_name(crate_directory) || !finalized(session) || !plain_name(session) || !plain_name(lock) {
+        let _ = fs::remove_dir_all(&staging);
+        return 2;
+    }
+    let config = crate::config::Config::from_env();
+    let store = config.store.as_deref().map(Store::open);
+    let code = match &store {
+        Some(Ok(store)) => match store_session(store, &key, &staging, crate_directory, session, lock) {
+            Ok(_) => 0,
+            Err(_) => 1,
+        },
+        _ => 1,
+    };
+    let _ = fs::remove_dir_all(&staging);
+    if let Some(Ok(store)) = &store {
+        collect_garbage(store);
+    }
+    code
+}
+
+fn store_session(
+    store: &Store,
+    key: &Digest,
+    directory: &Path,
+    crate_directory: &str,
+    session: &str,
+    lock: &str,
+) -> Result<usize, StoreError> {
     let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(&directory).map_err(io_at(&directory))?.flatten() {
+    for entry in fs::read_dir(directory).map_err(io_at(directory))?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !plain_name(&name) || !entry.path().is_file() || names.len() >= SESSION_FILES_MAX {
             return Ok(0);
@@ -301,11 +491,33 @@ pub fn snapshot(store: &Store, lineage: &Lineage) -> Result<usize, StoreError> {
     }
     let count = files.len();
     let record = Record {
-        crate_directory: session.crate_directory.clone(),
-        session: session.name.clone(),
-        lock,
+        crate_directory: crate_directory.to_string(),
+        session: session.to_string(),
+        lock: lock.to_string(),
         files,
     };
-    write_atomic(&record_path(store, &lineage.key), encode(&record).as_bytes(), 0o644)?;
+    write_atomic(&record_path(store, key), encode(&record).as_bytes(), 0o644)?;
     Ok(count)
+}
+
+fn collect_garbage(store: &Store) {
+    let directory = records_dir(store);
+    let stamp = directory.join("gc-stamp");
+    if fs::metadata(&stamp).is_ok() && !older_than(&stamp, GC_INTERVAL) {
+        return;
+    }
+    let lock = directory.join("gc-lock");
+    if fs::metadata(&lock).is_ok() && older_than(&lock, GC_LOCK_AGE_MAX) {
+        let _ = fs::remove_file(&lock);
+    }
+    if fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
+        return;
+    }
+    let limit = std::env::var("NANORUST_STORE_MAX_SIZE")
+        .ok()
+        .and_then(|text| crate::storecmd::parse_size(&text))
+        .unwrap_or(crate::storecmd::GC_SIZE_DEFAULT_BYTES);
+    crate::storecmd::gc(store, limit);
+    let _ = write_atomic(&stamp, b"", 0o644);
+    let _ = fs::remove_file(&lock);
 }

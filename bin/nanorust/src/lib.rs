@@ -8,5 +8,6 @@ pub mod key;
 pub mod layout;
 pub mod policy;
 pub mod remote;
+pub mod retain;
 pub mod roots;
 pub mod sha256;

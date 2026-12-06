@@ -58,6 +58,7 @@ pub enum Canary {
     X86MagicDivide,
     AsmA64PairScale,
     CguSplitKeepsInternal,
+    GcIgnoresIncremental,
 }
 
 impl Check {
@@ -136,6 +137,7 @@ impl Canary {
         Canary::X86MagicDivide,
         Canary::AsmA64PairScale,
         Canary::CguSplitKeepsInternal,
+        Canary::GcIgnoresIncremental,
     ];
 
     pub fn name(self) -> &'static str {
@@ -183,6 +185,7 @@ impl Canary {
             Canary::X86MagicDivide => "x86-magic-divide",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
+            Canary::GcIgnoresIncremental => "gc-ignores-incremental",
         }
     }
 
@@ -210,6 +213,7 @@ impl Canary {
             | Canary::VerifyKeepsDurations
             | Canary::VerifyIgnoresStdout
             | Canary::RemoteAcceptsWrongBlob
+            | Canary::GcIgnoresIncremental
             | Canary::StoreForgetsScriptRuns => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption
