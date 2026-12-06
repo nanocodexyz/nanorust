@@ -322,6 +322,15 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             nanorust_backend::optimize_module_threads(&mut module.module, module.opt, threads).map_err(|error| error.to_string())?;
             component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
         }
+        let prune_start = std::time::Instant::now();
+        let insts = if components() { instructions(&module.module) } else { 0 };
+        let roots: Vec<String> = module
+            .precompiled
+            .iter()
+            .flat_map(|(name, helper)| std::iter::once(name.clone()).chain(helper.relocs.iter().map(|reloc| reloc.symbol.clone())))
+            .collect();
+        nanorust_ir::internalize_and_prune(&mut module.module, &|_| true, &roots);
+        component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
         let write_start = std::time::Instant::now();
         let payload = crate::lto::serialize(&module.module, &module.precompiled, library_threads());
         let bytes =
