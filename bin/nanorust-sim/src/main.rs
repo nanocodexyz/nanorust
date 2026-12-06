@@ -23,7 +23,7 @@ use std::time::Duration;
 
 pub const CANARY_SEEDS_MAX: u64 = 8;
 pub const CANARY_NATIVE_SEEDS_MAX: u64 = 64;
-pub const CANARY_CHEAP_SEEDS_MAX: u64 = 64;
+pub const CANARY_CHEAP_SEEDS_MAX: u64 = 128;
 pub const REDUCE_TESTS_DEFAULT: usize = 400;
 pub const SEED_TIMEOUT_SECONDS: u64 = 900;
 pub const CHUNK_SEEDS_MAX: u64 = 256;
@@ -467,6 +467,9 @@ fn run_inline(options: &Options) -> ExitCode {
                 failures += 1;
                 print!("{}", violation_block(violation, options.canary));
                 println!("end-violation");
+                if options.canary != Canary::None {
+                    break;
+                }
             }
         }
     }

@@ -42,10 +42,13 @@ enum Edit {
     DeleteBin,
     RenameBack,
     TrailingComment,
+    Version,
+    LockRewrite,
+    ScriptRerun,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 24] = [
+    const RANDOM: [Edit; 27] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -70,18 +73,23 @@ impl Edit {
         Edit::DeleteBin,
         Edit::RenameBack,
         Edit::TrailingComment,
+        Edit::Version,
+        Edit::LockRewrite,
+        Edit::ScriptRerun,
     ];
 
     fn neutral(self) -> bool {
         matches!(
             self,
-            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment | Edit::LockRewrite
         )
     }
 
     fn needed(self) -> u64 {
         match self {
-            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment => 0,
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment | Edit::LockRewrite => 0,
+            Edit::Version => 3,
+            Edit::ScriptRerun => 1,
             Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
             Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
@@ -106,6 +114,8 @@ struct Knobs {
     data: String,
     build_env: Option<String>,
     bin: Option<u64>,
+    patch: u64,
+    rerun_lines: bool,
 }
 
 #[derive(Clone)]
@@ -118,7 +128,9 @@ struct Workspace {
 
 impl Knobs {
     fn source(&self, extra: &str) -> String {
-        let mut out = String::from("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n");
+        let mut out = String::from(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\npub fn knob_version() -> u64 { env!(\"CARGO_PKG_VERSION_PATCH\").parse().unwrap_or(99) }\n",
+        );
         let _ = writeln!(out, "pub fn knob() -> u64 {{ {} }}", self.plain);
         let _ = writeln!(out, "#[inline]\npub fn knob_inline() -> u64 {{ {} }}", self.inline);
         let _ = writeln!(
@@ -156,7 +168,7 @@ const SIM_BLOCK_END: &str = "// sim knobs end\n";
 
 fn sim_block(knobs: &Knobs) -> String {
     format!(
-        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
+        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ knobs::knob_version().rotate_left(40) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
         knobs.sig_call()
     )
 }
@@ -182,6 +194,8 @@ impl Workspace {
             data: "seed".to_string(),
             build_env: None,
             bin: None,
+            patch: 0,
+            rerun_lines: true,
         };
         let library = format!("{library}\n{}", sim_block(&knobs));
         let binary = binary.replacen("fn main() {\n", &format!("fn main() {{\n{}", knob_line(&knobs)), 1);
@@ -214,9 +228,16 @@ impl Workspace {
             ),
             (
                 "knobs/Cargo.toml".to_string(),
-                "[package]\nname = \"knobs\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n".to_string(),
+                format!("[package]\nname = \"knobs\"\nversion = \"0.1.{}\"\nedition = \"2024\"\nbuild = \"build.rs\"\n", self.knobs.patch),
             ),
-            ("knobs/build.rs".to_string(), BUILD_SCRIPT.to_string()),
+            (
+                "knobs/build.rs".to_string(),
+                if self.knobs.rerun_lines {
+                    BUILD_SCRIPT.to_string()
+                } else {
+                    BUILD_SCRIPT.lines().filter(|line| !line.contains("cargo:rerun-if")).map(|line| format!("{line}\n")).collect()
+                },
+            ),
             (
                 "knobs/data.txt".to_string(),
                 format!("{}\n", self.knobs.data),
@@ -364,7 +385,15 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
-        Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack => true,
+        Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack | Edit::LockRewrite => true,
+        Edit::Version => {
+            workspace.knobs.patch += 1 + prng.below(3);
+            true
+        }
+        Edit::ScriptRerun => {
+            workspace.knobs.rerun_lines = !workspace.knobs.rerun_lines;
+            true
+        }
         Edit::SameSize => {
             workspace.knobs.inline ^= 1;
             true
@@ -852,6 +881,12 @@ fn run_steps(
         write(&workspace, &ws)?;
         let harness = |error: std::io::Error| incremental("Harness", seed, error.to_string(), &history, &workspace);
         match edit {
+            Edit::LockRewrite => {
+                let lock = ws.join("Cargo.lock");
+                let bytes = std::fs::read(&lock).map_err(harness)?;
+                std::thread::sleep(Duration::from_millis(20));
+                std::fs::write(&lock, bytes).map_err(harness)?;
+            }
             Edit::DeleteOutput => {
                 let binary = incremental_target
                     .join(if runner.optimize { "release" } else { "debug" })

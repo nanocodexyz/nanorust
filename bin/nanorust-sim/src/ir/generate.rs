@@ -918,11 +918,21 @@ impl FunctionGen<'_> {
             BinaryOp::Rotl,
             BinaryOp::Rotr,
         ]);
+        let mut a = a;
         let b = match op {
             BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem if self.prng.chance(500) => {
                 let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
                 let divisor = self.divisor(ty, signed);
-                builder.iconst(ty, divisor)
+                let constant = builder.iconst(ty, divisor);
+                if self.prng.chance(400) {
+                    let small = self.value(builder, ty);
+                    let mask = builder.iconst(ty, 0xff);
+                    let small = builder.binary(BinaryOp::Band, small, mask);
+                    let multiple = builder.binary(BinaryOp::Imul, small, constant);
+                    let nudge = builder.iconst(ty, u128::from(self.prng.below(3)));
+                    a = builder.binary(BinaryOp::Isub, multiple, nudge);
+                }
+                constant
             }
             BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => self.nonzero(builder, ty),
             _ => self.value(builder, ty),
