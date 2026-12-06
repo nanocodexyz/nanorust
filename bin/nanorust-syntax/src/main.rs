@@ -561,6 +561,93 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some("resolve-crates") if arguments.len() >= 3 => {
+            let list = read_list(&arguments[1]);
+            let library = standard_library();
+            let mut blobs: Vec<Vec<u8>> = Vec::new();
+            for entry in std::fs::read_dir(&arguments[2]).expect("records directory").flatten() {
+                if entry.path().extension().is_some_and(|extension| extension == "nrx") {
+                    blobs.push(std::fs::read(entry.path()).expect("record"));
+                }
+            }
+            let slices: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+            let editions = [Edition::E2015, Edition::E2018, Edition::E2021, Edition::E2024];
+            let worlds: Vec<nanorust_resolve::World> = editions
+                .iter()
+                .map(|edition| nanorust_resolve::World::new(&slices, &[], *edition).expect("records"))
+                .collect();
+            let counters: [AtomicUsize; 7] = Default::default();
+            let start = Instant::now();
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                let Ok(combined) = crate_table::inline_crate(path, *edition, &mut Disk) else {
+                    counters[0].fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let directory = std::path::Path::new(path)
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default();
+                let read = move |relative: &str| std::fs::read(directory.join(relative)).ok();
+                let options = nanorust_syntax::expand::Options {
+                    edition: *edition,
+                    file_name: path,
+                    crate_name: "krate",
+                    cfg: &nanorust_syntax::expand::HOST_CFG,
+                    env: Some(&[]),
+                    library: Some(&library),
+                    read: Some(&read),
+                };
+                let Ok(expansion) = nanorust_syntax::expand::expand_with(&combined.text, &options) else {
+                    counters[0].fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let mut file = File::default();
+                if file.parse(&expansion.source, *edition).is_some() || expansion.contexts.len() + 1 != file.tokens.kind.len() {
+                    counters[0].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let input = nanorust_syntax::resolve::Input {
+                    source: &expansion.source,
+                    tokens: &file.tokens,
+                    ast: &file.ast,
+                    edition: *edition,
+                    contexts: &expansion.contexts,
+                };
+                let world = &worlds[editions.iter().position(|known| known == edition).unwrap_or(3)];
+                let mut out = Vec::new();
+                nanorust_syntax::resolve::resolve(&input, world, &mut out);
+                counters[1].fetch_add(1, Ordering::Relaxed);
+                counters[2].fetch_add(combined.files.len(), Ordering::Relaxed);
+                for resolution in &out {
+                    if expansion.contexts[resolution.token_lo as usize] != 0 {
+                        continue;
+                    }
+                    let slot = match resolution.res {
+                        nanorust_syntax::resolve::Res::Err => 4,
+                        nanorust_syntax::resolve::Res::Extern(..) => 5,
+                        nanorust_syntax::resolve::Res::Local(_) => 6,
+                        _ => 3,
+                    };
+                    counters[slot].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            let count = |at: usize| counters[at].load(Ordering::Relaxed);
+            let user = count(3) + count(4) + count(5) + count(6);
+            println!(
+                "resolved {} crates ({} files, {} failed before resolution) in {:.2} s: {user} user paths, {} local, {} crate items, {} std/core/alloc, {} unresolved ({:.1}%)",
+                count(1),
+                count(2),
+                count(0),
+                start.elapsed().as_secs_f64(),
+                count(6),
+                count(3),
+                count(5),
+                count(4),
+                100.0 * count(4) as f64 / user.max(1) as f64
+            );
+            ExitCode::SUCCESS
+        }
         Some("crate") if arguments.len() >= 2 => {
             let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
             let cfg = arguments.get(3).map(String::as_str).unwrap_or("");

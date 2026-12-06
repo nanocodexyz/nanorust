@@ -548,6 +548,143 @@ pub fn build(root: &str, edition: Edition, cfg: &str, sources: &mut dyn Sources)
     Ok(table)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub at: u32,
+    pub file: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrateSource {
+    pub text: String,
+    pub files: Vec<String>,
+    pub segments: Vec<Segment>,
+}
+
+impl CrateSource {
+    pub fn locate(&self, at: u32) -> Option<(u32, u32)> {
+        let index = self.segments.partition_point(|segment| segment.at <= at).checked_sub(1)?;
+        let segment = self.segments[index];
+        (at < segment.at + segment.len).then_some((segment.file, segment.offset + at - segment.at))
+    }
+}
+
+pub fn inline_crate(root: &str, edition: Edition, sources: &mut dyn Sources) -> Result<CrateSource, TableError> {
+    let root = normalize(root);
+    let mut out = CrateSource::default();
+    inline_file(&root, parent(&root), edition, 0, sources, &mut out)?;
+    Ok(out)
+}
+
+fn copy_segment(out: &mut CrateSource, file: u32, source: &str, lo: usize, hi: usize) {
+    if hi > lo {
+        out.segments.push(Segment {
+            at: out.text.len() as u32,
+            file,
+            offset: lo as u32,
+            len: (hi - lo) as u32,
+        });
+        out.text.push_str(&source[lo..hi]);
+    }
+}
+
+fn inline_file(
+    path: &str,
+    dir: &str,
+    edition: Edition,
+    depth: usize,
+    sources: &mut dyn Sources,
+    out: &mut CrateSource,
+) -> Result<(), TableError> {
+    if depth >= MODULE_DEPTH_MAX {
+        return Err(TableError::TooDeep { path: path.to_string() });
+    }
+    if out.files.len() >= FILES_MAX {
+        return Err(TableError::TooManyFiles);
+    }
+    let index = out.files.len() as u32;
+    out.files.push(path.to_string());
+    let bytes = sources.read(path).unwrap_or_default();
+    let source = String::from_utf8(bytes).map_err(|_| TableError::Parse {
+        path: path.to_string(),
+        offset: 0,
+        what: "file is not UTF-8",
+    })?;
+    let mut file = File::default();
+    if let Some(error) = file.parse(&source, edition) {
+        return Err(TableError::Parse {
+            path: path.to_string(),
+            offset: file.tokens.start.get(error.token as usize).copied().unwrap_or(source.len() as u32),
+            what: error.what,
+        });
+    }
+    let mut items = Vec::new();
+    identity::items(&source, &file.tokens, &file.ast, &mut items);
+    let mut declarations: Vec<&Item> = items.iter().filter(|item| out_of_line(&file, item)).collect();
+    declarations.sort_by_key(|item| item.token_lo);
+    let mut cursor = 0usize;
+    for item in declarations {
+        let name = module_name(&source, &file, item);
+        let mut direct = Vec::new();
+        let mut conditional = Vec::new();
+        attribute_paths(
+            &source,
+            &file,
+            item.token_lo as usize,
+            attributes_end(&file, item),
+            &mut direct,
+            &mut conditional,
+        );
+        let inline = inline_components(&source, &file, &items, item.parent);
+        let mut module_dir = dir.to_string();
+        for component in &inline {
+            module_dir = join(&module_dir, component);
+        }
+        let (child, child_dir) = match direct.first().or(conditional.first()) {
+            Some(attribute) => {
+                let base = if inline.is_empty() { parent(path) } else { module_dir.as_str() };
+                let child = normalize(&join(base, attribute));
+                let child_dir = parent(&child).to_string();
+                (child, child_dir)
+            }
+            None => {
+                let flat = normalize(&join(&module_dir, &format!("{name}.rs")));
+                let nested = normalize(&join(&module_dir, &format!("{name}/mod.rs")));
+                let child = if sources.exists(&flat) || !sources.exists(&nested) {
+                    flat
+                } else {
+                    nested
+                };
+                let child_dir = if armed(Canary::SyntaxModuleDirIgnoresParent) {
+                    module_dir.clone()
+                } else {
+                    normalize(&join(&module_dir, &name))
+                };
+                (child, child_dir)
+            }
+        };
+        if !sources.exists(&child) || out.files.contains(&child) {
+            continue;
+        }
+        let semi = item.token_hi as usize - 1;
+        copy_segment(out, index, &source, cursor, file.tokens.start[semi] as usize);
+        out.text.push_str(
+            "{
+",
+        );
+        inline_file(&child, &child_dir, edition, depth + 1, sources, out)?;
+        out.text.push_str(
+            "
+}",
+        );
+        cursor = file.tokens.end[semi] as usize;
+    }
+    copy_segment(out, index, &source, cursor, source.len());
+    Ok(())
+}
+
 fn put32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
