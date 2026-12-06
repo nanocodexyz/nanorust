@@ -27,6 +27,7 @@ pub enum Pass {
     Cond,
     Licm,
     Unroll,
+    Thread,
     Compact,
 }
 
@@ -41,6 +42,7 @@ impl Pass {
         Pass::Cond,
         Pass::Licm,
         Pass::Unroll,
+        Pass::Thread,
         Pass::Compact,
     ];
 
@@ -55,6 +57,7 @@ impl Pass {
             Pass::Cond => "cond",
             Pass::Licm => "licm",
             Pass::Unroll => "unroll",
+            Pass::Thread => "thread",
             Pass::Compact => "compact",
         }
     }
@@ -87,6 +90,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass) -> bool {
         Pass::Cond => cond::run(body),
         Pass::Licm => licm::run(body),
         Pass::Unroll => unroll::run(body),
+        Pass::Thread => cfgopt::thread_pass(body),
         Pass::Compact => compact::run(body),
         Pass::Inline => false,
     }
@@ -139,6 +143,10 @@ fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer);
+    if step(module, body, Pass::Thread, observer) {
+        early(module, body, observer);
+        changed = true;
+    }
     if step(module, body, Pass::Unroll, observer) {
         early(module, body, observer);
         changed = step(module, body, Pass::Cond, observer);

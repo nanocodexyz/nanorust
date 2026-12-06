@@ -1,14 +1,27 @@
+use crate::cfg::Cfg;
 use crate::util::{Repl, iconst_of, incoming_edges, remove_block, remove_unreachable, set_call};
-use nanorust_ir::{Block, Body, InstData, Value, ValueDef};
+use nanorust_ir::{Block, BlockCall, Body, InstData, IntCC, StackSlot, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROUNDS_MAX: u32 = 8;
+pub const THREAD_INSTS_MAX: usize = 8;
+pub const THREAD_COPIES_MAX: usize = 64;
+pub const FACT_DEPTH_MAX: u32 = 8;
 
 pub fn run(body: &mut Body) -> bool {
+    run_with(body, false)
+}
+
+pub fn thread_pass(body: &mut Body) -> bool {
+    run_with(body, true)
+}
+
+fn run_with(body: &mut Body, repair: bool) -> bool {
+    let mut demoted_any = false;
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
-        if has_forwarders(body) && thread(body) {
+        if has_forwarders(body) && thread(body, repair, &mut demoted_any) {
             round = true;
             remove_unreachable(body);
         }
@@ -26,14 +39,37 @@ pub fn run(body: &mut Body) -> bool {
     {
         changed |= forward_params(body);
     }
+    if demoted_any {
+        crate::sroa::run(body);
+        crate::dce::run(body);
+    }
     changed
 }
 
+fn candidate(body: &Body, block: Block) -> bool {
+    let insts = &body.blocks[block.index()].insts;
+    let Some((term, rest)) = insts.split_last() else { return false };
+    if rest.len() > THREAD_INSTS_MAX {
+        return false;
+    }
+    match body.insts[term.index()] {
+        InstData::Jump { .. } => rest.is_empty(),
+        InstData::Brif { cond, .. } => match body.values[cond.index()].def {
+            ValueDef::Param(owner, _) => owner == block,
+            ValueDef::Result(inst, _) => match body.insts[inst.index()] {
+                InstData::Icmp { args, .. } => args
+                    .iter()
+                    .any(|arg| matches!(body.values[arg.index()].def, ValueDef::Param(owner, _) if owner == block)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn has_forwarders(body: &Body) -> bool {
-    body.layout.iter().skip(1).any(|block| {
-        let insts = &body.blocks[block.index()].insts;
-        insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. } | InstData::Brif { .. })
-    })
+    body.layout.iter().skip(1).any(|block| candidate(body, *block))
 }
 
 fn edge_counts(body: &Body) -> Vec<usize> {
@@ -62,15 +98,25 @@ fn substitute(body: &Body, block: Block, args: &[Value], incoming: &[Value]) -> 
         .collect()
 }
 
-fn params_used_elsewhere(body: &Body) -> Vec<bool> {
+fn values_used_elsewhere(body: &Body) -> Vec<bool> {
+    let mut home: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for block in &body.layout {
+        for param in &body.blocks[block.index()].params {
+            home[param.index()] = block.0;
+        }
+        for inst in &body.blocks[block.index()].insts {
+            for result in body.inst_results(*inst) {
+                home[result.index()] = block.0;
+            }
+        }
+    }
     let mut used = vec![false; body.blocks.len()];
     for block in &body.layout {
         for inst in &body.blocks[block.index()].insts {
             body.for_each_arg(*inst, |value| {
-                if let ValueDef::Param(owner, _) = body.values[value.index()].def
-                    && owner != *block
-                {
-                    used[owner.index()] = true;
+                let owner = home[value.index()];
+                if owner != u32::MAX && owner != block.0 {
+                    used[owner as usize] = true;
                 }
             });
         }
@@ -78,53 +124,318 @@ fn params_used_elsewhere(body: &Body) -> Vec<bool> {
     used
 }
 
-fn thread(body: &mut Body) -> bool {
-    let incoming = incoming_edges(body);
+fn local_result(body: &Body, block: Block, value: Value) -> bool {
+    match body.values[value.index()].def {
+        ValueDef::Result(inst, _) => body.blocks[block.index()].insts.contains(&inst),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Const(u128),
+    NonZero,
+}
+
+fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> bool {
+    let Some(cfg) = cfg else { return false };
+    if matches!(
+        crate::util::def_data(body, value),
+        Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
+    ) {
+        return true;
+    }
+    let mut block = from;
+    for _ in 0..FACT_DEPTH_MAX {
+        for inst in &body.blocks[block.index()].insts {
+            match body.insts[inst.index()] {
+                InstData::Load { addr, .. } if addr == value => return true,
+                InstData::Store { args, .. } if args[1] == value => return true,
+                _ => {}
+            }
+        }
+        if cfg.edges_in[block.index()] == 1
+            && let Some(pred) = cfg.preds(block).first()
+            && let Some(term) = body.terminator(*pred)
+            && let InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[term.index()]
+            && cond == value
+            && body.block_call(then_dest).block == block
+            && body.block_call(else_dest).block != block
+        {
+            return true;
+        }
+        match cfg.idom_of(block) {
+            Some(up) => block = up,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_args: &[Value], from: Block, depth: u32) -> Option<Known> {
+    if depth > FACT_DEPTH_MAX {
+        return None;
+    }
+    let value = match param_index(body, block, value) {
+        Some(index) => edge_args[index],
+        None => value,
+    };
+    if !local_result(body, block, value) {
+        if let Some(imm) = iconst_of(body, value) {
+            return Some(Known::Const(imm));
+        }
+        if body.value_type(value).is_int() && known_nonzero(body, cfg, value, from) {
+            return Some(Known::NonZero);
+        }
+        return None;
+    }
+    let Some(InstData::Icmp { cond, args }) = crate::util::def_data(body, value) else {
+        return None;
+    };
+    let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
+    let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
+    let ty = body.value_type(args[0]);
+    match (a, b, cond) {
+        (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
+        (Known::NonZero, Known::Const(0), IntCC::Eq) | (Known::Const(0), Known::NonZero, IntCC::Eq) => Some(Known::Const(0)),
+        (Known::NonZero, Known::Const(0), IntCC::Ne) | (Known::Const(0), Known::NonZero, IntCC::Ne) => Some(Known::Const(1)),
+        _ => None,
+    }
+}
+
+struct Decision {
+    block: Block,
+    call: BlockCall,
+    target: BlockCall,
+}
+
+fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
+    let cfg = if repair { Some(Cfg::new(body)) } else { None };
+    let incoming_edges = incoming_edges(body);
     let entry = body.entry();
-    let escaping = params_used_elsewhere(body);
-    let mut changed = false;
+    let escaping = values_used_elsewhere(body);
+    let mut decisions: Vec<Decision> = Vec::new();
     for block in body.layout.clone() {
-        if block == entry || body.blocks[block.index()].catch || escaping[block.index()] {
+        if block == entry || body.blocks[block.index()].catch || (escaping[block.index()] && !repair) {
+            continue;
+        }
+        if !candidate(body, block) {
             continue;
         }
         let insts = &body.blocks[block.index()].insts;
-        if insts.len() != 1 {
+        let Some((term, rest)) = insts.split_last() else { continue };
+        if rest.iter().any(|inst| !crate::util::is_pure(&body.insts[inst.index()])) {
             continue;
         }
-        let term = insts[0];
+        let only_terminator = rest.is_empty();
         let data = body.insts[term.index()];
-        for edge in &incoming[block.index()] {
-            if edge.invoke || edge.from == block {
+        for edge in &incoming_edges[block.index()] {
+            if edge.invoke
+                || edge.from == block
+                || decisions.len() >= THREAD_COPIES_MAX
+                || (escaping[block.index()] && only_terminator && matches!(data, InstData::Jump { .. }))
+            {
                 continue;
             }
             let edge_args = body.block_call_args(edge.call).to_vec();
             let target = match data {
-                InstData::Jump { dest } => Some(dest),
+                InstData::Jump { dest } if only_terminator => Some(dest),
                 InstData::Brif {
                     cond,
                     then_dest,
                     else_dest,
-                } => {
-                    let incoming_cond = match param_index(body, block, cond) {
-                        Some(index) => edge_args[index],
-                        None => cond,
-                    };
-                    iconst_of(body, incoming_cond).map(|imm| if imm != 0 { then_dest } else { else_dest })
-                }
+                } => match incoming(body, cfg.as_ref(), block, cond, &edge_args, edge.from, 0) {
+                    Some(Known::Const(imm)) => Some(if (imm != 0) != armed(Canary::OptThread) {
+                        then_dest
+                    } else {
+                        else_dest
+                    }),
+                    Some(Known::NonZero) => Some(if armed(Canary::OptThread) { else_dest } else { then_dest }),
+                    None => None,
+                },
                 _ => None,
             };
             let Some(target) = target else { continue };
-            let target_data = body.block_call(target);
-            if target_data.block == block {
+            if body.block_call(target).block == block {
                 continue;
             }
-            let args = body.list(target_data.args).to_vec();
-            let new_args = substitute(body, block, &args, &edge_args);
-            set_call(body, edge.call, target_data.block, &new_args);
-            changed = true;
+            decisions.push(Decision {
+                block,
+                call: edge.call,
+                target,
+            });
         }
     }
+    if let Some(first) = decisions
+        .iter()
+        .find(|decision| escaping[decision.block.index()])
+        .map(|decision| decision.block)
+    {
+        decisions.retain(|decision| decision.block == first);
+    }
+    let changed = !decisions.is_empty();
+    let mut demoted: Vec<(Block, Vec<(Value, StackSlot)>)> = Vec::new();
+    for decision in &decisions {
+        if escaping[decision.block.index()] && !demoted.iter().any(|(block, _)| *block == decision.block) {
+            let slots = demote(body, decision.block);
+            demoted.push((decision.block, slots));
+        }
+    }
+    let original: Vec<(Block, Vec<nanorust_ir::Inst>)> = decisions
+        .iter()
+        .map(|decision| decision.block)
+        .map(|block| (block, body.blocks[block.index()].insts.clone()))
+        .collect();
+    for (decision, (_, insts)) in decisions.iter().zip(&original) {
+        let slots = demoted
+            .iter()
+            .find(|(block, _)| *block == decision.block)
+            .map(|(_, slots)| slots.as_slice())
+            .unwrap_or(&[]);
+        apply(body, decision, insts, slots);
+    }
+    *demoted_any |= !demoted.is_empty();
     changed
+}
+
+fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
+    let mut locals: Vec<Value> = body.blocks[block.index()].params.clone();
+    for inst in &body.blocks[block.index()].insts {
+        locals.extend_from_slice(body.inst_results(*inst));
+    }
+    let mut escaping: Vec<Value> = Vec::new();
+    for other in &body.layout {
+        if *other == block {
+            continue;
+        }
+        for inst in &body.blocks[other.index()].insts {
+            body.for_each_arg(*inst, |value| {
+                if locals.contains(&value) && !escaping.contains(&value) {
+                    escaping.push(value);
+                }
+            });
+        }
+    }
+    let mut slots: Vec<(Value, StackSlot)> = Vec::new();
+    let term = body.blocks[block.index()].insts.pop().expect("block has a terminator");
+    for value in &escaping {
+        let ty = body.value_type(*value);
+        let slot = body.make_slot(ty.bytes(), ty.bytes());
+        let addr = body.append_inst(block, InstData::StackAddr { slot, offset: 0 }, &[nanorust_ir::Type::Ptr]);
+        let addr = body.inst_results(addr)[0];
+        body.append_inst(
+            block,
+            InstData::Store {
+                flags: nanorust_ir::MemFlags::aligned(ty.bytes()),
+                offset: 0,
+                args: [*value, addr],
+            },
+            &[],
+        );
+        slots.push((*value, slot));
+    }
+    body.blocks[block.index()].insts.push(term);
+    for other in body.layout.clone() {
+        if other == block {
+            continue;
+        }
+        let insts = body.blocks[other.index()].insts.clone();
+        let mut out: Vec<nanorust_ir::Inst> = Vec::with_capacity(insts.len());
+        for inst in insts {
+            let mut used: Vec<Value> = Vec::new();
+            body.for_each_arg(inst, |value| {
+                if escaping.contains(&value) && !used.contains(&value) {
+                    used.push(value);
+                }
+            });
+            let mut map: Vec<(Value, Value)> = Vec::new();
+            for value in used {
+                let ty = body.value_type(value);
+                let slot = slots.iter().find(|(from, _)| *from == value).expect("demoted").1;
+                let addr = body.make_inst(
+                    InstData::StackAddr {
+                        slot: nanorust_ir::StackSlot(slot.0),
+                        offset: 0,
+                    },
+                    &[nanorust_ir::Type::Ptr],
+                );
+                out.push(addr);
+                let addr = body.inst_results(addr)[0];
+                let load = body.make_inst(
+                    InstData::Load {
+                        ty,
+                        flags: nanorust_ir::MemFlags::aligned(ty.bytes()),
+                        offset: 0,
+                        addr,
+                    },
+                    &[ty],
+                );
+                out.push(load);
+                map.push((value, body.inst_results(load)[0]));
+            }
+            if !map.is_empty() {
+                let mut repl = Repl::new(body);
+                for (from, to) in &map {
+                    repl.set(*from, *to);
+                }
+                repl.rewrite_inst(body, inst);
+            }
+            out.push(inst);
+        }
+        body.blocks[other.index()].insts = out;
+    }
+    slots
+}
+
+fn apply(body: &mut Body, decision: &Decision, insts: &[nanorust_ir::Inst], slots: &[(Value, StackSlot)]) {
+    let block = decision.block;
+    let edge_args = body.block_call_args(decision.call).to_vec();
+    let target = body.block_call(decision.target);
+    let args = body.list(target.args).to_vec();
+    let rest: Vec<nanorust_ir::Inst> = insts[..insts.len() - 1].to_vec();
+    let rest = rest.as_slice();
+    let needs_copy = args.iter().any(|value| local_result(body, block, *value)) || !slots.is_empty();
+    if !needs_copy {
+        let new_args = substitute(body, block, &args, &edge_args);
+        set_call(body, decision.call, target.block, &new_args);
+        return;
+    }
+    let copy = body.make_block();
+    body.blocks[copy.index()].cold = body.blocks[block.index()].cold;
+    let mut map: Vec<(Value, Value)> = Vec::new();
+    for (param, arg) in body.blocks[block.index()].params.clone().iter().zip(&edge_args) {
+        map.push((*param, *arg));
+    }
+    for inst in rest {
+        let mut data = body.insts[inst.index()];
+        Body::map_direct_args(&mut data, |value| {
+            map.iter().find(|(from, _)| *from == value).map_or(value, |(_, to)| *to)
+        });
+        let types: Vec<nanorust_ir::Type> = body.inst_results(*inst).iter().map(|value| body.value_type(*value)).collect();
+        let fresh = body.append_inst(copy, data, &types);
+        let olds = body.inst_results(*inst).to_vec();
+        let news = body.inst_results(fresh).to_vec();
+        for (old, new) in olds.into_iter().zip(news) {
+            map.push((old, new));
+        }
+    }
+    let mapped: Vec<Value> = args
+        .iter()
+        .map(|value| map.iter().find(|(from, _)| *from == *value).map_or(*value, |(_, to)| *to))
+        .collect();
+    let dest = body.make_block_call(target.block, &mapped);
+    body.append_inst(copy, InstData::Jump { dest }, &[]);
+    set_call(body, decision.call, copy, &[]);
+    let at = body
+        .layout
+        .iter()
+        .position(|candidate| *candidate == block)
+        .expect("threaded block placed");
+    body.layout.insert(at, copy);
 }
 
 fn merge(body: &mut Body) -> bool {
