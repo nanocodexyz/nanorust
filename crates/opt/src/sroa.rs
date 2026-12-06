@@ -284,14 +284,14 @@ pub fn run(body: &mut Body) -> bool {
     mark_stored(body, &mut a, &promotable);
     expand_memops(body, &a, &promotable);
     let a2 = analyze(body, &cfg.rpo);
-    let mut vars: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    let mut vars: Vec<Vec<(u32, usize)>> = vec![Vec::new(); body.slots.len()];
     let mut var_types: Vec<Type> = Vec::new();
     for slot in 0..body.slots.len() {
         if !promotable[slot] {
             continue;
         }
         for field in &a.fields[slot] {
-            vars.insert((slot as u32, field.offset), var_types.len());
+            vars[slot].push((field.offset, var_types.len()));
             var_types.push(field.ty);
         }
     }
@@ -496,7 +496,7 @@ fn convert(body: &mut Body, out: &mut Vec<Inst>, value: Value, to: Type) -> Valu
     )
 }
 
-fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), usize>, var_types: &[Type], promotable: &[bool]) {
+fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, usize)>], var_types: &[Type], promotable: &[bool]) {
     let var_count = var_types.len();
     let lookup = |body: &Body, addr: Value, offset: i32| -> Option<usize> {
         let (slot, off) = a.addr.get(addr.index()).copied().flatten()?;
@@ -505,7 +505,9 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
         }
         let at = off + i64::from(offset);
         let _ = body;
-        vars.get(&(slot, at as u32)).copied()
+        let fields = &vars[slot as usize];
+        let at = u32::try_from(at).ok()?;
+        fields.binary_search_by_key(&at, |entry| entry.0).ok().map(|index| fields[index].1)
     };
     let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); var_count];
     let mut global = vec![false; var_count];

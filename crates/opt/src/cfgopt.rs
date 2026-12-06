@@ -98,25 +98,35 @@ fn substitute(body: &Body, block: Block, args: &[Value], incoming: &[Value]) -> 
         .collect()
 }
 
-fn values_used_elsewhere(body: &Body) -> Vec<bool> {
-    let mut home: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for block in &body.layout {
+fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
+    let mut home: Vec<(u32, u32)> = Vec::new();
+    for block in blocks {
         for param in &body.blocks[block.index()].params {
-            home[param.index()] = block.0;
+            home.push((param.0, block.0));
         }
         for inst in &body.blocks[block.index()].insts {
             for result in body.inst_results(*inst) {
-                home[result.index()] = block.0;
+                home.push((result.0, block.0));
             }
         }
     }
+    home.sort_unstable();
+    home.dedup();
     let mut used = vec![false; body.blocks.len()];
+    let (Some(low), Some(high)) = (home.first().map(|entry| entry.0), home.last().map(|entry| entry.0)) else {
+        return used;
+    };
     for block in &body.layout {
         for inst in &body.blocks[block.index()].insts {
             body.for_each_arg(*inst, |value| {
-                let owner = home[value.index()];
-                if owner != u32::MAX && owner != block.0 {
-                    used[owner as usize] = true;
+                if value.0 < low || value.0 > high {
+                    return;
+                }
+                if let Ok(index) = home.binary_search_by_key(&value.0, |entry| entry.0) {
+                    let owner = home[index].1;
+                    if owner != block.0 {
+                        used[owner as usize] = true;
+                    }
                 }
             });
         }
@@ -268,7 +278,10 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     if decisions.is_empty() {
         return false;
     }
-    let escaping = values_used_elsewhere(body);
+    let mut threaded: Vec<Block> = decisions.iter().map(|decision| decision.block).collect();
+    threaded.sort_unstable();
+    threaded.dedup();
+    let escaping = values_used_elsewhere(body, &threaded);
     decisions.retain(|decision| {
         let block = decision.block;
         let insts = &body.blocks[block.index()].insts;

@@ -137,18 +137,17 @@ pub fn escapes(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, nanorust_ir::Bl
 }
 
 fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
-    let mut owner = vec![NO_OWNER; body.values.len()];
     let entry = body.entry();
-    let mut any = false;
+    let params = &body.blocks[entry.index()].params;
+    if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
+        return Vec::new();
+    }
     let planted = armed(Canary::OptNoAlias);
-    for (index, param) in body.blocks[entry.index()].params.iter().enumerate() {
+    let mut owner = vec![NO_OWNER; body.values.len()];
+    for (index, param) in params.iter().enumerate() {
         if noalias.get(index).copied().flatten().is_some() {
             owner[param.index()] = index as u32;
-            any = true;
         }
-    }
-    if !any {
-        return Vec::new();
     }
     let mut captured = vec![false; body.blocks[entry.index()].params.len()];
     let capture = |owner: &[u32], value: Value, captured: &mut [bool]| {
