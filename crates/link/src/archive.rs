@@ -5,7 +5,6 @@ const THIN_MAGIC: &[u8] = b"!<thin>\n";
 const MEMBER_HEADER_BYTES: usize = 60;
 
 pub struct Archive<'a> {
-    pub file: u32,
     pub bytes: &'a [u8],
     pub symbols: Vec<(&'a [u8], u32)>,
     long_names: &'a [u8],
@@ -33,9 +32,8 @@ fn decimal(field: &[u8]) -> Option<u64> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn parse(file: u32, bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
         let mut archive = Archive {
-            file,
             bytes,
             symbols: Vec::new(),
             long_names: &[],

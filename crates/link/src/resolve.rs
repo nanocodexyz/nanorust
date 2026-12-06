@@ -1,9 +1,10 @@
 use crate::archive::{self, Archive};
 use crate::args::{InputKind, Options};
 use crate::elf;
-use crate::input::{Object, Shared};
+use crate::input::{Object, STATE_DISCARDED, Shared};
 use crate::script::{self, ScriptInput};
-use crate::{FastMap, FastSet, Files, LinkError};
+use crate::{FastHasher, FastMap, FastSet, Files, LinkError};
+use std::hash::Hasher;
 
 pub const STRONG_REF: u8 = 1;
 pub const WEAK_REF: u8 = 2;
@@ -14,7 +15,6 @@ pub const WEAK_DEF: u8 = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Undefined,
-    Lazy { archive: u32, member: u32 },
     Shared { file: u32, index: u32 },
     Defined { object: u32, index: u32 },
     Synthetic,
@@ -26,23 +26,6 @@ pub struct Symbol<'a> {
     pub state: State,
     pub flags: u8,
 }
-
-pub struct Linker<'a> {
-    pub options: &'a Options,
-    pub files: &'a dyn Files,
-    pub names: Vec<String>,
-    pub objects: Vec<Object<'a>>,
-    pub archives: Vec<Archive<'a>>,
-    pub shared: Vec<Shared<'a>>,
-    pub symbols: Vec<Symbol<'a>>,
-    map: FastMap<(&'a [u8], &'a [u8]), u32>,
-    comdat: FastMap<&'a [u8], u32>,
-    fetched: FastSet<(u32, u32)>,
-    pending: Vec<(u32, u32)>,
-    loaded_shared: FastSet<String>,
-}
-
-const SCRIPT_DEPTH_MAX: u32 = 8;
 
 pub const SYNTHETIC_NAMES: &[&[u8]] = &[
     b"__ehdr_start",
@@ -69,6 +52,15 @@ pub const SYNTHETIC_NAMES: &[&[u8]] = &[
     b"_TLS_MODULE_BASE_",
 ];
 
+const SCRIPT_DEPTH_MAX: u32 = 8;
+const SHARD_BITS: u32 = 6;
+const SHARDS: usize = 1 << SHARD_BITS;
+const NONE: u32 = u32::MAX;
+const ENTRY_DEFINED: u8 = 1;
+const ENTRY_WEAK: u8 = 2;
+const ENTRY_SHARED: u8 = 4;
+const PROBE_SLOTS_MIN: usize = 16;
+
 fn split_version(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().position(|&byte| byte == b'@') {
         Some(at) => {
@@ -83,6 +75,253 @@ pub fn c_identifier(name: &[u8]) -> bool {
     !name.is_empty() && !name[0].is_ascii_digit() && name.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn symbol_hash(name: &[u8], version: &[u8]) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write(name);
+    hasher.write_u8(0xff);
+    hasher.write(version);
+    let hash = hasher.finish();
+    hash ^ (hash >> 31)
+}
+
+fn shard_of(hash: u64) -> usize {
+    (hash >> (64 - SHARD_BITS)) as usize
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    hash: u64,
+    name: &'a [u8],
+    version: &'a [u8],
+    symbol: u32,
+    kind: u8,
+}
+
+enum Source<'a> {
+    Object { bytes: &'a [u8], member: bool },
+    Shared { bytes: &'a [u8], path: String, as_needed: bool },
+}
+
+struct Parsed<'a> {
+    object: Option<Object<'a>>,
+    shared: Option<Shared<'a>>,
+    error: Option<LinkError>,
+    entries: Vec<Entry<'a>>,
+    starts: Vec<u32>,
+}
+
+struct Shard<'a> {
+    slots: Vec<u32>,
+    names: Vec<&'a [u8]>,
+    versions: Vec<&'a [u8]>,
+    hashes: Vec<u64>,
+    provider: Vec<u32>,
+    provider_symbol: Vec<u32>,
+    shared_defined: Vec<bool>,
+    dso_ref: Vec<bool>,
+    flags: Vec<u8>,
+    strong: Vec<u32>,
+    strong_symbol: Vec<u32>,
+    weak: Vec<u32>,
+    weak_symbol: Vec<u32>,
+    touched: Vec<u32>,
+    requests: Vec<u32>,
+    duplicate: Option<(u32, u32, u32)>,
+    needed: Vec<u32>,
+}
+
+impl<'a> Shard<'a> {
+    fn new(capacity: usize) -> Shard<'a> {
+        let slots = (capacity * 2).max(PROBE_SLOTS_MIN).next_power_of_two();
+        Shard {
+            slots: vec![0; slots],
+            names: Vec::with_capacity(capacity),
+            versions: Vec::with_capacity(capacity),
+            hashes: Vec::with_capacity(capacity),
+            provider: Vec::with_capacity(capacity),
+            provider_symbol: Vec::with_capacity(capacity),
+            shared_defined: Vec::with_capacity(capacity),
+            dso_ref: Vec::with_capacity(capacity),
+            flags: Vec::new(),
+            strong: Vec::new(),
+            strong_symbol: Vec::new(),
+            weak: Vec::new(),
+            weak_symbol: Vec::new(),
+            touched: Vec::new(),
+            requests: Vec::new(),
+            duplicate: None,
+            needed: Vec::new(),
+        }
+    }
+
+    fn find(&self, hash: u64, name: &[u8], version: &[u8]) -> Result<u32, usize> {
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let value = self.slots[slot];
+            if value == 0 {
+                return Err(slot);
+            }
+            let id = (value - 1) as usize;
+            if self.hashes[id] == hash && self.names[id] == name && self.versions[id] == version {
+                return Ok(id as u32);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn intern(&mut self, hash: u64, name: &'a [u8], version: &'a [u8]) -> u32 {
+        match self.find(hash, name, version) {
+            Ok(id) => id,
+            Err(slot) => {
+                let id = self.names.len() as u32;
+                assert!((id as usize) < self.slots.len() / 2, "shard table sized for every entry");
+                self.slots[slot] = id + 1;
+                self.names.push(name);
+                self.versions.push(version);
+                self.hashes.push(hash);
+                self.provider.push(NONE);
+                self.provider_symbol.push(NONE);
+                self.shared_defined.push(false);
+                self.dso_ref.push(false);
+                id
+            }
+        }
+    }
+
+    fn reset_resolution(&mut self) {
+        let count = self.names.len();
+        self.flags = vec![0; count];
+        self.strong = vec![NONE; count];
+        self.strong_symbol = vec![NONE; count];
+        self.weak = vec![NONE; count];
+        self.weak_symbol = vec![NONE; count];
+    }
+}
+
+type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
+
+pub struct LookupShard<'a> {
+    slots: Vec<u32>,
+    names: Vec<&'a [u8]>,
+    versions: Vec<&'a [u8]>,
+    hashes: Vec<u64>,
+}
+
+pub struct Linker<'a> {
+    pub options: &'a Options,
+    pub files: &'a dyn Files,
+    pub names: Vec<String>,
+    pub objects: Vec<Object<'a>>,
+    pub shared: Vec<Shared<'a>>,
+    pub symbols: Vec<Symbol<'a>>,
+    lookup: Vec<LookupShard<'a>>,
+    bases: Vec<u32>,
+    sources: Vec<Source<'a>>,
+    loaded_shared: FastSet<String>,
+}
+
+fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> {
+    let count = object.symbol_count();
+    let mut entries = Vec::with_capacity((count - object.first_global) as usize);
+    for symbol in object.first_global..count {
+        let sym = object.symbol(symbol);
+        if sym.binding() == elf::STB_LOCAL {
+            continue;
+        }
+        let name = object.symbol_name(&sym);
+        let weak = if sym.weak() { ENTRY_WEAK } else { 0 };
+        if sym.shndx == elf::SHN_UNDEF {
+            let (base, version) = split_version(name);
+            entries.push(Entry {
+                hash: symbol_hash(base, version),
+                name: base,
+                version,
+                symbol,
+                kind: weak,
+            });
+        } else if sym.shndx == elf::SHN_COMMON {
+            return Err(LinkError::Unsupported(format!("common symbol {}", String::from_utf8_lossy(name))));
+        } else {
+            entries.push(Entry {
+                hash: symbol_hash(name, b""),
+                name,
+                version: b"",
+                symbol,
+                kind: ENTRY_DEFINED | weak,
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn shared_entries<'a>(shared: &Shared<'a>) -> Vec<Entry<'a>> {
+    let mut entries = Vec::new();
+    for index in 1..shared.symbol_count() {
+        let sym = shared.symbol(index);
+        if sym.binding() == elf::STB_LOCAL {
+            continue;
+        }
+        let Some(name) = elf::cstr(shared.dynstr, sym.name as usize) else {
+            continue;
+        };
+        if sym.shndx == elf::SHN_UNDEF {
+            entries.push(Entry {
+                hash: symbol_hash(name, b""),
+                name,
+                version: b"",
+                symbol: index,
+                kind: ENTRY_SHARED,
+            });
+            continue;
+        }
+        let version = shared.version(index);
+        let version_index = version & elf::VERSYM_INDEX;
+        if version_index == 0 {
+            continue;
+        }
+        let kind = ENTRY_SHARED | ENTRY_DEFINED;
+        if version & elf::VERSYM_HIDDEN == 0 {
+            entries.push(Entry {
+                hash: symbol_hash(name, b""),
+                name,
+                version: b"",
+                symbol: index,
+                kind,
+            });
+        }
+        if version_index > elf::VERSION_BASE {
+            let version_name = shared.version_name(version);
+            entries.push(Entry {
+                hash: symbol_hash(name, version_name),
+                name,
+                version: version_name,
+                symbol: index,
+                kind,
+            });
+        }
+    }
+    entries
+}
+
+fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, Vec<u32>) {
+    let mut starts = vec![0u32; SHARDS + 1];
+    for entry in &entries {
+        starts[shard_of(entry.hash) + 1] += 1;
+    }
+    for shard in 0..SHARDS {
+        starts[shard + 1] += starts[shard];
+    }
+    let mut cursor = starts.clone();
+    let mut sorted = entries.clone();
+    for entry in entries {
+        let shard = shard_of(entry.hash);
+        sorted[cursor[shard] as usize] = entry;
+        cursor[shard] += 1;
+    }
+    (sorted, starts)
+}
+
 impl<'a> Linker<'a> {
     pub fn new(options: &'a Options, files: &'a dyn Files) -> Linker<'a> {
         Linker {
@@ -90,53 +329,32 @@ impl<'a> Linker<'a> {
             files,
             names: Vec::new(),
             objects: Vec::new(),
-            archives: Vec::new(),
             shared: Vec::new(),
             symbols: Vec::new(),
-            map: FastMap::default(),
-            comdat: FastMap::default(),
-            fetched: FastSet::default(),
-            pending: Vec::new(),
+            lookup: Vec::new(),
+            bases: Vec::new(),
+            sources: Vec::new(),
             loaded_shared: FastSet::default(),
         }
     }
 
-    pub fn intern(&mut self, name: &'a [u8], version: &'a [u8]) -> u32 {
-        if let Some(&id) = self.map.get(&(name, version)) {
-            return id;
-        }
-        let id = self.symbols.len() as u32;
-        self.symbols.push(Symbol {
-            name,
-            version,
-            state: State::Undefined,
-            flags: 0,
-        });
-        self.map.insert((name, version), id);
-        id
-    }
-
     pub fn lookup(&self, name: &[u8]) -> Option<u32> {
-        self.map.get(&(name, &b""[..])).copied()
-    }
-
-    pub fn load(&mut self) -> Result<(), LinkError> {
-        let options = self.options;
-        for name in &options.undefined {
-            let leaked: &'a [u8] = name.as_bytes();
-            let id = self.intern(leaked, b"");
-            self.reference(id, false);
-        }
-        for input in &options.inputs {
-            match &input.kind {
-                InputKind::Path(path) => self.load_path(path, input.as_needed, input.whole_archive, 0)?,
-                InputKind::Library(library) => {
-                    let path = self.find_library(library, input.static_only, &[])?;
-                    self.load_path(&path, input.as_needed, input.whole_archive, 0)?;
-                }
+        let hash = symbol_hash(name, b"");
+        let shard = shard_of(hash);
+        let table = self.lookup.get(shard)?;
+        let mask = table.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let value = table.slots[slot];
+            if value == 0 {
+                return None;
             }
+            let id = (value - 1) as usize;
+            if table.hashes[id] == hash && table.names[id] == name && table.versions[id].is_empty() {
+                return Some(self.bases[shard] + id as u32);
+            }
+            slot = (slot + 1) & mask;
         }
-        Ok(())
     }
 
     fn find_library(&self, library: &str, static_only: bool, extra: &[String]) -> Result<String, LinkError> {
@@ -165,53 +383,6 @@ impl<'a> Linker<'a> {
         Err(LinkError::Missing(format!("-l{library}")))
     }
 
-    fn malformed(&self, file: u32, what: &str) -> LinkError {
-        LinkError::Malformed {
-            file: self.names[file as usize].clone(),
-            what: what.to_string(),
-        }
-    }
-
-    fn load_path(&mut self, path: &str, as_needed: bool, whole_archive: bool, depth: u32) -> Result<(), LinkError> {
-        let files = self.files;
-        let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
-        let file = self.names.len() as u32;
-        self.names.push(path.to_string());
-        if elf::is_elf(bytes) {
-            let header = elf::header(bytes).map_err(|what| self.malformed(file, what))?;
-            if header.kind == elf::ET_DYN {
-                if self.loaded_shared.insert(path.to_string()) {
-                    let shared = Shared::parse(path, bytes, as_needed).map_err(|what| self.malformed(file, what))?;
-                    self.add_shared(shared);
-                }
-            } else {
-                let object = Object::parse(file, bytes).map_err(|what| self.malformed(file, what))?;
-                self.add_object(object)?;
-            }
-        } else if archive::is_archive(bytes) {
-            let archive = Archive::parse(file, bytes).map_err(|what| self.malformed(file, what))?;
-            self.add_archive(archive, whole_archive)?;
-        } else if archive::is_thin(bytes) {
-            return Err(LinkError::Unsupported(format!("thin archive {path}")));
-        } else {
-            if depth == SCRIPT_DEPTH_MAX {
-                return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
-            }
-            let script = script::parse(bytes).map_err(|what| match what.starts_with("unsupported") {
-                true => LinkError::Unsupported(format!("{path}: {what}")),
-                false => self.malformed(file, &what),
-            })?;
-            for item in &script.items {
-                let resolved = match &item.input {
-                    ScriptInput::Path(name) => self.script_path(name, &script.search)?,
-                    ScriptInput::Library(library) => self.find_library(library, false, &script.search)?,
-                };
-                self.load_path(&resolved, as_needed || item.as_needed, whole_archive, depth + 1)?;
-            }
-        }
-        self.drain()
-    }
-
     fn script_path(&self, name: &str, extra: &[String]) -> Result<String, LinkError> {
         if self.files.read(name).is_some() {
             return Ok(name.to_string());
@@ -227,257 +398,481 @@ impl<'a> Linker<'a> {
         Err(LinkError::Missing(name.to_string()))
     }
 
-    fn add_archive(&mut self, archive: Archive<'a>, whole: bool) -> Result<(), LinkError> {
-        let index = self.archives.len() as u32;
-        let file = archive.file;
-        if whole || !archive.has_index {
-            let members = archive.object_members().map_err(|what| self.malformed(file, what))?;
-            self.archives.push(archive);
-            for member in members {
-                if whole {
-                    self.fetch(index, member);
-                } else {
-                    self.index_member(index, member)?;
-                }
-            }
-            return Ok(());
-        }
-        let symbols = self.archives_slot(archive);
-        for (name, member) in symbols {
-            let id = self.intern(name, b"");
-            self.offer_lazy(id, index, member);
-        }
-        Ok(())
-    }
-
-    fn archives_slot(&mut self, mut archive: Archive<'a>) -> Vec<(&'a [u8], u32)> {
-        let symbols = std::mem::take(&mut archive.symbols);
-        self.archives.push(archive);
-        symbols
-    }
-
-    fn index_member(&mut self, archive: u32, member: u32) -> Result<(), LinkError> {
-        let file = self.archives[archive as usize].file;
-        let entry = self.archives[archive as usize]
-            .member_at(member as usize)
-            .map_err(|what| self.malformed(file, what))?;
-        let object = Object::parse(file, entry.data).map_err(|what| self.malformed(file, what))?;
-        for index in object.first_global..object.symbol_count() {
-            let sym = object.symbol(index);
-            if sym.shndx == elf::SHN_UNDEF {
-                continue;
-            }
-            let name = object.symbol_name(&sym);
-            let id = self.intern(name, b"");
-            self.offer_lazy(id, archive, member);
-        }
-        Ok(())
-    }
-
-    fn fetch(&mut self, archive: u32, member: u32) {
-        if self.fetched.insert((archive, member)) {
-            self.pending.push((archive, member));
+    fn malformed(name: &str, what: &str) -> LinkError {
+        LinkError::Malformed {
+            file: name.to_string(),
+            what: what.to_string(),
         }
     }
 
-    fn drain(&mut self) -> Result<(), LinkError> {
-        let mut next = 0;
-        while next < self.pending.len() {
-            let (archive, member) = self.pending[next];
-            next += 1;
-            let parent = self.archives[archive as usize].file;
-            let entry = self.archives[archive as usize]
-                .member_at(member as usize)
-                .map_err(|what| self.malformed(parent, what))?;
-            if !elf::is_elf(entry.data) {
-                continue;
-            }
-            let file = self.names.len() as u32;
-            self.names
-                .push(format!("{}({})", self.names[parent as usize], String::from_utf8_lossy(entry.name)));
-            let object = Object::parse(file, entry.data).map_err(|what| self.malformed(file, what))?;
-            self.add_object(object)?;
-        }
-        self.pending.clear();
-        Ok(())
-    }
-
-    fn add_object(&mut self, mut object: Object<'a>) -> Result<(), LinkError> {
-        let index = self.objects.len() as u32;
-        for section in 0..object.sections.len() as u32 {
-            if object.sections[section as usize].kind != elf::SHT_GROUP {
-                continue;
-            }
-            let data = object.data(section);
-            if data.len() < 4 || data.len() % 4 != 0 {
-                return Err(self.malformed(object.file, "group section size"));
-            }
-            if elf::u32_at(data, 0) & elf::GRP_COMDAT == 0 {
-                continue;
-            }
-            let signature_index = object.sections[section as usize].info;
-            if signature_index >= object.symbol_count() {
-                return Err(self.malformed(object.file, "group signature index out of range"));
-            }
-            let signature = object.symbol_name(&object.symbol(signature_index));
-            if self.comdat.contains_key(signature) {
-                for at in (4..data.len()).step_by(4) {
-                    let member = elf::u32_at(data, at) as usize;
-                    if member >= object.sections.len() {
-                        return Err(self.malformed(object.file, "group member index out of range"));
-                    }
-                    object.state[member] = crate::input::STATE_DISCARDED;
+    fn expand(&mut self, path: &str, as_needed: bool, whole_archive: bool, depth: u32) -> Result<(), LinkError> {
+        let files = self.files;
+        let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
+        if elf::is_elf(bytes) {
+            let header = elf::header(bytes).map_err(|what| Self::malformed(path, what))?;
+            if header.kind == elf::ET_DYN {
+                if self.loaded_shared.insert(path.to_string()) {
+                    self.names.push(path.to_string());
+                    self.sources.push(Source::Shared {
+                        bytes,
+                        path: path.to_string(),
+                        as_needed,
+                    });
                 }
             } else {
-                self.comdat.insert(signature, index);
+                self.names.push(path.to_string());
+                self.sources.push(Source::Object { bytes, member: false });
             }
-        }
-        let count = object.symbol_count();
-        let mut globals = Vec::with_capacity((count - object.first_global) as usize);
-        for symbol in object.first_global..count {
-            let sym = object.symbol(symbol);
-            let name = object.symbol_name(&sym);
-            let undefined =
-                sym.shndx == elf::SHN_UNDEF || (sym.regular() && object.state[sym.shndx as usize] == crate::input::STATE_DISCARDED);
-            if sym.binding() == elf::STB_LOCAL {
-                globals.push(u32::MAX);
-                continue;
-            }
-            if undefined {
-                let (base, version) = split_version(name);
-                let id = self.intern(base, version);
-                globals.push(id);
-                self.reference(id, sym.weak());
-            } else if sym.shndx == elf::SHN_COMMON {
-                return Err(LinkError::Unsupported(format!("common symbol {}", String::from_utf8_lossy(name))));
+        } else if archive::is_archive(bytes) {
+            let archive = Archive::parse(bytes).map_err(|what| Self::malformed(path, what))?;
+            let mut members: Vec<u32> = if whole_archive || !archive.has_index {
+                archive.object_members().map_err(|what| Self::malformed(path, what))?
             } else {
-                let id = self.intern(name, b"");
-                globals.push(id);
-                self.define(id, index, symbol, sym.weak())?;
-            }
-        }
-        object.globals = globals;
-        self.objects.push(object);
-        Ok(())
-    }
-
-    fn add_shared(&mut self, shared: Shared<'a>) {
-        let file = self.shared.len() as u32;
-        let dynstr = shared.dynstr;
-        let count = shared.symbol_count();
-        self.shared.push(shared);
-        for index in 1..count {
-            let shared = &self.shared[file as usize];
-            let sym = shared.symbol(index);
-            if sym.binding() == elf::STB_LOCAL {
-                continue;
-            }
-            let Some(name) = elf::cstr(dynstr, sym.name as usize) else {
-                continue;
+                archive.symbols.iter().map(|&(_, member)| member).collect()
             };
-            if sym.shndx == elf::SHN_UNDEF {
-                let id = self.intern(name, b"");
-                let symbol = &mut self.symbols[id as usize];
-                symbol.flags |= DSO_REF;
-                if matches!(symbol.state, State::Defined { .. }) {
-                    symbol.flags |= EXPORT;
+            members.sort_unstable();
+            members.dedup();
+            for member in members {
+                let entry = archive.member_at(member as usize).map_err(|what| Self::malformed(path, what))?;
+                if !elf::is_elf(entry.data) {
+                    continue;
                 }
-                continue;
+                self.names.push(format!("{path}({})", String::from_utf8_lossy(entry.name)));
+                self.sources.push(Source::Object {
+                    bytes: entry.data,
+                    member: !whole_archive,
+                });
             }
-            let version = shared.version(index);
-            let version_name = shared.version_name(version);
-            let version_index = version & elf::VERSYM_INDEX;
-            if version_index == 0 {
-                continue;
+        } else if archive::is_thin(bytes) {
+            return Err(LinkError::Unsupported(format!("thin archive {path}")));
+        } else {
+            if depth == SCRIPT_DEPTH_MAX {
+                return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
             }
-            if version & elf::VERSYM_HIDDEN == 0 {
-                let id = self.intern(name, b"");
-                self.offer_shared(id, file, index);
+            let script = script::parse(bytes).map_err(|what| match what.starts_with("unsupported") {
+                true => LinkError::Unsupported(format!("{path}: {what}")),
+                false => Self::malformed(path, &what),
+            })?;
+            for item in &script.items {
+                let resolved = match &item.input {
+                    ScriptInput::Path(name) => self.script_path(name, &script.search)?,
+                    ScriptInput::Library(library) => self.find_library(library, false, &script.search)?,
+                };
+                self.expand(&resolved, as_needed || item.as_needed, whole_archive, depth + 1)?;
             }
-            if version_index > elf::VERSION_BASE {
-                let id = self.intern(name, version_name);
-                self.offer_shared(id, file, index);
-            }
-        }
-    }
-
-    fn reference(&mut self, id: u32, weak: bool) {
-        let symbol = &mut self.symbols[id as usize];
-        symbol.flags |= if weak { WEAK_REF } else { STRONG_REF };
-        let state = symbol.state;
-        match state {
-            State::Lazy { archive, member } if !weak => self.fetch(archive, member),
-            State::Shared { file, .. } if !weak => self.shared[file as usize].needed = true,
-            _ => {}
-        }
-    }
-
-    fn define(&mut self, id: u32, object: u32, index: u32, weak: bool) -> Result<(), LinkError> {
-        let state = self.symbols[id as usize].state;
-        let existing_weak = self.symbols[id as usize].flags & WEAK_DEF != 0;
-        let replace = match state {
-            State::Undefined | State::Lazy { .. } | State::Synthetic => true,
-            State::Shared { .. } => {
-                self.symbols[id as usize].flags |= EXPORT;
-                true
-            }
-            State::Defined { object: first, .. } => {
-                if existing_weak && !weak {
-                    true
-                } else if !existing_weak && !weak {
-                    let name = String::from_utf8_lossy(self.symbols[id as usize].name).into_owned();
-                    let first = self.names[self.objects[first as usize].file as usize].clone();
-                    let second = self.names[self.names.len() - 1].clone();
-                    return Err(LinkError::Duplicate(format!("{name} in {first} and {second}")));
-                } else {
-                    false
-                }
-            }
-        };
-        let symbol = &mut self.symbols[id as usize];
-        if replace {
-            symbol.state = State::Defined { object, index };
-            symbol.flags = (symbol.flags & !WEAK_DEF) | if weak { WEAK_DEF } else { 0 };
         }
         Ok(())
     }
 
-    fn offer_lazy(&mut self, id: u32, archive: u32, member: u32) {
-        let symbol = &mut self.symbols[id as usize];
-        if symbol.state != State::Undefined {
-            return;
+    fn parse_sources(&self) -> Vec<Parsed<'a>> {
+        crate::par::map(self.sources.len(), |index| {
+            let mut parsed = Parsed {
+                object: None,
+                shared: None,
+                error: None,
+                entries: Vec::new(),
+                starts: vec![0; SHARDS + 1],
+            };
+            let result = match &self.sources[index] {
+                Source::Object { bytes, .. } => match Object::parse(index as u32, bytes) {
+                    Ok(object) => object_entries(&object).inspect(|_| parsed.object = Some(object)),
+                    Err(what) => Err(Self::malformed(&self.names[index], what)),
+                },
+                Source::Shared { bytes, path, as_needed } => match Shared::parse(path, bytes, *as_needed) {
+                    Ok(shared) => {
+                        let entries = shared_entries(&shared);
+                        parsed.shared = Some(shared);
+                        Ok(entries)
+                    }
+                    Err(what) => Err(Self::malformed(&self.names[index], what)),
+                },
+            };
+            match result {
+                Ok(entries) => {
+                    let (entries, starts) = by_shard(entries);
+                    parsed.entries = entries;
+                    parsed.starts = starts;
+                }
+                Err(error) => parsed.error = Some(error),
+            }
+            parsed
+        })
+    }
+
+    fn is_member(&self, index: u32) -> bool {
+        matches!(self.sources[index as usize], Source::Object { member: true, .. })
+    }
+
+    pub fn load(&mut self) -> Result<(), LinkError> {
+        let options = self.options;
+        for input in &options.inputs {
+            match &input.kind {
+                InputKind::Path(path) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
+                InputKind::Library(library) => {
+                    let path = self.find_library(library, input.static_only, &[])?;
+                    self.expand(&path, input.as_needed, input.whole_archive, 0)?;
+                }
+            }
         }
-        if symbol.flags & STRONG_REF != 0 {
-            self.fetch(archive, member);
-        } else {
-            self.symbols[id as usize].state = State::Lazy { archive, member };
+        let mut parsed = self.parse_sources();
+        for (index, source) in self.sources.iter().enumerate() {
+            if let Source::Object { member: false, .. } | Source::Shared { .. } = source
+                && let Some(error) = parsed[index].error.take()
+            {
+                return Err(error);
+            }
+        }
+        let mut ids: Vec<Vec<u32>> = parsed.iter().map(|file| vec![0u32; file.entries.len()]).collect();
+        let mut shards = self.intern(&parsed, &mut ids);
+        let mut live = vec![false; self.sources.len()];
+        let mut frontier: Vec<u32> = Vec::new();
+        for (index, source) in self.sources.iter().enumerate() {
+            if let Source::Object { member: false, .. } = source {
+                live[index] = true;
+                frontier.push(index as u32);
+            }
+        }
+        self.fetch_members(&parsed, &ids, &mut shards, &mut live, frontier);
+        for (index, file) in parsed.iter_mut().enumerate() {
+            if live[index]
+                && let Some(error) = file.error.take()
+            {
+                return Err(error);
+            }
+        }
+        self.discard_groups(&mut parsed, &live)?;
+        self.finish(parsed, ids, shards, &live)
+    }
+}
+
+impl<'a> Linker<'a> {
+    fn intern(&self, parsed: &[Parsed<'a>], ids: &mut [Vec<u32>]) -> Vec<Shard<'a>> {
+        let undefined = &self.options.undefined;
+        let mut capacity = vec![undefined.len(); SHARDS];
+        for file in parsed {
+            for (shard, slots) in capacity.iter_mut().enumerate() {
+                *slots += (file.starts[shard + 1] - file.starts[shard]) as usize;
+            }
+        }
+        let mut shards: Vec<Shard<'a>> = capacity.iter().map(|&count| Shard::new(count)).collect();
+        let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
+        for (file, file_ids) in ids.iter_mut().enumerate() {
+            let starts = &parsed[file].starts;
+            let mut rest: &mut [u32] = file_ids;
+            for (shard, list) in per_shard.iter_mut().enumerate() {
+                let count = (starts[shard + 1] - starts[shard]) as usize;
+                let (mine, tail) = std::mem::take(&mut rest).split_at_mut(count);
+                rest = tail;
+                if count > 0 {
+                    list.push((file as u32, mine));
+                }
+            }
+        }
+        let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
+        crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+            for (file, out) in files.iter_mut() {
+                let file_parsed = &parsed[*file as usize];
+                let start = file_parsed.starts[shard_index] as usize;
+                let member = self.is_member(*file);
+                for (offset, slot) in out.iter_mut().enumerate() {
+                    let entry = file_parsed.entries[start + offset];
+                    let id = shard.intern(entry.hash, entry.name, entry.version);
+                    *slot = id;
+                    let defined = entry.kind & ENTRY_DEFINED != 0;
+                    let shared = entry.kind & ENTRY_SHARED != 0;
+                    if defined && (member || shared) && shard.provider[id as usize] == NONE {
+                        shard.provider[id as usize] = *file;
+                        shard.provider_symbol[id as usize] = entry.symbol;
+                    }
+                    if shared && defined {
+                        shard.shared_defined[id as usize] = true;
+                    } else if shared {
+                        shard.dso_ref[id as usize] = true;
+                    }
+                }
+            }
+        });
+        for name in undefined {
+            let name: &'a [u8] = name.as_bytes();
+            let hash = symbol_hash(name, b"");
+            shards[shard_of(hash)].intern(hash, name, b"");
+        }
+        crate::par::for_each_mut(&mut shards, |_, shard| shard.reset_resolution());
+        shards
+    }
+
+    fn mark_undefined_options(&self, shard_index: usize, shard: &mut Shard<'a>) {
+        for name in &self.options.undefined {
+            let hash = symbol_hash(name.as_bytes(), b"");
+            if shard_of(hash) == shard_index
+                && let Ok(id) = shard.find(hash, name.as_bytes(), b"")
+            {
+                shard.flags[id as usize] |= STRONG_REF;
+                shard.touched.push(id);
+            }
         }
     }
 
-    fn offer_shared(&mut self, id: u32, file: u32, index: u32) {
-        let symbol = &mut self.symbols[id as usize];
-        match symbol.state {
-            State::Undefined => {
-                symbol.state = State::Shared { file, index };
-                if symbol.flags & STRONG_REF != 0 {
-                    self.shared[file as usize].needed = true;
+    fn fetch_members(&self, parsed: &[Parsed<'a>], ids: &[Vec<u32>], shards: &mut [Shard<'a>], live: &mut [bool], mut frontier: Vec<u32>) {
+        crate::par::for_each_mut(shards, |shard_index, shard| self.mark_undefined_options(shard_index, shard));
+        while !frontier.is_empty() {
+            let current: &[bool] = live;
+            crate::par::for_each_mut(shards, |shard_index, shard| {
+                for &file in &frontier {
+                    let file_parsed = &parsed[file as usize];
+                    if file_parsed.object.is_none() {
+                        continue;
+                    }
+                    let range = file_parsed.starts[shard_index] as usize..file_parsed.starts[shard_index + 1] as usize;
+                    for at in range {
+                        let entry = file_parsed.entries[at];
+                        let id = ids[file as usize][at] as usize;
+                        if entry.kind & ENTRY_DEFINED != 0 {
+                            if entry.kind & ENTRY_WEAK != 0 {
+                                if shard.weak[id] == NONE {
+                                    shard.weak[id] = file;
+                                }
+                            } else if shard.strong[id] == NONE {
+                                shard.strong[id] = file;
+                            }
+                        } else {
+                            shard.flags[id] |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                            shard.touched.push(id as u32);
+                        }
+                    }
                 }
-            }
-            State::Lazy { .. } => {
-                if symbol.flags & STRONG_REF != 0 {
-                    symbol.state = State::Shared { file, index };
-                    self.shared[file as usize].needed = true;
+                let touched = std::mem::take(&mut shard.touched);
+                for id in touched {
+                    let id = id as usize;
+                    let provider = shard.provider[id];
+                    if shard.flags[id] & STRONG_REF != 0
+                        && shard.strong[id] == NONE
+                        && shard.weak[id] == NONE
+                        && provider != NONE
+                        && self.is_member(provider)
+                        && !current[provider as usize]
+                    {
+                        shard.requests.push(provider);
+                    }
                 }
+            });
+            let mut next: Vec<u32> = shards.iter_mut().flat_map(|shard| std::mem::take(&mut shard.requests)).collect();
+            next.sort_unstable();
+            next.dedup();
+            for &file in &next {
+                live[file as usize] = true;
             }
-            State::Defined { .. } => symbol.flags |= EXPORT,
-            _ => {}
+            frontier = next;
         }
+    }
+
+    fn discard_groups(&self, parsed: &mut [Parsed<'a>], live: &[bool]) -> Result<(), LinkError> {
+        let mut winners: FastMap<&'a [u8], u32> = FastMap::default();
+        for (index, file) in parsed.iter_mut().enumerate() {
+            if !live[index] {
+                continue;
+            }
+            let Some(object) = file.object.as_mut() else { continue };
+            for section in 0..object.sections.len() as u32 {
+                if object.sections[section as usize].kind != elf::SHT_GROUP {
+                    continue;
+                }
+                let data = object.data(section);
+                if data.len() < 4 || data.len() % 4 != 0 {
+                    return Err(Self::malformed(&self.names[index], "group section size"));
+                }
+                if elf::u32_at(data, 0) & elf::GRP_COMDAT == 0 {
+                    continue;
+                }
+                let signature_index = object.sections[section as usize].info;
+                if signature_index >= object.symbol_count() {
+                    return Err(Self::malformed(&self.names[index], "group signature index out of range"));
+                }
+                let signature = object.symbol_name(&object.symbol(signature_index));
+                if winners.contains_key(signature) {
+                    for at in (4..data.len()).step_by(4) {
+                        let member = elf::u32_at(data, at) as usize;
+                        if member >= object.sections.len() {
+                            return Err(Self::malformed(&self.names[index], "group member index out of range"));
+                        }
+                        object.state[member] = STATE_DISCARDED;
+                    }
+                } else {
+                    winners.insert(signature, index as u32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn final_pass(&self, shard_index: usize, shard: &mut Shard<'a>, parsed: &[Parsed<'a>], ids: &[Vec<u32>], live_files: &[u32]) {
+        shard.reset_resolution();
+        self.mark_undefined_options(shard_index, shard);
+        shard.touched.clear();
+        for &file in live_files {
+            let file_parsed = &parsed[file as usize];
+            let object = file_parsed.object.as_ref().expect("live files are parsed objects");
+            let range = file_parsed.starts[shard_index] as usize..file_parsed.starts[shard_index + 1] as usize;
+            for at in range {
+                let entry = file_parsed.entries[at];
+                let id = ids[file as usize][at] as usize;
+                let weak = entry.kind & ENTRY_WEAK != 0;
+                let mut defined = entry.kind & ENTRY_DEFINED != 0;
+                if defined {
+                    let sym = object.symbol(entry.symbol);
+                    if sym.regular() && object.state[sym.shndx as usize] == STATE_DISCARDED {
+                        defined = false;
+                    }
+                }
+                if !defined {
+                    shard.flags[id] |= if weak { WEAK_REF } else { STRONG_REF };
+                } else if weak {
+                    if shard.weak[id] == NONE {
+                        shard.weak[id] = file;
+                        shard.weak_symbol[id] = entry.symbol;
+                    }
+                } else if shard.strong[id] == NONE {
+                    shard.strong[id] = file;
+                    shard.strong_symbol[id] = entry.symbol;
+                } else if shard.duplicate.is_none() {
+                    shard.duplicate = Some((id as u32, shard.strong[id], file));
+                }
+            }
+        }
+        for id in 0..shard.names.len() {
+            let provider = shard.provider[id];
+            if shard.strong[id] == NONE
+                && shard.weak[id] == NONE
+                && provider != NONE
+                && !self.is_member(provider)
+                && shard.flags[id] & STRONG_REF != 0
+            {
+                shard.needed.push(provider);
+            }
+        }
+    }
+
+    fn finish(
+        &mut self,
+        mut parsed: Vec<Parsed<'a>>,
+        ids: Vec<Vec<u32>>,
+        mut shards: Vec<Shard<'a>>,
+        live: &[bool],
+    ) -> Result<(), LinkError> {
+        let count = parsed.len();
+        let live_files: Vec<u32> = (0..count as u32)
+            .filter(|&index| live[index as usize] && parsed[index as usize].object.is_some())
+            .collect();
+        let mut object_index = vec![NONE; count];
+        for (position, &file) in live_files.iter().enumerate() {
+            object_index[file as usize] = position as u32;
+        }
+        let mut shared_index = vec![NONE; count];
+        let mut shared_count = 0u32;
+        for (index, file) in parsed.iter().enumerate() {
+            if file.shared.is_some() {
+                shared_index[index] = shared_count;
+                shared_count += 1;
+            }
+        }
+        crate::par::for_each_mut(&mut shards, |shard_index, shard| {
+            self.final_pass(shard_index, shard, &parsed, &ids, &live_files)
+        });
+        if let Some((id, first, second)) = shards
+            .iter()
+            .find_map(|shard| shard.duplicate.map(|(id, first, second)| (shard.names[id as usize], first, second)))
+        {
+            return Err(LinkError::Duplicate(format!(
+                "{} in {} and {}",
+                String::from_utf8_lossy(id),
+                self.names[first as usize],
+                self.names[second as usize]
+            )));
+        }
+        for shard in &shards {
+            for &file in &shard.needed {
+                if let Some(shared) = parsed[file as usize].shared.as_mut() {
+                    shared.needed = true;
+                }
+            }
+        }
+        let mut bases = Vec::with_capacity(SHARDS);
+        let mut total = 0u32;
+        for shard in &shards {
+            bases.push(total);
+            total += shard.names.len() as u32;
+        }
+        let mut symbols = Vec::with_capacity(total as usize);
+        for shard in &shards {
+            for id in 0..shard.names.len() {
+                let mut flags = shard.flags[id];
+                let provider = shard.provider[id];
+                let state = if shard.strong[id] != NONE {
+                    State::Defined {
+                        object: object_index[shard.strong[id] as usize],
+                        index: shard.strong_symbol[id],
+                    }
+                } else if shard.weak[id] != NONE {
+                    flags |= WEAK_DEF;
+                    State::Defined {
+                        object: object_index[shard.weak[id] as usize],
+                        index: shard.weak_symbol[id],
+                    }
+                } else if provider != NONE && !self.is_member(provider) && flags & (STRONG_REF | WEAK_REF) != 0 {
+                    State::Shared {
+                        file: shared_index[provider as usize],
+                        index: shard.provider_symbol[id],
+                    }
+                } else {
+                    State::Undefined
+                };
+                if shard.dso_ref[id] {
+                    flags |= DSO_REF;
+                }
+                if matches!(state, State::Defined { .. }) && (shard.dso_ref[id] || shard.shared_defined[id]) {
+                    flags |= EXPORT;
+                }
+                symbols.push(Symbol {
+                    name: shard.names[id],
+                    version: shard.versions[id],
+                    state,
+                    flags,
+                });
+            }
+        }
+        let mut objects: Vec<Object<'a>> = live_files
+            .iter()
+            .map(|&file| parsed[file as usize].object.take().expect("live object parsed once"))
+            .collect();
+        crate::par::for_each_mut(&mut objects, |_, object| {
+            let file = object.file as usize;
+            let file_parsed = &parsed[file];
+            let mut globals = vec![u32::MAX; (object.symbol_count() - object.first_global) as usize];
+            for (at, entry) in file_parsed.entries.iter().enumerate() {
+                globals[(entry.symbol - object.first_global) as usize] = bases[shard_of(entry.hash)] + ids[file][at];
+            }
+            object.globals = globals;
+        });
+        self.shared = parsed.iter_mut().filter_map(|file| file.shared.take()).collect();
+        self.objects = objects;
+        self.symbols = symbols;
+        self.bases = bases;
+        self.lookup = shards
+            .into_iter()
+            .map(|shard| LookupShard {
+                slots: shard.slots,
+                names: shard.names,
+                versions: shard.versions,
+                hashes: shard.hashes,
+            })
+            .collect();
+        Ok(())
     }
 
     pub fn define_synthetic(&mut self) {
         let mut wanted: Vec<&'a [u8]> = Vec::new();
         for symbol in &self.symbols {
-            if matches!(symbol.state, State::Undefined | State::Lazy { .. })
+            if symbol.state == State::Undefined
                 && symbol.version.is_empty()
                 && let Some(name) = symbol
                     .name
@@ -508,7 +903,7 @@ impl<'a> Linker<'a> {
             section_names.extend(found.into_iter().flatten());
         }
         for symbol in &mut self.symbols {
-            if !matches!(symbol.state, State::Undefined | State::Lazy { .. }) || !symbol.version.is_empty() {
+            if symbol.state != State::Undefined || !symbol.version.is_empty() {
                 continue;
             }
             let bounded = symbol

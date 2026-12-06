@@ -156,8 +156,33 @@ fn fallback(arguments: &[String], reason: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn output_argument(arguments: &[String]) -> Option<&str> {
+    let mut found = None;
+    for (index, argument) in arguments.iter().enumerate() {
+        if argument == "-o" || argument == "--output" || argument == "-output" {
+            found = arguments.get(index + 1).map(String::as_str);
+        } else if let Some(path) = argument.strip_prefix("--output=").or_else(|| argument.strip_prefix("-output=")) {
+            found = Some(path);
+        }
+    }
+    found
+}
+
+fn retire_output(arguments: &[String]) -> Option<std::thread::JoinHandle<()>> {
+    let path = output_argument(arguments)?;
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    let retired = format!("{path}.nanorust-ld-old-{}", std::process::id());
+    std::fs::rename(path, &retired).ok()?;
+    Some(std::thread::spawn(move || {
+        let _ = std::fs::remove_file(retired);
+    }))
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let retiring = retire_output(&arguments);
     let strict = std::env::var("NANORUST_LD_STRICT").is_ok_and(|value| value == "1");
     if let Ok(name) = std::env::var("NANORUST_CANARY")
         && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
@@ -187,6 +212,9 @@ fn main() -> ExitCode {
         && let Some(path) = &output.created
     {
         let _ = std::fs::remove_file(path);
+    }
+    if let Some(handle) = retiring {
+        let _ = handle.join();
     }
     match result {
         Ok(Outcome::Version) => {

@@ -140,8 +140,9 @@ pub fn link(
     linker.define_synthetic();
     gc::classify(&mut linker);
     mark("classify");
-    let mut frames = Vec::new();
-    for (index, object) in linker.objects.iter().enumerate() {
+    let parsed = par::map(linker.objects.len(), |index| {
+        let object = &linker.objects[index];
+        let mut frames = Vec::new();
         for section in 0..object.sections.len() as u32 {
             if object.state[section as usize] == input::STATE_EH_FRAME {
                 let frame = ehframe::EhFrame::parse(index as u32, object, section).map_err(|what| LinkError::Malformed {
@@ -151,6 +152,11 @@ pub fn link(
                 frames.push(frame);
             }
         }
+        Ok(frames)
+    });
+    let mut frames = Vec::new();
+    for result in parsed {
+        frames.extend(result?);
     }
     mark("eh_frame");
     if options.gc_sections {
