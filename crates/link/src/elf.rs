@@ -238,6 +238,13 @@ pub fn is_elf(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && bytes[..4] == *b"\x7fELF"
 }
 
+pub fn kind(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < EHDR_BYTES || !is_elf(bytes) {
+        return None;
+    }
+    Some(u16_at(bytes, 16))
+}
+
 pub fn header(bytes: &[u8]) -> Result<Header, &'static str> {
     if bytes.len() < EHDR_BYTES || !is_elf(bytes) {
         return Err("truncated ELF header");

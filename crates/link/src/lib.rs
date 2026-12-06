@@ -2,6 +2,7 @@ mod archive;
 mod args;
 mod ehframe;
 mod elf;
+mod fnid;
 mod gc;
 mod image;
 mod input;
@@ -139,7 +140,8 @@ pub enum Outcome {
         path: String,
         changed: usize,
         written: u64,
-        state: Vec<u8>,
+        rehashed: u64,
+        state: Vec<(u64, Vec<u8>)>,
     },
 }
 
@@ -160,7 +162,7 @@ pub fn link(
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
     }
-    match patch::try_patch(arguments, &options, files, output) {
+    match patch::try_patch(arguments, &options, files, output, mark) {
         Ok(outcome) => {
             mark("patch");
             return Ok(outcome);

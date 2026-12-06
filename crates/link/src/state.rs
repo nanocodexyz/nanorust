@@ -1,7 +1,7 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK03";
+pub const MAGIC: &[u8; 8] = b"NRLINK04";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
@@ -17,7 +17,9 @@ pub const SYMBOL_UNPLACED: u8 = 4;
 const HEADER_WORDS: usize = 40;
 const COUNTS_FIRST: usize = 28;
 const INPUT_BYTES: usize = 40;
-const OBJECT_BYTES: usize = 64;
+const OBJECT_BYTES: usize = 80;
+const FUNCTION_BYTES: usize = 48;
+const COUNT_FIELDS: usize = 8;
 const PLACED_BYTES: usize = 24;
 const GROUP_BYTES: usize = 8;
 const DYNAMIC_BYTES: usize = 20;
@@ -48,6 +50,17 @@ pub struct ObjectRecord {
     pub placed_count: u32,
     pub groups_first: u32,
     pub groups_count: u32,
+    pub functions_first: u32,
+    pub functions_count: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FunctionRecord {
+    pub hash: u64,
+    pub check: u64,
+    pub link: [u8; 16],
+    pub address: u64,
+    pub slot: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,6 +172,7 @@ pub struct Builder {
     pub objects: Vec<ObjectRecord>,
     pub placed: Vec<Placed>,
     pub groups: Vec<u64>,
+    pub functions: Vec<FunctionRecord>,
     pub symbols: Vec<SymbolRecord>,
     pub names: Vec<u8>,
 }
@@ -188,6 +202,7 @@ impl Builder {
                 + self.placed.len() * PLACED_BYTES
                 + dynamics.len() * DYNAMIC_BYTES
                 + self.groups.len() * GROUP_BYTES
+                + self.functions.len() * FUNCTION_BYTES
                 + self.symbols.len() * SYMBOL_BYTES
                 + self.names.len(),
         );
@@ -203,6 +218,7 @@ impl Builder {
             self.groups.len(),
             self.symbols.len(),
             self.names.len(),
+            self.functions.len(),
         ];
         for (slot, count) in counts.iter().enumerate() {
             words[COUNTS_FIRST + slot] = *count as u64;
@@ -228,6 +244,8 @@ impl Builder {
                 object.placed_count as u64,
                 object.groups_first as u64,
                 object.groups_count as u64,
+                object.functions_first as u64,
+                object.functions_count as u64,
             ] {
                 put(&mut bytes, value);
             }
@@ -263,6 +281,13 @@ impl Builder {
             }
         }
         bytes.extend_from_slice(&self.names);
+        for function in &self.functions {
+            put(&mut bytes, function.hash);
+            put(&mut bytes, function.check);
+            bytes.extend_from_slice(&function.link);
+            put(&mut bytes, function.address);
+            put(&mut bytes, function.slot as u64);
+        }
         bytes
     }
 }
@@ -289,6 +314,8 @@ pub struct State<'a> {
     dynamic_count: usize,
     groups_at: usize,
     group_count: usize,
+    functions_at: usize,
+    function_count: usize,
     symbols_at: usize,
     symbol_count: usize,
 }
@@ -303,7 +330,7 @@ impl<'a> State<'a> {
         let output_identity = [word(bytes, body), word(bytes, body + 8), word(bytes, body + 16)];
         let field = |index: usize| word(bytes, MAGIC.len() + index * 8);
         let header = Header::from_words(&field)?;
-        let counts: Vec<usize> = (0..7)
+        let counts: Vec<usize> = (0..COUNT_FIELDS)
             .map(|slot| usize::try_from(field(COUNTS_FIRST + slot)).ok())
             .collect::<Option<Vec<_>>>()?;
         let mut at = header_end;
@@ -319,6 +346,7 @@ impl<'a> State<'a> {
         let groups_at = region(counts[4], GROUP_BYTES)?;
         let symbols_at = region(counts[5], SYMBOL_BYTES)?;
         region(counts[6], 1)?;
+        let functions_at = region(counts[7], FUNCTION_BYTES)?;
         if at != body {
             return None;
         }
@@ -336,6 +364,8 @@ impl<'a> State<'a> {
             dynamic_count: counts[3],
             groups_at,
             group_count: counts[4],
+            functions_at,
+            function_count: counts[7],
             symbols_at,
             symbol_count: counts[5],
         })
@@ -374,6 +404,8 @@ impl<'a> State<'a> {
             placed_count: word(bytes, at + 40) as u32,
             groups_first: word(bytes, at + 48) as u32,
             groups_count: word(bytes, at + 56) as u32,
+            functions_first: word(bytes, at + 64) as u32,
+            functions_count: word(bytes, at + 72) as u32,
         }
     }
 
@@ -448,29 +480,47 @@ impl<'a> State<'a> {
             .find(|symbol| symbol.check == check)
     }
 
+    pub fn function(&self, index: usize) -> Option<FunctionRecord> {
+        if index >= self.function_count {
+            return None;
+        }
+        let at = self.functions_at + index * FUNCTION_BYTES;
+        let bytes = self.bytes;
+        Some(FunctionRecord {
+            hash: word(bytes, at),
+            check: word(bytes, at + 8),
+            link: bytes[at + 16..at + 32].try_into().expect("sixteen bytes"),
+            address: word(bytes, at + 32),
+            slot: word(bytes, at + 40) as u32,
+        })
+    }
+
     pub fn group(&self, index: usize) -> u64 {
         assert!(index < self.group_count);
         word(self.bytes, self.groups_at + index * GROUP_BYTES)
     }
 
-    pub fn rewrite(&self, header: &Header, inputs: &[InputRecord]) -> Vec<u8> {
+    pub fn edits(&self, header: &Header, inputs: &[InputRecord], retired: &[u32]) -> Vec<(u64, Vec<u8>)> {
         assert_eq!(inputs.len(), self.input_count);
-        let body = self.bytes.len() - IDENTITY_BYTES;
-        let mut bytes = self.bytes[..body].to_vec();
-        for (index, value) in header.words().into_iter().enumerate() {
-            let at = MAGIC.len() + index * 8;
-            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        for (index, input) in inputs.iter().enumerate() {
-            let at = self.inputs_at + index * INPUT_BYTES;
-            bytes[at..at + 8].copy_from_slice(&(input.kind as u64).to_le_bytes());
-            for (slot, value) in input.identity.iter().enumerate() {
-                bytes[at + 8 + slot * 8..at + 16 + slot * 8].copy_from_slice(&value.to_le_bytes());
+        let mut edits = Vec::with_capacity(2 + retired.len());
+        let words: Vec<u8> = header.words().iter().flat_map(|value| value.to_le_bytes()).collect();
+        edits.push((MAGIC.len() as u64, words));
+        let mut region = Vec::with_capacity(inputs.len() * INPUT_BYTES);
+        for input in inputs {
+            region.extend_from_slice(&(input.kind as u64).to_le_bytes());
+            for value in input.identity {
+                region.extend_from_slice(&value.to_le_bytes());
             }
-            bytes[at + 32..at + 36].copy_from_slice(&((input.hash >> 32) as u32).to_le_bytes());
-            bytes[at + 36..at + 40].copy_from_slice(&input.object.to_le_bytes());
+            region.extend_from_slice(&((input.hash >> 32) as u32).to_le_bytes());
+            region.extend_from_slice(&input.object.to_le_bytes());
         }
-        bytes
+        edits.push((self.inputs_at as u64, region));
+        for &index in retired {
+            if (index as usize) < self.function_count {
+                edits.push(((self.functions_at + index as usize * FUNCTION_BYTES + 16) as u64, vec![0; 16]));
+            }
+        }
+        edits
     }
 }
 
@@ -483,11 +533,39 @@ pub fn hash_bytes(parts: &[&[u8]]) -> u64 {
     hasher.finish()
 }
 
-pub fn content_hash(bytes: &[u8]) -> u64 {
-    let digest = crate::image::digest(bytes);
-    let high = u64::from_le_bytes(digest[..8].try_into().expect("digest has eight bytes"));
-    let low = u64::from_le_bytes(digest[8..16].try_into().expect("digest has sixteen bytes"));
-    (high ^ low) & HASH_HIGH_MASK
+const HASH_CHUNK_BYTES: usize = 1 << 22;
+
+pub fn content_hashes(blobs: &[&[u8]]) -> Vec<u64> {
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    for (blob, bytes) in blobs.iter().enumerate() {
+        let mut start = 0;
+        loop {
+            chunks.push((blob, start));
+            start += HASH_CHUNK_BYTES;
+            if start >= bytes.len() {
+                break;
+            }
+        }
+    }
+    let digests = crate::par::map(chunks.len(), |index| {
+        let (blob, start) = chunks[index];
+        let bytes = blobs[blob];
+        crate::image::digest(&bytes[start.min(bytes.len())..(start + HASH_CHUNK_BYTES).min(bytes.len())])
+    });
+    let mut hashes = vec![0u64; blobs.len()];
+    let mut position = 0;
+    for (blob, slot) in hashes.iter_mut().enumerate() {
+        let mut joined = Vec::new();
+        while position < chunks.len() && chunks[position].0 == blob {
+            joined.extend_from_slice(&digests[position]);
+            position += 1;
+        }
+        let digest = crate::image::digest(&joined);
+        let high = u64::from_le_bytes(digest[..8].try_into().expect("digest has eight bytes"));
+        let low = u64::from_le_bytes(digest[8..16].try_into().expect("digest has sixteen bytes"));
+        *slot = (high ^ low ^ blobs[blob].len() as u64) & HASH_HIGH_MASK;
+    }
+    hashes
 }
 
 pub fn symbol_key(name: &[u8], version: &[u8]) -> u64 {

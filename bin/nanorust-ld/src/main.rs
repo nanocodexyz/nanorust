@@ -256,6 +256,28 @@ fn component(wall_us: u128, written_bytes: u64) {
     }
 }
 
+fn save_edits(path: &str, edits: &[(u64, Vec<u8>)]) {
+    use std::os::unix::fs::FileExt;
+    let state_path = stable_path(path, "nanorust-link");
+    let image = image_path(path);
+    if !std::path::Path::new(path).exists() {
+        let _ = std::fs::hard_link(&image, path);
+    }
+    let updated = (|| -> Option<()> {
+        let identity = identity_of(&image)?;
+        let file = OpenOptions::new().read(true).write(true).open(&state_path).ok()?;
+        let length = file.metadata().ok()?.len();
+        for (offset, bytes) in edits {
+            file.write_all_at(bytes, *offset).ok()?;
+        }
+        let trailer: Vec<u8> = identity.iter().flat_map(|value| value.to_le_bytes()).collect();
+        file.write_all_at(&trailer, length.checked_sub(trailer.len() as u64)?).ok()
+    })();
+    if updated.is_none() {
+        let _ = std::fs::remove_file(&state_path);
+    }
+}
+
 fn save_state(path: &str, mut state: Vec<u8>) {
     let state_path = stable_path(path, "nanorust-link");
     let image = image_path(path);
@@ -318,12 +340,15 @@ fn main() -> ExitCode {
     let start = std::time::Instant::now();
     let stats = std::env::var("NANORUST_LD_STATS").is_ok_and(|value| value == "1");
     let mut last = start;
+    let mut phases = String::new();
     let mut mark = |phase: &'static str| {
+        let now = std::time::Instant::now();
+        let elapsed = (now - last).as_secs_f64() * 1e3;
         if stats {
-            let now = std::time::Instant::now();
-            eprintln!("nanorust-ld phase {phase} ms={:.1}", (now - last).as_secs_f64() * 1e3);
-            last = now;
+            eprintln!("nanorust-ld phase {phase} ms={elapsed:.1}");
         }
+        phases.push_str(&format!(" {phase}={elapsed:.1}"));
+        last = now;
     };
     let mut notes = Vec::new();
     let result = nanorust_link::link(&arguments, &disk, &mut output, &mut mark, &mut notes);
@@ -355,7 +380,7 @@ fn main() -> ExitCode {
                 eprintln!("nanorust-ld total_ms={:.1}", start.elapsed().as_secs_f64() * 1e3);
             }
             log(&format!(
-                "linked {path} bytes={bytes} us={} {}",
+                "linked {path} bytes={bytes} us={} {} ms:{phases}",
                 start.elapsed().as_micros(),
                 notes.join("; ")
             ));
@@ -366,20 +391,24 @@ fn main() -> ExitCode {
             path,
             changed,
             written,
+            rehashed,
             state,
         }) => {
             if let Err(error) = output.finish() {
                 eprintln!("nanorust-ld: {error}");
                 return ExitCode::FAILURE;
             }
-            save_state(&path, state);
+            save_edits(&path, &state);
             if stats {
                 eprintln!(
                     "nanorust-ld patched objects={changed} total_ms={:.1}",
                     start.elapsed().as_secs_f64() * 1e3
                 );
             }
-            log(&format!("patched {path} objects={changed} us={}", start.elapsed().as_micros()));
+            log(&format!(
+                "patched {path} objects={changed} written={written} rehashed={rehashed} us={} ms:{phases}",
+                start.elapsed().as_micros()
+            ));
             component(start.elapsed().as_micros(), written);
             ExitCode::SUCCESS
         }

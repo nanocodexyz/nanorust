@@ -421,7 +421,7 @@ impl<'a> Linker<'a> {
         }
         let files = self.files;
         let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
-        let command_line_object = elf::is_elf(bytes) && elf::header(bytes).is_ok_and(|header| header.kind == elf::ET_REL);
+        let command_line_object = elf::kind(bytes) == Some(elf::ET_REL);
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if command_line_object {
@@ -432,8 +432,7 @@ impl<'a> Linker<'a> {
             source: if command_line_object { self.sources.len() as u32 } else { NONE },
         });
         if elf::is_elf(bytes) {
-            let header = elf::header(bytes).map_err(|what| Self::malformed(path, what))?;
-            if header.kind == elf::ET_DYN {
+            if elf::kind(bytes) == Some(elf::ET_DYN) {
                 if self.loaded_shared.insert(path.to_string()) {
                     self.names.push(path.to_string());
                     self.sources.push(Source::Shared {
@@ -491,7 +490,7 @@ impl<'a> Linker<'a> {
         let files = self.files;
         let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
         let elf_file = elf::is_elf(bytes);
-        let object = elf_file && elf::header(bytes).is_ok_and(|header| header.kind == elf::ET_REL);
+        let object = elf::kind(bytes) == Some(elf::ET_REL);
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if object {

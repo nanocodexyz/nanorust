@@ -293,7 +293,9 @@ impl Toolchain {
             command
                 .args(["-C", "linker-features=-lld", "-C", "link-arg=-fuse-ld=mold", "-C"])
                 .arg(format!("link-arg=-B{}", directory.display()))
-                .env("NANORUST_LD_STRICT", "1");
+                .env("NANORUST_LD_STRICT", "1")
+                .env("NANORUST_FNIDS", "1")
+                .env("NANORUST_FNCACHE", "null");
         }
         let output = run_command(&mut command, Duration::from_secs(COMPILE_TIMEOUT_SECONDS)).map_err(CompileError::Failed)?;
         if output.status == "timeout" {

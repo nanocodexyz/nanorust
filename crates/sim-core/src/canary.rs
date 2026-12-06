@@ -85,6 +85,7 @@ pub enum Canary {
     LtoFastKeepsUpstreamWeak,
     LinkRelativeAddend,
     LinkPatchSkipsTrampolines,
+    LinkPatchKeepsChangedFunction,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
     SyntaxModuleDirIgnoresParent,
@@ -210,6 +211,7 @@ impl Canary {
         Canary::LtoFastKeepsUpstreamWeak,
         Canary::LinkRelativeAddend,
         Canary::LinkPatchSkipsTrampolines,
+        Canary::LinkPatchKeepsChangedFunction,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
         Canary::SyntaxModuleDirIgnoresParent,
@@ -302,6 +304,7 @@ impl Canary {
             Canary::LtoFastKeepsUpstreamWeak => "lto-fast-keeps-upstream-weak",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
+            Canary::LinkPatchKeepsChangedFunction => "link-patch-keeps-changed-function",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
@@ -321,6 +324,7 @@ impl Canary {
             | Canary::CguSplitKeepsInternal
             | Canary::LinkRelativeAddend
             | Canary::LinkPatchSkipsTrampolines
+            | Canary::LinkPatchKeepsChangedFunction
             | Canary::LowerShardKeepsLocal => Check::RustPrograms,
             Canary::SyntaxCallSpan
             | Canary::SyntaxLayoutIgnoresColumns

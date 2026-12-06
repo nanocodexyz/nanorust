@@ -31,7 +31,7 @@ enum Resolved {
 }
 
 type Dynamics = (Vec<(u64, u64, i64)>, Vec<(u64, u64, i64)>);
-type InputChanges = (Vec<(state::Identity, u64)>, Vec<(usize, u32)>);
+type InputChanges = (Vec<(state::Identity, u64)>, Vec<(usize, u32)>, u64);
 
 fn split_version(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().position(|&byte| byte == b'@') {
@@ -169,6 +169,8 @@ struct Changed<'a> {
     path: String,
     live: Vec<bool>,
     addresses: Vec<u64>,
+    kept: Vec<bool>,
+    old_functions: Vec<(u32, u64, u32)>,
 }
 
 #[derive(Default)]
@@ -176,6 +178,7 @@ struct Patch {
     writes: Vec<(u64, Vec<u8>)>,
     dynamics: Dynamics,
     fdes: Vec<(u64, u64)>,
+    trampolines: Vec<u64>,
 }
 
 fn class_of(flags: u64) -> usize {
@@ -404,27 +407,119 @@ impl<'s, 'a> Patcher<'s, 'a> {
             anchored[sym.shndx as usize] = true;
             addresses[sym.shndx as usize] = start;
         }
+        let mut reused = anchored.clone();
+        let old_placed: FastMap<u64, state::Placed> = (entry.record.placed_first..entry.record.placed_first + entry.record.placed_count)
+            .filter_map(|index| self.state.placed(index as usize))
+            .map(|placed| (placed.name, placed))
+            .collect();
         for section in 0..count {
-            if !entry.live[section] || anchored[section] {
-                continue;
-            }
             let header = object.sections[section];
-            if header.flags & elf::SHF_TLS != 0 {
-                let name = state::hash_bytes(&[object.section_name(section as u32)]);
-                let old = (entry.record.placed_first..entry.record.placed_first + entry.record.placed_count)
-                    .filter_map(|index| self.state.placed(index as usize))
-                    .find(|placed| placed.name == name)
-                    .ok_or("a thread-local section is new")?;
-                if header.size > old.slot || old.address % header.align != 0 {
-                    return Err("a thread-local section grew".to_string());
-                }
-                addresses[section] = old.address;
+            if !entry.live[section] || anchored[section] || header.flags & elf::SHF_EXECINSTR != 0 {
                 continue;
             }
-            addresses[section] = self.grow(class_of(header.flags), header.size, header.align)?;
+            let name = state::hash_bytes(&[object.section_name(section as u32)]);
+            let old = old_placed
+                .get(&name)
+                .filter(|old| header.size <= old.slot && old.address % header.align == 0);
+            if let Some(old) = old {
+                addresses[section] = old.address;
+                reused[section] = true;
+            } else if header.flags & elf::SHF_TLS != 0 {
+                return Err("a thread-local section is new or grew".to_string());
+            } else {
+                addresses[section] = self.grow(class_of(header.flags), header.size, header.align)?;
+            }
         }
+        let (kept, old_functions) = self.keep(entry, &mut addresses, &reused);
+        for section in 0..count {
+            let header = object.sections[section];
+            if entry.live[section] && header.flags & elf::SHF_EXECINSTR != 0 && !kept[section] {
+                addresses[section] = self.grow(0, header.size, header.align)?;
+            }
+        }
+        entry.kept = kept;
+        entry.old_functions = old_functions;
         entry.addresses = addresses;
         Ok(())
+    }
+
+    fn keep(&self, entry: &Changed, addresses: &mut [u64], reused: &[bool]) -> (Vec<bool>, Vec<(u32, u64, u32)>) {
+        let object = &entry.object;
+        let count = object.sections.len();
+        let mut kept = vec![false; count];
+        let mut old_functions = Vec::new();
+        let Some(table) = (0..count as u32).find(|&section| object.name_is(section, crate::fnid::SECTION)) else {
+            return (kept, old_functions);
+        };
+        let Some(entries) = crate::fnid::decode(object.data(table)) else {
+            return (kept, old_functions);
+        };
+        let mut old: FastMap<(u64, u64), (u32, state::FunctionRecord)> = FastMap::default();
+        for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
+            if let Some(record) = self.state.function(index as usize) {
+                old.insert((record.hash, record.check), (index, record));
+                old_functions.push((index, record.address, record.slot));
+            }
+        }
+        let mut by_name: FastMap<&[u8], u32> = FastMap::default();
+        let mut redirected = vec![false; count];
+        for index in 1..object.symbol_count() {
+            let sym = object.symbol(index);
+            if sym.kind() == elf::STT_FUNC && sym.regular() {
+                let name = object.symbol_name(&sym);
+                by_name.insert(name, index);
+                if old.contains_key(&(state::symbol_key(name, b""), state::symbol_check(name, b""))) {
+                    redirected[sym.shndx as usize] = true;
+                }
+            }
+        }
+        for (name, link) in entries {
+            let Some(&index) = by_name.get(name) else { continue };
+            let sym = object.symbol(index);
+            let section = sym.shndx as usize;
+            let header = object.sections[section];
+            if !entry.live[section] || header.flags & elf::SHF_EXECINSTR == 0 || sym.value != 0 {
+                continue;
+            }
+            let Some(&(_, record)) = old.get(&(state::symbol_key(name, b""), state::symbol_check(name, b""))) else {
+                continue;
+            };
+            let stale = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsChangedFunction);
+            if record.link == [0; 16]
+                || (record.link != link && !stale)
+                || header.size > record.slot as u64
+                || record.address % header.align != 0
+            {
+                continue;
+            }
+            kept[section] = true;
+            addresses[section] = record.address;
+        }
+        for section in 0..count {
+            if !kept[section] {
+                continue;
+            }
+            let table = object.relocations(section as u32);
+            let stable = (0..table.len() / elf::RELA_BYTES).all(|index| {
+                let rela = elf::rela_at(table, index);
+                if rela.symbol >= object.symbol_count() {
+                    return false;
+                }
+                let sym = object.symbol(rela.symbol);
+                let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
+                if !local || !sym.regular() {
+                    return true;
+                }
+                let target = sym.shndx as usize;
+                let code = object.sections[target].flags & elf::SHF_EXECINSTR != 0;
+                kept[target] || (code && redirected[target]) || (!code && reused[target])
+            });
+            if !stable {
+                kept[section] = false;
+                addresses[section] = UNPLACED;
+            }
+        }
+        (kept, old_functions)
     }
 
     fn relocate_section(
@@ -439,7 +534,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let object = &entry.object;
         let header = object.sections[section as usize];
         let address = entry.addresses[section as usize];
-        if header.kind == elf::SHT_NOBITS {
+        if header.kind == elf::SHT_NOBITS || entry.kept[section as usize] {
             return Ok(());
         }
         let mut bytes = object.data(section).to_vec();
@@ -492,7 +587,8 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 let target = item.target as usize;
                 let moved = item.target != EH_NONE
                     && entry.addresses.get(target).is_some_and(|&address| address != UNPLACED)
-                    && object.sections[target].flags & elf::SHF_EXECINSTR != 0;
+                    && object.sections[target].flags & elf::SHF_EXECINSTR != 0
+                    && !entry.kept[target];
                 frame.records[index].live = moved;
                 if moved {
                     frame.records[item.cie as usize].live = true;
@@ -552,37 +648,59 @@ impl<'s, 'a> Patcher<'s, 'a> {
         Ok(())
     }
 
+    fn trampoline(&self, at: u64, slot: u64, target: u64, name: &[u8], patch: &mut Patch) -> Result<(), String> {
+        if slot < TRAMPOLINE_BYTES {
+            return Err(format!("{} is too small for a trampoline", String::from_utf8_lossy(name)));
+        }
+        let displacement = target as i64 - (at as i64 + TRAMPOLINE_BYTES as i64);
+        let mut bytes = vec![OPCODE_JUMP, 0, 0, 0, 0];
+        write_i32(&mut bytes, 1, displacement).ok_or("trampoline out of range")?;
+        patch.writes.push((at, bytes));
+        patch.trampolines.push(at);
+        Ok(())
+    }
+
     fn trampolines(&self, changed: &[Changed], patch: &mut Patch) -> Result<(), String> {
         if nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchSkipsTrampolines) {
             return Ok(());
         }
         for entry in changed {
             let object = &entry.object;
-            for index in object.first_global..object.symbol_count() {
+            let old: FastMap<u64, (u64, u32)> = entry
+                .old_functions
+                .iter()
+                .map(|&(_, address, slot)| (address, (address, slot)))
+                .collect();
+            let mut by_key: FastMap<(u64, u64), u64> = FastMap::default();
+            for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
+                if let Some(record) = self.state.function(index as usize) {
+                    by_key.insert((record.hash, record.check), record.address);
+                }
+            }
+            for index in 1..object.symbol_count() {
                 let sym = object.symbol(index);
-                if !sym.regular() || entry.addresses[sym.shndx as usize] == UNPLACED {
+                if !sym.regular() || entry.addresses[sym.shndx as usize] == UNPLACED || entry.kept[sym.shndx as usize] {
                     continue;
                 }
                 if object.sections[sym.shndx as usize].flags & elf::SHF_EXECINSTR == 0 {
                     continue;
                 }
-                let Some(record) = self.record(object.symbol_name(&sym), b"") else {
-                    continue;
-                };
-                if record.kind != state::SYMBOL_DEFINED {
-                    continue;
-                }
-                if (record.slot as u64) < TRAMPOLINE_BYTES {
-                    return Err(format!(
-                        "{} is too small for a trampoline",
-                        String::from_utf8_lossy(object.symbol_name(&sym))
-                    ));
-                }
+                let name = object.symbol_name(&sym);
                 let target = entry.addresses[sym.shndx as usize].wrapping_add(sym.value);
-                let displacement = target as i64 - (record.value as i64 + TRAMPOLINE_BYTES as i64);
-                let mut bytes = vec![OPCODE_JUMP, 0, 0, 0, 0];
-                write_i32(&mut bytes, 1, displacement).ok_or("trampoline out of range")?;
-                patch.writes.push((record.value, bytes));
+                let global = index >= object.first_global && sym.binding() != elf::STB_LOCAL;
+                if global
+                    && let Some(record) = self.record(name, b"")
+                    && record.kind == state::SYMBOL_DEFINED
+                {
+                    self.trampoline(record.value, record.slot as u64, target, name, patch)?;
+                    continue;
+                }
+                if sym.kind() == elf::STT_FUNC
+                    && let Some(&address) = by_key.get(&(state::symbol_key(name, b""), state::symbol_check(name, b"")))
+                    && let Some(&(_, slot)) = old.get(&address)
+                {
+                    self.trampoline(address, slot as u64, target, name, patch)?;
+                }
             }
         }
         Ok(())
@@ -594,22 +712,42 @@ pub fn state_path(output: &str) -> String {
 }
 
 fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files) -> Result<InputChanges, String> {
-    let checks = crate::par::map(linker.resolved.len(), |index| -> Option<(state::Identity, u64, bool)> {
+    let identities = crate::par::map(linker.resolved.len(), |index| files.identity(&linker.resolved[index].path));
+    let mut suspects = Vec::new();
+    for (index, identity) in identities.iter().enumerate() {
         let input = &linker.resolved[index];
         let record = old.input(index);
-        if input.kind != record.kind {
-            return None;
+        if input.kind == record.kind && input.kind == state::INPUT_OBJECT && identity.is_some_and(|identity| identity != record.identity) {
+            suspects.push(index);
         }
-        let identity = files.identity(&input.path)?;
-        if identity == record.identity {
-            return Some((identity, record.hash, false));
-        }
-        if input.kind != state::INPUT_OBJECT {
-            return None;
-        }
-        let hash = state::content_hash(files.read(&input.path)?);
-        Some((identity, hash, hash != record.hash))
-    });
+    }
+    let blobs: Vec<&[u8]> = suspects
+        .iter()
+        .map(|&index| files.read(&linker.resolved[index].path).unwrap_or(&[]))
+        .collect();
+    let rehashed: u64 = blobs.iter().map(|blob| blob.len() as u64).sum();
+    let mut fresh = suspects.iter().copied().zip(state::content_hashes(&blobs)).peekable();
+    let checks: Vec<Option<(state::Identity, u64, bool)>> = identities
+        .iter()
+        .enumerate()
+        .map(|(index, identity)| {
+            let input = &linker.resolved[index];
+            let record = old.input(index);
+            let identity = (*identity)?;
+            if input.kind != record.kind {
+                return None;
+            }
+            if identity == record.identity {
+                return Some((identity, record.hash, false));
+            }
+            if input.kind != state::INPUT_OBJECT {
+                return None;
+            }
+            let (suspect, hash) = fresh.next_if(|&(suspect, _)| suspect == index)?;
+            assert_eq!(suspect, index);
+            Some((identity, hash, hash != record.hash))
+        })
+        .collect();
     let mut changed = Vec::new();
     let mut identities = Vec::with_capacity(checks.len());
     for (index, check) in checks.into_iter().enumerate() {
@@ -624,7 +762,7 @@ fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files) -> Result<Inp
             changed.push((index, object));
         }
     }
-    Ok((identities, changed))
+    Ok((identities, changed, rehashed))
 }
 
 fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String> {
@@ -708,7 +846,13 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     Ok(())
 }
 
-pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, output: &mut dyn OutputFile) -> Result<Outcome, String> {
+pub fn try_patch(
+    arguments: &[String],
+    options: &Options,
+    files: &dyn Files,
+    output: &mut dyn OutputFile,
+    mark: &mut dyn FnMut(&'static str),
+) -> Result<Outcome, String> {
     let bytes = files
         .read(&output.state_path(&options.output))
         .ok_or("no state from a previous link")?;
@@ -725,8 +869,10 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
     if linker.resolved.len() != old.input_count() {
         return Err("the input list changed".to_string());
     }
-    let (identities, changed) = changed_inputs(&old, &linker, files)?;
+    let (identities, changed, rehashed) = changed_inputs(&old, &linker, files)?;
+    mark("patch_inputs");
     let mut written = 0u64;
+    let mut retired: Vec<u32> = Vec::new();
     let mut patcher = Patcher {
         state: &old,
         header: old.header,
@@ -743,13 +889,28 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
                 path,
                 live: Vec::new(),
                 addresses: Vec::new(),
+                kept: Vec::new(),
+                old_functions: Vec::new(),
             });
         }
+        mark("patch_parse");
         let mut patch = build(&mut patcher, &mut entries)?;
+        mark("patch_build");
         let out = output
             .existing(&options.output, old.header.output_bytes)
             .ok_or("the output cannot be opened for patching")?;
         apply_patch(&mut patcher, &mut patch, out)?;
+        mark("patch_apply");
+        let trampolined: crate::FastSet<u64> = patch.trampolines.iter().copied().collect();
+        for entry in &entries {
+            retired.extend(
+                entry
+                    .old_functions
+                    .iter()
+                    .filter(|(_, address, _)| trampolined.contains(address))
+                    .map(|&(index, _, _)| index),
+            );
+        }
         written = patch.writes.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>()
             + ((patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES) as u64
             + patch.fdes.len() as u64 * EH_HDR_ENTRY_BYTES;
@@ -767,11 +928,12 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
             }
         })
         .collect();
-    let bytes = old.rewrite(&patcher.header, &inputs);
+    let edits = old.edits(&patcher.header, &inputs, &retired);
     Ok(Outcome::Patched {
         path: options.output.clone(),
         changed: changed.len(),
         written,
-        state: bytes,
+        rehashed,
+        state: edits,
     })
 }

@@ -2517,6 +2517,41 @@ impl<'l, 'a> Image<'l, 'a> {
         slots
     }
 
+    fn function_records(&self, object: u32, slots: &FastMap<(u32, u32), u64>) -> Vec<state::FunctionRecord> {
+        let file = &self.linker.objects[object as usize];
+        let Some(table) = (0..file.sections.len() as u32).find(|&section| file.name_is(section, crate::fnid::SECTION)) else {
+            return Vec::new();
+        };
+        let Some(entries) = crate::fnid::decode(file.data(table)) else {
+            return Vec::new();
+        };
+        let mut by_name: FastMap<&[u8], u32> = FastMap::default();
+        for index in 1..file.symbol_count() {
+            let sym = file.symbol(index);
+            if sym.kind() == elf::STT_FUNC && sym.regular() {
+                by_name.insert(file.symbol_name(&sym), index);
+            }
+        }
+        let mut records = Vec::with_capacity(entries.len());
+        for (name, link) in entries {
+            let Some(&index) = by_name.get(name) else { continue };
+            let sym = file.symbol(index);
+            let base = self.addresses[object as usize][sym.shndx as usize];
+            if base == u64::MAX {
+                continue;
+            }
+            let slot = slots.get(&(object, sym.shndx)).map_or(0, |&slot| slot.saturating_sub(sym.value));
+            records.push(state::FunctionRecord {
+                hash: state::symbol_key(name, b""),
+                check: state::symbol_check(name, b""),
+                link,
+                address: base + sym.value,
+                slot: u32::try_from(slot).unwrap_or(u32::MAX),
+            });
+        }
+        records
+    }
+
     fn growth_region(&self, synthetic: Synthetic) -> [u64; 3] {
         let (address, size) = self.synthetic_address(synthetic);
         [address, size, 0]
@@ -2550,16 +2585,27 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let slots = self.slots(&command_line);
         mark("state_slots");
-        let hashes = crate::par::map(linker.resolved.len(), |index| {
-            let input = &linker.resolved[index];
-            let identity = linker.files.identity(&input.path).unwrap_or([0; 3]);
-            let hash = if input.kind == state::INPUT_OBJECT {
-                linker.files.read(&input.path).map_or(0, state::content_hash)
-            } else {
-                0
-            };
-            (identity, hash)
+        let identities = crate::par::map(linker.resolved.len(), |index| {
+            linker.files.identity(&linker.resolved[index].path).unwrap_or([0; 3])
         });
+        let blobs: Vec<&[u8]> = linker
+            .resolved
+            .iter()
+            .map(|input| {
+                if input.kind == state::INPUT_OBJECT {
+                    linker.files.read(&input.path).unwrap_or(&[])
+                } else {
+                    &[]
+                }
+            })
+            .collect();
+        let object_hashes = state::content_hashes(&blobs);
+        let hashes: Vec<(state::Identity, u64)> = identities
+            .into_iter()
+            .zip(object_hashes)
+            .zip(linker.resolved.iter())
+            .map(|((identity, hash), input)| (identity, if input.kind == state::INPUT_OBJECT { hash } else { 0 }))
+            .collect();
         mark("state_hashes");
         let command_objects: Vec<u32> = linker
             .resolved
@@ -2575,7 +2621,7 @@ impl<'l, 'a> Image<'l, 'a> {
             for section in 0..file.sections.len() as u32 {
                 let header = file.sections[section as usize];
                 let address = self.addresses[object as usize][section as usize];
-                if address != u64::MAX && header.flags & elf::SHF_TLS != 0 {
+                if address != u64::MAX && header.flags & elf::SHF_EXECINSTR == 0 && header.flags & elf::SHF_ALLOC != 0 {
                     placed.push(state::Placed {
                         name: state::hash_bytes(&[file.section_name(section)]),
                         section,
@@ -2599,12 +2645,14 @@ impl<'l, 'a> Image<'l, 'a> {
                     groups.push(state::hash_bytes(&[file.symbol_name(&file.symbol(header.info))]));
                 }
             }
-            (placed, groups)
+            let functions = self.function_records(object, &slots);
+            (placed, groups, functions)
         });
         let mut inputs = Vec::with_capacity(linker.resolved.len());
         let mut objects = Vec::new();
         let mut all_placed: Vec<state::Placed> = Vec::new();
         let mut groups: Vec<u64> = Vec::new();
+        let mut functions: Vec<state::FunctionRecord> = Vec::new();
         let mut wanted = vec![false; linker.symbols.len()];
         let mut per_object = per_object.into_iter();
         for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
@@ -2619,7 +2667,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         wanted[id as usize] = true;
                     }
                 }
-                let (placed, object_groups) = per_object.next().expect("one record per command-line object");
+                let (placed, object_groups, object_functions) = per_object.next().expect("one record per command-line object");
                 objects.push(state::ObjectRecord {
                     interface: 0,
                     sections: file.sections.len() as u32,
@@ -2629,7 +2677,10 @@ impl<'l, 'a> Image<'l, 'a> {
                     placed_count: placed.len() as u32,
                     groups_first: groups.len() as u32,
                     groups_count: object_groups.len() as u32,
+                    functions_first: functions.len() as u32,
+                    functions_count: object_functions.len() as u32,
                 });
+                functions.extend(object_functions);
                 all_placed.extend(placed);
                 groups.extend(object_groups);
             }
@@ -2720,6 +2771,7 @@ impl<'l, 'a> Image<'l, 'a> {
             objects,
             placed: all_placed,
             groups,
+            functions,
             symbols,
             names,
         };
