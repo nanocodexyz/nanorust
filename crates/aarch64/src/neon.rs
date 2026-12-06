@@ -773,7 +773,11 @@ impl Neon {
                     ShaOp::Sha512h2 => ("sha512h2", "2d", true),
                     ShaOp::Sha512su1 => ("sha512su1", "2d", false),
                 };
-                let middle = if matches!(op, ShaOp::Sha1c | ShaOp::Sha1p | ShaOp::Sha1m) { 's' } else { 'q' };
+                let middle = if matches!(op, ShaOp::Sha1c | ShaOp::Sha1p | ShaOp::Sha1m) {
+                    's'
+                } else {
+                    'q'
+                };
                 if scalar {
                     format!(
                         "{name} {}, {}, {}.{arrangement}",
@@ -918,11 +922,7 @@ impl Neon {
                 rn: g(rn),
                 rm: g(rm),
             },
-            Neon::ShaTwo { op, rd, rn } => Neon::ShaTwo {
-                op,
-                rd: g(rd),
-                rn: g(rn),
-            },
+            Neon::ShaTwo { op, rd, rn } => Neon::ShaTwo { op, rd: g(rd), rn: g(rn) },
             Neon::Pmull { high, rd, rn, rm } => Neon::Pmull {
                 high,
                 rd: g(rd),

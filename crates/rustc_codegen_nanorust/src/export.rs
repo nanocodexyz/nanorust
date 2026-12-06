@@ -24,6 +24,12 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let mut crates = vec![LOCAL_CRATE];
     match std::env::var("NANORUST_EXPORT_EXTERN") {
         Ok(value) if value == "1" => crates.extend(tcx.crates(()).iter().copied()),
+        Ok(value) if value == "missing" => crates.extend(
+            tcx.crates(())
+                .iter()
+                .copied()
+                .filter(|&cnum| !dir.join(record_name(tcx, cnum)).exists()),
+        ),
         Ok(value) if !value.is_empty() && value != "0" => {
             let names: Vec<&str> = value.split(',').collect();
             crates.extend(
@@ -72,7 +78,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
             }
         }
-        let name = format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64());
+        let name = record_name(tcx, cnum);
         let path = dir.join(&name);
         let temporary = dir.join(format!(".{name}.{}", std::process::id()));
         if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
@@ -85,6 +91,10 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             elapsed.as_secs_f64() * 1000.0
         );
     }
+}
+
+fn record_name(tcx: TyCtxt<'_>, cnum: CrateNum) -> String {
+    format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64())
 }
 
 fn kind_code(kind: DefKind) -> schema::DefKind {
