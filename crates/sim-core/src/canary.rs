@@ -40,6 +40,7 @@ pub enum Canary {
     VerifyKeepsDurations,
     VerifyIgnoresStdout,
     X86MirrorKeepsDefs,
+    X86LayoutFallthrough,
 }
 
 impl Check {
@@ -100,6 +101,7 @@ impl Canary {
         Canary::VerifyKeepsDurations,
         Canary::VerifyIgnoresStdout,
         Canary::X86MirrorKeepsDefs,
+        Canary::X86LayoutFallthrough,
     ];
 
     pub fn name(self) -> &'static str {
@@ -129,6 +131,7 @@ impl Canary {
             Canary::VerifyKeepsDurations => "verify-keeps-durations",
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
+            Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
         }
     }
 
@@ -154,7 +157,10 @@ impl Canary {
             | Canary::VerifyIgnoresStdout => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
-            Canary::AllocatorIgnoresClobbers | Canary::AllocatorBackEdgeLiveness | Canary::X86MirrorKeepsDefs => Check::Native,
+            Canary::AllocatorIgnoresClobbers
+            | Canary::AllocatorBackEdgeLiveness
+            | Canary::X86MirrorKeepsDefs
+            | Canary::X86LayoutFallthrough => Check::Native,
         }
     }
 

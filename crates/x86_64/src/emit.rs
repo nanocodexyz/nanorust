@@ -1,7 +1,7 @@
 use crate::compile::{SCRATCH_GPR, SCRATCH_XMM};
 use crate::encode::Encoder;
 use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem};
-use crate::minst::{Amode, CallTarget, Extend, MInst, gpr_preg, xmm_preg};
+use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst, gpr_preg, xmm_preg};
 use crate::regs::{Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -76,7 +76,7 @@ impl Mirrors {
     }
 }
 
-fn inherited_states(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<u32>) {
+fn inherited_states(func: &MachFunction<MInst>, position: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let count = func.blocks.len();
     let mut preds: Vec<u32> = vec![BLOCK_NONE; count];
     let mut many: Vec<bool> = vec![false; count];
@@ -90,7 +90,7 @@ fn inherited_states(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<u32>) {
         let plain = edges == targets && !func.insts[block.insts_end as usize - 1].has_table_targets();
         for &successor in &edges {
             let slot = successor as usize;
-            if preds[slot] != BLOCK_NONE || !plain || successor as usize <= index {
+            if preds[slot] != BLOCK_NONE || !plain || position[slot] <= position[index] {
                 many[slot] = true;
             }
             preds[slot] = index as u32;
@@ -108,6 +108,64 @@ fn inherited_states(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<u32>) {
 }
 
 const BLOCK_NONE: u32 = u32::MAX;
+
+fn block_order(func: &MachFunction<MInst>, forward: &[u32]) -> Vec<u32> {
+    let count = func.blocks.len();
+    let mut cold: Vec<bool> = vec![false; count];
+    let mut targets: Vec<u32> = Vec::new();
+    for block in &func.blocks {
+        for inst in block.insts_start..block.insts_end {
+            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                && landing_pad != LANDING_PAD_NONE
+            {
+                cold[landing_pad as usize] = true;
+            }
+        }
+    }
+    for (index, block) in func.blocks.iter().enumerate() {
+        if matches!(func.insts[block.insts_end as usize - 1], MInst::Trap) {
+            cold[index] = true;
+        }
+    }
+    let mut placed: Vec<bool> = vec![false; count];
+    let mut order: Vec<u32> = Vec::with_capacity(count);
+    let mut seed = 0usize;
+    let mut cold_pass = false;
+    while order.len() < count {
+        while seed < count && (placed[seed] || cold[seed] != cold_pass) {
+            seed += 1;
+        }
+        if seed == count {
+            assert!(!cold_pass, "every block is placed");
+            cold_pass = true;
+            seed = 0;
+            continue;
+        }
+        let mut current = seed as u32;
+        loop {
+            placed[current as usize] = true;
+            order.push(current);
+            let block = func.blocks[current as usize];
+            targets.clear();
+            match func.insts[block.insts_end as usize - 1] {
+                MInst::Jmp { target } => targets.push(forward[target as usize]),
+                MInst::Jcc { taken, not_taken, .. } => {
+                    targets.push(forward[not_taken as usize]);
+                    targets.push(forward[taken as usize]);
+                }
+                _ => {}
+            }
+            let Some(&next) = targets
+                .iter()
+                .find(|target| !placed[**target as usize] && cold[**target as usize] == cold_pass)
+            else {
+                break;
+            };
+            current = next;
+        }
+    }
+    order
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -888,11 +946,17 @@ pub fn emit_function(
     };
     emitter.prologue(cfi);
     let forward = forwarding_targets(func, allocation);
-    let (inherit, mut heirs) = inherited_states(func);
+    let order = block_order(func, &forward);
+    let mut position: Vec<u32> = vec![0; func.blocks.len()];
+    for (at, block) in order.iter().enumerate() {
+        position[*block as usize] = at as u32;
+    }
+    let (inherit, mut heirs) = inherited_states(func, &position);
     let mut saved: Vec<(u32, Mirrors)> = Vec::new();
-    let mut edits = allocation.edits.iter().peekable();
     let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
-    for (block_index, block) in func.blocks.iter().enumerate() {
+    for (at, &block_index) in order.iter().enumerate() {
+        let block_index = block_index as usize;
+        let block = &func.blocks[block_index];
         emitter.encoder.bind(Label(block_index as u32));
         mirrors.clear();
         let pred = inherit[block_index];
@@ -907,18 +971,15 @@ pub fn emit_function(
                 saved.swap_remove(position);
             }
         }
-        let next_block = if block_index + 1 < func.blocks.len() {
-            Some(block_index as u32 + 1)
+        let next_block = if armed(Canary::X86LayoutFallthrough) {
+            Some(block_index as u32 + 1).filter(|next| (*next as usize) < func.blocks.len())
         } else {
-            None
+            order.get(at + 1).copied()
         };
         for inst in block.insts_start..block.insts_end {
-            while let Some(edit) = edits.peek()
-                && edit.inst == inst
-                && !edit.after
-            {
+            let inst_edits = allocation.inst_edits(inst);
+            for edit in inst_edits.iter().filter(|edit| !edit.after) {
                 emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
-                edits.next();
             }
             let mut physical = func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
@@ -938,19 +999,15 @@ pub fn emit_function(
             }
             emitter.inst(&physical, next_block);
             mirrors.after_inst(&physical);
-            while let Some(edit) = edits.peek()
-                && edit.inst == inst
-                && edit.after
-            {
+            for edit in inst_edits.iter().filter(|edit| edit.after) {
                 emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
-                edits.next();
             }
         }
         if heirs[block_index] > 0 {
             saved.push((block_index as u32, mirrors));
         }
     }
-    assert!(edits.next().is_none(), "every edit is placed");
+    assert!(order.len() == func.blocks.len(), "every block is emitted");
     for (index, table) in tables.iter().enumerate() {
         emitter.encoder.pad_to(JUMP_TABLE_ALIGN_BYTES);
         let base = emitter.encoder.offset();
