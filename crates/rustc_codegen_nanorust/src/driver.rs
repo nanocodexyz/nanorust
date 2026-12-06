@@ -457,7 +457,8 @@ fn merge_for_lto(
         precompiled.extend(helpers);
     }
     let start = std::time::Instant::now();
-    let mut linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
+    let mut linked =
+        nanorust_ir::link_modules_owned_threads(ir, threads).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
     timing(&format!("link {} functions", linked.funcs.len()), start);
     if components() {
         component("lto-link", start, instructions(&linked) * BOUND_NS_PER_INST_LINK);

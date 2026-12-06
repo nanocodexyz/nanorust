@@ -227,6 +227,13 @@ pub struct Upstream {
 
 pub fn load_upstream(rlibs: &[PathBuf], threads: usize) -> Result<Upstream, String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut order: Vec<(u64, usize)> = rlibs
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (std::fs::metadata(path).map_or(0, |meta| meta.len()), index))
+        .collect();
+    order.sort_by(|a, b| b.cmp(a));
+    let order: Vec<usize> = order.into_iter().map(|(_, index)| index).collect();
     let mut results: Vec<(usize, Result<Vec<Unit>, String>)> = Vec::new();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads.clamp(1, rlibs.len().max(1)))
@@ -234,10 +241,11 @@ pub fn load_upstream(rlibs: &[PathBuf], threads: usize) -> Result<Upstream, Stri
                 scope.spawn(|| {
                     let mut done = Vec::new();
                     loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(path) = rlibs.get(index) else {
+                        let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&index) = order.get(slot) else {
                             break;
                         };
+                        let path = &rlibs[index];
                         let units: Result<Vec<Unit>, String> = rlib_payloads(path)
                             .iter()
                             .map(|payload| deserialize(payload).map_err(|error| format!("{}: {error}", path.display())))

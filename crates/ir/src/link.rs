@@ -1,8 +1,10 @@
 use crate::entity::{DataId, FuncId, SigId};
+use crate::function::Body;
 use crate::inst::{Callee, InstData};
 use crate::module::{Data, Function, Linkage, Module, SymbolRef};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub const LINK_MODULES_MAX: usize = 1 << 16;
 
@@ -25,7 +27,52 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-fn unique_local(taken: &BTreeMap<String, SymbolRef>, name: &str, module: usize) -> String {
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl FastHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.add(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+fn unique_local(taken: &FastMap<String, SymbolRef>, name: &str, module: usize) -> String {
     if !taken.contains_key(name) {
         return name.to_string();
     }
@@ -53,12 +100,38 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
     link_modules_owned(modules.to_vec())
 }
 
-pub fn link_modules_owned(mut modules: Vec<Module>) -> Result<Module, LinkError> {
+pub fn link_modules_owned(modules: Vec<Module>) -> Result<Module, LinkError> {
+    link_modules_owned_threads(modules, 1)
+}
+
+pub const REMAP_CHUNK_FUNCTIONS: usize = 256;
+
+type Moved = (usize, usize, Body);
+
+fn remap_body(body: &mut Body, funcs: &[FuncId], datas: &[DataId], sigs: &[SigId]) {
+    for inst in body.insts.iter_mut() {
+        match inst {
+            InstData::FuncAddr { func } => *func = funcs[func.index()],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[data.index()],
+            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
+                *callee = match *callee {
+                    Callee::Direct(func) => Callee::Direct(funcs[func.index()]),
+                    Callee::Indirect(sig) => Callee::Indirect(sigs[sig.index()]),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> Result<Module, LinkError> {
+    assert!(threads >= 1);
     if modules.len() > LINK_MODULES_MAX {
         return Err(LinkError::TooManyModules { count: modules.len() });
     }
     let mut out = Module::new();
-    let mut names: BTreeMap<String, SymbolRef> = BTreeMap::new();
+    let symbol_count: usize = modules.iter().map(|module| module.funcs.len() + module.datas.len()).sum();
+    let mut names: FastMap<String, SymbolRef> = FastMap::with_capacity_and_hasher(symbol_count / 2, Default::default());
     let mut func_map: Vec<Vec<FuncId>> = Vec::with_capacity(modules.len());
     let mut data_map: Vec<Vec<DataId>> = Vec::with_capacity(modules.len());
     let mut func_source: Vec<Option<(usize, usize)>> = Vec::new();
@@ -135,8 +208,14 @@ pub fn link_modules_owned(mut modules: Vec<Module>) -> Result<Module, LinkError>
         let mut datas = Vec::with_capacity(module.datas.len());
         for (index, data) in module.datas.iter().enumerate() {
             let empty = Data {
+                name: data.name.clone(),
+                linkage: data.linkage,
+                visibility: data.visibility,
+                align: data.align,
+                mutable: data.mutable,
+                tls: data.tls,
+                section: data.section.clone(),
                 init: None,
-                ..data.clone()
             };
             if data.linkage == Linkage::Local {
                 let name = unique_local(&names, &data.name, module_index);
@@ -177,42 +256,58 @@ pub fn link_modules_owned(mut modules: Vec<Module>) -> Result<Module, LinkError>
         data_map.push(datas);
     }
     let mut sig_map: Vec<Vec<SigId>> = Vec::with_capacity(modules.len());
-    let mut sig_ids: std::collections::HashMap<crate::module::Signature, SigId> = std::collections::HashMap::new();
+    let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::default();
     for module in &modules {
         let mut ids = Vec::with_capacity(module.sigs.len());
         for sig in &module.sigs {
-            let id = *sig_ids.entry(sig.clone()).or_insert_with(|| {
-                let id = SigId::new(out.sigs.len());
-                out.sigs.push(sig.clone());
-                id
-            });
+            let id = match sig_ids.get(sig) {
+                Some(id) => *id,
+                None => {
+                    let id = SigId::new(out.sigs.len());
+                    out.sigs.push(sig.clone());
+                    sig_ids.insert(sig.clone(), id);
+                    id
+                }
+            };
             ids.push(id);
         }
         sig_map.push(ids);
     }
+    let mut moved: Vec<Moved> = Vec::with_capacity(func_source.len());
     for (id, source) in func_source.iter().enumerate() {
         let Some((module_index, index)) = source else {
             continue;
         };
-        let Some(mut body) = modules[*module_index].funcs[*index].body.take() else {
-            continue;
-        };
-        let funcs = &func_map[*module_index];
-        let datas = &data_map[*module_index];
-        let sigs = &sig_map[*module_index];
-        for inst in body.insts.iter_mut() {
-            match inst {
-                InstData::FuncAddr { func } => *func = funcs[func.index()],
-                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[data.index()],
-                InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
-                    *callee = match *callee {
-                        Callee::Direct(func) => Callee::Direct(funcs[func.index()]),
-                        Callee::Indirect(sig) => Callee::Indirect(sigs[sig.index()]),
-                    };
-                }
-                _ => {}
-            }
+        if let Some(body) = modules[*module_index].funcs[*index].body.take() {
+            moved.push((id, *module_index, body));
         }
+    }
+    let (func_map, data_map, sig_map) = (&func_map, &data_map, &sig_map);
+    let remap_chunk = |chunk: &mut [Moved]| {
+        for (_, module_index, body) in chunk.iter_mut() {
+            remap_body(body, &func_map[*module_index], &data_map[*module_index], &sig_map[*module_index]);
+        }
+    };
+    if threads == 1 || moved.len() < REMAP_CHUNK_FUNCTIONS * 2 {
+        remap_chunk(&mut moved);
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let chunks: Vec<std::sync::Mutex<&mut [Moved]>> = moved.chunks_mut(REMAP_CHUNK_FUNCTIONS).map(std::sync::Mutex::new).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(chunks.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(index) else {
+                            break;
+                        };
+                        remap_chunk(&mut chunk.lock().expect("remap chunk"));
+                    }
+                });
+            }
+        });
+    }
+    for (id, _, body) in moved {
         out.funcs[id].body = Some(body);
     }
     for (id, source) in data_source.iter().enumerate() {
