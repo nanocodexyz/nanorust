@@ -107,6 +107,7 @@ pub struct Tools {
     pub env: Vec<(String, String)>,
     pub nanorust_env: Vec<(String, PathBuf)>,
     pub nanorust_refused: Option<String>,
+    pub nanorust_backend_seen: Option<String>,
 }
 
 fn home() -> Fallible<PathBuf> {
@@ -212,6 +213,7 @@ impl Tools {
             env,
             nanorust_env,
             nanorust_refused: None,
+            nanorust_backend_seen: None,
         })
     }
 
@@ -256,7 +258,9 @@ impl Tools {
         let text = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
         let backend_line = text.lines().find(|line| line.split_whitespace().nth(1) == Some("backend"));
         match backend_line {
-            Some(line) if line.trim_start().starts_with("pass") => {}
+            Some(line) if line.trim_start().starts_with("pass") => {
+                self.nanorust_backend_seen = line.split_whitespace().nth(2).map(str::to_string);
+            }
             Some(line) => {
                 self.nanorust_refused = Some(format!("nanorust doctor says {:?}: every crate would build with LLVM", line.trim()))
             }
@@ -286,7 +290,11 @@ impl Tools {
             None => lines.push("tool name=forge path=none".to_string()),
         }
         match &self.nanorust {
-            Some(Nanorust::Driver(path)) => lines.push(format!("tool name=nanorust mode=driver path={}", path.display())),
+            Some(Nanorust::Driver(path)) => lines.push(format!(
+                "tool name=nanorust mode=driver path={} backend={}",
+                path.display(),
+                self.nanorust_backend_seen.as_deref().unwrap_or("unchecked")
+            )),
             Some(Nanorust::Backend(path)) => lines.push(format!("tool name=nanorust mode=backend path={}", path.display())),
             None => lines.push("tool name=nanorust path=none".to_string()),
         }
