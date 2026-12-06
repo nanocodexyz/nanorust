@@ -18,6 +18,7 @@ pub struct LocalAllocator {
     dirty: Vec<bool>,
     occupant: Vec<u32>,
     pending: Vec<PRegSet>,
+    sole_pred: Vec<u32>,
     free_slots: Vec<u32>,
     moves: [Vec<Move>; 2],
     resolved: Vec<Move>,
@@ -85,6 +86,7 @@ impl LocalAllocator {
         reset(&mut self.home, vregs, HOME_NONE);
         reset(&mut self.dirty, vregs, false);
         reset(&mut self.pending, func.insts.len(), PRegSet::EMPTY);
+        reset(&mut self.sole_pred, func.blocks.len(), NONE);
     }
 
     fn note(&mut self, vreg: u32, block: u32, inst: u32, defines: bool) {
@@ -119,6 +121,8 @@ impl LocalAllocator {
                 for arg in func.edge_args_of(edge) {
                     self.note(arg.0, index, terminator, false);
                 }
+                let pred = &mut self.sole_pred[edge.block as usize];
+                *pred = if *pred == NONE { index } else { BLOCK_MANY };
             }
             let mut pending = PRegSet::EMPTY;
             for inst in (block.insts_start..block.insts_end).rev() {
@@ -145,6 +149,10 @@ impl LocalAllocator {
 
     fn global(&self, vreg: u32) -> bool {
         self.block_of[vreg as usize] == BLOCK_MANY
+    }
+
+    fn live_dirty(&self, vreg: u32, inst: u32) -> bool {
+        self.dirty[vreg as usize] && (self.global(vreg) || self.last_use[vreg as usize] > inst)
     }
 
     fn slot_of(&mut self, vreg: u32) -> u32 {
@@ -201,7 +209,7 @@ impl LocalAllocator {
                 .any(|operand| operand.kind != OperandKind::Def && operand.reg == Reg::Virtual(crate::reg::VReg(vreg))),
             "an operand of the instruction keeps its register"
         );
-        if !self.global(vreg) && self.dirty[vreg as usize] && self.last_use[vreg as usize] > inst {
+        if self.live_dirty(vreg, inst) {
             let slot = self.slot_of(vreg);
             Self::edit(
                 out,
@@ -225,7 +233,7 @@ impl LocalAllocator {
         }
         let clean = order.iter().copied().find(|preg| {
             let vreg = self.occupant[preg.index()];
-            !blocked.contains(*preg) && (self.global(vreg) || !self.dirty[vreg as usize] || self.last_use[vreg as usize] <= inst)
+            !blocked.contains(*preg) && !self.live_dirty(vreg, inst)
         });
         let victim = clean
             .or_else(|| {
@@ -241,18 +249,27 @@ impl LocalAllocator {
     }
 
     fn allocate_block<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, block: u32, out: &mut Allocation) {
-        for preg in bits(self.occupied) {
-            let vreg = self.occupant[preg.index()];
-            self.home[vreg as usize] = HOME_NONE;
-            self.occupant[preg.index()] = NONE;
+        let inherits = block > 0
+            && (self.sole_pred[block as usize] == block - 1 || nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalInheritsAnyBlock));
+        if inherits {
+            for param in func.block_params(block) {
+                self.release(param.0);
+            }
+        } else {
+            for preg in bits(self.occupied) {
+                let vreg = self.occupant[preg.index()];
+                self.home[vreg as usize] = HOME_NONE;
+                self.occupant[preg.index()] = NONE;
+            }
+            self.occupied = PRegSet::EMPTY;
         }
-        self.occupied = PRegSet::EMPTY;
         let data = func.blocks[block as usize];
         let terminator = data.insts_end - 1;
         let scratch = PRegSet::EMPTY.with(env.scratch[0]).with(env.scratch[1]);
         for inst in data.insts_start..data.insts_end {
             if inst == terminator {
                 self.edge_moves(func, env, block, inst, out);
+                self.flush(func, block, inst, out);
             }
             let (first, last) = (self.starts[inst as usize] as usize, self.starts[inst as usize + 1] as usize);
             let mut written = func.insts[inst as usize].clobbers();
@@ -270,7 +287,7 @@ impl LocalAllocator {
                 if vreg == NONE {
                     continue;
                 }
-                if !self.global(vreg) && self.dirty[vreg as usize] && self.last_use[vreg as usize] > inst {
+                if self.live_dirty(vreg, inst) {
                     let slot = self.slot_of(vreg);
                     let class = preg.class();
                     Self::edit(
@@ -402,7 +419,9 @@ impl LocalAllocator {
                     continue;
                 }
                 let home = PReg::from_index(self.home[vreg.index()] as usize);
-                if self.global(vreg.0) && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalSkipsGlobalStore) {
+                if self.global(vreg.0) && inst != terminator {
+                    self.dirty[vreg.index()] = true;
+                } else if self.global(vreg.0) && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalSkipsGlobalStore) {
                     let slot = self.slot_of(vreg.0);
                     let class = func.vreg_classes[vreg.index()];
                     Self::edit(
@@ -425,6 +444,30 @@ impl LocalAllocator {
                 if vreg != NONE {
                     self.release(vreg);
                 }
+            }
+        }
+    }
+
+    fn flush<I: MachInst>(&mut self, func: &MachFunction<I>, block: u32, inst: u32, out: &mut Allocation) {
+        let edges = func.block_edges(block);
+        let inherited = matches!(edges, [edge] if edge.block == block + 1 && self.sole_pred[edge.block as usize] == block);
+        if edges.is_empty() || inherited || nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalSkipsGlobalStore) {
+            return;
+        }
+        for preg in bits(self.occupied) {
+            let vreg = self.occupant[preg.index()];
+            if self.global(vreg) && self.dirty[vreg as usize] {
+                let slot = self.slot_of(vreg);
+                Self::edit(
+                    out,
+                    inst,
+                    false,
+                    EDIT_STAGE_OPERAND,
+                    preg.class(),
+                    Location::Reg(preg),
+                    Location::Slot(slot),
+                );
+                self.dirty[vreg as usize] = false;
             }
         }
     }
