@@ -93,6 +93,14 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     }
 }
 
+fn all_monos() -> bool {
+    match std::env::var("NANORUST_EXPORT_MONOS").as_deref() {
+        Ok("all") => true,
+        Ok("exported") => false,
+        _ => std::env::var_os("CARGO_PKG_NAME").is_none() || std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
+    }
+}
+
 fn record_name(tcx: TyCtxt<'_>, cnum: CrateNum) -> String {
     format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64())
 }
@@ -227,7 +235,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
         cx.b.push(S::LangName, name as u128);
         cx.b.push(S::LangDef, def as u128);
     }
-    if cnum == LOCAL_CRATE {
+    if cnum == LOCAL_CRATE && all_monos() {
         cx.monos();
     } else {
         cx.extern_monos(cnum);
