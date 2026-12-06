@@ -43,33 +43,76 @@ pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> 
 
 struct InPlace {
     launcher: PathBuf,
-    parked: PathBuf,
     real: PathBuf,
+    _lock: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(left: &Path, right: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renameat2(old_directory: i32, old: *const std::ffi::c_char, new_directory: i32, new: *const std::ffi::c_char, flags: u32)
+        -> i32;
+    }
+    const AT_FDCWD: i32 = -100;
+    const RENAME_EXCHANGE: u32 = 2;
+    let left = std::ffi::CString::new(left.as_os_str().as_bytes())?;
+    let right = std::ffi::CString::new(right.as_os_str().as_bytes())?;
+    let result = unsafe { renameat2(AT_FDCWD, left.as_ptr(), AT_FDCWD, right.as_ptr(), RENAME_EXCHANGE) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn exchange(left: &Path, right: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const RENAME_SWAP: u32 = 2;
+    let left = std::ffi::CString::new(left.as_os_str().as_bytes())?;
+    let right = std::ffi::CString::new(right.as_os_str().as_bytes())?;
+    let result = unsafe { renamex_np(left.as_ptr(), right.as_ptr(), RENAME_SWAP) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange(_left: &Path, _right: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 impl InPlace {
     fn swap(real: &str) -> Option<InPlace> {
         let launcher = PathBuf::from(real.strip_suffix(REAL_SUFFIX)?);
-        let mut parked = launcher.as_os_str().to_owned();
-        parked.push(".nanorust-launcher");
-        let parked = PathBuf::from(parked);
-        fs::rename(&launcher, &parked).ok()?;
-        if fs::rename(real, &launcher).is_err() {
-            let _ = fs::rename(&parked, &launcher);
-            return None;
-        }
+        let mut lock_path = launcher.as_os_str().to_owned();
+        lock_path.push(".nanorust-lock");
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(lock_path))
+            .ok()?;
+        lock.lock().ok()?;
+        let real = PathBuf::from(real);
+        exchange(&launcher, &real).ok()?;
         Some(InPlace {
             launcher,
-            parked,
-            real: PathBuf::from(real),
+            real,
+            _lock: lock,
         })
     }
 }
 
 impl Drop for InPlace {
     fn drop(&mut self) {
-        let _ = fs::rename(&self.launcher, &self.real);
-        let _ = fs::rename(&self.parked, &self.launcher);
+        let _ = exchange(&self.launcher, &self.real);
     }
 }
 

@@ -52,6 +52,12 @@ fn main() {
 
 fn run(args: &[String]) -> i32 {
     if let Some(first) = args.first()
+        && std::env::var_os("NANORUST_WRAPPER").is_some()
+        && wrapper::rustdoc_like(first)
+    {
+        return wrapper::run_rustdoc(first, &args[1..]);
+    }
+    if let Some(first) = args.first()
         && (wrapper::rustc_like(first) || (std::env::var_os("NANORUST_WRAPPER").is_some() && first.contains('/')))
     {
         if wrapper::rustc_like(first) {

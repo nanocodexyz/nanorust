@@ -18,6 +18,20 @@ use std::time::{Instant, SystemTime};
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
+pub fn rustdoc_like(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "rustdoc" || name.starts_with("rustdoc-"))
+}
+
+pub fn run_rustdoc(rustdoc: &str, args: &[String]) -> i32 {
+    let config = Config::from_env();
+    let active = config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file());
+    let args = if active { invocation::without_lto(args) } else { args.to_vec() };
+    exec_plain(rustdoc, &args)
+}
+
 pub fn rustc_like(program: &str) -> bool {
     Path::new(program)
         .file_name()
@@ -55,7 +69,13 @@ fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
         if !stdout.ends_with(b"\n") && !stdout.is_empty() {
             stdout.push(b'\n');
         }
-        stdout.extend_from_slice(format!("nanorust-backend: {backend}\nnanorust-llvm-crates: {}\n", llvm_crates.join(",")).as_bytes());
+        let empty = invocation::parse(&["--crate-name".to_string(), "probe".to_string(), "probe.rs".to_string()]).ok();
+        let frontend = empty.map(|probe| frontend_flags(&probe)).unwrap_or_default().join(" ");
+        let attempt = attempt_limit().as_secs();
+        stdout.extend_from_slice(
+            format!("nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\n", llvm_crates.join(","))
+                .as_bytes(),
+        );
     }
     let _ = std::io::stdout().write_all(&stdout);
     status_code(output.status)
@@ -81,6 +101,25 @@ struct Buffered {
 }
 
 pub const ATTEMPT_SECONDS_DEFAULT: u64 = 600;
+pub const FRONTEND_THREADS_MAX: usize = 8;
+
+fn frontend_flags(invocation: &Invocation) -> Vec<String> {
+    let mut flags = Vec::new();
+    let threads = match std::env::var("NANORUST_THREADS").ok().and_then(|text| text.parse::<usize>().ok()) {
+        Some(threads) => threads,
+        None => std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .min(FRONTEND_THREADS_MAX),
+    };
+    let user_threads = invocation.args.iter().any(|arg| arg.contains("threads="));
+    if threads > 1 && !user_threads {
+        flags.push(format!("-Zthreads={threads}"));
+    }
+    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
+        flags.extend(extra.split_whitespace().map(str::to_string));
+    }
+    flags
+}
 
 fn attempt_limit() -> std::time::Duration {
     let seconds = std::env::var("NANORUST_ATTEMPT_SECONDS")
@@ -454,15 +493,14 @@ impl Facts for Machine<'_> {
     }
 }
 
-fn prepare(
-    store: &Store,
-    invocation: &Invocation,
-    toolchain: &Toolchain,
-    choice: &Choice,
-    backend: Option<&Path>,
-    cwd: &str,
+struct Plan<'a> {
+    choice: &'a Choice,
+    backend: Option<&'a Path>,
     strip_lto: bool,
-) -> Result<Prepared, String> {
+    frontend: &'a [String],
+}
+
+fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: &Plan<'_>, cwd: &str) -> Result<Prepared, String> {
     if let Some(reason) = &invocation.uncacheable {
         return Err(reason.to_string());
     }
@@ -475,13 +513,13 @@ fn prepare(
     } else {
         String::new()
     };
-    let backend_identity = match choice {
+    let backend_identity = match plan.choice {
         Choice::Nanorust => {
-            let path = backend.expect("nanorust choice has a backend");
+            let path = plan.backend.expect("nanorust choice has a backend");
             let digest = store.file_digest(path).map_err(|error| format!("backend: {error}"))?;
-            format!("nanorust {digest}")
+            format!("nanorust {digest} {}", plan.frontend.join(" "))
         }
-        Choice::Llvm(_) if strip_lto => "llvm without lto".to_string(),
+        Choice::Llvm(_) if plan.strip_lto => "llvm without lto".to_string(),
         Choice::Llvm(_) => "llvm".to_string(),
     };
     let identity = Identity {
@@ -496,7 +534,7 @@ fn prepare(
         cwd: cwd.to_string(),
         pre_key: derived.pre_key,
         relocatable: derived.relocatable,
-        strip_lto,
+        strip_lto: plan.strip_lto,
     })
 }
 
@@ -718,6 +756,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let backend_active =
         !user_backend && config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches;
     let strip_lto = backend_active && (invocation.lto || invocation.bitcode_only);
+    let frontend = if choice == Choice::Nanorust {
+        frontend_flags(&invocation)
+    } else {
+        Vec::new()
+    };
     let llvm_args = if strip_lto { invocation::without_lto(args) } else { args.to_vec() };
     let cwd = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string));
     let store = config.store.as_deref().and_then(|root| match Store::open(root) {
@@ -730,12 +773,23 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         }
     });
     let prepared = match (&store, &toolchain, &cwd) {
-        (Some(store), Ok(toolchain), Some(cwd)) => prepare(store, &invocation, toolchain, &choice, backend, cwd, strip_lto),
+        (Some(store), Ok(toolchain), Some(cwd)) => prepare(
+            store,
+            &invocation,
+            toolchain,
+            &Plan {
+                choice: &choice,
+                backend,
+                strip_lto,
+                frontend: &frontend,
+            },
+            cwd,
+        ),
         (None, _, _) => Err("store disabled".to_string()),
         (_, Err(error), _) => Err(error.to_string()),
         (_, _, None) => Err("working directory is not UTF-8".to_string()),
     };
-    let mut extra: Vec<String> = Vec::new();
+    let mut extra: Vec<String> = frontend.clone();
     if let Ok(prepared) = &prepared {
         if let Some(ws) = prepared.roots.get(Root::Ws) {
             extra.push(format!("--remap-path-prefix={ws}={REMAPPED_WS}"));

@@ -185,6 +185,9 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
     for name in &crates {
         hasher.field("llvm-crate", name.as_bytes());
     }
+    for name in ["NANORUST_THREADS", "NANORUST_RUSTC_FLAGS", "NANORUST_ATTEMPT_SECONDS"] {
+        hasher.field(name, std::env::var(name).unwrap_or_default().as_bytes());
+    }
     let stamp = hasher.finish().hex();
     let directory = config.home.join("wrappers").join(&stamp[..16]);
     let link = directory.join("nanorust");
@@ -232,6 +235,7 @@ pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Resul
         .env("RUSTUP_TOOLCHAIN", &environment.toolchain)
         .env("RUSTC", &rustc)
         .env("RUSTC_WRAPPER", &exe)
+        .env("RUSTDOC_WRAPPER", &exe)
         .env("NANORUST_WRAPPER", "1")
         .env("NANORUST_BUILD_LOG", &log)
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
@@ -248,6 +252,26 @@ pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Resul
         eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
     }
     Ok(Prepared { command, log, cargo })
+}
+
+fn note_backend_change(config: &Config, llvm: bool) {
+    if llvm || config.mode == nanorust::policy::Mode::Llvm {
+        return;
+    }
+    let Some(backend) = &config.backend else { return };
+    let current = backend.display().to_string();
+    let record = config.home.join("backend").join("last-used");
+    let previous = fs::read_to_string(&record).ok().map(|text| text.trim().to_string());
+    if previous.as_deref() == Some(current.as_str()) {
+        return;
+    }
+    if let Some(previous) = previous {
+        eprintln!(
+            "nanorust: note: the backend changed since the last build in {}: {previous} -> {current}",
+            config.home.display()
+        );
+    }
+    let _ = crate::store::write_atomic(&record, format!("{current}\n").as_bytes(), 0o644);
 }
 
 pub fn cargo(args: &[String]) -> i32 {
@@ -274,6 +298,7 @@ pub fn cargo(args: &[String]) -> i32 {
             return 1;
         }
     };
+    note_backend_change(&Config::from_env(), llvm);
     let clock = Instant::now();
     let status = match prepared.command.status() {
         Ok(status) => status,

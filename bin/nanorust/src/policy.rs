@@ -136,7 +136,7 @@ pub fn classify(exit_code: Option<i32>, stderr: &str) -> Failure {
         Some(1) => {}
         Some(code) => return Failure::Backend(format!("backend exited with status {code}")),
     }
-    for marker in ["error: linking with", "internal compiler error", "nanorust"] {
+    for marker in ["error: linking with", "internal compiler error"] {
         if let Some(at) = stderr.find(marker) {
             return Failure::Backend(clip(&unescape_json_fragment(&stderr[at..])));
         }
