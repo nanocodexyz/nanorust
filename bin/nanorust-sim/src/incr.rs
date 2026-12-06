@@ -592,7 +592,7 @@ fn toolchain_name(rustc: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn compiled_crates(stderr: &str) -> u64 {
+pub fn compiled_crates(stderr: &str) -> u64 {
     let Some(line) = stderr
         .lines()
         .rev()

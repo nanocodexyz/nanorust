@@ -3,6 +3,7 @@ mod export;
 mod front;
 mod hostsim;
 mod incr;
+mod incr_corpus;
 mod ir;
 mod journalsim;
 mod keys;
@@ -202,6 +203,7 @@ struct Options {
     llvm_mc: Option<PathBuf>,
     nir: Option<(PathBuf, bool)>,
     corpus: Option<PathBuf>,
+    incr_corpus: Option<PathBuf>,
     export_corpus: Option<PathBuf>,
     corpus_root: PathBuf,
     repos: Vec<String>,
@@ -252,6 +254,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         llvm_mc: None,
         nir: None,
         corpus: None,
+        incr_corpus: None,
         export_corpus: None,
         corpus_root: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("corpus"),
         repos: Vec::new(),
@@ -297,6 +300,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
             "--corpus" => options.corpus = Some(PathBuf::from(&value)),
+            "--incr-corpus" => options.incr_corpus = Some(PathBuf::from(&value)),
             "--export-corpus" => options.export_corpus = Some(PathBuf::from(&value)),
             "--corpus-root" => options.corpus_root = PathBuf::from(&value),
             "--repos" => options.repos = value.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
@@ -770,6 +774,9 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| PathBuf::from("target/release/librustc_codegen_nanorust.so"));
         let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
+    }
+    if let Some(repo) = &options.incr_corpus {
+        return incr_corpus::run(repo, options.seeds, &options.nanorust, options.keep);
     }
     if let Some(corpus) = &options.corpus {
         return run_corpus(&options, corpus);
