@@ -15,6 +15,7 @@ pub enum Res {
     PrimConst(K, u8),
     PrimBytes(u8),
     Mac(u8),
+    Combinator(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1418,7 +1419,7 @@ impl<'a> Cx<'a> {
             N::ExprArray => {
                 let elems = self.src.children(expr);
                 let e = expect.ty();
-                let elem_ty = if !e.is_none() && self.kind_of(e) == K::Array {
+                let elem_ty = if !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice) {
                     let s = self.shallow(e);
                     self.world.tys.inner(s)
                 } else {
@@ -1433,7 +1434,7 @@ impl<'a> Cx<'a> {
             N::ExprRepeat => {
                 let children = self.src.children(expr);
                 let e = expect.ty();
-                let elem_ty = if !e.is_none() && self.kind_of(e) == K::Array {
+                let elem_ty = if !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice) {
                     let s = self.shallow(e);
                     self.world.tys.inner(s)
                 } else {
@@ -2533,7 +2534,13 @@ impl<'a> Cx<'a> {
             .copied()
             .filter(|child| self.src.kind(*child) != N::GenericArgs)
             .collect();
+        if let Some(ty) = self.try_check_iter_chain_terminal(expr, receiver, name_text, &args, &turbo)? {
+            return Ok(ty);
+        }
         let recv_ty = self.check_expr(receiver, Expect::None)?;
+        if let Some(ty) = self.try_check_combinator(expr, receiver, recv_ty, name_text, &args, &turbo)? {
+            return Ok(ty);
+        }
         let name = self.world.syms.intern(name_text);
         let mut current = recv_ty;
         let mut derefs = 0u8;
@@ -2612,6 +2619,462 @@ impl<'a> Cx<'a> {
             }
             return unsupported("method not found", expr);
         }
+    }
+
+    fn closure_has_escape(&self, node: u32, loop_depth: u32) -> bool {
+        match self.src.kind(node) {
+            N::ExprReturn | N::ExprTry => true,
+            N::ExprBreak | N::ExprContinue => loop_depth == 0,
+            N::ExprClosure => false,
+            N::ExprLoop | N::ExprWhile | N::ExprFor => self
+                .src
+                .children(node)
+                .into_iter()
+                .any(|c| self.closure_has_escape(c, loop_depth + 1)),
+            _ => self.src.children(node).into_iter().any(|c| self.closure_has_escape(c, loop_depth)),
+        }
+    }
+
+    fn check_closure_parts(&mut self, closure: u32, param_tys: &[Ty], expect_ret: Expect) -> R<Ty> {
+        if self.src.kind(closure) != N::ExprClosure {
+            return unsupported("expected closure", closure);
+        }
+        let children = self.src.children(closure);
+        let mut params = Vec::new();
+        let mut ret_node = None;
+        let mut body = None;
+        for &child in &children {
+            match self.src.kind(child) {
+                N::ClosureParam => params.push(child),
+                N::RetTy => ret_node = Some(child),
+                _ => body = Some(child),
+            }
+        }
+        let Some(body) = body else {
+            return unsupported("closure without body", closure);
+        };
+        if self.closure_has_escape(body, 0) {
+            return unsupported("closure", closure);
+        }
+        if params.len() != param_tys.len() {
+            return type_error("closure parameter count", closure);
+        }
+        let ret_ty = if let Some(rt) = ret_node {
+            let t = self.lower_body_ty(self.src.children(rt)[0])?;
+            if let Expect::Has(exp) = expect_ret
+                && !self.unify(t, exp)
+            {
+                return self.mismatch(closure, exp, t);
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let saved_scope = self.scopes.len();
+        let saved_div = self.diverges;
+        self.diverges = false;
+        for (&param, &pty) in params.iter().zip(param_tys.iter()) {
+            let pchildren = self.src.children(param);
+            let pat = pchildren[0];
+            let actual_pty = if pchildren.len() >= 2 {
+                let annotated = self.lower_body_ty(pchildren[1])?;
+                if !self.unify(annotated, pty) {
+                    return self.mismatch(param, pty, annotated);
+                }
+                annotated
+            } else {
+                pty
+            };
+            self.check_pat(pat, actual_pty, 0)?;
+        }
+        let body_expect = match ret_ty {
+            Some(t) => Expect::Has(t),
+            None => expect_ret,
+        };
+        let actual_ret = self.check_expr(body, body_expect)?;
+        if let Some(t) = ret_ty {
+            self.coerce(body, actual_ret, t)?;
+        } else if let Expect::Has(exp) = expect_ret {
+            self.coerce(body, actual_ret, exp)?;
+        }
+        self.scopes.truncate(saved_scope);
+        self.diverges = saved_div;
+        let out = ret_ty.unwrap_or(match expect_ret {
+            Expect::Has(exp) => exp,
+            _ => actual_ret,
+        });
+        self.set_ty(closure, out);
+        Ok(out)
+    }
+
+    fn is_simple_ctor_arg(&mut self, arg: u32) -> Option<u32> {
+        if self.src.kind(arg) != N::ExprPath {
+            return None;
+        }
+        let path = self.src.children(arg)[0];
+        let segs = segments(&self.src, path);
+        if segs.len() == 1 {
+            let text = seg_name(&self.src, segs[0]);
+            if matches!(text, "Some" | "Ok" | "Err") {
+                let sym = self.sym(text);
+                return crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0);
+            }
+        }
+        None
+    }
+
+    fn try_check_iter_chain_terminal(&mut self, expr: u32, receiver: u32, name: &str, args: &[u32], turbo: &[Ty]) -> R<Option<Ty>> {
+        if self.src.kind(receiver) != N::ExprMethod {
+            return Ok(None);
+        }
+        let rchildren = self.src.children(receiver);
+        let base_recv = rchildren[0];
+        let rname_tok = self.src.hi(base_recv) + 1;
+        if self.src.tok(rname_tok - 1) != T::Dot {
+            return Ok(None);
+        }
+        let rname = self.src.ident(rname_tok);
+        let rargs: Vec<u32> = rchildren[1..]
+            .iter()
+            .copied()
+            .filter(|c| self.src.kind(*c) != N::GenericArgs)
+            .collect();
+        if !matches!(rname, "filter" | "map" | "filter_map") || rargs.len() != 1 || self.src.kind(rargs[0]) != N::ExprClosure {
+            return Ok(None);
+        }
+        if !matches!(name, "count" | "collect") || !args.is_empty() {
+            return Ok(None);
+        }
+        let tag = match (rname, name) {
+            ("filter", "count") => 40u8,
+            ("map", "collect") => 41u8,
+            ("filter", "collect") => 42u8,
+            ("filter_map", "collect") => 43u8,
+            _ => return Ok(None),
+        };
+        if name == "collect" && turbo.len() > 1 {
+            return Ok(None);
+        }
+        let base_ty = self.check_expr(base_recv, Expect::None)?;
+        let iter_ty = self.zonk(base_ty);
+        let Some(iterator_hash) = self.world.ext.lang.get("iterator").copied() else {
+            return Ok(None);
+        };
+        let Some(item_ty) = self.world.normalize(iterator_hash, iter_ty, "Item") else {
+            return Ok(None);
+        };
+        let item_ty = self.world.normalize_deep(item_ty);
+        self.set_ty(receiver, iter_ty);
+        match tag {
+            40 => {
+                let item_ref = self.world.tys.reference(item_ty, false);
+                self.check_closure_parts(rargs[0], &[item_ref], Expect::Has(Tys::BOOL))?;
+                self.set_res(expr, Res::Combinator(40));
+                Ok(Some(Tys::USIZE))
+            }
+            41 => {
+                let Some(vec_def) = self.world.prelude_def("Vec", true) else {
+                    return Ok(None);
+                };
+                let elem_out = self.check_closure_parts(rargs[0], &[item_ty], Expect::None)?;
+                let vec_args = self.fresh_args(vec_def)?;
+                if !self.unify(vec_args[0], elem_out) {
+                    return self.mismatch(expr, vec_args[0], elem_out);
+                }
+                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                if let Some(&exp) = turbo.first()
+                    && !self.unify(vec_ty, exp)
+                {
+                    return Ok(None);
+                }
+                self.set_res(expr, Res::Combinator(41));
+                Ok(Some(vec_ty))
+            }
+            42 => {
+                let Some(vec_def) = self.world.prelude_def("Vec", true) else {
+                    return Ok(None);
+                };
+                let item_ref = self.world.tys.reference(item_ty, false);
+                self.check_closure_parts(rargs[0], &[item_ref], Expect::Has(Tys::BOOL))?;
+                let vec_args = self.fresh_args(vec_def)?;
+                if !self.unify(vec_args[0], item_ty) {
+                    return self.mismatch(expr, vec_args[0], item_ty);
+                }
+                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                if let Some(&exp) = turbo.first()
+                    && !self.unify(vec_ty, exp)
+                {
+                    return Ok(None);
+                }
+                self.set_res(expr, Res::Combinator(42));
+                Ok(Some(vec_ty))
+            }
+            43 => {
+                let Some(vec_def) = self.world.prelude_def("Vec", true) else {
+                    return Ok(None);
+                };
+                let Some(opt_def) = self.world.prelude_def("Option", true) else {
+                    return Ok(None);
+                };
+                let out_elem = self.fresh(K::Var);
+                let opt_ty = self.world.tys.adt(opt_def, &[out_elem]);
+                self.check_closure_parts(rargs[0], &[item_ty], Expect::Has(opt_ty))?;
+                let vec_args = self.fresh_args(vec_def)?;
+                if !self.unify(vec_args[0], out_elem) {
+                    return self.mismatch(expr, vec_args[0], out_elem);
+                }
+                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                if let Some(&exp) = turbo.first()
+                    && !self.unify(vec_ty, exp)
+                {
+                    return Ok(None);
+                }
+                self.set_res(expr, Res::Combinator(43));
+                Ok(Some(vec_ty))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_check_combinator(&mut self, expr: u32, receiver: u32, recv_ty: Ty, name: &str, args: &[u32], turbo: &[Ty]) -> R<Option<Ty>> {
+        if !turbo.is_empty() {
+            return Ok(None);
+        }
+        let has_closure = args.iter().any(|&a| self.src.kind(a) == N::ExprClosure);
+        let ctor_arg = if !has_closure && args.len() == 1 && matches!(name, "map" | "map_err") {
+            self.is_simple_ctor_arg(args[0])
+        } else {
+            None
+        };
+        if !has_closure && ctor_arg.is_none() {
+            return Ok(None);
+        }
+        let s = self.normalize(recv_ty);
+        let opt_def = self.world.prelude_def("Option", true);
+        let res_def = self.world.prelude_def("Result", true);
+        if self.world.tys.kind(s) == K::Adt && Some(self.world.tys.a(s)) == opt_def && self.world.tys.args_of(s).len() == 1 {
+            let t = self.world.tys.arg(s, 0);
+            let od = opt_def.unwrap();
+            if let Some(ctor) = ctor_arg {
+                if name == "map" && args.len() == 1 {
+                    let parent = self.world.def_parent[ctor as usize];
+                    let out = if Some(parent) == opt_def {
+                        self.world.tys.adt(od, &[t])
+                    } else if Some(parent) == res_def {
+                        let rd = res_def.unwrap();
+                        let other = self.fresh(K::Var);
+                        if self.world.name(ctor) == "Ok" {
+                            self.world.tys.adt(rd, &[t, other])
+                        } else {
+                            self.world.tys.adt(rd, &[other, t])
+                        }
+                    } else {
+                        return Ok(None);
+                    };
+                    self.set_res(args[0], Res::Def(ctor));
+                    self.set_ty(args[0], out);
+                    self.set_res(expr, Res::Combinator(8));
+                    return Ok(Some(self.world.tys.adt(od, &[out])));
+                }
+                return Ok(None);
+            }
+            match (name, args.len()) {
+                ("map", 1) => {
+                    let u = self.check_closure_parts(args[0], &[t], Expect::None)?;
+                    self.set_res(expr, Res::Combinator(0));
+                    return Ok(Some(self.world.tys.adt(od, &[u])));
+                }
+                ("and_then", 1) => {
+                    let u = self.fresh(K::Var);
+                    let out = self.world.tys.adt(od, &[u]);
+                    self.check_closure_parts(args[0], &[t], Expect::Has(out))?;
+                    self.set_res(expr, Res::Combinator(1));
+                    return Ok(Some(out));
+                }
+                ("unwrap_or_else", 1) => {
+                    self.check_closure_parts(args[0], &[], Expect::Has(t))?;
+                    self.set_res(expr, Res::Combinator(2));
+                    return Ok(Some(t));
+                }
+                ("ok_or_else", 1) => {
+                    let Some(rd) = res_def else { return Ok(None) };
+                    let e = self.check_closure_parts(args[0], &[], Expect::None)?;
+                    self.set_res(expr, Res::Combinator(3));
+                    return Ok(Some(self.world.tys.adt(rd, &[t, e])));
+                }
+                ("filter", 1) => {
+                    let tref = self.world.tys.reference(t, false);
+                    self.check_closure_parts(args[0], &[tref], Expect::Has(Tys::BOOL))?;
+                    self.set_res(expr, Res::Combinator(4));
+                    return Ok(Some(s));
+                }
+                ("map_or_else", 2) => {
+                    let d = self.check_closure_parts(args[0], &[], Expect::None)?;
+                    self.check_closure_parts(args[1], &[t], Expect::Has(d))?;
+                    self.set_res(expr, Res::Combinator(5));
+                    return Ok(Some(d));
+                }
+                ("is_some_and", 1) => {
+                    self.check_closure_parts(args[0], &[t], Expect::Has(Tys::BOOL))?;
+                    self.set_res(expr, Res::Combinator(6));
+                    return Ok(Some(Tys::BOOL));
+                }
+                ("map_or", 2) => {
+                    let d = self.check_expr(args[0], Expect::None)?;
+                    self.check_closure_parts(args[1], &[t], Expect::Has(d))?;
+                    self.set_res(expr, Res::Combinator(7));
+                    return Ok(Some(d));
+                }
+                _ => {}
+            }
+        }
+        if self.world.tys.kind(s) == K::Adt && Some(self.world.tys.a(s)) == res_def && self.world.tys.args_of(s).len() == 2 {
+            let t = self.world.tys.arg(s, 0);
+            let e = self.world.tys.arg(s, 1);
+            let rd = res_def.unwrap();
+            if ctor_arg.is_some() {
+                return Ok(None);
+            }
+            match (name, args.len()) {
+                ("map", 1) => {
+                    let u = self.check_closure_parts(args[0], &[t], Expect::None)?;
+                    self.set_res(expr, Res::Combinator(10));
+                    return Ok(Some(self.world.tys.adt(rd, &[u, e])));
+                }
+                ("map_err", 1) => {
+                    let f = self.check_closure_parts(args[0], &[e], Expect::None)?;
+                    self.set_res(expr, Res::Combinator(11));
+                    return Ok(Some(self.world.tys.adt(rd, &[t, f])));
+                }
+                ("and_then", 1) => {
+                    let u = self.fresh(K::Var);
+                    let out = self.world.tys.adt(rd, &[u, e]);
+                    self.check_closure_parts(args[0], &[t], Expect::Has(out))?;
+                    self.set_res(expr, Res::Combinator(12));
+                    return Ok(Some(out));
+                }
+                ("or_else", 1) => {
+                    let f = self.fresh(K::Var);
+                    let out = self.world.tys.adt(rd, &[t, f]);
+                    self.check_closure_parts(args[0], &[e], Expect::Has(out))?;
+                    self.set_res(expr, Res::Combinator(13));
+                    return Ok(Some(out));
+                }
+                ("unwrap_or_else", 1) => {
+                    self.check_closure_parts(args[0], &[e], Expect::Has(t))?;
+                    self.set_res(expr, Res::Combinator(14));
+                    return Ok(Some(t));
+                }
+                ("is_ok_and", 1) => {
+                    self.check_closure_parts(args[0], &[t], Expect::Has(Tys::BOOL))?;
+                    self.set_res(expr, Res::Combinator(15));
+                    return Ok(Some(Tys::BOOL));
+                }
+                ("is_err_and", 1) => {
+                    self.check_closure_parts(args[0], &[e], Expect::Has(Tys::BOOL))?;
+                    self.set_res(expr, Res::Combinator(16));
+                    return Ok(Some(Tys::BOOL));
+                }
+                ("map_or_else", 2) => {
+                    let d = self.check_closure_parts(args[0], &[e], Expect::None)?;
+                    self.check_closure_parts(args[1], &[t], Expect::Has(d))?;
+                    self.set_res(expr, Res::Combinator(17));
+                    return Ok(Some(d));
+                }
+                _ => {}
+            }
+        }
+        if ctor_arg.is_some() {
+            return Ok(None);
+        }
+        if matches!(name, "partition_point") && args.len() == 1 {
+            let mut cur = s;
+            let mut derefs = 0u8;
+            let mut overloaded = 0u8;
+            let mut slice_elem = None;
+            loop {
+                let k = self.world.tys.kind(cur);
+                if k == K::Slice || k == K::Array {
+                    slice_elem = Some(self.world.tys.inner(cur));
+                    break;
+                }
+                let zonked = self.zonk(cur);
+                if let Some((target, ov)) = self.world.deref_target(zonked)
+                    && derefs < 7
+                {
+                    if ov {
+                        overloaded |= 1 << derefs;
+                    }
+                    derefs += 1;
+                    cur = target;
+                } else {
+                    break;
+                }
+            }
+            if let Some(elem) = slice_elem {
+                let elem_ref = self.world.tys.reference(elem, false);
+                self.check_closure_parts(args[0], &[elem_ref], Expect::Has(Tys::BOOL))?;
+                let adj = self.adj_mut(receiver);
+                adj.derefs = derefs;
+                adj.overloaded = overloaded;
+                self.set_res(expr, Res::Combinator(30));
+                return Ok(Some(Tys::USIZE));
+            }
+        }
+        if matches!(name, "any" | "all" | "find" | "position" | "find_map" | "fold" | "for_each") {
+            let iter_ty = self.zonk(s);
+            if let Some(iterator_hash) = self.world.ext.lang.get("iterator").copied()
+                && let Some(item_ty) = self.world.normalize(iterator_hash, iter_ty, "Item")
+            {
+                let item_ty = self.world.normalize_deep(item_ty);
+                match (name, args.len()) {
+                    ("any", 1) => {
+                        self.check_closure_parts(args[0], &[item_ty], Expect::Has(Tys::BOOL))?;
+                        self.set_res(expr, Res::Combinator(20));
+                        return Ok(Some(Tys::BOOL));
+                    }
+                    ("all", 1) => {
+                        self.check_closure_parts(args[0], &[item_ty], Expect::Has(Tys::BOOL))?;
+                        self.set_res(expr, Res::Combinator(21));
+                        return Ok(Some(Tys::BOOL));
+                    }
+                    ("find", 1) => {
+                        let Some(od) = opt_def else { return Ok(None) };
+                        let iref = self.world.tys.reference(item_ty, false);
+                        self.check_closure_parts(args[0], &[iref], Expect::Has(Tys::BOOL))?;
+                        self.set_res(expr, Res::Combinator(22));
+                        return Ok(Some(self.world.tys.adt(od, &[item_ty])));
+                    }
+                    ("position", 1) => {
+                        let Some(od) = opt_def else { return Ok(None) };
+                        self.check_closure_parts(args[0], &[item_ty], Expect::Has(Tys::BOOL))?;
+                        self.set_res(expr, Res::Combinator(23));
+                        return Ok(Some(self.world.tys.adt(od, &[Tys::USIZE])));
+                    }
+                    ("find_map", 1) => {
+                        let Some(od) = opt_def else { return Ok(None) };
+                        let u = self.fresh(K::Var);
+                        let out = self.world.tys.adt(od, &[u]);
+                        self.check_closure_parts(args[0], &[item_ty], Expect::Has(out))?;
+                        self.set_res(expr, Res::Combinator(24));
+                        return Ok(Some(out));
+                    }
+                    ("fold", 2) => {
+                        let init_ty = self.check_expr(args[0], Expect::None)?;
+                        self.check_closure_parts(args[1], &[init_ty, item_ty], Expect::Has(init_ty))?;
+                        self.set_res(expr, Res::Combinator(25));
+                        return Ok(Some(init_ty));
+                    }
+                    ("for_each", 1) => {
+                        self.check_closure_parts(args[0], &[item_ty], Expect::Has(Tys::UNIT))?;
+                        self.set_res(expr, Res::Combinator(26));
+                        return Ok(Some(Tys::UNIT));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn method_xs(&mut self, method: u32, generic: &[Ty]) -> Option<Ty> {
@@ -3004,6 +3467,7 @@ impl<'a> Cx<'a> {
         let fields = self.world.def_fields[def as usize].clone();
         let args = self.adt_args_of(var);
         let mut seen = vec![false; fields.len()];
+        let mut has_base = false;
         for init in &children[1..] {
             match self.src.kind(*init) {
                 N::FieldInit => {
@@ -3020,11 +3484,16 @@ impl<'a> Cx<'a> {
                     let actual = self.check_expr(value, Expect::Has(ty))?;
                     self.coerce(value, actual, ty)?;
                 }
-                N::StructBase => return unsupported("struct update syntax", *init),
+                N::StructBase => {
+                    let base = self.src.children(*init)[0];
+                    let actual = self.check_expr(base, Expect::Has(var))?;
+                    self.coerce(base, actual, var)?;
+                    has_base = true;
+                }
                 _ => return unsupported("struct literal member", *init),
             }
         }
-        if seen.iter().any(|seen| !seen) && self.world.kind(def) != DefKind::Union {
+        if !has_base && seen.iter().any(|seen| !seen) && self.world.kind(def) != DefKind::Union {
             return type_error("missing fields in struct literal", expr);
         }
         Ok(var)
