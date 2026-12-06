@@ -152,6 +152,8 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
     }
 }
 
+pub const CANARY_ASSERT_IGNORES_UNWIND: &str = "assert-ignores-unwind";
+
 pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
     let tcx = mcx.tcx;
     let func = mcx.get_func(instance)?;
@@ -996,6 +998,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     }
 
     pub fn panic_lang_item(&mut self, item: LangItem, args: &[Value], span: Span) -> R<()> {
+        self.panic_lang_item_unwind(item, args, span, None)
+    }
+
+    pub fn panic_lang_item_unwind(&mut self, item: LangItem, args: &[Value], span: Span, pad: Option<Block>) -> R<()> {
         let current = self.b.current_block().expect("panic inside a block");
         self.b.set_cold(current);
         let def_id = self.tcx.require_lang_item(item, span);
@@ -1009,7 +1015,23 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         for (arg, param) in args.iter().zip(&sig.params) {
             converted.push(self.convert_int_or_bits(*arg, param.ty)?);
         }
-        self.b.call(func, &converted, &sig.return_types());
+        match pad {
+            Some(pad) => {
+                let after = self.b.create_block();
+                self.b.set_cold(after);
+                self.b.invoke(
+                    nanorust_ir::Callee::Direct(func),
+                    &converted,
+                    &sig.return_types(),
+                    (after, &[]),
+                    (pad, &[]),
+                );
+                self.b.switch_to_block(after);
+            }
+            None => {
+                self.b.call(func, &converted, &sig.return_types());
+            }
+        }
         self.b.trap();
         Ok(())
     }
@@ -1107,7 +1129,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 expected,
                 msg,
                 target,
-                unwind: _,
+                unwind,
             } => {
                 let target = self.block(*target);
                 if !self.tcx.sess.overflow_checks() && msg.is_optional_overflow_check() {
@@ -1122,14 +1144,16 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 } else {
                     self.b.brif(cond, failure, &[], target, &[]);
                 }
-                self.b.switch_to_block(failure);
                 let span = source_info.span;
+                let ignores_unwind = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_ASSERT_IGNORES_UNWIND);
+                let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
+                self.b.switch_to_block(failure);
                 match &**msg {
                     AssertKind::BoundsCheck { len, index } => {
                         let len = self.lower_operand(len)?.load_scalar(self)?;
                         let index = self.lower_operand(index)?.load_scalar(self)?;
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
-                        self.panic_lang_item(LangItem::PanicBoundsCheck, &[index, len, location], span)
+                        self.panic_lang_item_unwind(LangItem::PanicBoundsCheck, &[index, len, location], span, pad)
                     }
                     AssertKind::MisalignedPointerDereference { required, found } => {
                         let required = self.lower_operand(required)?.load_scalar(self)?;
@@ -1144,11 +1168,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     AssertKind::InvalidEnumConstruction(source) => {
                         let source = self.lower_operand(source)?.load_scalar(self)?;
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
-                        self.panic_lang_item(LangItem::PanicInvalidEnumConstruction, &[source, location], span)
+                        self.panic_lang_item_unwind(LangItem::PanicInvalidEnumConstruction, &[source, location], span, pad)
                     }
                     other => {
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
-                        self.panic_lang_item(other.panic_function(), &[location], span)
+                        self.panic_lang_item_unwind(other.panic_function(), &[location], span, pad)
                     }
                 }
             }
