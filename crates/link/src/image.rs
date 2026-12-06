@@ -114,16 +114,19 @@ struct SymbolTable {
     strings_offset: u64,
     strings_bytes: u64,
     local_strings: u64,
-    per_object: Vec<SymbolCounts>,
+    units: Vec<SymbolUnit>,
+    per_unit: Vec<(u64, u64)>,
 }
 
 #[derive(Default, Clone, Copy)]
-struct SymbolCounts {
-    locals: u64,
-    globals: u64,
-    local_strings: u64,
-    global_strings: u64,
+struct SymbolUnit {
+    object: u32,
+    start: u32,
+    end: u32,
+    globals: bool,
 }
+
+const SYMTAB_UNIT_SYMBOLS: u32 = 1 << 14;
 
 struct Dyn {
     offset: u64,
@@ -184,7 +187,6 @@ pub struct Image<'l, 'a> {
     symtab: SymbolTable,
     growth: Growth,
     command_line: Vec<bool>,
-    relative_total: u32,
     section_headers_offset: u64,
     synthetic_values: FastMap<u32, u64>,
 }
@@ -375,7 +377,6 @@ impl<'l, 'a> Image<'l, 'a> {
             symtab: SymbolTable::default(),
             growth: Growth::default(),
             command_line: Vec::new(),
-            relative_total: 0,
             section_headers_offset: 0,
             synthetic_values: FastMap::default(),
         }
@@ -396,8 +397,14 @@ impl<'l, 'a> Image<'l, 'a> {
         let out = output.buffer(&self.linker.options.output, bytes).map_err(LinkError::Output)?;
         assert_eq!(out.len() as u64, bytes);
         mark("allocate");
-        self.write(out, mark)?;
-        let state = self.state(fingerprint, mark);
+        let image: &Image = &self;
+        let (written, builder) = std::thread::scope(|scope| {
+            let builder = scope.spawn(|| image.state(fingerprint).finish());
+            let written = image.write(out, mark);
+            (written, builder.join().expect("the state thread finishes"))
+        });
+        let mut state = builder;
+        state::set_relative_total(&mut state, written?);
         mark("state");
         Ok((bytes, state))
     }
@@ -1299,11 +1306,19 @@ impl<'l, 'a> Image<'l, 'a> {
         if !options.strip_all {
             self.shstrtab.extend_from_slice(b".symtab\0.strtab\0");
             cursor = file_end + self.shstrtab.len() as u64;
-            let per_object = self.symtab_plan();
-            let locals: u64 = per_object.iter().map(|counts| counts.locals).sum();
-            let globals: u64 = per_object.iter().map(|counts| counts.globals).sum();
-            let local_strings: u64 = per_object.iter().map(|counts| counts.local_strings).sum();
-            let global_strings: u64 = per_object.iter().map(|counts| counts.global_strings).sum();
+            let (units, per_unit) = self.symtab_plan();
+            let sum = |globals: bool, pick: fn(&(u64, u64)) -> u64| -> u64 {
+                units
+                    .iter()
+                    .zip(per_unit.iter())
+                    .filter(|(unit, _)| unit.globals == globals)
+                    .map(|(_, counts)| pick(counts))
+                    .sum()
+            };
+            let locals = sum(false, |counts| counts.0);
+            let globals = sum(true, |counts| counts.0);
+            let local_strings = sum(false, |counts| counts.1);
+            let global_strings = sum(true, |counts| counts.1);
             self.symtab = SymbolTable {
                 present: true,
                 offset: align_up(cursor, 8),
@@ -1312,7 +1327,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 strings_offset: 0,
                 strings_bytes: 1 + local_strings + global_strings,
                 local_strings,
-                per_object,
+                units,
+                per_unit,
             };
             self.symtab.strings_offset = self.symtab.offset + self.symtab.count * elf::SYM_BYTES as u64;
             cursor = self.symtab.strings_offset + self.symtab.strings_bytes;
@@ -1348,39 +1364,50 @@ impl<'l, 'a> Image<'l, 'a> {
         defined_here && (sym.shndx == elf::SHN_ABS || (sym.regular() && live(sym.shndx)))
     }
 
-    fn symtab_plan(&self) -> Vec<SymbolCounts> {
-        crate::par::map(self.linker.objects.len(), |object_index| {
-            let file = &self.linker.objects[object_index];
-            let mut counts = SymbolCounts::default();
-            for index in 1..file.symbol_count() {
-                let sym = file.symbol(index);
-                if self.listed(object_index as u32, index, &sym) {
-                    let bytes = file.symbol_name(&sym).len() as u64 + 1;
-                    if index < file.first_global {
-                        counts.locals += 1;
-                        counts.local_strings += bytes;
-                    } else {
-                        counts.globals += 1;
-                        counts.global_strings += bytes;
-                    }
+    fn symtab_plan(&self) -> (Vec<SymbolUnit>, Vec<(u64, u64)>) {
+        let mut units = Vec::new();
+        for (object, file) in self.linker.objects.iter().enumerate() {
+            for (globals, range) in [
+                (false, 1..file.first_global.max(1)),
+                (true, file.first_global.max(1)..file.symbol_count()),
+            ] {
+                let mut start = range.start;
+                while start < range.end {
+                    let end = (start + SYMTAB_UNIT_SYMBOLS).min(range.end);
+                    units.push(SymbolUnit {
+                        object: object as u32,
+                        start,
+                        end,
+                        globals,
+                    });
+                    start = end;
+                }
+            }
+        }
+        let per_unit = crate::par::map(units.len(), |index| {
+            let unit = &units[index];
+            let file = &self.linker.objects[unit.object as usize];
+            let mut counts = (0u64, 0u64);
+            for symbol in unit.start..unit.end {
+                let sym = file.symbol(symbol);
+                if self.listed(unit.object, symbol, &sym) {
+                    counts.0 += 1;
+                    counts.1 += file.symbol_name(&sym).len() as u64 + 1;
                 }
             }
             counts
-        })
+        });
+        (units, per_unit)
     }
 
-    fn write_symbols(&self, object_index: usize, globals: bool, entries: &mut [u8], strings: &mut [u8], string_base: u64) {
+    fn write_symbols(&self, unit: &SymbolUnit, entries: &mut [u8], strings: &mut [u8], string_base: u64) {
+        let object_index = unit.object as usize;
         let file = &self.linker.objects[object_index];
-        let range = if globals {
-            file.first_global.max(1)..file.symbol_count()
-        } else {
-            1..file.first_global
-        };
         let mut at = 0usize;
         let mut name = 0usize;
-        for index in range {
+        for index in unit.start..unit.end {
             let sym = file.symbol(index);
-            if !self.listed(object_index as u32, index, &sym) {
+            if !self.listed(unit.object, index, &sym) {
                 continue;
             }
             let text = file.symbol_name(&sym);
@@ -1389,7 +1416,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 (elf::SHN_ABS as u16, sym.value)
             } else {
                 let target = Target::Section {
-                    object: object_index as u32,
+                    object: unit.object,
                     section: sym.shndx,
                     offset: sym.value,
                 };
@@ -1423,27 +1450,25 @@ impl<'l, 'a> Image<'l, 'a> {
         let (entries, strings) = region.split_at_mut((table.count * elf::SYM_BYTES as u64) as usize);
         let (local_entries, global_entries) = entries[elf::SYM_BYTES..].split_at_mut(((table.locals - 1) * elf::SYM_BYTES as u64) as usize);
         let (local_strings, global_strings) = strings[1..].split_at_mut(table.local_strings as usize);
-        let mut jobs: Vec<SymbolJob> = Vec::with_capacity(2 * table.per_object.len());
+        let mut jobs: Vec<SymbolJob> = Vec::with_capacity(table.units.len());
         let mut rests = [local_entries, global_entries];
         let mut string_rests = [local_strings, global_strings];
         let mut string_bases = [1u64, 1 + table.local_strings];
         for (pass, globals) in [false, true].into_iter().enumerate() {
-            for (object_index, counts) in table.per_object.iter().enumerate() {
-                let (count, bytes) = if globals {
-                    (counts.globals, counts.global_strings)
-                } else {
-                    (counts.locals, counts.local_strings)
-                };
-                let (mine, rest) = std::mem::take(&mut rests[pass]).split_at_mut((count * elf::SYM_BYTES as u64) as usize);
+            for (index, (unit, counts)) in table.units.iter().zip(table.per_unit.iter()).enumerate() {
+                if unit.globals != globals {
+                    continue;
+                }
+                let (mine, rest) = std::mem::take(&mut rests[pass]).split_at_mut((counts.0 * elf::SYM_BYTES as u64) as usize);
                 rests[pass] = rest;
-                let (names, rest) = std::mem::take(&mut string_rests[pass]).split_at_mut(bytes as usize);
+                let (names, rest) = std::mem::take(&mut string_rests[pass]).split_at_mut(counts.1 as usize);
                 string_rests[pass] = rest;
-                jobs.push((object_index, globals, mine, names, string_bases[pass]));
-                string_bases[pass] += bytes;
+                jobs.push((index, mine, names, string_bases[pass]));
+                string_bases[pass] += counts.1;
             }
         }
-        crate::par::for_each_mut(&mut jobs, |_, (object_index, globals, entries, names, base)| {
-            self.write_symbols(*object_index, *globals, entries, names, *base);
+        crate::par::for_each_mut(&mut jobs, |_, (index, entries, names, base)| {
+            self.write_symbols(&table.units[*index], entries, names, *base);
         });
     }
 
@@ -1764,7 +1789,7 @@ struct EhJob<'b> {
 }
 
 type WriteWork<'b> = ((&'b mut [u8], &'b WriteJob), &'b mut Result<Dynamics, LinkError>);
-type SymbolJob<'b> = (usize, bool, &'b mut [u8], &'b mut [u8], u64);
+type SymbolJob<'b> = (usize, &'b mut [u8], &'b mut [u8], u64);
 
 struct WriteJob {
     start: u64,
@@ -2540,7 +2565,7 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
-    fn write(&mut self, out: &mut [u8], mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
+    fn write(&self, out: &mut [u8], mark: &mut dyn FnMut(&'static str)) -> Result<u32, LinkError> {
         let mut dynamics = Dynamics::default();
         self.write_sections(out, &mut dynamics)?;
         mark("sections");
@@ -2552,7 +2577,7 @@ impl<'l, 'a> Image<'l, 'a> {
         );
         self.write_tables(out, &dynamics, &fdes);
         self.write_headers(out);
-        self.relative_total = dynamics.relative.len() as u32;
+        let relative_total = dynamics.relative.len() as u32;
         mark("tables");
         self.write_symtab(out);
         mark("symtab");
@@ -2567,35 +2592,39 @@ impl<'l, 'a> Image<'l, 'a> {
             out[at + NOTE_HEADER_BYTES..at + NOTE_HEADER_BYTES + BUILD_ID_BYTES].copy_from_slice(&id);
         }
         mark("build_id");
-        Ok(())
+        Ok(relative_total)
     }
 }
 
 impl<'l, 'a> Image<'l, 'a> {
-    fn slots(&self, wanted: &[bool]) -> FastMap<(u32, u32), u64> {
-        let mut slots = FastMap::default();
-        for output in &self.outputs {
+    fn member_addresses(&self) -> Vec<Vec<u64>> {
+        crate::par::map(self.outputs.len(), |index| {
+            let output = &self.outputs[index];
             if output.synthetic != Synthetic::None {
-                continue;
+                return Vec::new();
             }
-            let end = output.address + output.size;
-            for (position, &(object, section)) in output.members.iter().enumerate() {
-                if !wanted[object as usize] {
-                    continue;
-                }
-                let address = self.addresses[object as usize][section as usize];
-                let next = output.members[position + 1..]
-                    .iter()
-                    .map(|&(next_object, next_section)| self.addresses[next_object as usize][next_section as usize])
-                    .find(|&next| next >= address)
-                    .unwrap_or(end);
-                slots.insert((object, section), next.max(address) - address);
-            }
-        }
-        slots
+            output
+                .members
+                .iter()
+                .map(|&(object, section)| self.addresses[object as usize][section as usize])
+                .collect()
+        })
     }
 
-    fn function_records(&self, object: u32, slots: &FastMap<(u32, u32), u64>) -> Vec<state::FunctionRecord> {
+    fn slot_of(&self, members: &[Vec<u64>], object: u32, section: u32) -> u64 {
+        let out = self.out_index[object as usize][section as usize];
+        if out == u32::MAX {
+            return 0;
+        }
+        let output = &self.outputs[out as usize];
+        let address = self.addresses[object as usize][section as usize];
+        let list = &members[out as usize];
+        let position = list.partition_point(|&start| start <= address);
+        let next = list.get(position).copied().unwrap_or(output.address + output.size);
+        next.max(address) - address
+    }
+
+    fn function_records(&self, object: u32, slots: &[Vec<u64>]) -> Vec<state::FunctionRecord> {
         let file = &self.linker.objects[object as usize];
         let Some(table) = (0..file.sections.len() as u32).find(|&section| file.name_is(section, crate::fnid::SECTION)) else {
             return Vec::new();
@@ -2618,7 +2647,7 @@ impl<'l, 'a> Image<'l, 'a> {
             if base == u64::MAX {
                 continue;
             }
-            let slot = slots.get(&(object, sym.shndx)).map_or(0, |&slot| slot.saturating_sub(sym.value));
+            let slot = self.slot_of(slots, object, sym.shndx).saturating_sub(sym.value);
             records.push(state::FunctionRecord {
                 hash: state::symbol_key(name, b""),
                 check: state::symbol_check(name, b""),
@@ -2647,7 +2676,7 @@ impl<'l, 'a> Image<'l, 'a> {
         self.got_slot.get(&key).copied().unwrap_or(state::NONE)
     }
 
-    pub fn state(&self, fingerprint: u64, mark: &mut dyn FnMut(&'static str)) -> Vec<u8> {
+    pub fn state(&self, fingerprint: u64) -> state::Builder {
         let linker = self.linker;
         let mut command_line = vec![false; linker.objects.len()];
         let mut object_of_source: FastMap<u32, u32> = FastMap::default();
@@ -2661,8 +2690,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 command_line[object as usize] = true;
             }
         }
-        let slots = self.slots(&command_line);
-        mark("state_slots");
+        let slots = self.member_addresses();
         let identities = crate::par::map(linker.resolved.len(), |index| {
             linker.files.identity(&linker.resolved[index].path).unwrap_or([0; 3])
         });
@@ -2684,7 +2712,6 @@ impl<'l, 'a> Image<'l, 'a> {
             .zip(linker.resolved.iter())
             .map(|((identity, hash), input)| (identity, if input.kind == state::INPUT_OBJECT { hash } else { 0 }))
             .collect();
-        mark("state_hashes");
         let command_objects: Vec<u32> = linker
             .resolved
             .iter()
@@ -2704,7 +2731,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         name: state::hash_bytes(&[file.section_name(section)]),
                         section,
                         address,
-                        slot: slots.get(&(object, section)).copied().unwrap_or(0),
+                        slot: self.slot_of(&slots, object, section),
                         relative_first: 0,
                         relative_count: 0,
                         symbolic_first: 0,
@@ -2769,7 +2796,6 @@ impl<'l, 'a> Image<'l, 'a> {
                 object: record,
             });
         }
-        mark("state_objects");
         let names: Vec<u8> = Vec::new();
         let chunks = linker.symbols.len().div_ceil(STATE_SYMBOL_CHUNK);
         let parts = crate::par::map(chunks, |part| {
@@ -2794,9 +2820,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     Target::Zero | Target::Undefined(_) => (state::SYMBOL_UNDEFINED, 0),
                 };
                 let slot = match target {
-                    Target::Section { object, section, offset } => {
-                        slots.get(&(object, section)).map_or(0, |&slot| slot.saturating_sub(offset))
-                    }
+                    Target::Section { object, section, offset } => self.slot_of(&slots, object, section).saturating_sub(offset),
                     _ => 0,
                 };
                 let plt = match target {
@@ -2820,9 +2844,8 @@ impl<'l, 'a> Image<'l, 'a> {
         });
         let mut symbols: Vec<state::SymbolRecord> = parts.into_iter().flatten().collect();
         symbols.sort_unstable_by_key(|symbol| (symbol.hash, symbol.check));
-        mark("state_symbols");
         let (build_id, _) = self.synthetic_address(Synthetic::BuildId);
-        let builder = state::Builder {
+        state::Builder {
             header: state::Header {
                 fingerprint,
                 output_bytes: self.file_bytes,
@@ -2834,7 +2857,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 build_id,
                 eh_frame: self.synthetic_address(Synthetic::EhFrame).0,
                 rela_dyn: self.synthetic_address(Synthetic::RelaDyn).0,
-                relative_total: self.relative_total,
+                relative_total: 0,
                 grow_text: self.growth_region(Synthetic::GrowText),
                 grow_rodata: self.growth_region(Synthetic::GrowRodata),
                 grow_data: self.growth_region(Synthetic::GrowData),
@@ -2852,7 +2875,6 @@ impl<'l, 'a> Image<'l, 'a> {
             functions,
             symbols,
             names,
-        };
-        builder.finish()
+        }
     }
 }

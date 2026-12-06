@@ -524,6 +524,13 @@ impl<'a> State<'a> {
     }
 }
 
+const RELATIVE_TOTAL_WORD: usize = 10;
+
+pub fn set_relative_total(bytes: &mut [u8], total: u32) {
+    let at = MAGIC.len() + RELATIVE_TOTAL_WORD * 8;
+    bytes[at..at + 8].copy_from_slice(&(total as u64).to_le_bytes());
+}
+
 pub fn hash_bytes(parts: &[&[u8]]) -> u64 {
     let mut hasher = FastHasher::default();
     for part in parts {
