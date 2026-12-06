@@ -148,6 +148,11 @@ impl Lower<'_> {
 
     fn lower_divide(&mut self, op: BinaryOp, ty: Type, dst: VReg, args: [Value; 2]) -> Lowered<()> {
         let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
+        if let Some(divisor) = self.const_of(args[1])
+            && self.divide_by_constant(op, ty, dst, args[0], divisor)?
+        {
+            return Ok(());
+        }
         let left = self.get_one(args[0])?;
         let right = self.get_one(args[1])?;
         let width = op_width(ty);
@@ -184,6 +189,225 @@ impl Lower<'_> {
             src: gpr_reg(source),
         });
         Ok(())
+    }
+
+    fn divide_by_constant(&mut self, op: BinaryOp, ty: Type, dst: VReg, dividend: Value, divisor: u128) -> Lowered<bool> {
+        let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
+        let quotient_wanted = matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv);
+        let width = op_width(ty);
+        let bits = width.bits();
+        let raw = self.get_one(dividend)?;
+        let n = self.widen32(signed, ty, raw);
+        let magnitude: u128 = if signed {
+            let value = ty.sign_extend(divisor);
+            value.unsigned_abs()
+        } else {
+            divisor & ty.mask()
+        };
+        let negative = signed && ty.sign_extend(divisor) < 0;
+        if magnitude == 0 {
+            return Ok(false);
+        }
+        if magnitude.is_power_of_two() {
+            let k = magnitude.trailing_zeros();
+            if !signed {
+                self.copy(RegClass::Int, dst, n);
+                if quotient_wanted {
+                    if k > 0 {
+                        self.push(MInst::Shift {
+                            op: ShiftOp::Shr,
+                            width,
+                            dst: virt(dst),
+                            amount: k as u8,
+                        });
+                    }
+                } else {
+                    self.and_mask(width, dst, magnitude - 1);
+                }
+                return Ok(true);
+            }
+            let truncated = self.int();
+            self.copy(RegClass::Int, truncated, n);
+            if k > 0 {
+                let bias = self.int();
+                self.copy(RegClass::Int, bias, n);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Sar,
+                    width,
+                    dst: virt(bias),
+                    amount: (bits - 1) as u8,
+                });
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shr,
+                    width,
+                    dst: virt(bias),
+                    amount: (bits - k) as u8,
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::Add,
+                    width,
+                    dst: virt(truncated),
+                    src: virt(bias),
+                });
+                self.push(MInst::Shift {
+                    op: ShiftOp::Sar,
+                    width,
+                    dst: virt(truncated),
+                    amount: k as u8,
+                });
+            }
+            if quotient_wanted {
+                self.copy(RegClass::Int, dst, truncated);
+                if negative {
+                    self.push(MInst::Unary {
+                        op: XUnary::Neg,
+                        width,
+                        dst: virt(dst),
+                    });
+                }
+            } else {
+                if k > 0 {
+                    self.push(MInst::Shift {
+                        op: ShiftOp::Shl,
+                        width,
+                        dst: virt(truncated),
+                        amount: k as u8,
+                    });
+                }
+                self.copy(RegClass::Int, dst, n);
+                self.push(MInst::Alu {
+                    op: AluOp::Sub,
+                    width,
+                    dst: virt(dst),
+                    src: virt(truncated),
+                });
+            }
+            return Ok(true);
+        }
+        if signed {
+            return Ok(false);
+        }
+        let shift = 128 - (magnitude - 1).leading_zeros();
+        let magic = (((1u128 << bits) * ((1u128 << shift) - magnitude)) / magnitude + 1) & ((1u128 << bits) - 1);
+        let high = self.int();
+        if width == Width::W64 {
+            let factor = self.imm_reg(magic as u64 as i64);
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rax),
+                src: virt(factor),
+            });
+            self.push(MInst::MulDiv {
+                op: XUnary::Mul,
+                width: Width::W64,
+                src: virt(n),
+            });
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: virt(high),
+                src: gpr_reg(Gpr::Rdx),
+            });
+        } else {
+            let wide = self.int();
+            self.push(MInst::Extend {
+                signed: false,
+                from: Width::W32,
+                to: Width::W64,
+                dst: virt(wide),
+                src: virt(n),
+            });
+            let factor = self.imm_reg(magic as u64 as i64);
+            self.copy(RegClass::Int, high, wide);
+            self.push(MInst::Imul {
+                width: Width::W64,
+                dst: virt(high),
+                src: virt(factor),
+            });
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: virt(high),
+                amount: 32,
+            });
+        }
+        let quotient = self.int();
+        self.copy(RegClass::Int, quotient, n);
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width,
+            dst: virt(quotient),
+            src: virt(high),
+        });
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width,
+            dst: virt(quotient),
+            amount: 1,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width,
+            dst: virt(quotient),
+            src: virt(high),
+        });
+        if shift > 1 {
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width,
+                dst: virt(quotient),
+                amount: (shift - 1) as u8,
+            });
+        }
+        if quotient_wanted {
+            self.copy(RegClass::Int, dst, quotient);
+            return Ok(true);
+        }
+        let product = self.int();
+        match i32::try_from(magnitude) {
+            Ok(imm) => self.push(MInst::ImulImm {
+                width,
+                dst: virt(product),
+                src: virt(quotient),
+                imm,
+            }),
+            Err(_) => {
+                let factor = self.imm_reg(magnitude as u64 as i64);
+                self.copy(RegClass::Int, product, quotient);
+                self.push(MInst::Imul {
+                    width,
+                    dst: virt(product),
+                    src: virt(factor),
+                });
+            }
+        }
+        self.copy(RegClass::Int, dst, n);
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width,
+            dst: virt(dst),
+            src: virt(product),
+        });
+        Ok(true)
+    }
+
+    fn and_mask(&mut self, width: Width, dst: VReg, mask: u128) {
+        match i32::try_from(mask) {
+            Ok(imm) if width == Width::W32 || imm >= 0 => self.push(MInst::AluImm {
+                op: AluOp::And,
+                width,
+                dst: virt(dst),
+                imm,
+            }),
+            _ => {
+                let wide = self.imm_reg(mask as u64 as i64);
+                self.push(MInst::Alu {
+                    op: AluOp::And,
+                    width,
+                    dst: virt(dst),
+                    src: virt(wide),
+                });
+            }
+        }
     }
 
     fn lower_shift(&mut self, op: BinaryOp, ty: Type, dst: VReg, args: [Value; 2]) -> Lowered<()> {
