@@ -242,7 +242,7 @@ pub fn lower_simd<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spann
     for arg in args {
         values.push(fx.lower_operand(&arg.node)?);
     }
-    if try_v128(fx, name, args, &values, dest)? {
+    if try_v128(fx, name, args, &values, dest)? || try_v64(fx, name, &values, dest)? {
         return Ok(());
     }
     if dest.is_vars() {
@@ -1497,6 +1497,89 @@ fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
         Some(id) => fx.mcx.module.funcs[id.index()].target_features,
         None => 0,
     }
+}
+
+fn is_simd64(layout: TyAndLayout<'_>) -> bool {
+    matches!(layout.backend_repr, BackendRepr::SimdVector { .. }) && layout.size.bytes() == 8 && layout.ty.is_simd()
+}
+
+fn half_lanes<'tcx>(fx: &FunctionCx<'_, 'tcx>, ty: Ty<'tcx>) -> Option<(VLanes, bool)> {
+    let (count, elem) = ty.simd_size_and_type(fx.tcx);
+    let lane = elem_type(fx, elem).ok()?;
+    let lanes = match (lane, count) {
+        (Type::I8, 8) => VLanes::I8x16,
+        (Type::I16, 4) => VLanes::I16x8,
+        (Type::I32, 2) => VLanes::I32x4,
+        (Type::F32, 2) => VLanes::F32x4,
+        _ => return None,
+    };
+    Some((lanes, signed(elem)))
+}
+
+fn v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+    let (ptr, _) = value.force_stack(fx)?;
+    let raw = fx.b.load(Type::I64, MemFlags::aligned(1), ptr, 0);
+    let wide = fx.b.cast(CastOp::Zext, Type::I128, raw);
+    Ok(fx.b.cast(CastOp::Bitcast, Type::V128, wide))
+}
+
+fn try_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if !is_simd64(dest.layout) || values.len() != 2 || !values.iter().all(|value| is_simd64(value.layout)) {
+        return Ok(false);
+    }
+    let (Some((lanes, is_signed)), Some((out, _))) = (half_lanes(fx, values[0].layout.ty), half_lanes(fx, dest.layout.ty)) else {
+        return Ok(false);
+    };
+    let compare = matches!(name, "simd_eq" | "simd_ne" | "simd_gt" | "simd_lt" | "simd_ge" | "simd_le");
+    if compare && (out.lane_bits() != lanes.lane_bits() || out.is_float() || lanes.is_float()) {
+        return Ok(false);
+    }
+    let op = match (name, lanes.is_float(), is_signed) {
+        ("simd_add", _, _) => VectorOp::Add,
+        ("simd_sub", _, _) => VectorOp::Sub,
+        ("simd_mul", _, _) => VectorOp::Mul,
+        ("simd_and", _, _) => VectorOp::And,
+        ("simd_or", _, _) => VectorOp::Or,
+        ("simd_xor", _, _) => VectorOp::Xor,
+        ("simd_saturating_add", false, true) => VectorOp::AddSatS,
+        ("simd_saturating_add", false, false) => VectorOp::AddSatU,
+        ("simd_saturating_sub", false, true) => VectorOp::SubSatS,
+        ("simd_saturating_sub", false, false) => VectorOp::SubSatU,
+        ("simd_eq" | "simd_ne", false, _) => VectorOp::CmpEq,
+        ("simd_gt" | "simd_lt" | "simd_ge" | "simd_le", false, _) => VectorOp::CmpGtS,
+        _ => return Ok(false),
+    };
+    if !op.legal(lanes) {
+        return Ok(false);
+    }
+    let mut a = v64(fx, values[0])?;
+    let mut b = v64(fx, values[1])?;
+    if op == VectorOp::CmpGtS && !is_signed {
+        let bias = vsign_bias(fx, lanes);
+        a = fx.b.vector(VectorOp::Xor, lanes, a, bias);
+        b = fx.b.vector(VectorOp::Xor, lanes, b, bias);
+    }
+    if matches!(name, "simd_lt" | "simd_ge") {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let mut result = fx.b.vector(op, lanes, a, b);
+    if matches!(name, "simd_ne" | "simd_le" | "simd_ge") {
+        result = vnot(fx, result);
+    }
+    let wide = fx.b.cast(CastOp::Bitcast, Type::I128, result);
+    let narrow = fx.b.cast(CastOp::Trunc, Type::I64, wide);
+    let target = if dest.is_vars() {
+        CPlace::new_stack_slot(fx, dest.layout)?
+    } else {
+        dest
+    };
+    let (ptr, _) = target.addr()?;
+    fx.b.store(MemFlags::aligned(1), narrow, ptr, 0);
+    if dest.is_vars() {
+        let value = target.to_cvalue(fx)?;
+        dest.write_cvalue(fx, value)?;
+    }
+    Ok(true)
 }
 
 fn try_v128<'tcx>(
