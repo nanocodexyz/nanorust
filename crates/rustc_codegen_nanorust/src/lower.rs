@@ -506,6 +506,12 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 };
                 dest.write_cvalue(self, value)
             }
+            Rvalue::Aggregate(_, _) if dest.is_vars() && crate::place::is_simd128(self.tcx, dest_layout) => {
+                let temp = CPlace::new_stack_slot(self, dest_layout)?;
+                self.lower_rvalue(temp, rvalue)?;
+                let value = temp.to_cvalue(self)?;
+                dest.write_cvalue(self, value)
+            }
             Rvalue::Aggregate(ref kind, ref operands) => {
                 let (variant, variant_dest, active_field) = match **kind {
                     AggregateKind::Adt(_, variant, _, _, active_field) => (variant, dest.downcast_variant(self, variant), active_field),
