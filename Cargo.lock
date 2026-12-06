@@ -82,6 +82,7 @@ name = "nanorust-ld"
 version = "0.1.0"
 dependencies = [
  "nanorust-link",
+ "nanorust-sim-core",
 ]
 
 [[package]]

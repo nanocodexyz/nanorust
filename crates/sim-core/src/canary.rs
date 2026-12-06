@@ -71,6 +71,7 @@ pub enum Canary {
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
+    LinkRelativeAddend,
 }
 
 impl Check {
@@ -164,6 +165,7 @@ impl Canary {
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
+        Canary::LinkRelativeAddend,
     ];
 
     pub fn name(self) -> &'static str {
@@ -222,13 +224,16 @@ impl Canary {
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
+            Canary::LinkRelativeAddend => "link-relative-addend",
         }
     }
 
     pub fn check(self) -> Check {
         match self {
             Canary::None => unreachable!("no planted bug"),
-            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal => Check::RustPrograms,
+            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal | Canary::LinkRelativeAddend => {
+                Check::RustPrograms
+            }
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

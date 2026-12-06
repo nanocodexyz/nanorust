@@ -1441,10 +1441,15 @@ impl<'l, 'a> Image<'l, 'a> {
             R_X86_64_64 => {
                 match target {
                     Target::Section { .. } | Target::Synthetic(_) => {
+                        let skew = if nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkRelativeAddend) {
+                            8
+                        } else {
+                            0
+                        };
                         dynamics.relative.push(Dyn {
                             offset: place,
                             info: R_X86_64_RELATIVE as u64,
-                            addend: s.wrapping_add(a),
+                            addend: s.wrapping_add(a).wrapping_add(skew),
                         });
                         put_u64(bytes, at, s.wrapping_add(a) as u64);
                     }

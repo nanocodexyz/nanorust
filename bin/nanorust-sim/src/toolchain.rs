@@ -15,6 +15,7 @@ pub enum Backend {
     Nanorust,
     LlvmAarch64,
     NanorustAarch64,
+    NanorustLinked,
 }
 
 pub const AARCH64_TARGET: &str = "aarch64-unknown-linux-gnu";
@@ -23,10 +24,12 @@ pub const AARCH64_QEMU: &str = "qemu-aarch64";
 pub const AARCH64_SYSROOT: &str = "/usr/aarch64-linux-gnu";
 pub const ELF_MACHINE_AARCH64: u16 = 183;
 pub const EMULATED_TIMEOUT_FACTOR: u32 = 4;
+pub const LINKER: &str = "target/release/nanorust-ld";
+pub const LINKER_DIRECTORY: &str = "target/release/nanorust-ld-shim";
 
 impl Backend {
     pub fn is_nanorust(self) -> bool {
-        matches!(self, Backend::Nanorust | Backend::NanorustAarch64)
+        matches!(self, Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked)
     }
 
     pub fn is_aarch64(self) -> bool {
@@ -40,6 +43,7 @@ impl Backend {
             Backend::Nanorust => "nanorust",
             Backend::LlvmAarch64 => "llvm-a64",
             Backend::NanorustAarch64 => "nanorust-a64",
+            Backend::NanorustLinked => "nanorust-ld",
         }
     }
 }
@@ -92,6 +96,22 @@ pub struct Toolchain {
     pub rustc: PathBuf,
     pub forge: Option<PathBuf>,
     pub nanorust: Option<PathBuf>,
+    pub linker: Option<PathBuf>,
+}
+
+fn linker_directory() -> Option<PathBuf> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return None;
+    }
+    let linker = std::fs::canonicalize(LINKER).ok()?;
+    let directory = std::fs::canonicalize(".").ok()?.join(LINKER_DIRECTORY);
+    let shim = directory.join("ld.mold");
+    if std::fs::read_link(&shim).ok().as_deref() != Some(linker.as_path()) {
+        std::fs::create_dir_all(&directory).ok()?;
+        let _ = std::fs::remove_file(&shim);
+        std::os::unix::fs::symlink(&linker, &shim).ok()?;
+    }
+    Some(directory)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,11 +163,13 @@ impl Toolchain {
                 .arg("--version")
                 .output()
                 .is_ok_and(|output| output.status.success());
+        let linker = nanorust.as_ref().and_then(|_| linker_directory());
         Ok(Toolchain {
             aarch64,
             rustc,
             forge,
             nanorust,
+            linker,
         })
     }
 
@@ -178,6 +200,12 @@ impl Toolchain {
                 backend: Backend::Nanorust,
                 optimize: true,
             });
+            if self.linker.is_some() {
+                configs.push(Config {
+                    backend: Backend::NanorustLinked,
+                    optimize: false,
+                });
+            }
         }
         if self.aarch64 {
             configs.push(Config {
@@ -233,7 +261,7 @@ impl Toolchain {
                 let forge = self.forge.as_ref().expect("forge configured");
                 command.arg(format!("-Zcodegen-backend={}", forge.display()));
             }
-            Backend::Nanorust | Backend::NanorustAarch64 => {
+            Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked => {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
                 command
                     .arg(format!("-Zcodegen-backend={}", nanorust.display()))
@@ -249,6 +277,13 @@ impl Toolchain {
                     command.env("NANORUST_CANARY", canary.name());
                 }
             }
+        }
+        if backend == Backend::NanorustLinked {
+            let directory = self.linker.as_ref().expect("nanorust-ld configured");
+            command
+                .args(["-C", "linker-features=-lld", "-C", "link-arg=-fuse-ld=mold", "-C"])
+                .arg(format!("link-arg=-B{}", directory.display()))
+                .env("NANORUST_LD_STRICT", "1");
         }
         let output = run_command(&mut command, Duration::from_secs(COMPILE_TIMEOUT_SECONDS)).map_err(CompileError::Failed)?;
         if output.status == "timeout" {

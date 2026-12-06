@@ -105,6 +105,11 @@ fn write_output(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let strict = std::env::var("NANORUST_LD_STRICT").is_ok_and(|value| value == "1");
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+    {
+        nanorust_sim_core::arm(canary);
+    }
     let disk = Disk {
         maps: Mutex::new(HashMap::new()),
     };
