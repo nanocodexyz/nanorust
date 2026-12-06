@@ -1,3 +1,5 @@
+mod map;
+
 use nanorust_export::{Record, S, section};
 use std::process::ExitCode;
 
@@ -39,6 +41,12 @@ fn main() -> ExitCode {
     };
     if command == "sections" {
         return sections(files);
+    }
+    if command == "load" {
+        return load(files);
+    }
+    if command == "map" {
+        return load_mapped(files);
     }
     if command == "resolve" {
         let Some((path, rest)) = files.split_first() else {
@@ -175,4 +183,98 @@ fn resolve_universe(path: &str, files: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn load(files: &[String]) -> ExitCode {
+    let start = std::time::Instant::now();
+    let mut blobs = Vec::with_capacity(files.len());
+    for file in files {
+        match std::fs::read(file) {
+            Ok(bytes) => blobs.push(bytes),
+            Err(error) => {
+                eprintln!("nanorust-export: read {file}: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let read = start.elapsed();
+    let bytes: usize = blobs.iter().map(Vec::len).sum();
+    let slices: Vec<&[u8]> = blobs.iter().map(|blob| blob.as_slice()).collect();
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let parse = std::time::Instant::now();
+        let universe = nanorust_export::Universe::new(&slices);
+        let elapsed = parse.elapsed();
+        if universe.is_err() {
+            eprintln!("nanorust-export: universe failed");
+            return ExitCode::FAILURE;
+        }
+        best = best.min(elapsed);
+    }
+    let universe = nanorust_export::Universe::new(&slices).expect("parsed above");
+    let paths = [
+        "std::option::Option",
+        "std::vec::Vec::push",
+        "std::collections::HashMap::insert",
+        "core::iter::Iterator::next",
+        "std::string::String",
+    ];
+    let resolve = std::time::Instant::now();
+    let mut found = 0;
+    for _ in 0..100 {
+        for path in paths {
+            found += universe.resolve(path).is_some() as usize;
+        }
+    }
+    let per_resolve = resolve.elapsed() / (100 * paths.len() as u32);
+    println!(
+        "{} records {bytes} bytes: read {:.2} ms, Universe::new best of 5 {:.3} ms, resolve {:.2} us ({found} found)",
+        files.len(),
+        read.as_secs_f64() * 1e3,
+        best.as_secs_f64() * 1e3,
+        per_resolve.as_secs_f64() * 1e6
+    );
+    ExitCode::SUCCESS
+}
+
+fn load_mapped(files: &[String]) -> ExitCode {
+    let mut best = std::time::Duration::MAX;
+    let mut count = 0;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let mut slices: Vec<&'static [u8]> = Vec::with_capacity(files.len());
+        for file in files {
+            match map::map(std::path::Path::new(file)) {
+                Some(bytes) => slices.push(bytes),
+                None => {
+                    eprintln!("nanorust-export: map {file}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let Ok(universe) = nanorust_export::Universe::open(&slices) else {
+            eprintln!("nanorust-export: universe failed");
+            return ExitCode::FAILURE;
+        };
+        count = universe.records.len();
+        best = best.min(start.elapsed());
+    }
+    let slices: Vec<&'static [u8]> = files.iter().filter_map(|file| map::map(std::path::Path::new(file))).collect();
+    let universe = nanorust_export::Universe::open(&slices).expect("opened above");
+    let paths = [
+        "std::option::Option",
+        "std::vec::Vec::push",
+        "std::collections::HashMap::insert",
+        "core::iter::Iterator::next",
+        "std::string::String",
+    ];
+    let first = std::time::Instant::now();
+    let found = paths.iter().filter(|path| universe.resolve(path).is_some()).count();
+    println!(
+        "{count} records mapped: map + Universe::open best of 5 {:.3} ms, first {} resolves (cold pages) {:.1} us, {found} found",
+        best.as_secs_f64() * 1e3,
+        paths.len(),
+        first.elapsed().as_secs_f64() * 1e6
+    );
+    ExitCode::SUCCESS
 }

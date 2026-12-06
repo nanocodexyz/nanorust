@@ -61,6 +61,18 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 
 impl<'a> Record<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Record<'a>, RecordError> {
+        let record = Record::open(bytes)?;
+        if std::str::from_utf8(record.section_bytes(S::StrBytes)).is_err() {
+            return Err(RecordError::Utf8);
+        }
+        record.check_monotonic(S::StrEnd, record.rows(S::StrBytes))?;
+        for (start, target) in CSR_CHECKED {
+            record.check_monotonic(start, record.rows(target))?;
+        }
+        Ok(record)
+    }
+
+    pub fn open(bytes: &'a [u8]) -> Result<Record<'a>, RecordError> {
         if bytes.len() < HEADER_BYTES {
             return Err(RecordError::Short);
         }
@@ -98,13 +110,6 @@ impl<'a> Record<'a> {
             }
             record.offsets[section] = offset as usize;
             record.rows[section] = rows as usize;
-        }
-        if std::str::from_utf8(record.section_bytes(S::StrBytes)).is_err() {
-            return Err(RecordError::Utf8);
-        }
-        record.check_monotonic(S::StrEnd, record.rows(S::StrBytes))?;
-        for (start, target) in CSR_CHECKED {
-            record.check_monotonic(start, record.rows(target))?;
         }
         Ok(record)
     }

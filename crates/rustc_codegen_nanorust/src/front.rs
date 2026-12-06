@@ -60,12 +60,12 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
         tcx.crate_name(LOCAL_CRATE),
         tcx.stable_crate_id(LOCAL_CRATE).as_u64()
     );
-    let record: &'static [u8] = Box::leak(std::fs::read(dir.join(name)).ok()?.into_boxed_slice());
+    let record: &'static [u8] = crate::export_map::map(&dir.join(name))?;
     let mut deps: Vec<&'static [u8]> = Vec::new();
     for cnum in tcx.crates(()).iter().copied() {
         let file = format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64());
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            deps.push(Box::leak(bytes.into_boxed_slice()));
+        if let Some(bytes) = crate::export_map::map(&dir.join(file)) {
+            deps.push(bytes);
         }
     }
     let root_path = tcx.sess.local_crate_source_file()?;

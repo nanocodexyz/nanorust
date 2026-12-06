@@ -21,9 +21,17 @@ pub enum UniverseError {
 
 impl<'a> Universe<'a> {
     pub fn new(blobs: &[&'a [u8]]) -> Result<Universe<'a>, UniverseError> {
+        Universe::build(blobs, Record::parse)
+    }
+
+    pub fn open(blobs: &[&'a [u8]]) -> Result<Universe<'a>, UniverseError> {
+        Universe::build(blobs, Record::open)
+    }
+
+    fn build(blobs: &[&'a [u8]], parse: fn(&'a [u8]) -> Result<Record<'a>, RecordError>) -> Result<Universe<'a>, UniverseError> {
         let mut records = Vec::with_capacity(blobs.len());
         for (at, blob) in blobs.iter().enumerate() {
-            records.push(Record::parse(blob).map_err(|error| UniverseError::Record(at, error))?);
+            records.push(parse(blob).map_err(|error| UniverseError::Record(at, error))?);
         }
         let mut by_crate: Vec<(u64, u32)> = records
             .iter()

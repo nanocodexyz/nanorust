@@ -29,6 +29,7 @@ mod driver;
 mod export;
 mod export_check;
 mod export_check_mir;
+mod export_map;
 mod export_mir;
 mod fncache;
 mod front;

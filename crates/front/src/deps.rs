@@ -149,7 +149,7 @@ fn int_code(kind: K) -> u128 {
 
 impl World {
     pub fn load_records(&mut self, records: Vec<&'static [u8]>, local: Option<usize>) -> Result<(), String> {
-        let universe = nanorust_export::Universe::new(&records).map_err(|error| format!("{error:?}"))?;
+        let universe = nanorust_export::Universe::open(&records).map_err(|error| format!("{error:?}"))?;
         for (index, rec) in universe.records.iter().enumerate() {
             let id = self.ext.recs.len() as u16;
             if Some(index) == local {
