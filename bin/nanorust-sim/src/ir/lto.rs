@@ -1,6 +1,6 @@
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_backend::{BackendError, OptLevel, Target};
+use nanorust_backend::{BackendError, ObjectRelocKind, OptLevel, Precompiled, PrecompiledReloc, Target};
 use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES};
 use nanorust_ir::{
     Body, Data, DataInit, FuncId, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
@@ -109,6 +109,36 @@ struct Scenario {
     units: Vec<Module>,
     own: Module,
     keep: BTreeSet<String>,
+    helper_target: Option<String>,
+}
+
+const HELPER: &str = "lto_asm_helper";
+
+fn helper_for(target: Target, callee: &str) -> Precompiled {
+    let (code, kind, offset, addend) = match target {
+        Target::X86_64Linux => (vec![0xe9, 0, 0, 0, 0, 0xcc, 0xcc, 0xcc], ObjectRelocKind::Pc32, 1, -4),
+        _ => (vec![0, 0, 0, 0x14], ObjectRelocKind::A64Jump26, 0, 0),
+    };
+    Precompiled {
+        code,
+        relocs: vec![PrecompiledReloc {
+            offset,
+            symbol: callee.to_string(),
+            addend,
+            kind,
+        }],
+        linkage: Linkage::Export,
+        visibility: Visibility::Default,
+    }
+}
+
+fn defines(object: &[u8], name: &str) -> bool {
+    nanorust_object::read::read(object).is_ok_and(|summary| {
+        summary
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == name && symbol.definition != "undefined")
+    })
 }
 
 fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
@@ -153,8 +183,22 @@ fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
     {
         keep.insert(data.name.clone());
     }
-    let own = parts.pop().expect("own part");
-    Scenario { units: parts, own, keep }
+    let mut own = parts.pop().expect("own part");
+    let mut helper_target = None;
+    if !defined_upstream.is_empty() && prng.chance(500) {
+        let index = *prng.pick(&defined_upstream);
+        if !keep.contains(&base.funcs[index].name) {
+            helper_target = Some(base.funcs[index].name.clone());
+            own.declare_func(HELPER, nanorust_ir::Signature::new(&[], &[]), Linkage::Import, Visibility::Default);
+            keep.insert(HELPER.to_string());
+        }
+    }
+    Scenario {
+        units: parts,
+        own,
+        keep,
+        helper_target,
+    }
 }
 
 fn edit_constant(module: &mut Module, prng: &mut Prng) {
@@ -216,6 +260,11 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 &upstream,
             ));
         }
+        let helpers: BTreeMap<String, Precompiled> = scenario
+            .helper_target
+            .iter()
+            .map(|callee| (HELPER.to_string(), helper_for(target, callee)))
+            .collect();
         let store = MemoryStore::default();
         let mut own = scenario.own.clone();
         for round in 0..2 {
@@ -224,7 +273,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 upstream: upstream.clone(),
                 upstream_precompiled: &none,
                 own: own.clone(),
-                own_precompiled: &none,
+                own_precompiled: &helpers,
                 keep: &keep,
                 context: &context,
                 store: &store,
@@ -243,7 +292,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             let fast = link_and_generate(&LtoInput {
                 image: &decoded,
                 own: &own,
-                own_precompiled: &none,
+                own_precompiled: &helpers,
                 exported: &exported,
                 always_kept: &always,
                 context: &context,
@@ -256,6 +305,16 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             match fast {
                 Ok((bytes, fast_stats)) if bytes == reference => {
                     stats.keys += fast_stats.functions as u64;
+                    if let Some(callee) = &scenario.helper_target
+                        && !defines(&bytes, callee)
+                    {
+                        return Err(violation(
+                            "LtoHelperTargetPruned",
+                            seed,
+                            format!("{target:?} round {round}: {callee}, referenced only by a precompiled helper, is not defined"),
+                            &own,
+                        ));
+                    }
                     let mut entries: Vec<(Key, Vec<u8>)> = store
                         .records
                         .lock()
@@ -269,7 +328,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                     let from_pack = link_and_generate(&LtoInput {
                         image: &decoded,
                         own: &own,
-                        own_precompiled: &none,
+                        own_precompiled: &helpers,
                         exported: &exported,
                         always_kept: &always,
                         context: &context,
@@ -283,7 +342,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                     let from_upstream = link_and_generate(&LtoInput {
                         image: &decoded,
                         own: &own,
-                        own_precompiled: &none,
+                        own_precompiled: &helpers,
                         exported: &exported,
                         always_kept: &always,
                         context: &context,

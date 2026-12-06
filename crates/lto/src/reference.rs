@@ -21,11 +21,16 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
     let mut precompiled = input.upstream_precompiled.clone();
     precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
     let keep = input.keep;
-    let roots: Vec<String> = precompiled
+    let mut roots: Vec<String> = precompiled
         .iter()
         .filter(|(name, helper)| helper.linkage != Linkage::Local && keep(name))
         .map(|(name, _)| name.clone())
         .collect();
+    roots.extend(
+        precompiled
+            .values()
+            .flat_map(|helper| helper.relocs.iter().map(|reloc| reloc.symbol.clone())),
+    );
     let pruned = internalize_and_prune(&mut linked, &keep, &roots);
     let mut cache = Stats::default();
     let compiled: Vec<Option<CompiledFunction>> =

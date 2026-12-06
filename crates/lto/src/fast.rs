@@ -701,11 +701,18 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
     let mut precompiled = image.precompiled.clone();
     precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
-    let roots: BTreeSet<&str> = precompiled
+    let mut roots: BTreeSet<&str> = precompiled
         .iter()
         .filter(|(name, helper)| helper.linkage != Linkage::Local && keep_name(name))
         .map(|(name, _)| name.as_str())
         .collect();
+    if !armed(Canary::LtoRootsSkipHelperRelocs) {
+        roots.extend(
+            precompiled
+                .values()
+                .flat_map(|helper| helper.relocs.iter().map(|reloc| reloc.symbol.as_str())),
+        );
+    }
     let mut live_funcs = vec![false; funcs.len()];
     let mut live_datas = vec![false; datas.len()];
     let mut work: Vec<SymbolRef> = Vec::new();
