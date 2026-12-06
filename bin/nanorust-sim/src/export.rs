@@ -8,6 +8,7 @@ use std::time::Duration;
 
 const EXTERN_EVERY_SEEDS: u64 = 8;
 const DETERMINISM_EVERY_SEEDS: u64 = 4;
+const SPLIT_EVERY_SEEDS: u64 = 2;
 const COMPILE_TIMEOUT_SECONDS: u64 = 300;
 const FIXTURE: &str = r#"
 #[allow(dead_code)]
@@ -73,16 +74,21 @@ fn violation(kind: &str, seed: u64, detail: String, source: &str) -> Violation {
 
 fn export(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, externs: bool) -> Result<String, String> {
     let _ = std::fs::remove_dir_all(out);
+    let arguments = ["--crate-type", "bin", "main.rs", "-o", "main"];
+    compile(plugin, rustc, dir, out, &arguments, if externs { "1" } else { "" })
+}
+
+fn compile(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, arguments: &[&str], externs: &str) -> Result<String, String> {
     let mut command = Command::new(rustc);
     command
         .current_dir(dir)
-        .args(["--edition", "2024", "--cap-lints", "allow", "--crate-type", "bin", "main.rs", "-o"])
-        .arg(dir.join("main"))
+        .args(["--edition", "2024", "--cap-lints", "allow"])
+        .args(arguments)
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
         .env("NANORUST_EXPORT", out)
         .env("NANORUST_EXPORT_CHECK", "1");
-    if externs {
-        command.env("NANORUST_EXPORT_EXTERN", "1");
+    if !externs.is_empty() {
+        command.env("NANORUST_EXPORT_EXTERN", externs);
     }
     let canary = nanorust_sim_core::armed_canary();
     if canary != Canary::None {
@@ -165,6 +171,28 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
             ));
         }
     }
+    if seed % SPLIT_EVERY_SEEDS == 0 {
+        check_split(seed, plugin, rustc, dir, source)?;
+    }
     stats.programs += 1;
+    Ok(())
+}
+
+fn check_split(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str) -> Result<(), Violation> {
+    let program = crate::rust::stmt::generate(seed);
+    let (mut library, binary) = program.split_sources();
+    library.push_str(&FIXTURE.replace("mod export_fixture", "pub mod export_fixture"));
+    let setup = |error: std::io::Error| violation("ExportSetup", seed, format!("write split crates: {error}"), source);
+    std::fs::write(dir.join("gen.rs"), &library).map_err(setup)?;
+    std::fs::write(dir.join("split.rs"), &binary).map_err(setup)?;
+    let out = dir.join("split-records");
+    let _ = std::fs::remove_dir_all(&out);
+    let library_arguments = ["--crate-type", "lib", "--crate-name", "genlib", "gen.rs", "-o", "libgenlib.rlib"];
+    compile(plugin, rustc, dir, &out, &library_arguments, "").map_err(|error| violation("ExportSplitLibrary", seed, error, &library))?;
+    let binary_arguments = ["--crate-type", "bin", "split.rs", "--extern", "genlib=libgenlib.rlib", "-o", "split-main"];
+    let log = compile(plugin, rustc, dir, &out, &binary_arguments, "genlib").map_err(|error| violation("ExportSplitExtern", seed, error, &binary))?;
+    if log.matches("nanorust-export: check").count() < 2 {
+        return Err(violation("ExportUnchecked", seed, "the extern library was not exported".to_string(), &binary));
+    }
     Ok(())
 }

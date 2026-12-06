@@ -23,8 +23,13 @@ pub fn requested() -> Option<PathBuf> {
 
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let mut crates = vec![LOCAL_CRATE];
-    if crate::env_flag("NANORUST_EXPORT_EXTERN") {
-        crates.extend(tcx.crates(()).iter().copied());
+    match std::env::var("NANORUST_EXPORT_EXTERN") {
+        Ok(value) if value == "1" => crates.extend(tcx.crates(()).iter().copied()),
+        Ok(value) if !value.is_empty() && value != "0" => {
+            let names: Vec<&str> = value.split(',').collect();
+            crates.extend(tcx.crates(()).iter().copied().filter(|&cnum| names.contains(&tcx.crate_name(cnum).as_str())));
+        }
+        _ => {}
     }
     if let Err(error) = std::fs::create_dir_all(dir) {
         tcx.dcx().fatal(format!("nanorust-export: create {}: {error}", dir.display()));
