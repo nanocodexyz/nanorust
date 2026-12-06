@@ -45,10 +45,11 @@ enum Edit {
     Version,
     LockRewrite,
     ScriptRerun,
+    BodyMix,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 27] = [
+    const RANDOM: [Edit; 28] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -76,6 +77,7 @@ impl Edit {
         Edit::Version,
         Edit::LockRewrite,
         Edit::ScriptRerun,
+        Edit::BodyMix,
     ];
 
     fn neutral(self) -> bool {
@@ -90,6 +92,7 @@ impl Edit {
             Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment | Edit::LockRewrite => 0,
             Edit::Version => 3,
             Edit::ScriptRerun => 1,
+            Edit::BodyMix => 2,
             Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
             Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
@@ -386,6 +389,25 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
         Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack | Edit::LockRewrite => true,
+        Edit::BodyMix => {
+            let starts: Vec<usize> = item_starts(&workspace.library)
+                .into_iter()
+                .filter(|start| {
+                    let line_end = workspace.library[*start..]
+                        .find('\n')
+                        .map_or(workspace.library.len(), |end| start + end);
+                    let line = &workspace.library[*start..line_end];
+                    line.contains("h: &mut u64") && line.trim_end().ends_with('{')
+                })
+                .collect();
+            if starts.is_empty() {
+                return false;
+            }
+            let start = starts[prng.index(starts.len())];
+            let at = start + workspace.library[start..].find('\n').expect("header line") + 1;
+            workspace.library.insert_str(at, &format!("    *h = mix(*h, {});\n", 1000 + step));
+            true
+        }
         Edit::Version => {
             workspace.knobs.patch += 1 + prng.below(3);
             true
