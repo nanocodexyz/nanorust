@@ -44,16 +44,16 @@ pub fn session(tcx: TyCtxt<'_>) {
             return;
         }
     }
-    let mut out = Vec::new();
-    let (defs, _) = export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
+    let out = local_bytes(tcx, crate_hash, exporter);
+    let out = out.as_slice();
     let temporary = incremental
         .new_session_directory
         .join(format!(".{SESSION_RECORD}.{}", std::process::id()));
-    if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
+    if let Err(error) = std::fs::write(&temporary, out).and_then(|()| std::fs::rename(&temporary, &path)) {
         tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
     }
     eprintln!(
-        "nanorust-export: session {} defs={defs} bytes={} ms={:.1}",
+        "nanorust-export: session {} bytes={} ms={:.1}",
         tcx.crate_name(LOCAL_CRATE),
         out.len(),
         start.elapsed().as_secs_f64() * 1000.0
@@ -61,6 +61,46 @@ pub fn session(tcx: TyCtxt<'_>) {
 }
 
 const SESSION_RECORD: &str = "nanorust-export.bin";
+
+static LOCAL_RECORD: std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>> = std::sync::Mutex::new(None);
+
+fn local_candidates(tcx: TyCtxt<'_>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = requested() {
+        candidates.push(dir.join(record_name(tcx, LOCAL_CRATE)));
+    }
+    if let Some(incremental) = tcx.incr_comp_session {
+        candidates.push(incremental.new_session_directory.join(SESSION_RECORD));
+        if let Some(old) = incremental.old_session_directory.as_deref() {
+            candidates.push(old.join(SESSION_RECORD));
+        }
+    }
+    let named = tcx.output_filenames(()).with_extension("nrx");
+    candidates.push(named.with_file_name(format!("{}{}.nrx", tcx.crate_name(LOCAL_CRATE), tcx.sess.opts.cg.extra_filename)));
+    candidates
+}
+
+fn local_bytes(tcx: TyCtxt<'_>, crate_hash: u128, exporter: u128) -> std::sync::Arc<Vec<u8>> {
+    let mut slot = LOCAL_RECORD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(bytes) = slot.as_ref() {
+        return bytes.clone();
+    }
+    let reused = (crate_hash != 0)
+        .then(|| {
+            local_candidates(tcx)
+                .into_iter()
+                .find(|path| unchanged(path, crate_hash, exporter))
+                .and_then(|path| std::fs::read(path).ok())
+        })
+        .flatten();
+    let bytes = std::sync::Arc::new(reused.unwrap_or_else(|| {
+        let mut out = Vec::new();
+        export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
+        out
+    }));
+    *slot = Some(bytes.clone());
+    bytes
+}
 
 fn write_record(tcx: TyCtxt<'_>, path: &Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else {
@@ -105,12 +145,10 @@ pub fn beside(tcx: TyCtxt<'_>) {
             .open(&path)
             .and_then(|file| file.set_modified(std::time::SystemTime::now()));
         if touched.is_err() {
-            export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
-            write_record(tcx, &path, &out);
+            write_record(tcx, &path, &local_bytes(tcx, crate_hash, exporter));
         }
     } else {
-        export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
-        write_record(tcx, &path, &out);
+        write_record(tcx, &path, &local_bytes(tcx, crate_hash, exporter));
     }
     if let Some(root) = std::env::var_os("NANORUST_RECORDS_SYSROOT").filter(|value| !value.is_empty()) {
         let dir = PathBuf::from(root).join(format!("{:032x}", backend_key(tcx)));
@@ -188,7 +226,19 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             );
             continue;
         }
-        let (defs, side) = export_crate(tcx, cnum, crate_hash, exporter, &mut out);
+        let (defs, side) = if cnum == LOCAL_CRATE && !check {
+            out.clear();
+            out.extend_from_slice(&local_bytes(tcx, crate_hash, exporter));
+            (
+                0,
+                crate::export_check::Side {
+                    tys: Vec::new(),
+                    instances: Vec::new(),
+                },
+            )
+        } else {
+            export_crate(tcx, cnum, crate_hash, exporter, &mut out)
+        };
         let elapsed = start.elapsed();
         if check {
             let mut mismatches = Vec::new();
