@@ -473,6 +473,15 @@ impl<'a> Lower<'a> {
         }
     }
 
+    pub fn alias_result(&mut self, inst: Inst, vals: Vals) -> bool {
+        let result = self.body.resolve(self.body.inst_results(inst)[0]);
+        if self.vals[result.index()].is_some() {
+            return false;
+        }
+        self.vals[result.index()] = Some(vals);
+        true
+    }
+
     pub fn result_vals(&mut self, value: Value) -> Vals {
         let value = self.body.resolve(value);
         if let Some(vals) = self.vals[value.index()] {

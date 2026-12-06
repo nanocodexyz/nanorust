@@ -49,6 +49,7 @@ pub enum Canary {
     X86FramelessIncoming,
     X86RbpUnderFramePointer,
     X86LoadFoldPastStore,
+    X86ZextAliasesAnyValue,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
@@ -128,6 +129,7 @@ impl Canary {
         Canary::X86FramelessIncoming,
         Canary::X86RbpUnderFramePointer,
         Canary::X86LoadFoldPastStore,
+        Canary::X86ZextAliasesAnyValue,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
@@ -176,6 +178,7 @@ impl Canary {
             Canary::X86FramelessIncoming => "x86-frameless-incoming",
             Canary::X86RbpUnderFramePointer => "x86-rbp-under-frame-pointer",
             Canary::X86LoadFoldPastStore => "x86-load-fold-past-store",
+            Canary::X86ZextAliasesAnyValue => "x86-zext-aliases-any-value",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
@@ -231,6 +234,7 @@ impl Canary {
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore
+            | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
         }

@@ -5,6 +5,7 @@ use crate::minst::{Amode, MInst, gpr_reg};
 use crate::regs::{Cond, Gpr, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{BinaryOp, CastOp, Inst, InstData, IntCC, OverflowOp, Type, UnaryOp, Value};
+use nanorust_sim_core::{Canary, armed};
 
 fn virt(reg: VReg) -> Reg {
     Reg::Virtual(reg)
@@ -1150,6 +1151,17 @@ impl Lower<'_> {
             CastOp::Zext | CastOp::Sext => {
                 let signed = op == CastOp::Sext;
                 let src = self.get_one(arg)?;
+                let loaded_narrow = matches!(
+                    self.defining(arg),
+                    Some(InstData::Load {
+                        ty: Type::I8 | Type::I16 | Type::I32,
+                        ..
+                    })
+                );
+                let extended = loaded_narrow || armed(Canary::X86ZextAliasesAnyValue);
+                if !signed && to != Type::I128 && extended && self.alias_result(inst, Vals::One(src)) {
+                    return Ok(());
+                }
                 match self.result(inst, 0) {
                     Vals::Two(lo, hi) => {
                         let wide = self.widen(signed, from, src);
@@ -1188,12 +1200,19 @@ impl Lower<'_> {
                     Vals::Two(lo, _) => lo,
                     Vals::One(reg) => reg,
                 };
+                if self.alias_result(inst, Vals::One(src)) {
+                    return Ok(());
+                }
                 let dst = self.result(inst, 0).one();
                 self.copy(RegClass::Int, dst, src);
                 Ok(())
             }
             CastOp::Bitcast => {
                 let src = self.get(arg)?;
+                let scalar = |ty: Type| ty != Type::V128 && !ty.is_float();
+                if scalar(from) && scalar(to) && self.alias_result(inst, src) {
+                    return Ok(());
+                }
                 let dst = self.result(inst, 0);
                 if from == Type::V128 || to == Type::V128 {
                     if from == Type::V128 {
