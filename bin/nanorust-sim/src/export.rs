@@ -216,3 +216,92 @@ fn check_split(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str)
     }
     Ok(())
 }
+
+const CORPUS_TIMEOUT_SECONDS: u64 = 3600;
+
+pub fn corpus(corpus: &Path, root: &Path, only: &[String], plugin: &Path, rustc: &Path) -> std::process::ExitCode {
+    let text = match std::fs::read_to_string(corpus) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("nanorust-sim: export corpus {}: {error}", corpus.display());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let mut failing = 0;
+    for line in text.lines().map(str::trim).filter(|line| line.starts_with("repo ")) {
+        let mut name = "";
+        let mut build: Vec<&str> = Vec::new();
+        for field in line.split_whitespace().skip(1) {
+            match field.split_once('=') {
+                Some(("name", value)) => name = value,
+                Some(("build", value)) => build = value.split(',').filter(|arg| !arg.is_empty()).collect(),
+                _ => {}
+            }
+        }
+        if name.is_empty() || (!only.is_empty() && !only.iter().any(|repo| repo == name)) {
+            continue;
+        }
+        let dir = root.join(name);
+        if !dir.join("Cargo.toml").exists() {
+            println!("export corpus {name}: MISSING {}", dir.display());
+            continue;
+        }
+        let target = std::env::temp_dir().join(format!("nanorust-export-corpus-{name}-{}", std::process::id()));
+        let records = target.join("records");
+        let _ = std::fs::create_dir_all(&records);
+        let mut command = Command::new("cargo");
+        command
+            .current_dir(&dir)
+            .arg("build")
+            .args(&build)
+            .env("RUSTC", rustc)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_TARGET_DIR", &target)
+            .env(
+                "RUSTFLAGS",
+                format!("-Zcodegen-backend={} -Zthreads={DETERMINISM_THREADS}", plugin.display()),
+            )
+            .env("NANORUST_EXPORT", &records)
+            .env("NANORUST_EXPORT_CHECK", "1");
+        let verdict = match run_command(&mut command, Duration::from_secs(CORPUS_TIMEOUT_SECONDS)) {
+            Err(error) => format!("FAILED {error}"),
+            Ok(output) => {
+                let checks: Vec<&str> = output
+                    .stderr
+                    .lines()
+                    .filter(|line| line.starts_with("nanorust-export: check "))
+                    .collect();
+                let compared: u64 = checks
+                    .iter()
+                    .filter_map(|line| line.split("compared=").nth(1)?.split_whitespace().next()?.parse::<u64>().ok())
+                    .sum();
+                let mismatches: Vec<&str> = output
+                    .stderr
+                    .lines()
+                    .filter(|line| line.starts_with("nanorust-export: mismatch"))
+                    .take(4)
+                    .collect();
+                if output.status == "exit 0" && mismatches.is_empty() && !checks.is_empty() {
+                    format!("AGREE {} crates, {compared} comparisons", checks.len())
+                } else {
+                    format!(
+                        "DISAGREE {} after {} crates: {}",
+                        output.status,
+                        checks.len(),
+                        mismatches.join(" | ")
+                    )
+                }
+            }
+        };
+        if !verdict.starts_with("AGREE") {
+            failing += 1;
+        }
+        println!("export corpus {name}: {verdict}");
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    if failing == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}

@@ -201,6 +201,7 @@ struct Options {
     llvm_mc: Option<PathBuf>,
     nir: Option<(PathBuf, bool)>,
     corpus: Option<PathBuf>,
+    export_corpus: Option<PathBuf>,
     corpus_root: PathBuf,
     repos: Vec<String>,
     nanorust: PathBuf,
@@ -250,6 +251,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         llvm_mc: None,
         nir: None,
         corpus: None,
+        export_corpus: None,
         corpus_root: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("corpus"),
         repos: Vec::new(),
         nanorust: PathBuf::from("target/release/nanorust"),
@@ -294,6 +296,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
             "--corpus" => options.corpus = Some(PathBuf::from(&value)),
+            "--export-corpus" => options.export_corpus = Some(PathBuf::from(&value)),
             "--corpus-root" => options.corpus_root = PathBuf::from(&value),
             "--repos" => options.repos = value.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
             "--nanorust" => options.nanorust = PathBuf::from(&value),
@@ -754,6 +757,14 @@ fn main() -> ExitCode {
     *CANARY_NAME.lock().expect("canary name") = options.canary.name();
     if let Some(dir) = &options.emit {
         return emit(&options, dir);
+    }
+    if let Some(corpus) = &options.export_corpus {
+        let plugin = options
+            .backend
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("target/release/librustc_codegen_nanorust.so"));
+        let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
+        return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }
     if let Some(corpus) = &options.corpus {
         return run_corpus(&options, corpus);
