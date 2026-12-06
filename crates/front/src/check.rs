@@ -940,6 +940,18 @@ impl<'a> Cx<'a> {
             }
             return Ok(out);
         }
+        let names = self.items.params.get(&def).cloned().unwrap_or_default();
+        if names.len() as u32 == self.world.def_params[def as usize] {
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                if self.world.syms.str(name).starts_with('\'') {
+                    out.push(Tys::REGION);
+                } else {
+                    out.push(self.fresh(K::Var));
+                }
+            }
+            return Ok(out);
+        }
         let count = self.world.def_params[def as usize];
         Ok((0..count).map(|_| self.fresh(K::Var)).collect())
     }

@@ -859,7 +859,11 @@ impl<'a> Lower<'a> {
                         .iter()
                         .position(|v| *v == variant)
                         .ok_or(Error::Unsupported("variant", NONE))?;
-                    let variant_lay = self.world.layouts[lay.variants[index] as usize].clone();
+                    let variant_lay = match lay.variants.get(index) {
+                        Some(id) => self.world.layouts[*id as usize].clone(),
+                        None if lay.variant == index as u32 => lay,
+                        None => return unsupported("variant of a single-variant enum layout", NONE),
+                    };
                     (variant, variant_lay)
                 } else {
                     (def, lay)
@@ -1271,6 +1275,9 @@ impl<'a> Lower<'a> {
     fn variant_test(&mut self, place: Place, ty: Ty, variant: u32) -> R<Option<Value>> {
         let lay = self.lay(ty)?;
         let Some((tag, offset, encoding)) = lay.tag else {
+            if lay.variant != NONE && lay.variant != self.variant_index(variant) {
+                return unsupported("pattern on an uninhabited variant", NONE);
+            }
             return Ok(None);
         };
         let tag_ty = ir_scalar(tag);

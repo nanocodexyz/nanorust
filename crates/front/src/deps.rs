@@ -8,13 +8,11 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
-    pub by_hash: HashMap<u128, (u16, u32)>,
-    pub inherent: HashMap<u128, Vec<(u16, u32)>>,
-    pub trait_impls: HashMap<u128, Vec<(u16, u32)>>,
+    pub universe: Option<nanorust_export::Universe<'static>>,
     pub impls_by_self: HashMap<u128, Vec<(u16, u32)>>,
     pub monos_by_def: HashMap<u128, Vec<(u16, u32)>>,
     pub lang: HashMap<String, u128>,
-    pub paths: HashMap<String, u128>,
+
     pub def_of_hash: HashMap<u128, u32>,
     pub def_src: HashMap<u32, (u16, u32)>,
     pub ty_memo: HashMap<(u16, u32), Ty>,
@@ -151,41 +149,11 @@ fn int_code(kind: K) -> u128 {
 
 impl World {
     pub fn load_records(&mut self, records: Vec<&'static [u8]>, local: Option<usize>) -> Result<(), String> {
-        for (index, bytes) in records.into_iter().enumerate() {
-            let rec = Record::parse(bytes).map_err(|error| format!("{error:?}"))?;
+        let universe = nanorust_export::Universe::new(&records).map_err(|error| format!("{error:?}"))?;
+        for (index, rec) in universe.records.iter().enumerate() {
             let id = self.ext.recs.len() as u16;
             if Some(index) == local {
                 self.ext.local_rec = Some(id);
-            }
-            for def in 0..rec.defs() as u32 {
-                if rec.def_flags(def) & schema::DEF_FOREIGN == 0 {
-                    self.ext.by_hash.insert(rec.def_hash(def), (id, def));
-                }
-            }
-            for row in 0..rec.rows(S::ImplDef) {
-                let def = rec.u32(S::ImplDef, row);
-                if rec.def_flags(def) & schema::DEF_FOREIGN != 0 {
-                    continue;
-                }
-                let trait_def = rec.u32(S::ImplTrait, row);
-                if trait_def == NONE {
-                    self.ext
-                        .inherent
-                        .entry(rec.u128(S::ImplSimple, row))
-                        .or_default()
-                        .push((id, row as u32));
-                } else {
-                    self.ext
-                        .trait_impls
-                        .entry(rec.def_hash(trait_def))
-                        .or_default()
-                        .push((id, row as u32));
-                    self.ext
-                        .impls_by_self
-                        .entry(rec.u128(S::ImplSimple, row))
-                        .or_default()
-                        .push((id, row as u32));
-                }
             }
             for row in 0..rec.rows(S::MonoDef) {
                 let def = rec.u32(S::MonoDef, row);
@@ -196,34 +164,91 @@ impl World {
                 let def = rec.u32(S::LangDef, row);
                 self.ext.lang.entry(name).or_insert(rec.def_hash(def));
             }
-            if Some(index) != local {
-                for def in 0..rec.defs() as u32 {
-                    if rec.def_flags(def) & schema::DEF_FOREIGN != 0 {
-                        continue;
-                    }
-                    if !matches!(rec.def_kind(def), 1 | 2 | 3 | 4 | 5 | 6 | 7 | 12 | 13 | 15) {
-                        continue;
-                    }
-                    self.ext.paths.insert(rec.def_path_string(def), rec.def_hash(def));
-                }
-            }
-            self.ext.recs.push(rec);
+            self.ext.recs.push(*rec);
         }
+        self.ext.universe = Some(universe);
         Ok(())
     }
 
-    pub fn path_def(&mut self, path: &str) -> Option<u32> {
-        let mut candidates = vec![path.to_string()];
-        if let Some(rest) = path.strip_prefix("std::") {
-            candidates.push(format!("core::{rest}"));
-            candidates.push(format!("alloc::{rest}"));
+    pub fn locate(&self, hash: u128) -> Option<(u16, u32)> {
+        let universe = self.ext.universe.as_ref()?;
+        let found = universe.find(hash)?;
+        if self.ext.recs[found.record as usize].def_flags(found.def) & schema::DEF_FOREIGN != 0 {
+            return None;
         }
-        for candidate in candidates {
-            if let Some(hash) = self.ext.paths.get(&candidate).copied() {
-                return self.def_for_hash(hash);
+        Some((found.record as u16, found.def))
+    }
+
+    pub fn inherent_rows(&self, simple: u128) -> Vec<(u16, u32)> {
+        let mut out = Vec::new();
+        for (id, rec) in self.ext.recs.iter().enumerate() {
+            for order in rec.inherent_impls(simple) {
+                let row = rec.u32(S::ImplOrder, order);
+                if rec.def_flags(rec.u32(S::ImplDef, row as usize)) & schema::DEF_FOREIGN == 0 {
+                    out.push((id as u16, row));
+                }
             }
         }
-        None
+        out
+    }
+
+    pub fn trait_impl_rows_by_self(&mut self, simple: u128) -> Vec<(u16, u32)> {
+        if let Some(found) = self.ext.impls_by_self.get(&simple) {
+            return found.clone();
+        }
+        let mut out = Vec::new();
+        for (id, rec) in self.ext.recs.iter().enumerate() {
+            for row in 0..rec.rows(S::ImplDef) {
+                if rec.u128(S::ImplSimple, row) != simple || rec.u32(S::ImplTrait, row) == NONE {
+                    continue;
+                }
+                if rec.def_flags(rec.u32(S::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
+                    continue;
+                }
+                out.push((id as u16, row as u32));
+            }
+        }
+        self.ext.impls_by_self.insert(simple, out.clone());
+        out
+    }
+
+    pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
+        self.ext.recs.iter().any(|rec| {
+            rec.trait_impls(trait_hash)
+                .any(|order| rec.u128(S::ImplSimple, rec.u32(S::ImplOrder, order) as usize) == simple)
+        })
+    }
+
+    pub fn ext_child(&mut self, module: u32, name: &str, types: bool) -> Option<u32> {
+        let &(rec_id, row) = self.ext.def_src.get(&module)?;
+        let namespace = if types { schema::CHILD_NS_TYPE } else { schema::CHILD_NS_VALUE };
+        let universe = self.ext.universe.as_ref()?;
+        let found = universe.child(
+            nanorust_export::Def {
+                record: rec_id as u32,
+                def: row,
+            },
+            name,
+            namespace,
+        )?;
+        let hash = self.ext.recs[found.record as usize].def_hash(found.def);
+        self.def_for_hash(hash)
+    }
+
+    pub fn path_def(&mut self, path: &str) -> Option<u32> {
+        let found = self.ext.universe.as_ref()?.resolve(path);
+        let found = match found {
+            Some(found) => found,
+            None => {
+                let rest = path.strip_prefix("std::")?;
+                let universe = self.ext.universe.as_ref()?;
+                universe
+                    .resolve(&format!("core::{rest}"))
+                    .or_else(|| universe.resolve(&format!("alloc::{rest}")))?
+            }
+        };
+        let hash = self.ext.recs[found.record as usize].def_hash(found.def);
+        self.def_for_hash(hash)
     }
 
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
@@ -241,7 +266,7 @@ impl World {
         if let Some(def) = self.ext.def_of_hash.get(&hash) {
             return Some(*def);
         }
-        let (rec_id, row) = *self.ext.by_hash.get(&hash)?;
+        let (rec_id, row) = self.locate(hash)?;
         let rec = self.ext.recs[rec_id as usize];
         let kind = map_kind(rec.def_kind(row))?;
         let parent_row = rec.def_parent(row);
@@ -470,7 +495,7 @@ impl World {
         let Some(key) = self.simple_key(ty) else {
             return out;
         };
-        let impls = self.ext.inherent.get(&key).cloned().unwrap_or_default();
+        let impls = self.inherent_rows(key);
         for (rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
             let assoc = rec.u32(S::ImplAssoc, row as usize);
@@ -502,7 +527,7 @@ impl World {
         let Some(key) = self.simple_key(ty) else {
             return out;
         };
-        let impls = self.ext.impls_by_self.get(&key).cloned().unwrap_or_default();
+        let impls = self.trait_impl_rows_by_self(key);
         for (rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
             let row = row as usize;
@@ -637,11 +662,7 @@ impl World {
                 } else {
                     let drop_trait = self.ext.lang.get("drop").copied();
                     let has_drop_impl = match (drop_trait, hash) {
-                        (Some(drop_trait), Some(hash)) => self.ext.trait_impls.get(&drop_trait).is_some_and(|impls| {
-                            impls
-                                .iter()
-                                .any(|(rec_id, row)| self.ext.recs[*rec_id as usize].u128(S::ImplSimple, *row as usize) == hash)
-                        }),
+                        (Some(drop_trait), Some(hash)) => self.has_trait_impl(drop_trait, hash),
                         _ => false,
                     };
                     if has_drop_impl {

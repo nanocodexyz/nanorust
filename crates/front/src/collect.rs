@@ -25,8 +25,8 @@ impl SourceFile {
 pub struct Items {
     pub files: Vec<SourceFile>,
     pub def_file: HashMap<u32, u32>,
-    pub uses: HashMap<(u32, u32), (u32, u32)>,
-    pub globs: HashMap<u32, Vec<(u32, u32)>>,
+    pub uses: HashMap<(u32, u32), (u32, Vec<u32>)>,
+    pub globs: HashMap<u32, Vec<(u32, Vec<u32>)>>,
     pub params: HashMap<u32, Vec<u32>>,
     pub bodies: Vec<u32>,
     pub pending: Vec<(u32, u32)>,
@@ -89,22 +89,25 @@ fn lookup_local(world: &mut World, items: &Items, module: u32, name: u32, types:
     if let Some(def) = table.get(&(module, name)) {
         return Some(*def);
     }
-    if let Some((file, path)) = items.uses.get(&(module, name)) {
+    if let Some((file, segs)) = items.uses.get(&(module, name)) {
         let src = items.files[*file as usize].src();
-        if let Some(found) = resolve_use_path(world, items, module, &src, *path, types, depth + 1) {
+        if let Some(found) = resolve_use_path(world, items, module, &src, segs, types, depth + 1) {
             return Some(found);
         }
     }
     if let Some(globs) = items.globs.get(&module) {
-        for (file, path) in globs {
+        for (file, segs) in globs {
             let src = items.files[*file as usize].src();
-            if let Some(PathRes::Def(target)) = resolve_module_path(world, items, module, &src, &segments(&src, *path), depth + 1) {
+            if let Some(PathRes::Def(target)) = resolve_module_path(world, items, module, &src, segs, depth + 1) {
                 let found = if matches!(world.kind(target), DefKind::Enum) {
                     world.load_adt(target);
                     world.def_variants[target as usize]
                         .iter()
                         .copied()
                         .find(|variant| world.def_name[*variant as usize] == name)
+                } else if world.ext.def_src.contains_key(&target) {
+                    let text = world.syms.str(name).to_string();
+                    world.ext_child(target, &text, types)
                 } else {
                     lookup_local(world, items, target, name, types, depth + 1)
                 };
@@ -117,9 +120,8 @@ fn lookup_local(world: &mut World, items: &Items, module: u32, name: u32, types:
     None
 }
 
-fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, path: u32, types: bool, depth: u32) -> Option<u32> {
-    let segs = segments(src, path);
-    if let Some(found) = extern_path(world, src, &segs) {
+fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, segs: &[u32], types: bool, depth: u32) -> Option<u32> {
+    if let Some(found) = extern_path(world, src, segs) {
         return Some(found);
     }
     let (last, prefix) = segs.split_last()?;
@@ -138,7 +140,15 @@ fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, pa
 
 pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
     let first = seg_name(src, *segs.first()?);
-    if !matches!(first, "std" | "core" | "alloc") || world.ext.recs.is_empty() {
+    let local = world.ext.local_rec;
+    let known = matches!(first, "std" | "core" | "alloc")
+        || world
+            .ext
+            .recs
+            .iter()
+            .enumerate()
+            .any(|(index, rec)| Some(index as u16) != local && rec.krate() == first);
+    if !known || world.ext.recs.is_empty() {
         return None;
     }
     let path: Vec<&str> = segs.iter().map(|seg| seg_name(src, *seg)).collect();
@@ -146,6 +156,10 @@ pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
 }
 
 pub fn member(world: &mut World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+    if world.kind(parent) == DefKind::Mod && world.ext.def_src.contains_key(&parent) {
+        let text = world.syms.str(name).to_string();
+        return world.ext_child(parent, &text, types);
+    }
     match world.kind(parent) {
         DefKind::Mod | DefKind::Crate => lookup_local(world, items, parent, name, types, depth),
         DefKind::Enum => {
@@ -412,51 +426,64 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
             stack.push((child, Vec::new()));
         }
     }
-    let mut leaves: Vec<(String, u32, bool)> = Vec::new();
-    while let Some((tree, _)) = stack.pop() {
+    let mut leaves: Vec<(String, Vec<u32>, bool)> = Vec::new();
+    while let Some((tree, prefix)) = stack.pop() {
         let children = src.children(tree);
         let path = children.iter().copied().find(|child| src.kind(*child) == N::Path);
         let nested: Vec<u32> = children.iter().copied().filter(|child| src.kind(*child) == N::UseTree).collect();
         let hi = src.hi(tree);
+        let mut full = prefix.clone();
+        if let Some(path) = path {
+            full.extend(segments(&src, path));
+        }
         let glob = hi > 0 && src.tok(hi - 1) == T::Star;
         if !nested.is_empty() || (hi > 0 && src.tok(hi - 1) == T::CloseBrace) {
-            if path.is_some() {
-                return;
-            }
             for inner in nested {
-                stack.push((inner, Vec::new()));
+                stack.push((inner, full.clone()));
             }
             continue;
         }
-        let Some(path) = path else { continue };
         if glob {
-            leaves.push((String::new(), path, true));
+            leaves.push((String::new(), full, true));
             continue;
         }
-        let alias = if hi >= 2 && src.tok(hi - 2) == T::KwAs {
-            src.ident(hi - 1).to_string()
-        } else {
-            let segs = segments(&src, path);
-            let last = *segs.last().expect("use path segment");
-            seg_name(&src, last).to_string()
-        };
-        leaves.push((alias, path, false));
+        if full.is_empty() {
+            continue;
+        }
+        let last = *full.last().expect("use path segment");
+        let mut alias = seg_name(&src, last).to_string();
+        if alias == "self" {
+            full.pop();
+            let Some(parent) = full.last() else { continue };
+            alias = seg_name(&src, *parent).to_string();
+        }
+        if hi >= 2 && src.tok(hi - 2) == T::KwAs {
+            alias = src.ident(hi - 1).to_string();
+        }
+        leaves.push((alias, full, false));
     }
-    for (alias, path, glob) in leaves {
+    for (alias, segs, glob) in leaves {
         if glob {
-            items.globs.entry(module).or_default().push((file, path));
-        } else if alias != "_" && alias != "self" {
+            items.globs.entry(module).or_default().push((file, segs));
+        } else if alias != "_" {
             let sym = world.syms.intern(&alias);
-            items.uses.insert((module, sym), (file, path));
+            items.uses.insert((module, sym), (file, segs));
         }
     }
 }
 
 pub fn generic_param_names(src: &Src, node: u32) -> Vec<String> {
     let mut out = Vec::new();
+    let lifetimes = matches!(
+        src.kind(node),
+        N::ItemStruct | N::ItemEnum | N::ItemUnion | N::ItemImpl | N::ItemTrait
+    );
     for child in src.children(node) {
         if src.kind(child) == N::Generics {
             for param in src.children(child) {
+                if lifetimes && src.kind(param) == N::LifetimeParam {
+                    out.push(src.text(src.lo(param)).to_string());
+                }
                 if matches!(src.kind(param), N::TypeParam | N::ConstParam) {
                     let token = if src.kind(param) == N::ConstParam {
                         src.lo(param) + 1
@@ -600,17 +627,69 @@ impl TyCx<'_> {
                         Ok(world.tys.adt(def, &full))
                     }
                     PathRes::Def(def) if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) => {
-                        if args.len() as u32 != world.def_params[def as usize] {
+                        let names = self.items.params.get(&def).cloned().unwrap_or_default();
+                        let mut full = Vec::with_capacity(names.len());
+                        let mut given = args.into_iter();
+                        for name in &names {
+                            if world.syms.str(*name).starts_with('\'') {
+                                full.push(Tys::REGION);
+                            } else {
+                                match given.next() {
+                                    Some(arg) => full.push(arg),
+                                    None => return unsupported("type with defaulted or missing generic arguments", node),
+                                }
+                            }
+                        }
+                        if given.next().is_some() || full.len() as u32 != world.def_params[def as usize] {
                             return unsupported("type with defaulted or missing generic arguments", node);
                         }
-                        Ok(world.tys.adt(def, &args))
+                        Ok(world.tys.adt(def, &full))
                     }
-                    PathRes::Def(def) if world.kind(def) == DefKind::TyAlias && args.is_empty() => {
+                    PathRes::Def(def)
+                        if world.kind(def) == DefKind::TyAlias
+                            && world.ext.def_src.get(&def).is_some_and(|src| Some(src.0) != world.ext.local_rec) =>
+                    {
+                        let aliased = world.ext_def_ty(def);
+                        if aliased.is_none() {
+                            return unsupported("extern type alias", node);
+                        }
+                        let kinds = world.param_kinds(def).unwrap_or_default();
+                        let mut full = Vec::with_capacity(kinds.len());
+                        let mut given = args.into_iter();
+                        for kind in kinds {
+                            match kind {
+                                nanorust_export::schema::PARAM_LIFETIME => full.push(Tys::REGION),
+                                nanorust_export::schema::PARAM_TYPE => match given.next() {
+                                    Some(arg) => full.push(arg),
+                                    None => return unsupported("extern type alias without its arguments", node),
+                                },
+                                _ => return unsupported("const generic argument", node),
+                            }
+                        }
+                        Ok(world.tys.subst(aliased, &full))
+                    }
+                    PathRes::Def(def) if world.kind(def) == DefKind::TyAlias => {
                         let ty = world.def_ty[def as usize];
                         if ty.is_none() {
                             return unsupported("type alias used before it is lowered", node);
                         }
-                        Ok(ty)
+                        let names = self.items.params.get(&def).cloned().unwrap_or_default();
+                        let mut full = Vec::with_capacity(names.len());
+                        let mut given = args.into_iter();
+                        for name in &names {
+                            if world.syms.str(*name).starts_with('\'') {
+                                full.push(Tys::REGION);
+                            } else {
+                                match given.next() {
+                                    Some(arg) => full.push(arg),
+                                    None => return unsupported("type alias without its arguments", node),
+                                }
+                            }
+                        }
+                        if given.next().is_some() {
+                            return unsupported("type alias with extra arguments", node);
+                        }
+                        Ok(world.tys.subst(ty, &full))
                     }
                     _ => unsupported("type path kind", node),
                 }

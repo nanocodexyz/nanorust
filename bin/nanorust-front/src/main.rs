@@ -107,13 +107,13 @@ fn main() -> ExitCode {
                 let started = Instant::now();
                 nanorust_front::import::load(&mut world, local.expect("local"), deps.clone()).expect("load");
                 println!("load {:.2} ms", started.elapsed().as_secs_f64() * 1e3);
+                println!("recs {} monos {}", world.ext.recs.len(), world.ext.monos_by_def.len());
+                let started = Instant::now();
                 println!(
-                    "recs {} paths {} by_hash {}",
-                    world.ext.recs.len(),
-                    world.ext.paths.len(),
-                    world.ext.by_hash.len()
+                    "BTreeSet {:?} in {:.3} ms",
+                    world.path_def("std::collections::BTreeSet"),
+                    started.elapsed().as_secs_f64() * 1e3
                 );
-                println!("path {:?}", world.ext.paths.get("core::option::Option"));
                 println!("prelude {:?}", world.prelude_def("Option", true));
             }
             let source = std::fs::read_to_string(&path).expect("read");
