@@ -244,6 +244,18 @@ fn fallback(arguments: &[String], reason: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+const WRITE_BANDWIDTH_BYTES_PER_US: u64 = 25_000;
+
+fn component(wall_us: u128, written_bytes: u64) {
+    let Ok(path) = std::env::var("NANORUST_LD_COMPONENT_LOG") else {
+        return;
+    };
+    let bound_us = written_bytes.div_ceil(WRITE_BANDWIDTH_BYTES_PER_US).max(1);
+    if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(path) {
+        let _ = writeln!(file, "nanorust-component name=link wall_us={wall_us} bound_us={bound_us}");
+    }
+}
+
 fn save_state(path: &str, mut state: Vec<u8>) {
     let state_path = stable_path(path, "nanorust-link");
     let image = image_path(path);
@@ -347,9 +359,15 @@ fn main() -> ExitCode {
                 start.elapsed().as_micros(),
                 notes.join("; ")
             ));
+            component(start.elapsed().as_micros(), bytes);
             ExitCode::SUCCESS
         }
-        Ok(Outcome::Patched { path, changed, state }) => {
+        Ok(Outcome::Patched {
+            path,
+            changed,
+            written,
+            state,
+        }) => {
             if let Err(error) = output.finish() {
                 eprintln!("nanorust-ld: {error}");
                 return ExitCode::FAILURE;
@@ -362,6 +380,7 @@ fn main() -> ExitCode {
                 );
             }
             log(&format!("patched {path} objects={changed} us={}", start.elapsed().as_micros()));
+            component(start.elapsed().as_micros(), written);
             ExitCode::SUCCESS
         }
         Err(LinkError::Unsupported(what)) if !strict => fallback(&arguments, &format!("unsupported {what}")),

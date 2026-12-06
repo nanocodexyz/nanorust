@@ -130,8 +130,17 @@ pub type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 pub enum Outcome {
     Version,
-    Linked { path: String, bytes: u64, state: Vec<u8> },
-    Patched { path: String, changed: usize, state: Vec<u8> },
+    Linked {
+        path: String,
+        bytes: u64,
+        state: Vec<u8>,
+    },
+    Patched {
+        path: String,
+        changed: usize,
+        written: u64,
+        state: Vec<u8>,
+    },
 }
 
 pub fn link(

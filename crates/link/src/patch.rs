@@ -726,6 +726,7 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
         return Err("the input list changed".to_string());
     }
     let (identities, changed) = changed_inputs(&old, &linker, files)?;
+    let mut written = 0u64;
     let mut patcher = Patcher {
         state: &old,
         header: old.header,
@@ -749,6 +750,9 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
             .existing(&options.output, old.header.output_bytes)
             .ok_or("the output cannot be opened for patching")?;
         apply_patch(&mut patcher, &mut patch, out)?;
+        written = patch.writes.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>()
+            + ((patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES) as u64
+            + patch.fdes.len() as u64 * EH_HDR_ENTRY_BYTES;
     }
     let inputs: Vec<InputRecord> = identities
         .into_iter()
@@ -767,6 +771,7 @@ pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, out
     Ok(Outcome::Patched {
         path: options.output.clone(),
         changed: changed.len(),
+        written,
         state: bytes,
     })
 }
