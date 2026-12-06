@@ -928,7 +928,7 @@ impl<'a> Lower<'a> {
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
-                for deferred in std::mem::take(&mut sunk) {
+                for deferred in self.sunk_order(std::mem::take(&mut sunk)) {
                     self.lower_sunk_add(deferred)?;
                 }
             } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
@@ -1031,6 +1031,43 @@ impl<'a> Lower<'a> {
             return false;
         };
         self.folded_load_of(other).is_none() && self.imm32_of(other).is_none()
+    }
+
+    fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
+        let InstData::Binary { args, .. } = self.body.insts[inst.index()] else {
+            unreachable!("only adds sink to the terminator");
+        };
+        args.map(|arg| {
+            let arg = self.body.resolve(arg);
+            match self.vals[arg.index()] {
+                Some(Vals::One(vreg)) if !self.is_remat(arg) => Some(vreg),
+                _ => None,
+            }
+        })
+    }
+
+    fn sunk_order(&self, mut pending: Vec<Inst>) -> Vec<Inst> {
+        let mut order: Vec<Inst> = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let shared = |position: usize| {
+                let mine = self.operand_vregs(pending[position]);
+                pending.iter().enumerate().any(|(other, inst)| {
+                    other != position && self.operand_vregs(*inst).iter().flatten().any(|vreg| mine.contains(&Some(*vreg)))
+                })
+            };
+            let increment = |position: usize| {
+                let InstData::Binary { args, .. } = self.body.insts[pending[position].index()] else {
+                    unreachable!("only adds sink to the terminator");
+                };
+                self.imm32_of(args[0]).is_some() || self.imm32_of(args[1]).is_some()
+            };
+            let pick = (0..pending.len())
+                .find(|position| !shared(*position))
+                .or_else(|| (0..pending.len()).find(|position| !increment(*position)))
+                .unwrap_or(0);
+            order.push(pending.remove(pick));
+        }
+        order
     }
 
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
