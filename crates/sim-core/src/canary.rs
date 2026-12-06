@@ -39,8 +39,8 @@ pub enum Canary {
     OptFill,
     TemplateConstOffByOne,
     TemplateSlotEarlyReuse,
-    TemplateKeepMultiUse,
-    TemplateRedZoneCalls,
+    TemplateKeepIgnoresUses,
+    TemplateRedZoneRbpSlots,
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
@@ -194,8 +194,8 @@ impl Canary {
         Canary::OptFill,
         Canary::TemplateConstOffByOne,
         Canary::TemplateSlotEarlyReuse,
-        Canary::TemplateKeepMultiUse,
-        Canary::TemplateRedZoneCalls,
+        Canary::TemplateKeepIgnoresUses,
+        Canary::TemplateRedZoneRbpSlots,
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
@@ -327,8 +327,8 @@ impl Canary {
             Canary::OptFill => "opt-fill",
             Canary::TemplateConstOffByOne => "template-const-off-by-one",
             Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
-            Canary::TemplateKeepMultiUse => "template-keep-multi-use",
-            Canary::TemplateRedZoneCalls => "template-red-zone-calls",
+            Canary::TemplateKeepIgnoresUses => "template-keep-ignores-uses",
+            Canary::TemplateRedZoneRbpSlots => "template-red-zone-rbp-slots",
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
@@ -415,7 +415,10 @@ impl Canary {
             | Canary::LinkPatchKeepsStaleRelocations
             | Canary::LinkPatchStaleBuildId
             | Canary::LinkPatchNeutralizesNobits
-            | Canary::LowerShardKeepsLocal => Check::RustPrograms,
+            | Canary::LowerShardKeepsLocal
+            | Canary::TemplateSlotEarlyReuse
+            | Canary::TemplateKeepIgnoresUses
+            | Canary::TemplateRedZoneRbpSlots => Check::RustPrograms,
             Canary::SyntaxCallSpan
             | Canary::SyntaxLayoutIgnoresColumns
             | Canary::SyntaxModuleDirIgnoresParent
@@ -485,9 +488,6 @@ impl Canary {
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough
             | Canary::TemplateConstOffByOne
-            | Canary::TemplateSlotEarlyReuse
-            | Canary::TemplateKeepMultiUse
-            | Canary::TemplateRedZoneCalls
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore

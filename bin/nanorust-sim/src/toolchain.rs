@@ -17,6 +17,7 @@ pub enum Backend {
     LlvmAarch64,
     NanorustAarch64,
     NanorustLinked,
+    NanorustTemplate,
 }
 
 pub const AARCH64_TARGET: &str = "aarch64-unknown-linux-gnu";
@@ -30,7 +31,10 @@ pub const LINKER_DIRECTORY: &str = "target/release/nanorust-ld-shim";
 
 impl Backend {
     pub fn is_nanorust(self) -> bool {
-        matches!(self, Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked)
+        matches!(
+            self,
+            Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked | Backend::NanorustTemplate
+        )
     }
 
     pub fn is_aarch64(self) -> bool {
@@ -45,6 +49,7 @@ impl Backend {
             Backend::LlvmAarch64 => "llvm-a64",
             Backend::NanorustAarch64 => "nanorust-a64",
             Backend::NanorustLinked => "nanorust-ld",
+            Backend::NanorustTemplate => "nanorust-tmpl",
         }
     }
 }
@@ -218,6 +223,10 @@ impl Toolchain {
                 backend: Backend::Nanorust,
                 optimize: true,
             });
+            configs.push(Config {
+                backend: Backend::NanorustTemplate,
+                optimize: false,
+            });
             if self.linker.is_some() {
                 configs.push(Config {
                     backend: Backend::NanorustLinked,
@@ -279,7 +288,7 @@ impl Toolchain {
                 let forge = self.forge.as_ref().expect("forge configured");
                 command.arg(format!("-Zcodegen-backend={}", forge.display()));
             }
-            Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked => {
+            Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked | Backend::NanorustTemplate => {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
                 command
                     .arg(format!("-Zcodegen-backend={}", nanorust.display()))
@@ -296,6 +305,9 @@ impl Toolchain {
                     command.env("NANORUST_CANARY", canary.name());
                 }
             }
+        }
+        if backend == Backend::NanorustTemplate {
+            command.env("NANORUST_TIER", "template");
         }
         if backend == Backend::NanorustLinked {
             let directory = self.linker.as_ref().expect("nanorust-ld configured");

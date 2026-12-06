@@ -135,18 +135,26 @@ impl CodeGenerator for X86Generator {
 
 struct Aarch64Generator {
     compiler: nanorust_aarch64::Compiler,
+    template: Option<nanorust_template::a64::Compiler>,
 }
 
 impl CodeGenerator for Aarch64Generator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
-        self.compiler.local = opt == OptLevel::None;
-        let compiled = self
-            .compiler
-            .compile_function(module, func)
-            .map_err(|error| BackendError::Unsupported {
-                symbol: module.func(func).name.clone(),
-                what: error.what,
-            })?;
+        self.compiler.local = matches!(opt, OptLevel::None | OptLevel::Template);
+        let templated = match (&mut self.template, opt) {
+            (Some(template), OptLevel::Template) => template.compile_function(module, func).ok(),
+            _ => None,
+        };
+        let compiled = match templated {
+            Some(compiled) => compiled,
+            None => self
+                .compiler
+                .compile_function(module, func)
+                .map_err(|error| BackendError::Unsupported {
+                    symbol: module.func(func).name.clone(),
+                    what: error.what,
+                })?,
+        };
         let target_of = |target: nanorust_aarch64::RelocTarget| match target {
             nanorust_aarch64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
             nanorust_aarch64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
@@ -179,9 +187,11 @@ pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
         }),
         Target::Aarch64Linux => Box::new(Aarch64Generator {
             compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64),
+            template: Some(nanorust_template::a64::Compiler::new()),
         }),
         Target::Aarch64Darwin => Box::new(Aarch64Generator {
             compiler: nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Darwin),
+            template: None,
         }),
     }
 }

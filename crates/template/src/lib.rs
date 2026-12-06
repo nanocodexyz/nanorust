@@ -1,3 +1,4 @@
+pub mod a64;
 mod stencil;
 
 pub use stencil::{Shape, Table};
@@ -36,7 +37,7 @@ pub struct Unsupported {
 
 type Result<T> = std::result::Result<T, Unsupported>;
 
-fn unsupported<T>(what: &'static str) -> Result<T> {
+pub(crate) fn unsupported<T>(what: &'static str) -> Result<T> {
     Err(Unsupported { what })
 }
 
@@ -207,6 +208,7 @@ struct Emitter {
     table: Table,
     leaf: Table,
     frameless: bool,
+    rbp_slots: bool,
     code: Vec<u8>,
     relocs: Vec<CodeReloc>,
     block_offsets: Vec<u32>,
@@ -262,6 +264,7 @@ impl Emitter {
             table: Table::new(),
             leaf: Table::leaf(),
             frameless: false,
+            rbp_slots: false,
             code: Vec::new(),
             relocs: Vec::new(),
             block_offsets: Vec::new(),
@@ -317,7 +320,11 @@ impl Emitter {
         let narrow = disps.iter().all(|disp| (-128..128).contains(disp));
         let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP + usize::from(narrow) * stencil::DISP8;
         self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
-        let table = if self.frameless { &mut self.leaf } else { &mut self.table };
+        let table = if self.frameless && !self.rbp_slots {
+            &mut self.leaf
+        } else {
+            &mut self.table
+        };
         let stencil: Stencil = table.get(shape, a, b, variant);
         let base = self.code.len();
         let start = stencil.start as usize;
@@ -1195,7 +1202,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     if e.dies.len() < pos as usize + 2 {
         e.dies.resize(pos as usize + 2, 0);
     }
-    let early = u32::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateSlotEarlyReuse));
+    let early = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateSlotEarlyReuse);
     let mut locals_max = 0i32;
     let mut globals = 0i32;
     for window in 0..e.starts.len() - 1 {
@@ -1231,7 +1238,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                     locals
                 }
             };
-            let last = e.last[value.index()].saturating_sub(early).max(born) as usize;
+            let last = if early { born } else { e.last[value.index()] } as usize;
             e.link[slot as usize] = e.dies[last];
             e.dies[last] = slot;
             slots[value.index()] = -8 * slot;
@@ -1253,7 +1260,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     }
     let count = locals_max + globals;
     let frame = layout(body, 8 * count as u64)?;
-    let calls = calls && !nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateRedZoneCalls);
+    e.rbp_slots = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateRedZoneRbpSlots);
     e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
         e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
@@ -1298,11 +1305,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         }
     }
     e.locs = locs;
-    let multi = if nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepMultiUse) {
-        2
-    } else {
-        1
-    };
+    let careless = nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepIgnoresUses);
     for (position, block) in body.layout.iter().enumerate() {
         e.rax = None;
         e.flags = None;
@@ -1314,8 +1317,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             let results = body.inst_results(*inst);
             let single = match results {
                 [result] => {
-                    (1..=multi).contains(&e.uses[result.index()])
-                        && e.shared[result.index()] != serial
+                    (careless || e.uses[result.index()] == 1 && e.shared[result.index()] != serial)
                         && e.def_stamps[result.index()] != serial
                 }
                 _ => false,

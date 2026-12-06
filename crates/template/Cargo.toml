@@ -8,6 +8,7 @@ license.workspace = true
 name = "nanorust_template"
 
 [dependencies]
+nanorust-aarch64 = { path = "../aarch64" }
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }
 nanorust-sim-core = { path = "../sim-core" }
