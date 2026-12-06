@@ -66,14 +66,7 @@ impl Lower<'_> {
 
     pub fn vector_const(&mut self, bits: u128) -> VReg {
         let dst = self.float();
-        if bits == 0 {
-            self.push(MInst::FloatZero { dst: virt(dst) });
-            return dst;
-        }
-        let lo = self.imm_reg(bits as u64 as i64);
-        let hi = self.imm_reg((bits >> 64) as u64 as i64);
-        let packed = self.pack_vector(Vals::Two(lo, hi));
-        self.copy(RegClass::Float, dst, packed);
+        self.load_vector_const(dst, bits);
         dst
     }
 

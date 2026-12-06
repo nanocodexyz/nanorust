@@ -72,6 +72,7 @@ pub struct Edge {
 pub struct MachFunction<I> {
     pub insts: Vec<I>,
     pub blocks: Vec<MachBlock>,
+    pub cold: Vec<bool>,
     pub params: Vec<VReg>,
     pub edges: Vec<Edge>,
     pub edge_args: Vec<VReg>,
@@ -84,6 +85,7 @@ impl<I> Default for MachFunction<I> {
         MachFunction {
             insts: Vec::new(),
             blocks: Vec::new(),
+            cold: Vec::new(),
             params: Vec::new(),
             edges: Vec::new(),
             edge_args: Vec::new(),
@@ -101,6 +103,7 @@ impl<I: MachInst> MachFunction<I> {
     pub fn clear(&mut self) {
         self.insts.clear();
         self.blocks.clear();
+        self.cold.clear();
         self.params.clear();
         self.edges.clear();
         self.edge_args.clear();
@@ -138,6 +141,7 @@ impl<I: MachInst> MachFunction<I> {
             edges_start,
             edges_end: edges_start,
         });
+        self.cold.push(false);
         self.blocks.len() as u32 - 1
     }
 

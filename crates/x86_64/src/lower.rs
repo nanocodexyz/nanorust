@@ -821,26 +821,29 @@ impl<'a> Lower<'a> {
         dst
     }
 
+    pub fn load_vector_const(&mut self, dst: VReg, imm: u128) {
+        if imm == 0 {
+            self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
+            return;
+        }
+        let index = match self.s.constants.iter().position(|constant| *constant == imm) {
+            Some(index) => index,
+            None => {
+                self.s.constants.push(imm);
+                self.s.constants.len() - 1
+            }
+        };
+        let label = crate::inst::Label(crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE + index as u32);
+        self.push(MInst::VectorLoad {
+            dst: Reg::Virtual(dst),
+            src: Amode::Label { label, addend: 0 },
+        });
+    }
+
     pub fn materialize(&mut self, data: &InstData, vals: Vals) -> Lowered<()> {
         match *data {
             InstData::Iconst { ty: Type::V128, imm } => {
-                let dst = vals.one();
-                if imm == 0 {
-                    self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
-                } else {
-                    let index = match self.s.constants.iter().position(|constant| *constant == imm) {
-                        Some(index) => index,
-                        None => {
-                            self.s.constants.push(imm);
-                            self.s.constants.len() - 1
-                        }
-                    };
-                    let label = crate::inst::Label(crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE + index as u32);
-                    self.push(MInst::VectorLoad {
-                        dst: Reg::Virtual(dst),
-                        src: Amode::Label { label, addend: 0 },
-                    });
-                }
+                self.load_vector_const(vals.one(), imm);
             }
             InstData::Iconst { ty, imm } => match vals {
                 Vals::Two(lo, hi) => {
@@ -1199,6 +1202,7 @@ impl<'a> Lower<'a> {
         self.begin(id, &params);
         if self.block_is_cold(block) {
             *self.s.cold_blocks.last_mut().expect("started block") = true;
+            *self.s.func.cold.last_mut().expect("started block") = true;
         }
         self.s.regs = params;
         if is_entry {
@@ -1612,6 +1616,7 @@ impl<'a> Lower<'a> {
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
         *self.s.cold_blocks.last_mut().expect("started block") = true;
+        *self.s.func.cold.last_mut().expect("started block") = true;
         if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
             self.s.catch_pads.push(pad);
         }
