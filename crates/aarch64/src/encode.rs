@@ -897,6 +897,13 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    pub fn reset(&mut self) {
+        self.bytes.clear();
+        self.relocs.clear();
+        self.labels.clear();
+        self.fixups.clear();
+    }
+
     pub fn new() -> Encoder {
         Encoder::default()
     }

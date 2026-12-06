@@ -191,6 +191,28 @@ impl Body {
         value
     }
 
+    pub fn for_each_successor(&self, inst: Inst, mut f: impl FnMut(BlockCall)) {
+        match &self.insts[inst.index()] {
+            InstData::Jump { dest } => f(*dest),
+            InstData::Brif { then_dest, else_dest, .. } => {
+                f(*then_dest);
+                f(*else_dest);
+            }
+            InstData::Switch { table, .. } => {
+                let data = &self.jump_tables[table.index()];
+                for case in &data.cases {
+                    f(case.1);
+                }
+                f(data.default);
+            }
+            InstData::Invoke { normal, cleanup, .. } => {
+                f(*normal);
+                f(*cleanup);
+            }
+            _ => {}
+        }
+    }
+
     pub fn successors(&self, inst: Inst) -> Vec<BlockCall> {
         match &self.insts[inst.index()] {
             InstData::Jump { dest } => vec![*dest],

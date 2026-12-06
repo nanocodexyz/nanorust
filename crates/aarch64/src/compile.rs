@@ -1,7 +1,7 @@
 use crate::abi::Abi;
 use crate::emit::{EMIT_SCRATCH, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
-use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::LANDING_PAD_NONE;
 use crate::minst::{float_preg, int_preg};
 use nanorust_codegen::{Allocation, Allocator, MachineEnv};
@@ -54,6 +54,7 @@ pub struct Compiler {
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
+    scratch: Scratch,
 }
 
 impl Compiler {
@@ -64,19 +65,30 @@ impl Compiler {
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
+            scratch: Scratch::default(),
         }
     }
 
-    pub fn lower(&self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
-        Lower::new(module, func, self.abi)?.lower_function()
+    pub fn lower(&mut self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
+        Lower::new(module, func, self.abi, &mut self.scratch)?.lower_function()
+    }
+
+    pub fn recycle(&mut self, lowered: LoweredFunction) {
+        self.scratch = lowered.scratch;
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
         let lowered = self.lower(module, func)?;
-        lowered.func.verify_edges();
-        self.allocator.allocate(&lowered.func, &self.env, &mut self.allocation);
+        let result = self.generate(&lowered);
+        self.recycle(lowered);
+        result
+    }
+
+    fn generate(&mut self, lowered: &LoweredFunction) -> Lowered<CompiledCode> {
+        lowered.scratch.func.verify_edges();
+        self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
         let mut frame = Frame::layout(
-            &lowered.slots,
+            &lowered.scratch.slots,
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
             self.allocation.used,
@@ -87,9 +99,9 @@ impl Compiler {
         if frame.is_none() {
             let mut narrow = machine_env();
             narrow.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
-            self.allocator.allocate(&lowered.func, &narrow, &mut self.allocation);
+            self.allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
             frame = Frame::layout(
-                &lowered.slots,
+                &lowered.scratch.slots,
                 self.allocation.spill_slots,
                 lowered.outgoing_bytes,
                 self.allocation.used,
@@ -101,8 +113,8 @@ impl Compiler {
         let Some(frame) = frame else {
             return unsupported("stack frame larger than the AArch64 frame limits");
         };
-        self.encoder = Encoder::new();
-        let emitted = match emit_function(&lowered.func, &self.allocation, &frame, &mut self.encoder) {
+        self.encoder.reset();
+        let emitted = match emit_function(&lowered.scratch.func, &self.allocation, &frame, &mut self.encoder) {
             Ok(emitted) => emitted,
             Err(error) => return unsupported(format!("encoding: {error}")),
         };
@@ -117,7 +129,7 @@ impl Compiler {
                 } else {
                     self.encoder.label_offset(emitted.labels[pad as usize])
                 };
-                let action = if lowered.catch_pads.binary_search(&pad).is_ok() {
+                let action = if lowered.scratch.catch_pads.binary_search(&pad).is_ok() {
                     Action::CatchAll
                 } else {
                     Action::Cleanup
@@ -137,7 +149,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.symbols[reloc.symbol.0 as usize],
+                target: lowered.scratch.symbols[reloc.symbol.0 as usize],
                 addend: reloc.addend,
             })
             .collect();

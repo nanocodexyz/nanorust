@@ -21,11 +21,6 @@ pub enum ArgLoc {
     StackPair { offset: u32 },
 }
 
-pub struct AbiLayout {
-    pub locs: Vec<ArgLoc>,
-    pub stack_bytes: u32,
-}
-
 fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     let (size, align) = match abi {
         _ if ty == Type::V128 => (16, 16),
@@ -38,11 +33,11 @@ fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     offset
 }
 
-pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>) -> Lowered<AbiLayout> {
+pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>, locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
     let mut next_int = 0u8;
     let mut next_float = 0u8;
     let mut stack = 0u32;
-    let mut locs = Vec::with_capacity(params.len());
+    locs.clear();
     for (index, param) in params.iter().enumerate() {
         let anonymous = variadic.is_some_and(|fixed| index as u32 >= fixed);
         if anonymous && abi == Abi::Darwin {
@@ -109,16 +104,13 @@ pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>) -> 
         };
         locs.push(loc);
     }
-    Ok(AbiLayout {
-        locs,
-        stack_bytes: stack.next_multiple_of(STACK_ALIGN_BYTES),
-    })
+    Ok(stack.next_multiple_of(STACK_ALIGN_BYTES))
 }
 
-pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
+pub fn classify_returns(returns: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<()> {
     let mut next_int = 0u8;
     let mut next_float = 0u8;
-    let mut locs = Vec::with_capacity(returns.len());
+    locs.clear();
     for ret in returns {
         if ret.kind == ParamKind::Vector && ret.ty != Type::I64 {
             return unsupported(format!("{}-byte vector return outside v128", ret.ty.bytes()));
@@ -157,5 +149,5 @@ pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
         };
         locs.push(loc);
     }
-    Ok(locs)
+    Ok(())
 }

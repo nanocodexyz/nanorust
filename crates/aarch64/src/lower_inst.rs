@@ -448,7 +448,7 @@ impl Lower<'_> {
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.body.resolve(cond);
-        if let Some(flag) = self.flag_conds.remove(&resolved) {
+        if let Some(flag) = self.flag_conds[resolved.index()].take() {
             return Ok(Some(flag));
         }
         if let Some((value, test, index)) = self.recent_compare
@@ -461,8 +461,10 @@ impl Lower<'_> {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(&resolved) => Ok(Some(self.compare(cc, args[0], args[1])?)),
-            Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(&resolved) => {
+            Some(InstData::Icmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
+                Ok(Some(self.compare(cc, args[0], args[1])?))
+            }
+            Some(InstData::Fcmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
                 };
@@ -483,8 +485,8 @@ impl Lower<'_> {
         {
             return false;
         }
-        let later = self.block_insts[self.inst_index + 1..].to_vec();
-        for next in later {
+        let later = self.block_insts;
+        for next in &later[self.inst_index + 1..] {
             let consumer = match self.body.insts[next.index()] {
                 InstData::Brif { cond, .. } => Some(cond),
                 InstData::Select { args } => Some(args[0]),
@@ -493,7 +495,8 @@ impl Lower<'_> {
             if let Some(consumer) = consumer
                 && self.body.resolve(consumer) == result
             {
-                self.deferred.insert(result);
+                let resolved = self.body.resolve(result);
+                self.deferred[resolved.index()] = true;
                 return true;
             }
         }
@@ -540,7 +543,7 @@ impl Lower<'_> {
                 self.capture_flag = None;
                 let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
                 let value = self.body.resolve(self.body.inst_results(inst)[1]);
-                self.flag_conds.insert(value, cond);
+                self.flag_conds[value.index()] = Some(cond);
                 Ok(())
             }
             InstData::Icmp { cond, args } => {
@@ -632,9 +635,10 @@ impl Lower<'_> {
                 Ok(())
             }
             InstData::Call { callee, args } => {
-                let args = self.body.list(args).to_vec();
+                let body = self.body;
+                let args = body.list(args);
                 let sig = self.callee_signature(callee);
-                let (target, skip) = self.call_target(callee, &args)?;
+                let (target, skip) = self.call_target(callee, args)?;
                 self.emit_call(target, sig, &args[skip..], Some(inst))
             }
             InstData::Memcpy { args } | InstData::Memmove { args }
@@ -771,8 +775,9 @@ impl Lower<'_> {
             }
             InstData::Switch { arg, table } => self.lower_switch(arg, table),
             InstData::Return { args } => {
-                let args = self.body.list(args).to_vec();
-                self.lower_return(&args)?;
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_return(args)?;
                 self.end();
                 Ok(())
             }
@@ -789,8 +794,9 @@ impl Lower<'_> {
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
             InstData::X86 { op, args, .. } => {
-                let args = self.body.list(args).to_vec();
-                self.lower_x86(inst, op, &args)
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_x86(inst, op, args)
             }
             InstData::Invoke {
                 callee,
@@ -798,10 +804,11 @@ impl Lower<'_> {
                 normal,
                 cleanup,
             } => {
-                let args = self.body.list(args).to_vec();
+                let body = self.body;
+                let args = body.list(args);
                 let pad = self.new_block_id();
                 let sig = self.callee_signature(callee);
-                let (target, skip) = self.call_target(callee, &args)?;
+                let (target, skip) = self.call_target(callee, args)?;
                 self.emit_call_with(target, sig, &args[skip..], Some(inst), pad)?;
                 let next = self.block_target(normal, false)?;
                 self.func.edge(pad, &[]);
@@ -2614,16 +2621,21 @@ impl Lower<'_> {
 
 const INLINE_COPY_MAX_BYTES: u128 = 64;
 
-fn chunks(len: u64) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
+const CHUNKS_MAX: usize = 16;
+
+fn chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
+    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
+    let mut out = [(0, 0); CHUNKS_MAX];
+    let mut count = 0;
     let mut at = 0;
     for width in [8u64, 4, 2, 1] {
         while len - at >= width {
-            out.push((at, width));
+            out[count] = (at, width);
+            count += 1;
             at += width;
         }
     }
-    out
+    (out, count)
 }
 
 fn chunk_ops(width: u64) -> (MemOp, MemOp) {
@@ -2638,15 +2650,16 @@ fn chunk_ops(width: u64) -> (MemOp, MemOp) {
 impl Lower<'_> {
     fn inline_copy(&mut self, args: [Value; 3]) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
-        let pieces = chunks(len);
-        let mut loaded = Vec::with_capacity(pieces.len());
-        for &(at, width) in &pieces {
+        let (all, count) = chunks(len);
+        let pieces = &all[..count];
+        let mut loaded = [VReg(0); CHUNKS_MAX];
+        for (index, &(at, width)) in pieces.iter().enumerate() {
             let address = self.mem_addr(args[1], at as i64)?;
             let reg = self.int();
             self.mem(chunk_ops(width).0, reg, address);
-            loaded.push(reg);
+            loaded[index] = reg;
         }
-        for (&(at, width), reg) in pieces.iter().zip(loaded) {
+        for (&(at, width), &reg) in pieces.iter().zip(loaded.iter()) {
             let address = self.mem_addr(args[0], at as i64)?;
             self.mem(chunk_ops(width).1, reg, address);
         }
@@ -2677,7 +2690,8 @@ impl Lower<'_> {
                 pattern
             }
         };
-        for (at, width) in chunks(len) {
+        let (all, count) = chunks(len);
+        for &(at, width) in &all[..count] {
             let address = self.mem_addr(args[0], at as i64)?;
             self.mem(chunk_ops(width).1, pattern, address);
         }
