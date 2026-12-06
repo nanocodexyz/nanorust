@@ -674,7 +674,8 @@ fn run_canaries() -> ExitCode {
         .iter()
         .map(|canary| {
             let seeds = match canary.check() {
-                Check::RustPrograms | Check::RustCrates | Check::Incremental => 2,
+                Check::RustPrograms | Check::RustCrates => 3,
+                Check::Incremental => 2,
                 Check::Native | Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
                 _ => CANARY_CHEAP_SEEDS_MAX,
             };
