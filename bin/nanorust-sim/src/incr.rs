@@ -578,7 +578,8 @@ impl Runner<'_> {
                 command
                     .env("NANORUST_HOME", self.work.join("home"))
                     .env("NANORUST_TOOLCHAIN", toolchain_name(&self.settings.toolchain.rustc))
-                    .env("NANORUST_BACKEND_BY_PATH", "1");
+                    .env("NANORUST_BACKEND_BY_PATH", "1")
+                    .env("NANORUST_REMOTE", "off");
                 if let Some(backend) = &self.settings.toolchain.nanorust {
                     command.env("NANORUST_BACKEND", backend);
                 }
