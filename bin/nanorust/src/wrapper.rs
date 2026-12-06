@@ -1093,7 +1093,11 @@ fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compil
                 continue;
             }
             let pinned = job.join(format!("o-{name}"));
-            fs::hard_link(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            if invocation.links() {
+                fs::copy(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            } else {
+                fs::hard_link(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            }
             let metadata = fs::metadata(&pinned).map_err(|error| io_at(&pinned)(error).to_string())?;
             text.push_str(&format!(
                 "{} {} {} {name}\n",
