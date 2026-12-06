@@ -115,6 +115,7 @@ pub enum Canary {
     LowerShardKeepsLocal,
     FrontOverflowUnchecked,
     VerifyParallelLastError,
+    BinaryLosesMemflags,
     FrontDropIgnoresMoves,
 }
 
@@ -256,6 +257,7 @@ impl Canary {
         Canary::LowerShardKeepsLocal,
         Canary::FrontOverflowUnchecked,
         Canary::VerifyParallelLastError,
+        Canary::BinaryLosesMemflags,
         Canary::FrontDropIgnoresMoves,
     ];
 
@@ -357,6 +359,7 @@ impl Canary {
             Canary::LowerShardKeepsLocal => "lower-shard-keeps-local",
             Canary::NeutralDigestIgnoresText => "neutral-digest-ignores-text",
             Canary::VerifyParallelLastError => "verify-parallel-last-error",
+            Canary::BinaryLosesMemflags => "binary-loses-memflags",
         }
     }
 
@@ -414,7 +417,7 @@ impl Canary {
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::MergedBranchSkipsAddend => Check::Native,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::VerifyParallelLastError => Check::IrModules,
+            Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
             | Canary::FnidIgnoresNames
             | Canary::LtoFastKeepsUpstreamWeak

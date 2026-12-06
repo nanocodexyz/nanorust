@@ -2,7 +2,10 @@ use super::generate::{arguments, generate};
 use super::native;
 use crate::{Stats, Violation};
 use nanorust_interp::{BasicHost, Interp, Trap};
-use nanorust_ir::{Module, Type, parse_module, print_module, verify_module, verify_module_threads};
+use nanorust_ir::{
+    Module, Type, decode_module, decode_module_threads, encode_module, encode_module_threads, parse_module, print_module, verify_module,
+    verify_module_threads,
+};
 use nanorust_sim_core::{Check, Prng};
 
 pub const FUEL: u64 = 2_000_000;
@@ -103,6 +106,51 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             "VerifyThreadsDiffer",
             seed,
             format!("verifying on 3 threads gives {three:?}, one thread {one:?}"),
+            module,
+        ));
+    }
+    let encoded = encode_module(module);
+    if encode_module_threads(module, 3) != encoded {
+        return Err(violation(
+            "BinaryRoundTrip",
+            seed,
+            "encoding on 3 threads differs from one thread".to_string(),
+            module,
+        ));
+    }
+    for threads in [1, 3] {
+        match decode_module_threads(&encoded, threads) {
+            Ok(decoded) if decoded == *module => {}
+            Ok(decoded) => {
+                let (want, got) = (print_module(module), print_module(&decoded));
+                let line = want.lines().zip(got.lines()).position(|(a, b)| a != b).unwrap_or(0);
+                return Err(violation(
+                    "BinaryRoundTrip",
+                    seed,
+                    format!(
+                        "decode(encode(m)) on {threads} threads differs at line {}: {:?} vs {:?}",
+                        line + 1,
+                        want.lines().nth(line),
+                        got.lines().nth(line)
+                    ),
+                    module,
+                ));
+            }
+            Err(error) => {
+                return Err(violation(
+                    "BinaryRoundTrip",
+                    seed,
+                    format!("encoded module does not decode on {threads} threads: {error}"),
+                    module,
+                ));
+            }
+        }
+    }
+    if encoded.len() > 9 && decode_module(&encoded[..encoded.len() - 1]).is_ok() {
+        return Err(violation(
+            "BinaryRoundTrip",
+            seed,
+            "a truncated encoding decodes".to_string(),
             module,
         ));
     }
