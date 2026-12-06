@@ -168,6 +168,10 @@ impl<'a> Record<'a> {
         self.str(read_u32(self.bytes, 16))
     }
 
+    pub fn meta(&self, at: u32) -> Option<u128> {
+        ((at as usize) < self.rows(S::Meta)).then(|| self.u128(S::Meta, at as usize))
+    }
+
     pub fn stable_crate_id(&self) -> u64 {
         read_u64(self.bytes, 24)
     }

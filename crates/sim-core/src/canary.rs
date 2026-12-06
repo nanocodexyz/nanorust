@@ -100,6 +100,7 @@ pub enum Canary {
     SyntaxOriginShiftsFragments,
     SyntaxMacroGlobImportIgnored,
     ExportMirMove,
+    ExportStaleRecord,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
@@ -233,6 +234,7 @@ impl Canary {
         Canary::SyntaxOriginShiftsFragments,
         Canary::SyntaxMacroGlobImportIgnored,
         Canary::ExportMirMove,
+        Canary::ExportStaleRecord,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
@@ -257,6 +259,7 @@ impl Canary {
             Canary::SyntaxOriginShiftsFragments => "syntax-origin-shifts-fragments",
             Canary::SyntaxMacroGlobImportIgnored => "syntax-macro-glob-import-ignored",
             Canary::ExportMirMove => "export-mir-move",
+            Canary::ExportStaleRecord => "export-stale-record",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -356,7 +359,7 @@ impl Canary {
             | Canary::SyntaxFormatArgsNlDropsNewline
             | Canary::SyntaxOriginShiftsFragments
             | Canary::SyntaxMacroGlobImportIgnored => Check::Syntax,
-            Canary::ExportFieldOffset | Canary::ExportMirMove => Check::Export,
+            Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
             Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold

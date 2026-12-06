@@ -81,14 +81,28 @@ fn export(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, externs: bool, th
 }
 
 fn compile(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, arguments: &[&str], externs: &str) -> Result<String, String> {
+    compile_with(plugin, rustc, dir, out, arguments, externs, true)
+}
+
+fn compile_with(
+    plugin: &Path,
+    rustc: &Path,
+    dir: &Path,
+    out: &Path,
+    arguments: &[&str],
+    externs: &str,
+    check: bool,
+) -> Result<String, String> {
     let mut command = Command::new(rustc);
     command
         .current_dir(dir)
         .args(["--edition", "2024", "--cap-lints", "allow"])
         .args(arguments)
         .arg(format!("-Zcodegen-backend={}", plugin.display()))
-        .env("NANORUST_EXPORT", out)
-        .env("NANORUST_EXPORT_CHECK", "1");
+        .env("NANORUST_EXPORT", out);
+    if check {
+        command.env("NANORUST_EXPORT_CHECK", "1");
+    }
     if !externs.is_empty() {
         command.env("NANORUST_EXPORT_EXTERN", externs);
     }
@@ -179,6 +193,9 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
     }
     if seed.is_multiple_of(SPLIT_EVERY_SEEDS) {
         check_split(seed, plugin, rustc, dir, source)?;
+    }
+    if seed.is_multiple_of(DETERMINISM_EVERY_SEEDS) {
+        check_reuse(seed, plugin, rustc, dir, source)?;
     }
     stats.programs += 1;
     Ok(())
@@ -304,4 +321,42 @@ pub fn corpus(corpus: &Path, root: &Path, only: &[String], plugin: &Path, rustc:
     } else {
         std::process::ExitCode::FAILURE
     }
+}
+
+fn main_record(out: &Path) -> Result<Vec<u8>, String> {
+    let records = records(out)?;
+    records
+        .into_iter()
+        .find(|(name, _)| name.starts_with("main-"))
+        .map(|(_, bytes)| bytes)
+        .ok_or_else(|| format!("no main record in {}", out.display()))
+}
+
+fn check_reuse(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str) -> Result<(), Violation> {
+    let incremental = format!("incremental={}", dir.join("incremental").display());
+    let arguments = ["--crate-type", "bin", "main.rs", "-o", "main", "-C", incremental.as_str()];
+    let kept = dir.join("kept");
+    let _ = std::fs::remove_dir_all(&kept);
+    let fail = |kind: &str, detail: String| violation(kind, seed, detail, source);
+    compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
+    let again = compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
+    if !again.contains("nanorust-export: main unchanged") {
+        return Err(fail("ExportReuseMissed", "an unchanged crate was exported again".to_string()));
+    }
+    let edited = format!("{source}\npub fn export_edit_marker(value: u32) -> u32 {{\n    value.wrapping_mul(7)\n}}\n");
+    std::fs::write(dir.join("main.rs"), &edited).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
+    let fresh = dir.join("fresh");
+    let _ = std::fs::remove_dir_all(&fresh);
+    compile_with(plugin, rustc, dir, &fresh, &arguments, "", true).map_err(|error| fail("ExportReuse", error))?;
+    let reused = main_record(&kept).map_err(|error| fail("ExportSetup", error))?;
+    let rebuilt = main_record(&fresh).map_err(|error| fail("ExportSetup", error))?;
+    std::fs::write(dir.join("main.rs"), source).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    if reused != rebuilt {
+        return Err(fail(
+            "ExportStale",
+            "after an edit, the kept record differs from a fresh export of the edited crate".to_string(),
+        ));
+    }
+    Ok(())
 }

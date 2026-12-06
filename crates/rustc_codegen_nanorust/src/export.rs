@@ -48,16 +48,34 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
         && matches!(
             canary,
-            nanorust_sim_core::Canary::ExportFieldOffset | nanorust_sim_core::Canary::ExportMirMove
+            nanorust_sim_core::Canary::ExportFieldOffset
+                | nanorust_sim_core::Canary::ExportMirMove
+                | nanorust_sim_core::Canary::ExportStaleRecord
         )
     {
         nanorust_sim_core::arm(canary);
     }
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
     let mut out = Vec::new();
+    let exporter = exporter_key(tcx);
     for cnum in crates {
         let start = Instant::now();
-        let (defs, side) = export_crate(tcx, cnum, &mut out);
+        let name = record_name(tcx, cnum);
+        let path = dir.join(&name);
+        let crate_hash = if cnum != LOCAL_CRATE || tcx.needs_hir_hash() {
+            tcx.crate_hash(cnum).as_u128()
+        } else {
+            0
+        };
+        if !check && crate_hash != 0 && unchanged(&path, crate_hash, exporter) {
+            eprintln!(
+                "nanorust-export: {} unchanged ms={:.1}",
+                tcx.crate_name(cnum),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            continue;
+        }
+        let (defs, side) = export_crate(tcx, cnum, crate_hash, exporter, &mut out);
         let elapsed = start.elapsed();
         if check {
             let mut mismatches = Vec::new();
@@ -78,8 +96,6 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
             }
         }
-        let name = record_name(tcx, cnum);
-        let path = dir.join(&name);
         let temporary = dir.join(format!(".{name}.{}", std::process::id()));
         if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
             tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
@@ -168,7 +184,68 @@ pub struct Cx<'tcx> {
     side: crate::export_check::Side<'tcx>,
 }
 
-fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (usize, crate::export_check::Side<'tcx>) {
+fn exporter_key(tcx: TyCtxt<'_>) -> u128 {
+    let mut key = format!("monos={} ", all_monos());
+    if let Some(backend) = &tcx.sess.opts.unstable_opts.codegen_backend
+        && let Ok(metadata) = std::fs::metadata(backend)
+    {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        key.push_str(&format!("{backend} {} {:?}", metadata.len(), modified));
+    }
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    for byte in key.bytes() {
+        hash ^= byte as u128;
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    }
+    hash
+}
+
+fn read_meta(path: &Path) -> Option<[u128; 2]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let table = nanorust_export::HEADER_BYTES + nanorust_export::SECTION_ENTRY_BYTES * nanorust_export::section::SECTION_COUNT;
+    let mut head = vec![0u8; table];
+    file.read_exact(&mut head).ok()?;
+    let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
+    if head[..8] != nanorust_export::MAGIC
+        || word(8) != nanorust_export::VERSION
+        || word(12) as usize != nanorust_export::section::SECTION_COUNT
+    {
+        return None;
+    }
+    let entry = nanorust_export::HEADER_BYTES + nanorust_export::SECTION_ENTRY_BYTES * S::Meta as usize;
+    let offset = u64::from_le_bytes(head[entry..entry + 8].try_into().expect("8 bytes"));
+    let rows = u64::from_le_bytes(head[entry + 8..entry + 16].try_into().expect("8 bytes"));
+    if rows < 2 {
+        return None;
+    }
+    let mut meta = [0u8; 32];
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut meta).ok()?;
+    Some([
+        u128::from_le_bytes(meta[..16].try_into().expect("16 bytes")),
+        u128::from_le_bytes(meta[16..].try_into().expect("16 bytes")),
+    ])
+}
+
+fn unchanged(path: &Path, crate_hash: u128, exporter: u128) -> bool {
+    let Some([previous_hash, previous_exporter]) = read_meta(path) else {
+        return false;
+    };
+    let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportStaleRecord);
+    (planted || previous_hash == crate_hash) && previous_exporter == exporter
+}
+
+fn export_crate<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    cnum: CrateNum,
+    crate_hash: u128,
+    exporter: u128,
+    out: &mut Vec<u8>,
+) -> (usize, crate::export_check::Side<'tcx>) {
     let mut cx = Cx {
         tcx,
         b: Builder::new(),
@@ -251,6 +328,8 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             cx.b.rows(S::MonoDef)
         );
     }
+    cx.b.push(S::Meta, crate_hash);
+    cx.b.push(S::Meta, exporter);
     let krate = tcx.crate_name(cnum).to_string();
     let stable = tcx.stable_crate_id(cnum).as_u64();
     cx.b.finish(&krate, stable, out);

@@ -551,3 +551,6 @@ pub const SHIM_NAMES: [&str; 17] = [
     "AsyncDropGlueCtor",
     "AsyncDropGlue",
 ];
+
+pub const META_CRATE_HASH: u32 = 0;
+pub const META_EXPORTER_KEY: u32 = 1;
