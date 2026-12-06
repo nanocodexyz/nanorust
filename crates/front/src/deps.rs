@@ -231,7 +231,16 @@ impl World {
             name,
             namespace,
         )?;
-        let hash = self.ext.recs[found.record as usize].def_hash(found.def);
+        self.def_for_found(found)
+    }
+
+    fn def_for_found(&mut self, found: nanorust_export::Def) -> Option<u32> {
+        let rec = self.ext.recs[found.record as usize];
+        let mut row = found.def;
+        if rec.def_kind(row) == schema::DefKind::Ctor as u8 {
+            row = rec.def_parent(row);
+        }
+        let hash = rec.def_hash(row);
         self.def_for_hash(hash)
     }
 
@@ -247,8 +256,7 @@ impl World {
                     .or_else(|| universe.resolve(&format!("alloc::{rest}")))?
             }
         };
-        let hash = self.ext.recs[found.record as usize].def_hash(found.def);
-        self.def_for_hash(hash)
+        self.def_for_found(found)
     }
 
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
@@ -602,6 +610,154 @@ impl World {
             }
         }
         None
+    }
+
+    pub fn trait_method(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let sym = self.syms.intern(name);
+        if let Some(item) = self.impl_items.get(&(trait_def, sym)) {
+            return Some(*item);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)).collect::<Vec<_>>() {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                self.def_has_self[def as usize] = rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF != 0;
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    pub fn match_ty(&self, pattern: Ty, concrete: Ty, binds: &mut Vec<Ty>) -> bool {
+        let kind = self.tys.kind(pattern);
+        if kind == K::Param {
+            let index = self.tys.a(pattern) as usize;
+            if index >= binds.len() {
+                binds.resize(index + 1, Ty::NONE);
+            }
+            if binds[index].is_none() {
+                binds[index] = concrete;
+                return true;
+            }
+            return binds[index] == concrete;
+        }
+        if kind == K::Region || self.tys.kind(concrete) == K::Region {
+            return kind == self.tys.kind(concrete);
+        }
+        if kind != self.tys.kind(concrete)
+            || self.tys.a(pattern) != self.tys.a(concrete) && !matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array)
+        {
+            return false;
+        }
+        match kind {
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice => self.match_ty(self.tys.inner(pattern), self.tys.inner(concrete), binds),
+            K::Array => {
+                self.tys.b(pattern) == self.tys.b(concrete) && self.match_ty(self.tys.inner(pattern), self.tys.inner(concrete), binds)
+            }
+            K::Adt | K::Tuple | K::FnDef | K::FnPtr => {
+                let (left, right) = (self.tys.args_of(pattern), self.tys.args_of(concrete));
+                left.len() == right.len() && left.iter().zip(right).all(|(a, b)| self.match_ty(*a, *b, binds))
+            }
+            _ => pattern == concrete,
+        }
+    }
+
+    pub fn resolve_trait_call(&mut self, method: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
+        let trait_def = self.def_parent[method as usize];
+        if trait_def == NONE || self.kind(trait_def) != DefKind::Trait || args.is_empty() {
+            return Some((method, args.to_vec()));
+        }
+        let trait_count = self.def_params[trait_def as usize] as usize;
+        if args.len() < trait_count {
+            return None;
+        }
+        let self_ty = args[0];
+        let trait_args = &args[..trait_count];
+        let own = &args[trait_count..];
+        let name = self.name(method).to_string();
+        let sym = self.syms.intern(&name);
+        let mut found: Vec<(u32, Vec<Ty>)> = Vec::new();
+        for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+            let Some(impl_self) = self.impl_self.get(&imp).copied() else {
+                continue;
+            };
+            let mut binds = Vec::new();
+            if !self.match_ty(impl_self, self_ty, &mut binds) {
+                continue;
+            }
+            let impl_args = self.impl_trait.get(&imp).map(|(_, args)| args.clone()).unwrap_or_default();
+            if impl_args.len() + 1 != trait_args.len()
+                || !impl_args
+                    .iter()
+                    .zip(&trait_args[1..])
+                    .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+            {
+                continue;
+            }
+            let count = self.def_params[imp as usize] as usize;
+            if binds.len() > count || binds.iter().any(|bind| bind.is_none()) && binds.len() == count {
+                continue;
+            }
+            binds.resize(count, Tys::REGION);
+            match self.impl_items.get(&(imp, sym)).copied() {
+                Some(item) => {
+                    let mut all = binds;
+                    all.extend_from_slice(own);
+                    found.push((item, all));
+                }
+                None => found.push((method, args.to_vec())),
+            }
+        }
+        if found.is_empty() && !self.ext.recs.is_empty() {
+            let trait_hash = *self.def_hash.get(&trait_def)?;
+            for candidate in self.trait_candidates(self_ty, &name, Some(trait_hash)) {
+                let mut binds = Vec::new();
+                if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
+                    continue;
+                }
+                if candidate.trait_args.len() != trait_args.len()
+                    || !candidate
+                        .trait_args
+                        .iter()
+                        .zip(trait_args)
+                        .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                {
+                    continue;
+                }
+                if candidate.from_trait {
+                    found.push((method, args.to_vec()));
+                    continue;
+                }
+                let count = self.def_params[candidate.impl_def as usize] as usize;
+                if binds.len() > count {
+                    continue;
+                }
+                let kinds = self.param_kinds(candidate.impl_def).unwrap_or_default();
+                binds.resize(count, Ty::NONE);
+                for (index, bind) in binds.iter_mut().enumerate() {
+                    if bind.is_none() {
+                        if kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
+                            *bind = Tys::REGION;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                let mut all = binds;
+                all.extend_from_slice(own);
+                found.push((candidate.method, all));
+            }
+        }
+        if found.len() != 1 {
+            return None;
+        }
+        found.pop()
     }
 
     pub fn ext_mono(&mut self, def: u32, args: Ty) -> Option<u32> {

@@ -151,6 +151,22 @@ impl Gen {
     fn std_leaf(&mut self, ty: Ty) -> Option<String> {
         let vt = self.variant_ty;
         if ty == Ty::U64 && self.rng.chance(200) {
+            if self.has_e && self.rng.chance(400) {
+                let bump = self.literal(Ty::U64);
+                return Some(if self.rng.chance(500) {
+                    format!("(W {{ inner: e, bump: {bump} }}).total()")
+                } else {
+                    "pick(&e, &E::A)".to_string()
+                });
+            }
+            if self.has_s && self.s_value && self.rng.chance(400) {
+                let byte = self.literal(Ty::U8);
+                return Some(if self.rng.chance(500) {
+                    format!("pick(&s, &S::from({byte}))")
+                } else {
+                    "(W { inner: s, bump: 5 }).total()".to_string()
+                });
+            }
             if self.has_s && self.rng.chance(500) {
                 return Some("s.score()".to_string());
             }
@@ -637,6 +653,7 @@ pub fn generate(seed: u64) -> String {
         score.join(" ^ "),
         from.join(", ")
     );
+    text.push_str("struct W<T> {\n    inner: T,\n    bump: u64,\n}\n\nimpl<T: Score> W<T> {\n    fn total(&self) -> u64 {\n        self.inner.score() ^ self.bump\n    }\n}\n\nfn pick<T: Score>(a: &T, b: &T) -> u64 {\n    let x = a.score();\n    let y = b.score();\n    if x > y { x - y } else { y - x }\n}\n\n");
     g.out.push_str(&text);
     let count = g.rng.between(2, FUNCTIONS_MAX as u64);
     for index in 0..count {

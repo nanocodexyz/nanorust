@@ -1,5 +1,6 @@
 use nanorust_syntax::{Ast, N, T, Tokens};
 
+#[derive(Clone, Copy)]
 pub struct Src<'a> {
     pub source: &'a str,
     pub tokens: &'a Tokens,

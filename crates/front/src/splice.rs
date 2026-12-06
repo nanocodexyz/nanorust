@@ -2,6 +2,7 @@ use crate::check::{Cx, Typeck};
 use crate::collect::{Items, SourceFile, collect, lower_signatures};
 use crate::import::{ImportStats, import_local};
 use crate::lower::{Ctx, FnAbi, Lower};
+use crate::ty::Ty;
 use crate::world::{DefKind, World};
 use crate::{Error, R};
 use nanorust_ir::{Body, DataId, FuncId, InstData, Linkage, Module, Signature, Visibility};
@@ -89,24 +90,63 @@ pub fn splice_crate(
         );
     }
     let mut bodies = HashMap::new();
+    let mut instances: Vec<(u32, Ty, u32)> = world
+        .monos
+        .iter()
+        .filter(|((_, args), _)| *args != crate::ty::Tys::UNIT)
+        .map(|((def, args), mono)| (*def, *args, *mono))
+        .collect();
+    instances.sort();
     for t in &checked {
-        let Some(abi) = ctx.fns.get(&t.def).cloned() else {
-            refused.push((
-                world.path(t.def),
-                Error::Unsupported("fn without a mono item in the export", u32::MAX),
-            ));
-            continue;
-        };
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
         let path = world.path(t.def);
-        match Lower::new(&mut world, src, t, &mut module, &mut ctx).and_then(|lower| lower.lower_fn()) {
-            Ok(body) => {
-                module.funcs[abi.func.index()].body = Some(body);
-                module.funcs[abi.func.index()].linkage = Linkage::Export;
-                bodies.insert(module.funcs[abi.func.index()].name.clone(), abi.func);
+        let mut jobs: Vec<(FnAbi, Vec<Ty>)> = Vec::new();
+        if world.def_params[t.def as usize] == 0 {
+            match ctx.fns.get(&t.def).cloned() {
+                Some(abi) => jobs.push((abi, Vec::new())),
+                None => {
+                    refused.push((path.clone(), Error::Unsupported("fn without a mono item in the export", u32::MAX)));
+                    continue;
+                }
             }
-            Err(error) => refused.push((path, error)),
+        } else {
+            for (def, args, mono) in &instances {
+                if *def != t.def || !world.mono[*mono as usize].local {
+                    continue;
+                }
+                let mono = world.mono[*mono as usize].clone();
+                let func = match module.func_by_name(&mono.symbol) {
+                    Some(func) => func,
+                    None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
+                };
+                let abi = FnAbi {
+                    func,
+                    args: mono.args.clone(),
+                    ret: mono.ret,
+                    sig: mono.sig.clone(),
+                    arg_casts: mono.arg_casts.clone(),
+                    ret_cast: mono.ret_cast.clone(),
+                };
+                jobs.push((abi, world.tys.args_of(*args).to_vec()));
+            }
+            if jobs.is_empty() {
+                refused.push((
+                    path.clone(),
+                    Error::Unsupported("generic fn without instances in the export", u32::MAX),
+                ));
+                continue;
+            }
+        }
+        for (abi, subst) in jobs {
+            match Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|lower| lower.lower_fn()) {
+                Ok(body) => {
+                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func.index()].linkage = Linkage::Export;
+                    bodies.insert(module.funcs[abi.func.index()].name.clone(), abi.func);
+                }
+                Err(error) => refused.push((path.clone(), error)),
+            }
         }
     }
     let mut verified = HashMap::new();

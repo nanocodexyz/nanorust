@@ -296,6 +296,24 @@ pub fn collect(
                         add_child(world, module, name, def, false);
                     }
                 }
+                if kind == N::ItemTrait {
+                    let members: Vec<(u32, Option<String>)> = {
+                        let src = items.files[file as usize].src();
+                        src.children(node)
+                            .into_iter()
+                            .filter(|child| src.kind(*child) == N::ItemFn)
+                            .map(|child| (child, src.keyword_ident(child, T::KwFn).map(|token| src.ident(token).to_string())))
+                            .collect()
+                    };
+                    for (child, child_name) in members {
+                        let Some(child_name) = child_name else { continue };
+                        let sym = world.syms.intern(&child_name);
+                        let member_def = world.add_def(DefKind::AssocFn, sym, def, child);
+                        items.def_file.insert(member_def, file);
+                        world.impl_items.insert((def, sym), member_def);
+                        items.pending.push((member_def, file));
+                    }
+                }
                 if kind == N::ItemEnum {
                     let variants: Vec<(u32, String, bool)> = {
                         let src = items.files[file as usize].src();
@@ -703,12 +721,16 @@ impl TyCx<'_> {
 }
 
 pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
-    let pending = std::mem::take(&mut items.pending);
+    let mut pending = std::mem::take(&mut items.pending);
+    pending.sort();
     for (def, file) in &pending {
         let node = world.def_node[*def as usize];
         let names = generic_param_names(&items.files[*file as usize].src(), node);
         let mut params: Vec<u32> = Vec::new();
         let parent = world.def_parent[*def as usize];
+        if world.kind(*def) == DefKind::Trait {
+            params.push(world.syms.intern("Self"));
+        }
         if world.kind(*def) == DefKind::AssocFn
             && let Some(inherited) = items.params.get(&parent)
         {
@@ -719,6 +741,11 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
         world.def_params[*def as usize] = params.len() as u32;
         items.params.insert(*def, params);
+    }
+    for (def, file) in &pending {
+        if matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait) {
+            let _ = collect_bounds(world, items, *def, *file);
+        }
     }
     for pass in 0..2 {
         for (def, file) in &pending {
@@ -744,7 +771,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
     let node = world.def_node[def as usize];
     let kind = world.kind(def);
     let parent = world.def_parent[def as usize];
-    let self_ty = if kind == DefKind::AssocFn || kind == DefKind::AssocConst {
+    let self_ty = if (kind == DefKind::AssocFn || kind == DefKind::AssocConst) && world.kind(parent) == DefKind::Trait {
+        world.tys.param(0)
+    } else if kind == DefKind::AssocFn || kind == DefKind::AssocConst {
         world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
     } else if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
         let count = world.def_params[def as usize];
@@ -917,4 +946,87 @@ fn lower_fields(world: &mut World, cx: &TyCx, src: &Src, node: u32) -> R<Vec<Fie
         }
     }
     Ok(fields)
+}
+
+fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()> {
+    let node = world.def_node[def as usize];
+    let src = items.files[file as usize].src();
+    let params = items.params.get(&def).cloned().unwrap_or_default();
+    let self_ty = if world.kind(def) == DefKind::Trait {
+        world.tys.param(0)
+    } else {
+        world.impl_self.get(&def).copied().unwrap_or(Ty::NONE)
+    };
+    let cx = TyCx {
+        items,
+        module: module_of(world, def),
+        self_ty,
+        params: params.clone(),
+        file,
+    };
+    let mut found: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
+    let mut add = |world: &mut World, ty: Ty, bound: u32| -> R<()> {
+        let Some(path) = src.children(bound).into_iter().find(|child| src.kind(*child) == N::Path) else {
+            return Ok(());
+        };
+        let Some((PathRes::Def(trait_def), segs)) = cx.resolve_path(world, path) else {
+            return unsupported("unresolved bound", bound);
+        };
+        if world.kind(trait_def) != DefKind::Trait {
+            return Ok(());
+        }
+        let mut args = Vec::new();
+        if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
+            for arg in src.children(generic) {
+                if src.kind(arg).category() == nanorust_syntax::Category::Ty {
+                    args.push(cx.lower_ty(world, arg)?);
+                }
+            }
+        }
+        found.push((ty, trait_def, args));
+        Ok(())
+    };
+    for child in src.children(node) {
+        match src.kind(child) {
+            N::Generics => {
+                for param in src.children(child) {
+                    if src.kind(param) != N::TypeParam {
+                        continue;
+                    }
+                    let name = world.syms.intern(src.ident(src.lo(param)));
+                    let Some(index) = params.iter().position(|p| *p == name) else {
+                        continue;
+                    };
+                    let ty = world.tys.param(index as u32);
+                    for bound in src.children(param) {
+                        if src.kind(bound) == N::TraitBound {
+                            add(world, ty, bound)?;
+                        }
+                    }
+                }
+            }
+            N::WhereClause => {
+                for pred in src.children(child) {
+                    let parts = src.children(pred);
+                    let Some(first) = parts.first().copied() else { continue };
+                    if src.kind(first).category() != nanorust_syntax::Category::Ty {
+                        continue;
+                    }
+                    let ty = cx.lower_ty(world, first)?;
+                    for bound in &parts[1..] {
+                        if src.kind(*bound) == N::TraitBound {
+                            add(world, ty, *bound)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if world.kind(def) == DefKind::Trait {
+        let self_param = world.tys.param(0);
+        found.push((self_param, def, Vec::new()));
+    }
+    world.bounds.insert(def, found);
+    Ok(())
 }

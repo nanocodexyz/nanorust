@@ -63,6 +63,8 @@ pub struct Lower<'a> {
     ret_pass: Pass,
     ret_ty: Ty,
     sret: Option<Value>,
+    abi: FnAbi,
+    subst: Vec<Ty>,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -229,6 +231,19 @@ pub fn fn_abi(world: &mut World, sig_ty: Ty) -> R<(Signature, Vec<Pass>, Pass)> 
 impl<'a> Lower<'a> {
     pub fn new(world: &'a mut World, src: Src<'a>, t: &'a Typeck, module: &'a mut Module, ctx: &'a mut Ctx) -> R<Lower<'a>> {
         let abi = ctx.fns.get(&t.def).cloned().ok_or(Error::Unsupported("fn without an ABI", NONE))?;
+        Lower::instance(world, src, t, module, ctx, abi, Vec::new())
+    }
+
+    pub fn instance(
+        world: &'a mut World,
+        src: Src<'a>,
+        t: &'a Typeck,
+        module: &'a mut Module,
+        ctx: &'a mut Ctx,
+        abi: FnAbi,
+        subst: Vec<Ty>,
+    ) -> R<Lower<'a>> {
+        let ret_ty = if subst.is_empty() { t.ret } else { world.tys.subst(t.ret, &subst) };
         let b = FunctionBuilder::new(&abi.sig);
         let locals = vec![Place::Zst; t.locals.len()];
         let addr_taken = vec![false; t.locals.len()];
@@ -243,9 +258,47 @@ impl<'a> Lower<'a> {
             addr_taken,
             loops: Vec::new(),
             ret_pass: abi.ret,
-            ret_ty: t.ret,
+            ret_ty,
             sret: None,
+            abi,
+            subst,
         })
+    }
+
+    fn sub(&mut self, ty: Ty) -> Ty {
+        if self.subst.is_empty() || ty.is_none() {
+            return ty;
+        }
+        self.world.tys.subst(ty, &self.subst)
+    }
+
+    fn node_ty(&mut self, node: u32) -> Ty {
+        let ty = self.t.ty(node);
+        self.sub(ty)
+    }
+
+    fn node_args(&mut self, node: u32) -> Ty {
+        let ty = self.t.args(node);
+        self.sub(ty)
+    }
+
+    fn check_drops(&mut self) -> R<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut types: Vec<Ty> = self.t.ty.iter().copied().filter(|ty| !ty.is_none()).collect();
+        types.extend(self.t.locals.iter().map(|local| local.ty));
+        for ty in types {
+            if !seen.insert(ty) {
+                continue;
+            }
+            let ty = self.sub(ty);
+            if self.world.tys.has_param(ty) {
+                return unsupported("instance type still generic", NONE);
+            }
+            if self.world.needs_drop(ty) != Some(false) {
+                return unsupported("value whose type needs drop (drops are not lowered yet)", NONE);
+            }
+        }
+        Ok(())
     }
 
     fn lay(&mut self, ty: Ty) -> R<Layout> {
@@ -333,7 +386,8 @@ impl<'a> Lower<'a> {
 
     pub fn lower_fn(mut self) -> R<nanorust_ir::Body> {
         self.scan_addr_taken();
-        let abi = self.ctx.fns[&self.t.def].clone();
+        self.check_drops()?;
+        let abi = self.abi.clone();
         let params: Vec<Value> = self.b.block_params(self.b.entry_block()).to_vec();
         let mut next = 0;
         if self.ret_pass == Pass::Indirect {
@@ -342,7 +396,7 @@ impl<'a> Lower<'a> {
         }
         let param_nodes = self.t.params.clone();
         for (index, node) in param_nodes.iter().enumerate() {
-            let ty = self.t.ty(*node);
+            let ty = self.node_ty(*node);
             let value = match abi.args[index] {
                 Pass::Ignore => V::Zst,
                 Pass::Direct => {
@@ -381,7 +435,7 @@ impl<'a> Lower<'a> {
         let body = self.t.body;
         let value = self.lower_block(body)?;
         if !self.dead() {
-            let ty = self.t.ty(body);
+            let ty = self.node_ty(body);
             let value = self.apply_coerce(body, value, ty)?;
             self.emit_return(value)?;
         }
@@ -407,7 +461,7 @@ impl<'a> Lower<'a> {
                 self.b.ret(&[]);
             }
             Pass::Cast => {
-                let parts = self.ctx.fns[&self.t.def].ret_cast.clone();
+                let parts = self.abi.ret_cast.clone();
                 let values = self.cast_parts(value, ret_ty, &parts)?;
                 self.b.ret(&values);
             }
@@ -606,7 +660,7 @@ impl<'a> Lower<'a> {
                 N::StmtLet => {
                     let children = self.src.children(*stmt);
                     let pat = children[0];
-                    let ty = self.t.ty(*stmt);
+                    let ty = self.node_ty(*stmt);
                     let init = children[1..]
                         .iter()
                         .copied()
@@ -672,7 +726,7 @@ impl<'a> Lower<'a> {
             return Ok(V::Zst);
         }
         let adj = self.t.adj(expr);
-        let ty = self.t.ty(expr);
+        let ty = self.node_ty(expr);
         if adj.derefs > 0 || adj.autoref > 0 {
             let (place, place_ty) = self.adjusted_place(expr)?;
             if self.dead() {
@@ -712,7 +766,7 @@ impl<'a> Lower<'a> {
 
     fn adjusted_place(&mut self, expr: u32) -> R<(Place, Ty)> {
         let adj = self.t.adj(expr);
-        let mut ty = self.t.ty(expr);
+        let mut ty = self.node_ty(expr);
         let mut place = self.place(expr)?;
         for _ in 0..adj.derefs {
             if self.dead() {
@@ -748,7 +802,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => {
                     let value = self.expr(expr)?;
-                    let ty = self.t.ty(expr);
+                    let ty = self.node_ty(expr);
                     self.spill(value, ty)
                 }
             },
@@ -824,7 +878,7 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let value = self.expr(expr)?;
-                let ty = self.t.ty(expr);
+                let ty = self.node_ty(expr);
                 let value = self.apply_coerce(expr, value, ty)?;
                 if self.dead() {
                     return Ok(Place::Zst);
@@ -836,7 +890,7 @@ impl<'a> Lower<'a> {
 
     fn adjusted_ty(&mut self, expr: u32) -> Ty {
         let adj = self.t.adj(expr);
-        let mut ty = self.t.ty(expr);
+        let mut ty = self.node_ty(expr);
         for _ in 0..adj.derefs {
             ty = self.world.tys.inner(ty);
         }
@@ -902,7 +956,7 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
-        let ty = self.t.ty(expr);
+        let ty = self.node_ty(expr);
         match self.src.kind(expr) {
             N::ExprLit => self.lit(expr, ty),
             N::ExprParen => {
@@ -932,7 +986,7 @@ impl<'a> Lower<'a> {
             N::ExprBinary => self.binary(expr, ty),
             N::ExprAssign => {
                 let children = self.src.children(expr);
-                let lhs_ty = self.t.ty(children[0]);
+                let lhs_ty = self.node_ty(children[0]);
                 let value = self.operand(children[1])?;
                 if self.dead() {
                     return Ok(V::Zst);
@@ -946,7 +1000,7 @@ impl<'a> Lower<'a> {
             }
             N::ExprAssignOp => {
                 let children = self.src.children(expr);
-                let lhs_ty = self.t.ty(children[0]);
+                let lhs_ty = self.node_ty(children[0]);
                 let rhs_ty = self.adjusted_ty(children[1]);
                 let rhs = self.operand(children[1])?;
                 if self.dead() {
@@ -986,7 +1040,7 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(V::Zst);
                 }
-                let block_ty = self.t.ty(block);
+                let block_ty = self.node_ty(block);
                 self.apply_coerce(block, value, block_ty)
             }
             N::ExprTuple => {
@@ -1560,7 +1614,7 @@ impl<'a> Lower<'a> {
                 let ref_ty = self.world.tys.reference(place_ty, false);
                 values.push((V::Scalar(addr), ref_ty));
             }
-            let args = self.t.args(expr);
+            let args = self.node_args(expr);
             let abi = self.abi_for(def, args, expr)?;
             return self.call_args(&abi, &values, ty);
         }
@@ -1857,7 +1911,7 @@ impl<'a> Lower<'a> {
                     }
                     values.push((value, arg_ty));
                 }
-                let args = self.t.args(callee);
+                let args = self.node_args(callee);
                 let abi = self.abi_for(def, args, expr)?;
                 if abi.args.len() == values.len() + 1 {
                     let location = self.location(expr)?;
@@ -1915,7 +1969,7 @@ impl<'a> Lower<'a> {
             }
             values.push((value, arg_ty));
         }
-        let args = self.t.args(expr);
+        let args = self.node_args(expr);
         let abi = self.abi_for(def, args, expr)?;
         if abi.args.len() == values.len() + 1 {
             let receiver = children[0];
@@ -1929,6 +1983,16 @@ impl<'a> Lower<'a> {
 
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {
         let args = if args.is_none() { Tys::UNIT } else { args };
+        if args == Tys::UNIT
+            && let Some(abi) = self.ctx.fns.get(&def)
+        {
+            return Ok(abi.clone());
+        }
+        let list = self.world.tys.args_of(args).to_vec();
+        let Some((def, list)) = self.world.resolve_trait_call(def, &list) else {
+            return unsupported("trait impl for the instance not found", node);
+        };
+        let args = self.world.tys.tuple(&list);
         if args == Tys::UNIT
             && let Some(abi) = self.ctx.fns.get(&def)
         {
@@ -1959,7 +2023,7 @@ impl<'a> Lower<'a> {
             N::ExprLet => {
                 let children = self.src.children(cond);
                 let (pat, init) = (children[0], children[1]);
-                let init_ty = self.t.ty(init);
+                let init_ty = self.node_ty(init);
                 let place = self.place_or_temp(init)?;
                 if self.dead() {
                     return Ok(());
@@ -2011,7 +2075,7 @@ impl<'a> Lower<'a> {
         if !self.dead() {
             let value = self.lower_block(then)?;
             if !self.dead() {
-                let then_ty = self.t.ty(then);
+                let then_ty = self.node_ty(then);
                 let value = self.apply_coerce(then, value, then_ty)?;
                 if let Some(dest) = dest {
                     self.store(dest, value, ty)?;
@@ -2045,7 +2109,7 @@ impl<'a> Lower<'a> {
     fn lower_match(&mut self, expr: u32, ty: Ty) -> R<V> {
         let children = self.src.children(expr);
         let scrutinee = children[0];
-        let scrut_ty = self.t.ty(scrutinee);
+        let scrut_ty = self.node_ty(scrutinee);
         let place = self.place_or_temp(scrutinee)?;
         if self.dead() {
             return Ok(V::Zst);
@@ -2142,10 +2206,16 @@ impl<'a> Lower<'a> {
                         Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
                         _ => V::Scalar(addr),
                     };
-                    self.bind_local(local, value, info.ty, false)
+                    {
+                        let local_ty = self.sub(info.ty);
+                        self.bind_local(local, value, local_ty, false)
+                    }
                 } else {
                     let value = self.read(place, ty)?;
-                    self.bind_local(local, value, info.ty, false)
+                    {
+                        let local_ty = self.sub(info.ty);
+                        self.bind_local(local, value, local_ty, false)
+                    }
                 }
             }
             N::PatLit => {

@@ -363,8 +363,8 @@ impl<'a> Cx<'a> {
         if sig.is_none() {
             return unsupported("fn whose signature did not lower", self.world.def_node[def as usize]);
         }
-        if self.world.def_params[def as usize] != 0 {
-            return unsupported("generic fn body", self.world.def_node[def as usize]);
+        if self.world.kind(self.world.def_parent[def as usize]) == DefKind::Trait {
+            return unsupported("trait default method body", self.world.def_node[def as usize]);
         }
         let node = self.world.def_node[def as usize];
         let inputs: Vec<Ty> = self.world.tys.args_of(sig).to_vec();
@@ -415,7 +415,7 @@ impl<'a> Cx<'a> {
                     return unsupported("type annotations needed", self.t.base + index as u32);
                 }
                 self.t.ty[index] = ty;
-                if self.world.needs_drop(ty) != Some(false) {
+                if !self.world.tys.has_param(ty) && self.world.needs_drop(ty) != Some(false) {
                     return unsupported(
                         "value whose type needs drop (drops are not lowered yet)",
                         self.t.base + index as u32,
@@ -1107,11 +1107,12 @@ impl<'a> Cx<'a> {
             let args = self.fresh_args(parent)?;
             return Ok(self.world.tys.adt(parent, &args));
         }
-        let count = self.world.def_params[parent as usize];
-        if count != 0 {
-            return unsupported("associated item of a generic type", path);
+        let segs = segments(&self.src, path);
+        if seg_generic_args(&self.src, segs[segs.len() - 2]).is_some() {
+            return unsupported("generic arguments on a type path", path);
         }
-        Ok(self.world.tys.adt(parent, &[]))
+        let args = self.fresh_args(parent)?;
+        Ok(self.world.tys.adt(parent, &args))
     }
 
     fn explicit_args(&mut self, seg: u32, expected_count: u32) -> R<Vec<Ty>> {
@@ -1826,7 +1827,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn method_candidates(&mut self, ty: Ty, name: u32) -> Vec<(u32, Ty, Option<Vec<Ty>>)> {
+    fn method_candidates(&mut self, ty: Ty, name: u32) -> Vec<MethodCand> {
         let s = self.shallow(ty);
         let mut out = Vec::new();
         if self.world.tys.kind(s) == K::Adt {
@@ -1935,12 +1936,16 @@ impl<'a> Cx<'a> {
                 let impl_def = self.world.def_parent[method as usize];
                 let _ = impl_def;
                 let total = self.world.def_params[method as usize] as usize;
-                let impl_vars: Vec<Ty> = (0..32).map(|_| self.fresh(K::Var)).collect();
-                let self_ty = self.world.tys.subst(impl_self, &impl_vars);
-                if !self.unify(self_ty, s) {
-                    return Ok(None);
-                }
-                let mut generic: Vec<Ty> = prefix.iter().map(|ty| self.world.tys.subst(*ty, &impl_vars)).collect();
+                let mut generic: Vec<Ty> = if impl_self.is_none() {
+                    prefix.clone()
+                } else {
+                    let impl_vars: Vec<Ty> = (0..32).map(|_| self.fresh(K::Var)).collect();
+                    let self_ty = self.world.tys.subst(impl_self, &impl_vars);
+                    if !self.unify(self_ty, s) {
+                        return Ok(None);
+                    }
+                    prefix.iter().map(|ty| self.world.tys.subst(*ty, &impl_vars)).collect()
+                };
                 if generic.len() > total {
                     return unsupported("trait default method generics", NONE);
                 }
@@ -2011,6 +2016,41 @@ impl<'a> Cx<'a> {
         Ok(Tys::BOOL)
     }
 
+    fn bound_candidates(&mut self, s: Ty, name: u32) -> R<Vec<MethodCand>> {
+        let mut bounds = Vec::new();
+        let mut cursor = self.t.def;
+        while cursor != NONE {
+            if let Some(found) = self.world.bounds.get(&cursor) {
+                bounds.extend(found.iter().cloned());
+            }
+            cursor = self.world.def_parent[cursor as usize];
+            if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
+                break;
+            }
+        }
+        let text = self.world.syms.str(name).to_string();
+        let mut out = Vec::new();
+        for (ty, trait_def, args) in bounds {
+            if ty != s {
+                continue;
+            }
+            let Some(method) = self.world.trait_method(trait_def, &text) else {
+                continue;
+            };
+            if !self.world.def_has_self[method as usize] && self.world.ext.def_src.contains_key(&method) {
+                continue;
+            }
+            let mut prefix = vec![s];
+            prefix.extend(args);
+            let trait_count = self.world.def_params[trait_def as usize] as usize;
+            if prefix.len() != trait_count {
+                return unsupported("bound with defaulted trait arguments", NONE);
+            }
+            out.push((method, Ty::NONE, Some(prefix)));
+        }
+        Ok(out)
+    }
+
     fn snapshot(&self) -> (Vec<u32>, Vec<Ty>, Vec<K>) {
         (self.var_parent.clone(), self.var_value.clone(), self.var_kind.clone())
     }
@@ -2048,7 +2088,11 @@ impl<'a> Cx<'a> {
             if k.is_infer() {
                 return unsupported("method call on an uninferred type", expr);
             }
-            let candidates = self.method_candidates(s, name);
+            let candidates = if k == K::Param {
+                self.bound_candidates(s, name)?
+            } else {
+                self.method_candidates(s, name)
+            };
             let mut applicable = Vec::new();
             for (method, impl_self, prefix) in &candidates {
                 let snapshot = self.snapshot();
@@ -2362,3 +2406,5 @@ pub enum ValueRes {
     SelfCtor(Ty),
     Assoc(u32, Ty, Ty),
 }
+
+pub type MethodCand = (u32, Ty, Option<Vec<Ty>>);

@@ -224,6 +224,7 @@ pub struct World {
     pub def_hash: HashMap<u32, u128>,
     pub panic_symbols: HashMap<String, (String, Signature)>,
     pub ext: crate::deps::Ext,
+    pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
 }
 
 impl World {
