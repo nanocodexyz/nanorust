@@ -11,6 +11,8 @@ use std::time::Instant;
 pub const THREADS_MAX: usize = 16;
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const SCAN_CHUNK_BYTES: usize = 1 << 22;
+pub const HASH_BYTES_PER_US: u128 = 2000;
+pub const LINK_US: u128 = 5;
 
 pub fn target_root(ws: &Path) -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
@@ -295,6 +297,12 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
         }
         entries.push((path.to_string_lossy().into_owned(), current));
     }
+    let hashed: u64 = (0..count)
+        .filter(|index| view.kind(*index) == KIND_FILE)
+        .map(|index| view.stamp(index).size)
+        .sum();
+    let bound = u128::from(hashed) / (HASH_BYTES_PER_US * threads as u128) + (count / threads) as u128 + restored as u128 * LINK_US;
+    crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries.dedup_by(|left, right| left.0 == right.0);
     let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);

@@ -123,6 +123,14 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     })
 }
 
+pub const STAT_US: u128 = 1;
+
+pub fn component(name: &str, wall_us: u128, bound_us: u128) {
+    if std::env::var("NANORUST_COMPONENTS").is_ok_and(|value| value == "1") {
+        eprintln!("nanorust-component name={name} wall_us={wall_us} bound_us={}", bound_us.max(1));
+    }
+}
+
 pub fn stamp(path: &Path) -> Stamp {
     match fs::metadata(path) {
         Ok(metadata) => Stamp {
@@ -184,6 +192,7 @@ pub fn fresh(plan: &Plan) -> Option<String> {
     if stale.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
     Some(format!(
         "    Finished nanorust: {count} inputs and outputs unchanged since the last build ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
