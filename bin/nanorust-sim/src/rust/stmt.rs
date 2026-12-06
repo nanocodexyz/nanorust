@@ -29,6 +29,9 @@ impl Gen {
         if self.corpus {
             items.push(Item::Text(super::corpus::CORPUS_ITEMS.to_string()));
         }
+        if self.simd {
+            items.push(Item::Text(super::simd::SIMD_ITEMS.to_string()));
+        }
         let structs = self.between(0, STRUCTS_MAX);
         let enums = self.between(0, ENUMS_MAX);
         for _ in 0..structs.max(enums) {
@@ -510,6 +513,7 @@ impl Gen {
             3,
             4,
             if self.corpus { 6 } else { 0 },
+            if self.simd { 5 } else { 0 },
         ];
         for _ in 0..8 {
             let before = out.len();
@@ -539,6 +543,7 @@ impl Gen {
                 18 => self.abi_stmt(out),
                 19 => self.library_stmt(out),
                 20 => self.corpus_stmt(out),
+                21 => self.simd_stmt(out),
                 _ => self.loop_stmt(depth, out),
             }
             if out.len() > before {

@@ -89,6 +89,7 @@ pub struct Gen {
     pub int_weights: [u64; 12],
     pub scale: u64,
     pub corpus: bool,
+    pub simd: bool,
 }
 
 impl Gen {
@@ -106,6 +107,7 @@ impl Gen {
             int_weights[4] = 30;
             int_weights[10] = 30;
         }
+        let simd = prng.chance(250);
         Gen {
             prng,
             structs: Vec::new(),
@@ -125,6 +127,7 @@ impl Gen {
             int_weights,
             scale,
             corpus,
+            simd,
         }
     }
 

@@ -5,4 +5,5 @@ pub mod expr;
 pub mod library;
 pub mod prelude;
 pub mod reduce;
+pub mod simd;
 pub mod stmt;
