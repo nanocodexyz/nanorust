@@ -1,4 +1,4 @@
-use crate::token::{Edition, T, keyword};
+use crate::token::{Edition, KEYWORD_BYTES_MAX, T, keyword_packed, pack};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LexError {
@@ -118,6 +118,190 @@ const fn punct_table() -> [T; 256] {
 
 const PUNCT: [T; 256] = punct_table();
 
+const SPACES: u64 = 0x2020_2020_2020_2020;
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+#[inline]
+fn word_at(src: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(src[at..at + 8].try_into().expect("8 bytes"))
+}
+
+#[inline]
+fn zero_bytes(word: u64) -> u64 {
+    word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS
+}
+
+fn find_byte(src: &[u8], from: usize, byte: u8) -> usize {
+    let pattern = LOW_BITS * byte as u64;
+    let mut at = from;
+    while at + 8 <= src.len() {
+        let hits = zero_bytes(word_at(src, at) ^ pattern);
+        if hits != 0 {
+            return at + (hits.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < src.len() && src[at] != byte {
+        at += 1;
+    }
+    at
+}
+
+fn find_either(src: &[u8], from: usize, first: u8, second: u8) -> usize {
+    let pattern_first = LOW_BITS * first as u64;
+    let pattern_second = LOW_BITS * second as u64;
+    let mut at = from;
+    while at + 8 <= src.len() {
+        let word = word_at(src, at);
+        let hits = zero_bytes(word ^ pattern_first) | zero_bytes(word ^ pattern_second);
+        if hits != 0 {
+            return at + (hits.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    while at < src.len() && src[at] != first && src[at] != second {
+        at += 1;
+    }
+    at
+}
+
+#[inline]
+fn skip_spaces(src: &[u8], mut at: usize) -> usize {
+    while at < src.len() {
+        let b = src[at];
+        if b == b' ' && at + 8 <= src.len() {
+            let word = word_at(src, at) ^ SPACES;
+            if word == 0 {
+                at += 8;
+            } else {
+                at += (word.trailing_zeros() / 8) as usize;
+            }
+            continue;
+        }
+        if CLASS[b as usize] != C_SPACE {
+            break;
+        }
+        at += 1;
+    }
+    at
+}
+
+#[inline]
+fn ident_kind(src: &[u8], start: usize, end: usize, edition: Edition) -> T {
+    let length = end - start;
+    if length > KEYWORD_BYTES_MAX {
+        return T::Ident;
+    }
+    let key = if start + 8 <= src.len() {
+        let word = word_at(src, start);
+        if length == 8 { word } else { word & ((1u64 << (8 * length)) - 1) }
+    } else {
+        pack(&src[start..end])
+    };
+    keyword_packed(key, edition)
+}
+
+pub const WINDOW_BYTES: usize = 192;
+
+const fn fast_table() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut byte = 0;
+    while byte < 128 {
+        let c = byte as u8;
+        if c.is_ascii_alphabetic() || c == b'_' {
+            table[byte] = 2;
+        } else if c.is_ascii_digit() {
+            table[byte] = 3;
+        } else if punct(c) as u8 != T::Unknown as u8 && c != b'/' && c != b'\'' && c != b'"' {
+            table[byte] = 1;
+        }
+        byte += 1;
+    }
+    table
+}
+
+const FAST: [u8; 256] = fast_table();
+
+const fn after_ident_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = byte >= 0x80 || byte == b'"' as usize || byte == b'\'' as usize || byte == b'#' as usize;
+        byte += 1;
+    }
+    table
+}
+
+const AFTER_IDENT_SPECIAL: [bool; 256] = after_ident_table();
+
+#[inline]
+fn plain_integer(word: u64, run: usize, after: u8) -> bool {
+    if run > 8 || after == b'.' || AFTER_IDENT_SPECIAL[after as usize] {
+        return false;
+    }
+    let mask = u64::MAX >> (64 - 8 * run);
+    let lower = (word | (LOW_BITS * 0x20)) & mask;
+    let exponent = zero_bytes(lower ^ (LOW_BITS * b'e' as u64)) & HIGH_BITS & mask;
+    let base_prefix = run > 1 && (word & 0xff) as u8 == b'0' && matches!((word >> 8) as u8, b'x' | b'b' | b'o');
+    exponent == 0 && !base_prefix
+}
+
+#[inline]
+fn window_view(low: u64, high: u64, offset: usize) -> u64 {
+    assert!(offset < 64);
+    (low >> offset) | ((high << 1) << (63 - offset))
+}
+
+#[inline]
+fn masks64(src: &[u8], at: usize) -> (u64, u64) {
+    let mut ident = 0u64;
+    let mut space = 0u64;
+    for quarter in 0..4 {
+        let (ident_part, space_part) = masks16(src, at + 16 * quarter);
+        ident |= (ident_part as u64) << (16 * quarter);
+        space |= (space_part as u64) << (16 * quarter);
+    }
+    (ident, space)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn masks16(src: &[u8], at: usize) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    assert!(at + 16 <= src.len());
+    unsafe {
+        let block = _mm_loadu_si128(src.as_ptr().add(at) as *const __m128i);
+        let lower = _mm_or_si128(block, _mm_set1_epi8(0x20));
+        let letter = _mm_and_si128(
+            _mm_cmpgt_epi8(lower, _mm_set1_epi8(b'a' as i8 - 1)),
+            _mm_cmplt_epi8(lower, _mm_set1_epi8(b'z' as i8 + 1)),
+        );
+        let digit = _mm_and_si128(
+            _mm_cmpgt_epi8(block, _mm_set1_epi8(b'0' as i8 - 1)),
+            _mm_cmplt_epi8(block, _mm_set1_epi8(b'9' as i8 + 1)),
+        );
+        let underscore = _mm_cmpeq_epi8(block, _mm_set1_epi8(b'_' as i8));
+        let ident = _mm_or_si128(_mm_or_si128(letter, digit), underscore);
+        let control = _mm_and_si128(_mm_cmpgt_epi8(block, _mm_set1_epi8(8)), _mm_cmplt_epi8(block, _mm_set1_epi8(14)));
+        let space = _mm_or_si128(_mm_cmpeq_epi8(block, _mm_set1_epi8(b' ' as i8)), control);
+        (_mm_movemask_epi8(ident) as u32, _mm_movemask_epi8(space) as u32)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn masks16(src: &[u8], at: usize) -> (u32, u32) {
+    let mut ident = 0u32;
+    let mut space = 0u32;
+    for offset in 0..16 {
+        let b = src[at + offset];
+        ident |= (IDENT_CONTINUE[b as usize] as u32) << offset;
+        space |= ((CLASS[b as usize] == C_SPACE) as u32) << offset;
+    }
+    (ident, space)
+}
+
 fn decode(src: &[u8], at: usize) -> (char, usize) {
     let lead = src[at];
     let width = if lead < 0xe0 {
@@ -203,17 +387,16 @@ impl<'a> Lexer<'a> {
     fn eat_quoted(&mut self, quote: u8, errors: &mut Vec<LexError>, start: usize) -> bool {
         let src = self.src;
         let mut at = self.pos;
-        while at < src.len() {
-            let b = src[at];
-            if b == quote {
+        loop {
+            at = find_either(src, at, quote, b'\\');
+            if at >= src.len() {
+                break;
+            }
+            if src[at] == quote {
                 self.pos = at + 1;
                 return true;
             }
-            if b == b'\\' {
-                at += 2;
-            } else {
-                at += 1;
-            }
+            at += 2;
         }
         self.pos = src.len();
         errors.push(LexError {
@@ -398,10 +581,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn line_end(&self, from: usize) -> usize {
-        match self.src[from..].iter().position(|&b| b == b'\n') {
-            Some(offset) => from + offset,
-            None => self.src.len(),
-        }
+        find_byte(self.src, from, b'\n')
     }
 }
 
@@ -412,10 +592,10 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
     out.start.clear();
     out.end.clear();
     out.errors.clear();
-    let estimate = src.len() / 5 + 16;
-    out.kind.reserve(estimate);
-    out.start.reserve(estimate);
-    out.end.reserve(estimate);
+    let capacity = src.len() + 2;
+    out.kind.reserve(capacity);
+    out.start.reserve(capacity);
+    out.end.reserve(capacity);
     let mut lx = Lexer { src, pos: 0, edition };
     if src.starts_with("\u{feff}".as_bytes()) {
         lx.pos = 3;
@@ -428,18 +608,92 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
         }
     }
     let errors = &mut out.errors;
-    let kinds = &mut out.kind;
-    let starts = &mut out.start;
-    let ends = &mut out.end;
+    let kinds = out.kind.as_mut_ptr();
+    let starts = out.start.as_mut_ptr();
+    let ends = out.end.as_mut_ptr();
+    let mut count = 0usize;
+    let edition = lx.edition;
+    let window_limit = src.len().saturating_sub(WINDOW_BYTES);
+    let mut base = usize::MAX;
+    let mut ident_low = 0u64;
+    let mut ident_high = 0u64;
+    let mut space_low = 0u64;
+    let mut space_high = 0u64;
     while lx.pos < src.len() {
-        let start = lx.pos;
+        let mut pos = lx.pos;
+        loop {
+            if base == usize::MAX || pos >= base + 128 || pos < base {
+                if pos >= window_limit {
+                    break;
+                }
+                base = pos;
+                (ident_low, space_low) = masks64(src, base);
+                (ident_high, space_high) = masks64(src, base + 64);
+            }
+            if pos >= base + 64 {
+                if base + 64 >= window_limit {
+                    break;
+                }
+                base += 64;
+                ident_low = ident_high;
+                space_low = space_high;
+                (ident_high, space_high) = masks64(src, base + 64);
+            }
+            let offset = pos - base;
+            let skip = (!window_view(space_low, space_high, offset)).trailing_zeros() as usize;
+            let start = pos + skip;
+            if start >= base + 64 {
+                pos = start;
+                continue;
+            }
+            assert!(start + 64 < src.len());
+            let b = src[start];
+            let fast = FAST[b as usize];
+            let run = (!window_view(ident_low, ident_high, start - base)).trailing_zeros() as usize;
+            let length = if fast >= 2 { run } else { 1 };
+            let (after, word) = unsafe {
+                let at = src.as_ptr().add(start);
+                (*at.add(length), u64::from_le((at as *const u64).read_unaligned()))
+            };
+            let plain = match fast {
+                1 => true,
+                2 => run < 64 && !AFTER_IDENT_SPECIAL[after as usize],
+                3 => plain_integer(word, run, after),
+                _ => false,
+            };
+            if !plain {
+                pos = start;
+                break;
+            }
+            let kind = match fast {
+                2 => {
+                    if length > KEYWORD_BYTES_MAX {
+                        T::Ident
+                    } else {
+                        keyword_packed(word & (u64::MAX >> (64 - 8 * length)), edition)
+                    }
+                }
+                3 => T::Int,
+                _ => PUNCT[b as usize],
+            };
+            assert!(count + 1 < capacity);
+            unsafe {
+                kinds.add(count).write(kind);
+                starts.add(count).write(start as u32);
+                ends.add(count).write((start + length) as u32);
+            }
+            count += 1;
+            pos = start + length;
+        }
+        lx.pos = pos;
+        if pos >= src.len() {
+            break;
+        }
+        let start = pos;
         let b = src[start];
         let kind = match CLASS[b as usize] {
             C_SPACE => {
-                lx.pos += 1;
-                while lx.pos < src.len() && CLASS[src[lx.pos] as usize] == C_SPACE {
-                    lx.pos += 1;
-                }
+                lx.pos = skip_spaces(src, start + 1);
                 continue;
             }
             C_PUNCT => {
@@ -449,15 +703,15 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
             C_IDENT => {
                 lx.pos += 1;
                 lx.eat_ident_rest();
-                let text = &src[start..lx.pos];
-                if text.len() <= 8 { keyword(text, lx.edition) } else { T::Ident }
+                ident_kind(src, start, lx.pos, lx.edition)
             }
             C_PREFIX => prefixed(&mut lx, errors, start),
             C_DIGIT => {
-                let count = kinds.len();
-                let field = count > 0
-                    && kinds[count - 1] == T::Dot
-                    && !(count > 1 && kinds[count - 2] == T::Dot && ends[count - 2] == starts[count - 1]);
+                let field = unsafe {
+                    count > 0
+                        && *kinds.add(count - 1) == T::Dot
+                        && !(count > 1 && *kinds.add(count - 2) == T::Dot && *ends.add(count - 2) == *starts.add(count - 1))
+                };
                 lx.number(field, errors, start)
             }
             C_SLASH => match lx.byte(start + 1) {
@@ -523,13 +777,23 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
                 T::Unknown
             }
         };
-        kinds.push(kind);
-        starts.push(start as u32);
-        ends.push(lx.pos as u32);
+        assert!(count + 1 < capacity);
+        unsafe {
+            kinds.add(count).write(kind);
+            starts.add(count).write(start as u32);
+            ends.add(count).write(lx.pos as u32);
+        }
+        count += 1;
     }
-    kinds.push(T::Eof);
-    starts.push(src.len() as u32);
-    ends.push(src.len() as u32);
+    assert!(count < capacity);
+    unsafe {
+        kinds.add(count).write(T::Eof);
+        starts.add(count).write(src.len() as u32);
+        ends.add(count).write(src.len() as u32);
+        out.kind.set_len(count + 1);
+        out.start.set_len(count + 1);
+        out.end.set_len(count + 1);
+    }
 }
 
 fn prefixed(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
@@ -576,8 +840,7 @@ fn prefixed(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
     }
     lx.pos = start + 1;
     lx.eat_ident_rest();
-    let text = &lx.src[start..lx.pos];
-    if text.len() <= 8 { keyword(text, lx.edition) } else { T::Ident }
+    ident_kind(lx.src, start, lx.pos, lx.edition)
 }
 
 fn quote(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {

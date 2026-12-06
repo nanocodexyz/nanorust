@@ -215,6 +215,44 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some("lexbench") => {
+            let list = read_list(&arguments[1]);
+            let sources: Vec<(String, Edition)> = list
+                .iter()
+                .map(|(path, edition)| (std::fs::read_to_string(path).expect("read"), *edition))
+                .collect();
+            let rounds: usize = arguments.get(2).and_then(|value| value.parse().ok()).unwrap_or(5);
+            let bytes: usize = sources.iter().map(|(source, _)| source.len()).sum();
+            let mut tokens = nanorust_syntax::Tokens::default();
+            let mut best = f64::MAX;
+            for _ in 0..rounds {
+                let start = Instant::now();
+                for (source, edition) in &sources {
+                    nanorust_syntax::lex(source, *edition, &mut tokens);
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            println!("lex {:.1} ms {:.0} MB/s", best * 1e3, bytes as f64 / 1e6 / best);
+            ExitCode::SUCCESS
+        }
+        Some("digest") => {
+            let list = read_list(&arguments[1]);
+            let mut file = File::default();
+            let mut digest = nanorust_syntax::hash::Hasher::new();
+            for (path, edition) in &list {
+                let source = std::fs::read_to_string(path).expect("read");
+                file.parse(&source, *edition);
+                for at in 0..file.tokens.kind.len() {
+                    digest.word(file.tokens.kind[at] as u64 | (file.tokens.start[at] as u64) << 8 | (file.tokens.end[at] as u64) << 36);
+                }
+                for at in 0..file.ast.kind.len() {
+                    digest.word(file.ast.kind[at] as u64 | (file.ast.lo[at] as u64) << 8 | (file.ast.hi[at] as u64) << 36);
+                    digest.word(file.ast.size[at] as u64);
+                }
+            }
+            println!("{:032x}", digest.finish());
+            ExitCode::SUCCESS
+        }
         Some("items") if arguments.len() >= 2 => {
             let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
             let source = std::fs::read_to_string(&arguments[1]).expect("read");
