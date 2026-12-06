@@ -12,6 +12,91 @@ use std::sync::Mutex;
 unsafe extern "C" {
     fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+    fn getauxval(kind: u64) -> u64;
+}
+
+const AT_PHDR: u64 = 3;
+
+const PROT_EXEC: i32 = 4;
+const MAP_ANONYMOUS: i32 = 0x20;
+const JIT_REGION_BYTES: usize = 1 << 30;
+
+fn jit(arguments: &[String]) -> ExitCode {
+    let Some(entry) = arguments
+        .iter()
+        .position(|argument| argument == "--call")
+        .and_then(|at| arguments.get(at + 1))
+    else {
+        eprintln!("nanorust-ld --jit OBJECT... --call SYMBOL");
+        return ExitCode::FAILURE;
+    };
+    let paths: Vec<&String> = arguments.iter().skip(1).take_while(|argument| *argument != "--call").collect();
+    let disk = Disk {
+        maps: Mutex::new(HashMap::new()),
+    };
+    let mut objects = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let Some(bytes) = disk.read(path) else {
+            eprintln!("nanorust-ld: cannot read {path}");
+            return ExitCode::FAILURE;
+        };
+        objects.push((path.as_str(), bytes));
+    }
+    let region = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            JIT_REGION_BYTES,
+            PROT_READ | PROT_WRITE | PROT_EXEC,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if region as usize == MAP_FAILED {
+        eprintln!("nanorust-ld: cannot map the JIT region: {}", std::io::Error::last_os_error());
+        return ExitCode::FAILURE;
+    }
+    let memory = unsafe { std::slice::from_raw_parts_mut(region as *mut u8, JIT_REGION_BYTES) };
+    let host: HashMap<Vec<u8>, u64> = std::env::current_exe()
+        .ok()
+        .and_then(|path| disk.read(&path.to_string_lossy()).map(|bytes| bytes.to_vec()))
+        .and_then(|bytes| {
+            let (phdr, symbols) = nanorust_link::executable_symbols(&bytes)?;
+            let bias = unsafe { getauxval(AT_PHDR) }.wrapping_sub(phdr);
+            Some(
+                symbols
+                    .into_iter()
+                    .map(|(name, value)| (name.to_vec(), value.wrapping_add(bias)))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    let mut resolve = |name: &[u8]| -> Option<u64> {
+        let text = std::ffi::CString::new(name).ok()?;
+        let address = unsafe { dlsym(std::ptr::null_mut(), text.as_ptr()) };
+        if !address.is_null() {
+            return Some(address as u64);
+        }
+        host.get(name).copied()
+    };
+    let start = std::time::Instant::now();
+    let loaded = match nanorust_link::load_objects(&objects, region as u64, memory, &mut resolve) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("nanorust-ld: error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let loaded_us = start.elapsed().as_micros();
+    let Some(&(_, address)) = loaded.symbols.iter().find(|(name, _)| name.as_slice() == entry.as_bytes()) else {
+        eprintln!("nanorust-ld: {entry} is not defined by the loaded objects");
+        return ExitCode::FAILURE;
+    };
+    eprintln!("nanorust-ld: loaded {} bytes in {loaded_us} us", loaded.used_bytes);
+    let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address as usize) };
+    let status = function();
+    ExitCode::from(status as u8)
 }
 
 const PROT_READ: i32 = 1;
@@ -321,6 +406,9 @@ fn retire_output(path: &str) -> Option<std::thread::JoinHandle<()>> {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|argument| argument == "--jit") {
+        return jit(&arguments);
+    }
 
     let strict = std::env::var("NANORUST_LD_STRICT").is_ok_and(|value| value == "1");
     if let Ok(name) = std::env::var("NANORUST_CANARY")

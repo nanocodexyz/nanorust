@@ -6,6 +6,7 @@ mod fnid;
 mod gc;
 mod image;
 mod input;
+mod load;
 mod par;
 mod patch;
 mod resolve;
@@ -17,6 +18,7 @@ pub use patch::state_path;
 pub use state::IDENTITY_BYTES;
 
 pub use args::{Machine, Options};
+pub use load::{Loaded, load_objects};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -250,4 +252,38 @@ pub fn link(
         bytes,
         state,
     })
+}
+
+pub type ExecutableSymbols<'b> = (u64, Vec<(&'b [u8], u64)>);
+
+pub fn executable_symbols(bytes: &[u8]) -> Option<ExecutableSymbols<'_>> {
+    let header = elf::header(bytes).ok()?;
+    let phoff = elf::u64_at(bytes, 32) as usize;
+    let phnum = elf::u16_at(bytes, 56) as usize;
+    let mut phdr = None;
+    for index in 0..phnum {
+        let at = phoff.checked_add(index * elf::PHDR_BYTES)?;
+        if at + elf::PHDR_BYTES > bytes.len() {
+            return None;
+        }
+        if elf::u32_at(bytes, at) == elf::PT_PHDR {
+            phdr = Some(elf::u64_at(bytes, at + 16));
+        }
+    }
+    let phdr = phdr.unwrap_or(phoff as u64);
+    let symtab = header.sections.iter().find(|section| section.kind == elf::SHT_SYMTAB)?;
+    let strings = header.sections.get(symtab.link as usize)?;
+    let table = elf::section_data(bytes, symtab);
+    let names = elf::section_data(bytes, strings);
+    let mut symbols = Vec::with_capacity(table.len() / elf::SYM_BYTES);
+    for index in 1..table.len() / elf::SYM_BYTES {
+        let sym = elf::sym_at(table, &[], index);
+        if !sym.regular() || !matches!(sym.kind(), elf::STT_FUNC | elf::STT_OBJECT) {
+            continue;
+        }
+        if let Some(name) = elf::cstr(names, sym.name as usize) {
+            symbols.push((name, sym.value));
+        }
+    }
+    Some((phdr, symbols))
 }
