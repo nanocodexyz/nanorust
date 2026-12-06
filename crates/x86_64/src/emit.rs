@@ -76,21 +76,51 @@ impl Mirrors {
     }
 }
 
-fn inherited_states(func: &MachFunction<MInst>, position: &[u32]) -> (Vec<u32>, Vec<u32>) {
+fn inherited_states(func: &MachFunction<MInst>, position: &[u32], forward: &[u32], tables: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
     let count = func.blocks.len();
     let mut preds: Vec<u32> = vec![BLOCK_NONE; count];
     let mut many: Vec<bool> = vec![false; count];
+    let mut referenced: Vec<bool> = vec![false; count];
+    let mut plain: Vec<bool> = vec![false; count];
     let mut targets: Vec<u32> = Vec::new();
+    let mut edges: Vec<u32> = Vec::new();
+    referenced[0] = true;
+    for table in tables {
+        for target in table {
+            referenced[*target as usize] = true;
+        }
+    }
     for (index, block) in func.blocks.iter().enumerate() {
+        for inst in block.insts_start..block.insts_end {
+            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                && landing_pad != LANDING_PAD_NONE
+            {
+                referenced[landing_pad as usize] = true;
+            }
+        }
+        let terminator = &func.insts[block.insts_end as usize - 1];
         targets.clear();
-        func.insts[block.insts_end as usize - 1].branch_targets(&mut targets);
-        let mut edges: Vec<u32> = func.block_edges(index as u32).iter().map(|edge| edge.block).collect();
+        terminator.branch_targets(&mut targets);
+        edges.clear();
+        edges.extend(func.block_edges(index as u32).iter().map(|edge| edge.block));
         edges.sort_unstable();
         targets.sort_unstable();
-        let plain = edges == targets && !func.insts[block.insts_end as usize - 1].has_table_targets();
-        for &successor in &edges {
-            let slot = successor as usize;
-            if preds[slot] != BLOCK_NONE || !plain || position[slot] <= position[index] {
+        plain[index] = edges == targets && !terminator.has_table_targets();
+        if !plain[index] {
+            for &successor in &edges {
+                referenced[successor as usize] = true;
+                many[successor as usize] = true;
+                many[forward[successor as usize] as usize] = true;
+            }
+        }
+    }
+    for index in 0..count {
+        if !plain[index] || (forward[index] as usize != index && !referenced[index]) {
+            continue;
+        }
+        for edge in func.block_edges(index as u32) {
+            let slot = forward[edge.block as usize] as usize;
+            if preds[slot] != BLOCK_NONE || position[slot] <= position[index] {
                 many[slot] = true;
             }
             preds[slot] = index as u32;
@@ -98,7 +128,7 @@ fn inherited_states(func: &MachFunction<MInst>, position: &[u32]) -> (Vec<u32>, 
     }
     let mut heirs: Vec<u32> = vec![0; count];
     for index in 0..count {
-        if many[index] {
+        if many[index] || referenced[index] {
             preds[index] = BLOCK_NONE;
         } else if preds[index] != BLOCK_NONE {
             heirs[preds[index] as usize] += 1;
@@ -951,7 +981,7 @@ pub fn emit_function(
     for (at, block) in order.iter().enumerate() {
         position[*block as usize] = at as u32;
     }
-    let (inherit, mut heirs) = inherited_states(func, &position);
+    let (inherit, mut heirs) = inherited_states(func, &position, &forward, tables);
     let mut saved: Vec<(u32, Mirrors)> = Vec::new();
     let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
     for (at, &block_index) in order.iter().enumerate() {

@@ -28,6 +28,7 @@ pub struct Edit {
 
 pub const EDIT_STAGE_EDGE: u8 = 0;
 pub const EDIT_STAGE_OPERAND: u8 = 1;
+pub const EDIT_STAGE_CALL_SAVE: u8 = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct Allocation {
@@ -109,6 +110,9 @@ pub struct Allocator {
     refs_start: Vec<u32>,
     refs: Vec<u32>,
     fixed: Vec<Vec<(u32, u32)>>,
+    clobber_points: Vec<Vec<(u32, u32)>>,
+    call_saves: Vec<(u32, u32)>,
+    use_weight: Vec<u64>,
     fixed_open: Vec<(u32, u32)>,
     hint_preg: Vec<u8>,
     hint_vreg: Vec<u32>,
@@ -193,6 +197,7 @@ impl Allocator {
         self.build_weights(func);
         self.scan(func, env, out);
         self.finish_operands(func, out);
+        self.save_around_clobbers(func, out);
         self.edge_moves(func, env, out);
         out.edits.sort_by_key(|edit| (edit.inst, edit.after, edit.stage));
         for edit in &out.edits {
@@ -550,6 +555,13 @@ impl Allocator {
         for ranges in &mut self.fixed {
             ranges.clear();
         }
+        if self.clobber_points.len() != PREG_COUNT {
+            self.clobber_points = vec![Vec::new(); PREG_COUNT];
+        }
+        for points in &mut self.clobber_points {
+            points.clear();
+        }
+        let mut targets: Vec<u32> = Vec::new();
         reset(&mut self.fixed_open, PREG_COUNT, (POSITION_NONE, 0));
         for (block_index, block) in func.blocks.iter().enumerate() {
             let entry = self.block_entry[block_index];
@@ -587,8 +599,14 @@ impl Allocator {
                 };
                 if !clobbers.is_empty() {
                     let def_at = use_position(inst, block_index as u32) + 1;
+                    targets.clear();
+                    func.insts[inst as usize].branch_targets(&mut targets);
                     for preg in clobbers.iter() {
-                        self.fixed[preg.index()].push((def_at, def_at));
+                        if targets.is_empty() {
+                            self.clobber_points[preg.index()].push((def_at, inst));
+                        } else {
+                            self.fixed[preg.index()].push((def_at, def_at));
+                        }
                         out.used.insert(preg);
                     }
                 }
@@ -635,6 +653,7 @@ impl Allocator {
         }
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.weight, vreg_count, 0);
+        reset(&mut self.use_weight, vreg_count, 0);
         for vreg in 0..vreg_count {
             if self.start[vreg] == POSITION_NONE {
                 continue;
@@ -652,6 +671,7 @@ impl Allocator {
                 .map(|(from, to)| u64::from(to - from) + 1)
                 .sum();
             self.weight[vreg] = uses.saturating_mul(SPILL_WEIGHT_SCALE) / length;
+            self.use_weight[vreg] = uses;
         }
     }
 
@@ -698,14 +718,51 @@ impl Allocator {
         })
     }
 
+    fn clobber_conflict(&self, preg: PReg) -> bool {
+        let points = &self.clobber_points[preg.index()];
+        self.current.iter().any(|&(from, to)| {
+            let at = points.partition_point(|point| point.0 < from);
+            at < points.len() && points[at].0 <= to
+        })
+    }
+
     fn free_for(&self, preg: PReg) -> bool {
-        !self.blocked.contains(preg) && !self.fixed_conflict(preg)
+        !self.blocked.contains(preg) && !self.fixed_conflict(preg) && !self.clobber_conflict(preg)
+    }
+
+    fn save_cost(&self, preg: PReg) -> Option<u64> {
+        let points = &self.clobber_points[preg.index()];
+        let mut cost = 0u64;
+        for &(from, to) in &self.current {
+            let mut at = points.partition_point(|point| point.0 < from);
+            while at < points.len() && points[at].0 <= to {
+                let (position, inst) = points[at];
+                if position == from || position == to {
+                    return None;
+                }
+                let depth = self.loop_depth[self.inst_block[inst as usize] as usize];
+                cost = cost.saturating_add(2 * LOOP_USE_WEIGHT.pow(depth));
+                at += 1;
+            }
+        }
+        Some(cost)
+    }
+
+    fn record_saves(&mut self, vreg: u32, preg: PReg) {
+        let points = &self.clobber_points[preg.index()];
+        for &(from, to) in &self.current {
+            let mut at = points.partition_point(|point| point.0 < from);
+            while at < points.len() && points[at].0 <= to {
+                self.call_saves.push((vreg, points[at].1));
+                at += 1;
+            }
+        }
     }
 
     fn cheapest_eviction(&self, class: RegClass, order: &[PReg], now: u32) -> Option<(u64, PReg)> {
         let mut best: Option<(u64, PReg)> = None;
         for &preg in order {
-            if preg.class() != class || self.fixed_conflict(preg) {
+            if preg.class() != class || self.fixed_conflict(preg) || self.clobber_conflict(preg) {
                 continue;
             }
             let mut cost = 0u64;
@@ -768,6 +825,7 @@ impl Allocator {
         self.tiny.clear();
         self.active.clear();
         self.inactive.clear();
+        self.call_saves.clear();
         self.slot_ends.clear();
         let mut next_regular = 0usize;
         loop {
@@ -886,6 +944,24 @@ impl Allocator {
                 self.assign(vreg, preg, to);
                 return;
             }
+        }
+        let mut saved: Option<(u64, PReg)> = None;
+        for &preg in order {
+            if self.blocked.contains(preg) || self.fixed_conflict(preg) {
+                continue;
+            }
+            if let Some(cost) = self.save_cost(preg)
+                && saved.is_none_or(|(lowest, _)| cost < lowest)
+            {
+                saved = Some((cost, preg));
+            }
+        }
+        if let Some((cost, preg)) = saved
+            && cost < self.use_weight[vreg as usize]
+        {
+            self.record_saves(vreg, preg);
+            self.assign(vreg, preg, to);
+            return;
         }
         let own_weight = self.weight[vreg as usize];
         match self.cheapest_eviction(class, order, from) {
@@ -1022,6 +1098,45 @@ impl Allocator {
             cursor: 0,
         });
         self.place_tiny(out, operand, preg, slot, class);
+    }
+
+    fn save_around_clobbers<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let mut slots: Vec<(u32, u32)> = Vec::new();
+        for index in 0..self.call_saves.len() {
+            let (vreg, inst) = self.call_saves[index];
+            let Home::Reg(preg) = self.homes[vreg as usize] else {
+                continue;
+            };
+            let slot = match slots.iter().find(|(owner, _)| *owner == vreg) {
+                Some(&(_, slot)) => slot,
+                None => {
+                    let slot = out.spill_slots;
+                    out.spill_slots += 1;
+                    self.slot_ends.push((func.vreg_classes[vreg as usize], POSITION_NONE));
+                    slots.push((vreg, slot));
+                    slot
+                }
+            };
+            let class = func.vreg_classes[vreg as usize];
+            out.edits.push(Edit {
+                inst,
+                after: false,
+                stage: EDIT_STAGE_CALL_SAVE,
+                class,
+                from: Location::Reg(preg),
+                to: Location::Slot(slot),
+            });
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorSkipsClobberRestore) {
+                out.edits.push(Edit {
+                    inst,
+                    after: true,
+                    stage: EDIT_STAGE_CALL_SAVE,
+                    class,
+                    from: Location::Slot(slot),
+                    to: Location::Reg(preg),
+                });
+            }
+        }
     }
 
     fn finish_operands<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {

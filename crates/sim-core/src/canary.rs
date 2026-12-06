@@ -39,6 +39,7 @@ pub enum Canary {
     AllocatorIgnoresClobbers,
     AllocatorBackEdgeLiveness,
     AllocatorIgnoresInactive,
+    AllocatorSkipsClobberRestore,
     VerifyKeepsDurations,
     VerifyIgnoresStdout,
     X86MirrorKeepsDefs,
@@ -105,6 +106,7 @@ impl Canary {
         Canary::AllocatorIgnoresClobbers,
         Canary::AllocatorBackEdgeLiveness,
         Canary::AllocatorIgnoresInactive,
+        Canary::AllocatorSkipsClobberRestore,
         Canary::VerifyKeepsDurations,
         Canary::VerifyIgnoresStdout,
         Canary::X86MirrorKeepsDefs,
@@ -140,6 +142,7 @@ impl Canary {
             Canary::AllocatorIgnoresClobbers => "allocator-ignores-clobbers",
             Canary::AllocatorBackEdgeLiveness => "allocator-back-edge-liveness",
             Canary::AllocatorIgnoresInactive => "allocator-ignores-inactive",
+            Canary::AllocatorSkipsClobberRestore => "allocator-skips-clobber-restore",
             Canary::VerifyKeepsDurations => "verify-keeps-durations",
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
@@ -177,6 +180,7 @@ impl Canary {
             Canary::AllocatorIgnoresClobbers
             | Canary::AllocatorBackEdgeLiveness
             | Canary::AllocatorIgnoresInactive
+            | Canary::AllocatorSkipsClobberRestore
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough => Check::Native,
         }
