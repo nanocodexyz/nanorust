@@ -166,13 +166,23 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             })
             .collect()
     };
+    let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
+    let start = Instant::now();
     let mut exported = 0;
     for &def in &defs {
         if cx.item(def) {
             exported += 1;
         }
     }
+    let modules: Vec<DefId> = defs
+        .iter()
+        .copied()
+        .filter(|&def| matches!(tcx.def_kind(def), DefKind::Mod | DefKind::Enum | DefKind::Trait))
+        .collect();
+    cx.children(&modules);
+    let items_done = start.elapsed();
     cx.bodies(&defs);
+    let bodies_done = start.elapsed();
     let lang: Vec<(DefId, rustc_attr_ir::LangItem)> = if cnum == LOCAL_CRATE {
         tcx.lang_items()
             .iter()
@@ -190,6 +200,17 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
     }
     if cnum == LOCAL_CRATE {
         cx.monos();
+    }
+    if timing {
+        eprintln!(
+            "nanorust-export: timing {} items={:.1}ms bodies={:.1}ms monos={:.1}ms layouts={} monos={}",
+            tcx.crate_name(cnum),
+            items_done.as_secs_f64() * 1000.0,
+            (bodies_done - items_done).as_secs_f64() * 1000.0,
+            (start.elapsed() - bodies_done).as_secs_f64() * 1000.0,
+            cx.b.rows(S::LayTy),
+            cx.b.rows(S::MonoDef)
+        );
     }
     let krate = tcx.crate_name(cnum).to_string();
     let stable = tcx.stable_crate_id(cnum).as_u64();
@@ -855,6 +876,7 @@ impl<'tcx> Cx<'tcx> {
     }
 
     fn simple(&mut self, ty: Ty<'tcx>) -> u128 {
+        let tag = |code: u128, extra: u128| schema::SIMPLE_TAG | (code << 64) | extra;
         match *ty.kind() {
             ty::Adt(adt, _) => {
                 let def = self.def(adt.did());
@@ -864,12 +886,94 @@ impl<'tcx> Cx<'tcx> {
                 let def = self.def(def);
                 self.b.def_hash(def)
             }
-            ty::Ref(_, pointee, mutability) => self.simple(pointee) ^ (0x5245_4600 | mutability.is_mut() as u128),
-            _ => {
-                let kind = std::mem::discriminant(ty.kind());
-                let _ = kind;
-                0
+            ty::Bool => tag(1, 0),
+            ty::Char => tag(2, 0),
+            ty::Int(int) => tag(3, int as u128),
+            ty::Uint(uint) => tag(4, uint as u128),
+            ty::Float(float) => tag(5, float as u128),
+            ty::Str => tag(6, 0),
+            ty::Array(..) => tag(7, 0),
+            ty::Pat(..) => tag(8, 0),
+            ty::Slice(_) => tag(9, 0),
+            ty::RawPtr(_, mutability) => tag(10, mutability.is_mut() as u128),
+            ty::Ref(_, _, mutability) => tag(11, mutability.is_mut() as u128),
+            ty::FnDef(def, _)
+            | ty::Closure(def, _)
+            | ty::CoroutineClosure(def, _)
+            | ty::Coroutine(def, _)
+            | ty::CoroutineWitness(def, _) => {
+                let def = self.def(def);
+                self.b.def_hash(def)
             }
+            ty::FnPtr(sig_tys, _) => tag(12, sig_tys.skip_binder().inputs_and_output.len() as u128),
+            ty::UnsafeBinder(_) => tag(13, 0),
+            ty::Dynamic(preds, _) => match preds.principal_def_id() {
+                Some(principal) => {
+                    let def = self.def(principal);
+                    tag(14, self.b.def_hash(def) as u64 as u128)
+                }
+                None => tag(15, 0),
+            },
+            ty::Never => tag(16, 0),
+            ty::Tuple(tys) => tag(17, tys.len() as u128),
+            ty::Alias(..) | ty::Param(_) | ty::Bound(..) | ty::Placeholder(_) | ty::Infer(_) | ty::Error(_) => schema::SIMPLE_BLANKET,
+        }
+    }
+
+    fn children(&mut self, modules: &[DefId]) {
+        let tcx = self.tcx;
+        let mut rows: Vec<(u32, String, u32, u8, u8)> = Vec::new();
+        for &module in modules {
+            let module_id = self.def(module);
+            let children = match module.as_local() {
+                Some(local) => tcx.module_children_local(local),
+                None => tcx.module_children(module),
+            };
+            for child in children {
+                if module.krate != rustc_hir::def_id::LOCAL_CRATE && !child.vis.is_public() {
+                    continue;
+                }
+                let (res, prim, ns) = match child.res {
+                    rustc_hir::def::Res::Def(kind, def) => {
+                        let ns = match kind.ns() {
+                            Some(rustc_hir::def::Namespace::TypeNS) => schema::CHILD_NS_TYPE,
+                            Some(rustc_hir::def::Namespace::ValueNS) => schema::CHILD_NS_VALUE,
+                            Some(rustc_hir::def::Namespace::MacroNS) => schema::CHILD_NS_MACRO,
+                            None => 0,
+                        };
+                        (self.def(def), 0, ns)
+                    }
+                    rustc_hir::def::Res::PrimTy(prim) => {
+                        let code = match prim {
+                            rustc_hir::PrimTy::Bool => schema::PRIM_TY_BOOL,
+                            rustc_hir::PrimTy::Char => schema::PRIM_TY_CHAR,
+                            rustc_hir::PrimTy::Str => schema::PRIM_TY_STR,
+                            rustc_hir::PrimTy::Int(int) => schema::PRIM_TY_INT + int as u8,
+                            rustc_hir::PrimTy::Uint(uint) => schema::PRIM_TY_UINT + uint as u8,
+                            rustc_hir::PrimTy::Float(float) => schema::PRIM_TY_FLOAT + float as u8,
+                        };
+                        (NONE, code, schema::CHILD_NS_TYPE)
+                    }
+                    _ => continue,
+                };
+                let mut flags = ns;
+                if child.vis.is_public() {
+                    flags |= schema::CHILD_PUBLIC;
+                }
+                if !child.reexport_chain.is_empty() {
+                    flags |= schema::CHILD_REEXPORT;
+                }
+                rows.push((module_id, child.ident.name.to_string(), res, prim, flags));
+            }
+        }
+        rows.sort();
+        for (module_id, name, res, prim, flags) in rows {
+            let name = self.b.str(&name);
+            self.b.push(S::ChildModule, module_id as u128);
+            self.b.push(S::ChildName, name as u128);
+            self.b.push(S::ChildRes, res as u128);
+            self.b.push(S::ChildPrim, prim as u128);
+            self.b.push(S::ChildFlags, flags as u128);
         }
     }
 

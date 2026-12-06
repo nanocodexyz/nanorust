@@ -498,3 +498,19 @@ pub const GA_MEMORY: u8 = 3;
 pub const GA_TYPE_ID: u8 = 4;
 
 pub const ALLOC_MUTABLE: u8 = 1;
+
+pub const CHILD_PUBLIC: u8 = 1;
+pub const CHILD_NS_TYPE: u8 = 2;
+pub const CHILD_NS_VALUE: u8 = 4;
+pub const CHILD_NS_MACRO: u8 = 8;
+pub const CHILD_REEXPORT: u8 = 16;
+
+pub const PRIM_TY_BOOL: u8 = 1;
+pub const PRIM_TY_CHAR: u8 = 2;
+pub const PRIM_TY_STR: u8 = 3;
+pub const PRIM_TY_INT: u8 = 8;
+pub const PRIM_TY_UINT: u8 = 16;
+pub const PRIM_TY_FLOAT: u8 = 24;
+
+pub const SIMPLE_BLANKET: u128 = 0;
+pub const SIMPLE_TAG: u128 = 0xff << 120;

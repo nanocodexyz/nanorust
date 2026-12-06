@@ -256,7 +256,56 @@ impl<'a> Record<'a> {
     }
 
     pub fn find_def(&self, hash: u128) -> Option<u32> {
-        (0..self.defs() as u32).find(|&def| self.def_hash(def) == hash)
+        let (mut lo, mut hi) = (0usize, self.rows(S::DefByHash));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let def = self.u32(S::DefByHash, mid);
+            match self.def_hash(def).cmp(&hash) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(def),
+            }
+        }
+        None
+    }
+
+    fn lower_bound(&self, rows: usize, less: impl Fn(usize) -> bool) -> usize {
+        let (mut lo, mut hi) = (0usize, rows);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if less(mid) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub fn children(&self, module: u32) -> Range<usize> {
+        let rows = self.rows(S::ChildModule);
+        let lo = self.lower_bound(rows, |row| self.u32(S::ChildModule, row) < module);
+        let hi = self.lower_bound(rows, |row| self.u32(S::ChildModule, row) <= module);
+        lo..hi
+    }
+
+    pub fn child(&self, module: u32, name: &str, namespace: u8) -> Option<usize> {
+        let range = self.children(module);
+        let start = range.start + self.lower_bound(range.len(), |at| self.str(self.u32(S::ChildName, range.start + at)) < name);
+        (start..range.end)
+            .take_while(|&row| self.str(self.u32(S::ChildName, row)) == name)
+            .find(|&row| self.u8(S::ChildFlags, row) & namespace != 0)
+    }
+
+    pub fn trait_impls(&self, trait_hash: u128) -> Range<usize> {
+        let rows = self.rows(S::ImplOrder);
+        let key = |at: usize| {
+            let trait_def = self.u32(S::ImplTrait, self.u32(S::ImplOrder, at) as usize);
+            if trait_def == NONE { 0 } else { self.def_hash(trait_def) }
+        };
+        let lo = self.lower_bound(rows, |at| key(at) < trait_hash);
+        let hi = self.lower_bound(rows, |at| key(at) <= trait_hash);
+        lo..hi
     }
 
     pub fn ty_kind(&self, ty: u32) -> schema::Ty {

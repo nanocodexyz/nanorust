@@ -335,6 +335,24 @@ impl Builder {
 
     pub fn finish(mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
+        let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
+        by_hash.sort_by_key(|&def| self.def_hashes[def as usize]);
+        for def in by_hash {
+            self.push(S::DefByHash, def as u128);
+        }
+        let mut impls: Vec<u32> = (0..self.rows(S::ImplDef)).collect();
+        impls.sort_by_key(|&row| {
+            let trait_def = self.get(S::ImplTrait, row) as u32;
+            let trait_hash = if trait_def == NONE {
+                0
+            } else {
+                self.def_hashes[trait_def as usize]
+            };
+            (trait_hash, self.get(S::ImplSimple, row), row)
+        });
+        for row in impls {
+            self.push(S::ImplOrder, row as u128);
+        }
         for (start, target) in CSR.iter().chain(std::iter::once(&CAST_CSR)) {
             let rows = self.rows(*target);
             self.push(*start, rows as u128);

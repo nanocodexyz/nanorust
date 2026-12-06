@@ -341,6 +341,85 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
         let mut expected = String::new();
         printer.path(&mut expected, def_id);
         push(format!("def {def} path"), record.def_path_string(def), expected);
+        push(
+            format!("def {def} index"),
+            format!("{:?}", record.find_def(hash)),
+            format!("{:?}", Some(def)),
+        );
+        compared += 1;
+    }
+    let mut modules: Vec<u32> = (0..record.rows(S::ChildModule))
+        .map(|row| record.u32(S::ChildModule, row))
+        .collect();
+    modules.dedup();
+    for module in modules {
+        let hash = record.def_hash(module);
+        let path_hash = DefPathHash(rustc_data_structures::fingerprint::Fingerprint::new(
+            (hash >> 64) as u64,
+            hash as u64,
+        ));
+        let Some(def_id) = tcx.def_path_hash_to_def_id(path_hash) else {
+            continue;
+        };
+        let mut from_record: Vec<String> = Vec::new();
+        for row in record.children(module) {
+            let res = record.u32(S::ChildRes, row);
+            let target = if res == NONE {
+                format!("prim{}", record.u8(S::ChildPrim, row))
+            } else {
+                record.def_path_string(res)
+            };
+            let name = record.str(record.u32(S::ChildName, row));
+            from_record.push(format!("{name}={target}:{}", record.u8(S::ChildFlags, row) & schema::CHILD_PUBLIC));
+            let found = record.child(module, name, record.u8(S::ChildFlags, row) & 14).is_some();
+            if !found {
+                push(format!("child lookup {name}"), "missing".to_string(), "found".to_string());
+            }
+        }
+        let children = match def_id.as_local() {
+            Some(local) => tcx.module_children_local(local),
+            None => tcx.module_children(def_id),
+        };
+        let mut from_rustc: Vec<String> = Vec::new();
+        for child in children {
+            if !def_id.is_local() && !child.vis.is_public() {
+                continue;
+            }
+            let target = match child.res {
+                rustc_hir::def::Res::Def(_, def) => {
+                    let mut path = String::new();
+                    printer.path(&mut path, def);
+                    path
+                }
+                rustc_hir::def::Res::PrimTy(prim) => {
+                    let code = match prim {
+                        rustc_hir::PrimTy::Bool => schema::PRIM_TY_BOOL,
+                        rustc_hir::PrimTy::Char => schema::PRIM_TY_CHAR,
+                        rustc_hir::PrimTy::Str => schema::PRIM_TY_STR,
+                        rustc_hir::PrimTy::Int(int) => schema::PRIM_TY_INT + int as u8,
+                        rustc_hir::PrimTy::Uint(uint) => schema::PRIM_TY_UINT + uint as u8,
+                        rustc_hir::PrimTy::Float(float) => schema::PRIM_TY_FLOAT + float as u8,
+                    };
+                    format!("prim{code}")
+                }
+                _ => continue,
+            };
+            from_rustc.push(format!("{}={target}:{}", child.ident.name, child.vis.is_public() as u8));
+        }
+        from_record.sort();
+        from_rustc.sort();
+        push(
+            format!("children {}", record.def_path_string(module)),
+            from_record.join(" "),
+            from_rustc.join(" "),
+        );
+        compared += 1;
+    }
+    for row in 0..record.rows(S::ImplDef) {
+        let trait_def = record.u32(S::ImplTrait, row);
+        let hash = if trait_def == NONE { 0 } else { record.def_hash(trait_def) };
+        let found = record.trait_impls(hash).any(|at| record.u32(S::ImplOrder, at) as usize == row);
+        push(format!("impl index {row}"), found.to_string(), "true".to_string());
         compared += 1;
     }
     for (id, ty) in side.tys.iter().enumerate() {

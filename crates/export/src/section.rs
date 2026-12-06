@@ -144,15 +144,22 @@ pub enum S {
     ProvOffset,
     ProvRef,
     GaC,
+    DefByHash,
+    ChildModule,
+    ChildName,
+    ChildRes,
+    ChildPrim,
+    ChildFlags,
+    ImplOrder,
 }
 
-pub const SECTION_COUNT: usize = 143;
+pub const SECTION_COUNT: usize = 150;
 
 pub const WIDTH_BYTES: [u8; SECTION_COUNT] = [
     1, 4, 16, 4, 4, 1, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 16, 1, 4, 4, 4, 16, 16, 4, 1, 4, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4,
     4, 16, 4, 1, 4, 4, 4, 4, 16, 1, 4, 4, 4, 4, 1, 4, 4, 4, 4, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 4, 1, 4, 4, 1, 1, 16, 16, 4, 8, 1, 1, 4, 4,
     1, 4, 8, 4, 1, 4, 4, 4, 4, 4, 16, 4, 4, 4, 8, 4, 4, 4, 1, 4, 4, 4, 1, 1, 4, 1, 4, 4, 4, 8, 1, 4, 4, 4, 4, 4, 1, 4, 4, 1, 4, 1, 4, 4, 4,
-    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4,
+    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4, 4, 4, 4, 4, 1, 1, 4,
 ];
 
 pub const NAMES: [&str; SECTION_COUNT] = [
@@ -299,6 +306,13 @@ pub const NAMES: [&str; SECTION_COUNT] = [
     "ProvOffset",
     "ProvRef",
     "GaC",
+    "DefByHash",
+    "ChildModule",
+    "ChildName",
+    "ChildRes",
+    "ChildPrim",
+    "ChildFlags",
+    "ImplOrder",
 ];
 
 pub const ALL: [S; SECTION_COUNT] = [
@@ -445,4 +459,11 @@ pub const ALL: [S; SECTION_COUNT] = [
     S::ProvOffset,
     S::ProvRef,
     S::GaC,
+    S::DefByHash,
+    S::ChildModule,
+    S::ChildName,
+    S::ChildRes,
+    S::ChildPrim,
+    S::ChildFlags,
+    S::ImplOrder,
 ];
