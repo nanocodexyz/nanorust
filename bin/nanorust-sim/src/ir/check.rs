@@ -207,7 +207,11 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
     let mut skipped: Vec<String> = Vec::new();
     'targets: for target in native::targets() {
         let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
-        for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+        for opt in [
+            nanorust_backend::OptLevel::None,
+            nanorust_backend::OptLevel::Template,
+            nanorust_backend::OptLevel::Speed,
+        ] {
             let object = match native::compile_for(module, target, opt) {
                 Ok(object) => object,
                 Err(native::NativeError::Unsupported(what)) => {

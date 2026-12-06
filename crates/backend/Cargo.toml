@@ -13,3 +13,4 @@ nanorust-object = { path = "../object" }
 nanorust-opt = { path = "../opt" }
 nanorust-aarch64 = { path = "../aarch64" }
 nanorust-x86-64 = { path = "../x86_64" }
+nanorust-template = { path = "../template" }

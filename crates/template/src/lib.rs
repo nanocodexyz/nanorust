@@ -1,0 +1,841 @@
+mod stencil;
+
+pub use stencil::{Shape, Table};
+
+use nanorust_ir::{
+    AbiParam, AtomicOrdering, BinaryOp, Block, BlockCall, Body, Callee, CastOp, FloatCC, FuncId, Inst, InstData, IntCC, Linkage, Module,
+    OverflowOp, ParamKind, RmwOp, Signature, SymbolRef, Type, UnaryOp, Value, Visibility,
+};
+use nanorust_object::unwind::{Action, CallSite, Cfi};
+use nanorust_x86_64::compile::PERSONALITY;
+use nanorust_x86_64::{CodeReloc, CompiledCode, RelocTarget};
+use stencil::{HoleKind, Stencil};
+
+pub const FRAME_BYTES_MAX: u64 = 1 << 28;
+pub const TLS_GET_ADDR: &str = "__tls_get_addr";
+pub const RETURNS_MAX: usize = 2;
+pub const DWARF_RBP: u16 = 6;
+pub const REG_RAX: usize = 6;
+pub const REG_RDX: usize = 2;
+pub const STORE_RAX: usize = 6;
+pub const STORE_RDX: usize = 7;
+pub const JMP_BYTES: u32 = 5;
+pub const JCC_BYTES: u32 = 6;
+pub const COND_NE: u8 = 5;
+pub const COND_E: u8 = 4;
+pub const COND_RAW_E: u8 = 4;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unsupported {
+    pub what: &'static str,
+}
+
+type Result<T> = std::result::Result<T, Unsupported>;
+
+fn unsupported<T>(what: &'static str) -> Result<T> {
+    Err(Unsupported { what })
+}
+
+fn width_of(ty: Type) -> Option<usize> {
+    match ty {
+        Type::I8 => Some(0),
+        Type::I16 => Some(1),
+        Type::I32 | Type::F32 => Some(2),
+        Type::I64 | Type::Ptr | Type::F64 => Some(3),
+        _ => None,
+    }
+}
+
+fn int_width(ty: Type) -> Result<usize> {
+    if ty.is_float() {
+        return unsupported("float atomic or bit count");
+    }
+    width(ty)
+}
+
+fn precision(ty: Type) -> usize {
+    usize::from(ty == Type::F64)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Loc {
+    Int(usize),
+    Float(usize),
+    Stack(usize),
+}
+
+const INT_ARG_REGS: usize = 6;
+const FLOAT_ARG_REGS: usize = 8;
+
+fn classify(params: &[AbiParam], ints_max: usize, floats_max: usize, out: &mut Vec<Loc>) -> usize {
+    out.clear();
+    let (mut ints, mut floats, mut stack) = (0, 0, 0);
+    for param in params {
+        let loc = if param.ty.is_float() {
+            if floats < floats_max {
+                floats += 1;
+                Loc::Float(floats - 1)
+            } else {
+                stack += 1;
+                Loc::Stack(stack - 1)
+            }
+        } else if ints < ints_max {
+            ints += 1;
+            Loc::Int(ints - 1)
+        } else {
+            stack += 1;
+            Loc::Stack(stack - 1)
+        };
+        out.push(loc);
+    }
+    stack
+}
+
+fn width(ty: Type) -> Result<usize> {
+    width_of(ty).map_or_else(|| unsupported("a value wider than 64 bits"), Ok)
+}
+
+fn extend_kind(kind: ParamKind, ty: Type) -> Result<usize> {
+    let width = width(ty)?;
+    Ok(match (kind, width) {
+        (ParamKind::Sext, 0) => 4,
+        (ParamKind::Sext, 1) => 5,
+        _ => width,
+    })
+}
+
+fn signature_supported(sig: &Signature) -> Result<()> {
+    if sig.variadic.is_some() || sig.call_conv != nanorust_ir::CallConv::C {
+        return unsupported("variadic or non-C calling convention");
+    }
+    if sig.returns.len() > RETURNS_MAX {
+        return unsupported("more returns than registers");
+    }
+    for param in sig.params.iter().chain(&sig.returns) {
+        if matches!(param.kind, ParamKind::ByVal { .. } | ParamKind::Vector) {
+            return unsupported("byval or vector parameter");
+        }
+        width(param.ty)?;
+    }
+    Ok(())
+}
+
+fn cond_index(cond: IntCC) -> usize {
+    match cond {
+        IntCC::Eq => 0,
+        IntCC::Ne => 1,
+        IntCC::Slt => 2,
+        IntCC::Sle => 3,
+        IntCC::Sgt => 4,
+        IntCC::Sge => 5,
+        IntCC::Ult => 6,
+        IntCC::Ule => 7,
+        IntCC::Ugt => 8,
+        IntCC::Uge => 9,
+    }
+}
+
+struct Frame {
+    scratch: i64,
+    slots: Vec<(i32, u32)>,
+    bytes: u64,
+}
+
+fn layout(body: &Body) -> Result<Frame> {
+    let values = 8 * body.values.len() as u64;
+    let mut cursor = values;
+    let mut slots = Vec::with_capacity(body.slots.len());
+    for slot in &body.slots {
+        let align = u64::from(slot.align.max(1));
+        if align > 16 {
+            cursor += u64::from(slot.size) + align - 1;
+            slots.push(((align as i64 - 1 - cursor as i64) as i32, align as u32));
+        } else {
+            cursor = (cursor + u64::from(slot.size)).div_ceil(align) * align;
+            slots.push((-(cursor as i64) as i32, 0));
+        }
+        if cursor > FRAME_BYTES_MAX {
+            return unsupported("frame too large");
+        }
+    }
+    let params_max = body
+        .layout
+        .iter()
+        .map(|block| body.blocks[block.index()].params.len())
+        .max()
+        .unwrap_or(0) as u64;
+    let scratch = cursor;
+    cursor += 8 * params_max.max(1);
+    Ok(Frame {
+        scratch: scratch as i64,
+        slots,
+        bytes: cursor,
+    })
+}
+
+fn slot(value: Value) -> i32 {
+    -(8 * (value.index() as i64 + 1)) as i32
+}
+
+struct Emitter {
+    table: Table,
+    code: Vec<u8>,
+    relocs: Vec<CodeReloc>,
+    block_offsets: Vec<u32>,
+    fixups: Vec<(u32, Block)>,
+    calls: Vec<(u32, u32, u32)>,
+    pads: Vec<(u32, BlockCall)>,
+    pad_offsets: Vec<u32>,
+    locs: Vec<Loc>,
+    outgoing: usize,
+}
+
+impl Emitter {
+    fn new() -> Emitter {
+        Emitter {
+            table: Table::new(),
+            code: Vec::new(),
+            relocs: Vec::new(),
+            block_offsets: Vec::new(),
+            fixups: Vec::new(),
+            calls: Vec::new(),
+            pads: Vec::new(),
+            pad_offsets: Vec::new(),
+            locs: Vec::new(),
+            outgoing: 0,
+        }
+    }
+
+    fn put(&mut self, shape: Shape, a: usize, b: usize, disps: [i32; 4], imm: i64, reloc: Option<(RelocTarget, i64)>) {
+        let (target, extra) = match reloc {
+            Some((target, extra)) => (Some(target), extra),
+            None => (None, 0),
+        };
+        let stencil: Stencil = self.table.get(shape, a, b);
+        let base = self.code.len();
+        let start = stencil.start as usize;
+        self.code.extend_from_slice(&self.table.bytes[start..start + stencil.len as usize]);
+        let holes = stencil.holes_start as usize..stencil.holes_start as usize + stencil.holes_len as usize;
+        for hole in &self.table.holes[holes] {
+            let at = base + hole.at as usize;
+            match hole.kind {
+                HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
+                HoleKind::Imm32 => self.code[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
+                HoleKind::Imm64 => self.code[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
+                HoleKind::Reloc(kind, addend, symbol) => self.relocs.push(CodeReloc {
+                    offset: at as u32,
+                    kind,
+                    target: if symbol == 0 {
+                        target.expect("relocated stencil has a target")
+                    } else {
+                        RelocTarget::Extern(TLS_GET_ADDR)
+                    },
+                    addend: addend + if symbol == 0 { extra } else { 0 },
+                }),
+            }
+        }
+    }
+
+    fn jump(&mut self, cond: Option<u8>) -> u32 {
+        match cond {
+            None => self.code.push(0xe9),
+            Some(cond) => self.code.extend_from_slice(&[0x0f, 0x80 + cond]),
+        }
+        let at = self.code.len() as u32;
+        self.code.extend_from_slice(&[0; 4]);
+        at
+    }
+
+    fn patch(&mut self, at: u32, target: u32) {
+        let rel = target as i64 - (at as i64 + 4);
+        self.code[at as usize..at as usize + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+
+    fn copy(&mut self, from: i32, to: i32) {
+        if from != to {
+            self.put(Shape::Copy, 0, 0, [from, 0, to, 0], 0, None);
+        }
+    }
+}
+
+struct Function<'a> {
+    module: &'a Module,
+    body: &'a Body,
+    signature: &'a Signature,
+    frame: Frame,
+    sret: Option<Value>,
+    next: Option<Block>,
+}
+
+impl Function<'_> {
+    fn v(&self, value: Value) -> i32 {
+        slot(self.body.resolve(value))
+    }
+
+    fn ty(&self, value: Value) -> Type {
+        self.body.value_type(value)
+    }
+
+    fn edge(&self, e: &mut Emitter, call: BlockCall, skip: usize, fall: bool) {
+        let data = self.body.block_call(call);
+        let params = &self.body.blocks[data.block.index()].params[skip..];
+        let args = self.body.list(data.args);
+        let cyclic = args.iter().any(|arg| params.contains(&self.body.resolve(*arg)));
+        if cyclic {
+            for (index, arg) in args.iter().enumerate() {
+                e.copy(self.v(*arg), -(self.frame.scratch + 8 * (index as i64 + 1)) as i32);
+            }
+            for (index, param) in params.iter().enumerate() {
+                e.copy(-(self.frame.scratch + 8 * (index as i64 + 1)) as i32, slot(*param));
+            }
+        } else {
+            for (param, arg) in params.iter().zip(args) {
+                e.copy(self.v(*arg), slot(*param));
+            }
+        }
+        if !fall || Some(data.block) != self.next {
+            let at = e.jump(None);
+            e.fixups.push((at, data.block));
+        }
+    }
+
+    fn has_args(&self, call: BlockCall) -> bool {
+        !self.body.block_call_args(call).is_empty()
+    }
+
+    fn branch(&self, e: &mut Emitter, cond: u8, call: BlockCall) -> Option<(u32, BlockCall)> {
+        let at = e.jump(Some(cond));
+        if self.has_args(call) {
+            Some((at, call))
+        } else {
+            e.fixups.push((at, self.body.block_call(call).block));
+            None
+        }
+    }
+
+    fn symbol_local(&self, target: SymbolRef) -> bool {
+        let (linkage, visibility, defined) = match target {
+            SymbolRef::Func(func) => {
+                let function = self.module.func(func);
+                (function.linkage, function.visibility, function.body.is_some())
+            }
+            SymbolRef::Data(data) => {
+                let object = self.module.data(data);
+                (object.linkage, object.visibility, object.init.is_some())
+            }
+        };
+        defined && (linkage == Linkage::Local || visibility == Visibility::Hidden)
+    }
+
+    fn address(&self, e: &mut Emitter, target: SymbolRef, offset: i32, result: i32) {
+        if self.symbol_local(target) {
+            e.put(
+                Shape::SymbolLocal,
+                0,
+                0,
+                [0, 0, result, 0],
+                0,
+                Some((RelocTarget::Symbol(target), i64::from(offset))),
+            );
+        } else {
+            e.put(
+                Shape::SymbolGot,
+                0,
+                0,
+                [0, 0, result, 0],
+                i64::from(offset),
+                Some((RelocTarget::Symbol(target), 0)),
+            );
+        }
+    }
+
+    fn call(&self, e: &mut Emitter, inst: Inst, callee: Callee, args: &[Value], pad: u32) -> Result<()> {
+        let sig = match callee {
+            Callee::Direct(func) => &self.module.func(func).sig,
+            Callee::Indirect(sig) => self.module.sig(sig),
+        };
+        signature_supported(sig)?;
+        let skip = usize::from(matches!(callee, Callee::Indirect(_)));
+        let mut locs = std::mem::take(&mut e.locs);
+        let stack = classify(&sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
+        e.outgoing = e.outgoing.max(stack);
+        for pass in 0..2 {
+            for ((arg, param), loc) in args[skip..].iter().zip(&sig.params).zip(&locs) {
+                let kind = extend_kind(param.kind, self.ty(*arg))?;
+                let from = self.v(*arg);
+                match (*loc, pass) {
+                    (Loc::Stack(k), 0) => {
+                        e.put(Shape::ArgLoad, REG_RAX, kind, [from, 0, 0, 0], 0, None);
+                        e.put(Shape::RspStore, 0, 0, [0, 0, 8 * k as i32, 0], 0, None);
+                    }
+                    (Loc::Int(r), 1) => e.put(Shape::ArgLoad, r, kind, [from, 0, 0, 0], 0, None),
+                    (Loc::Float(x), 1) => e.put(Shape::FloatLoad, x, 0, [from, 0, 0, 0], 0, None),
+                    _ => {}
+                }
+            }
+        }
+        let start = e.code.len() as u32;
+        match callee {
+            Callee::Direct(func) => e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Symbol(SymbolRef::Func(func)), 0))),
+            Callee::Indirect(_) => e.put(Shape::CallIndirect, 0, 0, [self.v(args[0]), 0, 0, 0], 0, None),
+        }
+        e.calls.push((start, e.code.len() as u32, pad));
+        classify(&sig.returns, RETURNS_MAX, RETURNS_MAX, &mut locs);
+        for (result, loc) in self.body.inst_results(inst).iter().zip(&locs) {
+            match *loc {
+                Loc::Int(r) => e.put(
+                    Shape::RegStore,
+                    if r == 0 { STORE_RAX } else { STORE_RDX },
+                    0,
+                    [0, 0, slot(*result), 0],
+                    0,
+                    None,
+                ),
+                Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, slot(*result), 0], 0, None),
+                Loc::Stack(_) => unreachable!("two returns fit registers"),
+            }
+        }
+        e.locs = locs;
+        Ok(())
+    }
+
+    fn libcall(&self, e: &mut Emitter, name: &'static str, args: [Value; 3], set: bool) {
+        for (index, arg) in args.iter().enumerate() {
+            let kind = if set && index == 1 { 0 } else { 3 };
+            e.put(Shape::ArgLoad, index, kind, [self.v(*arg), 0, 0, 0], 0, None);
+        }
+        let start = e.code.len() as u32;
+        e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Extern(name), 0)));
+        e.calls.push((start, e.code.len() as u32, u32::MAX));
+    }
+
+    fn inst(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
+        let data = self.body.insts[inst.index()];
+        let results = self.body.inst_results(inst);
+        let result = results.first().map_or(0, |value| slot(*value));
+        match data {
+            InstData::Iconst { ty, imm } => {
+                let w = width(ty)?;
+                let bits = 8 << w;
+                let signed = if bits == 64 {
+                    imm as u64 as i64
+                } else {
+                    ((imm as u64) << (64 - bits)) as i64 >> (64 - bits)
+                };
+                if i32::try_from(signed).is_ok() {
+                    let planted = i64::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateConstOffByOne));
+                    e.put(Shape::Const32, 0, 0, [0, 0, result, 0], signed ^ planted, None);
+                } else {
+                    e.put(Shape::Const64, 0, 0, [0, 0, result, 0], signed, None);
+                }
+            }
+            InstData::Binary { op, args } if op.is_float() => {
+                let p = precision(self.ty(args[0]));
+                let index = match op {
+                    BinaryOp::Fadd => 0,
+                    BinaryOp::Fsub => 1,
+                    BinaryOp::Fmul => 2,
+                    BinaryOp::Fdiv => 3,
+                    _ => return unsupported("float min, max, copysign or remainder"),
+                };
+                e.put(Shape::Fbin, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
+            }
+            InstData::Fcmp { cond, args } => {
+                let p = precision(self.ty(args[0]));
+                let index = FloatCC::ALL
+                    .iter()
+                    .position(|candidate| *candidate == cond)
+                    .expect("float condition");
+                e.put(Shape::Fcmp, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
+            }
+            InstData::Fconst { ty, bits } => {
+                let signed = if ty == Type::F32 { bits as u32 as i32 as i64 } else { bits as i64 };
+                if i32::try_from(signed).is_ok() {
+                    e.put(Shape::Const32, 0, 0, [0, 0, result, 0], signed, None);
+                } else {
+                    e.put(Shape::Const64, 0, 0, [0, 0, result, 0], signed, None);
+                }
+            }
+            InstData::Binary { op, args } => {
+                let w = width(self.ty(args[0]))?;
+                let (a, b) = (self.v(args[0]), self.v(args[1]));
+                let disps = [a, b, result, 0];
+                let bin = |index: usize| (Shape::Bin, index, usize::from(w == 3));
+                let (shape, x, y) = match op {
+                    BinaryOp::Iadd => bin(0),
+                    BinaryOp::Isub => bin(1),
+                    BinaryOp::Band => bin(2),
+                    BinaryOp::Bor => bin(3),
+                    BinaryOp::Bxor => bin(4),
+                    BinaryOp::Imul => bin(5),
+                    BinaryOp::Ishl => (Shape::Shift, 0, w),
+                    BinaryOp::Ushr => (Shape::Shift, 1, w),
+                    BinaryOp::Sshr => (Shape::Shift, 2, w),
+                    BinaryOp::Rotl => (Shape::Shift, 3, w),
+                    BinaryOp::Rotr => (Shape::Shift, 4, w),
+                    BinaryOp::Udiv => (Shape::Div, 0, w),
+                    BinaryOp::Sdiv => (Shape::Div, 1, w),
+                    BinaryOp::Urem => (Shape::Div, 2, w),
+                    BinaryOp::Srem => (Shape::Div, 3, w),
+                    BinaryOp::Umulhi if w > 0 => (Shape::MulHi, 0, w),
+                    BinaryOp::Smulhi if w > 0 => (Shape::MulHi, 1, w),
+                    _ => return unsupported(data.opcode_name()),
+                };
+                e.put(shape, x, y, disps, 0, None);
+            }
+            InstData::Overflow { op, args } => {
+                let w = width(self.ty(args[0]))?;
+                let index = match op {
+                    OverflowOp::Uadd => 0,
+                    OverflowOp::Sadd => 1,
+                    OverflowOp::Usub => 2,
+                    OverflowOp::Ssub => 3,
+                    OverflowOp::Umul => 4,
+                    OverflowOp::Smul => 5,
+                };
+                e.put(
+                    Shape::Overflow,
+                    index,
+                    w,
+                    [self.v(args[0]), self.v(args[1]), result, slot(results[1])],
+                    0,
+                    None,
+                );
+            }
+            InstData::Icmp { cond, args } => {
+                let w = width(self.ty(args[0]))?;
+                e.put(
+                    Shape::Icmp,
+                    cond_index(cond),
+                    w,
+                    [self.v(args[0]), self.v(args[1]), result, 0],
+                    0,
+                    None,
+                );
+            }
+            InstData::Select { args } => {
+                let w = width(self.ty(args[0]))?;
+                width(self.ty(args[1]))?;
+                e.put(
+                    Shape::Select,
+                    0,
+                    w,
+                    [self.v(args[1]), self.v(args[2]), result, self.v(args[0])],
+                    0,
+                    None,
+                );
+            }
+            InstData::Unary { op, arg } => {
+                let w = width(self.ty(arg))?;
+                let a = self.v(arg);
+                match op {
+                    UnaryOp::Ineg => e.put(Shape::Unary, 0, 3, [a, 0, result, 0], 0, None),
+                    UnaryOp::Bnot => e.put(Shape::Unary, 1, 3, [a, 0, result, 0], 0, None),
+                    UnaryOp::Bswap if w == 0 => e.copy(a, result),
+                    UnaryOp::Clz => e.put(Shape::Clz, 0, int_width(self.ty(arg))?, [a, 0, result, 0], 0, None),
+                    UnaryOp::Ctz => e.put(Shape::Ctz, 0, int_width(self.ty(arg))?, [a, 0, result, 0], 0, None),
+                    UnaryOp::Bswap => e.put(Shape::Unary, 2, w, [a, 0, result, 0], 0, None),
+                    UnaryOp::Fneg => e.put(Shape::Fsign, 0, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
+                    UnaryOp::Fabs => e.put(Shape::Fsign, 1, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
+                    UnaryOp::Sqrt => e.put(Shape::Fcvt, 1, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
+                    _ => return unsupported(data.opcode_name()),
+                }
+            }
+            InstData::Cast { op, to, arg } => {
+                width(to)?;
+                let w = width(self.ty(arg))?;
+                let a = self.v(arg);
+                match op {
+                    CastOp::Zext => e.put(Shape::Zext, 0, w, [a, 0, result, 0], 0, None),
+                    CastOp::Sext => e.put(Shape::Sext, 0, w, [a, 0, result, 0], 0, None),
+                    CastOp::Trunc | CastOp::Bitcast => e.copy(a, result),
+                    CastOp::Fpromote => e.put(Shape::Fcvt, 0, 0, [a, 0, result, 0], 0, None),
+                    CastOp::Fdemote => e.put(Shape::Fcvt, 0, 1, [a, 0, result, 0], 0, None),
+                    CastOp::StoF => e.put(Shape::IntToFloat, 4 + w, precision(to), [a, 0, result, 0], 0, None),
+                    CastOp::UtoF if w < 3 => e.put(Shape::IntToFloat, w, precision(to), [a, 0, result, 0], 0, None),
+                    _ => return unsupported("saturating or unsigned 64-bit float conversion"),
+                }
+            }
+            InstData::Load { ty, offset, addr, .. } => {
+                let w = width(ty)?;
+                e.put(Shape::Load, 0, w, [self.v(addr), 0, result, offset], 0, None);
+            }
+            InstData::Store { offset, args, .. } => {
+                let w = width(self.ty(args[0]))?;
+                e.put(Shape::Store, 0, w, [self.v(args[1]), self.v(args[0]), 0, offset], 0, None);
+            }
+            InstData::StackAddr { slot: stack, offset } => {
+                let (disp, over) = self.frame.slots[stack.index()];
+                if over == 0 {
+                    e.put(Shape::StackAddr, 0, 0, [disp + offset, 0, result, 0], 0, None);
+                } else {
+                    e.put(Shape::StackAddrAligned, 0, 0, [disp, offset, result, 0], -i64::from(over), None);
+                }
+            }
+            InstData::DataAddr { data, offset } => self.address(e, SymbolRef::Data(data), offset, result),
+            InstData::FuncAddr { func } => self.address(e, SymbolRef::Func(func), 0, result),
+            InstData::Memcpy { args } => self.libcall(e, "memcpy", args, false),
+            InstData::Memmove { args } => self.libcall(e, "memmove", args, false),
+            InstData::Memset { args } => self.libcall(e, "memset", args, true),
+            InstData::Call { callee, args } => {
+                let args = self.body.list(args).to_vec();
+                self.call(e, inst, callee, &args, u32::MAX)?;
+            }
+            InstData::Invoke {
+                callee,
+                args,
+                normal,
+                cleanup,
+            } => {
+                let args = self.body.list(args).to_vec();
+                let pad = e.pads.len() as u32;
+                e.pads.push((0, cleanup));
+                self.call(e, inst, callee, &args, pad)?;
+                self.edge(e, normal, 0, true);
+            }
+            InstData::Jump { dest } => self.edge(e, dest, 0, true),
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => {
+                let w = width(self.ty(cond))?;
+                e.put(Shape::Test, 0, w, [self.v(cond), 0, 0, 0], 0, None);
+                let pending = self.branch(e, COND_NE, then_dest);
+                self.edge(e, else_dest, 0, pending.is_none());
+                if let Some((at, call)) = pending {
+                    let here = e.code.len() as u32;
+                    e.patch(at, here);
+                    self.edge(e, call, 0, true);
+                }
+            }
+            InstData::Switch { arg, table } => {
+                let w = width(self.ty(arg))?;
+                e.put(Shape::LoadRax, 0, w, [self.v(arg), 0, 0, 0], 0, None);
+                let data = &self.body.jump_tables[table.index()];
+                let mut pending: Vec<(u32, BlockCall)> = Vec::new();
+                for (key, call) in &data.cases {
+                    let key = *key as u64 as i64;
+                    if i32::try_from(key).is_ok() {
+                        e.put(Shape::CmpImm, 0, 0, [0; 4], key, None);
+                    } else {
+                        e.put(Shape::CmpImm64, 0, 0, [0; 4], key, None);
+                    }
+                    if let Some(entry) = self.branch(e, COND_RAW_E, *call) {
+                        pending.push(entry);
+                    }
+                }
+                self.edge(e, data.default, 0, pending.is_empty());
+                let last = pending.len();
+                for (index, (at, call)) in pending.into_iter().enumerate() {
+                    let here = e.code.len() as u32;
+                    e.patch(at, here);
+                    self.edge(e, call, 0, index + 1 == last);
+                }
+            }
+            InstData::Return { args } => {
+                let sig = self.signature;
+                let mut locs = std::mem::take(&mut e.locs);
+                classify(&sig.returns, RETURNS_MAX, RETURNS_MAX, &mut locs);
+                for ((value, ret), loc) in self.body.list(args).iter().zip(&sig.returns).zip(&locs) {
+                    let kind = extend_kind(ret.kind, self.ty(*value))?;
+                    match *loc {
+                        Loc::Int(r) => e.put(
+                            Shape::ArgLoad,
+                            if r == 0 { REG_RAX } else { REG_RDX },
+                            kind,
+                            [self.v(*value), 0, 0, 0],
+                            0,
+                            None,
+                        ),
+                        Loc::Float(x) => e.put(Shape::FloatLoad, x, 0, [self.v(*value), 0, 0, 0], 0, None),
+                        Loc::Stack(_) => unreachable!("two returns fit registers"),
+                    }
+                }
+                e.locs = locs;
+                if let Some(sret) = self.sret {
+                    e.put(Shape::ArgLoad, REG_RAX, 3, [slot(sret), 0, 0, 0], 0, None);
+                }
+                e.put(Shape::Epilogue, 0, 0, [0; 4], 0, None);
+            }
+            InstData::Trap | InstData::Unreachable => e.put(Shape::Trap, 0, 0, [0; 4], 0, None),
+            InstData::AtomicLoad { ty, addr, .. } => {
+                let w = int_width(ty)?;
+                e.put(Shape::Load, 0, w, [self.v(addr), 0, result, 0], 0, None);
+            }
+            InstData::AtomicStore { args, .. } => {
+                let w = int_width(self.ty(args[0]))?;
+                e.put(Shape::AtomicStore, 0, w, [self.v(args[1]), self.v(args[0]), 0, 0], 0, None);
+            }
+            InstData::AtomicRmw { ty, op, args, .. } => {
+                let w = int_width(ty)?;
+                let disps = [self.v(args[0]), self.v(args[1]), result, 0];
+                match op {
+                    RmwOp::Xchg => e.put(Shape::AtomicXchg, 0, w, disps, 0, None),
+                    RmwOp::Add => e.put(Shape::AtomicAdd, 0, w, disps, 0, None),
+                    RmwOp::Sub => e.put(Shape::AtomicAdd, 1, w, disps, 0, None),
+                    RmwOp::And => e.put(Shape::AtomicLoop, 0, w, disps, 0, None),
+                    RmwOp::Or => e.put(Shape::AtomicLoop, 1, w, disps, 0, None),
+                    RmwOp::Xor => e.put(Shape::AtomicLoop, 2, w, disps, 0, None),
+                    RmwOp::Nand => e.put(Shape::AtomicLoop, 3, w, disps, 0, None),
+                    RmwOp::Smax => e.put(Shape::AtomicLoop, 5, w, disps, 0, None),
+                    RmwOp::Smin => e.put(Shape::AtomicLoop, 6, w, disps, 0, None),
+                    RmwOp::Umax => e.put(Shape::AtomicLoop, 7, w, disps, 0, None),
+                    RmwOp::Umin => e.put(Shape::AtomicLoop, 8, w, disps, 0, None),
+                }
+            }
+            InstData::AtomicCas { ty, args, .. } => {
+                let w = int_width(ty)?;
+                e.put(
+                    Shape::AtomicCas,
+                    0,
+                    w,
+                    [self.v(args[0]), self.v(args[1]), result, self.v(args[2])],
+                    i64::from(slot(results[1])),
+                    None,
+                );
+            }
+            InstData::Fence { order } => {
+                if order == AtomicOrdering::SeqCst {
+                    e.put(Shape::Fence, 0, 0, [0; 4], 0, None);
+                }
+            }
+            InstData::TlsAddr { data } => {
+                let start = e.code.len() as u32;
+                e.put(
+                    Shape::Tls,
+                    0,
+                    0,
+                    [0, 0, result, 0],
+                    0,
+                    Some((RelocTarget::Symbol(SymbolRef::Data(data)), 0)),
+                );
+                e.calls.push((start, e.code.len() as u32, u32::MAX));
+            }
+            other => return unsupported(other.opcode_name()),
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static EMITTER: std::cell::RefCell<Emitter> = std::cell::RefCell::new(Emitter::new());
+}
+
+pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
+    EMITTER.with(|emitter| compile_with(&mut emitter.borrow_mut(), module, func))
+}
+
+fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<CompiledCode> {
+    let function = module.func(func);
+    let Some(body) = &function.body else {
+        return unsupported("function without a body");
+    };
+    signature_supported(&function.sig)?;
+    if body.values.iter().any(|value| width_of(value.ty).is_none()) {
+        return unsupported("a value wider than 64 bits");
+    }
+    let frame = layout(body)?;
+    let entry = body.entry();
+    let params = &body.blocks[entry.index()].params;
+    let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
+        .then(|| params[0]);
+    let mut f = Function {
+        module,
+        body,
+        signature: &function.sig,
+        frame,
+        sret,
+        next: None,
+    };
+    e.code.clear();
+    e.relocs.clear();
+    e.fixups.clear();
+    e.calls.clear();
+    e.pads.clear();
+    e.pad_offsets.clear();
+    e.block_offsets.clear();
+    e.block_offsets.resize(body.blocks.len(), u32::MAX);
+    e.outgoing = 0;
+    e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
+    let frame_hole = e.code.len() - 4;
+    let mut locs = std::mem::take(&mut e.locs);
+    classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
+    for (param, loc) in params.iter().zip(&locs) {
+        match *loc {
+            Loc::Int(r) => e.put(Shape::RegStore, r, 0, [0, 0, slot(*param), 0], 0, None),
+            Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, slot(*param), 0], 0, None),
+            Loc::Stack(k) => e.copy(16 + 8 * k as i32, slot(*param)),
+        }
+    }
+    e.locs = locs;
+    for (position, block) in body.layout.iter().enumerate() {
+        e.block_offsets[block.index()] = e.code.len() as u32;
+        f.next = body.layout.get(position + 1).copied();
+        for inst in &body.blocks[block.index()].insts {
+            f.inst(e, *inst)?;
+        }
+    }
+    f.next = None;
+    for index in 0..e.pads.len() {
+        let call = e.pads[index].1;
+        let offset = e.code.len() as u32;
+        e.pads[index].0 = offset;
+        let target = body.block_call(call).block;
+        let exception = body.blocks[target.index()].params[0];
+        e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, slot(exception), 0], 0, None);
+        f.edge(e, call, 1, false);
+    }
+    let bytes = (f.frame.bytes + 8 * e.outgoing as u64).div_ceil(16) * 16;
+    if bytes > FRAME_BYTES_MAX {
+        return unsupported("frame too large");
+    }
+    e.code[frame_hole..frame_hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    for index in 0..e.fixups.len() {
+        let (at, block) = e.fixups[index];
+        let target = e.block_offsets[block.index()];
+        assert!(target != u32::MAX, "branch to a block outside the layout");
+        e.patch(at, target);
+    }
+    let cfi = vec![
+        (1, Cfi::DefCfaOffset(16)),
+        (
+            1,
+            Cfi::Offset {
+                register: DWARF_RBP,
+                cfa_offset: -16,
+            },
+        ),
+        (4, Cfi::DefCfaRegister(DWARF_RBP)),
+    ];
+    let landing = !e.pads.is_empty();
+    let call_sites = if landing {
+        e.calls
+            .iter()
+            .map(|&(start, end, pad)| {
+                let (landing_pad, action) = if pad == u32::MAX {
+                    (None, Action::Cleanup)
+                } else {
+                    let (offset, call) = e.pads[pad as usize];
+                    let catch = body.blocks[body.block_call(call).block.index()].catch;
+                    (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
+                };
+                CallSite {
+                    start,
+                    length: end - start,
+                    landing_pad,
+                    action,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(CompiledCode {
+        code: e.code.clone(),
+        relocs: e.relocs.clone(),
+        cfi,
+        call_sites,
+        personality: landing.then_some(RelocTarget::Extern(PERSONALITY)),
+    })
+}

@@ -12,6 +12,7 @@ pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
     None,
+    Template,
     Speed,
 }
 
@@ -85,14 +86,22 @@ struct X86Generator {
 }
 
 impl CodeGenerator for X86Generator {
-    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
-        let compiled = self
-            .compiler
-            .compile_function(module, func)
-            .map_err(|error| BackendError::Unsupported {
-                symbol: module.func(func).name.clone(),
-                what: error.what,
-            })?;
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        let templated = if opt == OptLevel::Template {
+            nanorust_template::compile_function(module, func).ok()
+        } else {
+            None
+        };
+        let compiled = match templated {
+            Some(compiled) => compiled,
+            None => self
+                .compiler
+                .compile_function(module, func)
+                .map_err(|error| BackendError::Unsupported {
+                    symbol: module.func(func).name.clone(),
+                    what: error.what,
+                })?,
+        };
         let relocs = compiled
             .relocs
             .iter()
