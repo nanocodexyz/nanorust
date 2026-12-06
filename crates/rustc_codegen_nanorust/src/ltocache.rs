@@ -2,10 +2,7 @@ use crate::driver::{NanoModule, component, lto_threads, merge_for_lto, since_sta
 use nanorust_backend::Precompiled;
 use nanorust_fncache::RecordStore;
 use nanorust_fncache::{KeyContext, digest};
-use nanorust_lto::{
-    LtoError, LtoInput, Pack, ReferenceInput, build_pack, decode_image, encode_image, generate, prepare, reference_link_and_generate,
-    summarize, write,
-};
+use nanorust_lto::{LtoError, LtoInput, Pack, build_pack, decode_image, encode_image, generate, prepare, summarize, write};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -100,7 +97,6 @@ pub fn fat_lto(
     timing(&format!("optimize own modules ({} functions)", own.funcs.len()), start);
     component("optimize", start, 0);
     let exported: BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
-    let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
     let identities = crate::fncache::identities();
     let image_path = crate::fncache::root()
         .zip(identity(each_linked_rlib_for_lto, &context))
@@ -131,30 +127,9 @@ pub fn fat_lto(
                     threads,
                     identities,
                     pack: pack.as_ref(),
+                    upstream: None,
                 };
-                let incremental = (|| {
-                    let mut prepared = prepare(&input)?;
-                    timing("incremental LTO: link and prune", start);
-                    component(
-                        "lto-link",
-                        start,
-                        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
-                    );
-                    let generate_start = Instant::now();
-                    let mut generated = generate(&mut prepared, &input)?;
-                    let image_keys = generated.take_image_keys();
-                    timing("incremental LTO: function records", generate_start);
-                    component(
-                        "codegen",
-                        generate_start,
-                        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
-                    );
-                    let write_start = Instant::now();
-                    let object = write(&prepared, generated, &input)?;
-                    timing("incremental LTO: write object", write_start);
-                    component("object", write_start, object.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
-                    Ok::<_, LtoError>((object, prepared.stats, image_keys))
-                })();
+                let incremental = incremental_phases(&input, start);
                 match incremental {
                     Ok((object, stats, image_keys)) => {
                         if pack.is_none() || stats.pack_misses > 0 {
@@ -208,28 +183,28 @@ pub fn fat_lto(
         nanorust_ir::link_modules_owned(units).map_err(|error| format!("nanorust: linking upstream modules for -C lto: {error}"))?;
     timing(&format!("link {} upstream functions", upstream_module.funcs.len()), start);
     component("lto-link", start, 0);
+    let start = Instant::now();
+    let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept, threads);
+    timing("summarize upstream for the LTO image", start);
     if let Some(path) = &image_path {
-        let start = Instant::now();
-        let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept, threads);
-        timing("summarize upstream for the LTO image", start);
-        let bytes = encode_image(&image, nanorust_lto::CHUNK_ITEMS, threads);
-        drop(image);
-        write_image(path, &bytes);
+        write_image(path, &encode_image(&image, nanorust_lto::CHUNK_ITEMS, threads));
         timing("write LTO image", start);
     }
     let start = Instant::now();
-    let (object, stats) = reference_link_and_generate(ReferenceInput {
-        upstream: upstream_module,
-        upstream_precompiled: &upstream_precompiled,
-        own,
+    let input = LtoInput {
+        image: &image,
+        own: &own,
         own_precompiled: &own_precompiled,
-        keep: &keep,
+        exported: &exported,
+        always_kept: &crate::lto::always_kept,
         context: &context,
         store: &store,
         threads,
         identities,
-    })
-    .map_err(|error| match error {
+        pack: None,
+        upstream: Some(&upstream_module),
+    };
+    let (object, stats, image_keys) = incremental_phases(&input, start).map_err(|error| match error {
         LtoError::Backend(nanorust_backend::BackendError::Unsupported { symbol, what }) => {
             format!("{} {what} (in {symbol})", crate::UNSUPPORTED_PREFIX)
         }
@@ -237,5 +212,37 @@ pub fn fat_lto(
     })?;
     timing(&format!("full LTO: {stats:?}"), start);
     component("lto-full", start, 0);
+    if let Some(path) = &image_path {
+        let start = Instant::now();
+        write_pack(&path.with_extension("pack"), None, &store, image_keys);
+        timing("write LTO record pack", start);
+    }
     Ok(Output::Object(object))
+}
+
+fn incremental_phases(
+    input: &LtoInput<'_>,
+    start: Instant,
+) -> Result<(Vec<u8>, nanorust_lto::FastStats, Vec<nanorust_fncache::Key>), LtoError> {
+    let mut prepared = prepare(input)?;
+    timing("incremental LTO: link and prune", start);
+    component(
+        "lto-link",
+        start,
+        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
+    );
+    let generate_start = Instant::now();
+    let mut generated = generate(&mut prepared, input)?;
+    let image_keys = generated.take_image_keys();
+    timing("incremental LTO: function records", generate_start);
+    component(
+        "codegen",
+        generate_start,
+        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
+    );
+    let write_start = Instant::now();
+    let object = write(&prepared, generated, input)?;
+    timing("incremental LTO: write object", write_start);
+    component("object", write_start, object.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
+    Ok((object, prepared.stats, image_keys))
 }

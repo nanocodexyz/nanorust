@@ -251,6 +251,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 threads: THREADS,
                 identities,
                 pack: None,
+                upstream: None,
             });
             match fast {
                 Ok((bytes, fast_stats)) if bytes == reference => {
@@ -276,7 +277,43 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                         threads: THREADS,
                         identities,
                         pack: Some(&pack),
+                        upstream: None,
                     });
+                    let cold_store = MemoryStore::default();
+                    let from_upstream = link_and_generate(&LtoInput {
+                        image: &decoded,
+                        own: &own,
+                        own_precompiled: &none,
+                        exported: &exported,
+                        always_kept: &always,
+                        context: &context,
+                        store: &cold_store,
+                        threads: THREADS,
+                        identities,
+                        pack: None,
+                        upstream: Some(&upstream),
+                    });
+                    match from_upstream {
+                        Ok((bytes, _)) if bytes == reference => {}
+                        Ok(_) => {
+                            return Err(violation(
+                                "LtoUpstreamMismatch",
+                                seed,
+                                format!(
+                                    "{target:?} round {round}: compiling upstream misses from the upstream module differs from the reference"
+                                ),
+                                &own,
+                            ));
+                        }
+                        Err(error) => {
+                            return Err(violation(
+                                "LtoUpstreamError",
+                                seed,
+                                format!("{target:?} round {round}: {error}"),
+                                &own,
+                            ));
+                        }
+                    }
                     match from_pack {
                         Ok((bytes, _)) if bytes == reference => {}
                         Ok(_) => {

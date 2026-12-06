@@ -3,7 +3,7 @@ use crate::pack::Pack;
 use nanorust_backend::{BackendError, CodeGenerator, CodeReloc, CodeTarget, CompiledFunction, Precompiled};
 use nanorust_fncache::{Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id};
 use nanorust_ir::{
-    Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, LinkError, Linkage, Module, Signature,
+    Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, LinkError, Linkage, Module, SigId, Signature,
     SymbolRef, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
@@ -43,6 +43,7 @@ pub struct LtoInput<'a> {
     pub threads: usize,
     pub identities: bool,
     pub pack: Option<&'a Pack<'a>>,
+    pub upstream: Option<&'a Module>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -54,6 +55,7 @@ pub struct FastStats {
     pub removed_datas: usize,
     pub hits: usize,
     pub own_misses: usize,
+    pub image_misses: usize,
     pub own_live: usize,
     pub pack_hits: usize,
     pub pack_misses: usize,
@@ -232,6 +234,7 @@ struct Worker {
     generator: Option<Box<dyn CodeGenerator>>,
     hits: usize,
     own_misses: usize,
+    image_misses: usize,
     pack_hits: usize,
     pack_misses: usize,
 }
@@ -300,15 +303,24 @@ impl Worker {
             self.hits += 1;
             return Ok(code);
         }
-        let Src::Own(source) = fin.srcs[index] else {
-            return Err(LtoError::Miss {
-                symbol: fin.shell.funcs[index].name.clone(),
-            });
+        let (mini, mini_refs) = match (fin.srcs[index], input.upstream) {
+            (Src::Own(source), _) => {
+                self.own_misses += 1;
+                let own_refs = self.keyer.refs().to_vec();
+                mini_module(fin, input.own, source as usize, index, &own_refs, &|target| fin.own_to_m(target))
+            }
+            (Src::Image(source), Some(upstream)) => {
+                self.image_misses += 1;
+                let image_refs = fin.image.refs_of(source as usize);
+                mini_module(fin, upstream, source as usize, index, image_refs, &|target| target)
+            }
+            _ => {
+                return Err(LtoError::Miss {
+                    symbol: fin.shell.funcs[index].name.clone(),
+                });
+            }
         };
-        self.own_misses += 1;
         input.store.missed(key, &fin.shell.funcs[index].name);
-        let own_refs = self.keyer.refs().to_vec();
-        let (mini, mini_refs) = mini_module(fin, input.own, source as usize, index, &own_refs);
         let generator = self
             .generator
             .get_or_insert_with(|| nanorust_backend::code_generator(input.context.target));
@@ -343,20 +355,26 @@ impl Worker {
     }
 }
 
-fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_refs: &[SymbolRef]) -> (Module, Vec<SymbolRef>) {
+fn mini_module(
+    fin: &Final<'_>,
+    module: &Module,
+    source: usize,
+    index: usize,
+    module_refs: &[SymbolRef],
+    to_m: &dyn Fn(SymbolRef) -> SymbolRef,
+) -> (Module, Vec<SymbolRef>) {
     let shell = &fin.shell;
     let function = &shell.funcs[index];
     let mut mini = Module::new();
-    mini.sigs = own.sigs.clone();
     mini.funcs.push(Function {
         body: None,
         sig: fin.sigs[index].clone(),
         ..function.clone()
     });
-    let mut mini_refs: Vec<SymbolRef> = Vec::with_capacity(own_refs.len());
-    let mut map: HashMap<SymbolRef, SymbolRef> = HashMap::with_capacity(own_refs.len());
-    for own_ref in own_refs {
-        let target = fin.to_final(fin.own_to_m(*own_ref));
+    let mut mini_refs: Vec<SymbolRef> = Vec::with_capacity(module_refs.len());
+    let mut map: HashMap<SymbolRef, SymbolRef> = HashMap::with_capacity(module_refs.len());
+    for module_ref in module_refs {
+        let target = fin.to_final(to_m(*module_ref));
         let mini_ref = match target {
             SymbolRef::Func(func) if func.index() == index => SymbolRef::Func(FuncId(0)),
             SymbolRef::Func(func) => {
@@ -371,18 +389,45 @@ fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_r
             SymbolRef::Data(data) => {
                 let data = &shell.datas[data.index()];
                 mini.datas.push(Data {
-                    init: data.init.as_ref().map(|_| DataInit::Zeros(0)),
+                    name: data.name.clone(),
+                    linkage: data.linkage,
+                    visibility: data.visibility,
+                    align: data.align,
+                    mutable: data.mutable,
+                    tls: data.tls,
                     section: None,
-                    ..data.clone()
+                    init: data
+                        .init
+                        .as_ref()
+                        .filter(|_| !armed(Canary::LtoMiniDropsDataDefinitions))
+                        .map(|_| DataInit::Zeros(0)),
                 });
                 SymbolRef::Data(DataId::new(mini.datas.len() - 1))
             }
         };
         mini_refs.push(mini_ref);
-        map.insert(*own_ref, mini_ref);
+        map.insert(*module_ref, mini_ref);
     }
-    let mut body = own.funcs[source].body.clone().expect("own functions generated here have bodies");
+    let mut body = module.funcs[source].body.clone().expect("functions generated here have bodies");
     remap_body(&mut body, &|target| map[&target]);
+    let mut sigs: HashMap<SigId, SigId> = HashMap::new();
+    for inst in body.insts.iter_mut() {
+        if let InstData::Call {
+            callee: Callee::Indirect(sig),
+            ..
+        }
+        | InstData::Invoke {
+            callee: Callee::Indirect(sig),
+            ..
+        } = inst
+        {
+            let local = *sigs.entry(*sig).or_insert_with(|| {
+                mini.sigs.push(module.sig(*sig).clone());
+                SigId::new(mini.sigs.len() - 1)
+            });
+            *sig = local;
+        }
+    }
     mini.funcs[0].body = Some(body);
     (mini, mini_refs)
 }
@@ -812,7 +857,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     let stats = &mut prepared.stats;
     let count = fin.shell.funcs.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<(Vec<Done>, [usize; 4])> = Vec::new();
+    let mut parts: Vec<(Vec<Done>, [usize; 5])> = Vec::new();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..input.threads.clamp(1, count.max(1)))
             .map(|_| {
@@ -824,6 +869,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                         generator: None,
                         hits: 0,
                         own_misses: 0,
+                        image_misses: 0,
                         pack_hits: 0,
                         pack_misses: 0,
                     };
@@ -841,7 +887,16 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                             done.push((index, worker.generate(fin, input, index, &mut scratch)));
                         }
                     }
-                    (done, [worker.hits, worker.own_misses, worker.pack_hits, worker.pack_misses])
+                    (
+                        done,
+                        [
+                            worker.hits,
+                            worker.own_misses,
+                            worker.pack_hits,
+                            worker.pack_misses,
+                            worker.image_misses,
+                        ],
+                    )
                 })
             })
             .collect();
@@ -853,7 +908,8 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     let mut ids: Vec<FnId> = Vec::new();
     let mut image_keys: Vec<Key> = Vec::new();
     let mut first_error: Option<(usize, LtoError)> = None;
-    for (done, [hits, own_misses, pack_hits, pack_misses]) in parts {
+    for (done, [hits, own_misses, pack_hits, pack_misses, image_misses]) in parts {
+        stats.image_misses += image_misses;
         stats.hits += hits;
         stats.own_misses += own_misses;
         stats.pack_hits += pack_hits;

@@ -91,6 +91,7 @@ pub enum Canary {
     FnidIgnoresNames,
     LtoFastKeepsUpstreamWeak,
     LtoFastSkipsDataRefs,
+    LtoMiniDropsDataDefinitions,
     MergedBranchSkipsAddend,
     LinkRelativeAddend,
     LinkPatchSkipsTrampolines,
@@ -241,6 +242,7 @@ impl Canary {
         Canary::FnidIgnoresNames,
         Canary::LtoFastKeepsUpstreamWeak,
         Canary::LtoFastSkipsDataRefs,
+        Canary::LtoMiniDropsDataDefinitions,
         Canary::MergedBranchSkipsAddend,
         Canary::LinkRelativeAddend,
         Canary::LinkPatchSkipsTrampolines,
@@ -370,6 +372,7 @@ impl Canary {
             Canary::FnidIgnoresNames => "fnid-ignores-names",
             Canary::LtoFastKeepsUpstreamWeak => "lto-fast-keeps-upstream-weak",
             Canary::LtoFastSkipsDataRefs => "lto-fast-skips-data-refs",
+            Canary::LtoMiniDropsDataDefinitions => "lto-mini-drops-data-definitions",
             Canary::MergedBranchSkipsAddend => "merged-branch-skips-addend",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
@@ -449,7 +452,8 @@ impl Canary {
             Canary::FncacheIgnoresCalleeDecl
             | Canary::FnidIgnoresNames
             | Canary::LtoFastKeepsUpstreamWeak
-            | Canary::LtoFastSkipsDataRefs => Check::FunctionCache,
+            | Canary::LtoFastSkipsDataRefs
+            | Canary::LtoMiniDropsDataDefinitions => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset
