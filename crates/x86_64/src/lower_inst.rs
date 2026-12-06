@@ -157,6 +157,24 @@ impl Lower<'_> {
             (cond, args)
         };
         let width = int_width(ty);
+        let folded_left = self.folded_load_of(args[0]).is_some();
+        if folded_left || self.folded_load_of(args[1]).is_some() {
+            let (cond, register, memory) = if folded_left {
+                (swap_int_cond(cond), args[1], args[0])
+            } else {
+                (cond, args[0], args[1])
+            };
+            let (offset, addr) = self.folded_load_of(memory).expect("the folded operand is a load");
+            let reg = self.get_one(register)?;
+            let src = self.amode(addr, offset)?;
+            self.push(MInst::AluMem {
+                op: AluOp::Cmp,
+                width,
+                dst: virt(reg),
+                src,
+            });
+            return Ok(int_cond(cond));
+        }
         let left = self.get_one(args[0])?;
         if self.imm32_of(args[1]) == Some(0) {
             self.push(MInst::Test {

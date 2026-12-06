@@ -1129,6 +1129,15 @@ impl<'a> Lower<'a> {
     }
 
     fn folds_into(&self, user: Inst, loaded: Value, ty: Type) -> bool {
+        if let InstData::Icmp { args, .. } = self.body.insts[user.index()] {
+            let left = self.body.resolve(args[0]);
+            let right = self.body.resolve(args[1]);
+            if self.value_type(left) != ty || left == right {
+                return false;
+            }
+            let other = if right == loaded { left } else { right };
+            return self.folded_load_of(other).is_none() && self.imm32_of(other).is_none();
+        }
         let InstData::Binary { op, args } = self.body.insts[user.index()] else {
             return false;
         };
