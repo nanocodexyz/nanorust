@@ -121,6 +121,7 @@ pub enum Canary {
     FncacheIgnoresImmediates,
     DirectSkipsDependents,
     WorktreeKeepsUnits,
+    RunIgnoresShape,
     LowerShardKeepsLocal,
     FrontOverflowUnchecked,
     VerifyParallelLastError,
@@ -273,6 +274,7 @@ impl Canary {
         Canary::FncacheIgnoresImmediates,
         Canary::DirectSkipsDependents,
         Canary::WorktreeKeepsUnits,
+        Canary::RunIgnoresShape,
         Canary::LowerShardKeepsLocal,
         Canary::FrontOverflowUnchecked,
         Canary::VerifyParallelLastError,
@@ -368,6 +370,7 @@ impl Canary {
             Canary::FncacheIgnoresImmediates => "fncache-ignores-immediates",
             Canary::DirectSkipsDependents => "direct-skips-dependents",
             Canary::WorktreeKeepsUnits => "worktree-keeps-units",
+            Canary::RunIgnoresShape => "run-ignores-shape",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -497,7 +500,8 @@ impl Canary {
             | Canary::NoopIgnoresTimes
             | Canary::FncacheIgnoresImmediates
             | Canary::DirectSkipsDependents
-            | Canary::WorktreeKeepsUnits => Check::Incremental,
+            | Canary::WorktreeKeepsUnits
+            | Canary::RunIgnoresShape => Check::Incremental,
             Canary::AssertIgnoresUnwind => Check::RustPrograms,
         }
     }

@@ -29,6 +29,15 @@ pub fn run_rustdoc(rustdoc: &str, args: &[String]) -> i32 {
     let config = Config::from_env();
     let active = config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file());
     let args = if active { invocation::without_lto(args) } else { args.to_vec() };
+    if args.iter().any(|arg| arg == "--test") && std::env::var_os(crate::runfast::RECORD_VARIABLE).is_some() {
+        crate::runfast::capture(true, rustdoc, &args);
+        let error = rustc_command(rustdoc)
+            .args(&args)
+            .env_remove(crate::runfast::RECORD_VARIABLE)
+            .exec();
+        eprintln!("nanorust: cannot run {rustdoc}: {error}");
+        return 1;
+    }
     exec_plain(rustdoc, &args)
 }
 

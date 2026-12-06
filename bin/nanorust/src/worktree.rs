@@ -292,7 +292,8 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries.dedup_by(|left, right| left.0 == right.0);
     if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
-        let _ = fs::remove_file(crate::direct::units_path(plan));
+        let units = crate::direct::units_path(plan);
+        let _ = fs::rename(&units, units.with_extension("units-held"));
     }
     let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
     Some(format!(

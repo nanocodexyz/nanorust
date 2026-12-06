@@ -135,11 +135,48 @@ fn inode(path: &str) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
+fn modified(path: &Path) -> i128 {
+    fs::metadata(path).map_or(i128::MIN, |metadata| {
+        i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())
+    })
+}
+
+fn covered(by_key: &BTreeMap<String, Unit>, json_outputs: &BTreeSet<String>) -> bool {
+    let known: BTreeSet<&String> = by_key.values().flat_map(|unit| unit.outputs.iter()).collect();
+    let produced: BTreeSet<(u64, u64)> = known.iter().filter_map(|output| inode(output)).collect();
+    json_outputs
+        .iter()
+        .all(|output| known.contains(output) || inode(output).is_some_and(|id| produced.contains(&id)))
+}
+
+fn borrow(by_key: &mut BTreeMap<String, Unit>, siblings: &Path, own: &Path) {
+    let Ok(entries) = fs::read_dir(siblings) else { return };
+    let mut files: Vec<(i128, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "units") && path != own)
+        .map(|path| (modified(&path), path))
+        .collect();
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    for (recorded, path) in files {
+        let Some(units) = fs::read_to_string(&path).ok().and_then(|text| decode(&text)) else {
+            continue;
+        };
+        for unit in units.units {
+            let current = unit.outputs.iter().all(|output| modified(Path::new(output)) <= recorded);
+            if current {
+                by_key.entry(unit.key()).or_insert(unit);
+            }
+        }
+    }
+}
+
 pub fn collect(
     directory: &Path,
     previous: Option<Units>,
     driver_env: Vec<(String, String)>,
     json_outputs: &BTreeSet<String>,
+    own: &Path,
 ) -> Result<Units, String> {
     let mut by_key: BTreeMap<String, Unit> = BTreeMap::new();
     if let Some(previous) = previous {
@@ -158,6 +195,11 @@ pub fn collect(
             });
             by_key.insert(unit.key(), unit);
         }
+    }
+    if !covered(&by_key, json_outputs)
+        && let Some(siblings) = own.parent()
+    {
+        borrow(&mut by_key, siblings, own);
     }
     let known: BTreeSet<String> = by_key.values().flat_map(|unit| unit.outputs.iter().cloned()).collect();
     let mut produced: BTreeMap<(u64, u64), String> = BTreeMap::new();

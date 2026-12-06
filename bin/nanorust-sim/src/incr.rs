@@ -3,6 +3,7 @@ use crate::rust::stmt::generate;
 use crate::toolchain::{Outcome, run_command};
 use crate::{Stats, Violation};
 use nanorust_sim_core::{Canary, Check, Prng};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -11,6 +12,7 @@ use std::time::Duration;
 pub const STEPS_MIN: u64 = 4;
 pub const STEPS_MAX: u64 = 8;
 pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
+pub const TEST_LIST_EVERY: u64 = 2;
 pub const ENV_KNOB: &str = "SIM_KNOB";
 pub const BUILD_ENV_KNOB: &str = "SIM_BUILD_KNOB";
 pub const BUILD_SCRIPT: &str = "fn main() {\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    println!(\"cargo:rerun-if-env-changed=SIM_BUILD_KNOB\");\n    let data = std::fs::read_to_string(\"data.txt\").unwrap_or_default();\n    let env = std::env::var(\"SIM_BUILD_KNOB\").unwrap_or_default();\n    let value = data.trim().len() as u64 * 31 + env.len() as u64;\n    let out = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"gen.rs\");\n    std::fs::write(out, format!(\"pub const BUILT: u64 = {value};\\n\")).unwrap();\n}\n";
@@ -303,7 +305,7 @@ impl Workspace {
         match self.knobs.bin {
             Some(value) => {
                 std::fs::create_dir_all(extra.parent().expect("parent")).map_err(|error| format!("mkdir: {error}"))?;
-                let text = format!("fn main() {{ println!(\"{{}}\", knobs::knob() ^ {value}); }}\n");
+                let text = format!("fn main() {{ println!(\"{{}}\", knobs::knob() ^ {value}); }}\n\n#[test]\nfn extra_{value}() {{}}\n");
                 if std::fs::read_to_string(&extra).ok().as_deref() != Some(text.as_str()) {
                     std::fs::write(&extra, text).map_err(|error| format!("write extra: {error}"))?;
                 }
@@ -688,7 +690,7 @@ struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    fn build(&self, ws: &Path, nanorust: Option<bool>, target: &Path, knobs: &Knobs) -> Result<Built, BuildError> {
+    fn command(&self, ws: &Path, nanorust: Option<bool>, target: &Path, knobs: &Knobs, pre: &[&str], post: &[&str]) -> Command {
         let mut command = match nanorust {
             None => {
                 let mut command = Command::new(&self.cargo);
@@ -728,13 +730,12 @@ impl Runner<'_> {
                 command
             }
         };
-        command
-            .current_dir(ws)
-            .arg("build")
-            .arg("--offline")
-            .env("CARGO_TARGET_DIR", target);
+        command.current_dir(ws).args(pre).env("CARGO_TARGET_DIR", target);
         if self.optimize {
             command.arg("--release");
+        }
+        if !post.is_empty() {
+            command.arg("--").args(post);
         }
         if knobs.cfg_flag {
             command.env("RUSTFLAGS", "--cfg sim_flag");
@@ -748,6 +749,34 @@ impl Runner<'_> {
             };
         }
         command.env_remove("RUSTC_WRAPPER").env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+        command
+    }
+
+    fn listed(&self, ws: &Path, target: &Path, knobs: &Knobs) -> Result<BTreeSet<String>, BuildError> {
+        let mut command = self.command(ws, Some(true), target, knobs, &["test", "--offline"], &["--list"]);
+        let listed = run_command(&mut command, Duration::from_secs(BUILD_TIMEOUT_SECONDS)).map_err(BuildError::Failed)?;
+        if listed.status == "timeout" {
+            return Err(BuildError::Timeout);
+        }
+        if listed.status != "exit 0" {
+            return Err(BuildError::Failed(format!(
+                "{}
+{}",
+                listed.status,
+                first_lines(&listed.stderr, 30)
+            )));
+        }
+        Ok(listed
+            .stdout
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test"))
+            .filter(|name| name.starts_with("extra_"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn build(&self, ws: &Path, nanorust: Option<bool>, target: &Path, knobs: &Knobs) -> Result<Built, BuildError> {
+        let mut command = self.command(ws, nanorust, target, knobs, &["build", "--offline"], &[]);
         let built = run_command(&mut command, Duration::from_secs(BUILD_TIMEOUT_SECONDS)).map_err(BuildError::Failed)?;
         if built.status == "timeout" {
             return Err(BuildError::Timeout);
@@ -839,6 +868,7 @@ fn run_steps(
     edits.push(*prng.pick(&[Edit::Instantiation, Edit::KnobBody, Edit::BodyMix]));
     edits.push(Edit::BodyMix);
     edits.push(Edit::KnobBody);
+    edits.push(Edit::NewBin);
     let mut checkout = 0;
     let mut ws = runner.work.join("ws0");
     let write = |workspace: &Workspace, ws: &Path| {
@@ -942,6 +972,36 @@ fn run_steps(
                 &history,
                 &workspace,
             ));
+        }
+        if seed.is_multiple_of(TEST_LIST_EVERY) {
+            let expected: BTreeSet<String> = workspace.knobs.bin.iter().map(|value| format!("extra_{value}")).collect();
+            let tests_target = PathBuf::from(format!("{}-tests", incremental_target.display()));
+            match runner.listed(&ws, &tests_target, &workspace.knobs) {
+                Ok(listed) if listed != expected => {
+                    return Err(incremental(
+                        "TestListMismatch",
+                        seed,
+                        format!(
+                            "after {}: nanorust test lists {listed:?}, the workspace has {expected:?}",
+                            history.join(" > ")
+                        ),
+                        &history,
+                        &workspace,
+                    ));
+                }
+                Ok(_) | Err(BuildError::Timeout) => {}
+                Err(BuildError::Failed(detail)) => {
+                    if !detail.contains("unsupported") {
+                        return Err(incremental(
+                            "IncrementalFailed",
+                            seed,
+                            first_lines(&detail, 12),
+                            &history,
+                            &workspace,
+                        ));
+                    }
+                }
+            }
         }
         let clean_target = runner.work.join("clean");
         let _ = std::fs::remove_dir_all(&clean_target);

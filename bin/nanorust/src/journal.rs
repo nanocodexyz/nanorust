@@ -3,6 +3,7 @@ use crate::sha256::Digest;
 pub const MAGIC: &[u8; 4] = b"NRJ1";
 pub const MISSING: u64 = u64::MAX;
 pub const CTIME_ANY: i64 = i64::MIN;
+pub const MTIME_ANY: i64 = i64::MIN;
 pub const ENTRIES_MAX: usize = 1 << 22;
 pub const HEADER_BYTES: usize = 4 + 32 + 4 + 4;
 pub const ROW_BYTES: usize = 8 * 4 + 4;
@@ -26,6 +27,9 @@ impl Stamp {
     pub fn unchanged(self, current: Stamp) -> bool {
         if nanorust_sim_core::armed(nanorust_sim_core::Canary::JournalIgnoresCtime) {
             return self.size == current.size && self.mtime == current.mtime && self.inode == current.inode;
+        }
+        if self.mtime == MTIME_ANY {
+            return self.size == current.size && current != Stamp::ABSENT;
         }
         if self.ctime == CTIME_ANY {
             return self.size == current.size && self.mtime == current.mtime && self.inode == current.inode;

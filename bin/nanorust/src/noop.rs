@@ -92,7 +92,8 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     if std::env::var("NANORUST_JOURNAL").is_ok_and(|value| value == "0") {
         return None;
     }
-    if !matches!(subcommand(args), Some("build" | "b")) {
+    let tests = matches!(subcommand(args), Some("test" | "t")) && args.iter().any(|arg| arg == "--no-run");
+    if !matches!(subcommand(args), Some("build" | "b")) && !tests {
         return None;
     }
     if args
@@ -318,8 +319,13 @@ pub fn record(
     driver_env: Vec<(String, String)>,
 ) -> Result<usize, String> {
     let units_file = crate::direct::units_path(plan);
-    let previous = fs::read_to_string(&units_file).ok().and_then(|text| crate::direct::decode(&text));
+    let held = units_file.with_extension("units-held");
+    let previous = fs::read_to_string(&units_file)
+        .or_else(|_| fs::read_to_string(&held))
+        .ok()
+        .and_then(|text| crate::direct::decode(&text));
     let _ = fs::remove_file(&units_file);
+    let _ = fs::remove_file(&held);
     let mut dep_infos: BTreeMap<String, String> = BTreeMap::new();
     for (candidates, manifest) in &units.candidates {
         let found = candidates
@@ -420,6 +426,9 @@ pub fn record(
         let mut stamp = stamp;
         if produced && stamp != Stamp::ABSENT {
             stamp.ctime = journal::CTIME_ANY;
+            if path.ends_with(".d") {
+                stamp.mtime = journal::MTIME_ANY;
+            }
         }
         entries.push((path, stamp));
     }
@@ -427,7 +436,7 @@ pub fn record(
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
     if let Some(directory) = units_dir {
-        match crate::direct::collect(directory, previous, driver_env, &units.outputs) {
+        match crate::direct::collect(directory, previous, driver_env, &units.outputs, &units_file) {
             Ok(recorded) => {
                 let _ = crate::store::write_atomic(&units_file, crate::direct::encode(&recorded).as_bytes(), 0o644);
             }
