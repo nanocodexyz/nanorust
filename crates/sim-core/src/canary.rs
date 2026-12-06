@@ -58,6 +58,7 @@ pub enum Canary {
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     Aarch64CrcPolynomial,
+    LocalSkipsGlobalStore,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -161,6 +162,7 @@ impl Canary {
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::Aarch64CrcPolynomial,
+        Canary::LocalSkipsGlobalStore,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -229,6 +231,7 @@ impl Canary {
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
+            Canary::LocalSkipsGlobalStore => "local-skips-global-store",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -308,7 +311,8 @@ impl Canary {
             | Canary::X86LoadFoldPastStore
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
-            | Canary::X86MagicDivide => Check::Native,
+            | Canary::X86MagicDivide
+            | Canary::LocalSkipsGlobalStore => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses

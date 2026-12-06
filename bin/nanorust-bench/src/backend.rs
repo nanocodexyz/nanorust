@@ -163,6 +163,7 @@ fn load(dir: &Path, opt: Opt) -> Fallible<Corpus> {
 enum Target {
     X86_64,
     Aarch64,
+    Aarch64Local,
 }
 
 impl Target {
@@ -170,6 +171,7 @@ impl Target {
         match self {
             Target::X86_64 => "x86_64",
             Target::Aarch64 => "aarch64",
+            Target::Aarch64Local => "aarch64-local",
         }
     }
 }
@@ -190,6 +192,11 @@ impl Backend {
         match target {
             Target::X86_64 => Backend::X86_64(Box::new(nanorust_x86_64::Compiler::new())),
             Target::Aarch64 => Backend::Aarch64(Box::new(nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64))),
+            Target::Aarch64Local => {
+                let mut compiler = nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64);
+                compiler.local = true;
+                Backend::Aarch64(Box::new(compiler))
+            }
         }
     }
 
@@ -338,6 +345,7 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     .map(|name| match name {
                         "x86_64" => Ok(Target::X86_64),
                         "aarch64" => Ok(Target::Aarch64),
+                        "aarch64-local" => Ok(Target::Aarch64Local),
                         other => Err(format!("--target takes x86_64 or aarch64, not {other:?}")),
                     })
                     .collect::<Fallible<_>>()?

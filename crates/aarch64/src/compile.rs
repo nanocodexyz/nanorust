@@ -4,7 +4,7 @@ use crate::encode::Encoder;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::LANDING_PAD_NONE;
 use crate::minst::{float_preg, int_preg};
-use nanorust_codegen::{Allocation, Allocator, MachineEnv};
+use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachineEnv};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::{Action, CallSite, Cfi};
@@ -63,6 +63,8 @@ pub struct Compiler {
     scratch: Scratch,
     frame: Frame,
     emitted: Emitted,
+    local_allocator: LocalAllocator,
+    pub local: bool,
 }
 
 impl Compiler {
@@ -76,6 +78,8 @@ impl Compiler {
             scratch: Scratch::default(),
             frame: Frame::default(),
             emitted: Emitted::default(),
+            local_allocator: LocalAllocator::new(),
+            local: false,
         }
     }
 
@@ -100,7 +104,12 @@ impl Compiler {
     }
 
     fn generate(&mut self, lowered: &LoweredFunction, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
-        self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
+        if self.local {
+            self.local_allocator
+                .allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
+        } else {
+            self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
+        }
         let mut laid_out = self.frame.layout(
             &lowered.scratch.slots,
             self.allocation.spill_slots,
@@ -113,7 +122,11 @@ impl Compiler {
         if !laid_out {
             let mut narrow = machine_env();
             narrow.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
-            self.allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
+            if self.local {
+                self.local_allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
+            } else {
+                self.allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
+            }
             laid_out = self.frame.layout(
                 &lowered.scratch.slots,
                 self.allocation.spill_slots,

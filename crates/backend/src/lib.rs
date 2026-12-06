@@ -135,7 +135,8 @@ struct Aarch64Generator {
 }
 
 impl CodeGenerator for Aarch64Generator {
-    fn compile_function(&mut self, module: &Module, func: FuncId, _opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+    fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        self.compiler.local = opt == OptLevel::None;
         let compiled = self
             .compiler
             .compile_function(module, func)
