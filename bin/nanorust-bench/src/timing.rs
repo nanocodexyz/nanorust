@@ -238,9 +238,13 @@ fn assert_backend(key: &Key, sample: &mut Sample, log: &Path, results: &mut BTre
     }
 }
 
-fn record(results: &mut BTreeMap<Key, Cell>, key: Key, mut sample: Sample, round: u64, log: &Path) {
+fn record(results: &mut BTreeMap<Key, Cell>, key: Key, mut sample: Sample, round: u64, log: &Path, cache: &Path) {
     assert_backend(&key, &mut sample, log, results);
-    let components = bound::components(log);
+    let side = cache.join(compiler::LINK_COMPONENT_FILE);
+    let mut components = bound::components(log);
+    components.extend(bound::components(&side));
+    components.sort();
+    let _ = std::fs::remove_file(&side);
     eprintln!(
         "sample repo={} compiler={} profile={} scenario={} round={round} wall_ms={} cpu_ms={} exit={}",
         key.repo,
@@ -318,13 +322,13 @@ fn sequence(
     cell.fallbacks = fallbacks;
     let cold_ok = cold.exit.ok();
     if wants(Scenario::Cold) {
-        record(results, key(Scenario::Cold), cold, round, &cold_log);
+        record(results, key(Scenario::Cold), cold, round, &cold_log, &paths.cache);
     }
     if cold_ok {
         if wants(Scenario::Noop) {
             let noop_log = log(Scenario::Noop);
             let sample = measure::run(build(&main), &noop_log, options.timeout)?;
-            record(results, key(Scenario::Noop), sample, round, &noop_log);
+            record(results, key(Scenario::Noop), sample, round, &noop_log, &paths.cache);
         }
         if wants(Scenario::Edit) {
             let edit_log = log(Scenario::Edit);
@@ -332,7 +336,7 @@ fn sequence(
             let sample = measure::run(build(&main), &edit_log, options.timeout);
             edit.revert()?;
             checkout::clean(&prepared.checkout.source)?;
-            record(results, key(Scenario::Edit), sample?, round, &edit_log);
+            record(results, key(Scenario::Edit), sample?, round, &edit_log, &paths.cache);
         }
         if wants(Scenario::Comment) {
             if wants(Scenario::Edit) {
@@ -344,7 +348,7 @@ fn sequence(
             let sample = measure::run(build(&main), &comment_log, options.timeout);
             edit.revert()?;
             checkout::clean(&prepared.checkout.source)?;
-            record(results, key(Scenario::Comment), sample?, round, &comment_log);
+            record(results, key(Scenario::Comment), sample?, round, &comment_log, &paths.cache);
         }
         if wants(Scenario::Worktree) {
             checkout::remove(&paths.target)?;
@@ -356,7 +360,7 @@ fn sequence(
                 cache: &paths.cache,
             };
             let sample = measure::run(build(&dirs), &worktree_log, options.timeout)?;
-            record(results, key(Scenario::Worktree), sample, round, &worktree_log);
+            record(results, key(Scenario::Worktree), sample, round, &worktree_log, &paths.cache);
         }
     } else {
         eprintln!(

@@ -51,7 +51,7 @@ A component reports its own time and floor by printing, anywhere in the build's 
 nanorust-component name=<frontend|lowering|codegen|link|store> wall_us=<time spent> bound_us=<its floor for that work>
 ```
 
-The bench sums those lines per component in each build's log, takes the median over rounds and prints a `component` line (and with `--markdown` a table) with wall, bound and wall / bound per repository, scenario and compiler.
+For nanorust the bench sets `NANORUST_COMPONENTS=1` (backend lowering, optimize, codegen, object, lto-*; driver journal, worktree, store) and `NANORUST_LD_COMPONENT_LOG` to a side file it reads with the build log (rustc hides linker output on success, so nanorust-ld writes the link line there). The bench sums those lines per component in each build's log, takes the median over rounds and prints a `component` line (and with `--markdown` a table) with wall, bound and wall / bound per repository, scenario and compiler.
 
 ## Output
 

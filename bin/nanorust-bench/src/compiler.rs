@@ -24,6 +24,7 @@ pub const REMOVED_ENV_NAMES: [&str; 9] = [
     "XDG_CACHE_HOME",
 ];
 pub const NANORUST_STORE_ENV: &str = "NANORUST_STORE";
+pub const LINK_COMPONENT_FILE: &str = "link-components.log";
 pub const NANORUST_DRIVER_DEFAULT: &str = "target/release/nanorust";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -401,6 +402,8 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
                     .envs(tools.nanorust_env.iter().map(|(name, value)| (name.as_str(), value.as_os_str())))
                     .env(NANORUST_STORE_ENV, dirs.store)
                     .env("NANORUST_REMOTE", "off")
+                    .env("NANORUST_COMPONENTS", "1")
+                    .env("NANORUST_LD_COMPONENT_LOG", dirs.cache.join(LINK_COMPONENT_FILE))
                     .env("NANORUST_TOOLCHAIN", &tools.toolchain);
             }
             Some(Nanorust::Backend(path)) => {
