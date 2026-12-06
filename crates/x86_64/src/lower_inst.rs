@@ -1,6 +1,7 @@
 use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
-    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width, precision, unsupported,
+    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width, precision, swap_int_cond,
+    unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -142,9 +143,20 @@ impl Lower<'_> {
         if ty == Type::I128 {
             return self.emit_icmp_wide(cond, args);
         }
+        let (cond, args) = if self.imm32_of(args[1]).is_none() && self.imm32_of(args[0]).is_some() {
+            (swap_int_cond(cond), [args[1], args[0]])
+        } else {
+            (cond, args)
+        };
         let width = int_width(ty);
         let left = self.get_one(args[0])?;
-        if let Some(imm) = self.imm32_of(args[1]) {
+        if self.imm32_of(args[1]) == Some(0) {
+            self.push(MInst::Test {
+                width,
+                left: virt(left),
+                right: virt(left),
+            });
+        } else if let Some(imm) = self.imm32_of(args[1]) {
             self.push(MInst::AluImm {
                 op: AluOp::Cmp,
                 width,
@@ -245,7 +257,14 @@ impl Lower<'_> {
                 return self.lower_jump_table(ty, reg, low as i32, span as u32, &data);
             }
         }
-        for (case, call) in &data.cases {
+        let default_unreachable = self.unreachable_block(data.default);
+        for (index, (case, call)) in data.cases.iter().enumerate() {
+            if default_unreachable && index + 1 == data.cases.len() {
+                let target = self.block_target(*call, true)?;
+                self.push(MInst::Jmp { target });
+                self.end();
+                return Ok(());
+            }
             let taken = self.block_target(*call, false)?;
             let next = self.new_block_id();
             self.func.edge(next, &[]);
@@ -279,6 +298,16 @@ impl Lower<'_> {
         self.push(MInst::Jmp { target });
         self.end();
         Ok(())
+    }
+
+    fn unreachable_block(&self, call: nanorust_ir::BlockCall) -> bool {
+        let block = self.body.block_call(call).block;
+        let data = &self.body.blocks[block.index()];
+        data.params.is_empty()
+            && matches!(
+                data.insts.first().map(|inst| &self.body.insts[inst.index()]),
+                Some(InstData::Unreachable)
+            )
     }
 
     fn lower_jump_table(&mut self, ty: Type, reg: VReg, low: i32, span: u32, data: &nanorust_ir::JumpTableData) -> Lowered<()> {

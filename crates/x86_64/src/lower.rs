@@ -245,6 +245,21 @@ pub fn int_cond(cond: IntCC) -> Cond {
     }
 }
 
+pub fn swap_int_cond(cond: IntCC) -> IntCC {
+    match cond {
+        IntCC::Eq => IntCC::Eq,
+        IntCC::Ne => IntCC::Ne,
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Uge => IntCC::Ule,
+    }
+}
+
 pub fn caller_saved() -> PRegSet {
     let mut set = PRegSet::EMPTY;
     for gpr in CALLER_SAVED_GPRS {

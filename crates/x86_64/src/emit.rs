@@ -1,9 +1,12 @@
+use crate::compile::{SCRATCH_GPR, SCRATCH_XMM};
 use crate::encode::Encoder;
 use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem};
-use crate::minst::{Amode, CallTarget, Extend, MInst};
+use crate::minst::{Amode, CallTarget, Extend, MInst, gpr_preg, xmm_preg};
 use crate::regs::{Gpr, Precision, Width, Xmm};
-use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
+use nanorust_codegen::reg::PREG_COUNT;
+use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass};
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
+use nanorust_sim_core::{Canary, armed};
 
 pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 16;
@@ -11,6 +14,100 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
+pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub struct Mirrors {
+    slots: [u32; PREG_COUNT],
+    scratch: [PReg; 2],
+}
+
+impl Mirrors {
+    fn new(scratch: [PReg; 2]) -> Mirrors {
+        Mirrors {
+            slots: [MIRROR_SLOT_NONE; PREG_COUNT],
+            scratch,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [MIRROR_SLOT_NONE; PREG_COUNT];
+    }
+
+    fn slot_of(&self, preg: PReg) -> u32 {
+        self.slots[preg.index()]
+    }
+
+    fn set(&mut self, preg: PReg, slot: u32) {
+        self.slots[preg.index()] = if self.scratch.contains(&preg) { MIRROR_SLOT_NONE } else { slot };
+    }
+
+    fn forget(&mut self, preg: PReg) {
+        self.slots[preg.index()] = MIRROR_SLOT_NONE;
+    }
+
+    fn forget_slot(&mut self, slot: u32) {
+        for entry in &mut self.slots {
+            if *entry == slot {
+                *entry = MIRROR_SLOT_NONE;
+            }
+        }
+    }
+
+    fn holder(&self, slot: u32, class: RegClass) -> Option<PReg> {
+        (0..PREG_COUNT)
+            .find(|index| self.slots[*index] == slot && PReg::from_index(*index).class() == class)
+            .map(PReg::from_index)
+    }
+
+    fn after_inst(&mut self, inst: &MInst) {
+        let mut copy = *inst;
+        copy.visit(&mut |reg, kind| {
+            if kind != OperandKind::Use
+                && let Reg::Physical(preg) = *reg
+                && !armed(Canary::X86MirrorKeepsDefs)
+            {
+                self.slots[preg.index()] = MIRROR_SLOT_NONE;
+            }
+        });
+        for preg in inst.clobbers().iter() {
+            self.forget(preg);
+        }
+    }
+}
+
+fn inherited_states(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<u32>) {
+    let count = func.blocks.len();
+    let mut preds: Vec<u32> = vec![BLOCK_NONE; count];
+    let mut many: Vec<bool> = vec![false; count];
+    let mut targets: Vec<u32> = Vec::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        targets.clear();
+        func.insts[block.insts_end as usize - 1].branch_targets(&mut targets);
+        let mut edges: Vec<u32> = func.block_edges(index as u32).iter().map(|edge| edge.block).collect();
+        edges.sort_unstable();
+        targets.sort_unstable();
+        let plain = edges == targets && !func.insts[block.insts_end as usize - 1].has_table_targets();
+        for &successor in &edges {
+            let slot = successor as usize;
+            if preds[slot] != BLOCK_NONE || !plain || successor as usize <= index {
+                many[slot] = true;
+            }
+            preds[slot] = index as u32;
+        }
+    }
+    let mut heirs: Vec<u32> = vec![0; count];
+    for index in 0..count {
+        if many[index] {
+            preds[index] = BLOCK_NONE;
+        } else if preds[index] != BLOCK_NONE {
+            heirs[preds[index] as usize] += 1;
+        }
+    }
+    (preds, heirs)
+}
+
+const BLOCK_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -221,20 +318,36 @@ impl Emitter<'_> {
         self.put(Inst::Ret);
     }
 
-    pub fn edit_move(&mut self, class: RegClass, from: Location, to: Location, last_store: &mut Option<(u32, PReg)>) {
-        if let (Location::Slot(slot), Location::Reg(to_reg), Some((stored, held))) = (from, to, *last_store)
-            && slot == stored
-        {
-            if held != to_reg {
-                self.location_move(class, Location::Reg(held), to);
+    pub fn edit_move(&mut self, class: RegClass, from: Location, to: Location, mirrors: &mut Mirrors) {
+        match (from, to) {
+            (Location::Slot(slot), Location::Reg(to_reg)) => {
+                if mirrors.slot_of(to_reg) == slot {
+                    return;
+                }
+                match mirrors.holder(slot, class) {
+                    Some(held) => self.location_move(class, Location::Reg(held), to),
+                    None => self.location_move(class, from, to),
+                }
+                mirrors.set(to_reg, slot);
             }
-            return;
+            (Location::Reg(from_reg), Location::Slot(slot)) => {
+                if mirrors.slot_of(from_reg) == slot {
+                    return;
+                }
+                self.location_move(class, from, to);
+                mirrors.forget_slot(slot);
+                mirrors.set(from_reg, slot);
+            }
+            (Location::Reg(from_reg), Location::Reg(to_reg)) => {
+                self.location_move(class, from, to);
+                let slot = mirrors.slot_of(from_reg);
+                mirrors.set(to_reg, slot);
+            }
+            (Location::Slot(_), Location::Slot(slot)) => {
+                self.location_move(class, from, to);
+                mirrors.forget_slot(slot);
+            }
         }
-        self.location_move(class, from, to);
-        *last_store = match (from, to) {
-            (Location::Reg(held), Location::Slot(slot)) => Some((slot, held)),
-            _ => None,
-        };
     }
 
     pub fn location_move(&mut self, class: RegClass, from: Location, to: Location) {
@@ -775,11 +888,25 @@ pub fn emit_function(
     };
     emitter.prologue(cfi);
     let forward = forwarding_targets(func, allocation);
+    let (inherit, mut heirs) = inherited_states(func);
+    let mut saved: Vec<(u32, Mirrors)> = Vec::new();
     let mut edits = allocation.edits.iter().peekable();
-    let mut last_store: Option<(u32, PReg)>;
+    let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
     for (block_index, block) in func.blocks.iter().enumerate() {
         emitter.encoder.bind(Label(block_index as u32));
-        last_store = None;
+        mirrors.clear();
+        let pred = inherit[block_index];
+        if pred != BLOCK_NONE {
+            let position = saved
+                .iter()
+                .position(|(owner, _)| *owner == pred)
+                .expect("a single predecessor is emitted first");
+            mirrors = saved[position].1;
+            heirs[pred as usize] -= 1;
+            if heirs[pred as usize] == 0 {
+                saved.swap_remove(position);
+            }
+        }
         let next_block = if block_index + 1 < func.blocks.len() {
             Some(block_index as u32 + 1)
         } else {
@@ -790,10 +917,9 @@ pub fn emit_function(
                 && edit.inst == inst
                 && !edit.after
             {
-                emitter.edit_move(edit.class, edit.from, edit.to, &mut last_store);
+                emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
                 edits.next();
             }
-            last_store = None;
             let mut physical = func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
             let mut cursor = 0usize;
@@ -811,13 +937,17 @@ pub fn emit_function(
                 _ => {}
             }
             emitter.inst(&physical, next_block);
+            mirrors.after_inst(&physical);
             while let Some(edit) = edits.peek()
                 && edit.inst == inst
                 && edit.after
             {
-                emitter.edit_move(edit.class, edit.from, edit.to, &mut last_store);
+                emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
                 edits.next();
             }
+        }
+        if heirs[block_index] > 0 {
+            saved.push((block_index as u32, mirrors));
         }
     }
     assert!(edits.next().is_none(), "every edit is placed");

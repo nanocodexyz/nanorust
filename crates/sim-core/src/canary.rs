@@ -38,6 +38,7 @@ pub enum Canary {
     AllocatorBackEdgeLiveness,
     VerifyKeepsDurations,
     VerifyIgnoresStdout,
+    X86MirrorKeepsDefs,
 }
 
 impl Check {
@@ -96,6 +97,7 @@ impl Canary {
         Canary::AllocatorBackEdgeLiveness,
         Canary::VerifyKeepsDurations,
         Canary::VerifyIgnoresStdout,
+        Canary::X86MirrorKeepsDefs,
     ];
 
     pub fn name(self) -> &'static str {
@@ -123,6 +125,7 @@ impl Canary {
             Canary::AllocatorBackEdgeLiveness => "allocator-back-edge-liveness",
             Canary::VerifyKeepsDurations => "verify-keeps-durations",
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
+            Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
         }
     }
 
@@ -147,7 +150,7 @@ impl Canary {
             | Canary::VerifyIgnoresStdout => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
-            Canary::AllocatorIgnoresClobbers | Canary::AllocatorBackEdgeLiveness => Check::Native,
+            Canary::AllocatorIgnoresClobbers | Canary::AllocatorBackEdgeLiveness | Canary::X86MirrorKeepsDefs => Check::Native,
         }
     }
 
