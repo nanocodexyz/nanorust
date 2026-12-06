@@ -174,13 +174,48 @@ fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Resu
     }))
 }
 
-fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
-    let mut child = Command::new(rustc)
-        .args(args)
-        .args(extra)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+struct Streamed {
+    raw: Option<i32>,
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    held: Vec<u8>,
+    timed_out: bool,
+}
+
+fn error_line(line: &[u8]) -> bool {
+    !line.starts_with(b"{") || {
+        let needle = br#""level":"error""#;
+        line.windows(needle.len()).any(|window| window == needle)
+    }
+}
+
+fn run_streaming_with(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    env: &[(&str, &str)],
+    skip: &std::collections::BTreeSet<Vec<u8>>,
+    limit: Option<std::time::Duration>,
+    hold_errors: bool,
+) -> std::io::Result<Streamed> {
+    let mut command = Command::new(rustc);
+    command.args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let (done_sender, done_receiver) = std::sync::mpsc::channel::<()>();
+    let watchdog = limit.map(|limit| {
+        std::thread::spawn(move || {
+            if done_receiver.recv_timeout(limit).is_err() {
+                let _ = Command::new("kill").args(["-KILL", &pid.to_string()]).status();
+                return true;
+            }
+            false
+        })
+    });
     let mut child_out = child.stdout.take().expect("piped stdout");
     let out_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -196,6 +231,7 @@ fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Res
     });
     let mut reader = BufReader::new(child.stderr.take().expect("piped stderr"));
     let mut stderr = Vec::new();
+    let mut held = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -203,14 +239,117 @@ fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Res
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let mut error = std::io::stderr();
-        let _ = error.write_all(&line);
-        let _ = error.flush();
+        if hold_errors && error_line(&line) {
+            held.extend_from_slice(&line);
+        } else if !skip.contains(&line) {
+            let mut error = std::io::stderr();
+            let _ = error.write_all(&line);
+            let _ = error.flush();
+        }
         stderr.extend_from_slice(&line);
     }
     let status = child.wait()?;
+    let _ = done_sender.send(());
+    let timed_out = watchdog.is_some_and(|thread| thread.join().unwrap_or(false));
     let stdout = out_thread.join().unwrap_or_default();
-    Ok((status_code(status), stdout, stderr))
+    Ok(Streamed {
+        raw: status.code(),
+        code: status_code(status),
+        stdout,
+        stderr,
+        held,
+        timed_out,
+    })
+}
+
+fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let streamed = run_streaming_with(rustc, args, extra, &[], &std::collections::BTreeSet::new(), None, false)?;
+    Ok((streamed.code, streamed.stdout, streamed.stderr))
+}
+
+fn in_process_fallback(stderr: &[u8], crate_name: &str) -> Option<String> {
+    let prefix = format!("{}{crate_name} built with LLVM: ", policy::WARNING_PREFIX);
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
+}
+
+fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &Path, crate_name: &str) -> Compiled {
+    let mut with_backend = extra.to_vec();
+    with_backend.push(format!("-Zcodegen-backend={}", backend.display()));
+    let empty = std::collections::BTreeSet::new();
+    let attempt = match run_streaming_with(rustc, args, &with_backend, &[], &empty, Some(attempt_limit()), true) {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            eprintln!("nanorust: cannot run {rustc}: {error}");
+            return Compiled {
+                code: 1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                backend: Backend::Nanorust,
+                fallback: None,
+            };
+        }
+    };
+    if let Some(reason) = in_process_fallback(&attempt.stderr, crate_name) {
+        return Compiled {
+            code: attempt.code,
+            stdout: attempt.stdout,
+            stderr: attempt.stderr,
+            backend: Backend::Llvm,
+            fallback: Some(reason),
+        };
+    }
+    let show_held = |attempt: &Streamed| {
+        let _ = std::io::stderr().write_all(&attempt.held);
+    };
+    let reason = if attempt.timed_out {
+        format!("backend took over {}s", attempt_limit().as_secs())
+    } else if attempt.code == 0 {
+        show_held(&attempt);
+        return Compiled {
+            code: 0,
+            stdout: attempt.stdout,
+            stderr: attempt.stderr,
+            backend: Backend::Nanorust,
+            fallback: None,
+        };
+    } else {
+        match policy::classify(attempt.raw, &String::from_utf8_lossy(&attempt.stderr)) {
+            Failure::Source => {
+                return Compiled {
+                    code: attempt.code,
+                    stdout: attempt.stdout,
+                    stderr: attempt.stderr,
+                    backend: Backend::Nanorust,
+                    fallback: None,
+                };
+            }
+            Failure::Unsupported(reason) => format!("unsupported: {reason}"),
+            Failure::Backend(reason) => reason,
+        }
+    };
+    eprintln!("{}", policy::warning_line(crate_name, &reason));
+    let shown: std::collections::BTreeSet<Vec<u8>> = attempt.stderr.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
+    match run_streaming_with(rustc, args, &with_backend, &[("NANORUST_DELEGATE_LLVM", "1")], &shown, None, false) {
+        Ok(rerun) => Compiled {
+            code: rerun.code,
+            stdout: rerun.stdout,
+            stderr: rerun.stderr,
+            backend: Backend::Llvm,
+            fallback: Some(reason),
+        },
+        Err(error) => {
+            eprintln!("nanorust: cannot run {rustc}: {error}");
+            Compiled {
+                code: 1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                backend: Backend::Llvm,
+                fallback: Some(reason),
+            }
+        }
+    }
 }
 
 fn emit(stdout: &[u8], stderr: &[u8]) {
@@ -230,6 +369,7 @@ fn compile(
     backend: Option<&Path>,
     crate_name: &str,
     remembered: Option<&str>,
+    pipelined: bool,
 ) -> Compiled {
     if *choice == Choice::Nanorust
         && let Some(reason) = remembered
@@ -254,6 +394,9 @@ fn compile(
                 }
             }
         };
+    }
+    if *choice == Choice::Nanorust && pipelined && args == llvm_args {
+        return compile_pipelined(rustc, args, extra, backend.expect("nanorust choice has a backend"), crate_name);
     }
     if *choice == Choice::Nanorust {
         let backend = backend.expect("nanorust choice has a backend");
@@ -756,6 +899,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let backend_active =
         !user_backend && config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches;
     let strip_lto = backend_active && (invocation.lto || invocation.bitcode_only);
+    let pipelined = std::env::var("NANORUST_PIPELINE").is_ok_and(|value| value == "1");
     let frontend = if choice == Choice::Nanorust {
         frontend_flags(&invocation)
     } else {
@@ -875,6 +1019,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 backend,
                 &invocation.crate_name,
                 remembered.as_deref(),
+                pipelined,
             );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
@@ -923,6 +1068,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 backend,
                 &invocation.crate_name,
                 remembered.as_deref(),
+                pipelined,
             );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
