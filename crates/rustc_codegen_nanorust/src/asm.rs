@@ -169,6 +169,145 @@ fn constraint(reg: &InlineAsmRegOrRegClass) -> R<nanorust_asm::Constraint> {
     }
 }
 
+pub fn lower_naked<'tcx>(
+    mcx: &mut crate::module::ModuleCx<'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+    linkage: Linkage,
+    visibility: Visibility,
+) -> R<()> {
+    let tcx = mcx.tcx;
+    if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
+        return unsupported("naked function on this architecture");
+    }
+    let mir = tcx.instance_mir(instance.def);
+    let block = &mir.basic_blocks[rustc_middle::mir::START_BLOCK];
+    let rustc_middle::mir::TerminatorKind::InlineAsm {
+        template,
+        operands,
+        options,
+        ..
+    } = &block.terminator().kind
+    else {
+        return unsupported("naked function without naked_asm!");
+    };
+    let monomorphize = |value: rustc_middle::mir::Const<'tcx>| {
+        instance.instantiate_mir_and_normalize_erasing_regions(
+            tcx,
+            rustc_middle::ty::TypingEnv::fully_monomorphized(),
+            rustc_middle::ty::EarlyBinder::bind(tcx, value),
+        )
+    };
+    let mut specs = Vec::with_capacity(operands.len());
+    for operand in operands.iter() {
+        let spec = match operand {
+            InlineAsmOperand::Const { value } => {
+                let evaluated = monomorphize(value.const_);
+                let Ok(rustc_middle::mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int))) =
+                    evaluated.eval(tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), value.span)
+                else {
+                    return unsupported("naked_asm! const operand");
+                };
+                let raw = int.to_bits(int.size());
+                let bits = if crate::num::is_signed(evaluated.ty()) {
+                    int.size().sign_extend(raw)
+                } else {
+                    raw as i128
+                };
+                nanorust_asm::Operand {
+                    constant: Some(bits),
+                    symbol: None,
+                    ..sym_operand(String::new())
+                }
+            }
+            InlineAsmOperand::SymFn { value } => {
+                let constant = monomorphize(value.const_);
+                let rustc_middle::ty::FnDef(def_id, args) = *constant.ty().kind() else {
+                    return unsupported("naked_asm! sym operand that is not a function");
+                };
+                let Some(args) = args.no_bound_vars() else {
+                    return unsupported("naked_asm! sym operand with bound variables");
+                };
+                let target =
+                    rustc_middle::ty::Instance::resolve_for_fn_ptr(tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args)
+                        .ok_or_else(|| crate::lower::Unsupported("naked_asm! sym operand that does not resolve".to_string()))?;
+                let func = mcx.get_func(target)?;
+                anchor(mcx, func)?;
+                sym_operand(mcx.module.funcs[func.index()].name.clone())
+            }
+            InlineAsmOperand::SymStatic { def_id } => {
+                if mcx.is_thread_local(*def_id) {
+                    return unsupported("naked_asm! sym operand of a thread local");
+                }
+                let data = crate::constant::data_for_static(mcx, *def_id)?;
+                sym_operand(mcx.module.datas[data.index()].name.clone())
+            }
+            _ => return unsupported("naked_asm! operand that is not const or sym"),
+        };
+        specs.push(spec);
+    }
+    let pieces = template
+        .iter()
+        .map(|piece| match piece {
+            InlineAsmTemplatePiece::String(s) => nanorust_asm::Piece::Text(s.to_string()),
+            InlineAsmTemplatePiece::Placeholder { operand_idx, modifier, .. } => nanorust_asm::Piece::Placeholder {
+                operand: *operand_idx,
+                modifier: *modifier,
+            },
+        })
+        .collect();
+    let block = nanorust_asm::Block {
+        pieces,
+        operands: specs,
+        att_syntax: options.contains(InlineAsmOptions::ATT_SYNTAX),
+        noreturn: true,
+    };
+    let helper = nanorust_asm::assemble_naked(&block).map_err(|error| crate::lower::Unsupported(error.to_string()))?;
+    let relocs = helper
+        .relocs
+        .into_iter()
+        .map(|reloc| nanorust_backend::PrecompiledReloc {
+            offset: reloc.offset as u64,
+            symbol: reloc.symbol,
+            addend: reloc.addend,
+            call: reloc.call,
+        })
+        .collect();
+    let name = mcx.symbol_name(instance);
+    mcx.precompiled.insert(
+        name,
+        nanorust_backend::Precompiled {
+            code: helper.code,
+            relocs,
+            linkage,
+            visibility,
+        },
+    );
+    Ok(())
+}
+
+fn anchor(mcx: &mut crate::module::ModuleCx<'_>, func: nanorust_ir::FuncId) -> R<()> {
+    let name = format!("__nanorust_asm_anchor.{}", mcx.module.datas.len());
+    let reloc = nanorust_ir::Reloc {
+        offset: 0,
+        target: nanorust_ir::SymbolRef::Func(func),
+        addend: 0,
+    };
+    mcx.declare_data(nanorust_ir::Data {
+        name,
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(nanorust_ir::DataInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: vec![reloc],
+        }),
+    })?;
+    Ok(())
+}
+
 fn sym_operand(name: String) -> nanorust_asm::Operand {
     nanorust_asm::Operand {
         constraint: nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg),
@@ -194,7 +333,6 @@ fn lower_assembled<'tcx>(
     let mut specs = Vec::with_capacity(operands.len());
     let mut inputs: Vec<(usize, CValue<'tcx>)> = Vec::new();
     let mut outputs: Vec<(usize, crate::place::CPlace<'tcx>)> = Vec::new();
-    let mut anchors: Vec<(usize, Value)> = Vec::new();
     for (index, operand) in operands.iter().enumerate() {
         let spec = match operand {
             InlineAsmOperand::In { reg, value } => {
@@ -295,8 +433,7 @@ fn lower_assembled<'tcx>(
                 )
                 .ok_or_else(|| crate::lower::Unsupported("inline assembly sym operand that does not resolve".to_string()))?;
                 let func = fx.mcx.get_func(instance)?;
-                let addr = fx.b.func_addr(func);
-                anchors.push((index, addr));
+                anchor(fx.mcx, func)?;
                 sym_operand(fx.mcx.module.funcs[func.index()].name.clone())
             }
             InlineAsmOperand::SymStatic { def_id } => {
@@ -304,8 +441,6 @@ fn lower_assembled<'tcx>(
                     return unsupported("inline assembly sym operand of a thread local");
                 }
                 let data = crate::constant::data_for_static(fx.mcx, *def_id)?;
-                let addr = fx.b.data_addr(data, 0);
-                anchors.push((index, addr));
                 sym_operand(fx.mcx.module.datas[data.index()].name.clone())
             }
             InlineAsmOperand::Label { .. } => return unsupported("inline assembly with labels"),
@@ -346,14 +481,20 @@ fn lower_assembled<'tcx>(
             call: reloc.call,
         })
         .collect();
-    fx.mcx
-        .precompiled
-        .insert(name, nanorust_backend::Precompiled { code: helper.code, relocs });
+    fx.mcx.precompiled.insert(
+        name,
+        nanorust_backend::Precompiled {
+            code: helper.code,
+            relocs,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+        },
+    );
     let used = block
         .operands
         .iter()
         .enumerate()
-        .filter(|(_, operand)| operand.input || operand.symbol.is_some() || (operand.output && !operand.clobber_only))
+        .filter(|(_, operand)| operand.input || (operand.output && !operand.clobber_only))
         .map(|(index, _)| index + 1)
         .max()
         .unwrap_or(1);
@@ -362,9 +503,6 @@ fn lower_assembled<'tcx>(
     let output_buffer = fx.stack_slot(slots, 16)?;
     for (index, value) in inputs {
         store_input(fx, input_buffer, (index * nanorust_asm::SLOT_BYTES) as i32, value)?;
-    }
-    for (index, addr) in anchors {
-        fx.b.store(MemFlags::aligned(8), addr, input_buffer, (index * nanorust_asm::SLOT_BYTES) as i32);
     }
     fx.b.call(func, &[input_buffer, output_buffer], &[]);
     if block.noreturn || targets.is_empty() {

@@ -40,6 +40,8 @@ pub struct PrecompiledReloc {
 pub struct Precompiled {
     pub code: Vec<u8>,
     pub relocs: Vec<PrecompiledReloc>,
+    pub linkage: Linkage,
+    pub visibility: Visibility,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -275,14 +277,16 @@ pub fn write_object_with(
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
                 let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, 16);
                 let offset = object.append(section, &helper.code, 16);
+                assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                 let symbol = object.define(
                     &function.name,
-                    Binding::Local,
+                    binding(helper.linkage),
                     SymbolKind::Func,
                     section,
                     offset,
                     helper.code.len() as u64,
                 );
+                object.symbol_mut(symbol).visibility = visibility(helper.visibility);
                 precompiled_sections.push((section, offset, helper));
                 func_symbols.push(symbol);
                 func_sections.push(None);

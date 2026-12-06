@@ -275,6 +275,21 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
     Ok(text)
 }
 
+pub fn assemble_naked(block: &Block) -> Result<Helper, AsmError> {
+    if let Some(operand) = block
+        .operands
+        .iter()
+        .find(|operand| operand.constant.is_none() && operand.symbol.is_none())
+    {
+        return Err(AsmError::Unsupported(format!("naked operand {operand:?}")));
+    }
+    let assigned = vec![None; block.operands.len()];
+    let text = render(block, &assigned)?;
+    let symbols: Vec<String> = block.operands.iter().filter_map(|operand| operand.symbol.clone()).collect();
+    let (code, relocs) = assemble(&text, block.att_syntax, &symbols)?;
+    Ok(Helper { code, relocs })
+}
+
 pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
     let assigned = assign(block)?;
     let text = render(block, &assigned)?;

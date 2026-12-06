@@ -1794,6 +1794,9 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     if line.is_empty() {
         return Ok(());
     }
+    if line.starts_with(".cfi_") {
+        return Ok(());
+    }
     if line.starts_with('.') {
         return Err(AsmError::Unsupported(format!("directive {line}")));
     }

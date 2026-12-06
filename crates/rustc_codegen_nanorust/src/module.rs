@@ -228,22 +228,31 @@ impl<'tcx> ModuleCx<'tcx> {
         let tcx = self.tcx;
         let cgu = tcx.codegen_unit(cgu_name);
         let items = cgu.items_in_deterministic_order(tcx);
-        for (item, data) in &items {
+        let mut naked = std::collections::BTreeSet::new();
+        for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
                 let attrs = tcx.codegen_instance_attrs(instance.def);
-                if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
-                    return unsupported(format!("naked function {}", self.symbol_name(*instance)));
-                }
                 let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
+                if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                    self.declare_instance(*instance, Linkage::Import, Visibility::Default)?;
+                    naked.insert(index);
+                    continue;
+                }
                 self.declare_instance(*instance, linkage, visibility)?;
             }
         }
         let survey = std::env::var_os("NANORUST_SURVEY");
         let mut first_error: Option<Unsupported> = None;
-        for (item, data) in &items {
+        for (index, (item, data)) in items.iter().enumerate() {
             match item {
                 MonoItem::Fn(instance) => {
-                    let Err(error) = crate::lower::lower_fn(self, *instance) else {
+                    let lowered = if naked.contains(&index) {
+                        let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
+                        crate::asm::lower_naked(self, *instance, linkage, visibility)
+                    } else {
+                        crate::lower::lower_fn(self, *instance)
+                    };
+                    let Err(error) = lowered else {
                         continue;
                     };
                     let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
