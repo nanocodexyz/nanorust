@@ -255,7 +255,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if layout.is_unsized() {
             return unsupported(format!("unsized local of {}", layout.ty));
         }
-        if !needs_addr && !layout.is_zst() && matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) {
+        if !needs_addr
+            && !layout.is_zst()
+            && (matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. })
+                || crate::place::is_simd128(self.tcx, layout))
+        {
             return CPlace::new_vars(self, layout);
         }
         CPlace::new_stack_slot(self, layout)
@@ -537,6 +541,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 return Ok(());
             }
             return unsupported(format!("transmute between sizes {} -> {}", value.layout.ty, dest.layout.ty));
+        }
+        if let CValueInner::Val(scalar) = value.inner
+            && crate::place::is_simd128(self.tcx, dest.layout)
+            && self.b.body.value_type(scalar).bytes() == 16
+        {
+            let converted = self.convert(scalar, Type::V128)?;
+            return dest.write_cvalue(self, CValue::by_val(converted, dest.layout));
         }
         match (value.inner, dest.layout.backend_repr) {
             (CValueInner::Val(scalar), BackendRepr::Scalar(dest_scalar)) => {

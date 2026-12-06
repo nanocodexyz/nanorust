@@ -246,6 +246,10 @@ fn should_inline(module: &Module, graph: &CallGraph, costs: &[u32], caller: Func
     if callee == caller || graph.scc[callee.index()] == graph.scc[caller.index()] || !inlinable(module, callee) {
         return false;
     }
+    let (caller_function, callee_function) = (module.func(caller), module.func(callee));
+    if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
+        return false;
+    }
     let callee_body = module.func(callee).body.as_ref().expect("checked");
     if is_invoke && calls_anything(callee_body) {
         return false;

@@ -1,6 +1,6 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, CValueInner};
-use nanorust_ir::{BinaryOp, CastOp, FloatCC, IntCC, MemFlags, OverflowOp, Type, UnaryOp, Value};
+use nanorust_ir::{BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, X86Op};
 use rustc_abi::BackendRepr;
 use rustc_middle::mir::interpret::GlobalAlloc;
 use rustc_middle::mir::{ConstValue, Operand};
@@ -242,6 +242,25 @@ pub fn lower_simd<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spann
     for arg in args {
         values.push(fx.lower_operand(&arg.node)?);
     }
+    if try_v128(fx, name, args, &values, dest)? {
+        return Ok(());
+    }
+    if dest.is_vars() {
+        let temp = CPlace::new_stack_slot(fx, dest.layout)?;
+        lower_simd_lanes(fx, name, args, values, temp)?;
+        let value = temp.to_cvalue(fx)?;
+        return dest.write_cvalue(fx, value);
+    }
+    lower_simd_lanes(fx, name, args, values, dest)
+}
+
+fn lower_simd_lanes<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    values: Vec<CValue<'tcx>>,
+    dest: CPlace<'tcx>,
+) -> R<()> {
     match name {
         "simd_add"
         | "simd_sub"
@@ -535,16 +554,17 @@ pub fn lower_simd<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spann
     }
 }
 
-pub fn vector_abi_type(layout: TyAndLayout<'_>) -> R<Type> {
+pub fn vector_abi_type(tcx: ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> R<Type> {
     match layout.size.bytes() {
         8 => Ok(Type::I64),
+        16 if crate::place::is_simd128(tcx, layout) => Ok(Type::V128),
         16 => Ok(Type::I128),
         other => unsupported(format!("SIMD vector of {other} bytes at a call boundary")),
     }
 }
 
 pub fn vector_to_abi<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
-    let ty = vector_abi_type(value.layout)?;
+    let ty = vector_abi_type(fx.tcx, value.layout)?;
     if let CValueInner::Val(scalar) = value.inner {
         return fx.convert(scalar, ty);
     }
@@ -553,6 +573,10 @@ pub fn vector_to_abi<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -
 }
 
 pub fn vector_from_abi<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: Value, layout: TyAndLayout<'tcx>) -> R<CValue<'tcx>> {
+    if crate::place::is_simd128(fx.tcx, layout) {
+        let value = fx.convert(value, Type::V128)?;
+        return Ok(CValue::by_val(value, layout));
+    }
     let slot = fx.stack_slot(layout.size.bytes(), layout.align.bytes())?;
     fx.b.store(MemFlags::aligned(1), value, slot, 0);
     Ok(CValue::by_ref(slot, layout))
@@ -650,6 +674,22 @@ pub fn lower_llvm_intrinsic<'tcx>(
     for arg in args {
         values.push(fx.lower_operand(&arg.node)?);
     }
+    if try_x86(fx, name, &values, dest)? {
+        return Ok(true);
+    }
+    if dest.is_vars() && crate::place::is_simd128(fx.tcx, dest.layout) {
+        let temp = CPlace::new_stack_slot(fx, dest.layout)?;
+        if !lower_llvm_intrinsic_values(fx, name, values, temp)? {
+            return Ok(false);
+        }
+        let value = temp.to_cvalue(fx)?;
+        dest.write_cvalue(fx, value)?;
+        return Ok(true);
+    }
+    lower_llvm_intrinsic_values(fx, name, values, dest)
+}
+
+fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: Vec<CValue<'tcx>>, dest: CPlace<'tcx>) -> R<bool> {
     match name {
         "llvm.x86.sse2.pause" | "llvm.aarch64.isb" => Ok(true),
         "llvm.x86.xgetbv" => {
@@ -1198,4 +1238,297 @@ fn operand_scalar<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::lay
         return unsupported(format!("non-scalar intrinsic result field {}", layout.ty));
     };
     crate::module::scalar_type(fx.tcx, scalar)
+}
+
+fn vlanes_for<'tcx>(fx: &FunctionCx<'_, 'tcx>, ty: Ty<'tcx>) -> Option<VLanes> {
+    if !ty.is_simd() {
+        return None;
+    }
+    let (count, elem) = ty.simd_size_and_type(fx.tcx);
+    let BackendRepr::Scalar(scalar) = fx.layout_of(elem).backend_repr else {
+        return None;
+    };
+    let lane = crate::module::scalar_type(fx.tcx, scalar).ok()?;
+    match (lane, count) {
+        (Type::I8, 16) => Some(VLanes::I8x16),
+        (Type::I16, 8) => Some(VLanes::I16x8),
+        (Type::I32, 4) => Some(VLanes::I32x4),
+        (Type::I64, 2) | (Type::Ptr, 2) => Some(VLanes::I64x2),
+        (Type::F32, 4) => Some(VLanes::F32x4),
+        (Type::F64, 2) => Some(VLanes::F64x2),
+        _ => None,
+    }
+}
+
+fn v128<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+    let scalar = value.load_scalar(fx)?;
+    fx.convert(scalar, Type::V128)
+}
+
+fn vsplat_int(fx: &mut FunctionCx<'_, '_>, lanes: VLanes, imm: u128) -> Value {
+    let lane = lanes.lane();
+    let value = fx.b.iconst(lane, imm);
+    fx.b.splat(lanes, value)
+}
+
+fn vsign_bias(fx: &mut FunctionCx<'_, '_>, lanes: VLanes) -> Value {
+    vsplat_int(fx, lanes, 1u128 << (lanes.lane_bits() - 1))
+}
+
+fn vnot(fx: &mut FunctionCx<'_, '_>, value: Value) -> Value {
+    let ones = vsplat_int(fx, VLanes::I64x2, u128::from(u64::MAX));
+    fx.b.vector(VectorOp::Xor, VLanes::I64x2, value, ones)
+}
+
+fn const_index<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Option<u128> {
+    let Operand::Constant(constant) = operand else {
+        return None;
+    };
+    let value = fx.monomorphize(constant.const_);
+    match value.eval(fx.tcx, ty::TypingEnv::fully_monomorphized(), constant.span).ok()? {
+        ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Int(int)) => Some(int.to_bits(int.size())),
+        _ => None,
+    }
+}
+
+fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
+    match fx.mcx.instances.get(&fx.instance) {
+        Some(id) => fx.mcx.module.funcs[id.index()].target_features,
+        None => 0,
+    }
+}
+
+fn try_v128<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    values: &[CValue<'tcx>],
+    dest: CPlace<'tcx>,
+) -> R<bool> {
+    let Some(first) = values.first() else {
+        return Ok(false);
+    };
+    let dest_vector = crate::place::is_simd128(fx.tcx, dest.layout);
+    if !crate::place::is_simd128(fx.tcx, first.layout) && !(name == "simd_splat" && dest_vector) {
+        return Ok(false);
+    }
+    let source_lanes = vlanes_for(fx, first.layout.ty);
+    let dest_lanes = if dest_vector { vlanes_for(fx, dest.layout.ty) } else { None };
+    let result = match name {
+        "simd_add"
+        | "simd_sub"
+        | "simd_mul"
+        | "simd_and"
+        | "simd_or"
+        | "simd_xor"
+        | "simd_div"
+        | "simd_saturating_add"
+        | "simd_saturating_sub" => {
+            let Some(lanes) = source_lanes else {
+                return Ok(false);
+            };
+            if !dest_vector || values.len() != 2 || !crate::place::is_simd128(fx.tcx, values[1].layout) {
+                return Ok(false);
+            }
+            let is_signed = signed(first.layout.ty.simd_size_and_type(fx.tcx).1);
+            let op = match (name, lanes.is_float(), is_signed) {
+                ("simd_add", _, _) => VectorOp::Add,
+                ("simd_sub", _, _) => VectorOp::Sub,
+                ("simd_mul", _, _) => VectorOp::Mul,
+                ("simd_and", _, _) => VectorOp::And,
+                ("simd_or", _, _) => VectorOp::Or,
+                ("simd_xor", _, _) => VectorOp::Xor,
+                ("simd_div", true, _) => VectorOp::Div,
+                ("simd_saturating_add", false, true) => VectorOp::AddSatS,
+                ("simd_saturating_add", false, false) => VectorOp::AddSatU,
+                ("simd_saturating_sub", false, true) => VectorOp::SubSatS,
+                ("simd_saturating_sub", false, false) => VectorOp::SubSatU,
+                _ => return Ok(false),
+            };
+            if !op.legal(lanes) {
+                return Ok(false);
+            }
+            let a = v128(fx, values[0])?;
+            let b = v128(fx, values[1])?;
+            fx.b.vector(op, lanes, a, b)
+        }
+        "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
+            let (Some(lanes), Some(out)) = (source_lanes, dest_lanes) else {
+                return Ok(false);
+            };
+            if out.lane_bits() != lanes.lane_bits() || out.is_float() {
+                return Ok(false);
+            }
+            let mut a = v128(fx, values[0])?;
+            let mut b = v128(fx, values[1])?;
+            if lanes.is_float() {
+                match name {
+                    "simd_eq" => fx.b.vector(VectorOp::CmpEq, lanes, a, b),
+                    "simd_ne" => {
+                        let equal = fx.b.vector(VectorOp::CmpEq, lanes, a, b);
+                        vnot(fx, equal)
+                    }
+                    "simd_lt" => fx.b.vector(VectorOp::CmpLt, lanes, a, b),
+                    "simd_le" => fx.b.vector(VectorOp::CmpLe, lanes, a, b),
+                    "simd_gt" => fx.b.vector(VectorOp::CmpLt, lanes, b, a),
+                    _ => fx.b.vector(VectorOp::CmpLe, lanes, b, a),
+                }
+            } else {
+                if !signed(first.layout.ty.simd_size_and_type(fx.tcx).1) && !matches!(name, "simd_eq" | "simd_ne") {
+                    let bias = vsign_bias(fx, lanes);
+                    a = fx.b.vector(VectorOp::Xor, lanes, a, bias);
+                    b = fx.b.vector(VectorOp::Xor, lanes, b, bias);
+                }
+                match name {
+                    "simd_eq" => fx.b.vector(VectorOp::CmpEq, lanes, a, b),
+                    "simd_ne" => {
+                        let equal = fx.b.vector(VectorOp::CmpEq, lanes, a, b);
+                        vnot(fx, equal)
+                    }
+                    "simd_gt" => fx.b.vector(VectorOp::CmpGtS, lanes, a, b),
+                    "simd_lt" => fx.b.vector(VectorOp::CmpGtS, lanes, b, a),
+                    "simd_le" => {
+                        let greater = fx.b.vector(VectorOp::CmpGtS, lanes, a, b);
+                        vnot(fx, greater)
+                    }
+                    _ => {
+                        let less = fx.b.vector(VectorOp::CmpGtS, lanes, b, a);
+                        vnot(fx, less)
+                    }
+                }
+            }
+        }
+        "simd_splat" => {
+            let Some(lanes) = dest_lanes else {
+                return Ok(false);
+            };
+            let scalar = values[0].load_scalar(fx)?;
+            let scalar = fx.convert(scalar, lanes.lane())?;
+            fx.b.splat(lanes, scalar)
+        }
+        "simd_select" => {
+            if !dest_vector
+                || values.len() != 3
+                || !crate::place::is_simd128(fx.tcx, values[1].layout)
+                || !crate::place::is_simd128(fx.tcx, values[2].layout)
+            {
+                return Ok(false);
+            }
+            let Some(mask_lanes) = source_lanes else {
+                return Ok(false);
+            };
+            if mask_lanes.is_float() || dest_lanes.map(|out| out.lane_bits()) != Some(mask_lanes.lane_bits()) {
+                return Ok(false);
+            }
+            let mask = v128(fx, values[0])?;
+            let a = v128(fx, values[1])?;
+            let b = v128(fx, values[2])?;
+            let take = fx.b.vector(VectorOp::And, VLanes::I64x2, mask, a);
+            let keep = fx.b.vector(VectorOp::AndNot, VLanes::I64x2, mask, b);
+            fx.b.vector(VectorOp::Or, VLanes::I64x2, take, keep)
+        }
+        "simd_bitmask" => {
+            let Some(lanes) = source_lanes else {
+                return Ok(false);
+            };
+            if !matches!(lanes, VLanes::I8x16 | VLanes::I32x4 | VLanes::I64x2) {
+                return Ok(false);
+            }
+            let a = v128(fx, values[0])?;
+            let mask = fx.b.movemask(lanes, a);
+            write_scalar(fx, dest, mask)?;
+            return Ok(true);
+        }
+        "simd_extract" => {
+            let Some(lanes) = source_lanes else {
+                return Ok(false);
+            };
+            let Some(index) = const_index(fx, &args[1].node) else {
+                return Ok(false);
+            };
+            if index >= u128::from(lanes.count()) || !matches!(dest.layout.backend_repr, BackendRepr::Scalar(_)) {
+                return Ok(false);
+            }
+            let a = v128(fx, values[0])?;
+            let lane = fx.b.extract_lane(lanes, a, index as u8);
+            let BackendRepr::Scalar(scalar) = dest.layout.backend_repr else {
+                return Ok(false);
+            };
+            let ty = crate::module::scalar_type(fx.tcx, scalar)?;
+            let lane = fx.convert(lane, ty)?;
+            dest.write_cvalue(fx, CValue::by_val(lane, dest.layout))?;
+            return Ok(true);
+        }
+        "simd_insert" => {
+            let Some(lanes) = source_lanes else {
+                return Ok(false);
+            };
+            let Some(index) = const_index(fx, &args[1].node) else {
+                return Ok(false);
+            };
+            if !dest_vector || index >= u128::from(lanes.count()) {
+                return Ok(false);
+            }
+            let a = v128(fx, values[0])?;
+            let scalar = values[2].load_scalar(fx)?;
+            let scalar = fx.convert(scalar, lanes.lane())?;
+            fx.b.insert_lane(lanes, a, scalar, index as u8)
+        }
+        "simd_shuffle" => {
+            let (Some(lanes), Some(out)) = (source_lanes, dest_lanes) else {
+                return Ok(false);
+            };
+            if lanes.lane_bits() != out.lane_bits() || !crate::place::is_simd128(fx.tcx, values[1].layout) {
+                return Ok(false);
+            }
+            let Ok(indices) = rustc_middle::ty::print::with_no_trimmed_paths!(const_u32s(fx, &args[2].node)) else {
+                return Ok(false);
+            };
+            let width = (lanes.lane_bits() / 8) as usize;
+            if indices.len() * width != 16 {
+                return Ok(false);
+            }
+            let mut mask = [0u8; 16];
+            for (position, source) in indices.iter().enumerate() {
+                let source = *source as usize;
+                if source >= 2 * lanes.count() as usize {
+                    return Ok(false);
+                }
+                for byte in 0..width {
+                    mask[position * width + byte] = (source * width + byte) as u8;
+                }
+            }
+            let a = v128(fx, values[0])?;
+            let b = v128(fx, values[1])?;
+            fx.b.shuffle(a, b, mask)
+        }
+        _ => return Ok(false),
+    };
+    dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+    Ok(true)
+}
+
+fn try_x86<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if !crate::place::is_simd128(fx.tcx, dest.layout) || !values.iter().all(|value| crate::place::is_simd128(fx.tcx, value.layout)) {
+        return Ok(false);
+    }
+    let op = match name {
+        "llvm.x86.sha256rnds2" => X86Op::Sha256Rnds2,
+        "llvm.x86.sha256msg1" => X86Op::Sha256Msg1,
+        "llvm.x86.sha256msg2" => X86Op::Sha256Msg2,
+        "llvm.x86.ssse3.pshuf.b.128" => X86Op::Pshufb,
+        "llvm.x86.sse2.pmadd.wd" => X86Op::Pmaddwd,
+        "llvm.x86.sse2.psad.bw" => X86Op::Psadbw,
+        _ => return Ok(false),
+    };
+    if values.len() != op.arity() || function_features(fx) & op.feature() != op.feature() {
+        return Ok(false);
+    }
+    let mut operands = Vec::with_capacity(values.len());
+    for value in values {
+        operands.push(v128(fx, *value)?);
+    }
+    let result = fx.b.x86(op, &operands, 0);
+    dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+    Ok(true)
 }

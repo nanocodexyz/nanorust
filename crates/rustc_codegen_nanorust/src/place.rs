@@ -36,6 +36,12 @@ pub struct CPlace<'tcx> {
     pub layout: TyAndLayout<'tcx>,
 }
 
+pub fn is_simd128(tcx: rustc_middle::ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> bool {
+    matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
+        && layout.size.bytes() == 16
+        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+}
+
 pub fn align_flags(align: u64) -> MemFlags {
     let align = align.clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX));
     MemFlags::aligned(1u32 << (63 - align.leading_zeros()))
@@ -93,6 +99,9 @@ impl<'tcx> CValue<'tcx> {
         match self.inner {
             CValueInner::Val(value) => Ok(value),
             CValueInner::Ref(ptr, None) => {
+                if is_simd128(fx.tcx, self.layout) {
+                    return Ok(fx.b.load(Type::V128, align_flags(self.layout.align.bytes()), ptr, 0));
+                }
                 let BackendRepr::Scalar(scalar) = self.layout.backend_repr else {
                     return unsupported(format!("scalar load of {}", self.layout.ty));
                 };
@@ -213,6 +222,14 @@ impl<'tcx> CPlace<'tcx> {
 
     pub fn new_vars(fx: &mut FunctionCx<'_, 'tcx>, layout: TyAndLayout<'tcx>) -> R<CPlace<'tcx>> {
         let parts = match layout.backend_repr {
+            BackendRepr::SimdVector { .. } if is_simd128(fx.tcx, layout) => [
+                Some(VarPart {
+                    var: fx.b.declare_var(Type::V128),
+                    offset: 0,
+                    ty: Type::V128,
+                }),
+                None,
+            ],
             BackendRepr::Scalar(scalar) => {
                 let ty = crate::module::scalar_type(fx.tcx, scalar)?;
                 [
@@ -248,6 +265,10 @@ impl<'tcx> CPlace<'tcx> {
         })
     }
 
+    pub fn is_vars(&self) -> bool {
+        matches!(self.inner, CPlaceInner::Vars(_))
+    }
+
     pub fn addr(self) -> R<(Value, Option<Value>)> {
         match self.inner {
             CPlaceInner::Addr(ptr, meta) => Ok((ptr, meta)),
@@ -274,6 +295,14 @@ impl<'tcx> CPlace<'tcx> {
                     return Ok(CValue::zst(fx, self.layout));
                 }
                 match self.layout.backend_repr {
+                    BackendRepr::SimdVector { .. } if is_simd128(fx.tcx, self.layout) => {
+                        let Some(part) = CPlace::part_at(&parts, 0, 16) else {
+                            return unsupported(format!("register view of {}", self.layout.ty));
+                        };
+                        let value = fx.b.use_var(part.var);
+                        let value = fx.convert(value, Type::V128)?;
+                        Ok(CValue::by_val(value, self.layout))
+                    }
                     BackendRepr::Scalar(scalar) => {
                         let ty = crate::module::scalar_type(fx.tcx, scalar)?;
                         let Some(part) = CPlace::part_at(&parts, 0, u64::from(ty.bytes())) else {
@@ -394,7 +423,7 @@ impl<'tcx> CPlace<'tcx> {
                     return Ok(CPlace::for_ptr(ptr, field_layout));
                 }
                 let view = match field_layout.backend_repr {
-                    BackendRepr::Scalar(_) => {
+                    BackendRepr::Scalar(_) | BackendRepr::SimdVector { .. } => {
                         CPlace::part_at(&parts, offset, field_layout.size.bytes()).map(|part| [Some(VarPart { offset: 0, ..part }), None])
                     }
                     BackendRepr::ScalarPair { a, b, b_offset } => {

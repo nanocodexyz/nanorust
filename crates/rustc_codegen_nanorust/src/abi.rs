@@ -81,10 +81,11 @@ fn arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> R<Vec<Ab
         PassMode::Ignore => Ok(vec![]),
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
             BackendRepr::Scalar(scalar) => Ok(vec![param(crate::module::scalar_type(tcx, scalar)?, attrs)]),
-            BackendRepr::SimdVector { .. } => Ok(vec![AbiParam {
-                ty: crate::simd::vector_abi_type(arg.layout)?,
-                kind: ParamKind::Vector,
-            }]),
+            BackendRepr::SimdVector { .. } => {
+                let ty = crate::simd::vector_abi_type(tcx, arg.layout)?;
+                let kind = if ty == Type::V128 { ParamKind::Plain } else { ParamKind::Vector };
+                Ok(vec![AbiParam { ty, kind }])
+            }
             _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
