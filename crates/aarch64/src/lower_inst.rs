@@ -1951,6 +1951,10 @@ impl Lower<'_> {
             CastOp::Zext | CastOp::Sext => {
                 let signed = op == CastOp::Sext;
                 let src = self.get_one(arg)?;
+                let loaded_clean = !signed
+                    && matches!(from, Type::I8 | Type::I16 | Type::I32)
+                    && matches!(self.defining(arg), Some(InstData::Load { ty, .. }) if *ty == from);
+                let from = if loaded_clean { Type::I64 } else { from };
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.extend_into(dst, src, from, signed, size_of(to)),
                     Vals::Two(lo, hi) => {
