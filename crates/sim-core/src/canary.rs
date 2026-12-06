@@ -83,6 +83,7 @@ pub enum Canary {
     FncacheIgnoresCalleeDecl,
     FnidIgnoresNames,
     LtoFastKeepsUpstreamWeak,
+    LtoFastSkipsDataRefs,
     LinkRelativeAddend,
     LinkPatchSkipsTrampolines,
     LinkPatchKeepsChangedFunction,
@@ -210,6 +211,7 @@ impl Canary {
         Canary::FncacheIgnoresCalleeDecl,
         Canary::FnidIgnoresNames,
         Canary::LtoFastKeepsUpstreamWeak,
+        Canary::LtoFastSkipsDataRefs,
         Canary::LinkRelativeAddend,
         Canary::LinkPatchSkipsTrampolines,
         Canary::LinkPatchKeepsChangedFunction,
@@ -305,6 +307,7 @@ impl Canary {
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
             Canary::FnidIgnoresNames => "fnid-ignores-names",
             Canary::LtoFastKeepsUpstreamWeak => "lto-fast-keeps-upstream-weak",
+            Canary::LtoFastSkipsDataRefs => "lto-fast-skips-data-refs",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
             Canary::LinkPatchKeepsChangedFunction => "link-patch-keeps-changed-function",
@@ -366,7 +369,10 @@ impl Canary {
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::VerifyParallelLastError => Check::IrModules,
-            Canary::FncacheIgnoresCalleeDecl | Canary::FnidIgnoresNames | Canary::LtoFastKeepsUpstreamWeak => Check::FunctionCache,
+            Canary::FncacheIgnoresCalleeDecl
+            | Canary::FnidIgnoresNames
+            | Canary::LtoFastKeepsUpstreamWeak
+            | Canary::LtoFastSkipsDataRefs => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset

@@ -30,6 +30,7 @@ impl fmt::Display for LtoError {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct LtoInput<'a> {
     pub image: &'a Image,
     pub own: &'a Module,
@@ -633,7 +634,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                     continue;
                 }
                 live_datas[data.index()] = true;
-                if let Some(DataInit::Bytes { relocs, .. }) = &datas[data.index()].data().init {
+                if let Some(DataInit::Bytes { relocs, .. }) = &datas[data.index()].data().init
+                    && !armed(Canary::LtoFastSkipsDataRefs)
+                {
                     work.extend(relocs.iter().map(|reloc| reloc.target));
                 }
             }
@@ -687,10 +690,12 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         data.linkage = item.linkage;
         if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
             for reloc in relocs.iter_mut() {
-                reloc.target = match reloc.target {
-                    SymbolRef::Func(func) => SymbolRef::Func(FuncId(func_of_m[func.index()])),
-                    SymbolRef::Data(data) => SymbolRef::Data(DataId(data_of_m[data.index()])),
+                let (id, target) = match reloc.target {
+                    SymbolRef::Func(func) => (func_of_m[func.index()], SymbolRef::Func(FuncId(func_of_m[func.index()]))),
+                    SymbolRef::Data(data) => (data_of_m[data.index()], SymbolRef::Data(DataId(data_of_m[data.index()]))),
                 };
+                assert!(id != DEAD, "live data refers only to live symbols");
+                reloc.target = target;
             }
         }
         shell.datas.push(data);
