@@ -10,7 +10,12 @@ pub enum Object {
     Action(Digest),
     Manifests(Digest),
     Manifest(Digest, Digest),
+    Incremental(Digest),
 }
+
+pub const INCREMENTAL_SCHEMA_LINE: &str = "nanorust-incremental-v1
+";
+pub const INCREMENTAL_RECORD_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
 fn fanned(hex: &str) -> String {
     format!("{}/{hex}", &hex[..2])
@@ -22,6 +27,7 @@ pub fn path_of(object: &Object) -> String {
         Object::Action(key) => format!("{PREFIX}actions/{}", fanned(&key.hex())),
         Object::Manifests(pre_key) => format!("{PREFIX}manifests/{}/", fanned(&pre_key.hex())),
         Object::Manifest(pre_key, manifest) => format!("{PREFIX}manifests/{}/{}", fanned(&pre_key.hex()), manifest.hex()),
+        Object::Incremental(lineage) => format!("{PREFIX}incremental/{}", fanned(&lineage.hex())),
     }
 }
 
@@ -36,6 +42,7 @@ pub fn parse_path(path: &str) -> Option<Object> {
     let object = match parts.as_slice() {
         ["blobs", fan, hex] => Object::Blob(digest_in(fan, hex)?),
         ["actions", fan, hex] => Object::Action(digest_in(fan, hex)?),
+        ["incremental", fan, hex] => Object::Incremental(digest_in(fan, hex)?),
         ["manifests", fan, hex, ""] => Object::Manifests(digest_in(fan, hex)?),
         ["manifests", fan, hex, manifest] => Object::Manifest(
             digest_in(fan, hex)?,
@@ -72,6 +79,14 @@ pub fn check_upload(object: &Object, bytes: &[u8]) -> Result<(), String> {
             Ok(())
         }
         Object::Manifests(_) => Err("a manifest list is not uploaded".to_string()),
+        Object::Incremental(_) => {
+            if bytes.len() as u64 > INCREMENTAL_RECORD_BYTES_MAX || !bytes.starts_with(INCREMENTAL_SCHEMA_LINE.as_bytes()) {
+                return Err("not an incremental record".to_string());
+            }
+            std::str::from_utf8(bytes)
+                .map(|_| ())
+                .map_err(|_| "incremental record is not UTF-8".to_string())
+        }
     }
 }
 

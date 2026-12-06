@@ -49,6 +49,7 @@ pub fn object_path(store: &Store, object: &Object) -> PathBuf {
         Object::Action(key) => store.layout.action(key),
         Object::Manifests(pre_key) => store.layout.manifest_dir(pre_key),
         Object::Manifest(pre_key, manifest) => store.layout.manifest(pre_key, manifest),
+        Object::Incremental(lineage) => crate::incremental::record_path(store, lineage),
     }
 }
 
@@ -141,6 +142,39 @@ impl Mirror {
         self.remote
             .request("HEAD", &remote::path_of(object), &[])
             .is_ok_and(|response| response.status == 200)
+    }
+
+    pub fn pull_incremental(&self, store: &Store, lineage: &Digest) -> Result<bool, String> {
+        let object = Object::Incremental(*lineage);
+        if !self.fetch_into(store, &object)? {
+            return Ok(false);
+        }
+        let blobs = crate::incremental::read_record(&object_path(store, &object))
+            .map(|record| crate::incremental::blobs_of(&record))
+            .ok_or("remote sent a malformed incremental record")?;
+        self.pull_blobs(store, &blobs)?;
+        Ok(true)
+    }
+
+    pub fn push_incremental(&self, store: &Store, lineage: &Digest) -> Result<usize, String> {
+        let object = Object::Incremental(*lineage);
+        let path = object_path(store, &object);
+        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        let blobs = crate::incremental::read_record(&path)
+            .map(|record| crate::incremental::blobs_of(&record))
+            .ok_or("malformed incremental record")?;
+        let mut sent = 0usize;
+        for digest in blobs {
+            let blob = Object::Blob(digest);
+            if self.present(&blob) {
+                continue;
+            }
+            let bytes = store.read_blob(&digest).map_err(|error| error.to_string())?;
+            self.put_file(&blob, &bytes)?;
+            sent += 1;
+        }
+        self.put_file(&object, &bytes)?;
+        Ok(sent + 1)
     }
 
     pub fn push(&self, store: &Store, pre_key: &Digest, manifest: &Digest) -> Result<usize, String> {

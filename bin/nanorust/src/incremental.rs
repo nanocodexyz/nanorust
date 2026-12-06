@@ -88,6 +88,19 @@ pub fn begin(
     };
     let lineage = lineage(&identity, crate_name, incremental, cwd);
     let clock = Instant::now();
+    if !record_path(store, &lineage.key).is_file()
+        && lineage.before.is_empty()
+        && let Some(mirror) = crate::mirror::from_env(&crate::config::nanorust_home())
+    {
+        match mirror.pull_incremental(store, &lineage.key) {
+            Ok(true) => eprintln!(
+                "nanorust: {crate_name}: incremental state fetched from the remote in {}ms",
+                clock.elapsed().as_millis()
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!("nanorust: {crate_name}: incremental fetch skipped: {error}"),
+        }
+    }
     match seed(store, &lineage) {
         Ok(true) => eprintln!(
             "nanorust: {crate_name}: incremental state seeded from the store in {}ms",
@@ -160,7 +173,7 @@ pub fn records_dir(store: &Store) -> PathBuf {
     store.layout.root.join("incremental")
 }
 
-fn record_path(store: &Store, key: &Digest) -> PathBuf {
+pub fn record_path(store: &Store, key: &Digest) -> PathBuf {
     let hex = key.hex();
     records_dir(store).join(&hex[..2]).join(hex)
 }
@@ -444,7 +457,10 @@ pub fn run_snapshot(args: &[String]) -> i32 {
     let store = config.store.as_deref().map(Store::open);
     let code = match &store {
         Some(Ok(store)) => match store_session(store, &key, &staging, crate_directory, session, lock) {
-            Ok(_) => 0,
+            Ok(_) => {
+                push_remote(store, &key);
+                0
+            }
             Err(_) => 1,
         },
         _ => 1,
@@ -498,6 +514,24 @@ fn store_session(
     };
     write_atomic(&record_path(store, key), encode(&record).as_bytes(), 0o644)?;
     Ok(count)
+}
+
+pub const PUSH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+fn push_remote(store: &Store, key: &Digest) {
+    if std::env::var("NANORUST_REMOTE_PUSH").is_ok_and(|value| value == "0") {
+        return;
+    }
+    let Some(mirror) = crate::mirror::from_env(&crate::config::nanorust_home()) else {
+        return;
+    };
+    let stamp = record_path(store, key).with_extension("pushed");
+    if fs::metadata(&stamp).is_ok() && !older_than(&stamp, PUSH_INTERVAL) {
+        return;
+    }
+    if mirror.push_incremental(store, key).is_ok() {
+        let _ = write_atomic(&stamp, b"", 0o644);
+    }
 }
 
 fn collect_garbage(store: &Store) {
