@@ -5,7 +5,7 @@ use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRe
 use std::collections::{BTreeMap, HashMap};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 2;
+pub const IMAGE_VERSION: u32 = 3;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShellFunc {
@@ -122,7 +122,8 @@ pub fn summarize(
     }
 }
 
-pub fn encode_image(image: &Image) -> Vec<u8> {
+pub fn encode_image(image: &Image, chunk_items: usize) -> Vec<u8> {
+    assert!((1..=CHUNK_ITEMS_MAX).contains(&chunk_items));
     let mut out = Writer { bytes: Vec::new() };
     out.bytes.extend_from_slice(IMAGE_MAGIC);
     out.u32(IMAGE_VERSION);
@@ -133,6 +134,7 @@ pub fn encode_image(image: &Image) -> Vec<u8> {
         OptLevel::Template => 2,
     });
     out.bytes.extend_from_slice(&image.salt);
+    out.u32(chunk_items as u32);
     out.u32(image.sigs.len() as u32);
     for sig in &image.sigs {
         out.signature(sig);
@@ -141,8 +143,9 @@ pub fn encode_image(image: &Image) -> Vec<u8> {
     for target in &image.refs {
         out.symbol(*target);
     }
-    out.u32(image.funcs.len() as u32);
-    for function in &image.funcs {
+    let starts = begin_chunks(&mut out, image.funcs.len(), chunk_items);
+    for (index, function) in image.funcs.iter().enumerate() {
+        mark_chunk(&mut out, starts, index, chunk_items);
         out.bytes(function.name.as_bytes());
         out.u32(function.sig);
         out.index_of(Linkage::ALL, function.linkage);
@@ -155,10 +158,13 @@ pub fn encode_image(image: &Image) -> Vec<u8> {
         out.u32(function.refs_start);
         out.u32(function.refs_end);
     }
-    out.u32(image.datas.len() as u32);
-    for data in &image.datas {
+    end_chunks(&mut out, starts, image.funcs.len(), chunk_items);
+    let starts = begin_chunks(&mut out, image.datas.len(), chunk_items);
+    for (index, data) in image.datas.iter().enumerate() {
+        mark_chunk(&mut out, starts, index, chunk_items);
         out.data(data);
     }
+    end_chunks(&mut out, starts, image.datas.len(), chunk_items);
     out.u32(image.precompiled.len() as u32);
     for (name, helper) in &image.precompiled {
         out.precompiled(name, helper);
@@ -173,7 +179,106 @@ pub fn encode_image(image: &Image) -> Vec<u8> {
     out.bytes
 }
 
-pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
+pub const CHUNK_ITEMS: usize = 8192;
+pub const CHUNK_ITEMS_MAX: usize = 1 << 20;
+
+fn chunk_count(items: usize, chunk_items: usize) -> usize {
+    items.div_ceil(chunk_items)
+}
+
+fn begin_chunks(out: &mut Writer, items: usize, chunk_items: usize) -> usize {
+    out.u32(items as u32);
+    let starts = out.bytes.len();
+    for _ in 0..=chunk_count(items, chunk_items) {
+        out.u64(0);
+    }
+    starts
+}
+
+fn patch_offset(out: &mut Writer, starts: usize, chunk: usize) {
+    let at = out.bytes.len() as u64;
+    let slot = starts + chunk * 8;
+    out.bytes[slot..slot + 8].copy_from_slice(&at.to_le_bytes());
+}
+
+fn mark_chunk(out: &mut Writer, starts: usize, index: usize, chunk_items: usize) {
+    if index.is_multiple_of(chunk_items) {
+        patch_offset(out, starts, index / chunk_items);
+    }
+}
+
+fn end_chunks(out: &mut Writer, starts: usize, items: usize, chunk_items: usize) {
+    patch_offset(out, starts, chunk_count(items, chunk_items));
+}
+
+fn read_chunked<T: Send>(
+    reader: &mut Reader<'_>,
+    threads: usize,
+    chunk_items: usize,
+    item_bytes_min: usize,
+    decode: &(dyn Fn(&mut Reader<'_>) -> Result<T, String> + Sync),
+) -> Result<Vec<T>, String> {
+    let items = reader.count(item_bytes_min)?;
+    let chunks = chunk_count(items, chunk_items);
+    let mut offsets = Vec::with_capacity(chunks + 1);
+    for _ in 0..=chunks {
+        let offset = reader.u64()? as usize;
+        if offset > reader.data.len() || offsets.last().is_some_and(|last| offset < *last) || offset < reader.at {
+            return Err("LTO image chunk offset out of order".to_string());
+        }
+        offsets.push(offset);
+    }
+    let data = reader.data;
+    let decode_chunk = |chunk: usize| -> Result<Vec<T>, String> {
+        let count = chunk_items.min(items - chunk * chunk_items);
+        let mut part = Reader { data, at: offsets[chunk] };
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(decode(&mut part)?);
+        }
+        if part.at != offsets[chunk + 1] {
+            return Err("LTO image chunk length mismatch".to_string());
+        }
+        Ok(out)
+    };
+    let mut results: Vec<(usize, Result<Vec<T>, String>)> = Vec::with_capacity(chunks);
+    if threads <= 1 || chunks <= 1 {
+        for chunk in 0..chunks {
+            results.push((chunk, decode_chunk(chunk)));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(chunks))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let chunk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if chunk >= chunks {
+                                break;
+                            }
+                            done.push((chunk, decode_chunk(chunk)));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                results.extend(worker.join().expect("image decoder panicked"));
+            }
+        });
+        results.sort_by_key(|(chunk, _)| *chunk);
+    }
+    let mut out = Vec::with_capacity(items);
+    for (_, part) in results {
+        out.extend(part?);
+    }
+    reader.at = offsets[chunks];
+    Ok(out)
+}
+
+pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
     let mut reader = Reader { data: bytes, at: 0 };
     if reader.take(IMAGE_MAGIC.len())? != IMAGE_MAGIC {
         return Err("not an LTO image".to_string());
@@ -190,6 +295,10 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         other => return Err(format!("opt level {other}")),
     };
     let salt: [u8; SALT_BYTES] = reader.take(SALT_BYTES)?.try_into().expect("salt bytes");
+    let chunk_items = reader.u32()? as usize;
+    if chunk_items == 0 || chunk_items > CHUNK_ITEMS_MAX {
+        return Err(format!("LTO image chunk size {chunk_items}"));
+    }
     let count = reader.count(4)?;
     let mut sigs = Vec::with_capacity(count);
     for _ in 0..count {
@@ -200,9 +309,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
     for _ in 0..count {
         refs.push(reader.symbol()?);
     }
-    let count = reader.count(48)?;
-    let mut funcs = Vec::with_capacity(count);
-    for _ in 0..count {
+    let (sig_count, ref_count) = (sigs.len(), refs.len());
+    let funcs = read_chunked(&mut reader, threads, chunk_items, 48, &|reader: &mut Reader<'_>| {
         let function = ShellFunc {
             name: reader.string()?,
             sig: reader.u32()?,
@@ -216,16 +324,12 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
             refs_start: reader.u32()?,
             refs_end: reader.u32()?,
         };
-        if function.sig as usize >= sigs.len() || function.refs_start > function.refs_end || function.refs_end as usize > refs.len() {
+        if function.sig as usize >= sig_count || function.refs_start > function.refs_end || function.refs_end as usize > ref_count {
             return Err(format!("LTO image function {} out of range", function.name));
         }
-        funcs.push(function);
-    }
-    let count = reader.count(8)?;
-    let mut datas = Vec::with_capacity(count);
-    for _ in 0..count {
-        datas.push(reader.data()?);
-    }
+        Ok(function)
+    })?;
+    let datas = read_chunked(&mut reader, threads, chunk_items, 8, &|reader: &mut Reader<'_>| reader.data())?;
     let in_range = |target: &SymbolRef| match target {
         SymbolRef::Func(func) => func.index() < funcs.len(),
         SymbolRef::Data(data) => data.index() < datas.len(),
@@ -270,7 +374,32 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         SymbolRef::Func(func) => funcs[func.index()].name.as_str(),
         SymbolRef::Data(data) => datas[data.index()].name.as_str(),
     };
-    if !names.windows(2).all(|pair| name_of(&pair[0]) < name_of(&pair[1])) {
+    let sorted = |range: std::ops::Range<usize>| names[range].windows(2).all(|pair| name_of(&pair[0]) < name_of(&pair[1]));
+    let spans: Vec<std::ops::Range<usize>> = (0..names.len().saturating_sub(1))
+        .step_by(CHUNK_ITEMS)
+        .map(|start| start..(start + CHUNK_ITEMS + 1).min(names.len()))
+        .collect();
+    let all_sorted = if threads <= 1 {
+        spans.iter().all(|span| sorted(span.clone()))
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(spans.len().max(1)) {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(span) = spans.get(index) else { break };
+                        if !sorted(span.clone()) {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        !failed.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    if !all_sorted {
         return Err("LTO image name index is not strictly sorted".to_string());
     }
     Ok(Image {

@@ -1,8 +1,10 @@
 use crate::driver::{NanoModule, component, lto_threads, merge_for_lto, since_start, timing};
 use nanorust_backend::Precompiled;
+use nanorust_fncache::RecordStore;
 use nanorust_fncache::{KeyContext, digest};
 use nanorust_lto::{
-    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, generate, prepare, reference_link_and_generate, summarize, write,
+    LtoError, LtoInput, Pack, ReferenceInput, build_pack, decode_image, encode_image, generate, prepare, reference_link_and_generate,
+    summarize, write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -40,6 +42,19 @@ fn identity(rlibs: &[PathBuf], context: &KeyContext) -> Option<String> {
         bytes.extend_from_slice(&metadata.ino().to_le_bytes());
     }
     Some(digest(&bytes).hex())
+}
+
+fn write_pack(path: &Path, pack: Option<&Pack<'_>>, store: &crate::fncache::DirStore, keys: Vec<nanorust_fncache::Key>) {
+    let mut entries: Vec<(nanorust_fncache::Key, Vec<u8>)> = Vec::with_capacity(keys.len());
+    let mut record = Vec::new();
+    for key in keys {
+        if let Some(bytes) = pack.and_then(|pack| pack.get(key)) {
+            entries.push((key, bytes.to_vec()));
+        } else if store.get(key, &mut record) {
+            entries.push((key, record.clone()));
+        }
+    }
+    write_image(path, &build_pack(&mut entries));
 }
 
 fn write_image(path: &Path, bytes: &[u8]) {
@@ -94,13 +109,16 @@ pub fn fat_lto(
         && let Ok(bytes) = std::fs::read(path)
     {
         let start = Instant::now();
-        match decode_image(&bytes) {
+        match decode_image(&bytes, threads) {
             Ok(image) if image.target == target && image.opt == opt && image.salt == salt => {
                 timing(
                     &format!("load LTO image ({} functions, {} bytes)", image.funcs.len(), bytes.len()),
                     start,
                 );
                 component("lto-image", start, bytes.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
+                let pack_path = path.with_extension("pack");
+                let pack_bytes = std::fs::read(&pack_path).ok();
+                let pack = pack_bytes.as_deref().and_then(|bytes| Pack::parse(bytes).ok());
                 let start = Instant::now();
                 let input = LtoInput {
                     image: &image,
@@ -112,6 +130,7 @@ pub fn fat_lto(
                     store: &store,
                     threads,
                     identities,
+                    pack: pack.as_ref(),
                 };
                 let incremental = (|| {
                     let mut prepared = prepare(&input)?;
@@ -122,7 +141,8 @@ pub fn fat_lto(
                         prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
                     );
                     let generate_start = Instant::now();
-                    let generated = generate(&mut prepared, &input)?;
+                    let mut generated = generate(&mut prepared, &input)?;
+                    let image_keys = generated.take_image_keys();
                     timing("incremental LTO: function records", generate_start);
                     component(
                         "codegen",
@@ -133,10 +153,15 @@ pub fn fat_lto(
                     let object = write(&prepared, generated, &input)?;
                     timing("incremental LTO: write object", write_start);
                     component("object", write_start, object.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
-                    Ok::<_, LtoError>((object, prepared.stats))
+                    Ok::<_, LtoError>((object, prepared.stats, image_keys))
                 })();
                 match incremental {
-                    Ok((object, stats)) => {
+                    Ok((object, stats, image_keys)) => {
+                        if pack.is_none() || stats.pack_misses > 0 {
+                            let start = Instant::now();
+                            write_pack(&pack_path, pack.as_ref(), &store, image_keys);
+                            timing("write LTO record pack", start);
+                        }
                         timing(&format!("incremental LTO: {stats:?}"), start);
                         return Ok(Output::Object(object));
                     }
@@ -186,7 +211,7 @@ pub fn fat_lto(
     if let Some(path) = &image_path {
         let start = Instant::now();
         let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept);
-        write_image(path, &encode_image(&image));
+        write_image(path, &encode_image(&image, nanorust_lto::CHUNK_ITEMS));
         timing("write LTO image", start);
     }
     let start = Instant::now();

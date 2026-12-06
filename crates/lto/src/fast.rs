@@ -1,4 +1,5 @@
 use crate::image::Image;
+use crate::pack::Pack;
 use nanorust_backend::{BackendError, CodeGenerator, CodeReloc, CodeTarget, CompiledFunction, Precompiled};
 use nanorust_fncache::{Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id};
 use nanorust_ir::{
@@ -41,6 +42,7 @@ pub struct LtoInput<'a> {
     pub store: &'a (dyn RecordStore + Sync),
     pub threads: usize,
     pub identities: bool,
+    pub pack: Option<&'a Pack<'a>>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -53,6 +55,8 @@ pub struct FastStats {
     pub hits: usize,
     pub own_misses: usize,
     pub own_live: usize,
+    pub pack_hits: usize,
+    pub pack_misses: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +232,8 @@ struct Worker {
     generator: Option<Box<dyn CodeGenerator>>,
     hits: usize,
     own_misses: usize,
+    pack_hits: usize,
+    pack_misses: usize,
 }
 
 type Done = (usize, Result<(CompiledFunction, Key, Key), LtoError>);
@@ -278,6 +284,16 @@ impl Worker {
         key: Key,
         refs: &[SymbolRef],
     ) -> Result<CompiledFunction, LtoError> {
+        if let (Src::Image(_), Some(pack)) = (fin.srcs[index], input.pack) {
+            if let Some(bytes) = pack.get(key)
+                && let Ok(code) = decode(key, bytes, refs)
+            {
+                self.hits += 1;
+                self.pack_hits += 1;
+                return Ok(code);
+            }
+            self.pack_misses += 1;
+        }
         if input.store.get(key, &mut self.record)
             && let Ok(code) = decode(key, &self.record, refs)
         {
@@ -380,6 +396,13 @@ pub struct Prepared<'a> {
 pub struct Generated {
     compiled: Vec<Option<CompiledFunction>>,
     ids: Vec<FnId>,
+    image_keys: Vec<Key>,
+}
+
+impl Generated {
+    pub fn take_image_keys(&mut self) -> Vec<Key> {
+        std::mem::take(&mut self.image_keys)
+    }
 }
 
 pub const SHELL_CHUNK_ITEMS: usize = 4096;
@@ -782,7 +805,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     let stats = &mut prepared.stats;
     let count = fin.shell.funcs.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut parts: Vec<(Vec<Done>, usize, usize)> = Vec::new();
+    let mut parts: Vec<(Vec<Done>, [usize; 4])> = Vec::new();
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..input.threads.clamp(1, count.max(1)))
             .map(|_| {
@@ -794,6 +817,8 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                         generator: None,
                         hits: 0,
                         own_misses: 0,
+                        pack_hits: 0,
+                        pack_misses: 0,
                     };
                     let mut scratch: Vec<u8> = Vec::new();
                     let mut done: Vec<Done> = Vec::new();
@@ -809,7 +834,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                             done.push((index, worker.generate(fin, input, index, &mut scratch)));
                         }
                     }
-                    (done, worker.hits, worker.own_misses)
+                    (done, [worker.hits, worker.own_misses, worker.pack_hits, worker.pack_misses])
                 })
             })
             .collect();
@@ -819,14 +844,20 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     });
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
     let mut ids: Vec<FnId> = Vec::new();
+    let mut image_keys: Vec<Key> = Vec::new();
     let mut first_error: Option<(usize, LtoError)> = None;
-    for (done, hits, own_misses) in parts {
+    for (done, [hits, own_misses, pack_hits, pack_misses]) in parts {
         stats.hits += hits;
         stats.own_misses += own_misses;
+        stats.pack_hits += pack_hits;
+        stats.pack_misses += pack_misses;
         for (index, result) in done {
             match result {
                 Ok((code, key, link)) => {
                     compiled[index] = Some(code);
+                    if matches!(fin.srcs[index], Src::Image(_)) {
+                        image_keys.push(key);
+                    }
                     if input.identities {
                         ids.push(FnId {
                             func: index,
@@ -846,11 +877,11 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     if let Some((_, error)) = first_error {
         return Err(error);
     }
-    Ok(Generated { compiled, ids })
+    Ok(Generated { compiled, ids, image_keys })
 }
 
 pub fn write(prepared: &Prepared<'_>, generated: Generated, input: &LtoInput<'_>) -> Result<Vec<u8>, LtoError> {
-    let Generated { compiled, mut ids } = generated;
+    let Generated { compiled, mut ids, .. } = generated;
     let fin = &prepared.fin;
     let precompiled = &prepared.precompiled;
     let target = input.context.target;

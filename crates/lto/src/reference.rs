@@ -39,6 +39,8 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
         hits: cache.hits as usize,
         own_misses: cache.misses as usize,
         own_live: 0,
+        pack_hits: 0,
+        pack_misses: 0,
     };
     let target = input.context.target;
     let bytes = if input.identities && target.format() == nanorust_object::Format::Elf {

@@ -6,7 +6,8 @@ use nanorust_ir::{
     Body, Data, DataInit, FuncId, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
 };
 use nanorust_lto::{
-    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, link_and_generate, reference_link_and_generate, summarize,
+    LtoError, LtoInput, Pack, ReferenceInput, build_pack, decode_image, encode_image, link_and_generate, reference_link_and_generate,
+    summarize,
 };
 use nanorust_sim_core::{Check, Prng};
 use std::collections::{BTreeMap, BTreeSet};
@@ -197,7 +198,8 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             salt: [seed as u8 ^ 0x5a; SALT_BYTES],
         };
         let image = summarize(&upstream, &context, &none, &always);
-        let decoded = decode_image(&encode_image(&image)).map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
+        let decoded =
+            decode_image(&encode_image(&image, 2), THREADS).map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
         if decoded != image {
             return Err(violation(
                 "LtoImageRoundTrip",
@@ -240,10 +242,45 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 store: &store,
                 threads: THREADS,
                 identities,
+                pack: None,
             });
             match fast {
                 Ok((bytes, fast_stats)) if bytes == reference => {
                     stats.keys += fast_stats.functions as u64;
+                    let mut entries: Vec<(Key, Vec<u8>)> = store
+                        .records
+                        .lock()
+                        .expect("store lock")
+                        .iter()
+                        .map(|(key, bytes)| (*key, bytes.clone()))
+                        .collect();
+                    let packed = build_pack(&mut entries);
+                    let pack = Pack::parse(&packed).map_err(|error| violation("LtoPackParse", seed, error, &own))?;
+                    let empty = MemoryStore::default();
+                    let from_pack = link_and_generate(&LtoInput {
+                        image: &decoded,
+                        own: &own,
+                        own_precompiled: &none,
+                        exported: &exported,
+                        always_kept: &always,
+                        context: &context,
+                        store: &empty,
+                        threads: THREADS,
+                        identities,
+                        pack: Some(&pack),
+                    });
+                    match from_pack {
+                        Ok((bytes, _)) if bytes == reference => {}
+                        Ok(_) => {
+                            return Err(violation(
+                                "LtoPackMismatch",
+                                seed,
+                                format!("{target:?} round {round}: the object built from the record pack differs from the reference"),
+                                &own,
+                            ));
+                        }
+                        Err(error) => return Err(violation("LtoPackError", seed, format!("{target:?} round {round}: {error}"), &own)),
+                    }
                 }
                 Ok((bytes, fast_stats)) => {
                     return Err(violation(
