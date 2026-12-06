@@ -3,7 +3,8 @@ use super::expr::Gen;
 
 impl Gen {
     pub fn library_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3]) {
+        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3, 3]) {
+            8 => self.seen_sets(out),
             0 => self.deque_heap(out),
             1 => self.sets(out),
             2 => self.vec_surgery(out),
@@ -104,6 +105,17 @@ impl Gen {
             "{{ let v: Vec<{t}> = $0; let mut it = v.iter().copied().peekable(); let mut runs: Vec<(u64, usize)> = Vec::new(); while let Some(x) = it.next() {{ let mut n = 1; while it.next_if(|y| *y == x).is_some() {{ n += 1; }} runs.push((x.hsh(), n)); }} let pairs: u64 = v.iter().zip(v.iter().skip(1)).filter(|(a, b)| a < b).count() as u64; let maxi = v.iter().enumerate().max_by_key(|(_, x)| **x).map_or(0, |(i, _)| i); *h = mix(*h, g_fold(&runs, pairs ^ maxi as u64)); let rpos = v.iter().rposition(|x| x.hsh() % 3 == 0).unwrap_or(99); *h = mix(*h, rpos as u64); }}"
         );
         out.push(Stmt::line(template, vec![value]));
+    }
+
+    fn seen_sets(&mut self, out: &mut Vec<Stmt>) {
+        let seed = self.expr(&Ty::u64(), 2);
+        let threads = self.between(1, 4);
+        let keys = self.between(1, 3000);
+        let width = *self.prng.pick(&[4usize, 8, 16, 24, 32]);
+        out.push(Stmt::line(
+            format!("{{ let seed: u64 = $0; let counts: Vec<(usize, u64)> = std::thread::scope(|s| {{ let handles: Vec<_> = (0..{threads}u64).map(|t| s.spawn(move || {{ let mut seen: std::collections::HashSet<[u8; {width}]> = std::collections::HashSet::new(); let mut hits = 0u64; for i in 0..{keys}u64 {{ let mut key = [0u8; {width}]; let word = seed.wrapping_add(i.wrapping_mul(t + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15); for (index, byte) in key.iter_mut().enumerate() {{ *byte = (word >> ((index % 8) * 8)) as u8 ^ (i % 97) as u8; }} if seen.contains(&key) {{ hits += 1; }} seen.insert(key); if i % 7 == 0 {{ seen.remove(&key); }} if i % 5 == 0 {{ seen.shrink_to_fit(); }} }} (seen.len(), hits) }})).collect(); handles.into_iter().map(|handle| handle.join().unwrap()).collect() }}); *h = mix(*h, counts.iter().fold(0u64, |a, (n, hits)| mix(a, (*n as u64) ^ hits.rotate_left(17)))); }}"),
+            vec![seed],
+        ));
     }
 
     fn sort_search(&mut self, out: &mut Vec<Stmt>) {
