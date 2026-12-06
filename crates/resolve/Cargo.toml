@@ -1,0 +1,13 @@
+[package]
+name = "nanorust-resolve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_resolve"
+
+[dependencies]
+nanorust-syntax = { path = "../syntax" }
+nanorust-export = { path = "../export" }
+nanorust-sim-core = { path = "../sim-core" }

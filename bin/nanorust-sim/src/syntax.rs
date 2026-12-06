@@ -161,7 +161,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let result = check_source(seed, &rustc, &dir, &source, stats)
         .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
         .and_then(|()| check_macros(seed, &rustc, &dir, stats))
-        .and_then(|()| check_resolution(seed, &rustc, &dir, stats))
+        .and_then(|()| check_resolution(seed, &rustc, settings.toolchain.nanorust.as_deref(), &settings.work, &dir, stats))
         .and_then(|()| check_std_expansion(seed, &rustc, &dir, &source, stats))
         .and_then(|()| check_cross_crate(seed, &rustc, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
@@ -756,6 +756,25 @@ fn reference(rng: &mut Prng, from: &[usize], item: &GenItem, imported: &[(String
     }
 }
 
+fn std_value(rng: &mut Prng, a: &str, b: &str, imports: bool) -> String {
+    match rng.below(if imports { 12 } else { 10 }) {
+        0 => format!("std::cmp::max({a}, {b})"),
+        1 => format!("core::cmp::min({a}, {b})"),
+        2 => format!("{{ let v: Vec<u32> = Vec::new(); v.len() as u32 + {a} }}"),
+        3 => format!("match Some({a}) {{ Some(v) => v, None => {b} }}"),
+        4 => format!("{{ let r: Result<u32, u32> = Ok({a}); match r {{ Ok(v) => v, Err(e) => e }} }}"),
+        5 => format!("std::option::Option::Some({a}).unwrap_or({b})"),
+        6 => format!("(u32::MAX / 2u32).min({a})"),
+        7 => format!(
+            "{{ let mut m: std::collections::HashMap<u32, u32> = std::collections::HashMap::new(); m.insert({a}, {b}); m.len() as u32 }}"
+        ),
+        8 => format!("String::from(\"ab\").len() as u32 + {a}"),
+        9 => format!("{{ let o: Option<u32> = None; o.unwrap_or({a}) }}"),
+        10 => format!("{{ let mut m: HashMap<u32, u32> = HashMap::new(); m.insert({a}, {b}); m.len() as u32 }}"),
+        _ => format!("max({a}, {b})"),
+    }
+}
+
 fn resolution_program(seed: u64) -> String {
     let mut rng = Prng::new(seed ^ 0x7265_736f_6c76_6501);
     let module_count = rng.between(1, 5) as usize;
@@ -792,6 +811,14 @@ fn resolution_program(seed: u64) -> String {
     for (index, module) in modules.iter().enumerate() {
         let mut imported: Vec<(String, String)> = Vec::new();
         let mut text = String::new();
+        let std_imports = rng.chance(400);
+        if std_imports {
+            text.push_str(
+                "use std::collections::HashMap;
+use std::cmp::*;
+",
+            );
+        }
         for item in items.iter().filter(|item| item.module != *module) {
             if rng.chance(250) {
                 let path = reference(&mut rng, module, item, &[]);
@@ -890,6 +917,13 @@ fn resolution_program(seed: u64) -> String {
                     "const" | "static" => path.clone(),
                     _ => format!("{path}({}, {})", operand(&mut rng, &locals), operand(&mut rng, &locals)),
                 };
+                let value = if rng.chance(350) {
+                    let a = operand(&mut rng, &locals);
+                    let b = operand(&mut rng, &locals);
+                    std_value(&mut rng, &a, &b, std_imports)
+                } else {
+                    value
+                };
                 let statement = match rng.below(5) {
                     0 => format!("    let {local} = {{ let inner = {value}; inner }};\n"),
                     1 => format!("    let {local} = (|z: u32| z + {})({value});\n", operand(&mut rng, &locals)),
@@ -969,14 +1003,19 @@ fn normalize_rustc_res(res: &str, bindings: &BTreeMap<String, String>) -> String
         };
         let def = &rest[def_at + 6..];
         let crate_index: u32 = def.split(':').next().unwrap_or("1").parse().unwrap_or(1);
-        if crate_index != 0 {
-            return "ext".to_string();
-        }
         let path = def.split(" ~ ").nth(1).unwrap_or("");
         let path = path.split(')').next().unwrap_or("");
-        let path = match path.find("]::") {
-            Some(at) => &path[at + 3..],
-            None => "",
+        let path = if crate_index != 0 {
+            let krate = path.split('[').next().unwrap_or("");
+            match path.find(']') {
+                Some(at) => format!("{krate}{}", &path[at + 1..]),
+                None => krate.to_string(),
+            }
+        } else {
+            match path.find("]::") {
+                Some(at) => path[at + 3..].to_string(),
+                None => String::new(),
+            }
         };
         let path = path.trim_end_matches("::{constructor#0}");
         return format!("{kind} {path}");
@@ -1054,7 +1093,72 @@ fn rustc_resolutions(dump: &str) -> (Vec<(String, String)>, BTreeMap<String, Str
     (paths, bindings)
 }
 
-fn check_resolution(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+static STANDARD_RECORDS: std::sync::OnceLock<Result<Vec<Vec<u8>>, String>> = std::sync::OnceLock::new();
+
+fn standard_records(rustc: &Path, plugin: &Path, work: &Path) -> &'static Result<Vec<Vec<u8>>, String> {
+    STANDARD_RECORDS.get_or_init(|| {
+        let dir = work.join("syntax-standard-records");
+        let out = dir.join("records");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&out).map_err(|error| error.to_string())?;
+        std::fs::write(
+            dir.join("main.rs"),
+            "fn main() {}
+",
+        )
+        .map_err(|error| error.to_string())?;
+        let output = Command::new(rustc)
+            .current_dir(&dir)
+            .args(["--edition", "2024", "--crate-type", "bin", "main.rs", "-o", "main"])
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("NANORUST_EXPORT", &out)
+            .env("NANORUST_EXPORT_EXTERN", "core,alloc,std")
+            .env_remove("NANORUST_CANARY")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | "));
+        }
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir(&out).map_err(|error| error.to_string())? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            if ["core-", "alloc-", "std-"].iter().any(|prefix| name.starts_with(prefix)) {
+                records.push(std::fs::read(&path).map_err(|error| error.to_string())?);
+            }
+        }
+        if records.len() != 3 {
+            return Err(format!("expected core, alloc and std records, found {}", records.len()));
+        }
+        Ok(records)
+    })
+}
+
+fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let Some(plugin) = plugin else {
+        stats
+            .skipped
+            .insert("syntax resolve: no nanorust plugin for standard library records".to_string());
+        return Ok(());
+    };
+    let records = standard_records(rustc, plugin, work)
+        .as_ref()
+        .map_err(|error| violation("SyntaxResolveRecords", seed, error.clone(), ""))?;
+    let blobs: Vec<&[u8]> = records.iter().map(|record| record.as_slice()).collect();
+    let world = nanorust_resolve::World::new(&blobs, &[], Edition::E2024)
+        .map_err(|error| violation("SyntaxResolveRecords", seed, format!("{error:?}"), ""))?;
+    if !world.has_prelude() {
+        return Err(violation(
+            "SyntaxResolveRecords",
+            seed,
+            "std records carry no rust_2024 prelude".to_string(),
+            "",
+        ));
+    }
     let source = resolution_program(seed);
     std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
     std::fs::write(dir.join("resolve.rs"), &source).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
@@ -1078,7 +1182,7 @@ fn check_resolution(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> R
     let (theirs, bindings) = rustc_resolutions(&String::from_utf8_lossy(&output.stdout));
     let parsed = parse(&source).map_err(|error| violation("SyntaxRejects", seed, error, &source))?;
     let mut ours = Vec::new();
-    nanorust_syntax::resolve::resolve(&source, &parsed.file.tokens, &parsed.file.ast, &mut ours);
+    nanorust_syntax::resolve::resolve(&source, &parsed.file.tokens, &parsed.file.ast, &world, &mut ours);
     let positions = Positions::new(&source);
     let mut mine: BTreeMap<String, String> = BTreeMap::new();
     for resolution in &ours {
@@ -1092,7 +1196,7 @@ fn check_resolution(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> R
             }
             nanorust_syntax::resolve::Res::Prim(name) => format!("prim {name}"),
             nanorust_syntax::resolve::Res::SelfTy => "self".to_string(),
-            nanorust_syntax::resolve::Res::External => "ext".to_string(),
+            nanorust_syntax::resolve::Res::Extern(_, kind, path) => format!("{kind} {}", path.trim_end_matches("::{constructor#0}")),
             nanorust_syntax::resolve::Res::Err => "err".to_string(),
         };
         mine.insert(format!("{lo_line}:{lo_col}-{hi_line}:{hi_col}"), res);

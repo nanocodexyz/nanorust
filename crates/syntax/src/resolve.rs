@@ -13,12 +13,40 @@ pub enum Res {
     Local(u32),
     Prim(String),
     SelfTy,
-    External,
+    Extern(u64, &'static str, String),
     Err,
 }
 
+pub trait Externs {
+    fn krate(&self, name: &str) -> Option<Res>;
+    fn child(&self, parent: u64, name: &str, ns: Ns) -> Option<Res>;
+    fn prelude(&self, name: &str, ns: Ns) -> Option<Res>;
+}
+
+pub struct NoExterns;
+
+impl Externs for NoExterns {
+    fn krate(&self, _: &str) -> Option<Res> {
+        None
+    }
+
+    fn child(&self, _: u64, _: &str, _: Ns) -> Option<Res> {
+        None
+    }
+
+    fn prelude(&self, _: &str, _: Ns) -> Option<Res> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Scope {
+    Local(usize),
+    Extern(u64),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Ns {
+pub enum Ns {
     Type,
     Value,
 }
@@ -50,27 +78,11 @@ pub struct Resolution {
 const PRIMITIVES: [&str; 17] = [
     "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
 ];
-const PRELUDE_TYPES: [&str; 12] = [
-    "Vec",
-    "Option",
-    "Result",
-    "String",
-    "Box",
-    "ToString",
-    "Clone",
-    "Copy",
-    "Default",
-    "Iterator",
-    "IntoIterator",
-    "Drop",
-];
-const PRELUDE_VALUES: [&str; 6] = ["Some", "None", "Ok", "Err", "drop", "Default"];
-const EXTERN_PRELUDE: [&str; 3] = ["std", "core", "alloc"];
-
 struct Resolver<'a> {
     source: &'a str,
     tokens: &'a Tokens,
     ast: &'a Ast,
+    externs: &'a dyn Externs,
     modules: Vec<Module>,
     module_of_def: BTreeMap<String, usize>,
     ribs: Vec<(Ns, String, Res)>,
@@ -210,6 +222,23 @@ impl<'a> Resolver<'a> {
                 }
                 continue;
             }
+            if kind == N::ItemExternCrate {
+                let lo = self.ast.lo[item as usize];
+                let hi = self.ast.hi[item as usize];
+                let Some(at) = (lo..hi).find(|&at| self.tokens.kind[at as usize] == T::KwCrate) else {
+                    continue;
+                };
+                let krate = self.text(at + 1);
+                let alias = if self.tokens.kind[at as usize + 2] == T::KwAs {
+                    self.text(at + 3)
+                } else {
+                    krate
+                };
+                if let Some(res) = self.externs.krate(krate) {
+                    self.modules[module].types.insert(alias.to_string(), res);
+                }
+                continue;
+            }
             let Some(name) = self.item_name(item) else { continue };
             let path = join_path(def_prefix, &name);
             match kind {
@@ -334,16 +363,13 @@ impl<'a> Resolver<'a> {
             }
         }
         for import in &self.modules[module].imports {
-            if import.glob {
-                if let Some(Res::Def(_, path)) = self.resolve_import(module, &import.segments, Ns::Type, visited) {
-                    if let Some(&target) = self.module_of_def.get(&path)
-                        && let Some(res) = self.lookup_in_module(target, name, ns, visited)
-                    {
-                        return Some(res);
-                    }
-                } else if self.resolve_import(module, &import.segments, Ns::Type, visited) == Some(Res::External) {
-                    continue;
-                }
+            if import.glob
+                && let Some(target) = self
+                    .resolve_import(module, &import.segments, Ns::Type, visited)
+                    .and_then(|res| self.scope_for(&res))
+                && let Some(res) = self.lookup_scope(target, name, ns, visited)
+            {
+                return Some(res);
             }
         }
         None
@@ -375,27 +401,33 @@ impl<'a> Resolver<'a> {
             }
             scope = self.modules[current].parent;
         }
-        if ns == Ns::Type {
-            if PRELUDE_TYPES.contains(&name) {
-                return Some(Res::External);
-            }
-            if PRIMITIVES.contains(&name) {
-                return Some(Res::Prim(name.to_string()));
-            }
-            if EXTERN_PRELUDE.contains(&name) {
-                return Some(Res::External);
-            }
-        } else if PRELUDE_VALUES.contains(&name) {
-            return Some(Res::External);
+        if ns == Ns::Type
+            && let Some(res) = self.externs.krate(name)
+        {
+            return Some(res);
+        }
+        if let Some(res) = self.externs.prelude(name, ns) {
+            return Some(res);
+        }
+        if ns == Ns::Type && PRIMITIVES.contains(&name) {
+            return Some(Res::Prim(name.to_string()));
         }
         None
     }
 
-    fn module_for(&self, res: &Res) -> Option<usize> {
+    fn scope_for(&self, res: &Res) -> Option<Scope> {
         match res {
-            Res::Def("Mod", path) if path.is_empty() => Some(0),
-            Res::Def(kind, path) if matches!(*kind, "Mod" | "Enum" | "Trait") => self.module_of_def.get(path).copied(),
+            Res::Def("Mod", path) if path.is_empty() => Some(Scope::Local(0)),
+            Res::Def(kind, path) if matches!(*kind, "Mod" | "Enum" | "Trait") => self.module_of_def.get(path).copied().map(Scope::Local),
+            Res::Extern(handle, kind, _) if matches!(*kind, "Mod" | "Enum" | "Trait") => Some(Scope::Extern(*handle)),
             _ => None,
+        }
+    }
+
+    fn lookup_scope(&self, scope: Scope, name: &str, ns: Ns, visited: &mut BTreeSet<(usize, String, Ns)>) -> Option<Res> {
+        match scope {
+            Scope::Local(module) => self.lookup_in_module(module, name, ns, visited),
+            Scope::Extern(handle) => self.externs.child(handle, name, ns),
         }
     }
 
@@ -406,12 +438,9 @@ impl<'a> Resolver<'a> {
         let single = segments.len() == 1;
         let mut res = self.first_segment(module, &segments[0], if single { ns } else { Ns::Type }, false, visited)?;
         for (index, segment) in segments.iter().enumerate().skip(1) {
-            if res == Res::External {
-                return Some(Res::External);
-            }
-            let target = self.module_for(&res)?;
+            let target = self.scope_for(&res)?;
             let last = index + 1 == segments.len();
-            res = self.lookup_in_module(target, segment, if last { ns } else { Ns::Type }, visited)?;
+            res = self.lookup_scope(target, segment, if last { ns } else { Ns::Type }, visited)?;
         }
         Some(res)
     }
@@ -436,15 +465,7 @@ impl<'a> Resolver<'a> {
             }
             return;
         }
-        if self.tokens.kind[self.ast.lo[path as usize] as usize] == T::Colon {
-            let res = Res::External;
-            self.out.push(Resolution {
-                token_lo: self.ast.lo[path as usize],
-                token_hi: self.ast.hi[path as usize],
-                res,
-            });
-            return;
-        }
+        let global = self.tokens.kind[self.ast.lo[path as usize] as usize] == T::Colon;
         let names: Vec<String> = segments
             .iter()
             .map(|&seg| self.text(self.ast.lo[seg as usize]).to_string())
@@ -452,19 +473,22 @@ impl<'a> Resolver<'a> {
         let single = names.len() == 1;
         let mut visited = BTreeSet::new();
         let first_ns = if single { ns } else { Ns::Type };
-        let mut res = self
-            .lexical(&names[0], first_ns)
-            .or_else(|| self.first_segment(module, &names[0], first_ns, single, &mut visited))
-            .unwrap_or(Res::Err);
+        let mut res = if global {
+            self.externs.krate(&names[0])
+        } else {
+            self.lexical(&names[0], first_ns)
+                .or_else(|| self.first_segment(module, &names[0], first_ns, single, &mut visited))
+        }
+        .unwrap_or(Res::Err);
         let mut resolved = 1;
         while resolved < names.len() {
-            let Some(target) = self.module_for(&res) else { break };
+            let Some(target) = self.scope_for(&res) else { break };
             let last = resolved + 1 == names.len();
             visited.clear();
-            match self.lookup_in_module(target, &names[resolved], if last { ns } else { Ns::Type }, &mut visited) {
+            match self.lookup_scope(target, &names[resolved], if last { ns } else { Ns::Type }, &mut visited) {
                 Some(next) => res = next,
                 None => {
-                    if matches!(&res, Res::Def(kind, _) if *kind == "Enum" || *kind == "Trait") {
+                    if matches!(&res, Res::Def(kind, _) | Res::Extern(_, kind, _) if *kind == "Enum" || *kind == "Trait") {
                         break;
                     }
                     res = Res::Err;
@@ -504,13 +528,13 @@ impl<'a> Resolver<'a> {
                     let found = self
                         .lexical(&name, Ns::Value)
                         .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited));
-                    if let Some(Res::Def(kind, path)) = found
+                    if let Some(res @ (Res::Def(kind, _) | Res::Extern(_, kind, _))) = found
                         && matches!(kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst")
                     {
                         self.out.push(Resolution {
                             token_lo: lo,
                             token_hi: self.ast.hi[pat as usize],
-                            res: Res::Def(kind, path),
+                            res,
                         });
                         return;
                     }
@@ -905,13 +929,14 @@ impl<'a> Resolver<'a> {
     }
 }
 
-pub fn resolve(source: &str, tokens: &Tokens, ast: &Ast, out: &mut Vec<Resolution>) {
+pub fn resolve(source: &str, tokens: &Tokens, ast: &Ast, externs: &dyn Externs, out: &mut Vec<Resolution>) {
     out.clear();
     assert!(ast.error.is_none());
     let mut resolver = Resolver {
         source,
         tokens,
         ast,
+        externs,
         modules: Vec::new(),
         module_of_def: BTreeMap::new(),
         ribs: Vec::new(),
