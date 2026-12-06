@@ -157,6 +157,9 @@ pub const CANARY_ASSERT_IGNORES_UNWIND: &str = "assert-ignores-unwind";
 pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
     let tcx = mcx.tcx;
     let func = mcx.get_func(instance)?;
+    if let Some(body) = crate::front::body(mcx, instance) {
+        return mcx_define(mcx, func, body);
+    }
     let mir = crate::module::query(|| tcx.instance_mir(instance.def));
     let fn_abi = mcx.fn_abi(instance);
     if fn_abi.c_variadic {

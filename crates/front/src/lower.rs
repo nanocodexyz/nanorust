@@ -32,6 +32,8 @@ pub struct FnAbi {
     pub args: Vec<Pass>,
     pub ret: Pass,
     pub sig: Signature,
+    pub arg_casts: Vec<Vec<(u64, Type)>>,
+    pub ret_cast: Vec<(u64, Type)>,
 }
 
 pub struct Ctx {
@@ -332,7 +334,17 @@ impl<'a> Lower<'a> {
                     next += 1;
                     V::Mem(params[next - 1])
                 }
-                Pass::Cast => return unsupported("cast parameter", *node),
+                Pass::Cast => {
+                    let parts = abi.arg_casts[index].clone();
+                    let values: Vec<Value> = params[next..next + parts.len()].to_vec();
+                    next += parts.len();
+                    let addr = self.cast_slot(ty, &parts)?;
+                    for ((offset, _), value) in parts.iter().zip(values) {
+                        self.b.store(MemFlags::aligned(1), value, addr, *offset as i32);
+                    }
+                    V::Mem(addr)
+                }
+                Pass::Unsupported => return unsupported("parameter passing mode", *node),
             };
             if self.src.kind(*node) == N::SelfParam {
                 let Res::Local(local) = self.t.res(*node) else {
@@ -370,6 +382,11 @@ impl<'a> Lower<'a> {
                 let sret = self.sret.expect("sret");
                 self.store(Place::Mem(sret, None), value, ret_ty)?;
                 self.b.ret(&[]);
+            }
+            Pass::Cast => {
+                let parts = self.ctx.fns[&self.t.def].ret_cast.clone();
+                let values = self.cast_parts(value, ret_ty, &parts)?;
+                self.b.ret(&values);
             }
             _ => return unsupported("return passing mode", NONE),
         }
@@ -1130,6 +1147,22 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn cast_slot(&mut self, ty: Ty, parts: &[(u64, Type)]) -> R<Value> {
+        let lay = self.lay(ty)?;
+        let end = parts.iter().map(|(offset, ty)| offset + ty.bytes() as u64).max().unwrap_or(0);
+        self.slot(lay.size.max(end), lay.align.max(8))
+    }
+
+    fn cast_parts(&mut self, value: V, ty: Ty, parts: &[(u64, Type)]) -> R<Vec<Value>> {
+        let addr = self.cast_slot(ty, parts)?;
+        self.store(Place::Mem(addr, None), value, ty)?;
+        let mut out = Vec::new();
+        for (offset, part) in parts {
+            out.push(self.b.load(*part, MemFlags::aligned(1), addr, *offset as i32));
+        }
+        Ok(out)
+    }
+
     fn canonical_owned(&mut self, addr: Value, ty: Ty) -> R<V> {
         let lay = self.lay(ty)?;
         match lay.repr {
@@ -1336,7 +1369,9 @@ impl<'a> Lower<'a> {
         }
         let path = self.ctx.file_names.get(file as usize).cloned().unwrap_or_default();
         let path_len = path.len();
-        let path_data = self.data(path.into_bytes());
+        let mut path_bytes = path.into_bytes();
+        path_bytes.push(0);
+        let path_data = self.data(path_bytes);
         let mut bytes = vec![0u8; 24];
         bytes[8..16].copy_from_slice(&(path_len as u64).to_le_bytes());
         bytes[16..20].copy_from_slice(&line.to_le_bytes());
@@ -1363,19 +1398,32 @@ impl<'a> Lower<'a> {
         Ok(self.b.data_addr(id, 0))
     }
 
-    fn import(&mut self, name: &str, params: &[Type]) -> FuncId {
+    fn import(&mut self, name: &str, params: &[Type]) -> R<FuncId> {
         if let Some(id) = self.ctx.imports.get(name) {
-            return *id;
+            return Ok(*id);
         }
-        let sig = Signature::new(params, &[]);
-        let id = self.module.declare_func(name, sig, Linkage::Import, Visibility::Default);
+        let (symbol, sig) = if self.world.exported {
+            let Some((symbol, sig)) = self.world.panic_symbols.get(name).cloned() else {
+                return unsupported("panic function missing from the export", NONE);
+            };
+            if sig.param_types() != params {
+                return unsupported("panic function with an unexpected signature", NONE);
+            }
+            (symbol, sig)
+        } else {
+            (name.to_string(), Signature::new(params, &[]))
+        };
+        let id = match self.module.func_by_name(&symbol) {
+            Some(id) => id,
+            None => self.module.declare_func(&symbol, sig, Linkage::Import, Visibility::Default),
+        };
         self.ctx.imports.insert(name.to_string(), id);
-        id
+        Ok(id)
     }
 
     fn panic_call(&mut self, name: &str, args: &[Value]) -> R<()> {
         let types: Vec<Type> = args.iter().map(|arg| self.b.body.value_type(*arg)).collect();
-        let func = self.import(name, &types);
+        let func = self.import(name, &types)?;
         let current = self.b.current_block().expect("panic inside a block");
         self.b.set_cold(current);
         self.b.call(func, args, &[]);
@@ -1689,7 +1737,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        for ((value, ty), pass) in arg_values.iter().zip(&abi.args) {
+        for (args_index, ((value, ty), pass)) in arg_values.iter().zip(&abi.args).enumerate() {
             match pass {
                 Pass::Ignore => {}
                 Pass::Direct => {
@@ -1711,7 +1759,12 @@ impl<'a> Lower<'a> {
                     };
                     args.push(place);
                 }
-                Pass::Cast => return unsupported("cast argument", NONE),
+                Pass::Cast => {
+                    let parts = abi.arg_casts[args_index].clone();
+                    let values = self.cast_parts(*value, *ty, &parts)?;
+                    args.extend(values);
+                }
+                Pass::Unsupported => return unsupported("argument passing mode", NONE),
             }
         }
         let returns = abi.sig.return_types();
@@ -1725,6 +1778,13 @@ impl<'a> Lower<'a> {
             Pass::Direct => V::Scalar(results[0]),
             Pass::Pair => V::Pair(results[0], results[1]),
             Pass::Indirect => V::Mem(sret.expect("sret")),
+            Pass::Cast => {
+                let addr = self.cast_slot(ret_ty, &abi.ret_cast)?;
+                for ((offset, _), value) in abi.ret_cast.iter().zip(results) {
+                    self.b.store(MemFlags::aligned(1), value, addr, *offset as i32);
+                }
+                self.canonical_owned(addr, ret_ty)?
+            }
             _ => return unsupported("return mode", NONE),
         })
     }

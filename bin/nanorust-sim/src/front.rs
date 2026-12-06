@@ -546,6 +546,102 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     result
 }
 
+fn panic_text(stderr: &str) -> Option<String> {
+    let lines: Vec<&str> = stderr.lines().collect();
+    let index = lines.iter().position(|line| line.contains("panicked at "))?;
+    let at = lines[index].split("panicked at ").nth(1).unwrap_or("");
+    Some(format!("{at}\n{}", lines.get(index + 1).unwrap_or(&"")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_spliced(
+    seed: u64,
+    settings: &Settings,
+    backend: &std::path::Path,
+    dir: &std::path::Path,
+    source: &str,
+    theirs_stdout: &str,
+    theirs_stderr: &str,
+    theirs_code: i32,
+    stats: &mut Stats,
+) -> Result<(), Violation> {
+    let export = dir.join("export");
+    let mut command = Command::new(&settings.toolchain.rustc);
+    command
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "-C",
+            "overflow-checks=on",
+            "-C",
+            "debug-assertions=on",
+            "-o",
+            "spliced",
+            FILE_NAME,
+        ])
+        .arg(format!("-Zcodegen-backend={}", backend.display()))
+        .env("NANORUST_EXPORT", &export)
+        .env("NANORUST_FRONT", "1");
+    let canary = nanorust_sim_core::armed_canary();
+    if canary != nanorust_sim_core::Canary::None {
+        command.env("NANORUST_CANARY", canary.name());
+    }
+    let output = command
+        .output()
+        .map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(violation(
+            "FrontSpliceBuild",
+            seed,
+            log.lines()
+                .filter(|line| !line.starts_with("warning"))
+                .take(12)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            source,
+        ));
+    }
+    let ours = log.lines().find_map(|line| {
+        line.strip_prefix("nanorust-front: ")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|count| count.parse::<u64>().ok())
+    });
+    let Some(ours) = ours else {
+        return Err(violation(
+            "FrontSpliceMissing",
+            seed,
+            format!("the plugin did not run the front end:\n{log}"),
+            source,
+        ));
+    };
+    stats.native_calls += ours;
+    let run = Command::new(dir.join("spliced"))
+        .current_dir(dir)
+        .output()
+        .map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    stats.runs += 1;
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    let code = run.status.code().unwrap_or(-1);
+    if stdout != theirs_stdout || code != theirs_code || panic_text(&stderr) != panic_text(theirs_stderr) {
+        return Err(violation(
+            "FrontSpliceDiffers",
+            seed,
+            format!(
+                "llvm: exit {theirs_code} panic {:?} stdout tail {:?}\nspliced ({ours} bodies ours): exit {code} panic {:?} stdout tail {:?}",
+                panic_text(theirs_stderr),
+                theirs_stdout.lines().rev().take(3).collect::<Vec<_>>(),
+                panic_text(&stderr),
+                stdout.lines().rev().take(3).collect::<Vec<_>>()
+            ),
+            source,
+        ));
+    }
+    Ok(())
+}
+
 fn check_source(seed: u64, settings: &Settings, dir: &std::path::Path, source: &str, stats: &mut Stats) -> Result<(), Violation> {
     std::fs::create_dir_all(dir).map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
     std::fs::write(dir.join(FILE_NAME), source).map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
@@ -583,6 +679,19 @@ fn check_source(seed: u64, settings: &Settings, dir: &std::path::Path, source: &
         format!("{at}\n{}", lines.get(index + 1).unwrap_or(&""))
     });
     let theirs_code = run.status.code().unwrap_or(-1);
+    if let Some(backend) = &settings.toolchain.nanorust {
+        check_spliced(
+            seed,
+            settings,
+            backend,
+            dir,
+            source,
+            &theirs_stdout,
+            &theirs_stderr,
+            theirs_code,
+            stats,
+        )?;
+    }
     if theirs_code != 0 {
         stats.abnormal_exits += 1;
     }

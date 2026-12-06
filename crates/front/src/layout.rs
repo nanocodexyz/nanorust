@@ -6,11 +6,27 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
     if let Some(id) = world.layout_of.get(&ty) {
         return Ok(*id);
     }
+    if world.exported && !exact_without_export(world, ty) {
+        return unsupported("layout missing from the export", NONE);
+    }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;
     world.layouts.push(computed);
     world.layout_of.insert(ty, id);
     Ok(id)
+}
+
+fn exact_without_export(world: &World, ty: Ty) -> bool {
+    let kind = world.tys.kind(ty);
+    match kind {
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
+            let pointee = world.tys.inner(ty);
+            !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign)
+        }
+        K::Tuple => world.tys.args_of(ty).is_empty(),
+        K::FnDef | K::Never | K::Str | K::Slice => true,
+        _ => kind.is_scalar_prim(),
+    }
 }
 
 fn int_scalar(kind: K) -> Scalar {

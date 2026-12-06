@@ -31,6 +31,7 @@ mod export_check;
 mod export_check_mir;
 mod export_mir;
 mod fncache;
+mod front;
 mod gate;
 mod intrinsics;
 mod lower;
@@ -130,6 +131,7 @@ impl CodegenBackend for NanorustBackend {
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         if let Some(dir) = export::requested() {
             export::run(tcx, &dir);
+            front::prepare(tcx, &dir);
         }
         if tcx.sess.lto() != rustc_session::config::Lto::No {
             driver::since_start("front end done");

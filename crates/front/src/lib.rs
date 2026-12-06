@@ -1,9 +1,11 @@
 pub mod check;
 pub mod collect;
 pub mod dump;
+pub mod import;
 pub mod layout;
 pub mod lower;
 pub mod program;
+pub mod splice;
 pub mod syn;
 pub mod ty;
 pub mod world;

@@ -73,7 +73,17 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str) -> Option<Source
         let has_body = checked.iter().any(|t| t.def == def);
         let linkage = if has_body { Linkage::Export } else { Linkage::Import };
         let func = module.declare_func(&name, sig.clone(), linkage, Visibility::Default);
-        ctx.fns.insert(def, FnAbi { func, args, ret, sig });
+        ctx.fns.insert(
+            def,
+            FnAbi {
+                func,
+                args,
+                ret,
+                sig,
+                arg_casts: Vec::new(),
+                ret_cast: Vec::new(),
+            },
+        );
     }
     let start = clock();
     for t in &checked {

@@ -1,0 +1,138 @@
+use crate::module::ModuleCx;
+use nanorust_front::splice::{Sink, Splice, splice_crate, transplant};
+use nanorust_ir::{Data, DataId, FuncId, Linkage, SigId, Signature, Visibility};
+use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_span::def_id::LOCAL_CRATE;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+
+static SPLICE: OnceLock<Option<Splice>> = OnceLock::new();
+
+pub const PANIC_LANG_ITEMS: &[&str] = &[
+    "panic_const_add_overflow",
+    "panic_const_sub_overflow",
+    "panic_const_mul_overflow",
+    "panic_const_div_overflow",
+    "panic_const_rem_overflow",
+    "panic_const_neg_overflow",
+    "panic_const_shr_overflow",
+    "panic_const_shl_overflow",
+    "panic_const_div_by_zero",
+    "panic_const_rem_by_zero",
+    "panic_bounds_check",
+];
+
+fn load(parent: &str, name: &str) -> Option<nanorust_front::collect::SourceFile> {
+    let parent_path = Path::new(parent);
+    let dir = parent_path.parent()?;
+    let stem = parent_path.file_stem()?.to_str()?;
+    let candidates = if matches!(stem, "lib" | "main" | "mod") {
+        vec![dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+    } else {
+        vec![dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+    };
+    for candidate in candidates {
+        if let Ok(source) = std::fs::read_to_string(&candidate) {
+            return nanorust_front::program::parse_file(candidate.to_str()?, source).ok();
+        }
+    }
+    None
+}
+
+pub fn prepare(tcx: TyCtxt<'_>, dir: &Path) {
+    if !crate::env_flag("NANORUST_FRONT") {
+        return;
+    }
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+        && canary == nanorust_sim_core::Canary::FrontOverflowUnchecked
+    {
+        nanorust_sim_core::arm(canary);
+    }
+    let splice = build(tcx, dir);
+    let _ = SPLICE.set(splice);
+}
+
+fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
+    let name = format!(
+        "{}-{:016x}.nrx",
+        tcx.crate_name(LOCAL_CRATE),
+        tcx.stable_crate_id(LOCAL_CRATE).as_u64()
+    );
+    let record = std::fs::read(dir.join(name)).ok()?;
+    let root_path = tcx.sess.local_crate_source_file()?;
+    let root_text = root_path.local_path()?.to_str()?.to_string();
+    let source = std::fs::read_to_string(&root_text).ok()?;
+    let root = nanorust_front::program::parse_file(&root_text, source).ok()?;
+    let mcx = ModuleCx::new(tcx);
+    let mut panics = HashMap::new();
+    for item_name in PANIC_LANG_ITEMS {
+        let Some(item) = rustc_attr_ir::LangItem::from_name(rustc_span::Symbol::intern(item_name)) else {
+            continue;
+        };
+        let Some(def) = tcx.lang_items().get(item) else { continue };
+        let instance = Instance::mono(tcx, def);
+        let symbol = mcx.symbol_name(instance);
+        let Ok(sig) = crate::abi::signature(tcx, mcx.fn_abi(instance)) else {
+            continue;
+        };
+        panics.insert(item_name.to_string(), (symbol, sig));
+    }
+    let start = std::time::Instant::now();
+    let mut loader = load;
+    match splice_crate(root, &mut loader, &record, panics, tcx.sess.overflow_checks()) {
+        Ok(splice) => {
+            eprintln!(
+                "nanorust-front: {} bodies ours, {} refused, {} defs matched, {} layouts, {} monos, {:.2} ms",
+                splice.bodies.len(),
+                splice.refused.len(),
+                splice.stats.defs_matched,
+                splice.stats.layouts,
+                splice.stats.monos,
+                start.elapsed().as_secs_f64() * 1e3
+            );
+            if crate::env_flag("NANORUST_FRONT_VERBOSE") {
+                for (path, error) in &splice.refused {
+                    eprintln!("nanorust-front: refused {path}: {}", error.what());
+                }
+            }
+            Some(splice)
+        }
+        Err(error) => {
+            eprintln!("nanorust-front: refused the crate: {}", error.what());
+            None
+        }
+    }
+}
+
+struct McxSink<'a, 'tcx> {
+    mcx: &'a mut ModuleCx<'tcx>,
+}
+
+impl Sink for McxSink<'_, '_> {
+    fn func(&mut self, name: &str, sig: &Signature) -> FuncId {
+        self.mcx
+            .declare_func(name, sig.clone(), Linkage::Import, Visibility::Default)
+            .expect("a spliced callee is a function")
+    }
+
+    fn data(&mut self, data: Data) -> DataId {
+        self.mcx.declare_data(data).expect("spliced data is data")
+    }
+
+    fn sig(&mut self, sig: &Signature) -> SigId {
+        self.mcx.module.add_sig(sig.clone())
+    }
+}
+
+pub fn body<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> Option<nanorust_ir::Body> {
+    let splice = SPLICE.get()?.as_ref()?;
+    if !instance.def_id().is_local() {
+        return None;
+    }
+    let symbol = mcx.symbol_name(instance);
+    let func = *splice.bodies.get(&symbol)?;
+    let mut sink = McxSink { mcx };
+    Some(transplant(&splice.module, func, &mut sink, &symbol))
+}

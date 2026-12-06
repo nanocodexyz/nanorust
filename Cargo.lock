@@ -87,6 +87,7 @@ dependencies = [
 name = "nanorust-front"
 version = "0.1.0"
 dependencies = [
+ "nanorust-export",
  "nanorust-ir",
  "nanorust-sim-core",
  "nanorust-syntax",
@@ -224,6 +225,7 @@ dependencies = [
  "nanorust-backend",
  "nanorust-export",
  "nanorust-fncache",
+ "nanorust-front",
  "nanorust-ir",
  "nanorust-lto",
  "nanorust-opt",

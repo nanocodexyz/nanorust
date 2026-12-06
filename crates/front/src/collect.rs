@@ -30,6 +30,7 @@ pub struct Items {
     pub params: HashMap<u32, Vec<u32>>,
     pub bodies: Vec<u32>,
     pub pending: Vec<(u32, u32)>,
+    pub impl_counts: HashMap<u32, u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -308,7 +309,9 @@ pub fn collect(
             }
             N::ItemUse => collect_use(world, items, file, node, module),
             N::ItemImpl => {
-                let sym = world.syms.intern("{impl}");
+                let index = items.impl_counts.entry(module).or_default();
+                let sym = world.syms.intern(&format!("{{impl#{index}}}"));
+                *index += 1;
                 let def = world.add_def(DefKind::Impl, sym, module, node);
                 items.def_file.insert(def, file);
                 items.pending.push((def, file));

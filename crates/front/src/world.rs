@@ -167,6 +167,7 @@ pub enum Pass {
     Cast,
     Indirect,
     IndirectOnStack,
+    Unsupported,
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +177,8 @@ pub struct Mono {
     pub args: Vec<Pass>,
     pub ret: Pass,
     pub local: bool,
+    pub arg_casts: Vec<Vec<(u64, nanorust_ir::Type)>>,
+    pub ret_cast: Vec<(u64, nanorust_ir::Type)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +220,9 @@ pub struct World {
     pub prelude: Vec<u32>,
     pub overflow_checks: bool,
     pub unwind: bool,
+    pub exported: bool,
+    pub def_hash: HashMap<u32, u128>,
+    pub panic_symbols: HashMap<String, (String, Signature)>,
 }
 
 impl World {
