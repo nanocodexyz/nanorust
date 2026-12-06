@@ -206,6 +206,22 @@ impl Emitter<'_> {
         self.put(Inst::Ret);
     }
 
+    pub fn edit_move(&mut self, class: RegClass, from: Location, to: Location, last_store: &mut Option<(u32, PReg)>) {
+        if let (Location::Slot(slot), Location::Reg(to_reg), Some((stored, held))) = (from, to, *last_store)
+            && slot == stored
+        {
+            if held != to_reg {
+                self.location_move(class, Location::Reg(held), to);
+            }
+            return;
+        }
+        self.location_move(class, from, to);
+        *last_store = match (from, to) {
+            (Location::Reg(held), Location::Slot(slot)) => Some((slot, held)),
+            _ => None,
+        };
+    }
+
     pub fn location_move(&mut self, class: RegClass, from: Location, to: Location) {
         match (from, to) {
             (Location::Reg(from), Location::Reg(to)) => match class {
@@ -745,8 +761,10 @@ pub fn emit_function(
     emitter.prologue(cfi);
     let forward = forwarding_targets(func, allocation);
     let mut edits = allocation.edits.iter().peekable();
+    let mut last_store: Option<(u32, PReg)>;
     for (block_index, block) in func.blocks.iter().enumerate() {
         emitter.encoder.bind(Label(block_index as u32));
+        last_store = None;
         let next_block = if block_index + 1 < func.blocks.len() {
             Some(block_index as u32 + 1)
         } else {
@@ -757,9 +775,10 @@ pub fn emit_function(
                 && edit.inst == inst
                 && !edit.after
             {
-                emitter.location_move(edit.class, edit.from, edit.to);
+                emitter.edit_move(edit.class, edit.from, edit.to, &mut last_store);
                 edits.next();
             }
+            last_store = None;
             let mut physical = func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
             let mut cursor = 0usize;
@@ -781,7 +800,7 @@ pub fn emit_function(
                 && edit.inst == inst
                 && edit.after
             {
-                emitter.location_move(edit.class, edit.from, edit.to);
+                emitter.edit_move(edit.class, edit.from, edit.to, &mut last_store);
                 edits.next();
             }
         }
