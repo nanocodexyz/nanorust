@@ -166,6 +166,11 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             })
             .collect()
     };
+    let root = cx.def(DefId {
+        krate: cnum,
+        index: rustc_hir::def_id::CRATE_DEF_INDEX,
+    });
+    assert!(root == 0, "the crate root is def 0");
     let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let start = Instant::now();
     let mut exported = 0;

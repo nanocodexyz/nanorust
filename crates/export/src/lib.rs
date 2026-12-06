@@ -3,11 +3,13 @@ mod read;
 pub mod schema;
 pub mod section;
 mod text;
+mod universe;
 mod write;
 
 pub use read::{Record, RecordError};
 pub use section::S;
 pub use text::{Text, render};
+pub use universe::{Def, Universe, UniverseError};
 pub use write::Builder;
 
 pub const MAGIC: [u8; 8] = *b"NREXPRT1";

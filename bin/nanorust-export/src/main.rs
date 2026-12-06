@@ -40,6 +40,12 @@ fn main() -> ExitCode {
     if command == "sections" {
         return sections(files);
     }
+    if command == "resolve" {
+        let Some((path, rest)) = files.split_first() else {
+            return usage();
+        };
+        return resolve_universe(path, rest);
+    }
     let mut target = "";
     if command == "resolve" {
         let Some((path, rest)) = files.split_first() else {
@@ -128,4 +134,45 @@ fn resolve(record: &Record, path: &str) {
         current = res;
     }
     println!("{path} = {} ({:032x})", record.def_path_string(current), record.def_hash(current));
+}
+
+fn resolve_universe(path: &str, files: &[String]) -> ExitCode {
+    let mut blobs = Vec::with_capacity(files.len());
+    for file in files {
+        match std::fs::read(file) {
+            Ok(bytes) => blobs.push(bytes),
+            Err(error) => {
+                eprintln!("nanorust-export: read {file}: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let slices: Vec<&[u8]> = blobs.iter().map(|blob| blob.as_slice()).collect();
+    let universe = match nanorust_export::Universe::new(&slices) {
+        Ok(universe) => universe,
+        Err(error) => {
+            eprintln!("nanorust-export: {error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let start = std::time::Instant::now();
+    let found = universe.resolve(path);
+    let elapsed = start.elapsed();
+    match found {
+        Some(def) => {
+            let record = &universe.records[def.record as usize];
+            println!(
+                "{path} = {} in {} ({:032x}) {:.1} us",
+                record.def_path_string(def.def),
+                record.krate(),
+                record.def_hash(def.def),
+                elapsed.as_secs_f64() * 1e6
+            );
+            ExitCode::SUCCESS
+        }
+        None => {
+            println!("{path}: unresolved");
+            ExitCode::FAILURE
+        }
+    }
 }

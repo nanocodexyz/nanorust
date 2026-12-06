@@ -297,6 +297,14 @@ impl<'a> Record<'a> {
             .find(|&row| self.u8(S::ChildFlags, row) & namespace != 0)
     }
 
+    pub fn inherent_impls(&self, simple: u128) -> Range<usize> {
+        let range = self.trait_impls(0);
+        let key = |at: usize| self.u128(S::ImplSimple, self.u32(S::ImplOrder, range.start + at) as usize);
+        let lo = range.start + self.lower_bound(range.len(), |at| key(at) < simple);
+        let hi = range.start + self.lower_bound(range.len(), |at| key(at) <= simple);
+        lo..hi
+    }
+
     pub fn trait_impls(&self, trait_hash: u128) -> Range<usize> {
         let rows = self.rows(S::ImplOrder);
         let key = |at: usize| {
