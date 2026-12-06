@@ -110,6 +110,7 @@ pub enum Canary {
     SyntaxMacroImportBlocksPrelude,
     ExportMirMove,
     ExportStaleRecord,
+    ExportRecordNotRestored,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
@@ -256,6 +257,7 @@ impl Canary {
         Canary::SyntaxMacroImportBlocksPrelude,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
+        Canary::ExportRecordNotRestored,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
@@ -288,6 +290,7 @@ impl Canary {
             Canary::SyntaxMacroImportBlocksPrelude => "syntax-macro-import-blocks-prelude",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
+            Canary::ExportRecordNotRestored => "export-record-not-restored",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -399,7 +402,9 @@ impl Canary {
             | Canary::SyntaxResolveCtorKindIgnored
             | Canary::SyntaxResolveIgnoresHygiene
             | Canary::SyntaxMacroImportBlocksPrelude => Check::Syntax,
-            Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
+            Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord | Canary::ExportRecordNotRestored => {
+                Check::Export
+            }
             Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold

@@ -49,14 +49,31 @@ pub fn real_rustc(path: &str) -> bool {
 }
 
 fn rustc_command(rustc: &str) -> Command {
-    match WORKSPACE_WRAPPER.get() {
+    let mut command = match WORKSPACE_WRAPPER.get() {
         Some(wrapper) => {
             let mut command = Command::new(wrapper);
             command.arg(rustc);
             command
         }
         None => Command::new(rustc),
+    };
+    if let Some(sysroot) = sysroot_records() {
+        command.env("NANORUST_RECORDS_SYSROOT", sysroot);
     }
+    command
+}
+
+fn sysroot_records() -> Option<&'static Path> {
+    static RECORDS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    RECORDS
+        .get_or_init(|| {
+            let enabled = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");
+            if !enabled || std::env::var_os("NANORUST_RECORDS_SYSROOT").is_some() {
+                return None;
+            }
+            Config::from_env().store.map(|store| store.join("records"))
+        })
+        .as_deref()
 }
 
 fn exec_plain(rustc: &str, args: &[String]) -> i32 {
@@ -854,6 +871,17 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)
     None
 }
 
+pub const RECORD_EXTENSION: &str = ".nrx";
+
+fn fresh_record(invocation: &Invocation, out_dir: &Path, started: SystemTime) -> Option<String> {
+    if std::env::var("NANORUST_RECORDS").map_or(true, |value| value.is_empty() || value == "0") {
+        return None;
+    }
+    let name = format!("{}{RECORD_EXTENSION}", invocation.stem());
+    let modified = fs::metadata(out_dir.join(&name)).ok()?.modified().ok()?;
+    (modified >= started).then_some(name)
+}
+
 fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: &Action) -> Result<(Vec<u8>, Vec<u8>), String> {
     let expected = invocation.outputs();
     let mut names: Vec<&str> = expected
@@ -862,7 +890,12 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
         .map(|(_, name)| name.as_str())
         .collect();
     names.sort();
-    let stored: Vec<&str> = action.outputs.iter().map(|output| output.name.as_str()).collect();
+    let stored: Vec<&str> = action
+        .outputs
+        .iter()
+        .map(|output| output.name.as_str())
+        .filter(|name| !name.ends_with(RECORD_EXTENSION))
+        .collect();
     if names != stored {
         return Err(format!("stored outputs {stored:?} are not {names:?}"));
     }
@@ -878,7 +911,11 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
     }
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     fs::create_dir_all(&out_dir).map_err(|error| io_at(&out_dir)(error).to_string())?;
+    let drop_records = nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportRecordNotRestored);
     for output in &action.outputs {
+        if drop_records && output.name.ends_with(RECORD_EXTENSION) {
+            continue;
+        }
         store
             .restore_blob(&output.digest, output.bytes, &out_dir.join(&output.name), output.executable)
             .map_err(|error| error.to_string())?;
@@ -947,7 +984,11 @@ fn record(
     let mut held = [false; 4];
     let mut outputs = Vec::new();
     let mut dep_info_text = None;
-    for (emit, name) in invocation.outputs() {
+    let mut produced = invocation.outputs();
+    if let Some(name) = fresh_record(invocation, &out_dir, started) {
+        produced.push((Emit::Metadata, name));
+    }
+    for (emit, name) in produced {
         let path = out_dir.join(&name);
         if emit == Emit::DepInfo {
             dep_info_text = Some(fs::read_to_string(&path).map_err(|error| io_at(&path)(error).to_string())?);
@@ -1082,7 +1123,11 @@ fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compil
             text.push_str(&format!("{path}\n"));
         }
         let mut dep_info = false;
-        for (emit, name) in invocation.outputs() {
+        let mut produced = invocation.outputs();
+        if let Some(name) = fresh_record(invocation, &out_dir, started) {
+            produced.push((Emit::Metadata, name));
+        }
+        for (emit, name) in produced {
             let path = out_dir.join(&name);
             if !plain_file_name(&name) {
                 return Err(format!("output name {name:?}"));

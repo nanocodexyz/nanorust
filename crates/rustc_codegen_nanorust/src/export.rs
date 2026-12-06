@@ -62,6 +62,77 @@ pub fn session(tcx: TyCtxt<'_>) {
 
 const SESSION_RECORD: &str = "nanorust-export.bin";
 
+fn write_record(tcx: TyCtxt<'_>, path: &Path, bytes: &[u8]) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
+    if let Err(error) = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&temporary, bytes))
+        .and_then(|()| std::fs::rename(&temporary, path))
+    {
+        tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
+    }
+}
+
+fn sysroot_crate(tcx: TyCtxt<'_>, cnum: CrateNum) -> bool {
+    let source = tcx.used_crate_source(cnum);
+    [&source.rlib, &source.rmeta, &source.dylib]
+        .into_iter()
+        .flatten()
+        .any(|path| path.to_string_lossy().contains("/lib/rustlib/"))
+}
+
+pub fn beside(tcx: TyCtxt<'_>) {
+    if !crate::env_flag("NANORUST_RECORDS") {
+        return;
+    }
+    let start = Instant::now();
+    let exporter = exporter_key(tcx);
+    let outputs = tcx.output_filenames(());
+    let named = outputs.with_extension("nrx");
+    let path = named.with_file_name(format!("{}{}.nrx", tcx.crate_name(LOCAL_CRATE), tcx.sess.opts.cg.extra_filename));
+    let crate_hash = if tcx.needs_hir_hash() {
+        tcx.crate_hash(LOCAL_CRATE).as_u128()
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    if crate_hash != 0 && unchanged(&path, crate_hash, exporter) {
+        let touched = std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+        if touched.is_err() {
+            export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
+            write_record(tcx, &path, &out);
+        }
+    } else {
+        export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
+        write_record(tcx, &path, &out);
+    }
+    if let Some(root) = std::env::var_os("NANORUST_RECORDS_SYSROOT").filter(|value| !value.is_empty()) {
+        let dir = PathBuf::from(root).join(format!("{:032x}", backend_key(tcx)));
+        for &cnum in tcx.crates(()).iter() {
+            let record = dir.join(record_name(tcx, cnum));
+            if !sysroot_crate(tcx, cnum) || record.exists() {
+                continue;
+            }
+            let crate_hash = tcx.crate_hash(cnum).as_u128();
+            export_crate(tcx, cnum, crate_hash, exporter, &mut out);
+            write_record(tcx, &record, &out);
+        }
+    }
+    if crate::env_flag("NANORUST_EXPORT_TIMING") {
+        eprintln!(
+            "nanorust-export: beside {} ms={:.1}",
+            tcx.crate_name(LOCAL_CRATE),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let mut crates = vec![LOCAL_CRATE];
     match std::env::var("NANORUST_EXPORT_EXTERN") {
@@ -245,7 +316,15 @@ pub struct Cx<'tcx> {
 }
 
 fn exporter_key(tcx: TyCtxt<'_>) -> u128 {
-    let mut key = format!("monos={} ", all_monos());
+    mix(backend_key(tcx), all_monos() as u128)
+}
+
+fn mix(hash: u128, value: u128) -> u128 {
+    (hash ^ value).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+}
+
+fn backend_key(tcx: TyCtxt<'_>) -> u128 {
+    let mut key = format!("{:?} ", tcx.sess.opts.unstable_opts.codegen_backend);
     if let Some(backend) = &tcx.sess.opts.unstable_opts.codegen_backend
         && let Ok(metadata) = std::fs::metadata(backend)
     {

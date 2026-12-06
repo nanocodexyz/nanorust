@@ -2,7 +2,7 @@ use crate::programs::Settings;
 use crate::toolchain::run_command;
 use crate::{Stats, Violation};
 use nanorust_sim_core::{Canary, Check};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ const EXTERN_EVERY_SEEDS: u64 = 8;
 const DETERMINISM_EVERY_SEEDS: u64 = 4;
 const SPLIT_EVERY_SEEDS: u64 = 2;
 const DETERMINISM_THREADS: u32 = 8;
+const STORE_EVERY_SEEDS: u64 = 4;
 const COMPILE_TIMEOUT_SECONDS: u64 = 300;
 const FIXTURE: &str = r#"
 #[allow(dead_code)]
@@ -147,7 +148,10 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     source.push_str("\n#[used]\nstatic EXPORT_FIXTURE: fn() -> u64 = export_fixture::touch;\n");
     let dir = settings.work.join(format!("export-{seed}"));
     let _ = std::fs::create_dir_all(&dir);
-    let result = check_in(seed, &plugin, &settings.toolchain.rustc, &dir, &source, stats);
+    let mut result = check_in(seed, &plugin, &settings.toolchain.rustc, &dir, &source, stats);
+    if result.is_ok() && seed.is_multiple_of(STORE_EVERY_SEEDS) && settings.driver.exists() {
+        result = check_store(seed, settings, &plugin, &dir);
+    }
     if !settings.keep {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -356,6 +360,106 @@ fn check_reuse(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str)
         return Err(fail(
             "ExportStale",
             "after an edit, the kept record differs from a fresh export of the edited crate".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn find_record(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if let Some(record) = find_record(&path, prefix) {
+                found = Some(record);
+            }
+        } else if name.starts_with(prefix) && name.ends_with(".nrx") {
+            found = Some(path);
+        }
+    }
+    found
+}
+
+fn check_store(seed: u64, settings: &Settings, plugin: &Path, dir: &Path) -> Result<(), Violation> {
+    let program = crate::rust::stmt::generate(seed);
+    let (mut library, _) = program.split_sources();
+    library.push_str(&FIXTURE.replace("mod export_fixture", "pub mod export_fixture"));
+    let fail = |kind: &str, detail: String| violation(kind, seed, detail, &library);
+    let ws = dir.join("store-ws");
+    let _ = std::fs::create_dir_all(ws.join("src"));
+    let manifest = "[package]\nname = \"genlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n";
+    std::fs::write(ws.join("Cargo.toml"), manifest).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    std::fs::write(ws.join("src/lib.rs"), &library).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    let toolchain = settings
+        .toolchain
+        .rustc
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let build = |target: &Path| -> Result<String, String> {
+        let mut command = Command::new(&settings.driver);
+        command
+            .current_dir(&ws)
+            .args(["build", "--offline"])
+            .env("NANORUST_HOME", dir.join("home"))
+            .env("NANORUST_TOOLCHAIN", &toolchain)
+            .env("NANORUST_BACKEND_BY_PATH", "1")
+            .env("NANORUST_BACKEND", plugin)
+            .env("NANORUST_REMOTE", "off")
+            .env("NANORUST_RECORDS", "1")
+            .env("NANORUST_JOURNAL", "0")
+            .env("NANORUST_DETACHED_RECORD", "0")
+            .env("CARGO_TARGET_DIR", target)
+            .env_remove("RUSTFLAGS");
+        let canary = nanorust_sim_core::armed_canary();
+        if canary != Canary::None {
+            command.env("NANORUST_CANARY", canary.name());
+        }
+        let output = run_command(&mut command, Duration::from_secs(COMPILE_TIMEOUT_SECONDS))?;
+        if output.status != "exit 0" {
+            return Err(format!(
+                "{}: {}",
+                output.status,
+                output.stderr.lines().rev().take(4).collect::<Vec<_>>().join(" | ")
+            ));
+        }
+        Ok(output.stderr)
+    };
+    let first_target = dir.join("store-first");
+    let _ = std::fs::remove_dir_all(&first_target);
+    build(&first_target).map_err(|error| fail("ExportStoreBuild", error))?;
+    let first = find_record(&first_target, "genlib").ok_or_else(|| {
+        fail(
+            "ExportRecordMissing",
+            "a nanorust build with NANORUST_RECORDS=1 wrote no genlib record".to_string(),
+        )
+    })?;
+    let first_bytes = std::fs::read(&first).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    nanorust_export::Record::parse(&first_bytes).map_err(|error| fail("ExportRecordInvalid", error.to_string()))?;
+    let second_target = dir.join("store-second");
+    let _ = std::fs::remove_dir_all(&second_target);
+    let log = build(&second_target).map_err(|error| fail("ExportStoreBuild", error))?;
+    if !log.contains(" restored") {
+        return Err(fail(
+            "ExportStoreMissed",
+            "the second build restored nothing from the store".to_string(),
+        ));
+    }
+    let second = find_record(&second_target, "genlib").ok_or_else(|| {
+        fail(
+            "ExportRecordNotRestored",
+            "a crate restored from the store came back without its record".to_string(),
+        )
+    })?;
+    let second_bytes = std::fs::read(&second).map_err(|error| fail("ExportSetup", error.to_string()))?;
+    if first_bytes != second_bytes {
+        return Err(fail(
+            "ExportRecordNotRestored",
+            "the restored record differs from the recorded one".to_string(),
         ));
     }
     Ok(())
