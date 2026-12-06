@@ -161,6 +161,16 @@ pub fn linker_identity(store: &Store, linker: Option<&str>) -> Result<String, St
     let canonical = fs::canonicalize(&resolved).map_err(|error| io_at(&resolved)(error).to_string())?;
     let digest = store.file_digest(&canonical).map_err(|error| error.to_string())?;
     identity.push_str(&format!("linker {} {digest}\n", canonical.display()));
+    if let Some(path) = crate::wrapper::nanorust_linker()
+        && let Ok(canonical) = fs::canonicalize(&path)
+        && let Ok(digest) = store.file_digest(&canonical)
+    {
+        identity.push_str(&format!(
+            "nanorust-ld {} {digest}
+",
+            canonical.display()
+        ));
+    }
     for helper in ["ld", "ld.lld", "ld.gold", "ld.bfd", "mold"] {
         if let Some(path) = resolve_program(helper)
             && let Ok(canonical) = fs::canonicalize(&path)

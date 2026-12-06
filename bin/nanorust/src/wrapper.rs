@@ -142,6 +142,9 @@ fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     if mold_linker(invocation) {
         flags.push("-Clinker-features=-lld".to_string());
         flags.push("-Clink-arg=-fuse-ld=mold".to_string());
+        if let Some(shim) = nanorust_linker_shim() {
+            flags.push(format!("-Clink-arg=-B{}", shim.display()));
+        }
     }
     if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
         flags.extend(extra.split_whitespace().map(str::to_string));
@@ -163,7 +166,33 @@ fn mold_linker(invocation: &Invocation) -> bool {
             .args
             .iter()
             .any(|arg| arg.contains("linker-features") || arg.contains("linker-flavor"));
-    host && target && !chosen && on_path("ld.mold")
+    host && target && !chosen && (on_path("ld.mold") || nanorust_linker_shim().is_some())
+}
+
+pub const LINKER_SHIM_DIRECTORY: &str = "nanorust-ld-shim";
+
+pub fn nanorust_linker() -> Option<std::path::PathBuf> {
+    if std::env::var("NANORUST_LINKER").is_ok_and(|value| value == "default" || value == "mold") {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let linker = exe.parent()?.join("nanorust-ld");
+    linker.is_file().then_some(linker)
+}
+
+fn nanorust_linker_shim() -> Option<std::path::PathBuf> {
+    let linker = nanorust_linker()?;
+    let directory = linker.parent()?.join(LINKER_SHIM_DIRECTORY);
+    let shim = directory.join("ld.mold");
+    if std::fs::read_link(&shim).ok().as_deref() == Some(linker.as_path()) {
+        return Some(directory);
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    let staged = directory.join(format!("ld.mold.{}", std::process::id()));
+    let _ = std::fs::remove_file(&staged);
+    std::os::unix::fs::symlink(&linker, &staged).ok()?;
+    std::fs::rename(&staged, &shim).ok()?;
+    Some(directory)
 }
 
 fn on_path(program: &str) -> bool {
