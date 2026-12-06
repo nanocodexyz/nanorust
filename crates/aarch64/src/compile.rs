@@ -1,5 +1,5 @@
 use crate::abi::Abi;
-use crate::emit::{EMIT_SCRATCH, Frame, WIDE_SCRATCH, emit_function};
+use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::LANDING_PAD_NONE;
@@ -61,6 +61,8 @@ pub struct Compiler {
     allocation: Allocation,
     encoder: Encoder,
     scratch: Scratch,
+    frame: Frame,
+    emitted: Emitted,
 }
 
 impl Compiler {
@@ -72,6 +74,8 @@ impl Compiler {
             allocation: Allocation::default(),
             encoder: Encoder::new(),
             scratch: Scratch::default(),
+            frame: Frame::default(),
+            emitted: Emitted::default(),
         }
     }
 
@@ -96,9 +100,8 @@ impl Compiler {
     }
 
     fn generate(&mut self, lowered: &LoweredFunction, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
-        lowered.scratch.func.verify_edges();
         self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
-        let mut frame = Frame::layout(
+        let mut laid_out = self.frame.layout(
             &lowered.scratch.slots,
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
@@ -107,11 +110,11 @@ impl Compiler {
             false,
             lowered.vector,
         );
-        if frame.is_none() {
+        if !laid_out {
             let mut narrow = machine_env();
             narrow.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
             self.allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
-            frame = Frame::layout(
+            laid_out = self.frame.layout(
                 &lowered.scratch.slots,
                 self.allocation.spill_slots,
                 lowered.outgoing_bytes,
@@ -122,14 +125,20 @@ impl Compiler {
             );
         }
         observe(Phase::Allocated);
-        let Some(frame) = frame else {
+        if !laid_out {
             return unsupported("stack frame larger than the AArch64 frame limits");
-        };
+        }
         self.encoder.reset();
-        let emitted = match emit_function(&lowered.scratch.func, &self.allocation, &frame, &mut self.encoder) {
-            Ok(emitted) => emitted,
-            Err(error) => return unsupported(format!("encoding: {error}")),
-        };
+        if let Err(error) = emit_function(
+            &lowered.scratch.func,
+            &self.allocation,
+            &self.frame,
+            &mut self.encoder,
+            &mut self.emitted,
+        ) {
+            return unsupported(format!("encoding: {error}"));
+        }
+        let emitted = &self.emitted;
         if let Err(error) = self.encoder.finish() {
             return unsupported(format!("encoding: {error}"));
         }
@@ -168,7 +177,7 @@ impl Compiler {
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
             relocs,
-            cfi: emitted.cfi,
+            cfi: emitted.cfi.clone(),
             call_sites,
             personality: if lowered.has_landing_pads {
                 Some(RelocTarget::Extern(PERSONALITY))

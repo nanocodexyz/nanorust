@@ -39,7 +39,9 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[allow(clippy::too_many_arguments)]
     pub fn layout(
+        &mut self,
         slots: &[(u32, u32)],
         spill_slots: u32,
         outgoing_bytes: u32,
@@ -47,51 +49,50 @@ impl Frame {
         has_calls: bool,
         wide: bool,
         vector: bool,
-    ) -> Option<Frame> {
-        let int_pairs: Vec<(u8, u8)> = INT_PAIRS
-            .iter()
-            .copied()
-            .filter(|&(a, b)| used.contains(PReg::new(RegClass::Int, a)) || used.contains(PReg::new(RegClass::Int, b)))
-            .collect();
-        let float_pairs: Vec<(u8, u8)> = FLOAT_PAIRS
-            .iter()
-            .copied()
-            .filter(|&(a, b)| used.contains(PReg::new(RegClass::Float, a)) || used.contains(PReg::new(RegClass::Float, b)))
-            .collect();
+    ) -> bool {
+        self.int_pairs.clear();
+        self.int_pairs.extend(
+            INT_PAIRS
+                .iter()
+                .copied()
+                .filter(|&(a, b)| used.contains(PReg::new(RegClass::Int, a)) || used.contains(PReg::new(RegClass::Int, b))),
+        );
+        self.float_pairs.clear();
+        self.float_pairs.extend(
+            FLOAT_PAIRS
+                .iter()
+                .copied()
+                .filter(|&(a, b)| used.contains(PReg::new(RegClass::Float, a)) || used.contains(PReg::new(RegClass::Float, b))),
+        );
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         let slot_bytes = if vector { VECTOR_SPILL_SLOT_BYTES } else { SPILL_SLOT_BYTES };
         let spill_end = spill_base + u64::from(spill_slots) * u64::from(slot_bytes);
         if spill_end > u64::from(SPILL_AREA_MAX_BYTES) && !wide {
-            return None;
+            return false;
         }
         let max_align = slots.iter().map(|&(_, align)| align).max().unwrap_or(1).max(STACK_ALIGN_BYTES);
         let slot_base = spill_end.next_multiple_of(u64::from(max_align));
         let mut cursor = 0u64;
-        let mut slot_offsets = Vec::with_capacity(slots.len());
+        self.slot_offsets.clear();
         for &(size, align) in slots {
             assert!(align.is_power_of_two() && align <= max_align);
             cursor = cursor.next_multiple_of(u64::from(align.max(1)));
-            slot_offsets.push(cursor as u32);
+            self.slot_offsets.push(cursor as u32);
             cursor += u64::from(size);
         }
         let body = (slot_base + cursor).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
         if body > u64::from(FRAME_BYTES_MAX) {
-            return None;
+            return false;
         }
         let realign_bytes = if max_align > STACK_ALIGN_BYTES { max_align } else { 0 };
-        let frameless = !has_calls && body == 0 && realign_bytes == 0 && int_pairs.is_empty() && float_pairs.is_empty();
-        Some(Frame {
-            int_pairs,
-            float_pairs,
-            spill_base: spill_base as u32,
-            slot_base: slot_base as u32,
-            slot_offsets,
-            body_bytes: body as u32,
-            realign_bytes,
-            frameless,
-            wide,
-            vector,
-        })
+        self.frameless = !has_calls && body == 0 && realign_bytes == 0 && self.int_pairs.is_empty() && self.float_pairs.is_empty();
+        self.spill_base = spill_base as u32;
+        self.slot_base = slot_base as u32;
+        self.body_bytes = body as u32;
+        self.realign_bytes = realign_bytes;
+        self.wide = wide;
+        self.vector = vector;
+        true
     }
 
     fn pair_count(&self) -> u32 {
@@ -271,9 +272,8 @@ impl Emitter<'_> {
             offset: 16,
         });
         let mut depth: i64 = 0;
-        let int_pairs = self.frame.int_pairs.clone();
-        let float_pairs = self.frame.float_pairs.clone();
-        for (first, second) in int_pairs {
+        let frame = self.frame;
+        for &(first, second) in &frame.int_pairs {
             let inst = Inst::Pair {
                 op: PairOp::Stp,
                 class: PairClass::X,
@@ -294,7 +294,7 @@ impl Emitter<'_> {
             });
             depth += 1;
         }
-        for (first, second) in float_pairs {
+        for &(first, second) in &frame.float_pairs {
             let inst = Inst::Pair {
                 op: PairOp::Stp,
                 class: PairClass::D,
@@ -355,9 +355,8 @@ impl Emitter<'_> {
             imm12: (16 * pairs) as u16,
             shift12: false,
         })?;
-        let float_pairs = self.frame.float_pairs.clone();
-        let int_pairs = self.frame.int_pairs.clone();
-        for (first, second) in float_pairs.iter().rev() {
+        let frame = self.frame;
+        for (first, second) in frame.float_pairs.iter().rev() {
             let inst = Inst::Pair {
                 op: PairOp::Ldp,
                 class: PairClass::D,
@@ -369,7 +368,7 @@ impl Emitter<'_> {
             };
             self.put(inst)?;
         }
-        for (first, second) in int_pairs.iter().rev() {
+        for (first, second) in frame.int_pairs.iter().rev() {
             let inst = Inst::Pair {
                 op: PairOp::Ldp,
                 class: PairClass::X,
@@ -1005,6 +1004,7 @@ impl Emitter<'_> {
     }
 }
 
+#[derive(Default)]
 pub struct Emitted {
     pub labels: Vec<Label>,
     pub cfi: Vec<(u32, Cfi)>,
@@ -1016,13 +1016,20 @@ pub fn emit_function(
     allocation: &Allocation,
     frame: &Frame,
     encoder: &mut Encoder,
-) -> Result<Emitted, EncodeError> {
-    let labels: Vec<Label> = (0..func.blocks.len()).map(|_| encoder.label()).collect();
+    out: &mut Emitted,
+) -> Result<(), EncodeError> {
+    out.labels.clear();
+    out.labels.extend((0..func.blocks.len()).map(|_| encoder.label()));
+    let labels = &out.labels;
+    let mut cfi = std::mem::take(&mut out.cfi);
+    cfi.clear();
+    let mut calls = std::mem::take(&mut out.calls);
+    calls.clear();
     let mut emitter = Emitter {
         encoder,
         frame,
-        cfi: Vec::new(),
-        calls: Vec::new(),
+        cfi,
+        calls,
     };
     emitter.prologue()?;
     let mut edits = allocation.edits.iter().peekable();
@@ -1049,7 +1056,7 @@ pub fn emit_function(
                 cursor += 1;
             });
             assert!(cursor == pregs.len(), "operand order is stable");
-            emitter.inst(&physical, pregs, &labels, next_block)?;
+            emitter.inst(&physical, pregs, labels, next_block)?;
             while let Some(edit) = edits.peek()
                 && edit.inst == inst
                 && edit.after
@@ -1060,9 +1067,7 @@ pub fn emit_function(
         }
     }
     assert!(edits.next().is_none(), "every edit is placed");
-    Ok(Emitted {
-        labels,
-        cfi: emitter.cfi,
-        calls: emitter.calls,
-    })
+    out.cfi = emitter.cfi;
+    out.calls = emitter.calls;
+    Ok(())
 }
