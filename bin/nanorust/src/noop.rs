@@ -56,6 +56,20 @@ fn subcommand(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
 }
 
+pub fn environment_digest_without(skip: &[&str]) -> Digest {
+    let mut variables: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_") && !skip.contains(&name.as_str()))
+        .collect();
+    variables.sort();
+    let mut hasher = Sha256::new();
+    for (name, value) in &variables {
+        hasher.field("name", name.as_bytes());
+        hasher.field("value", value.as_bytes());
+    }
+    hasher.finish()
+}
+
 fn environment_digest() -> Digest {
     let mut variables: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
@@ -95,9 +109,11 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     let environment = environment_digest();
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
-    let worktree = crate::worktree::workspace_root(&cwd).and_then(|ws| {
+    let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
+    let worktree = crate::worktree::workspace_root(&cwd).filter(|_| !custom_target).and_then(|ws| {
         let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
-        let key = crate::worktree::key(&relative, args, llvm, no_store, &environment);
+        let movable = environment_digest_without(&["CARGO_TARGET_DIR"]);
+        let key = crate::worktree::key(&relative, args, llvm, no_store, &movable);
         Some((ws, key))
     });
     Some(Plan {

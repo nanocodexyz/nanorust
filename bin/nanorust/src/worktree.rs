@@ -12,6 +12,20 @@ pub const THREADS_MAX: usize = 16;
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const SCAN_CHUNK_BYTES: usize = 1 << 22;
 
+pub fn target_root(ws: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
+        Some(directory) => {
+            let directory = PathBuf::from(directory);
+            if directory.is_absolute() {
+                directory
+            } else {
+                std::env::current_dir().unwrap_or_default().join(directory)
+            }
+        }
+        None => ws.join("target"),
+    }
+}
+
 pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
     cwd.ancestors()
         .find(|directory| directory.join("Cargo.lock").is_file())
@@ -91,6 +105,7 @@ pub fn record(
     let mut rows: Vec<Row> = Vec::with_capacity(paths.len());
     let zero = Digest([0u8; 32]);
     let needle = ws.as_os_str().as_encoded_bytes();
+    let target_needle = target.as_os_str().as_encoded_bytes();
     for path in paths {
         let full = Path::new(path);
         if full.starts_with(target) {
@@ -109,8 +124,8 @@ pub fn record(
                 &nanorust::sha256::digest(needle).hex()[..16]
             ));
             if !scanned.is_file() {
-                if holds(full, needle)? {
-                    return Err(format!("{path} holds the workspace path"));
+                if holds(full, needle)? || holds(full, target_needle)? {
+                    return Err(format!("{path} holds the workspace or target path"));
                 }
                 let _ = write_atomic(&scanned, b"", 0o644);
             }
@@ -124,9 +139,6 @@ pub fn record(
             if executable {
                 let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
             }
-            let relative = full
-                .strip_prefix(ws)
-                .map_err(|_| "the target dir is not inside the workspace".to_string())?;
             rows.push(Row {
                 kind: if executable { KIND_EXECUTABLE } else { KIND_OUTPUT },
                 path: relative.to_string_lossy().into_owned(),
@@ -177,7 +189,7 @@ pub fn record(
         }
     }
     let tag = target.join("CACHEDIR.TAG");
-    if let (Ok(bytes), Ok(relative)) = (fs::read(&tag), tag.strip_prefix(ws)) {
+    if let (Ok(bytes), Ok(relative)) = (fs::read(&tag), tag.strip_prefix(target)) {
         let digest = store.put_blob(&bytes).map_err(|error| error.to_string())?;
         rows.push(Row {
             kind: KIND_OUTPUT,
@@ -250,13 +262,14 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
     if stale.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
+    let target = target_root(ws);
     let mut restored = 0usize;
     for index in 0..count {
         let kind = view.kind(index);
         if kind != KIND_OUTPUT && kind != KIND_EXECUTABLE {
             continue;
         }
-        let path = ws.join(std::ffi::OsStr::from_bytes(view.path(index)));
+        let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
         let blob = store.layout.blob(&view.digest(index));
         fs::create_dir_all(path.parent()?).ok()?;
         let _ = fs::remove_file(&path);
@@ -271,7 +284,11 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
     for index in 0..count {
         let raw = std::ffi::OsStr::from_bytes(view.path(index));
         let kind = view.kind(index);
-        let path = if kind == KIND_EXTERNAL { PathBuf::from(raw) } else { ws.join(raw) };
+        let path = match kind {
+            KIND_EXTERNAL => PathBuf::from(raw),
+            KIND_OUTPUT | KIND_EXECUTABLE => target.join(raw),
+            _ => ws.join(raw),
+        };
         let mut current = stamp(&path);
         if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
             current.ctime = journal::CTIME_ANY;
