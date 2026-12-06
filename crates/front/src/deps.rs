@@ -11,6 +11,7 @@ pub struct Ext {
     pub by_hash: HashMap<u128, (u16, u32)>,
     pub inherent: HashMap<u128, Vec<(u16, u32)>>,
     pub trait_impls: HashMap<u128, Vec<(u16, u32)>>,
+    pub impls_by_self: HashMap<u128, Vec<(u16, u32)>>,
     pub monos_by_def: HashMap<u128, Vec<(u16, u32)>>,
     pub lang: HashMap<String, u128>,
     pub paths: HashMap<String, u128>,
@@ -23,12 +24,51 @@ pub struct Ext {
     pub local_rec: Option<u16>,
 }
 
+#[derive(Clone, Debug)]
+pub struct TraitCandidate {
+    pub impl_def: u32,
+    pub trait_def: u32,
+    pub method: u32,
+    pub self_ty: Ty,
+    pub trait_args: Vec<Ty>,
+    pub from_trait: bool,
+}
+
 pub const PRELUDE_TYPES: &[(&str, &str)] = &[
     ("Option", "core::option::Option"),
     ("Result", "core::result::Result"),
     ("Vec", "alloc::vec::Vec"),
     ("String", "alloc::string::String"),
     ("Box", "alloc::boxed::Box"),
+    ("From", "core::convert::From"),
+    ("Into", "core::convert::Into"),
+    ("TryFrom", "core::convert::TryFrom"),
+    ("TryInto", "core::convert::TryInto"),
+    ("AsRef", "core::convert::AsRef"),
+    ("AsMut", "core::convert::AsMut"),
+    ("Clone", "core::clone::Clone"),
+    ("Copy", "core::marker::Copy"),
+    ("Send", "core::marker::Send"),
+    ("Sync", "core::marker::Sync"),
+    ("Sized", "core::marker::Sized"),
+    ("Unpin", "core::marker::Unpin"),
+    ("Default", "core::default::Default"),
+    ("PartialEq", "core::cmp::PartialEq"),
+    ("Eq", "core::cmp::Eq"),
+    ("PartialOrd", "core::cmp::PartialOrd"),
+    ("Ord", "core::cmp::Ord"),
+    ("Drop", "core::ops::drop::Drop"),
+    ("Fn", "core::ops::function::Fn"),
+    ("FnMut", "core::ops::function::FnMut"),
+    ("FnOnce", "core::ops::function::FnOnce"),
+    ("Iterator", "core::iter::traits::iterator::Iterator"),
+    ("IntoIterator", "core::iter::traits::collect::IntoIterator"),
+    ("Extend", "core::iter::traits::collect::Extend"),
+    ("FromIterator", "core::iter::traits::collect::FromIterator"),
+    ("DoubleEndedIterator", "core::iter::traits::double_ended::DoubleEndedIterator"),
+    ("ExactSizeIterator", "core::iter::traits::exact_size::ExactSizeIterator"),
+    ("ToOwned", "alloc::borrow::ToOwned"),
+    ("ToString", "alloc::string::ToString"),
 ];
 
 pub const PRELUDE_VALUES: &[(&str, &str)] = &[
@@ -138,6 +178,11 @@ impl World {
                     self.ext
                         .trait_impls
                         .entry(rec.def_hash(trait_def))
+                        .or_default()
+                        .push((id, row as u32));
+                    self.ext
+                        .impls_by_self
+                        .entry(rec.u128(S::ImplSimple, row))
                         .or_default()
                         .push((id, row as u32));
                 }
@@ -450,6 +495,88 @@ impl World {
             }
         }
         out
+    }
+
+    pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Vec<TraitCandidate> {
+        let mut out = Vec::new();
+        let Some(key) = self.simple_key(ty) else {
+            return out;
+        };
+        let impls = self.ext.impls_by_self.get(&key).cloned().unwrap_or_default();
+        for (rec_id, row) in impls {
+            let rec = self.ext.recs[rec_id as usize];
+            let row = row as usize;
+            if rec.u32(S::ImplFlags, row) & schema::IMPL_NEGATIVE != 0 {
+                continue;
+            }
+            let trait_row = rec.u32(S::ImplTrait, row);
+            let trait_hash = rec.def_hash(trait_row);
+            if trait_filter.is_some_and(|filter| filter != trait_hash) {
+                continue;
+            }
+            let impl_def_hash = rec.def_hash(rec.u32(S::ImplDef, row));
+            let Some(impl_def) = self.def_for_hash(impl_def_hash) else {
+                continue;
+            };
+            let mut item = None;
+            for assoc in rec.list(rec.u32(S::ImplAssoc, row)).collect::<Vec<_>>() {
+                let assoc = assoc as usize;
+                if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                    item = Some((rec.def_hash(rec.u32(S::AssocDef, assoc)), rec.u8(S::AssocFlags, assoc)));
+                }
+            }
+            let Some(trait_def) = self.def_for_hash(trait_hash) else { continue };
+            let default = if item.is_none() { self.trait_item(trait_def, name) } else { None };
+            if item.is_none() && default.is_none() {
+                continue;
+            }
+            let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row)) else {
+                continue;
+            };
+            let Some(trait_args) = self.rec_args(rec_id, rec.u32(S::ImplList, row)) else {
+                continue;
+            };
+            let (method, has_self) = match item {
+                Some((hash, flags)) => match self.def_for_hash(hash) {
+                    Some(def) => (def, flags & schema::ASSOC_HAS_SELF != 0),
+                    None => continue,
+                },
+                None => default.expect("default trait item"),
+            };
+            self.def_has_self[method as usize] = has_self;
+            out.push(TraitCandidate {
+                impl_def,
+                trait_def,
+                method,
+                self_ty,
+                trait_args,
+                from_trait: item.is_none(),
+            });
+        }
+        out
+    }
+
+    pub fn trait_item(&mut self, trait_def: u32, name: &str) -> Option<(u32, bool)> {
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)).collect::<Vec<_>>() {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let flags = rec.u8(S::AssocFlags, assoc);
+                if flags & schema::ASSOC_HAS_VALUE == 0 {
+                    return None;
+                }
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                let has_self = flags & schema::ASSOC_HAS_SELF != 0;
+                self.def_has_self[def as usize] = has_self;
+                return Some((def, has_self));
+            }
+        }
+        None
     }
 
     pub fn ext_mono(&mut self, def: u32, args: Ty) -> Option<u32> {

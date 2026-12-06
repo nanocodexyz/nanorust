@@ -77,11 +77,14 @@ fn main() -> ExitCode {
         "splice" => {
             let path = args[2].clone();
             let dir = std::path::Path::new(&args[3]);
-            let krate = std::path::Path::new(&path)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("")
-                .to_string();
+            let krate = match args.get(4) {
+                Some(name) => name.clone(),
+                None => std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+            };
             let mut local: Option<&'static [u8]> = None;
             let mut deps: Vec<&'static [u8]> = Vec::new();
             let mut names: Vec<_> = std::fs::read_dir(dir)

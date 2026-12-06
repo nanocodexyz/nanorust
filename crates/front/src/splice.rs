@@ -35,7 +35,17 @@ pub fn splice_crate(
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
     for (def, error) in std::mem::take(&mut items.signature_errors) {
-        refused.push((format!("signature of {}", world.path(def)), error));
+        let mut label = format!("signature of {}", world.path(def));
+        let file = items.def_file[&def];
+        let src = items.files[file as usize].src();
+        let node = error.node();
+        if (node as usize) < src.ast.kind.len() && src.lo(node) < src.hi(node) {
+            let start = src.tokens.start[src.lo(node) as usize] as usize;
+            let end = src.tokens.end[src.hi(node) as usize - 1] as usize;
+            let snippet: String = src.source[start..end].chars().take(48).collect();
+            label.push_str(&format!(" [{snippet}]"));
+        }
+        refused.push((label, error));
     }
     for def in items.bodies.clone() {
         let mut cx = Cx::new(&mut world, &items, def);

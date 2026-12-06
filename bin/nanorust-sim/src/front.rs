@@ -105,6 +105,7 @@ struct Gen {
     has_o: bool,
     has_r: bool,
     s_mut: bool,
+    s_value: bool,
     arrays: Vec<(String, Ty, u64)>,
 }
 
@@ -149,6 +150,32 @@ impl Gen {
 
     fn std_leaf(&mut self, ty: Ty) -> Option<String> {
         let vt = self.variant_ty;
+        if ty == Ty::U64 && self.rng.chance(200) {
+            if self.has_s && self.rng.chance(500) {
+                return Some("s.score()".to_string());
+            }
+            if self.has_e {
+                return Some("e.score()".to_string());
+            }
+        }
+        if ty == Ty::Bool && self.rng.chance(200) {
+            if self.has_e && self.rng.chance(600) {
+                let literal = self.literal(vt);
+                return Some(match self.rng.below(3) {
+                    0 => "(e == E::A)".to_string(),
+                    1 => format!("(e != E::B({literal}))"),
+                    _ => format!("(E::C {{ x: {literal}, y: {literal} }} == e)"),
+                });
+            }
+            if self.has_s && self.s_value {
+                let byte = self.literal(Ty::U8);
+                return Some(if self.rng.chance(500) {
+                    format!("(s == S::from({byte}))")
+                } else {
+                    format!("(s != S::from({byte}))")
+                });
+            }
+        }
         if self.has_o && self.rng.chance(250) {
             if ty == vt {
                 let fallback = self.literal(vt);
@@ -576,6 +603,7 @@ pub fn generate(seed: u64) -> String {
         has_o: false,
         has_r: false,
         s_mut: false,
+        s_value: false,
         arrays: Vec::new(),
     };
     g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
@@ -587,7 +615,7 @@ pub fn generate(seed: u64) -> String {
         });
     }
     g.variant_ty = *g.rng.pick(&INTS);
-    let mut text = String::from("#[derive(Clone, Copy)]\nstruct S {\n");
+    let mut text = String::from("#[derive(Clone, Copy, PartialEq)]\nstruct S {\n");
     for field in &g.fields {
         let _ = writeln!(text, "    {}: {},", field.name, field.ty.name());
     }
@@ -595,7 +623,19 @@ pub fn generate(seed: u64) -> String {
     let vt = g.variant_ty.name();
     let _ = write!(
         text,
-        "#[derive(Clone, Copy)]\nenum E {{\n    A,\n    B({vt}),\n    C {{ x: {vt}, y: {vt} }},\n}}\n\n"
+        "#[derive(Clone, Copy, PartialEq)]\nenum E {{\n    A,\n    B({vt}),\n    C {{ x: {vt}, y: {vt} }},\n}}\n\ntrait Score {{\n    fn score(&self) -> u64;\n}}\n\nimpl Score for E {{\n    fn score(&self) -> u64 {{\n        match self {{\n            E::A => 1,\n            E::B(v) => *v as u64,\n            E::C {{ x, y }} => (*x as u64) ^ (*y as u64),\n        }}\n    }}\n}}\n\n"
+    );
+    let score: Vec<String> = g.fields.iter().map(|field| format!("(self.{} as u64)", field.name)).collect();
+    let from: Vec<String> = g
+        .fields
+        .iter()
+        .map(|field| format!("{}: v as {}", field.name, field.ty.name()))
+        .collect();
+    let _ = write!(
+        text,
+        "impl Score for S {{\n    fn score(&self) -> u64 {{\n        {}\n    }}\n}}\n\nimpl From<u8> for S {{\n    fn from(v: u8) -> S {{\n        S {{ {} }}\n    }}\n}}\n\n",
+        score.join(" ^ "),
+        from.join(", ")
     );
     g.out.push_str(&text);
     let count = g.rng.between(2, FUNCTIONS_MAX as u64);
@@ -653,6 +693,7 @@ pub fn generate(seed: u64) -> String {
         let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));
         g.has_s = by_struct;
         g.s_mut = struct_mode == 3;
+        g.s_value = struct_mode == 1;
         g.has_e = by_enum;
         g.has_o = by_option;
         g.has_r = by_result;
@@ -672,6 +713,7 @@ pub fn generate(seed: u64) -> String {
         g.has_o = false;
         g.has_r = false;
         g.s_mut = false;
+        g.s_value = false;
         g.has_s = false;
         g.has_e = false;
         let _ = write!(g.out, "{body}    {tail}\n}}\n\n");

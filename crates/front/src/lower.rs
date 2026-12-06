@@ -262,6 +262,12 @@ impl<'a> Lower<'a> {
         let count = self.t.ty.len() as u32;
         for node in base..base + count {
             let kind = self.src.kind(node);
+            if kind == N::ExprBinary && matches!(self.t.res(node), Res::Def(_)) {
+                for operand in self.src.children(node) {
+                    self.mark_taken(operand);
+                }
+                continue;
+            }
             let taken_operand = match kind {
                 N::ExprRef => Some(self.src.children(node)[0]),
                 N::ExprMethod => {
@@ -297,6 +303,23 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn mark_taken(&mut self, mut operand: u32) {
+        loop {
+            match self.src.kind(operand) {
+                N::ExprParen => operand = self.src.children(operand)[0],
+                N::ExprField | N::ExprIndex if self.t.adj(self.src.children(operand)[0]).derefs == 0 => {
+                    operand = self.src.children(operand)[0]
+                }
+                _ => break,
+            }
+        }
+        if self.src.kind(operand) == N::ExprPath
+            && let Res::Local(local) = self.t.res(operand)
+        {
+            self.addr_taken[local as usize] = true;
         }
     }
 
@@ -1519,6 +1542,21 @@ impl<'a> Lower<'a> {
     fn binary(&mut self, expr: u32, ty: Ty) -> R<V> {
         let children = self.src.children(expr);
         let op = self.binop_text(expr);
+        if let Res::Def(def) = self.t.res(expr) {
+            let mut values = Vec::new();
+            for operand in [children[0], children[1]] {
+                let (place, place_ty) = self.adjusted_place(operand)?;
+                if self.dead() {
+                    return Ok(V::Zst);
+                }
+                let addr = self.place_addr(place, place_ty, operand)?;
+                let ref_ty = self.world.tys.reference(place_ty, false);
+                values.push((V::Scalar(addr), ref_ty));
+            }
+            let args = self.t.args(expr);
+            let abi = self.abi_for(def, args, expr)?;
+            return self.call_args(&abi, &values, ty);
+        }
         if op == "&&" || op == "||" {
             let lhs = self.operand(children[0])?;
             if self.dead() {

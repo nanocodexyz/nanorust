@@ -556,6 +556,9 @@ impl TyCx<'_> {
                 let mut args = Vec::new();
                 if let Some(generic) = seg_generic_args(&src, last) {
                     for arg in src.children(generic) {
+                        if src.kind(arg) == N::Lifetime {
+                            continue;
+                        }
                         if src.kind(arg).category() != nanorust_syntax::Category::Ty {
                             return unsupported("generic argument kind", arg);
                         }
@@ -766,9 +769,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
         }
         DefKind::Impl => {
             let children = src.children(node);
-            if children.iter().any(|child| src.kind(*child) == N::TraitRef) {
-                return unsupported("trait impl", node);
-            }
+            let trait_ref = children.iter().copied().find(|child| src.kind(*child) == N::TraitRef);
             let Some(ty_node) = children
                 .iter()
                 .copied()
@@ -778,6 +779,30 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             };
             let ty = cx.lower_ty(world, ty_node)?;
             world.impl_self.insert(def, ty);
+            if let Some(trait_ref) = trait_ref {
+                let path = src.children(trait_ref)[0];
+                let Some((PathRes::Def(trait_def), segs)) = cx.resolve_path(world, path) else {
+                    return unsupported("unresolved trait", trait_ref);
+                };
+                if world.kind(trait_def) != DefKind::Trait {
+                    return unsupported("impl of a non-trait", trait_ref);
+                }
+                let mut args = Vec::new();
+                if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
+                    for arg in src.children(generic) {
+                        if src.kind(arg) == N::Lifetime {
+                            continue;
+                        }
+                        if src.kind(arg).category() != nanorust_syntax::Category::Ty {
+                            return unsupported("trait generic argument kind", arg);
+                        }
+                        args.push(cx.lower_ty(world, arg)?);
+                    }
+                }
+                world.impl_trait.insert(def, (trait_def, args));
+                world.trait_impls.entry(trait_def).or_default().push(def);
+                return Ok(());
+            }
             if world.tys.kind(ty) == K::Adt {
                 let adt = world.tys.a(ty);
                 world.inherent.entry(adt).or_default().push(def);
