@@ -89,7 +89,6 @@ pub struct Builder {
     preds: FastMap<(u8, u32, u32, u32, u32), u32>,
     pred_hashes: Vec<u128>,
     scalars: FastMap<(u8, u8, u128, u128), u32>,
-    string_bytes: Vec<String>,
 }
 
 impl Default for Builder {
@@ -115,7 +114,6 @@ impl Builder {
             preds: FastMap::default(),
             pred_hashes: Vec::new(),
             scalars: FastMap::default(),
-            string_bytes: Vec::new(),
         };
         builder.str("");
         builder.list(&[]);
@@ -177,12 +175,13 @@ impl Builder {
         assert!(end <= u32::MAX as usize);
         self.push(S::StrEnd, end as u128);
         self.strings.insert(text.into(), id);
-        self.string_bytes.push(text.to_owned());
         id
     }
 
     pub fn string(&self, id: u32) -> &str {
-        &self.string_bytes[id as usize]
+        let start = if id == 0 { 0 } else { self.get(S::StrEnd, id - 1) as usize };
+        let end = self.get(S::StrEnd, id) as usize;
+        std::str::from_utf8(&self.cols[S::StrBytes as usize][start..end]).expect("interned strings are UTF-8")
     }
 
     pub fn list(&mut self, items: &[u32]) -> u32 {
@@ -253,7 +252,7 @@ impl Builder {
             Op::Ty => word128(hasher, self.ty_hashes[value as usize]),
             Op::Region => word128(hasher, self.region_hashes[value as usize]),
             Op::Const => word128(hasher, self.const_hashes[value as usize]),
-            Op::Str => hasher.bytes(self.string_bytes[value as usize].as_bytes()),
+            Op::Str => hasher.bytes(self.string(value).as_bytes()),
             Op::Arg => word128(hasher, self.arg_hash(value)),
         }
     }

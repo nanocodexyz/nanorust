@@ -685,6 +685,7 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
         compared += 1;
     }
     let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
+    let freeze = crate::env_flag("NANORUST_EXPORT_FREEZE");
     for row in 0..record.rows(S::LayTy) {
         let ty_id = record.u32(S::LayTy, row);
         if ty_id == NONE {
@@ -740,8 +741,8 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             " drop={} copy={} freeze={} unpin={}",
             ty.needs_drop(tcx, typing_env),
             tcx.type_is_copy_modulo_regions(typing_env, ty),
-            ty.is_freeze(tcx, typing_env),
-            ty.is_unpin(tcx, typing_env)
+            freeze && ty.is_freeze(tcx, typing_env),
+            freeze && ty.is_unpin(tcx, typing_env)
         );
         let flags = record.u8(S::LayFlags, row);
         let _ = write!(

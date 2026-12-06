@@ -1529,7 +1529,9 @@ impl<'tcx> Cx<'tcx> {
                 roots.extend(std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()).map(|arg| arg.layout.ty));
             }
         }
+        let prefetch_start = Instant::now();
         self.prefetch_layouts(roots);
+        let prefetch_time = prefetch_start.elapsed();
         let prepared_time = start.elapsed();
         let count = items.len();
         for prepared in items {
@@ -1612,8 +1614,13 @@ impl<'tcx> Cx<'tcx> {
         }
         if timing {
             eprintln!(
-                "nanorust-export: timing monos={count} prepared={:.1}ms total={:.1}ms parallel={}",
+                "nanorust-export: timing monos={count} prepared={:.1}ms prefetch={:.1}ms cpu symbol={:.1}ms fn_abi={:.1}ms sig={:.1}ms locals={:.1}ms total={:.1}ms parallel={}",
                 prepared_time.as_secs_f64() * 1000.0,
+                prefetch_time.as_secs_f64() * 1000.0,
+                PREPARE_NANOS[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                PREPARE_NANOS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                PREPARE_NANOS[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                PREPARE_NANOS[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
                 start.elapsed().as_secs_f64() * 1000.0,
                 rustc_data_structures::sync::is_dyn_thread_safe()
             );
@@ -1686,14 +1693,18 @@ fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LayoutInfo<'tcx>
     if tcx.type_is_copy_modulo_regions(typing_env, ty) {
         flags |= schema::LAYOUT_COPY;
     }
-    if ty.is_freeze(tcx, typing_env) {
-        flags |= schema::LAYOUT_FREEZE;
-    }
-    if ty.is_unpin(tcx, typing_env) {
-        flags |= schema::LAYOUT_UNPIN;
+    if crate::env_flag("NANORUST_EXPORT_FREEZE") {
+        if ty.is_freeze(tcx, typing_env) {
+            flags |= schema::LAYOUT_FREEZE;
+        }
+        if ty.is_unpin(tcx, typing_env) {
+            flags |= schema::LAYOUT_UNPIN;
+        }
     }
     Some(LayoutInfo { layout, flags, children })
 }
+
+static PREPARE_NANOS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub struct Prepared<'tcx> {
     symbol: String,
@@ -1708,9 +1719,19 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepa
     let typing_env = TypingEnv::fully_monomorphized();
     match item {
         MonoItem::Fn(instance) => {
+            let clock = Instant::now();
             let symbol = tcx.symbol_name(instance).name.to_string();
+            let after_symbol = clock.elapsed();
             let fn_abi = crate::module::LayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
+            let after_abi = clock.elapsed();
             let sig = abi::signature(tcx, fn_abi).map(|sig| sig_text(&sig)).unwrap_or_default();
+            let after_sig = clock.elapsed();
+            let add = |at: usize, spent: std::time::Duration| {
+                PREPARE_NANOS[at].fetch_add(spent.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            };
+            add(0, after_symbol);
+            add(1, after_abi - after_symbol);
+            add(2, after_sig - after_abi);
             let mut tys = Vec::new();
             if locals && instance.def_id().is_local() {
                 let mir = tcx.instance_mir(instance.def);
@@ -1718,6 +1739,10 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepa
                     tys.push(instance.instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, ty::EarlyBinder::bind(tcx, local.ty)));
                 }
             }
+            PREPARE_NANOS[3].fetch_add(
+                (clock.elapsed() - after_sig).as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             Prepared {
                 symbol,
                 item,
