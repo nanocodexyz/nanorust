@@ -576,6 +576,7 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
 struct Built {
     outcome: Outcome,
     compiled: u64,
+    functions: u64,
 }
 
 enum BuildError {
@@ -590,6 +591,14 @@ fn toolchain_name(rustc: &Path) -> String {
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn fncache_misses(text: &str) -> u64 {
+    text.lines()
+        .filter(|line| line.starts_with("fncache "))
+        .filter_map(|line| line.split_whitespace().find_map(|field| field.strip_prefix("misses=")))
+        .filter_map(|value| value.parse::<u64>().ok())
+        .sum()
 }
 
 pub fn compiled_crates(stderr: &str) -> u64 {
@@ -641,6 +650,8 @@ impl Runner<'_> {
                 if store {
                     command.env("NANORUST_DETACHED_RECORD", "all");
                     command.env("NANORUST_FNCACHE", self.work.join("fncache"));
+                    let _ = std::fs::remove_file(self.work.join("fnstats"));
+                    command.env("NANORUST_FNCACHE_STATS", self.work.join("fnstats"));
                     if let Some(shim) = &self.settings.toolchain.linker {
                         let path = std::env::var_os("PATH").unwrap_or_default();
                         let mut paths = vec![shim.clone()];
@@ -687,9 +698,14 @@ impl Runner<'_> {
                 .run(&binary, timeout * crate::programs::RETRY_TIMEOUT_FACTOR)
                 .map_err(BuildError::Failed)?;
         }
+        let functions = match nanorust {
+            Some(true) => fncache_misses(&std::fs::read_to_string(self.work.join("fnstats")).unwrap_or_default()),
+            _ => 0,
+        };
         Ok(Built {
             outcome,
             compiled: compiled_crates(&built.stderr),
+            functions,
         })
     }
 }
@@ -832,9 +848,10 @@ fn run_steps(
         if let Some(edit) = pending {
             stats.incr_steps += 1;
             stats.incr_rebuilt += incremental_build.compiled;
-            let entry = stats.edits.entry(format!("{edit:?}")).or_insert((0, 0));
+            let entry = stats.edits.entry(format!("{edit:?}")).or_insert((0, 0, 0));
             entry.0 += 1;
             entry.1 += incremental_build.compiled;
+            entry.2 += incremental_build.functions;
             let over = incremental_build.compiled.saturating_sub(edit.needed());
             stats.incr_over += over;
             if edit.neutral() {
