@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 const SHF_EXCLUDE: u64 = 0x8000_0000;
-const LOCAL_WORK_MAX: usize = 64;
-const SHARE_BATCH: usize = 32;
+const LOCAL_WORK_MAX: usize = 512;
+const SHARE_BATCH: usize = 128;
+const SHARE_IDLE_MIN: usize = 8;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
@@ -63,6 +64,7 @@ struct Marker<'l, 'a> {
     base: Vec<usize>,
     flags: Vec<AtomicU8>,
     queue: Mutex<Vec<(u32, u32)>>,
+    queued: AtomicUsize,
     idle: AtomicUsize,
     failed: Mutex<Option<LinkError>>,
     stop: AtomicBool,
@@ -159,17 +161,21 @@ impl Marker<'_, '_> {
     }
 
     fn worker(&self, workers: usize) {
-        let mut work: Vec<(u32, u32)> = Vec::new();
+        let mut work: Vec<(u32, u32)> = Vec::with_capacity(LOCAL_WORK_MAX);
         loop {
             if work.is_empty() {
                 let mut idle = false;
                 loop {
-                    {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if !idle || self.queued.load(Ordering::SeqCst) > 0 {
                         let mut queue = self.queue.lock().expect("gc queue lock");
                         if !queue.is_empty() {
                             let take = queue.len().min(SHARE_BATCH);
                             let start = queue.len() - take;
                             work.extend(queue.drain(start..));
+                            self.queued.store(queue.len(), Ordering::SeqCst);
                             if idle {
                                 self.idle.fetch_sub(1, Ordering::SeqCst);
                             }
@@ -179,11 +185,13 @@ impl Marker<'_, '_> {
                             idle = true;
                             self.idle.fetch_add(1, Ordering::SeqCst);
                         }
-                        if self.idle.load(Ordering::SeqCst) == workers || self.stop.load(Ordering::Relaxed) {
+                        if self.idle.load(Ordering::SeqCst) == workers {
                             return;
                         }
+                    } else if self.idle.load(Ordering::SeqCst) == workers && self.queued.load(Ordering::SeqCst) == 0 {
+                        return;
                     }
-                    std::thread::yield_now();
+                    std::hint::spin_loop();
                 }
             }
             let Some((object, section)) = work.pop() else { continue };
@@ -193,9 +201,11 @@ impl Marker<'_, '_> {
                 work.clear();
                 continue;
             }
-            if work.len() > LOCAL_WORK_MAX {
+            if work.len() > LOCAL_WORK_MAX || (work.len() > SHARE_IDLE_MIN && self.idle.load(Ordering::Relaxed) > 0) {
                 let half = work.len() / 2;
-                self.queue.lock().expect("gc queue lock").extend(work.drain(..half));
+                let mut queue = self.queue.lock().expect("gc queue lock");
+                queue.extend(work.drain(..half));
+                self.queued.store(queue.len(), Ordering::SeqCst);
             }
         }
     }
@@ -236,7 +246,9 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             if root_section(object, index) {
                 roots.push(index);
             }
-            if let Some(&name) = wanted.iter().find(|name| object.name_is(index, name)) {
+            if !wanted.is_empty()
+                && let Some(&name) = wanted.iter().find(|name| object.name_is(index, name))
+            {
                 named.push((name, index));
             }
         }
@@ -269,6 +281,7 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         base,
         flags,
         queue: Mutex::new(Vec::new()),
+        queued: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         failed: Mutex::new(None),
         stop: AtomicBool::new(false),
@@ -294,13 +307,11 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             }
         }
     }
+    let initial = work.len();
     *marker.queue.lock().expect("gc queue lock") = work;
+    marker.queued.store(initial, Ordering::SeqCst);
     let workers = crate::par::threads();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| marker.worker(workers));
-        }
-    });
+    crate::par::run_workers(workers, |_| marker.worker(workers));
     if let Some(error) = marker.failed.lock().expect("gc error lock").take() {
         return Err(error);
     }

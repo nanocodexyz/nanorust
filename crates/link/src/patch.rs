@@ -34,6 +34,7 @@ enum Resolved {
     Zero,
 }
 
+type Target = (Resolved, Option<SymbolRecord>);
 type Dynamics = (Vec<(u64, u64, i64)>, Vec<(u64, u64, i64)>);
 type InputChanges = (Vec<(state::Identity, u64)>, Vec<(usize, u32)>, u64);
 
@@ -67,7 +68,7 @@ struct Site<'b> {
 }
 
 impl Patcher<'_, '_> {
-    fn apply(&self, kind: u32, addend: i64, site: Site, target: (Resolved, Option<SymbolRecord>), plan: &mut Dynamics) -> Option<()> {
+    fn apply(&self, kind: u32, addend: i64, site: Site, target: Target, plan: &mut Dynamics) -> Option<()> {
         let (resolved, record) = target;
         let Site {
             bytes,
@@ -183,13 +184,22 @@ struct Changed<'a> {
 
 #[derive(Default)]
 struct Patch {
-    writes: Vec<(u64, Vec<u8>)>,
+    data: Vec<u8>,
+    writes: Vec<(u64, usize, usize)>,
     dynamics: Dynamics,
     fdes: Vec<(u64, u64)>,
     trampolines: Vec<u64>,
     reused: Vec<(u64, u64)>,
     scratch: u64,
     state_edits: Vec<(u64, Vec<u8>)>,
+}
+
+impl Patch {
+    fn push_write(&mut self, address: u64, bytes: &[u8]) {
+        let offset = self.data.len();
+        self.data.extend_from_slice(bytes);
+        self.writes.push((address, offset, bytes.len()));
+    }
 }
 
 fn class_of(flags: u64) -> usize {
@@ -264,14 +274,15 @@ impl<'s, 'a> Patcher<'s, 'a> {
         definitions: &FastMap<&[u8], (usize, u32)>,
         sym: &Sym,
         name: &[u8],
-    ) -> Result<(Resolved, Option<SymbolRecord>), String> {
+    ) -> Result<Target, String> {
         let (base, version) = if sym.shndx == elf::SHN_UNDEF {
             split_version(name)
         } else {
             (name, &b""[..])
         };
-        let record = self.record(base, version);
-        if let Some(record) = record {
+        let hash = state::symbol_key(base, version);
+        let check = state::symbol_check(base, version);
+        if let Some(record) = self.state.symbol_by_hash(hash, check) {
             let resolved = match record.kind {
                 state::SYMBOL_DEFINED => Resolved::Address(record.value),
                 state::SYMBOL_ABSOLUTE => Resolved::Absolute(record.value),
@@ -286,10 +297,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 return Ok((resolved, Some(record)));
             }
         }
-        if let Some((index, address, got)) = self.state.address(base, version) {
+        if let Some((index, address, got)) = self.state.address_by_hash(hash, check) {
             let record = SymbolRecord {
-                hash: state::symbol_key(base, version),
-                check: state::symbol_check(base, version),
+                hash,
+                check,
                 kind: state::SYMBOL_DEFINED,
                 value: address,
                 plt: 0,
@@ -324,9 +335,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
         &self,
         changed: &[Changed],
         definitions: &FastMap<&[u8], (usize, u32)>,
+        cache: &mut [Option<Target>],
         owner: usize,
         index: u32,
-    ) -> Result<(Resolved, Option<SymbolRecord>), String> {
+    ) -> Result<Target, String> {
         if index == 0 {
             return Ok((Resolved::Zero, None));
         }
@@ -351,8 +363,14 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
             return Ok((Resolved::Address(address.wrapping_add(sym.value)), None));
         }
+        let slot = (index - entry.object.first_global) as usize;
+        if let Some(hit) = cache[slot] {
+            return Ok(hit);
+        }
         let name = entry.object.symbol_name(&sym);
-        self.resolve_global(changed, definitions, &sym, name)
+        let resolved = self.resolve_global(changed, definitions, &sym, name)?;
+        cache[slot] = Some(resolved);
+        Ok(resolved)
     }
 
     fn decide(&self, entry: &mut Changed) -> Result<(), String> {
@@ -436,6 +454,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let count = object.sections.len();
         let mut addresses = vec![UNPLACED; count];
         let mut anchored = vec![false; count];
+        let neutralize_nobits = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits);
         for index in object.first_global..object.symbol_count() {
             let sym = object.symbol(index);
             if !sym.regular() || !entry.live[sym.shndx as usize] {
@@ -463,7 +482,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
             anchored[sym.shndx as usize] = true;
             addresses[sym.shndx as usize] = start;
-            if header.kind != elf::SHT_NOBITS || nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits) {
+            if (header.flags & elf::SHF_WRITE != 0 && header.kind != elf::SHT_NOBITS) || neutralize_nobits {
                 entry.reused.push((start, record.slot as u64 + sym.value));
             }
         }
@@ -484,7 +503,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             if let Some(old) = old {
                 addresses[section] = old.address;
                 reused[section] = true;
-                if header.kind != elf::SHT_NOBITS || nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits) {
+                if (header.flags & elf::SHF_WRITE != 0 && header.kind != elf::SHT_NOBITS) || neutralize_nobits {
                     entry.reused.push((old.address, old.slot));
                 }
             } else if header.flags & elf::SHF_TLS != 0 {
@@ -536,6 +555,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 }
             }
         }
+        let stale = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsChangedFunction);
         for (name, link) in entries {
             let Some(&index) = by_name.get(name) else { continue };
             let sym = object.symbol(index);
@@ -547,7 +567,6 @@ impl<'s, 'a> Patcher<'s, 'a> {
             let Some(&(_, record)) = old.get(&(state::symbol_key(name, b""), state::symbol_check(name, b""))) else {
                 continue;
             };
-            let stale = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsChangedFunction);
             if record.link == [0; 16]
                 || (record.link != link && !stale)
                 || header.size > record.slot as u64
@@ -589,6 +608,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         &self,
         changed: &[Changed],
         definitions: &FastMap<&[u8], (usize, u32)>,
+        cache: &mut [Option<Target>],
         owner: usize,
         section: u32,
         patch: &mut Patch,
@@ -600,7 +620,11 @@ impl<'s, 'a> Patcher<'s, 'a> {
         if header.kind == elf::SHT_NOBITS || entry.kept[section as usize] {
             return Ok(());
         }
-        let mut bytes = object.data(section).to_vec();
+        let raw = object.data(section);
+        let offset = patch.data.len();
+        patch.data.extend_from_slice(raw);
+        let len = raw.len();
+        let bytes = &mut patch.data[offset..offset + len];
         let table = object.relocations(section);
         let writable = header.flags & elf::SHF_WRITE != 0;
         for index in 0..table.len() / elf::RELA_BYTES {
@@ -612,9 +636,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             {
                 return Err(format!("{}: relocation outside its section", entry.path));
             }
-            let target = self.resolve(changed, definitions, owner, rela.symbol)?;
+            let target = self.resolve(changed, definitions, cache, owner, rela.symbol)?;
             let site = Site {
-                bytes: &mut bytes,
+                bytes,
                 at: rela.offset as usize,
                 place: address + rela.offset,
                 writable,
@@ -622,7 +646,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             self.apply(rela.kind, rela.addend, site, target, &mut patch.dynamics)
                 .ok_or_else(|| format!("{}: relocation {} cannot be patched", entry.path, rela.kind))?;
         }
-        patch.writes.push((address, bytes));
+        patch.writes.push((address, offset, len));
         Ok(())
     }
 
@@ -630,6 +654,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         &mut self,
         changed: &[Changed],
         definitions: &FastMap<&[u8], (usize, u32)>,
+        cache: &mut [Option<Target>],
         owner: usize,
         patch: &mut Patch,
     ) -> Result<(), String> {
@@ -667,7 +692,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             return Ok(());
         }
         let base = self.grow(1, total as u64, 8)?;
-        let mut buffer = vec![0u8; total as usize];
+        let offset = patch.data.len();
+        patch.data.resize(offset + total as usize, 0);
+        let buffer = &mut patch.data[offset..offset + total as usize];
         let mut ignored: Dynamics = (Vec::new(), Vec::new());
         for frame in &frames {
             let data = object.data(frame.section);
@@ -677,7 +704,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 let input = item.input as usize;
                 buffer[at..at + item.size as usize].copy_from_slice(&data[input..input + item.size as usize]);
                 if item.cie != EH_NONE {
-                    put_u32(&mut buffer, at + 4, item.output + 4 - frame.records[item.cie as usize].output);
+                    put_u32(buffer, at + 4, item.output + 4 - frame.records[item.cie as usize].output);
                 }
                 for index in item.relocation_first..item.relocation_end {
                     let rela = elf::rela_at(table, index as usize);
@@ -685,7 +712,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     if rela.symbol >= object.symbol_count() || delta + relocation_bytes(rela.kind) > item.size as usize {
                         return Err(format!("{}: malformed .eh_frame relocation", entry.path));
                     }
-                    let target = self.resolve(changed, definitions, owner, rela.symbol)?;
+                    let target = self.resolve(changed, definitions, cache, owner, rela.symbol)?;
                     if item.cie != EH_NONE && index == item.relocation_first && delta == 8 {
                         let pc = match target.0 {
                             Resolved::Address(value) => value.wrapping_add(rela.addend as u64),
@@ -694,7 +721,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
                         patch.fdes.push((pc, base + at as u64));
                     }
                     let site = Site {
-                        bytes: &mut buffer,
+                        bytes: buffer,
                         at: at + delta,
                         place: base + (at + delta) as u64,
                         writable: false,
@@ -707,7 +734,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
         if !ignored.0.is_empty() || !ignored.1.is_empty() {
             return Err(".eh_frame needs dynamic relocations".to_string());
         }
-        patch.writes.push((base, buffer));
+        patch.writes.push((base, offset, total as usize));
         Ok(())
     }
 
@@ -716,9 +743,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             return Err(format!("{} is too small for a trampoline", String::from_utf8_lossy(name)));
         }
         let displacement = target as i64 - (at as i64 + TRAMPOLINE_BYTES as i64);
-        let mut bytes = vec![OPCODE_JUMP, 0, 0, 0, 0];
+        let mut bytes = [OPCODE_JUMP, 0, 0, 0, 0];
         write_i32(&mut bytes, 1, displacement).ok_or("trampoline out of range")?;
-        patch.writes.push((at, bytes));
+        patch.push_write(at, &bytes);
         patch.trampolines.push(at);
         Ok(())
     }
@@ -774,8 +801,8 @@ pub fn state_path(output: &str) -> String {
     format!("{output}.nanorust-link")
 }
 
-fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files) -> Result<InputChanges, String> {
-    let identities = crate::par::map(linker.resolved.len(), |index| files.identity(&linker.resolved[index].path));
+fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &[Option<state::Identity>]) -> Result<InputChanges, String> {
+    assert_eq!(identities.len(), linker.resolved.len());
     let mut suspects = Vec::new();
     for (index, identity) in identities.iter().enumerate() {
         let input = &linker.resolved[index];
@@ -790,42 +817,36 @@ fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files) -> Result<Inp
         .collect();
     let rehashed: u64 = blobs.iter().map(|blob| blob.len() as u64).sum();
     let mut fresh = suspects.iter().copied().zip(state::content_hashes(&blobs)).peekable();
-    let checks: Vec<Option<(state::Identity, u64, bool)>> = identities
-        .iter()
-        .enumerate()
-        .map(|(index, identity)| {
-            let input = &linker.resolved[index];
-            let record = old.input(index);
-            let identity = (*identity)?;
-            if input.kind != record.kind {
-                return None;
-            }
-            if identity == record.identity {
-                return Some((identity, record.hash, false));
-            }
-            if input.kind != state::INPUT_OBJECT {
-                return None;
-            }
-            let (suspect, hash) = fresh.next_if(|&(suspect, _)| suspect == index)?;
-            assert_eq!(suspect, index);
-            Some((identity, hash, hash != record.hash))
-        })
-        .collect();
     let mut changed = Vec::new();
-    let mut identities = Vec::with_capacity(checks.len());
-    for (index, check) in checks.into_iter().enumerate() {
-        let (identity, hash, differs) =
-            check.ok_or_else(|| format!("{} changed and is not an object of this link", linker.resolved[index].path))?;
-        identities.push((identity, hash));
+    let mut result_identities = Vec::with_capacity(identities.len());
+    for (index, identity) in identities.iter().enumerate() {
+        let input = &linker.resolved[index];
+        let record = old.input(index);
+        let identity = (*identity).ok_or_else(|| format!("{} changed and is not an object of this link", linker.resolved[index].path))?;
+        if input.kind != record.kind {
+            return Err(format!("{} changed and is not an object of this link", linker.resolved[index].path));
+        }
+        let (hash, differs) = if identity == record.identity {
+            (record.hash, false)
+        } else if input.kind != state::INPUT_OBJECT {
+            return Err(format!("{} changed and is not an object of this link", linker.resolved[index].path));
+        } else {
+            let (suspect, hash) = fresh
+                .next_if(|&(suspect, _)| suspect == index)
+                .ok_or_else(|| format!("{} changed and is not an object of this link", linker.resolved[index].path))?;
+            assert_eq!(suspect, index);
+            (hash, hash != record.hash)
+        };
+        result_identities.push((identity, hash));
         if differs {
-            let object = old.input(index).object;
+            let object = record.object;
             if object == state::NONE || object as usize >= old.object_count() {
                 return Err(format!("{} is new to this link", linker.resolved[index].path));
             }
             changed.push((index, object));
         }
     }
-    Ok((identities, changed, rehashed))
+    Ok((result_identities, changed, rehashed))
 }
 
 fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String> {
@@ -845,14 +866,31 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
             }
         }
     }
-    let mut patch = Patch::default();
+    let estimated_bytes: usize = changed
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .object
+                .sections
+                .iter()
+                .enumerate()
+                .filter(|&(index, header)| entry.live[index] && !entry.kept[index] && header.kind != elf::SHT_NOBITS)
+                .map(|(_, header)| header.size as usize)
+        })
+        .sum();
+    let mut patch = Patch {
+        data: Vec::with_capacity(estimated_bytes + 4096),
+        ..Patch::default()
+    };
     for owner in 0..changed.len() {
+        let globals = (changed[owner].object.symbol_count() - changed[owner].object.first_global) as usize;
+        let mut cache: Vec<Option<Target>> = vec![None; globals];
         for section in 0..changed[owner].object.sections.len() as u32 {
             if changed[owner].live[section as usize] {
-                patcher.relocate_section(changed, &definitions, owner, section, &mut patch)?;
+                patcher.relocate_section(changed, &definitions, &mut cache, owner, section, &mut patch)?;
             }
         }
-        patcher.frames(changed, &definitions, owner, &mut patch)?;
+        patcher.frames(changed, &definitions, &mut cache, owner, &mut patch)?;
     }
     patcher.trampolines(changed, &mut patch)?;
     for (slot, resolved, offset) in patcher.new_slots.borrow().iter().copied() {
@@ -869,7 +907,7 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
             Resolved::Absolute(value) => value,
             Resolved::Zero => 0,
         };
-        patch.writes.push((at, value.to_le_bytes().to_vec()));
+        patch.push_write(at, &value.to_le_bytes());
         if offset != 0 {
             patch.state_edits.push((offset, slot.to_le_bytes().to_vec()));
         }
@@ -896,14 +934,19 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     }
     if !patch.reused.is_empty() && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsStaleRelocations) {
         let reused = &patch.reused;
+        let min_addr = reused[0].0;
+        let max_end = reused.iter().map(|&(start, len)| start + len).max().unwrap_or(min_addr);
         let rela_dyn = header.rela_dyn as usize;
         let used = header.rela_used as usize;
         let view: &[u8] = out;
-        let stale = crate::par::map(used.div_ceil(STALE_SCAN_ENTRIES), |chunk| {
+        let stale = crate::par::map_limited(used.div_ceil(STALE_SCAN_ENTRIES), 8, |chunk| {
             (chunk * STALE_SCAN_ENTRIES..((chunk + 1) * STALE_SCAN_ENTRIES).min(used))
                 .map(|index| rela_dyn + index * elf::RELA_BYTES)
                 .filter(|&at| {
                     let offset = elf::u64_at(view, at);
+                    if offset < min_addr || offset >= max_end {
+                        return false;
+                    }
                     let position = reused.partition_point(|&(start, _)| start <= offset);
                     position > 0 && offset < reused[position - 1].0 + reused[position - 1].1
                 })
@@ -914,17 +957,18 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
             touched.push((at, 8));
         }
     }
-    for (address, bytes) in &patch.writes {
-        let start = *address as usize;
-        if start.checked_add(bytes.len()).is_none_or(|end| end > out.len()) {
+    for &(address, _, len) in &patch.writes {
+        let start = address as usize;
+        if start.checked_add(len).is_none_or(|end| end > out.len()) {
             return Err("a patch falls outside the output".to_string());
         }
     }
-    for (address, bytes) in &patch.writes {
-        let start = *address as usize;
-        out[start..start + bytes.len()].copy_from_slice(bytes);
-        if !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchStaleBuildId) {
-            touched.push((start, bytes.len()));
+    let stale_build_id = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchStaleBuildId);
+    for &(address, offset, len) in &patch.writes {
+        let start = address as usize;
+        out[start..start + len].copy_from_slice(&patch.data[offset..offset + len]);
+        if !stale_build_id {
+            touched.push((start, len));
         }
     }
     let mut index = header.rela_used as usize;
@@ -982,7 +1026,7 @@ fn rehash(state: &State, out: &[u8], touched: &[(usize, usize)], edits: &mut Vec
         .collect();
     dirty.sort_unstable();
     dirty.dedup();
-    let fresh = crate::par::map(dirty.len(), |index| {
+    let fresh = crate::par::map_limited(dirty.len(), 8, |index| {
         crate::image::digest(crate::image::digest_chunk(out, dirty[index]))
     });
     let mut parts: Vec<[u8; BUILD_ID_BYTES]> = (0..count).map(|index| state.digest(index)).collect();
@@ -1012,13 +1056,12 @@ pub fn try_patch(
     }
     mark("patch_state");
     let mut linker = Linker::new(options, files);
-    linker.resolve_only = true;
-    linker.expand_inputs().map_err(|error| error.to_string())?;
+    let pre_identities = linker.expand_for_patch(&old).map_err(|error| error.to_string())?;
     if linker.resolved.len() != old.input_count() {
         return Err("the input list changed".to_string());
     }
     mark("patch_expand");
-    let (identities, changed, rehashed) = changed_inputs(&old, &linker, files)?;
+    let (identities, changed, rehashed) = changed_inputs(&old, &linker, files, &pre_identities)?;
     mark("patch_inputs");
     let mut written = 0u64;
     let mut retired: Vec<u32> = Vec::new();
@@ -1031,7 +1074,6 @@ pub fn try_patch(
         new_slots: std::cell::RefCell::new(Vec::new()),
     };
     if !changed.is_empty() {
-        let mut entries = Vec::with_capacity(changed.len());
         let object_bytes = |index: usize| identities[index].0[0];
         let total: u64 = (0..linker.resolved.len())
             .filter(|&index| linker.resolved[index].kind == state::INPUT_OBJECT)
@@ -1044,20 +1086,46 @@ pub fn try_patch(
                 changed.len()
             ));
         }
-        for &(index, object) in &changed {
-            let path = linker.resolved[index].path.clone();
-            let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
-            let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
-            entries.push(Changed {
-                object: parsed,
-                record: old.object(object as usize),
-                path,
-                live: Vec::new(),
-                addresses: Vec::new(),
-                kept: Vec::new(),
-                old_functions: Vec::new(),
-                reused: Vec::new(),
-            });
+        let parsed_entries: Vec<Result<Changed, String>> = if changed.len() > 1 {
+            crate::par::map_limited(changed.len(), 8, |position| {
+                let (index, object) = changed[position];
+                let path = linker.resolved[index].path.clone();
+                let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
+                Ok(Changed {
+                    object: parsed,
+                    record: old.object(object as usize),
+                    path,
+                    live: Vec::new(),
+                    addresses: Vec::new(),
+                    kept: Vec::new(),
+                    old_functions: Vec::new(),
+                    reused: Vec::new(),
+                })
+            })
+        } else {
+            changed
+                .iter()
+                .map(|&(index, object)| {
+                    let path = linker.resolved[index].path.clone();
+                    let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                    let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
+                    Ok(Changed {
+                        object: parsed,
+                        record: old.object(object as usize),
+                        path,
+                        live: Vec::new(),
+                        addresses: Vec::new(),
+                        kept: Vec::new(),
+                        old_functions: Vec::new(),
+                        reused: Vec::new(),
+                    })
+                })
+                .collect()
+        };
+        let mut entries = Vec::with_capacity(changed.len());
+        for entry in parsed_entries {
+            entries.push(entry?);
         }
         mark("patch_parse");
         let mut patch = build(&mut patcher, &mut entries).map_err(|why| format!("{why} ({} objects changed)", changed.len()))?;
@@ -1078,7 +1146,7 @@ pub fn try_patch(
                     .map(|&(index, _, _)| index),
             );
         }
-        written = patch.writes.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>()
+        written = patch.writes.iter().map(|&(_, _, len)| len as u64).sum::<u64>()
             + ((patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES) as u64
             + patch.fdes.len() as u64 * EH_HDR_ENTRY_BYTES;
     }

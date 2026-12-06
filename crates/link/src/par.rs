@@ -1,9 +1,15 @@
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::any::Any;
+use std::mem::MaybeUninit;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const THREADS_MAX: usize = 64;
 
-pub const INPUT_BYTES_PER_THREAD: u64 = 8 << 20;
+pub const INPUT_BYTES_PER_THREAD: u64 = 2 << 20;
+
+const SPIN_ITERS: usize = 4096;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
 
@@ -19,13 +25,136 @@ pub fn threads() -> usize {
         .min(LIMIT.load(Ordering::Relaxed))
 }
 
-pub fn map<T: Send + Sync, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> Vec<T> {
-    let slots: Vec<OnceLock<T>> = (0..count).map(|_| OnceLock::new()).collect();
-    let next = AtomicUsize::new(0);
-    let workers = threads().min(count);
-    if workers <= 1 {
-        return (0..count).map(work).collect();
+struct SyncPtr<T>(*mut T);
+
+impl<T> SyncPtr<T> {
+    fn at(&self, index: usize) -> *mut T {
+        unsafe { self.0.add(index) }
     }
+}
+
+unsafe impl<T: Send> Sync for SyncPtr<T> {}
+unsafe impl<T: Send> Send for SyncPtr<T> {}
+
+struct Job {
+    run: unsafe fn(*const (), usize),
+    ctx: *const (),
+    count: usize,
+    next: AtomicUsize,
+    pending: AtomicUsize,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+unsafe impl Sync for Job {}
+
+#[repr(align(64))]
+struct WorkerSlot {
+    generation: AtomicUsize,
+    job: AtomicPtr<Job>,
+    parked: AtomicBool,
+    mutex: Mutex<()>,
+    wake: Condvar,
+}
+
+impl WorkerSlot {
+    fn new() -> WorkerSlot {
+        WorkerSlot {
+            generation: AtomicUsize::new(0),
+            job: AtomicPtr::new(ptr::null_mut()),
+            parked: AtomicBool::new(false),
+            mutex: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
+}
+
+struct Pool {
+    busy: Mutex<()>,
+    spawned: AtomicUsize,
+    slots: &'static [WorkerSlot],
+}
+
+static POOL: OnceLock<Pool> = OnceLock::new();
+
+fn worker_loop(slot: &'static WorkerSlot) {
+    let mut seen = 0usize;
+    loop {
+        let mut current = slot.generation.load(Ordering::Acquire);
+        if current == seen {
+            for _ in 0..SPIN_ITERS {
+                std::hint::spin_loop();
+                current = slot.generation.load(Ordering::Acquire);
+                if current != seen {
+                    break;
+                }
+            }
+        }
+        if current == seen {
+            let mut guard = slot.mutex.lock().expect("pool worker lock");
+            slot.parked.store(true, Ordering::SeqCst);
+            loop {
+                current = slot.generation.load(Ordering::SeqCst);
+                if current != seen {
+                    break;
+                }
+                guard = slot.wake.wait(guard).expect("pool worker wait");
+            }
+            slot.parked.store(false, Ordering::Relaxed);
+        }
+        seen = current;
+        let job = unsafe { &*slot.job.load(Ordering::Relaxed) };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let index = job.next.fetch_add(1, Ordering::Relaxed);
+                if index >= job.count {
+                    break;
+                }
+                unsafe { (job.run)(job.ctx, index) };
+            }
+        }));
+        if let Err(payload) = outcome {
+            let mut slot = job.panic.lock().expect("pool panic lock");
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+        job.pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn pool() -> &'static Pool {
+    POOL.get_or_init(|| {
+        let max_workers = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(THREADS_MAX)
+            .saturating_sub(1);
+        let slots: Box<[WorkerSlot]> = (0..max_workers).map(|_| WorkerSlot::new()).collect();
+        Pool {
+            busy: Mutex::new(()),
+            spawned: AtomicUsize::new(0),
+            slots: Box::leak(slots),
+        }
+    })
+}
+
+fn ensure_spawned(pool: &'static Pool, count: usize) {
+    let mut have = pool.spawned.load(Ordering::Relaxed);
+    while have < count {
+        let slot = &pool.slots[have];
+        if std::thread::Builder::new()
+            .name("nanorust-ld-w".to_string())
+            .spawn(move || worker_loop(slot))
+            .is_err()
+        {
+            break;
+        }
+        have += 1;
+    }
+    pool.spawned.store(have, Ordering::Relaxed);
+}
+
+fn run_scoped<F: Fn(usize) + Sync>(workers: usize, count: usize, work: &F) {
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
@@ -34,20 +163,125 @@ pub fn map<T: Send + Sync, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> V
                     if index >= count {
                         break;
                     }
-                    let value = work(index);
-                    assert!(slots[index].set(value).is_ok(), "each slot is filled once");
+                    work(index);
                 }
             });
         }
     });
-    slots
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("every slot was filled"))
-        .collect()
+}
+
+fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
+    if count == 0 {
+        return;
+    }
+    let workers = workers.min(count);
+    if workers <= 1 {
+        for index in 0..count {
+            work(index);
+        }
+        return;
+    }
+    let pool = pool();
+    let Ok(_guard) = pool.busy.try_lock() else {
+        run_scoped(workers, count, &work);
+        return;
+    };
+    let wanted_bg = (workers - 1).min(pool.slots.len());
+    ensure_spawned(pool, wanted_bg);
+    let bg = wanted_bg.min(pool.spawned.load(Ordering::Relaxed));
+    if bg == 0 {
+        for index in 0..count {
+            work(index);
+        }
+        return;
+    }
+    unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), index: usize) {
+        let work = unsafe { &*(ctx as *const F) };
+        work(index);
+    }
+    let job = Job {
+        run: trampoline::<F>,
+        ctx: (&work as *const F) as *const (),
+        count,
+        next: AtomicUsize::new(0),
+        pending: AtomicUsize::new(bg),
+        panic: Mutex::new(None),
+    };
+    let job_ptr = (&job as *const Job) as *mut Job;
+    for slot in &pool.slots[..bg] {
+        slot.job.store(job_ptr, Ordering::Relaxed);
+        slot.generation.fetch_add(1, Ordering::SeqCst);
+        if slot.parked.load(Ordering::SeqCst) {
+            let _lock = slot.mutex.lock().expect("pool wake lock");
+            slot.wake.notify_one();
+        }
+    }
+    let local = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            let index = job.next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break;
+            }
+            work(index);
+        }
+    }));
+    let mut spins = 0usize;
+    while job.pending.load(Ordering::Acquire) != 0 {
+        if spins < SPIN_ITERS {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    for slot in &pool.slots[..bg] {
+        slot.job.store(ptr::null_mut(), Ordering::Relaxed);
+    }
+    drop(_guard);
+    if let Err(payload) = local {
+        resume_unwind(payload);
+    }
+    if let Some(payload) = job.panic.into_inner().expect("pool panic lock") {
+        resume_unwind(payload);
+    }
+}
+
+pub fn run_workers<F: Fn(usize) + Sync>(workers: usize, work: F) {
+    run_indexed(workers, workers, work);
+}
+
+pub fn map_limited<T: Send, F: Fn(usize) -> T + Sync>(count: usize, max_workers: usize, work: F) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = threads().min(max_workers).min(count);
+    if workers <= 1 {
+        return (0..count).map(work).collect();
+    }
+    let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
+    out.resize_with(count, MaybeUninit::uninit);
+    let ptr = SyncPtr(out.as_mut_ptr());
+    run_indexed(workers, count, |index| {
+        let value = work(index);
+        unsafe {
+            ptr.at(index).write(MaybeUninit::new(value));
+        }
+    });
+    let raw = out.as_mut_ptr() as *mut T;
+    let capacity = out.capacity();
+    std::mem::forget(out);
+    unsafe { Vec::from_raw_parts(raw, count, capacity) }
+}
+
+pub fn map<T: Send + Sync, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> Vec<T> {
+    map_limited(count, THREADS_MAX, work)
 }
 
 pub fn for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work: F) {
     let count = items.len();
+    if count == 0 {
+        return;
+    }
     let workers = threads().min(count);
     if workers <= 1 {
         for (index, item) in items.iter_mut().enumerate() {
@@ -55,20 +289,9 @@ pub fn for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work:
         }
         return;
     }
-    let cells: Vec<std::sync::Mutex<Option<&mut T>>> = items.iter_mut().map(|item| std::sync::Mutex::new(Some(item))).collect();
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= count {
-                        break;
-                    }
-                    let item = cells[index].lock().expect("item lock").take().expect("each item is taken once");
-                    work(index, item);
-                }
-            });
-        }
+    let ptr = SyncPtr(items.as_mut_ptr());
+    run_indexed(workers, count, |index| {
+        let item = unsafe { &mut *ptr.at(index) };
+        work(index, item);
     });
 }

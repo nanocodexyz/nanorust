@@ -115,7 +115,10 @@ impl EhFrame {
 
     pub fn fdes_of(&self, section: u32) -> &[(u32, u32)] {
         let start = self.by_target.partition_point(|&(target, _)| target < section);
-        let end = self.by_target.partition_point(|&(target, _)| target <= section);
+        let mut end = start;
+        while end < self.by_target.len() && self.by_target[end].0 == section {
+            end += 1;
+        }
         &self.by_target[start..end]
     }
 

@@ -179,6 +179,10 @@ fn identity_of(path: &str) -> Option<[u64; 3]> {
 }
 
 impl Files for Disk {
+    fn exists(&self, path: &str) -> bool {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
+
     fn identity(&self, path: &str) -> Option<[u64; 3]> {
         identity_of(path)
     }
@@ -191,13 +195,29 @@ impl Files for Disk {
     }
 
     fn read(&self, path: &str) -> Option<&[u8]> {
-        let mut maps = self.maps.lock().expect("file map lock");
-        let mapping = match maps.get(path) {
-            Some(mapping) => *mapping,
-            None => {
-                let mapping = map_file(path);
-                maps.insert(path.to_string(), mapping);
-                mapping
+        if let Some(mapping) = self.maps.lock().expect("file map lock").get(path).copied() {
+            let mapping = mapping?;
+            if mapping.length == 0 {
+                return Some(&[]);
+            }
+            return Some(unsafe { std::slice::from_raw_parts(mapping.address as *const u8, mapping.length) });
+        }
+        let fresh = map_file(path);
+        let mapping = {
+            let mut maps = self.maps.lock().expect("file map lock");
+            match maps.get(path).copied() {
+                Some(existing) => {
+                    if let Some(dup) = fresh
+                        && dup.length > 0
+                    {
+                        unsafe { munmap(dup.address as *mut c_void, dup.length) };
+                    }
+                    existing
+                }
+                None => {
+                    maps.insert(path.to_string(), fresh);
+                    fresh
+                }
             }
         }?;
         if mapping.length == 0 {

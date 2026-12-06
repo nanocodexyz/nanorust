@@ -3,8 +3,10 @@ use crate::args::{InputKind, Options};
 use crate::elf;
 use crate::input::{Object, STATE_DISCARDED, Shared};
 use crate::script::{self, ScriptInput};
+use crate::state::{Identity, State as LinkState};
 use crate::{FastHasher, FastSet, Files, LinkError};
 use std::hash::Hasher;
+use std::mem::MaybeUninit;
 
 pub const STRONG_REF: u8 = 1;
 pub const WEAK_REF: u8 = 2;
@@ -60,6 +62,8 @@ const ENTRY_DEFINED: u8 = 1;
 const ENTRY_WEAK: u8 = 2;
 const ENTRY_SHARED: u8 = 4;
 const PROBE_SLOTS_MIN: usize = 16;
+const PARALLEL_STAT_MIN: usize = 2048;
+const PARALLEL_PREMAP_MIN: usize = 16;
 
 fn split_version(name: &[u8]) -> (&[u8], &[u8]) {
     match name.iter().position(|&byte| byte == b'@') {
@@ -132,16 +136,17 @@ struct Shard<'a> {
 
 impl<'a> Shard<'a> {
     fn new(capacity: usize) -> Shard<'a> {
-        let slots = (capacity * 2).max(PROBE_SLOTS_MIN).next_power_of_two();
+        let initial = (capacity / 4).max(PROBE_SLOTS_MIN);
+        let slots = (initial * 2).max(PROBE_SLOTS_MIN).next_power_of_two();
         Shard {
             slots: vec![0; slots],
-            names: Vec::with_capacity(capacity),
-            versions: Vec::with_capacity(capacity),
-            hashes: Vec::with_capacity(capacity),
-            provider: Vec::with_capacity(capacity),
-            provider_symbol: Vec::with_capacity(capacity),
-            shared_defined: Vec::with_capacity(capacity),
-            dso_ref: Vec::with_capacity(capacity),
+            names: Vec::with_capacity(initial),
+            versions: Vec::with_capacity(initial),
+            hashes: Vec::with_capacity(initial),
+            provider: Vec::with_capacity(initial),
+            provider_symbol: Vec::with_capacity(initial),
+            shared_defined: Vec::with_capacity(initial),
+            dso_ref: Vec::with_capacity(initial),
             flags: Vec::new(),
             strong: Vec::new(),
             strong_symbol: Vec::new(),
@@ -152,6 +157,20 @@ impl<'a> Shard<'a> {
             duplicate: None,
             needed: Vec::new(),
         }
+    }
+
+    fn grow(&mut self) {
+        let new_len = self.slots.len() * 2;
+        let mask = new_len - 1;
+        let mut slots = vec![0u32; new_len];
+        for (id, &hash) in self.hashes.iter().enumerate() {
+            let mut slot = hash as usize & mask;
+            while slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = id as u32 + 1;
+        }
+        self.slots = slots;
     }
 
     fn find(&self, hash: u64, name: &[u8], version: &[u8]) -> Result<u32, usize> {
@@ -173,9 +192,16 @@ impl<'a> Shard<'a> {
     fn intern(&mut self, hash: u64, name: &'a [u8], version: &'a [u8]) -> u32 {
         match self.find(hash, name, version) {
             Ok(id) => id,
-            Err(slot) => {
+            Err(mut slot) => {
+                if (self.names.len() + 1) * 2 > self.slots.len() {
+                    self.grow();
+                    let mask = self.slots.len() - 1;
+                    slot = hash as usize & mask;
+                    while self.slots[slot] != 0 {
+                        slot = (slot + 1) & mask;
+                    }
+                }
                 let id = self.names.len() as u32;
-                assert!((id as usize) < self.slots.len() / 2, "shard table sized for every entry");
                 self.slots[slot] = id + 1;
                 self.names.push(name);
                 self.versions.push(version);
@@ -191,15 +217,21 @@ impl<'a> Shard<'a> {
 
     fn reset_resolution(&mut self) {
         let count = self.names.len();
-        self.flags = vec![0; count];
-        self.strong = vec![NONE; count];
-        self.strong_symbol = vec![NONE; count];
-        self.weak = vec![NONE; count];
-        self.weak_symbol = vec![NONE; count];
+        self.flags.clear();
+        self.flags.resize(count, 0);
+        self.strong.clear();
+        self.strong.resize(count, NONE);
+        self.strong_symbol.clear();
+        self.strong_symbol.resize(count, NONE);
+        self.weak.clear();
+        self.weak.resize(count, NONE);
+        self.weak_symbol.clear();
+        self.weak_symbol.resize(count, NONE);
     }
 }
 
 type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
+type ArchiveMembers<'a> = Option<Result<Vec<(&'a [u8], &'a [u8])>, LinkError>>;
 
 pub struct LookupShard<'a> {
     slots: Vec<u32>,
@@ -221,7 +253,6 @@ pub struct Linker<'a> {
     sources: Vec<Source<'a>>,
     loaded_shared: FastSet<String>,
     pub resolved: Vec<ResolvedInput>,
-    pub resolve_only: bool,
 }
 
 pub enum Name<'a> {
@@ -319,6 +350,7 @@ fn shared_entries<'a>(shared: &Shared<'a>) -> Vec<Entry<'a>> {
 }
 
 fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, Vec<u32>) {
+    let count = entries.len();
     let mut starts = vec![0u32; SHARDS + 1];
     for entry in &entries {
         starts[shard_of(entry.hash) + 1] += 1;
@@ -327,12 +359,18 @@ fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, Vec<u32>) {
         starts[shard + 1] += starts[shard];
     }
     let mut cursor = starts.clone();
-    let mut sorted = entries.clone();
+    let mut sorted: Vec<MaybeUninit<Entry<'a>>> = Vec::with_capacity(count);
+    sorted.resize_with(count, MaybeUninit::uninit);
     for entry in entries {
         let shard = shard_of(entry.hash);
-        sorted[cursor[shard] as usize] = entry;
+        let at = cursor[shard] as usize;
+        sorted[at].write(entry);
         cursor[shard] += 1;
     }
+    let raw = sorted.as_mut_ptr() as *mut Entry<'a>;
+    let cap = sorted.capacity();
+    std::mem::forget(sorted);
+    let sorted = unsafe { Vec::from_raw_parts(raw, count, cap) };
     (sorted, starts)
 }
 
@@ -351,7 +389,6 @@ impl<'a> Linker<'a> {
             sources: Vec::new(),
             loaded_shared: FastSet::default(),
             resolved: Vec::new(),
-            resolve_only: false,
         }
     }
 
@@ -386,7 +423,7 @@ impl<'a> Linker<'a> {
         if let Some(exact) = library.strip_prefix(':') {
             for directory in directories {
                 let path = format!("{directory}/{exact}");
-                if self.files.read(&path).is_some() {
+                if self.files.exists(&path) {
                     return Ok(path);
                 }
             }
@@ -395,12 +432,12 @@ impl<'a> Linker<'a> {
         for directory in directories {
             if !static_only {
                 let path = format!("{directory}/lib{library}.so");
-                if self.files.read(&path).is_some() {
+                if self.files.exists(&path) {
                     return Ok(path);
                 }
             }
             let path = format!("{directory}/lib{library}.a");
-            if self.files.read(&path).is_some() {
+            if self.files.exists(&path) {
                 return Ok(path);
             }
         }
@@ -408,13 +445,13 @@ impl<'a> Linker<'a> {
     }
 
     fn script_path(&self, name: &str, extra: &[String]) -> Result<String, LinkError> {
-        if self.files.read(name).is_some() {
+        if self.files.exists(name) {
             return Ok(name.to_string());
         }
         if !name.starts_with('/') {
             for directory in self.options.search.iter().chain(extra.iter()) {
                 let path = format!("{directory}/{name}");
-                if self.files.read(&path).is_some() {
+                if self.files.exists(&path) {
                     return Ok(path);
                 }
             }
@@ -430,12 +467,10 @@ impl<'a> Linker<'a> {
     }
 
     fn expand(&mut self, path: &str, as_needed: bool, whole_archive: bool, depth: u32) -> Result<(), LinkError> {
-        if self.resolve_only && !path.is_empty() {
-            return self.expand_paths(path, depth);
-        }
         let files = self.files;
         let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
         let command_line_object = elf::kind(bytes) == Some(elf::ET_REL);
+        let resolved_index = self.resolved.len();
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if command_line_object {
@@ -479,6 +514,7 @@ impl<'a> Linker<'a> {
         } else if archive::is_thin(bytes) {
             return Err(LinkError::Unsupported(format!("thin archive {path}")));
         } else {
+            self.resolved[resolved_index].kind = crate::state::INPUT_SCRIPT;
             if depth == SCRIPT_DEPTH_MAX {
                 return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
             }
@@ -497,13 +533,20 @@ impl<'a> Linker<'a> {
         Ok(())
     }
 
-    fn expand_paths(&mut self, path: &str, depth: u32) -> Result<(), LinkError> {
+    fn expand_paths_with_id(
+        &mut self,
+        path: &str,
+        depth: u32,
+        known_id: Option<Identity>,
+        identities: &mut Vec<Option<Identity>>,
+    ) -> Result<(), LinkError> {
         let files = self.files;
         let head = files
             .prefix(path, elf::EHDR_BYTES)
             .ok_or_else(|| LinkError::Missing(path.to_string()))?;
         let elf_file = elf::is_elf(&head);
         let object = elf::kind(&head) == Some(elf::ET_REL);
+        let resolved_index = self.resolved.len();
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if object {
@@ -513,9 +556,11 @@ impl<'a> Linker<'a> {
             },
             source: NONE,
         });
+        identities.push(known_id.or_else(|| files.identity(path)));
         if elf_file || archive::is_archive(&head) || archive::is_thin(&head) {
             return Ok(());
         }
+        self.resolved[resolved_index].kind = crate::state::INPUT_SCRIPT;
         let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
         if depth == SCRIPT_DEPTH_MAX {
             return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
@@ -526,9 +571,71 @@ impl<'a> Linker<'a> {
                 ScriptInput::Path(name) => self.script_path(name, &script.search)?,
                 ScriptInput::Library(library) => self.find_library(library, false, &script.search)?,
             };
-            self.expand_paths(&resolved, depth + 1)?;
+            self.expand_paths_with_id(&resolved, depth + 1, None, identities)?;
         }
         Ok(())
+    }
+
+    pub fn expand_for_patch(&mut self, old: &LinkState) -> Result<Vec<Option<Identity>>, LinkError> {
+        let options = self.options;
+        let path_positions: Vec<(usize, &str)> = options
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| match &input.kind {
+                InputKind::Path(path) => Some((index, path.as_str())),
+                InputKind::Library(_) => None,
+            })
+            .collect();
+        let pre_ids: Vec<Option<Identity>> = if path_positions.len() >= PARALLEL_STAT_MIN {
+            let files = self.files;
+            crate::par::map_limited(path_positions.len(), 8, |index| files.identity(path_positions[index].1))
+        } else {
+            path_positions.iter().map(|&(_, path)| self.files.identity(path)).collect()
+        };
+        let mut path_cursor = 0usize;
+        let mut identities = Vec::with_capacity(old.input_count());
+        for input in &options.inputs {
+            match &input.kind {
+                InputKind::Path(path) => {
+                    let id = pre_ids[path_cursor];
+                    path_cursor += 1;
+                    let pos = self.resolved.len();
+                    if pos < old.input_count() {
+                        let record = old.input(pos);
+                        if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
+                            self.resolved.push(ResolvedInput {
+                                path: path.clone(),
+                                kind: record.kind,
+                                source: NONE,
+                            });
+                            identities.push(id);
+                            continue;
+                        }
+                    }
+                    self.expand_paths_with_id(path, 0, id, &mut identities)?;
+                }
+                InputKind::Library(library) => {
+                    let path = self.find_library(library, input.static_only, &[])?;
+                    let id = self.files.identity(&path);
+                    let pos = self.resolved.len();
+                    if pos < old.input_count() {
+                        let record = old.input(pos);
+                        if record.kind != crate::state::INPUT_SCRIPT && id == Some(record.identity) {
+                            self.resolved.push(ResolvedInput {
+                                path,
+                                kind: record.kind,
+                                source: NONE,
+                            });
+                            identities.push(id);
+                            continue;
+                        }
+                    }
+                    self.expand_paths_with_id(&path, 0, id, &mut identities)?;
+                }
+            }
+        }
+        Ok(identities)
     }
 
     fn parse_sources(&self) -> Vec<Parsed<'a>> {
@@ -572,10 +679,73 @@ impl<'a> Linker<'a> {
 
     pub fn expand_inputs(&mut self) -> Result<(), LinkError> {
         let options = self.options;
-        for input in &options.inputs {
-            match &input.kind {
-                InputKind::Path(path) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
-                InputKind::Library(library) => {
+        let path_count = options
+            .inputs
+            .iter()
+            .filter(|input| matches!(input.kind, InputKind::Path(_)))
+            .count();
+        if path_count < PARALLEL_PREMAP_MIN {
+            for input in &options.inputs {
+                match &input.kind {
+                    InputKind::Path(path) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
+                    InputKind::Library(library) => {
+                        let path = self.find_library(library, input.static_only, &[])?;
+                        self.expand(&path, input.as_needed, input.whole_archive, 0)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let files = self.files;
+        let pre: Vec<ArchiveMembers<'a>> = crate::par::map_limited(options.inputs.len(), 32, |index| {
+            let InputKind::Path(path) = &options.inputs[index].kind else {
+                return None;
+            };
+            let bytes = files.read(path)?;
+            if !archive::is_archive(bytes) {
+                return None;
+            }
+            let parsed = Archive::parse_headers(bytes).map_err(|what| Self::malformed(path, what));
+            let archive = match parsed {
+                Ok(archive) => archive,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut members = Vec::new();
+            let mut at = archive.first_member();
+            while at < bytes.len() {
+                match archive.member_at(at) {
+                    Ok(entry) => {
+                        at = entry.next;
+                        if elf::is_elf(entry.data) {
+                            members.push((entry.name, entry.data));
+                        }
+                    }
+                    Err(what) => return Some(Err(Self::malformed(path, what))),
+                }
+            }
+            Some(Ok(members))
+        });
+        for (input, ready) in options.inputs.iter().zip(pre) {
+            match (&input.kind, ready) {
+                (InputKind::Path(path), Some(members)) => {
+                    let members = members?;
+                    self.resolved.push(ResolvedInput {
+                        path: path.clone(),
+                        kind: crate::state::INPUT_OTHER,
+                        source: NONE,
+                    });
+                    let archive_index = self.archive_paths.len() as u32;
+                    self.archive_paths.push(path.clone());
+                    for (name, data) in members {
+                        self.names.push(Name::Member(archive_index, name));
+                        self.sources.push(Source::Object {
+                            bytes: data,
+                            member: !input.whole_archive,
+                        });
+                    }
+                }
+                (InputKind::Path(path), None) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
+                (InputKind::Library(library), _) => {
                     let path = self.find_library(library, input.static_only, &[])?;
                     self.expand(&path, input.as_needed, input.whole_archive, 0)?;
                 }
@@ -604,7 +774,7 @@ impl<'a> Linker<'a> {
                 return Err(error);
             }
         }
-        let mut ids: Vec<Vec<u32>> = parsed.iter().map(|file| vec![0u32; file.entries.len()]).collect();
+        let mut ids: Vec<Vec<u32>> = crate::par::map(parsed.len(), |index| vec![0u32; parsed[index].entries.len()]);
         let mut shards = self.intern(&parsed, &mut ids);
         mark("load_intern");
         let mut live = vec![false; self.sources.len()];
@@ -639,7 +809,7 @@ impl<'a> Linker<'a> {
                 *slots += (file.starts[shard + 1] - file.starts[shard]) as usize;
             }
         }
-        let mut shards: Vec<Shard<'a>> = capacity.iter().map(|&count| Shard::new(count)).collect();
+        let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index]));
         let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
         for (file, file_ids) in ids.iter_mut().enumerate() {
             let starts = &parsed[file].starts;
@@ -708,10 +878,15 @@ impl<'a> Linker<'a> {
                     if file_parsed.object.is_none() {
                         continue;
                     }
-                    let range = file_parsed.starts[shard_index] as usize..file_parsed.starts[shard_index + 1] as usize;
-                    for at in range {
+                    let start = file_parsed.starts[shard_index] as usize;
+                    let end = file_parsed.starts[shard_index + 1] as usize;
+                    if start == end {
+                        continue;
+                    }
+                    let file_ids = &ids[file as usize];
+                    for at in start..end {
                         let entry = file_parsed.entries[at];
-                        let id = ids[file as usize][at] as usize;
+                        let id = file_ids[at] as usize;
                         if entry.kind & ENTRY_DEFINED != 0 {
                             if entry.kind & ENTRY_WEAK != 0 {
                                 if shard.weak[id] == NONE {
@@ -806,11 +981,16 @@ impl<'a> Linker<'a> {
         shard.touched.clear();
         for &file in live_files {
             let file_parsed = &parsed[file as usize];
+            let start = file_parsed.starts[shard_index] as usize;
+            let end = file_parsed.starts[shard_index + 1] as usize;
+            if start == end {
+                continue;
+            }
             let object = file_parsed.object.as_ref().expect("live files are parsed objects");
-            let range = file_parsed.starts[shard_index] as usize..file_parsed.starts[shard_index + 1] as usize;
-            for at in range {
+            let file_ids = &ids[file as usize];
+            for at in start..end {
                 let entry = file_parsed.entries[at];
-                let id = ids[file as usize][at] as usize;
+                let id = file_ids[at] as usize;
                 let weak = entry.kind & ENTRY_WEAK != 0;
                 let mut defined = entry.kind & ENTRY_DEFINED != 0;
                 if defined {
@@ -897,25 +1077,41 @@ impl<'a> Linker<'a> {
             bases.push(total);
             total += shard.names.len() as u32;
         }
-        let mut symbols = Vec::with_capacity(total as usize);
-        for shard in &shards {
-            for id in 0..shard.names.len() {
+        let mut symbols: Vec<MaybeUninit<Symbol<'a>>> = Vec::with_capacity(total as usize);
+        symbols.resize_with(total as usize, MaybeUninit::uninit);
+        let mut slices: Vec<(usize, &mut [MaybeUninit<Symbol<'a>>])> = Vec::with_capacity(SHARDS);
+        let mut rest: &mut [MaybeUninit<Symbol<'a>>] = &mut symbols;
+        for (shard_index, shard) in shards.iter().enumerate() {
+            let (mine, tail) = rest.split_at_mut(shard.names.len());
+            slices.push((shard_index, mine));
+            rest = tail;
+        }
+        let shared_shards: &[Shard<'a>] = &shards;
+        let obj_idx: &[u32] = &object_index;
+        let sh_idx: &[u32] = &shared_index;
+        let sources: &[Source<'a>] = &self.sources;
+        crate::par::for_each_mut(&mut slices, |_, (shard_index, out)| {
+            let shard = &shared_shards[*shard_index];
+            for (id, slot) in out.iter_mut().enumerate() {
                 let mut flags = shard.flags[id];
                 let provider = shard.provider[id];
                 let state = if shard.strong[id] != NONE {
                     State::Defined {
-                        object: object_index[shard.strong[id] as usize],
+                        object: obj_idx[shard.strong[id] as usize],
                         index: shard.strong_symbol[id],
                     }
                 } else if shard.weak[id] != NONE {
                     flags |= WEAK_DEF;
                     State::Defined {
-                        object: object_index[shard.weak[id] as usize],
+                        object: obj_idx[shard.weak[id] as usize],
                         index: shard.weak_symbol[id],
                     }
-                } else if provider != NONE && !self.is_member(provider) && flags & (STRONG_REF | WEAK_REF) != 0 {
+                } else if provider != NONE
+                    && !matches!(sources[provider as usize], Source::Object { member: true, .. })
+                    && flags & (STRONG_REF | WEAK_REF) != 0
+                {
                     State::Shared {
-                        file: shared_index[provider as usize],
+                        file: sh_idx[provider as usize],
                         index: shard.provider_symbol[id],
                     }
                 } else {
@@ -927,14 +1123,19 @@ impl<'a> Linker<'a> {
                 if matches!(state, State::Defined { .. }) && (shard.dso_ref[id] || shard.shared_defined[id]) {
                     flags |= EXPORT;
                 }
-                symbols.push(Symbol {
+                slot.write(Symbol {
                     name: shard.names[id],
                     version: shard.versions[id],
                     state,
                     flags,
                 });
             }
-        }
+        });
+        drop(slices);
+        let raw = symbols.as_mut_ptr() as *mut Symbol<'a>;
+        let cap = symbols.capacity();
+        std::mem::forget(symbols);
+        let symbols = unsafe { Vec::from_raw_parts(raw, total as usize, cap) };
         let mut objects: Vec<Object<'a>> = live_files
             .iter()
             .map(|&file| parsed[file as usize].object.take().expect("live object parsed once"))

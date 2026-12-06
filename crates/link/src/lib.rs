@@ -28,6 +28,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub trait Files: Sync {
     fn read(&self, path: &str) -> Option<&[u8]>;
 
+    fn exists(&self, path: &str) -> bool {
+        self.identity(path).is_some() || self.read(path).is_some()
+    }
+
     fn prefix(&self, path: &str, bytes: usize) -> Option<Vec<u8>> {
         self.read(path).map(|all| all[..all.len().min(bytes)].to_vec())
     }

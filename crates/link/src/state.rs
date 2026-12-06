@@ -1,12 +1,13 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK06";
+pub const MAGIC: &[u8; 8] = b"NRLINK07";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
 pub const INPUT_OBJECT: u8 = 0;
 pub const INPUT_OTHER: u8 = 1;
+pub const INPUT_SCRIPT: u8 = 2;
 
 pub const SYMBOL_DEFINED: u8 = 0;
 pub const SYMBOL_SHARED: u8 = 1;
@@ -20,13 +21,17 @@ const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
 const COUNT_FIELDS: usize = 10;
-const ADDRESS_BYTES: usize = 32;
+const ADDRESS_RECORD_BYTES: usize = 24;
 const PLACED_BYTES: usize = 24;
 const GROUP_BYTES: usize = 8;
 const DYNAMIC_BYTES: usize = 20;
-const SYMBOL_BYTES: usize = 64;
+const SYMBOL_RECORD_BYTES: usize = 56;
 const DIGEST_BYTES: usize = 20;
 const HASH_HIGH_MASK: u64 = 0xffff_ffff_0000_0000;
+const BUCKET_BITS: u32 = 12;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+const BUCKET_SHIFT: u32 = 64 - BUCKET_BITS;
+const BUCKET_MIN: usize = 256;
 
 pub type Identity = [u64; 3];
 
@@ -192,8 +197,36 @@ fn put32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
+fn write_buckets(bytes: &mut Vec<u8>, hashes: impl ExactSizeIterator<Item = u64>) {
+    if hashes.len() < BUCKET_MIN {
+        return;
+    }
+    let mut counts = vec![0u32; BUCKETS + 1];
+    for hash in hashes {
+        counts[(hash >> BUCKET_SHIFT) as usize + 1] += 1;
+    }
+    for bucket in 0..BUCKETS {
+        counts[bucket + 1] += counts[bucket];
+    }
+    for value in counts {
+        put32(bytes, value);
+    }
+}
+
 impl Builder {
     pub fn finish(self) -> Vec<u8> {
+        assert!(
+            self.symbols
+                .windows(2)
+                .all(|pair| (pair[0].hash, pair[0].check) <= (pair[1].hash, pair[1].check)),
+            "state symbols are sorted by hash and check"
+        );
+        assert!(
+            self.addresses
+                .windows(2)
+                .all(|pair| (pair[0].0, pair[0].1) <= (pair[1].0, pair[1].1)),
+            "state addresses are sorted by hash and check"
+        );
         let dynamics: Vec<(u32, &Placed)> = self
             .placed
             .iter()
@@ -201,6 +234,8 @@ impl Builder {
             .filter(|(_, placed)| placed.relative_count + placed.symbolic_count > 0)
             .map(|(index, placed)| (index as u32, placed))
             .collect();
+        let sym_buckets = if self.symbols.len() >= BUCKET_MIN { (BUCKETS + 1) * 4 } else { 0 };
+        let addr_buckets = if self.addresses.len() >= BUCKET_MIN { (BUCKETS + 1) * 4 } else { 0 };
         let mut bytes = Vec::with_capacity(
             MAGIC.len()
                 + HEADER_WORDS * 8
@@ -209,10 +244,12 @@ impl Builder {
                 + self.placed.len() * PLACED_BYTES
                 + dynamics.len() * DYNAMIC_BYTES
                 + self.groups.len() * GROUP_BYTES
+                + sym_buckets
+                + self.symbols.len() * (8 + SYMBOL_RECORD_BYTES)
+                + self.names.len()
                 + self.functions.len() * FUNCTION_BYTES
-                + self.addresses.len() * ADDRESS_BYTES
-                + self.symbols.len() * SYMBOL_BYTES
-                + self.names.len(),
+                + addr_buckets
+                + self.addresses.len() * (8 + ADDRESS_RECORD_BYTES),
         );
         bytes.extend_from_slice(MAGIC);
         let mut words = [0u64; HEADER_WORDS];
@@ -280,8 +317,11 @@ impl Builder {
         for group in &self.groups {
             put(&mut bytes, *group);
         }
+        write_buckets(&mut bytes, self.symbols.iter().map(|symbol| symbol.hash));
         for symbol in &self.symbols {
             put(&mut bytes, symbol.hash);
+        }
+        for symbol in &self.symbols {
             put(&mut bytes, symbol.check);
             put(&mut bytes, symbol.kind as u64);
             put(&mut bytes, symbol.value);
@@ -298,8 +338,11 @@ impl Builder {
             put(&mut bytes, function.address);
             put(&mut bytes, function.slot as u64);
         }
-        for &(hash, check, address) in &self.addresses {
+        write_buckets(&mut bytes, self.addresses.iter().map(|&(hash, _, _)| hash));
+        for &(hash, _, _) in &self.addresses {
             put(&mut bytes, hash);
+        }
+        for &(_, check, address) in &self.addresses {
             put(&mut bytes, check);
             put(&mut bytes, address);
             put(&mut bytes, NONE as u64);
@@ -332,10 +375,14 @@ pub struct State<'a> {
     group_count: usize,
     functions_at: usize,
     function_count: usize,
+    address_buckets_at: usize,
+    address_hashes_at: usize,
     addresses_at: usize,
     address_count: usize,
     digests_at: usize,
     digest_count: usize,
+    symbol_buckets_at: usize,
+    symbol_hashes_at: usize,
     symbols_at: usize,
     symbol_count: usize,
 }
@@ -364,10 +411,14 @@ impl<'a> State<'a> {
         let placed_at = region(counts[2], PLACED_BYTES)?;
         let dynamics_at = region(counts[3], DYNAMIC_BYTES)?;
         let groups_at = region(counts[4], GROUP_BYTES)?;
-        let symbols_at = region(counts[5], SYMBOL_BYTES)?;
+        let symbol_buckets_at = if counts[5] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
+        let symbol_hashes_at = region(counts[5], 8)?;
+        let symbols_at = region(counts[5], SYMBOL_RECORD_BYTES)?;
         region(counts[6], 1)?;
         let functions_at = region(counts[7], FUNCTION_BYTES)?;
-        let addresses_at = region(counts[8], ADDRESS_BYTES)?;
+        let address_buckets_at = if counts[8] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
+        let address_hashes_at = region(counts[8], 8)?;
+        let addresses_at = region(counts[8], ADDRESS_RECORD_BYTES)?;
         let digests_at = region(counts[9], DIGEST_BYTES)?;
         if at != body {
             return None;
@@ -388,10 +439,14 @@ impl<'a> State<'a> {
             group_count: counts[4],
             functions_at,
             function_count: counts[7],
+            address_buckets_at,
+            address_hashes_at,
             addresses_at,
             address_count: counts[8],
             digests_at,
             digest_count: counts[9],
+            symbol_buckets_at,
+            symbol_hashes_at,
             symbols_at,
             symbol_count: counts[5],
         })
@@ -466,91 +521,106 @@ impl<'a> State<'a> {
             symbolic_first: 0,
             symbolic_count: 0,
         };
-        let dynamic = |position: usize| self.dynamics_at + position * DYNAMIC_BYTES;
-        let (mut low, mut high) = (0usize, self.dynamic_count);
-        while low < high {
-            let middle = (low + high) / 2;
-            if (half(bytes, dynamic(middle)) as usize) < index {
-                low = middle + 1;
-            } else {
-                high = middle;
+        if self.dynamic_count > 0 {
+            let dynamic = |position: usize| self.dynamics_at + position * DYNAMIC_BYTES;
+            let (mut low, mut high) = (0usize, self.dynamic_count);
+            while low < high {
+                let middle = (low + high) / 2;
+                if (half(bytes, dynamic(middle)) as usize) < index {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
             }
-        }
-        if low < self.dynamic_count && half(bytes, dynamic(low)) as usize == index {
-            let at = dynamic(low);
-            placed.relative_first = half(bytes, at + 4);
-            placed.relative_count = half(bytes, at + 8);
-            placed.symbolic_first = half(bytes, at + 12);
-            placed.symbolic_count = half(bytes, at + 16);
+            if low < self.dynamic_count && half(bytes, dynamic(low)) as usize == index {
+                let at = dynamic(low);
+                placed.relative_first = half(bytes, at + 4);
+                placed.relative_count = half(bytes, at + 8);
+                placed.symbolic_first = half(bytes, at + 12);
+                placed.symbolic_count = half(bytes, at + 16);
+            }
         }
         Some(placed)
     }
 
     fn symbol_at(&self, index: usize) -> SymbolRecord {
-        let at = self.symbols_at + index * SYMBOL_BYTES;
+        let hash = word(self.bytes, self.symbol_hashes_at + index * 8);
+        let at = self.symbols_at + index * SYMBOL_RECORD_BYTES;
         let bytes = self.bytes;
         SymbolRecord {
-            hash: word(bytes, at),
-            check: word(bytes, at + 8),
-            kind: word(bytes, at + 16) as u8,
-            value: word(bytes, at + 24),
-            plt: word(bytes, at + 32),
-            dynsym: half(bytes, at + 40),
-            got: half(bytes, at + 44),
-            tls_gd: half(bytes, at + 48),
-            tp_off: half(bytes, at + 52),
-            slot: half(bytes, at + 56),
-            got_offset: (at + 44) as u64,
+            hash,
+            check: word(bytes, at),
+            kind: word(bytes, at + 8) as u8,
+            value: word(bytes, at + 16),
+            plt: word(bytes, at + 24),
+            dynsym: half(bytes, at + 32),
+            got: half(bytes, at + 36),
+            tls_gd: half(bytes, at + 40),
+            tp_off: half(bytes, at + 44),
+            slot: half(bytes, at + 48),
+            got_offset: (at + 36) as u64,
         }
     }
 
     pub fn symbol(&self, name: &[u8], version: &[u8]) -> Option<SymbolRecord> {
-        self.symbol_position(name, version).map(|index| self.symbol_at(index))
+        self.symbol_by_hash(symbol_key(name, version), symbol_check(name, version))
     }
 
-    pub fn address(&self, name: &[u8], version: &[u8]) -> Option<(usize, u64, u32)> {
-        let hash = symbol_key(name, version);
-        let check = symbol_check(name, version);
-        let entry = |index: usize| {
-            let at = self.addresses_at + index * ADDRESS_BYTES;
-            (
-                word(self.bytes, at),
-                word(self.bytes, at + 8),
-                word(self.bytes, at + 16),
-                word(self.bytes, at + 24) as u32,
-            )
+    pub fn symbol_by_hash(&self, hash: u64, check: u64) -> Option<SymbolRecord> {
+        let (mut low, mut high) = if self.symbol_count >= BUCKET_MIN {
+            let bucket = (hash >> BUCKET_SHIFT) as usize;
+            let at = self.symbol_buckets_at + bucket * 4;
+            (half(self.bytes, at) as usize, half(self.bytes, at + 4) as usize)
+        } else {
+            (0usize, self.symbol_count)
         };
-        let (mut low, mut high) = (0usize, self.address_count);
         while low < high {
             let middle = (low + high) / 2;
-            if (entry(middle).0, entry(middle).1) < (hash, check) {
+            if word(self.bytes, self.symbol_hashes_at + middle * 8) < hash {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
-        (low < self.address_count && entry(low).0 == hash && entry(low).1 == check).then(|| (low, entry(low).2, entry(low).3))
+        let mut index = low;
+        while index < self.symbol_count && word(self.bytes, self.symbol_hashes_at + index * 8) == hash {
+            if word(self.bytes, self.symbols_at + index * SYMBOL_RECORD_BYTES) == check {
+                return Some(self.symbol_at(index));
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub fn address_by_hash(&self, hash: u64, check: u64) -> Option<(usize, u64, u32)> {
+        let (mut low, mut high) = if self.address_count >= BUCKET_MIN {
+            let bucket = (hash >> BUCKET_SHIFT) as usize;
+            let at = self.address_buckets_at + bucket * 4;
+            (half(self.bytes, at) as usize, half(self.bytes, at + 4) as usize)
+        } else {
+            (0usize, self.address_count)
+        };
+        while low < high {
+            let middle = (low + high) / 2;
+            if word(self.bytes, self.address_hashes_at + middle * 8) < hash {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let mut index = low;
+        while index < self.address_count && word(self.bytes, self.address_hashes_at + index * 8) == hash {
+            let at = self.addresses_at + index * ADDRESS_RECORD_BYTES;
+            if word(self.bytes, at) == check {
+                return Some((index, word(self.bytes, at + 8), word(self.bytes, at + 16) as u32));
+            }
+            index += 1;
+        }
+        None
     }
 
     pub fn address_got_offset(&self, index: usize) -> u64 {
-        (self.addresses_at + index * ADDRESS_BYTES + 24) as u64
-    }
-
-    pub fn symbol_position(&self, name: &[u8], version: &[u8]) -> Option<usize> {
-        let hash = symbol_key(name, version);
-        let check = symbol_check(name, version);
-        let (mut low, mut high) = (0usize, self.symbol_count);
-        while low < high {
-            let middle = (low + high) / 2;
-            if self.symbol_at(middle).hash < hash {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        (low..self.symbol_count)
-            .take_while(|&index| self.symbol_at(index).hash == hash)
-            .find(|&index| self.symbol_at(index).check == check)
+        (self.addresses_at + index * ADDRESS_RECORD_BYTES + 16) as u64
     }
 
     pub fn function(&self, index: usize) -> Option<FunctionRecord> {
@@ -620,9 +690,53 @@ pub fn hash_bytes(parts: &[&[u8]]) -> u64 {
     hasher.finish()
 }
 
-const HASH_CHUNK_BYTES: usize = 1 << 22;
+const HASH_CHUNK_BYTES: usize = 1 << 19;
+const HASH_PARALLEL_MIN_BYTES: usize = 1 << 18;
+const M0: u64 = 0x9e37_79b9_7f4a_7c15;
+const M1: u64 = 0xc2b2_ae3d_27d4_eb4f;
+const M2: u64 = 0x1656_67b1_9e37_79f9;
+const M3: u64 = 0x517c_c1b7_2722_0a95;
+
+fn fast_chunk_hash(bytes: &[u8]) -> u64 {
+    let mut s0 = M0;
+    let mut s1 = M1;
+    let mut s2 = M2;
+    let mut s3 = M3;
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        let w0 = u64::from_le_bytes(block[0..8].try_into().expect("8"));
+        let w1 = u64::from_le_bytes(block[8..16].try_into().expect("8"));
+        let w2 = u64::from_le_bytes(block[16..24].try_into().expect("8"));
+        let w3 = u64::from_le_bytes(block[24..32].try_into().expect("8"));
+        s0 = (s0 ^ w0).wrapping_mul(M3).rotate_left(27);
+        s1 = (s1 ^ w1).wrapping_mul(M0).rotate_left(31);
+        s2 = (s2 ^ w2).wrapping_mul(M1).rotate_left(29);
+        s3 = (s3 ^ w3).wrapping_mul(M2).rotate_left(23);
+    }
+    let (words, rest) = tail.as_chunks::<8>();
+    for chunk in words {
+        s0 = (s0 ^ u64::from_le_bytes(*chunk)).wrapping_mul(M3).rotate_left(27);
+    }
+    for &byte in rest {
+        s1 = (s1 ^ byte as u64).wrapping_mul(M0);
+    }
+    let mixed = s0 ^ s1.rotate_left(13) ^ s2.rotate_left(29) ^ s3.rotate_left(47) ^ bytes.len() as u64;
+    let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    mixed ^ (mixed >> 31)
+}
 
 pub fn content_hashes(blobs: &[&[u8]]) -> Vec<u64> {
+    if blobs.is_empty() {
+        return Vec::new();
+    }
+    let total_bytes: usize = blobs.iter().map(|blob| blob.len()).sum();
+    if total_bytes < HASH_PARALLEL_MIN_BYTES {
+        return blobs
+            .iter()
+            .map(|bytes| (fast_chunk_hash(bytes) ^ bytes.len() as u64) & HASH_HIGH_MASK)
+            .collect();
+    }
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     for (blob, bytes) in blobs.iter().enumerate() {
         let mut start = 0;
@@ -637,20 +751,17 @@ pub fn content_hashes(blobs: &[&[u8]]) -> Vec<u64> {
     let digests = crate::par::map(chunks.len(), |index| {
         let (blob, start) = chunks[index];
         let bytes = blobs[blob];
-        crate::image::digest(&bytes[start.min(bytes.len())..(start + HASH_CHUNK_BYTES).min(bytes.len())])
+        fast_chunk_hash(&bytes[start.min(bytes.len())..(start + HASH_CHUNK_BYTES).min(bytes.len())])
     });
     let mut hashes = vec![0u64; blobs.len()];
     let mut position = 0;
     for (blob, slot) in hashes.iter_mut().enumerate() {
-        let mut joined = Vec::new();
+        let mut acc = M0 ^ blobs[blob].len() as u64;
         while position < chunks.len() && chunks[position].0 == blob {
-            joined.extend_from_slice(&digests[position]);
+            acc = (acc ^ digests[position]).wrapping_mul(M3).rotate_left(29);
             position += 1;
         }
-        let digest = crate::image::digest(&joined);
-        let high = u64::from_le_bytes(digest[..8].try_into().expect("digest has eight bytes"));
-        let low = u64::from_le_bytes(digest[8..16].try_into().expect("digest has sixteen bytes"));
-        *slot = (high ^ low ^ blobs[blob].len() as u64) & HASH_HIGH_MASK;
+        *slot = (acc ^ (acc >> 31)) & HASH_HIGH_MASK;
     }
     hashes
 }
