@@ -1,10 +1,11 @@
 use crate::elf::{self, align_up, put_u32, put_u64};
 use crate::image::{
-    R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_NONE, R_X86_64_PC32, R_X86_64_PC64,
-    R_X86_64_PLT32, R_X86_64_REX_GOTPCRELX, relocation_bytes,
+    R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_NONE, R_X86_64_PC32,
+    R_X86_64_PC64, R_X86_64_PLT32, R_X86_64_RELATIVE, R_X86_64_REX_GOTPCRELX, relocation_bytes,
 };
 use crate::input::Object;
 use crate::{FastMap, FastSet, LinkError};
+use std::collections::BTreeMap;
 
 const STUB_BYTES: u64 = 16;
 const SLOT_BYTES: u64 = 8;
@@ -33,6 +34,7 @@ struct Loader<'a> {
     addresses: Vec<Vec<u64>>,
     globals: FastMap<&'a [u8], (u32, u32)>,
     externals: FastMap<&'a [u8], u64>,
+    preserved: FastMap<&'a [u8], u64>,
     slots: FastMap<Place, u64>,
     stubs: FastMap<u64, u64>,
 }
@@ -62,6 +64,12 @@ impl<'a> Loader<'a> {
         }
         let sym = file.symbol(index);
         let local = index < file.first_global || sym.binding() == elf::STB_LOCAL;
+        if !local && sym.kind() != elf::STT_FUNC {
+            let name = file.symbol_name(&sym);
+            if let Some(&existing) = self.preserved.get(name) {
+                return Place::External(existing);
+            }
+        }
         if local || sym.shndx != elf::SHN_UNDEF {
             return if sym.shndx == elf::SHN_ABS {
                 Place::Absolute(sym.value)
@@ -303,11 +311,24 @@ pub fn load_objects(
     load_objects_from(objects, base, 0, memory, resolve)
 }
 
+const R_X86_64_JUMP_SLOT: u32 = 7;
+
 pub fn load_objects_from(
     objects: &[(&str, &[u8])],
     base: u64,
     start: u64,
     memory: &mut [u8],
+    resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+) -> Result<Loaded, LinkError> {
+    load_objects_inner(objects, base, start, memory, None, resolve)
+}
+
+fn load_objects_inner<'a>(
+    objects: &[(&str, &'a [u8])],
+    base: u64,
+    start: u64,
+    memory: &mut [u8],
+    preserved_data: Option<&BTreeMap<Vec<u8>, u64>>,
     resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
 ) -> Result<Loaded, LinkError> {
     let mut loader = Loader {
@@ -316,6 +337,7 @@ pub fn load_objects_from(
         addresses: Vec::new(),
         globals: FastMap::default(),
         externals: FastMap::default(),
+        preserved: FastMap::default(),
         slots: FastMap::default(),
         stubs: FastMap::default(),
     };
@@ -329,6 +351,16 @@ pub fn load_objects_from(
     }
     let discarded = loader.discard_groups();
     loader.define(&discarded)?;
+    if let Some(preserved) = preserved_data {
+        for (&name, &(owner, index)) in &loader.globals {
+            let sym = loader.objects[owner as usize].symbol(index);
+            if sym.kind() != elf::STT_FUNC
+                && let Some(&existing) = preserved.get(name)
+            {
+                loader.preserved.insert(name, existing);
+            }
+        }
+    }
     let (slot_targets, stub_targets) = loader.scan(resolve, &discarded)?;
     let mut cursor = start;
     loader.addresses = loader.objects.iter().map(|object| vec![u64::MAX; object.sections.len()]).collect();
@@ -427,4 +459,410 @@ pub fn load_objects_from(
         eh_frames,
         used_bytes: cursor,
     })
+}
+
+fn lookup_sorted(symbols: &[(Vec<u8>, u64)], name: &[u8]) -> Option<u64> {
+    if let Ok(index) = symbols.binary_search_by(|(key, _)| key.as_slice().cmp(name)) {
+        return Some(symbols[index].1);
+    }
+    symbols.iter().find(|(key, _)| key.as_slice() == name).map(|(_, addr)| *addr)
+}
+
+fn write_direct_stub(memory: &mut [u8], offset: u64, target: u64) -> Result<(), LinkError> {
+    let end = (offset + STUB_BYTES) as usize;
+    if end > memory.len() {
+        return Err(LinkError::Overflow("loaded image exceeds mapped region".to_string()));
+    }
+    let at = offset as usize;
+    memory[at..at + 6].copy_from_slice(&[OPCODE_GROUP5, MODRM_JUMP_RIP, 0x00, 0x00, 0x00, 0x00]);
+    put_u64(memory, at + 6, target);
+    memory[at + 14..at + 16].fill(FILL_CODE);
+    Ok(())
+}
+
+impl Loaded {
+    pub fn from_premapped(mut symbols: Vec<(Vec<u8>, u64)>, used_bytes: u64) -> Loaded {
+        symbols.sort_by(|a, b| a.0.cmp(&b.0));
+        symbols.dedup_by(|a, b| a.0 == b.0);
+        Loaded {
+            symbols,
+            eh_frames: Vec::new(),
+            used_bytes,
+        }
+    }
+
+    pub fn from_image(
+        image: &[u8],
+        base: u64,
+        memory: &mut [u8],
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+    ) -> Result<Loaded, LinkError> {
+        if image.len() < elf::EHDR_BYTES || !elf::is_elf(image) {
+            return Err(malformed("<image>", "truncated ELF header"));
+        }
+        if image[4] != 2 || image[5] != 1 {
+            return Err(malformed("<image>", "not a little-endian ELF64 image"));
+        }
+        let kind = elf::u16_at(image, 16);
+        let machine = elf::u16_at(image, 18);
+        if machine != elf::EM_X86_64 {
+            return Err(LinkError::Unsupported("image is not x86-64".to_string()));
+        }
+        if kind != elf::ET_DYN && kind != 2 {
+            return Err(LinkError::Unsupported("image is not an ELF executable or PIE".to_string()));
+        }
+        let phoff = elf::u64_at(image, 32) as usize;
+        let phentsize = elf::u16_at(image, 54) as usize;
+        let phnum = elf::u16_at(image, 56) as usize;
+        if phentsize < elf::PHDR_BYTES || phoff.checked_add(phentsize * phnum).is_none_or(|end| end > image.len()) {
+            return Err(malformed("<image>", "program header table out of bounds"));
+        }
+        let mut min_vaddr = u64::MAX;
+        let mut max_vaddr = 0u64;
+        let mut loads = Vec::new();
+        for index in 0..phnum {
+            let at = phoff + index * phentsize;
+            if elf::u32_at(image, at) != elf::PT_LOAD {
+                continue;
+            }
+            let p_offset = elf::u64_at(image, at + 8);
+            let p_vaddr = elf::u64_at(image, at + 16);
+            let p_filesz = elf::u64_at(image, at + 32);
+            let p_memsz = elf::u64_at(image, at + 40);
+            if p_filesz > p_memsz || p_offset.checked_add(p_filesz).is_none_or(|end| end > image.len() as u64) {
+                return Err(malformed("<image>", "PT_LOAD segment out of bounds"));
+            }
+            min_vaddr = min_vaddr.min(p_vaddr & !(PAGE_BYTES - 1));
+            let seg_end = p_vaddr
+                .checked_add(p_memsz)
+                .ok_or_else(|| LinkError::Overflow("PT_LOAD address overflow".to_string()))?;
+            max_vaddr = max_vaddr.max(seg_end);
+            loads.push((p_offset, p_vaddr, p_filesz));
+        }
+        if loads.is_empty() {
+            return Err(malformed("<image>", "image has no PT_LOAD segments"));
+        }
+        let span = align_up(max_vaddr - min_vaddr, PAGE_BYTES);
+        if span > memory.len() as u64 {
+            return Err(LinkError::Overflow(format!(
+                "in-memory image needs {span} bytes, the region has {}",
+                memory.len()
+            )));
+        }
+        memory[..span as usize].fill(0);
+        for (p_offset, p_vaddr, p_filesz) in loads {
+            let dst = (p_vaddr - min_vaddr) as usize;
+            let src = p_offset as usize;
+            let len = p_filesz as usize;
+            memory[dst..dst + len].copy_from_slice(&image[src..src + len]);
+        }
+
+        let header = elf::header(image).map_err(|what| malformed("<image>", what))?;
+        let shoff = elf::u64_at(image, 40) as usize;
+        let shstrtab = header
+            .sections
+            .get(header.shstrndx as usize)
+            .map(|section| elf::section_data(image, section))
+            .unwrap_or(&[]);
+
+        let mut sym_map: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut eh_frames = Vec::new();
+        for (index, section) in header.sections.iter().enumerate() {
+            let name = elf::cstr(shstrtab, section.name as usize).unwrap_or(b"");
+            if name == b".eh_frame" && section.size > 0 && shoff > 0 {
+                let sh_addr = elf::u64_at(image, shoff + index * elf::SHDR_BYTES + 16);
+                if sh_addr >= min_vaddr {
+                    eh_frames.push((base + (sh_addr - min_vaddr), section.size));
+                }
+            }
+            if !matches!(section.kind, elf::SHT_SYMTAB | elf::SHT_DYNSYM) {
+                continue;
+            }
+            let Some(str_section) = header.sections.get(section.link as usize) else {
+                continue;
+            };
+            let table = elf::section_data(image, section);
+            let strings = elf::section_data(image, str_section);
+            for sym_index in 1..table.len() / elf::SYM_BYTES {
+                let sym = elf::sym_at(table, &[], sym_index);
+                if !sym.regular() || sym.value < min_vaddr {
+                    continue;
+                }
+                if !matches!(sym.kind(), elf::STT_FUNC | elf::STT_OBJECT | elf::STT_NOTYPE) {
+                    continue;
+                }
+                let Some(sym_name) = elf::cstr(strings, sym.name as usize) else {
+                    continue;
+                };
+                if sym_name.is_empty() {
+                    continue;
+                }
+                let addr = base + (sym.value - min_vaddr);
+                if section.kind == elf::SHT_SYMTAB {
+                    sym_map.insert(sym_name.to_vec(), addr);
+                } else {
+                    sym_map.entry(sym_name.to_vec()).or_insert(addr);
+                }
+            }
+        }
+
+        for section in &header.sections {
+            if section.kind != elf::SHT_RELA || section.flags & elf::SHF_ALLOC == 0 {
+                continue;
+            }
+            let table = elf::section_data(image, section);
+            let sym_section = header.sections.get(section.link as usize);
+            let str_section = sym_section.and_then(|s| header.sections.get(s.link as usize));
+            let sym_table = sym_section.map(|s| elf::section_data(image, s)).unwrap_or(&[]);
+            let str_table = str_section.map(|s| elf::section_data(image, s)).unwrap_or(&[]);
+            for index in 0..table.len() / elf::RELA_BYTES {
+                let rela = elf::rela_at(table, index);
+                if rela.offset < min_vaddr {
+                    continue;
+                }
+                let at = (rela.offset - min_vaddr) as usize;
+                if at + 8 > span as usize {
+                    return Err(LinkError::Overflow("image relocation out of bounds".to_string()));
+                }
+                match rela.kind {
+                    R_X86_64_NONE => {}
+                    R_X86_64_RELATIVE => {
+                        let target = base.wrapping_add((rela.addend as u64).wrapping_sub(min_vaddr));
+                        put_u64(memory, at, target);
+                    }
+                    R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT | R_X86_64_64 => {
+                        let sym = elf::sym_at(sym_table, &[], rela.symbol as usize);
+                        let sym_name = elf::cstr(str_table, sym.name as usize).unwrap_or(b"");
+                        let addr = if let Some(&existing) = sym_map.get(sym_name) {
+                            existing
+                        } else if let Some(resolved) = resolve(sym_name) {
+                            resolved
+                        } else if sym.weak() {
+                            0
+                        } else {
+                            return Err(LinkError::Undefined(vec![String::from_utf8_lossy(sym_name).into_owned()]));
+                        };
+                        let value = if rela.kind == R_X86_64_64 {
+                            addr.wrapping_add(rela.addend as u64)
+                        } else {
+                            addr
+                        };
+                        put_u64(memory, at, value);
+                    }
+                    other => {
+                        return Err(LinkError::Unsupported(format!("image dynamic relocation {other}")));
+                    }
+                }
+            }
+        }
+
+        let symbols = sym_map.into_iter().collect();
+        Ok(Loaded {
+            symbols,
+            eh_frames,
+            used_bytes: span,
+        })
+    }
+
+    pub fn symbol(&self, name: &[u8]) -> Option<u64> {
+        lookup_sorted(&self.symbols, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_function(
+        &mut self,
+        base: u64,
+        memory: &mut [u8],
+        name: &[u8],
+        code: &[u8],
+        align: u64,
+        relocs: &[(u64, u32, &[u8], i64)],
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+    ) -> Result<u64, LinkError> {
+        let placed = self.patch_functions(base, memory, &[(name, code, align, relocs)], resolve)?;
+        Ok(placed[0])
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn patch_functions(
+        &mut self,
+        base: u64,
+        memory: &mut [u8],
+        functions: &[(&[u8], &[u8], u64, &[(u64, u32, &[u8], i64)])],
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+    ) -> Result<Vec<u64>, LinkError> {
+        let mut cursor = self.used_bytes;
+        let mut placements = Vec::with_capacity(functions.len());
+        let mut batch: BTreeMap<&[u8], u64> = BTreeMap::new();
+        for &(name, code, align, _) in functions {
+            let align = align.max(16);
+            if !align.is_power_of_two() {
+                return Err(malformed(
+                    &String::from_utf8_lossy(name),
+                    "function alignment is not a power of two",
+                ));
+            }
+            cursor = align_up(cursor, align);
+            let end = cursor
+                .checked_add(code.len() as u64)
+                .ok_or_else(|| LinkError::Overflow("patched function exceeds address space".to_string()))?;
+            if end > memory.len() as u64 {
+                return Err(LinkError::Overflow("loaded image exceeds mapped region".to_string()));
+            }
+            memory[cursor as usize..end as usize].copy_from_slice(code);
+            let addr = base + cursor;
+            placements.push((cursor, addr));
+            batch.insert(name, addr);
+            cursor = end;
+        }
+
+        let mut got_slots: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut plt_stubs: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut resolved_ext: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+
+        for (index, &(name, code, _, relocs)) in functions.iter().enumerate() {
+            let (fn_offset, fn_addr) = placements[index];
+            for &(reloc_offset, kind, target_name, addend) in relocs {
+                if kind == R_X86_64_NONE {
+                    continue;
+                }
+                if reloc_offset >= code.len() as u64 {
+                    return Err(LinkError::Overflow(format!(
+                        "relocation offset out of bounds in {}",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                let target = if let Some(&addr) = batch.get(target_name) {
+                    addr
+                } else if let Some(addr) = self.symbol(target_name) {
+                    addr
+                } else if let Some(&addr) = resolved_ext.get(target_name) {
+                    addr
+                } else if let Some(addr) = resolve(target_name) {
+                    resolved_ext.insert(target_name.to_vec(), addr);
+                    addr
+                } else {
+                    return Err(LinkError::Undefined(vec![String::from_utf8_lossy(target_name).into_owned()]));
+                };
+
+                let at = (fn_offset + reloc_offset) as usize;
+                let place = fn_addr + reloc_offset;
+                match kind {
+                    R_X86_64_64 => {
+                        put_u64(memory, at, target.wrapping_add(addend as u64));
+                    }
+                    R_X86_64_PC64 => {
+                        put_u64(memory, at, target.wrapping_add(addend as u64).wrapping_sub(place));
+                    }
+                    R_X86_64_PC32 | R_X86_64_PLT32 => {
+                        let destination = if i32::try_from(target as i128 + addend as i128 - place as i128).is_ok() {
+                            target
+                        } else if let Some(&stub) = plt_stubs.get(target_name) {
+                            stub
+                        } else {
+                            cursor = align_up(cursor, 16);
+                            write_direct_stub(memory, cursor, target)?;
+                            let stub = base + cursor;
+                            cursor += STUB_BYTES;
+                            plt_stubs.insert(target_name.to_vec(), stub);
+                            stub
+                        };
+                        let delta = destination as i128 + addend as i128 - place as i128;
+                        let value = i32::try_from(delta)
+                            .map_err(|_| LinkError::Overflow("patch pc-relative relocation out of 32-bit range".to_string()))?;
+                        put_u32(memory, at, value as u32);
+                    }
+                    R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                        let slot = if let Some(&existing) = got_slots.get(target_name) {
+                            existing
+                        } else {
+                            cursor = align_up(cursor, SLOT_BYTES);
+                            let end = cursor + SLOT_BYTES;
+                            if end > memory.len() as u64 {
+                                return Err(LinkError::Overflow("loaded image exceeds mapped region".to_string()));
+                            }
+                            put_u64(memory, cursor as usize, target);
+                            let slot = base + cursor;
+                            cursor = end;
+                            got_slots.insert(target_name.to_vec(), slot);
+                            slot
+                        };
+                        let delta = slot as i128 + addend as i128 - place as i128;
+                        let value = i32::try_from(delta)
+                            .map_err(|_| LinkError::Overflow("patch GOT relocation out of 32-bit range".to_string()))?;
+                        put_u32(memory, at, value as u32);
+                    }
+                    R_X86_64_32 => {
+                        let value = u32::try_from(target.wrapping_add(addend as u64))
+                            .map_err(|_| LinkError::Overflow("patch R_X86_64_32 out of 32-bit range".to_string()))?;
+                        put_u32(memory, at, value);
+                    }
+                    R_X86_64_32S => {
+                        let value = i32::try_from(target as i128 + addend as i128)
+                            .map_err(|_| LinkError::Overflow("patch R_X86_64_32S out of signed 32-bit range".to_string()))?;
+                        put_u32(memory, at, value as u32);
+                    }
+                    other => {
+                        return Err(LinkError::Unsupported(format!("patch relocation {other}")));
+                    }
+                }
+            }
+        }
+
+        let mut added = false;
+        let mut results = Vec::with_capacity(functions.len());
+        for (index, &(name, _, _, _)) in functions.iter().enumerate() {
+            let new_addr = placements[index].1;
+            if let Some(old_addr) = self.symbol(name) {
+                if old_addr != new_addr {
+                    redirect(memory, base, old_addr, new_addr)?;
+                }
+            } else {
+                self.symbols.push((name.to_vec(), new_addr));
+                added = true;
+            }
+            results.push(new_addr);
+        }
+        if added {
+            self.symbols.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.used_bytes = cursor;
+        Ok(results)
+    }
+
+    pub fn patch_objects_preserving_data(
+        &mut self,
+        objects: &[(&str, &[u8])],
+        base: u64,
+        memory: &mut [u8],
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+    ) -> Result<usize, LinkError> {
+        let preserved: BTreeMap<Vec<u8>, u64> = self.symbols.iter().cloned().collect();
+        let mut combined_resolve = |name: &[u8]| -> Option<u64> {
+            if let Some(&addr) = preserved.get(name) {
+                return Some(addr);
+            }
+            resolve(name)
+        };
+        let loaded = load_objects_inner(objects, base, self.used_bytes, memory, Some(&preserved), &mut combined_resolve)?;
+        let mut redirected = 0usize;
+        let mut added = false;
+        for (name, addr) in loaded.symbols {
+            if let Some(&old) = preserved.get(&name) {
+                if old != addr {
+                    redirect(memory, base, old, addr)?;
+                    redirected += 1;
+                }
+            } else {
+                self.symbols.push((name, addr));
+                added = true;
+            }
+        }
+        if added {
+            self.symbols.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.eh_frames.extend(loaded.eh_frames);
+        self.used_bytes = loaded.used_bytes;
+        Ok(redirected)
+    }
 }
