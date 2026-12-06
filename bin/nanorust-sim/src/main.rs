@@ -2,6 +2,7 @@ mod corpus_mode;
 mod ir;
 mod keys;
 mod machine;
+mod mirror;
 mod programs;
 mod rust;
 mod toolchain;
@@ -342,6 +343,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::StoreKeys => {
                 keys::check(seed, &mut stats)?;
                 verdicts::check(seed, &mut stats)?;
+                mirror::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
         }

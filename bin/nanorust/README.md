@@ -72,6 +72,21 @@ dependencies that differ only by the checkout's path share identities, so a buil
 crate still reuses its run in a new checkout. Compiled crates are still keyed by bytes (a crate built against
 another checkout's pinned dependency would record that dependency's SVH). `NANORUST_SCRIPTS=0` turns this off.
 
+## Remote store
+
+`nanorust store serve [--listen ADDR] [--read-only]` serves a store over plain HTTP/1.1 (`/v1/blobs/..`,
+`/v1/actions/..`, `/v1/manifests/<pre-key>/[<manifest>]`, the store's own layout). With
+`NANORUST_REMOTE=http://host:port`, a local miss asks the server for the manifests under its pre-key and
+their actions, matches them locally as usual, and fetches the blobs of the one that matches, for rustc
+compiles and build-script runs alike. After a compile, a detached `nanorust __push` uploads its blobs,
+action and manifest (`NANORUST_REMOTE_PUSH=0` only reads). The server checks every upload: a blob must
+hash to its name, a manifest must decode and hash to its name, an action must decode; anything else is
+refused. `NANORUST_REMOTE_TOKEN` makes the server require `Authorization: Bearer <token>` and the client
+send it. A refused connection makes every wrapper skip the remote for 60 s (`$NANORUST_HOME/remote-down`).
+Keys name the backend by digest, so machines share results when they run the same
+`librustc_codegen_nanorust.so` bytes and toolchain. There is no TLS: serve on localhost, a tailnet or an
+SSH tunnel.
+
 ## Verify
 
     nanorust verify [--timeout S] [--bisect] test|run [cargo args] [-- program args]
@@ -89,6 +104,7 @@ each trial to the crates whose backend changed.
     nanorust setup [--source DIR]     build crates/rustc_codegen_nanorust, install it and this binary
     nanorust doctor                   pass/warn/FAIL per check, including a probe program per backend
     nanorust store stats|gc|verify    contents and hit rate; LRU eviction to --max-size; rehash everything
+    nanorust store serve              serve the store to other machines (see Remote store)
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),

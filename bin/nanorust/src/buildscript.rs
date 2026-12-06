@@ -186,6 +186,18 @@ fn prepare(config: &Config, program: &Digest) -> Result<Context, String> {
 }
 
 fn lookup(context: &Context) -> Option<ScriptRun> {
+    if let Some(run) = lookup_local(context) {
+        return Some(run);
+    }
+    let mirror = crate::mirror::from_env(&crate::config::nanorust_home())?;
+    let pulled = mirror.pull_manifests(&context.store, &context.pre_key).ok()?;
+    let run = if pulled > 0 { lookup_local(context)? } else { return None };
+    let blobs: Vec<_> = run.files.iter().map(|file| file.digest).collect();
+    mirror.pull_blobs(&context.store, &blobs).ok()?;
+    Some(run)
+}
+
+fn lookup_local(context: &Context) -> Option<ScriptRun> {
     let machine = Machine { store: &context.store };
     for (manifest_digest, path) in context.store.manifests(&context.pre_key) {
         let Ok(manifest) = context.store.read_manifest(&path) else {
@@ -351,6 +363,7 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
         .store
         .write_manifest(&context.pre_key, &manifest)
         .map_err(|error| error.to_string())?;
+    crate::mirror::spawn_push(&context.pre_key, &manifest_digest);
     let pins: Vec<&str> = manifest.pins.iter().map(|(root, _)| root.name()).collect();
     let watched = if found.changed.is_empty() {
         "package".to_string()

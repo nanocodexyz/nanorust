@@ -44,6 +44,7 @@ pub enum Canary {
     X86MirrorKeepsDefs,
     X86LayoutFallthrough,
     Aarch64NeonQBit,
+    RemoteAcceptsWrongBlob,
 }
 
 impl Check {
@@ -108,6 +109,7 @@ impl Canary {
         Canary::X86MirrorKeepsDefs,
         Canary::X86LayoutFallthrough,
         Canary::Aarch64NeonQBit,
+        Canary::RemoteAcceptsWrongBlob,
     ];
 
     pub fn name(self) -> &'static str {
@@ -141,6 +143,7 @@ impl Canary {
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
             Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
+            Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
         }
     }
 
@@ -164,7 +167,8 @@ impl Canary {
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
             | Canary::VerifyKeepsDurations
-            | Canary::VerifyIgnoresStdout => Check::StoreKeys,
+            | Canary::VerifyIgnoresStdout
+            | Canary::RemoteAcceptsWrongBlob => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase | Canary::Aarch64NeonQBit => Check::Encodings,
             Canary::AllocatorIgnoresClobbers

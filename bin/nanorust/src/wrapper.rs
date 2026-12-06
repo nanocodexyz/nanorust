@@ -752,7 +752,7 @@ fn record(
     prepared: &Prepared,
     compiled: &Compiled,
     started: SystemTime,
-) -> Result<(String, Digest), String> {
+) -> Result<(String, Digest, Digest), String> {
     let clock = Instant::now();
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     let mut held = [false; 4];
@@ -816,7 +816,7 @@ fn record(
     }
     let program = derive::program(&prepared.relocatable, &manifest, &Machine { store });
     note_identities(store, &program, &action);
-    Ok((detail, program))
+    Ok((detail, program, manifest_digest))
 }
 
 fn note_identities(store: &Store, program: &Digest, action: &Action) {
@@ -1013,7 +1013,26 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     };
     match (&prepared, store_ref) {
         (Ok(prepared), Some(store)) => {
-            if let Some((action_key, action, program)) = lookup(store, prepared) {
+            let mirror = crate::mirror::from_env(&config.home);
+            let mut found = lookup(store, prepared);
+            let mut remote_hit = false;
+            if found.is_none()
+                && let Some(mirror) = &mirror
+                && mirror.pull_manifests(store, &prepared.pre_key).is_ok_and(|pulled| pulled > 0)
+            {
+                found = lookup(store, prepared);
+                remote_hit = found.is_some();
+            }
+            if let Some((action_key, action, program)) = found {
+                if let Some(mirror) = &mirror {
+                    let mut blobs: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
+                    blobs.extend(action.dep_info);
+                    if let Err(error) = mirror.pull_blobs(store, &blobs)
+                        && config.debug
+                    {
+                        eprintln!("nanorust: debug: {}: {error}", invocation.crate_name);
+                    }
+                }
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
@@ -1022,11 +1041,14 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         }
                         launch_through_store(&invocation, prepared, &program);
                         emit(&stdout, &stderr);
-                        let detail = action
+                        let mut detail = action
                             .fallback
                             .as_deref()
                             .map(|reason| format!("fallback: {reason}"))
                             .unwrap_or_default();
+                        if remote_hit {
+                            detail = format!("remote {detail}");
+                        }
                         log_event(
                             &config,
                             Some(store),
@@ -1083,11 +1105,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 return compiled.code;
             }
             let recorded = record(store, &invocation, prepared, &compiled, started);
-            if let Ok((_, program)) = &recorded {
+            if let Ok((_, program, manifest)) = &recorded {
                 launch_through_store(&invocation, prepared, program);
+                crate::mirror::spawn_push(&prepared.pre_key, manifest);
             }
             match recorded {
-                Ok((detail, _)) => log_event(
+                Ok((detail, _, _)) => log_event(
                     &config,
                     Some(store),
                     "miss",

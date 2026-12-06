@@ -7,5 +7,6 @@ pub mod json;
 pub mod key;
 pub mod layout;
 pub mod policy;
+pub mod remote;
 pub mod roots;
 pub mod sha256;

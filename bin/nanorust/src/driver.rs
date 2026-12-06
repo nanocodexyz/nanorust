@@ -87,6 +87,7 @@ struct Summary {
     script_runs: u64,
     script_hits: u64,
     script_ms: u128,
+    remote_hits: u64,
 }
 
 pub fn summarize(log: &Path) -> Option<String> {
@@ -108,6 +109,9 @@ pub fn summarize(log: &Path) -> Option<String> {
             continue;
         }
         *summary.events.entry(event.to_string()).or_default() += 1;
+        if event == "hit" && detail.starts_with("remote") {
+            summary.remote_hits += 1;
+        }
         if event != "hit" {
             *summary.backends.entry(backend.to_string()).or_default() += 1;
             summary.compile_ms += ms.parse::<u128>().unwrap_or(0);
@@ -121,8 +125,13 @@ pub fn summarize(log: &Path) -> Option<String> {
         return None;
     }
     let count = |name: &str| summary.events.get(name).copied().unwrap_or(0);
+    let remote = if summary.remote_hits > 0 {
+        format!(" ({} from remote)", summary.remote_hits)
+    } else {
+        String::new()
+    };
     let mut line = format!(
-        "nanorust: {total} crates: {} restored, {} compiled and stored, {} not cacheable",
+        "nanorust: {total} crates: {} restored{remote}, {} compiled and stored, {} not cacheable",
         count("hit"),
         count("miss"),
         count("uncacheable") + count("unstored")

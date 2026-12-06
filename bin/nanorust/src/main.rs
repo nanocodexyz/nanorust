@@ -2,7 +2,9 @@ mod buildscript;
 mod config;
 mod doctor;
 mod driver;
+mod http;
 mod incremental;
+mod mirror;
 mod setup;
 mod store;
 mod storecmd;
@@ -25,11 +27,16 @@ const USAGE: &str = "usage: nanorust <command> [args]
                          evict the least recently used results (default 20G)
   store verify [--repair]
                          rehash every blob and check every record
+  store serve [--listen ADDR] [--read-only]
+                         serve this store over HTTP to other machines' NANORUST_REMOTE
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
   NANORUST_BACKEND       path to librustc_codegen_nanorust.so
   NANORUST_LLVM_CRATES   comma-separated crates to build with LLVM ('*' for all)
+  NANORUST_REMOTE        http://host:port of a 'nanorust store serve': read on a local miss,
+                         written after each compile (NANORUST_REMOTE_PUSH=0 to only read)
+  NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
   NANORUST_TOOLCHAIN     rustup toolchain (default: the one setup recorded)
   NANORUST_HOST_OPT=0    leave crates that build scripts and proc macros link unoptimized
   NANORUST_DEBUG=1       print one line per crate";
@@ -81,6 +88,7 @@ fn run(args: &[String]) -> i32 {
             0
         }
         Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
+        Some("__push") => mirror::run_push(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
