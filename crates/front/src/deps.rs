@@ -852,7 +852,51 @@ impl World {
                     }
                 }
                 if !complete {
-                    continue;
+                    let impl_row = rec.u32(S::ImplDef, row as usize);
+                    let generics = rec.def_generics(impl_row);
+                    if generics != NONE {
+                        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+                        for _pass in 0..4 {
+                            let mut progress = false;
+                            for &item in &preds {
+                                let (_, pred) = untag(item);
+                                let pred = pred as usize;
+                                if rec.u8(S::PredKind, pred) != schema::Pred::Projection as u8 {
+                                    continue;
+                                }
+                                let Some(assoc_def) = self.def_for_hash(rec.def_hash(rec.u32(S::PredDef, pred))) else {
+                                    continue;
+                                };
+                                let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
+                                    continue;
+                                };
+                                let (term_tag, term_id) = untag(rec.u32(S::PredTerm, pred));
+                                if term_tag != TAG_TY {
+                                    continue;
+                                }
+                                let Some(term_ty) = self.rec_ty(rec_id, term_id) else {
+                                    continue;
+                                };
+                                let subst_args: Vec<Ty> = pred_args.iter().map(|arg| self.tys.subst(*arg, &binds)).collect();
+                                if subst_args.iter().any(|arg| arg.is_none() || self.tys.has_param(*arg)) {
+                                    continue;
+                                }
+                                if let Some(norm) = self.normalize_assoc(assoc_def, &subst_args) {
+                                    let before = binds.iter().filter(|b| !b.is_none()).count();
+                                    if self.match_ty(term_ty, norm, &mut binds) && binds.iter().filter(|b| !b.is_none()).count() > before {
+                                        progress = true;
+                                    }
+                                }
+                            }
+                            if !progress || binds.iter().all(|b| !b.is_none()) {
+                                break;
+                            }
+                        }
+                    }
+                    complete = binds.iter().all(|b| !b.is_none());
+                    if !complete {
+                        continue;
+                    }
                 }
                 if found.is_some() {
                     return None;

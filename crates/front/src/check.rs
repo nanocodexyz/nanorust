@@ -12,6 +12,9 @@ pub enum Res {
     Def(u32),
     Field(u32),
     Builtin,
+    PrimConst(K, u8),
+    PrimBytes(u8),
+    Mac(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -490,6 +493,17 @@ impl<'a> Cx<'a> {
         id
     }
 
+    fn remap_pat_locals(&mut self, node: u32, remap: &std::collections::HashMap<u32, u32>) {
+        if let Res::Local(local) = self.t.res(node)
+            && let Some(&target) = remap.get(&local)
+        {
+            self.set_res(node, Res::Local(target));
+        }
+        for child in self.src.children(node) {
+            self.remap_pat_locals(child, remap);
+        }
+    }
+
     fn lookup_local(&self, name: u32) -> Option<u32> {
         self.scopes.iter().rev().find(|(sym, _)| *sym == name).map(|(_, local)| *local)
     }
@@ -831,16 +845,31 @@ impl<'a> Cx<'a> {
             }
             N::PatOr => {
                 let alts = self.src.children(pat);
-                let scope = self.scopes.len();
-                for (index, alt) in alts.iter().enumerate() {
-                    let before = self.scopes.len();
+                let base_scope = self.scopes.len();
+                self.check_pat(alts[0], expected, mode)?;
+                let first_bindings: Vec<(u32, u32)> = self.scopes[base_scope..].to_vec();
+                for alt in &alts[1..] {
+                    let alt_start = self.scopes.len();
                     self.check_pat(*alt, expected, mode)?;
-                    if index > 0 && self.scopes.len() != before {
+                    let alt_bindings: Vec<(u32, u32)> = self.scopes.drain(alt_start..).collect();
+                    if alt_bindings.len() != first_bindings.len() {
                         return unsupported("bindings inside or-patterns", pat);
                     }
-                }
-                if self.scopes.len() != scope {
-                    return unsupported("bindings inside or-patterns", pat);
+                    let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+                    for (name, alt_local) in alt_bindings {
+                        let Some(&(_, first_local)) = first_bindings.iter().find(|(n, _)| *n == name) else {
+                            return unsupported("bindings inside or-patterns", pat);
+                        };
+                        let first_info = self.t.locals[first_local as usize];
+                        let alt_info = self.t.locals[alt_local as usize];
+                        if first_info.by_ref != alt_info.by_ref || !self.unify(first_info.ty, alt_info.ty) {
+                            return unsupported("bindings inside or-patterns", pat);
+                        }
+                        remap.insert(alt_local, first_local);
+                    }
+                    if !remap.is_empty() {
+                        self.remap_pat_locals(*alt, &remap);
+                    }
                 }
                 Ok(())
             }
@@ -897,7 +926,37 @@ impl<'a> Cx<'a> {
                 }
                 Ok(())
             }
-            N::PatSlice => unsupported("slice pattern", pat),
+            N::PatSlice => {
+                let elems = self.src.children(pat);
+                let rest = elems.iter().position(|elem| {
+                    let k = self.src.kind(*elem);
+                    k == N::PatRest
+                        || (k == N::PatIdent && self.src.children(*elem).first().is_some_and(|c| self.src.kind(*c) == N::PatRest))
+                });
+                let s = self.normalize(expected);
+                let (elem_ty, fixed_len) = match self.world.tys.kind(s) {
+                    K::Slice => (self.world.tys.inner(s), None),
+                    K::Array => (self.world.tys.inner(s), Some(self.world.tys.b(s) as usize)),
+                    _ => return unsupported("slice pattern", pat),
+                };
+                if let Some(len) = fixed_len {
+                    let min = elems.len() - usize::from(rest.is_some());
+                    if (rest.is_none() && len != min) || len < min {
+                        return type_error("slice pattern length", pat);
+                    }
+                }
+                for (idx, &elem) in elems.iter().enumerate() {
+                    if Some(idx) == rest {
+                        if self.src.kind(elem) == N::PatIdent {
+                            let rest_ty = self.world.tys.slice(elem_ty);
+                            self.check_pat(elem, rest_ty, mode)?;
+                        }
+                        continue;
+                    }
+                    self.check_pat(elem, elem_ty, mode)?;
+                }
+                Ok(())
+            }
             N::PatBox => unsupported("box pattern", pat),
             _ => unsupported("pattern kind", pat),
         }
@@ -957,12 +1016,49 @@ impl<'a> Cx<'a> {
             Some(self.src.children(pat)[0])
         };
         let def = match path {
-            Some(path) => self.resolve_ctor_path(path, expected, pat)?,
+            Some(path) => match self.resolve_value_path(path)? {
+                ValueRes::Def(def, _) if matches!(self.world.kind(def), DefKind::Const | DefKind::AssocConst) => {
+                    if !self.world.const_values.contains_key(&def) {
+                        return unsupported("constant pattern", pat);
+                    }
+                    let ty = self.world.def_ty[def as usize];
+                    if ty.is_none() {
+                        return unsupported("constant pattern", pat);
+                    }
+                    if !self.unify(ty, expected) {
+                        return self.mismatch(pat, expected, ty);
+                    }
+                    def
+                }
+                ValueRes::PrimConst(kind, which) => {
+                    let ty = if which == 2 { Tys::U32 } else { Tys::prim(kind) };
+                    if !self.unify(ty, expected) {
+                        return self.mismatch(pat, expected, ty);
+                    }
+                    self.set_res(pat, Res::PrimConst(kind, which));
+                    return Ok(());
+                }
+                _ => self.resolve_ctor_path(path, expected, pat)?,
+            },
             None => {
                 let text = self.src.ident(self.src.lo(pat));
                 let sym = self.sym(text);
                 let def = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0).expect("path pattern");
-                if matches!(self.world.kind(def), DefKind::Const | DefKind::Static) {
+                if matches!(self.world.kind(def), DefKind::Const | DefKind::AssocConst) {
+                    if !self.world.const_values.contains_key(&def) {
+                        return unsupported("constant pattern", pat);
+                    }
+                    let ty = self.world.def_ty[def as usize];
+                    if ty.is_none() {
+                        return unsupported("constant pattern", pat);
+                    }
+                    if !self.unify(ty, expected) {
+                        return self.mismatch(pat, expected, ty);
+                    }
+                    self.set_res(pat, Res::Def(def));
+                    return Ok(());
+                }
+                if self.world.kind(def) == DefKind::Static {
                     return unsupported("constant pattern", pat);
                 }
                 let ty = self.ctor_self_ty(def)?;
@@ -1151,20 +1247,51 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        let self_kind = self.world.tys.kind(self_ty);
+        if self_kind.is_int() {
+            match name_text {
+                "MIN" => return Ok(ValueRes::PrimConst(self_kind, 0)),
+                "MAX" => return Ok(ValueRes::PrimConst(self_kind, 1)),
+                "BITS" => return Ok(ValueRes::PrimConst(self_kind, 2)),
+                "from_le_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 3)),
+                "from_be_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 4)),
+                "from_ne_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 5)),
+                _ => {}
+            }
+        } else if self_kind.is_float() {
+            match name_text {
+                "from_le_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 3)),
+                "from_be_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 4)),
+                "from_ne_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 5)),
+                _ => {}
+            }
+        }
+        if !self.world.ext.recs.is_empty() {
+            let candidates = self.world.ext_methods(self_ty, name_text, false);
+            let mut applicable = Vec::new();
+            for (def, impl_self) in candidates {
+                if applicable.iter().any(|(seen, _)| *seen == def) {
+                    continue;
+                }
+                let snapshot = self.snapshot();
+                let fits = self.method_args(def, impl_self, &None, self_ty)?.is_some();
+                self.rollback(snapshot);
+                if fits {
+                    applicable.push((def, impl_self));
+                }
+            }
+            if applicable.len() == 1 {
+                if seg_generic_args(&self.src, *last).is_some() {
+                    return unsupported("turbofish on an extern associated fn", path);
+                }
+                return Ok(ValueRes::Assoc(applicable[0].0, applicable[0].1, self_ty));
+            }
+        }
         if let Some((def, impl_self)) = self.assoc_fn_candidates(self_ty, name)? {
             if seg_generic_args(&self.src, *last).is_some() {
                 return unsupported("turbofish on a trait associated fn", path);
             }
             return Ok(ValueRes::Assoc(def, impl_self, self_ty));
-        }
-        if !self.world.ext.recs.is_empty() {
-            let candidates = self.world.ext_methods(self_ty, name_text, false);
-            if candidates.len() == 1 {
-                if seg_generic_args(&self.src, *last).is_some() {
-                    return unsupported("turbofish on an extern associated fn", path);
-                }
-                return Ok(ValueRes::Assoc(candidates[0].0, candidates[0].1, self_ty));
-            }
         }
         unsupported("associated item not found", path)
     }
@@ -1187,24 +1314,47 @@ impl<'a> Cx<'a> {
         Ok(self.world.tys.adt(parent, &args))
     }
 
-    fn explicit_args(&mut self, seg: u32, expected_count: u32) -> R<Vec<Ty>> {
-        let mut out = Vec::new();
+    fn explicit_args(&mut self, def: u32, seg: u32) -> R<Vec<Ty>> {
         if let Some(generic) = seg_generic_args(&self.src, seg) {
+            let mut given = Vec::new();
             for arg in self.src.children(generic) {
+                if self.src.kind(arg) == N::Lifetime {
+                    continue;
+                }
+                if self.src.kind(arg) == N::TyInfer {
+                    given.push(self.fresh(K::Var));
+                    continue;
+                }
                 if self.src.kind(arg).category() != Category::Ty {
                     return unsupported("non-type generic argument", arg);
                 }
-                out.push(self.lower_body_ty(arg)?);
+                given.push(self.lower_body_ty(arg)?);
             }
-            if out.len() as u32 != expected_count {
+            let names = self.items.params.get(&def).cloned().unwrap_or_default();
+            if names.len() as u32 == self.world.def_params[def as usize] {
+                let mut out = Vec::with_capacity(names.len());
+                let mut iter = given.into_iter();
+                for name in names {
+                    if self.world.syms.str(name).starts_with('\'') {
+                        out.push(Tys::REGION);
+                    } else if let Some(ty) = iter.next() {
+                        out.push(ty);
+                    } else {
+                        return unsupported("partial generic arguments", seg);
+                    }
+                }
+                if iter.next().is_some() {
+                    return unsupported("partial generic arguments", seg);
+                }
+                return Ok(out);
+            }
+            if given.len() as u32 != self.world.def_params[def as usize] {
                 return unsupported("partial generic arguments", seg);
             }
+            Ok(given)
         } else {
-            for _ in 0..expected_count {
-                out.push(self.fresh(K::Var));
-            }
+            self.fresh_args(def)
         }
-        Ok(out)
     }
 
     pub fn check_expr(&mut self, expr: u32, expect: Expect) -> R<Ty> {
@@ -1292,12 +1442,10 @@ impl<'a> Cx<'a> {
                 let ty = self.check_expr(children[0], Expect::Has(elem_ty))?;
                 self.coerce(children[0], ty, elem_ty)?;
                 let count = children[1];
-                if self.src.kind(count) != N::ExprLit {
+                let Some(len) = crate::collect::eval_const_usize(self.world, self.items, self.tycx.file, self.tycx.module, count, 0) else {
                     return unsupported("array repeat count that is not a literal", count);
-                }
-                let len = parse_int(self.src.text(self.src.lo(count))).ok_or(Error::Unsupported("repeat count", count))?;
+                };
                 self.set_ty(count, Tys::USIZE);
-                let len = u32::try_from(len).map_err(|_| Error::Unsupported("huge array", count))?;
                 Ok(self.world.tys.array(elem_ty, len))
             }
             N::ExprUnary => self.check_unary(expr, expect),
@@ -1512,13 +1660,42 @@ impl<'a> Cx<'a> {
                     let k = self.world.tys.kind(s);
                     match k {
                         K::Array | K::Slice => {
-                            let index = self.check_expr(children[1], Expect::Has(Tys::USIZE))?;
-                            if !self.unify(index, Tys::USIZE) {
+                            let index = self.check_expr(children[1], Expect::None)?;
+                            if self.kind_of(index) == K::IntVar {
+                                self.unify(index, Tys::USIZE);
+                            }
+                            let snap = self.snapshot();
+                            if self.unify(index, Tys::USIZE) {
+                                self.adj_mut(children[0]).derefs = derefs;
+                                self.set_res(expr, Res::Builtin);
+                                return Ok(self.world.tys.inner(s));
+                            }
+                            self.rollback(snap);
+                            let slice_ty = if k == K::Array {
+                                self.world.tys.slice(self.world.tys.inner(s))
+                            } else {
+                                s
+                            };
+                            let base_ty = self.zonk(slice_ty);
+                            let index_ty = self.zonk(index);
+                            if self.has_unresolved(base_ty) || self.has_unresolved(index_ty) || self.world.tys.has_param(base_ty) {
                                 return unsupported("builtin index by a range or a non-usize", expr);
                             }
+                            let Some(output) = self.world.index_output(base_ty, index_ty) else {
+                                return unsupported("builtin index by a range or a non-usize", expr);
+                            };
+                            let Some(method) = self
+                                .world
+                                .lang_def("index")
+                                .and_then(|trait_def| self.world.trait_method(trait_def, "index"))
+                            else {
+                                return unsupported("Index lang item", expr);
+                            };
                             self.adj_mut(children[0]).derefs = derefs;
-                            self.set_res(expr, Res::Builtin);
-                            return Ok(self.world.tys.inner(s));
+                            self.set_res(expr, Res::Def(method));
+                            let args = self.world.tys.tuple(&[base_ty, index_ty]);
+                            self.set_args(expr, args);
+                            return Ok(output);
                         }
                         K::Ref | K::RefMut => {
                             derefs += 1;
@@ -1582,6 +1759,7 @@ impl<'a> Cx<'a> {
                     self.coerce(bound, ty, elem)?;
                 }
                 let lang = match (lo.is_some(), hi.is_some(), inclusive) {
+                    (false, false, false) => "RangeFull",
                     (true, true, false) => "Range",
                     (true, false, false) => "RangeFrom",
                     (false, true, false) => "RangeTo",
@@ -1594,6 +1772,10 @@ impl<'a> Cx<'a> {
                 };
                 if !self.world.load_adt(def) {
                     return unsupported("range type from the records", expr);
+                }
+                if lang == "RangeFull" {
+                    self.set_res(expr, Res::Def(def));
+                    return Ok(self.world.tys.adt(def, &[]));
                 }
                 if inclusive && lo.is_some() {
                     let Some(new) = self.world.lang_def("range_inclusive_new") else {
@@ -1783,13 +1965,30 @@ impl<'a> Cx<'a> {
         match op {
             T::Star => {
                 let ty = self.check_expr(inner, Expect::None)?;
-                let s = self.shallow(ty);
+                let s = self.normalize(ty);
                 let k = self.world.tys.kind(s);
                 if k.is_ref() || k.is_ptr() {
                     self.set_res(expr, Res::Builtin);
                     Ok(self.world.tys.inner(s))
                 } else {
-                    unsupported("overloaded deref", expr)
+                    let zonked = self.zonk(s);
+                    if let Some((target, overloaded)) = self.world.deref_target(zonked) {
+                        if !overloaded {
+                            self.set_res(expr, Res::Builtin);
+                            Ok(target)
+                        } else if let Some(method) = self
+                            .world
+                            .lang_def("deref")
+                            .and_then(|trait_def| self.world.trait_method(trait_def, "deref"))
+                        {
+                            self.set_res(expr, Res::Def(method));
+                            Ok(target)
+                        } else {
+                            unsupported("overloaded deref", expr)
+                        }
+                    } else {
+                        unsupported("overloaded deref", expr)
+                    }
                 }
             }
             T::Minus => {
@@ -1913,8 +2112,7 @@ impl<'a> Cx<'a> {
                             }
                             self.fresh_args(def)?
                         } else {
-                            let count = self.world.def_params[def as usize];
-                            self.explicit_args(seg, count)?
+                            self.explicit_args(def, seg)?
                         };
                         let args_tuple = self.world.tys.tuple(&args);
                         self.set_args(expr, args_tuple);
@@ -1969,6 +2167,16 @@ impl<'a> Cx<'a> {
                     Ok(ty)
                 }
             }
+            ValueRes::PrimConst(kind, which) => {
+                self.set_res(expr, Res::PrimConst(kind, which));
+                Ok(if which == 2 { Tys::U32 } else { Tys::prim(kind) })
+            }
+            ValueRes::PrimBytes(kind, which) => {
+                self.set_res(expr, Res::PrimBytes(which));
+                let arr = self.world.tys.array(Tys::U8, kind.int_bytes());
+                let out = Tys::prim(kind);
+                Ok(self.world.tys.fn_ptr(&[arr, out], 2))
+            }
             ValueRes::TypeDef(_) => unsupported("type used as a value", expr),
             ValueRes::Assoc(def, impl_self, self_ty) if impl_self.is_none() => {
                 let sig = self.world.ext_def_ty(def);
@@ -2012,10 +2220,20 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
-    fn check_call(&mut self, expr: u32, _expect: Expect) -> R<Ty> {
+    fn check_call(&mut self, expr: u32, expect: Expect) -> R<Ty> {
         let children = self.src.children(expr);
         let callee = children[0];
         let args = &children[1..];
+        if self.src.kind(callee) == N::ExprPath {
+            let path = self.src.children(callee)[0];
+            let segs = segments(&self.src, path);
+            if segs.len() == 1 {
+                let name = seg_name(&self.src, segs[0]);
+                if name.starts_with("__nr_") {
+                    return self.check_mac_call(expr, name, args, expect);
+                }
+            }
+        }
         let callee_ty = self.check_expr(callee, Expect::None)?;
         let s = self.shallow(callee_ty);
         match self.world.tys.kind(s) {
@@ -2036,12 +2254,103 @@ impl<'a> Cx<'a> {
                 self.check_args(args, inputs, expr)?;
                 if self.world.tys.b(s) == 1 {
                     self.set_res(expr, Res::Builtin);
+                } else if self.world.tys.b(s) == 2 {
+                    self.set_res(expr, self.t.res(callee));
                 } else {
                     return unsupported("call through a fn pointer", expr);
                 }
                 Ok(*output)
             }
             _ => unsupported("call of a non-fn value (needs Fn traits)", expr),
+        }
+    }
+
+    fn check_mac_call(&mut self, expr: u32, name: &str, args: &[u32], expect: Expect) -> R<Ty> {
+        match name {
+            "__nr_panic" => {
+                if args.len() != 1 {
+                    return unsupported("panic macro args", expr);
+                }
+                let str_ref = self.world.tys.reference(Tys::STR, false);
+                let ty = self.check_expr(args[0], Expect::Has(str_ref))?;
+                self.coerce(args[0], ty, str_ref)?;
+                self.set_res(expr, Res::Mac(0));
+                Ok(Tys::NEVER)
+            }
+            "__nr_panic_fmt" | "__nr_format" | "__nr_print" | "__nr_eprint" => {
+                if args.is_empty() {
+                    return unsupported("format macro args", expr);
+                }
+                let str_ref = self.world.tys.reference(Tys::STR, false);
+                let ty = self.check_expr(args[0], Expect::Has(str_ref))?;
+                self.coerce(args[0], ty, str_ref)?;
+                for &arg in &args[1..] {
+                    let _ = self.check_expr(arg, Expect::None)?;
+                }
+                let tag = match name {
+                    "__nr_panic_fmt" => 1,
+                    "__nr_format" => 2,
+                    "__nr_print" => 3,
+                    _ => 4,
+                };
+                self.set_res(expr, Res::Mac(tag));
+                match tag {
+                    1 => Ok(Tys::NEVER),
+                    2 => {
+                        let Some(def) = self.world.prelude_def("String", true) else {
+                            return unsupported("String prelude type", expr);
+                        };
+                        Ok(self.world.tys.adt(def, &[]))
+                    }
+                    _ => Ok(Tys::UNIT),
+                }
+            }
+            "__nr_write" => {
+                if args.len() < 2 {
+                    return unsupported("write macro args", expr);
+                }
+                let _ = self.check_expr(args[0], Expect::None)?;
+                let str_ref = self.world.tys.reference(Tys::STR, false);
+                let ty = self.check_expr(args[1], Expect::Has(str_ref))?;
+                self.coerce(args[1], ty, str_ref)?;
+                for &arg in &args[2..] {
+                    let _ = self.check_expr(arg, Expect::None)?;
+                }
+                self.set_res(expr, Res::Mac(5));
+                let Some(result_def) = self.world.prelude_def("Result", true) else {
+                    return unsupported("Result prelude type", expr);
+                };
+                let Some(err_def) = self.world.path_def("core::fmt::Error") else {
+                    return unsupported("core::fmt::Error", expr);
+                };
+                let err_ty = self.world.tys.adt(err_def, &[]);
+                Ok(self.world.tys.adt(result_def, &[Tys::UNIT, err_ty]))
+            }
+            "__nr_vec_elem" => {
+                if args.len() != 2 {
+                    return unsupported("vec repeat args", expr);
+                }
+                let Some(vec_def) = self.world.prelude_def("Vec", true) else {
+                    return unsupported("Vec prelude type", expr);
+                };
+                let vec_args = self.fresh_args(vec_def)?;
+                let elem_var = vec_args[0];
+                let e = expect.ty();
+                if !e.is_none() {
+                    let s = self.shallow(e);
+                    if self.world.tys.kind(s) == K::Adt && self.world.tys.a(s) == vec_def {
+                        let _ = self.unify(elem_var, self.world.tys.arg(s, 0));
+                    }
+                }
+                let elem_ty = self.check_expr(args[0], Expect::Has(elem_var))?;
+                self.coerce(args[0], elem_ty, elem_var)?;
+                let count_ty = self.check_expr(args[1], Expect::Has(Tys::USIZE))?;
+                self.coerce(args[1], count_ty, Tys::USIZE)?;
+                self.set_res(expr, Res::Mac(6));
+                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                Ok(vec_ty)
+            }
+            _ => unsupported("unknown builtin macro", expr),
         }
     }
 
@@ -2203,8 +2512,21 @@ impl<'a> Cx<'a> {
         }
         let name_text = self.src.ident(name_token);
         let generic_args = children[1..].iter().copied().find(|child| self.src.kind(*child) == N::GenericArgs);
-        if generic_args.is_some() {
-            return unsupported("method turbofish", expr);
+        let mut turbo: Vec<Ty> = Vec::new();
+        if let Some(ga) = generic_args {
+            for arg in self.src.children(ga) {
+                if self.src.kind(arg) == N::Lifetime {
+                    continue;
+                }
+                if self.src.kind(arg) == N::TyInfer {
+                    turbo.push(self.fresh(K::Var));
+                    continue;
+                }
+                if self.src.kind(arg).category() != Category::Ty {
+                    return unsupported("method turbofish", expr);
+                }
+                turbo.push(self.lower_body_ty(arg)?);
+            }
         }
         let args: Vec<u32> = children[1..]
             .iter()
@@ -2222,7 +2544,48 @@ impl<'a> Cx<'a> {
             if k.is_infer() {
                 return unsupported("method call on an uninferred type", expr);
             }
+            if (k.is_int() || k.is_float()) && args.is_empty() && turbo.is_empty() {
+                let which = match name_text {
+                    "to_le_bytes" => Some(0u8),
+                    "to_be_bytes" => Some(1u8),
+                    "to_ne_bytes" => Some(2u8),
+                    _ => None,
+                };
+                if let Some(which) = which {
+                    self.adj_mut(receiver).derefs = derefs;
+                    self.set_res(expr, Res::PrimBytes(which));
+                    return Ok(self.world.tys.array(Tys::U8, k.int_bytes()));
+                }
+            }
             if let Some((method, generic, autoref)) = self.probe_step(s, name, expr)? {
+                if !turbo.is_empty() {
+                    let parent = self.world.def_parent[method as usize];
+                    let parent_params = if parent != NONE {
+                        self.world.def_params[parent as usize] as usize
+                    } else {
+                        0
+                    };
+                    let kinds = self.world.param_kinds(method);
+                    let mut own_types = Vec::new();
+                    for (idx, &param_ty) in generic.iter().enumerate().skip(parent_params) {
+                        let is_lt = kinds
+                            .as_ref()
+                            .and_then(|ks| ks.get(idx))
+                            .is_some_and(|k| *k == nanorust_export::schema::PARAM_LIFETIME)
+                            || self.world.tys.kind(param_ty) == K::Region;
+                        if !is_lt {
+                            own_types.push(param_ty);
+                        }
+                    }
+                    if own_types.len() != turbo.len() {
+                        return unsupported("method turbofish", expr);
+                    }
+                    for (param, explicit) in own_types.into_iter().zip(turbo.iter().copied()) {
+                        if !self.unify(param, explicit) {
+                            return self.mismatch(expr, param, explicit);
+                        }
+                    }
+                }
                 let sig = self.world.ext_def_ty(method);
                 let sig = self.world.tys.subst(sig, &generic);
                 let inputs = self.world.tys.args_of(sig).to_vec();
@@ -2358,6 +2721,20 @@ impl<'a> Cx<'a> {
             return Ok(false);
         }
         if kind.is_infer() {
+            if let Some(hash) = self.world.def_hash.get(&trait_def).copied()
+                && ["from", "try_from"].iter().any(|name| {
+                    self.world
+                        .path_def(if *name == "from" {
+                            "core::convert::From"
+                        } else {
+                            "core::convert::TryFrom"
+                        })
+                        .and_then(|d| self.world.def_hash.get(&d).copied())
+                        == Some(hash)
+                })
+            {
+                return Ok(true);
+            }
             return Ok(false);
         }
         if !self.is_ext(trait_def) {
@@ -2402,7 +2779,8 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
-            if fits && blanket {
+            let ref_blanket = self.world.tys.kind(impl_self).is_ref() && self.world.tys.kind(self.world.tys.inner(impl_self)) == K::Param;
+            if fits && (blanket || ref_blanket) {
                 let Some(preds) = self.world.impl_trait_preds(rec_id, row) else {
                     self.rollback(snapshot);
                     continue;
@@ -2557,7 +2935,7 @@ impl<'a> Cx<'a> {
         let mut current = base_ty;
         let mut derefs = 0u8;
         loop {
-            let s = self.shallow(current);
+            let s = self.normalize(current);
             let k = self.world.tys.kind(s);
             match k {
                 K::Tuple => {
@@ -2818,6 +3196,8 @@ pub enum ValueRes {
     TypeDef(u32),
     SelfCtor(Ty),
     Assoc(u32, Ty, Ty),
+    PrimConst(K, u8),
+    PrimBytes(K, u8),
 }
 
 pub type MethodCand = (u32, Ty, Option<Vec<Ty>>);

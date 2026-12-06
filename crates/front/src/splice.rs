@@ -36,9 +36,20 @@ impl Sources for DiskSources {
     }
 }
 
-fn read_source(sources: &mut dyn Sources, path: &str, edition: nanorust_syntax::Edition) -> Option<SourceFile> {
+fn read_source(
+    sources: &mut dyn Sources,
+    path: &str,
+    edition: nanorust_syntax::Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> Option<SourceFile> {
     let text = String::from_utf8(sources.read(path)?).ok()?;
-    crate::program::parse_edition(path, text, edition).ok()
+    let (source, file) = crate::macros::expand(&text, path, edition, overflow_checks, cfg);
+    Some(SourceFile {
+        path: path.to_string(),
+        source,
+        file,
+    })
 }
 
 pub struct Target {
@@ -59,8 +70,11 @@ pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, 
         files.entry(prefix).or_insert(&file.path);
     }
     let edition = table.edition;
-    let root = read_source(sources, &table.root, edition).ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
-    let mut load = |_: &str, _: &str, prefix: &str| read_source(sources, files.get(prefix)?, edition);
+    let overflow = target.overflow_checks;
+    let cfg = target.cfg.clone();
+    let root = read_source(sources, &table.root, edition, overflow, cfg.as_deref())
+        .ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
+    let mut load = |_: &str, _: &str, prefix: &str| read_source(sources, files.get(prefix)?, edition, overflow, cfg.as_deref());
     splice_crate(root, &mut load, target, only)
 }
 

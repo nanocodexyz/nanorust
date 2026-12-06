@@ -191,6 +191,15 @@ pub struct Field {
     pub def: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstVal {
+    Int(u128),
+    Bool(bool),
+    Char(u32),
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
 #[derive(Default)]
 pub struct World {
     pub tys: Tys,
@@ -228,6 +237,7 @@ pub struct World {
     pub panic_symbols: HashMap<String, (String, Signature)>,
     pub ext: crate::deps::Ext,
     pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
+    pub const_values: HashMap<u32, ConstVal>,
 }
 
 impl World {
@@ -275,6 +285,27 @@ impl World {
         }
         parts.reverse();
         parts.join("::")
+    }
+
+    pub fn has_drop_impl(&self, def: u32) -> bool {
+        if let (Some(&drop_trait), Some(&hash)) = (self.ext.lang.get("drop"), self.def_hash.get(&def)) {
+            if self.has_trait_impl(drop_trait, hash) {
+                return true;
+            }
+            if let Some(&trait_def) = self.ext.def_of_hash.get(&drop_trait)
+                && let Some(impls) = self.trait_impls.get(&trait_def)
+            {
+                for imp in impls {
+                    if let Some(&self_ty) = self.impl_self.get(imp)
+                        && self.tys.kind(self_ty) == K::Adt
+                        && self.tys.a(self_ty) == def
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {

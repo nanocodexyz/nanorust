@@ -5,6 +5,7 @@ pub mod dump;
 pub mod import;
 pub mod layout;
 pub mod lower;
+pub mod macros;
 pub mod program;
 pub mod splice;
 pub mod syn;

@@ -1,0 +1,586 @@
+use nanorust_syntax::builtin::{ArgRef, Count, Piece, parse_template, string_literal, unescape};
+use nanorust_syntax::{Edition, File, N, T};
+
+pub fn expand(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> (String, File) {
+    let mut current = source.to_string();
+    let mut file = File::default();
+    if file.parse(&current, edition).is_some() {
+        return (current, file);
+    }
+    for _pass in 0..4 {
+        let edits = collect_edits(&current, &file, path, overflow_checks, cfg);
+        if edits.is_empty() {
+            break;
+        }
+        let next = apply_edits(&current, edits);
+        let mut next_file = File::default();
+        if next_file.parse(&next, edition).is_some() {
+            break;
+        }
+        current = next;
+        file = next_file;
+    }
+    (current, file)
+}
+
+fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+    let mut filtered: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
+    let mut last_end = 0usize;
+    for (start, end, text) in edits {
+        if start < last_end {
+            continue;
+        }
+        last_end = end;
+        filtered.push((start, end, text));
+    }
+    let mut out = String::with_capacity(source.len() + 256);
+    let mut cursor = 0usize;
+    for (start, end, text) in filtered {
+        out.push_str(&source[cursor..start]);
+        let orig_newlines = source[start..end].bytes().filter(|&b| b == b'\n').count();
+        let repl_newlines = text.bytes().filter(|&b| b == b'\n').count();
+        if repl_newlines <= orig_newlines {
+            out.push_str(&text);
+            for _ in 0..(orig_newlines - repl_newlines) {
+                out.push('\n');
+            }
+        } else {
+            let mut kept = 0usize;
+            for ch in text.chars() {
+                if ch == '\n' {
+                    if kept < orig_newlines {
+                        out.push('\n');
+                        kept += 1;
+                    } else {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        cursor = end;
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+fn collect_edits(
+    source: &str,
+    file: &File,
+    path: &str,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> Vec<(usize, usize, String)> {
+    let mut edits = Vec::new();
+    let count = file.ast.kind.len();
+    for node in 0..count {
+        let kind = file.ast.kind[node];
+        if kind != N::ExprMac && kind != N::StmtMac {
+            continue;
+        }
+        let lo = file.ast.lo[node] as usize;
+        let hi = file.ast.hi[node] as usize;
+        if lo >= hi || hi > file.tokens.kind.len() {
+            continue;
+        }
+        let bang = (lo..hi).find(|&tok| file.tokens.kind[tok] == T::Bang);
+        let Some(bang) = bang else { continue };
+        if bang + 1 >= hi || !file.tokens.kind[bang + 1].is_open() {
+            continue;
+        }
+        let name = macro_name(source, file, lo, bang);
+        let open = bang + 1;
+        let Some(close) = matching_close(&file.tokens.kind, open, hi) else {
+            continue;
+        };
+        let is_stmt = kind == N::StmtMac;
+        let inner_start = file.tokens.end[open] as usize;
+        let inner_end = file.tokens.start[close] as usize;
+        if inner_start > inner_end || inner_end > source.len() {
+            continue;
+        }
+        let span_start = file.tokens.start[lo] as usize;
+        let span_end = file.tokens.end[hi - 1] as usize;
+        let replacement = expand_one(
+            name.as_str(),
+            source,
+            file,
+            open + 1,
+            close,
+            inner_start,
+            inner_end,
+            span_start,
+            is_stmt,
+            path,
+            overflow_checks,
+            cfg,
+        );
+        if let Some(mut repl) = replacement {
+            if is_stmt && !repl.ends_with(';') && !repl.ends_with('}') {
+                repl.push(';');
+            }
+            edits.push((span_start, span_end, repl));
+        }
+    }
+    edits
+}
+
+fn macro_name(source: &str, file: &File, lo: usize, bang: usize) -> String {
+    let mut last = String::new();
+    for tok in lo..bang {
+        if file.tokens.kind[tok].is_ident_like() {
+            let s = file.tokens.start[tok] as usize;
+            let e = file.tokens.end[tok] as usize;
+            last = source[s..e].to_string();
+        }
+    }
+    last
+}
+
+fn matching_close(kinds: &[T], open: usize, limit: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, &k) in kinds.iter().enumerate().take(limit).skip(open) {
+        if k.is_open() {
+            depth += 1;
+        } else if k.is_close() {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level(kinds: &[T], start: usize, end: usize, sep: T) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    let mut at = start;
+    let mut depth = 0usize;
+    while at < end {
+        let k = kinds[at];
+        if k.is_open() {
+            depth += 1;
+        } else if k.is_close() {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && k == sep {
+            out.push((cur, at));
+            cur = at + 1;
+        }
+        at += 1;
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+    out
+}
+
+fn slice_text<'a>(source: &'a str, file: &File, start: usize, end: usize) -> &'a str {
+    if start >= end {
+        return "";
+    }
+    let s = file.tokens.start[start] as usize;
+    let e = file.tokens.end[end - 1] as usize;
+    source[s..e].trim()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_one(
+    name: &str,
+    source: &str,
+    file: &File,
+    tok_start: usize,
+    tok_end: usize,
+    inner_start: usize,
+    inner_end: usize,
+    span_start: usize,
+    _is_stmt: bool,
+    path: &str,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let inner = source[inner_start..inner_end].trim();
+    match name {
+        "matches" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            if parts.len() < 2 {
+                return None;
+            }
+            let expr = slice_text(source, file, parts[0].0, parts[0].1);
+            let pat_start = file.tokens.start[parts[1].0] as usize;
+            let pat_end = file.tokens.end[parts.last()?.1 - 1] as usize;
+            let pat = source[pat_start..pat_end].trim().trim_end_matches(',');
+            if expr.is_empty() || pat.is_empty() {
+                return None;
+            }
+            Some(format!("(match ({expr}) {{ {pat} => true, _ => false }})"))
+        }
+        "vec" => {
+            if tok_start == tok_end {
+                return Some("Vec::new()".to_string());
+            }
+            let semi = split_top_level(kinds, tok_start, tok_end, T::Semi);
+            if semi.len() == 2 {
+                let elem = slice_text(source, file, semi[0].0, semi[0].1);
+                let count = slice_text(source, file, semi[1].0, semi[1].1);
+                if elem.is_empty() || count.is_empty() {
+                    return None;
+                }
+                return Some(format!("__nr_vec_elem(({elem}), ({count}))"));
+            }
+            let elems = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let items: Vec<&str> = elems
+                .iter()
+                .map(|&(a, b)| slice_text(source, file, a, b))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if items.is_empty() {
+                return Some("Vec::new()".to_string());
+            }
+            let mut out = format!("{{ let mut __nr_v = Vec::with_capacity({}usize);", items.len());
+            for item in items {
+                out.push_str(&format!(" __nr_v.push({item});"));
+            }
+            out.push_str(" __nr_v }");
+            Some(out)
+        }
+        "assert" | "debug_assert" => {
+            if name == "debug_assert" && !overflow_checks {
+                return Some("{}".to_string());
+            }
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            if parts.is_empty() {
+                return None;
+            }
+            let cond = slice_text(source, file, parts[0].0, parts[0].1);
+            if cond.is_empty() {
+                return None;
+            }
+            if parts.len() == 1 || parts[1..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
+                let msg = string_literal(&format!("assertion failed: {cond}"));
+                return Some(format!("{{ if !({cond}) {{ __nr_panic({msg}) }} }}"));
+            }
+            let panic_call = expand_fmt_call("__nr_panic_fmt", source, file, &parts[1..], false)?;
+            Some(format!("{{ if !({cond}) {{ {panic_call} }} }}"))
+        }
+        "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => {
+            if name.starts_with("debug_") && !overflow_checks {
+                return Some("{}".to_string());
+            }
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            if parts.len() < 2 {
+                return None;
+            }
+            let lhs = slice_text(source, file, parts[0].0, parts[0].1);
+            let rhs = slice_text(source, file, parts[1].0, parts[1].1);
+            if lhs.is_empty() || rhs.is_empty() {
+                return None;
+            }
+            let op = if name.ends_with("_eq") { "==" } else { "!=" };
+            let fail = if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
+                let msg = string_literal(&format!("assertion failed: {lhs} {op} {rhs}"));
+                format!("__nr_panic({msg})")
+            } else {
+                expand_fmt_call("__nr_panic_fmt", source, file, &parts[2..], false)?
+            };
+            Some(format!(
+                "{{ match (&({lhs}), &({rhs})) {{ (__nr_l, __nr_r) => {{ if !(*__nr_l {op} *__nr_r) {{ {fail} }} }} }} }}"
+            ))
+        }
+        "panic" | "unreachable" | "todo" | "unimplemented" => {
+            let default_msg = match name {
+                "unreachable" => "internal error: entered unreachable code",
+                "todo" => "not yet implemented",
+                "unimplemented" => "not implemented",
+                _ => "explicit panic",
+            };
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return Some(format!("__nr_panic({})", string_literal(default_msg)));
+            }
+            if non_empty.len() == 1 && non_empty[0].1 == non_empty[0].0 + 1 && matches!(kinds[non_empty[0].0], T::Str | T::RawStr) {
+                let lit = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+                if let Some(un) = unescape(lit)
+                    && !un.contains('{')
+                    && !un.contains('}')
+                {
+                    let msg = if name == "unreachable" {
+                        format!("internal error: entered unreachable code: {un}")
+                    } else if name == "todo" || name == "unimplemented" {
+                        format!("not yet implemented: {un}")
+                    } else {
+                        un
+                    };
+                    return Some(format!("__nr_panic({})", string_literal(&msg)));
+                }
+            }
+            expand_fmt_call("__nr_panic_fmt", source, file, &non_empty, false)
+        }
+        "format" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            expand_fmt_call("__nr_format", source, file, &non_empty, false)
+        }
+        "print" | "println" | "eprint" | "eprintln" => {
+            let newline = name.ends_with("ln");
+            let helper = if name.starts_with('e') { "__nr_eprint" } else { "__nr_print" };
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                let tpl = if newline { "\"\\n\"" } else { "\"\"" };
+                return Some(format!("{helper}({tpl})"));
+            }
+            expand_fmt_call(helper, source, file, &non_empty, newline)
+        }
+        "write" | "writeln" => {
+            let newline = name == "writeln";
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            if non_empty.is_empty() {
+                return None;
+            }
+            let writer = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+            if non_empty.len() == 1 {
+                if newline {
+                    return Some(format!("__nr_write(({writer}), \"\\n\")"));
+                }
+                return None;
+            }
+            let rest = expand_fmt_args(source, file, &non_empty[1..], newline)?;
+            if rest.1.is_empty() {
+                Some(format!("__nr_write(({writer}), {})", string_literal(&rest.0)))
+            } else {
+                Some(format!(
+                    "__nr_write(({writer}), {}, {})",
+                    string_literal(&rest.0),
+                    rest.1.join(", ")
+                ))
+            }
+        }
+        "stringify" => Some(string_literal(inner)),
+        "line" => {
+            let line = source[..span_start].bytes().filter(|&b| b == b'\n').count() + 1;
+            Some(format!("{line}u32"))
+        }
+        "column" => {
+            let col = match source[..span_start].rfind('\n') {
+                Some(pos) => source[pos + 1..span_start].chars().count() + 1,
+                None => source[..span_start].chars().count() + 1,
+            };
+            Some(format!("{col}u32"))
+        }
+        "file" => Some(string_literal(path)),
+        "cfg" => {
+            let cfg = cfg?;
+            let val = eval_cfg_tokens(source, file, tok_start, tok_end, cfg)?;
+            Some(if val { "true".to_string() } else { "false".to_string() })
+        }
+        "concat" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let mut joined = String::new();
+            for (a, b) in parts {
+                if a >= b {
+                    continue;
+                }
+                if b == a + 1 && matches!(kinds[a], T::Str | T::RawStr) {
+                    joined.push_str(&unescape(slice_text(source, file, a, b))?);
+                } else {
+                    return None;
+                }
+            }
+            Some(string_literal(&joined))
+        }
+        _ => None,
+    }
+}
+
+fn expand_fmt_call(helper: &str, source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<String> {
+    let (tpl, args) = expand_fmt_args(source, file, parts, newline)?;
+    if args.is_empty() {
+        Some(format!("{helper}({})", string_literal(&tpl)))
+    } else {
+        Some(format!("{helper}({}, {})", string_literal(&tpl), args.join(", ")))
+    }
+}
+
+fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<(String, Vec<String>)> {
+    let &(t0, t1) = parts.first()?;
+    if t1 != t0 + 1 || !matches!(file.tokens.kind[t0], T::Str | T::RawStr) {
+        return None;
+    }
+    let template = unescape(slice_text(source, file, t0, t1))?;
+    let pieces = parse_template(&template)?;
+    let mut positional: Vec<String> = Vec::new();
+    let mut named: Vec<(String, String)> = Vec::new();
+    for &(a, b) in &parts[1..] {
+        if a >= b {
+            continue;
+        }
+        if b > a + 1
+            && file.tokens.kind[a].is_ident_like()
+            && file.tokens.kind[a + 1] == T::Eq
+            && !(b > a + 2 && file.tokens.kind[a + 2] == T::Eq)
+        {
+            let key = slice_text(source, file, a, a + 1).to_string();
+            let val = slice_text(source, file, a + 2, b).to_string();
+            named.push((key, val));
+        } else {
+            if !named.is_empty() {
+                return None;
+            }
+            positional.push(slice_text(source, file, a, b).to_string());
+        }
+    }
+    let mut normalized = String::new();
+    let mut out_args: Vec<String> = Vec::new();
+    let mut next_pos = 0usize;
+    let mut used = vec![false; positional.len() + named.len()];
+    for piece in pieces {
+        match piece {
+            Piece::Literal(text) => {
+                for ch in text.chars() {
+                    if ch == '{' {
+                        normalized.push_str("{{");
+                    } else if ch == '}' {
+                        normalized.push_str("}}");
+                    } else {
+                        normalized.push(ch);
+                    }
+                }
+            }
+            Piece::Argument(arg_ref, spec) => {
+                if spec.fill.is_some()
+                    || spec.align.is_some()
+                    || spec.sign.is_some()
+                    || spec.alternate
+                    || spec.zero
+                    || spec.width != Count::Implied
+                    || spec.precision != Count::Implied
+                {
+                    return None;
+                }
+                if !matches!(spec.ty.as_str(), "" | "?" | "x" | "X" | "b" | "o" | "p") {
+                    return None;
+                }
+                let expr_str = match arg_ref {
+                    ArgRef::Next => {
+                        if next_pos >= positional.len() {
+                            return None;
+                        }
+                        if used[next_pos] {
+                            return None;
+                        }
+                        used[next_pos] = true;
+                        let s = positional[next_pos].clone();
+                        next_pos += 1;
+                        s
+                    }
+                    ArgRef::Index(idx) => {
+                        if idx >= positional.len() {
+                            return None;
+                        }
+                        if used[idx] {
+                            let s = &positional[idx];
+                            if !is_simple_ident(s) {
+                                return None;
+                            }
+                            s.clone()
+                        } else {
+                            used[idx] = true;
+                            positional[idx].clone()
+                        }
+                    }
+                    ArgRef::Name(name) => {
+                        if let Some(pos) = named.iter().position(|(k, _)| k == &name) {
+                            let uidx = positional.len() + pos;
+                            if used[uidx] {
+                                let s = &named[pos].1;
+                                if !is_simple_ident(s) {
+                                    return None;
+                                }
+                                s.clone()
+                            } else {
+                                used[uidx] = true;
+                                named[pos].1.clone()
+                            }
+                        } else {
+                            name
+                        }
+                    }
+                };
+                if spec.ty.is_empty() {
+                    normalized.push_str("{}");
+                } else {
+                    normalized.push_str(&format!("{{:{}}}", spec.ty));
+                }
+                out_args.push(format!("&({expr_str})"));
+            }
+        }
+    }
+    if used.iter().any(|&u| !u) {
+        return None;
+    }
+    if newline {
+        normalized.push('\n');
+    }
+    Some((normalized, out_args))
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn eval_cfg_tokens(source: &str, file: &File, start: usize, end: usize, cfg: &[(String, Option<String>)]) -> Option<bool> {
+    if start >= end {
+        return None;
+    }
+    let name = slice_text(source, file, start, start + 1);
+    if start + 1 == end {
+        return Some(cfg.iter().any(|(k, v)| k == name && v.is_none()));
+    }
+    if start + 3 == end && file.tokens.kind[start + 1] == T::Eq && matches!(file.tokens.kind[start + 2], T::Str | T::RawStr) {
+        let val = unescape(slice_text(source, file, start + 2, start + 3))?;
+        return Some(cfg.iter().any(|(k, v)| k == name && v.as_deref() == Some(val.as_str())));
+    }
+    if matches!(name, "all" | "any" | "not") && file.tokens.kind[start + 1] == T::OpenParen {
+        let close = matching_close(&file.tokens.kind, start + 1, end)?;
+        let parts = split_top_level(&file.tokens.kind, start + 2, close, T::Comma);
+        let mut vals = Vec::new();
+        for (a, b) in parts {
+            if a < b {
+                vals.push(eval_cfg_tokens(source, file, a, b, cfg)?);
+            }
+        }
+        return match name {
+            "all" => Some(vals.into_iter().all(|v| v)),
+            "any" => Some(vals.into_iter().any(|v| v)),
+            "not" => Some(!*vals.first()?),
+            _ => None,
+        };
+    }
+    None
+}
