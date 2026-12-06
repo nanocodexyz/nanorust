@@ -219,9 +219,23 @@ impl Edit {
 }
 
 pub fn remove(dir: &Path) -> Fallible<()> {
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("remove {}: {error}", dir.display())),
+    let version = dir.join("version");
+    if version.is_file() {
+        let _ = std::fs::remove_file(&version);
+    }
+    let started = std::time::Instant::now();
+    let mut delay = std::time::Duration::from_millis(10);
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && started.elapsed() < std::time::Duration::from_secs(10) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(format!("remove {}: {error}", dir.display())),
+        }
     }
 }

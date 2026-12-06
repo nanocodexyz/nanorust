@@ -6,14 +6,37 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const HASH_CHUNK_BYTES: usize = 1024 * 1024;
+pub const HASH_STACK_BYTES: usize = 64 * 1024;
+pub const PARALLEL_COPY_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub const PARALLEL_COPY_SLICE_BYTES: usize = 4 * 1024 * 1024;
+pub const PARALLEL_COPY_THREADS_MAX: usize = 16;
 pub const STAT_SETTLED: Duration = Duration::from_secs(2);
 pub const MANIFESTS_PER_KEY_MAX: usize = 64;
 pub const WS_ALIAS_HEX: usize = 32;
 pub const WS_SENTINEL_TAG: &str = "________________________________";
+
+#[cfg(target_os = "linux")]
+const PROT_READ: i32 = 1;
+#[cfg(target_os = "linux")]
+const PROT_WRITE: i32 = 2;
+#[cfg(target_os = "linux")]
+const MAP_SHARED: i32 = 1;
+#[cfg(target_os = "linux")]
+const MAP_PRIVATE: i32 = 2;
+#[cfg(target_os = "linux")]
+const FICLONE: u64 = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+}
 
 pub fn bmh_table(needle: &[u8]) -> [usize; 256] {
     let len = needle.len();
@@ -28,14 +51,13 @@ pub fn bmh_table(needle: &[u8]) -> [usize; 256] {
     table
 }
 
-pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+fn contains_bytes_with(haystack: &[u8], needle: &[u8], table: &[usize; 256]) -> bool {
     if needle.is_empty() || haystack.len() < needle.len() {
         return false;
     }
     let len = needle.len();
     let last = len - 1;
     let last_byte = needle[last];
-    let table = bmh_table(needle);
     let mut pos = 0usize;
     let limit = haystack.len() - len;
     while pos <= limit {
@@ -48,7 +70,22 @@ pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-pub fn replace_fixed_offsets(haystack: &mut [u8], from: &[u8], to: &[u8], base: u64, offsets: &mut Vec<u64>) -> usize {
+pub fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let table = bmh_table(needle);
+    contains_bytes_with(haystack, needle, &table)
+}
+
+fn replace_fixed_offsets_with(
+    haystack: &mut [u8],
+    from: &[u8],
+    to: &[u8],
+    table: &[usize; 256],
+    base: u64,
+    offsets: &mut Vec<u64>,
+) -> usize {
     assert_eq!(from.len(), to.len());
     if from.is_empty() || haystack.len() < from.len() {
         return 0;
@@ -56,7 +93,6 @@ pub fn replace_fixed_offsets(haystack: &mut [u8], from: &[u8], to: &[u8], base: 
     let len = from.len();
     let last = len - 1;
     let last_byte = from[last];
-    let table = bmh_table(from);
     let mut pos = 0usize;
     let limit = haystack.len() - len;
     let mut count = 0usize;
@@ -151,7 +187,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreErr
 
 pub fn hash_reader(mut reader: impl Read) -> io::Result<(Digest, u64)> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+    let mut buffer = [0u8; HASH_STACK_BYTES];
     let mut total = 0u64;
     loop {
         let read = reader.read(&mut buffer)?;
@@ -168,8 +204,390 @@ pub fn mtime_nanos(metadata: &fs::Metadata) -> i128 {
     i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())
 }
 
+fn patch_file_offsets(file: &mut fs::File, offsets: &[u64], expected: &[u8], replacement: &[u8]) -> io::Result<()> {
+    assert_eq!(expected.len(), replacement.len());
+    let mut probe = vec![0u8; expected.len()];
+    for &offset in offsets {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut probe)?;
+        if probe.as_slice() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("relocation offset {offset} does not hold sentinel"),
+            ));
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(replacement)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_copy_and_patch_linux(
+    source: &Path,
+    destination: &Path,
+    expected_bytes: Option<u64>,
+    patch: Option<(&[u64], &[u8], &[u8])>,
+    abort: Option<&AtomicBool>,
+) -> Option<io::Result<u64>> {
+    use std::os::unix::io::AsRawFd;
+    let src_file = match fs::File::open(source) {
+        Ok(file) => file,
+        Err(error) => return Some(Err(error)),
+    };
+    let size = match src_file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => return Some(Err(error)),
+    };
+    if let Some(expected) = expected_bytes
+        && size != expected
+    {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("blob has {size} bytes, record says {expected}"),
+        )));
+    }
+    if size == 0 {
+        return None;
+    }
+    let mut dst_file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)
+    {
+        Ok(file) => file,
+        Err(error) => return Some(Err(error)),
+    };
+    let cloned = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0;
+    if cloned {
+        if let Some((offsets, expected, replacement)) = patch
+            && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
+        {
+            return Some(Err(error));
+        }
+        return Some(Ok(size));
+    }
+    if size < PARALLEL_COPY_MIN_BYTES {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return None;
+    }
+    let Ok(len) = usize::try_from(size) else {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return None;
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, PARALLEL_COPY_THREADS_MAX);
+    if threads <= 1 {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return None;
+    }
+    if let Err(error) = dst_file.set_len(size) {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return Some(Err(error));
+    }
+    let map_failed = !0usize as *mut std::ffi::c_void;
+    let dst_ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            len,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED,
+            dst_file.as_raw_fd(),
+            0,
+        )
+    };
+    if dst_ptr == map_failed {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return None;
+    }
+    let src_fd = src_file.as_raw_fd();
+    let dst_addr = dst_ptr as usize;
+    let chunk = len.div_ceil(threads).next_multiple_of(4096);
+    let stopped = AtomicBool::new(false);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for part in 0..threads {
+            let start = part * chunk;
+            if start >= len {
+                break;
+            }
+            let end = (start + chunk).min(len);
+            let (stopped, failed) = (&stopped, &failed);
+            scope.spawn(move || {
+                let mut pos = start;
+                while pos < end {
+                    if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        stopped.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let step = (end - pos).min(PARALLEL_COPY_SLICE_BYTES);
+                    let mut filled = 0usize;
+                    while filled < step {
+                        let ptr = (dst_addr + pos + filled) as *mut std::ffi::c_void;
+                        let count = step - filled;
+                        let off = (pos + filled) as i64;
+                        let read = unsafe { pread(src_fd, ptr, count, off) };
+                        if read > 0 {
+                            filled += read as usize;
+                        } else if read < 0 {
+                            let error = io::Error::last_os_error();
+                            if error.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        } else {
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    pos += step;
+                }
+            });
+        }
+    });
+    let mut outcome: io::Result<u64> = if stopped.load(Ordering::Relaxed) {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    } else if failed.load(Ordering::Relaxed) {
+        Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+    } else if let Some((offsets, expected, replacement)) = patch {
+        assert_eq!(expected.len(), replacement.len());
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.cast::<u8>(), len) };
+        let mut patch_res = Ok(size);
+        for &offset in offsets {
+            let Ok(start) = usize::try_from(offset) else {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relocation offset {offset} out of range"),
+                ));
+                break;
+            };
+            let Some(end) = start.checked_add(expected.len()) else {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relocation offset {offset} overflows"),
+                ));
+                break;
+            };
+            if end > len || &dst_slice[start..end] != expected {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relocation offset {offset} does not hold sentinel"),
+                ));
+                break;
+            }
+            dst_slice[start..end].copy_from_slice(replacement);
+        }
+        patch_res
+    } else {
+        Ok(size)
+    };
+    unsafe {
+        if munmap(dst_ptr, len) != 0 && outcome.is_ok() {
+            outcome = Err(io::Error::last_os_error());
+        }
+    }
+    Some(outcome)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_copy_and_patch_linux(
+    _source: &Path,
+    _destination: &Path,
+    _expected_bytes: Option<u64>,
+    _patch: Option<(&[u64], &[u8], &[u8])>,
+    _abort: Option<&AtomicBool>,
+) -> Option<io::Result<u64>> {
+    None
+}
+
+pub fn copy_file_fast(source: &Path, destination: &Path) -> io::Result<u64> {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None) {
+        return result;
+    }
+    fs::copy(source, destination)
+}
+
+fn copy_and_patch_file(
+    source: &Path,
+    destination: &Path,
+    expected_bytes: Option<u64>,
+    patch: Option<(&[u64], &[u8], &[u8])>,
+    abort: Option<&AtomicBool>,
+) -> io::Result<u64> {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, expected_bytes, patch, abort) {
+        return result;
+    }
+    if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    let copied = fs::copy(source, destination)?;
+    if let Some(expected) = expected_bytes
+        && copied != expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("blob has {copied} bytes, record says {expected}"),
+        ));
+    }
+    if let Some((offsets, expected, replacement)) = patch {
+        fs::set_permissions(destination, fs::Permissions::from_mode(0o644))?;
+        let mut file = fs::OpenOptions::new().read(true).write(true).open(destination)?;
+        patch_file_offsets(&mut file, offsets, expected, replacement)?;
+    }
+    Ok(copied)
+}
+
+type WorktreeScan = (Digest, u64, Vec<u64>);
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn scan_worktree_mmap(
+    file: &fs::File,
+    file_size: u64,
+    path: &Path,
+    ws_needle: &[u8],
+    ws_table: Option<&[usize; 256]>,
+    target_needle: &[u8],
+    target_table: Option<&[usize; 256]>,
+    alias_bytes: Option<&[u8]>,
+    alias_table: Option<&[usize; 256]>,
+    sentinel_bytes: &[u8],
+) -> Option<Result<WorktreeScan, String>> {
+    use std::os::unix::io::AsRawFd;
+    if file_size < PARALLEL_COPY_MIN_BYTES {
+        return None;
+    }
+    let len = usize::try_from(file_size).ok()?;
+    let map_failed = !0usize as *mut std::ffi::c_void;
+    let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+    if ptr == map_failed {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, PARALLEL_COPY_THREADS_MAX);
+    let overlap = ws_needle.len().max(target_needle.len()).max(alias_bytes.map_or(0, <[u8]>::len));
+    let chunk = len.div_ceil(threads);
+    let found_bad = AtomicBool::new(false);
+    let mut offsets: Vec<u64> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for part in 0..threads {
+            let start = part * chunk;
+            if start >= len {
+                break;
+            }
+            let end = (start + chunk).min(len);
+            let scan_end = (end + overlap.saturating_sub(1)).min(len);
+            let found_bad = &found_bad;
+            handles.push(scope.spawn(move || {
+                let mut local: Vec<u64> = Vec::new();
+                if found_bad.load(Ordering::Relaxed) {
+                    return local;
+                }
+                let window = &slice[start..scan_end];
+                if let (Some(from), Some(table)) = (alias_bytes, alias_table) {
+                    let needle_len = from.len();
+                    let last = needle_len - 1;
+                    let last_byte = from[last];
+                    let limit = window.len().saturating_sub(needle_len);
+                    let mut pos = 0usize;
+                    while pos <= limit && start + pos < end {
+                        let byte = window[pos + last];
+                        if byte == last_byte && &window[pos..pos + needle_len] == from {
+                            local.push((start + pos) as u64);
+                            pos += needle_len;
+                        } else {
+                            pos += table[usize::from(byte)];
+                        }
+                    }
+                }
+                if found_bad.load(Ordering::Relaxed) {
+                    return local;
+                }
+                let bad_ws = ws_table.is_some_and(|table| contains_bytes_with(window, ws_needle, table));
+                let bad_target = !bad_ws && target_table.is_some_and(|table| contains_bytes_with(window, target_needle, table));
+                if bad_ws || bad_target {
+                    found_bad.store(true, Ordering::Relaxed);
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::new();
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    if found_bad.load(Ordering::Relaxed) {
+        unsafe {
+            let _ = munmap(ptr, len);
+        }
+        return Some(Err(format!("{} holds the workspace or target path", path.display())));
+    }
+    offsets.sort_unstable();
+    let mut non_overlapping: Vec<u64> = Vec::with_capacity(offsets.len());
+    let alias_len = alias_bytes.map_or(0, <[u8]>::len);
+    let mut min_next = 0u64;
+    for off in offsets {
+        if off >= min_next {
+            non_overlapping.push(off);
+            min_next = off + alias_len as u64;
+        }
+    }
+    let mut hasher = Sha256::new();
+    let mut cursor = 0usize;
+    for &off in &non_overlapping {
+        let at = off as usize;
+        hasher.update(&slice[cursor..at]);
+        hasher.update(sentinel_bytes);
+        cursor = at + alias_len;
+    }
+    if cursor < len {
+        hasher.update(&slice[cursor..]);
+    }
+    let digest = hasher.finish();
+    unsafe {
+        let _ = munmap(ptr, len);
+    }
+    Some(Ok((digest, file_size, non_overlapping)))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn scan_worktree_mmap(
+    _file: &fs::File,
+    _file_size: u64,
+    _path: &Path,
+    _ws_needle: &[u8],
+    _ws_table: Option<&[usize; 256]>,
+    _target_needle: &[u8],
+    _target_table: Option<&[usize; 256]>,
+    _alias_bytes: Option<&[u8]>,
+    _alias_table: Option<&[usize; 256]>,
+    _sentinel_bytes: &[u8],
+) -> Option<Result<WorktreeScan, String>> {
+    None
+}
+
 pub struct Store {
     pub layout: Layout,
+    existing_only: bool,
+    root_id: Option<(u64, u64)>,
 }
 
 impl Store {
@@ -187,7 +605,76 @@ impl Store {
         }
         let tmp = layout.tmp();
         fs::create_dir_all(&tmp).map_err(io_at(&tmp))?;
-        Ok(Store { layout })
+        Ok(Store {
+            layout,
+            existing_only: false,
+            root_id: None,
+        })
+    }
+
+    pub fn open_existing(root: &Path) -> Result<Store, StoreError> {
+        let layout = Layout::new(root);
+        let version = layout.version_file();
+        match fs::read_to_string(&version) {
+            Ok(text) if text.trim() == LAYOUT_VERSION => {}
+            Ok(text) => return Err(StoreError::Version(version, text.trim().to_string())),
+            Err(error) => return Err(StoreError::Io(version, error)),
+        }
+        let metadata = fs::metadata(root).map_err(io_at(root))?;
+        let tmp = layout.tmp();
+        if !tmp.is_dir() {
+            return Err(StoreError::Io(tmp, io::Error::from(io::ErrorKind::NotFound)));
+        }
+        Ok(Store {
+            layout,
+            existing_only: true,
+            root_id: Some((metadata.dev(), metadata.ino())),
+        })
+    }
+
+    pub fn root_intact(&self) -> bool {
+        if !self.existing_only {
+            return true;
+        }
+        let Some(expected) = self.root_id else {
+            return false;
+        };
+        let Ok(metadata) = fs::metadata(&self.layout.root) else {
+            return false;
+        };
+        (metadata.dev(), metadata.ino()) == expected && self.layout.version_file().is_file()
+    }
+
+    fn ensure_intact(&self, path: &Path) -> Result<(), StoreError> {
+        if self.root_intact() {
+            Ok(())
+        } else {
+            Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)))
+        }
+    }
+
+    pub fn write_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+        self.ensure_intact(path)?;
+        let parent = path.parent().expect("atomic write target has a parent");
+        fs::create_dir_all(parent).map_err(io_at(parent))?;
+        let temporary = parent.join(temporary_name("write"));
+        let result = (|| {
+            if !self.root_intact() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            let mut file = fs::File::create(&temporary)?;
+            file.write_all(bytes)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            drop(file);
+            if !self.root_intact() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            fs::rename(&temporary, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result.map_err(io_at(path))
     }
 
     pub fn file_digest(&self, path: &Path) -> Result<Digest, StoreError> {
@@ -210,16 +697,19 @@ impl Store {
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age >= STAT_SETTLED);
         if bytes == metadata.size() && after.size() == metadata.size() && mtime_nanos(&after) == mtime_nanos(&metadata) && settled {
-            let _ = write_atomic(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
+            let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
         Ok(digest)
     }
 
     pub fn note_written(&self, path: &Path, digest: &Digest) {
+        if !self.root_intact() {
+            return;
+        }
         if let Ok(metadata) = fs::metadata(path) {
             let record = self.layout.stat(metadata.dev(), metadata.ino());
             let stamp = format!("{} {}", metadata.size(), mtime_nanos(&metadata));
-            let _ = write_atomic(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
+            let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
     }
 
@@ -231,7 +721,7 @@ impl Store {
         let digest = nanorust::sha256::digest(bytes);
         let path = self.layout.blob(&digest);
         if !path.is_file() {
-            write_atomic(&path, bytes, 0o444)?;
+            self.write_atomic_checked(&path, bytes, 0o444)?;
         }
         Ok(digest)
     }
@@ -268,6 +758,7 @@ impl Store {
         if fs::read_link(link).ok().as_deref() == Some(Path::new(&plain_ws)) {
             return Ok(alias);
         }
+        self.ensure_intact(link)?;
         let links = self.layout.links();
         fs::create_dir_all(&links).map_err(io_at(&links))?;
         let temporary = links.join(temporary_name("link"));
@@ -277,6 +768,10 @@ impl Store {
                 return Ok(alias);
             }
             return Err(io_at(link)(error));
+        }
+        if !self.root_intact() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::Io(link.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
         }
         if let Err(error) = fs::rename(&temporary, link) {
             let _ = fs::remove_file(&temporary);
@@ -299,7 +794,7 @@ impl Store {
         for &offset in offsets {
             bytes.extend_from_slice(&offset.to_le_bytes());
         }
-        write_atomic(&path, &bytes, 0o444)
+        self.write_atomic_checked(&path, &bytes, 0o444)
     }
 
     pub fn read_offsets(&self, digest: &Digest) -> Option<Vec<u64>> {
@@ -315,20 +810,14 @@ impl Store {
     }
 
     pub fn note_written_relocated(&self, path: &Path, digest: &Digest, alias: &str) {
+        if !self.root_intact() {
+            return;
+        }
         if let Ok(metadata) = fs::metadata(path) {
             let record = self.layout.stat_relocated(metadata.dev(), metadata.ino());
             let tag = nanorust::sha256::digest(alias.as_bytes()).hex();
             let stamp = format!("{} {} {}", metadata.size(), mtime_nanos(&metadata), &tag[..16]);
-            let _ = write_atomic(
-                &record,
-                format!(
-                    "{stamp} {}
-",
-                    digest.hex()
-                )
-                .as_bytes(),
-                0o644,
-            );
+            let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
     }
 
@@ -348,11 +837,15 @@ impl Store {
         let from = alias.as_bytes();
         let to = sentinel.as_bytes();
         assert_eq!(from.len(), to.len());
+        let table = bmh_table(from);
         let mut file = fs::File::open(path).map_err(io_at(path))?;
         let mut hasher = Sha256::new();
         let keep_max = from.len().saturating_sub(1);
-        let mut window: Vec<u8> = Vec::with_capacity(HASH_CHUNK_BYTES + keep_max);
-        let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+        let chunk_size = usize::try_from(metadata.size())
+            .unwrap_or(HASH_CHUNK_BYTES)
+            .clamp(4096, HASH_CHUNK_BYTES);
+        let mut window: Vec<u8> = Vec::with_capacity(chunk_size + keep_max);
+        let mut buffer = vec![0u8; chunk_size];
         let mut emitted = 0u64;
         let mut scratch = Vec::new();
         loop {
@@ -362,7 +855,7 @@ impl Store {
             }
             window.extend_from_slice(&buffer[..read]);
             scratch.clear();
-            replace_fixed_offsets(&mut window, from, to, emitted, &mut scratch);
+            replace_fixed_offsets_with(&mut window, from, to, &table, emitted, &mut scratch);
             if window.len() > keep_max {
                 let flush = window.len() - keep_max;
                 hasher.update(&window[..flush]);
@@ -382,16 +875,7 @@ impl Store {
             .and_then(|modified| SystemTime::now().duration_since(modified).ok())
             .is_some_and(|age| age >= STAT_SETTLED);
         if emitted == metadata.size() && after.size() == metadata.size() && mtime_nanos(&after) == mtime_nanos(&metadata) && settled {
-            let _ = write_atomic(
-                &record,
-                format!(
-                    "{stamp} {}
-",
-                    digest.hex()
-                )
-                .as_bytes(),
-                0o644,
-            );
+            let _ = self.write_atomic_checked(&record, format!("{stamp} {}\n", digest.hex()).as_bytes(), 0o644);
         }
         Ok(digest)
     }
@@ -403,10 +887,12 @@ impl Store {
         held: &mut [bool; 4],
         alias: Option<&str>,
     ) -> Result<(Digest, u64), StoreError> {
+        self.ensure_intact(&self.layout.root)?;
         let temporary = self.layout.tmp().join(temporary_name("ingest"));
         let sentinel = self.ws_sentinel();
         let result = (|| -> Result<(Digest, u64, Vec<u64>), StoreError> {
             let mut input = fs::File::open(path).map_err(io_at(path))?;
+            let file_size = input.metadata().map_or(HASH_CHUNK_BYTES as u64, |meta| meta.len());
             let mut output = fs::File::create(&temporary).map_err(io_at(&temporary))?;
             let mut hasher = Sha256::new();
             let alias_bytes = alias.map(str::as_bytes);
@@ -414,20 +900,25 @@ impl Store {
             if let Some(from) = alias_bytes {
                 assert_eq!(from.len(), sentinel_bytes.len());
             }
+            let alias_table = alias_bytes.filter(|bytes| !bytes.is_empty()).map(bmh_table);
             let overlap = nanorust::roots::ROOT_BYTES_MAX.max(alias_bytes.map_or(0, <[u8]>::len));
             let keep_max = overlap.saturating_sub(1);
-            let mut window: Vec<u8> = Vec::with_capacity(HASH_CHUNK_BYTES + overlap);
-            let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+            let chunk_size = usize::try_from(file_size).unwrap_or(HASH_CHUNK_BYTES).clamp(4096, HASH_CHUNK_BYTES);
+            let mut window: Vec<u8> = Vec::with_capacity(chunk_size + overlap);
+            let mut buffer = vec![0u8; chunk_size];
             let mut emitted = 0u64;
             let mut offsets: Vec<u64> = Vec::new();
             loop {
+                if self.existing_only && !self.root_intact() {
+                    return Err(StoreError::Io(temporary.clone(), io::Error::from(io::ErrorKind::NotFound)));
+                }
                 let read = input.read(&mut buffer).map_err(io_at(path))?;
                 if read == 0 {
                     break;
                 }
                 window.extend_from_slice(&buffer[..read]);
-                if let Some(from) = alias_bytes {
-                    replace_fixed_offsets(&mut window, from, sentinel_bytes, emitted, &mut offsets);
+                if let (Some(from), Some(table)) = (alias_bytes, &alias_table) {
+                    replace_fixed_offsets_with(&mut window, from, sentinel_bytes, table, emitted, &mut offsets);
                 }
                 roots.held_in(&window, held);
                 if window.len() > keep_max {
@@ -444,6 +935,7 @@ impl Store {
                 emitted += window.len() as u64;
             }
             drop(output);
+            self.ensure_intact(&temporary)?;
             let digest = hasher.finish();
             if !offsets.is_empty() {
                 self.write_offsets(&digest, &offsets)?;
@@ -452,9 +944,11 @@ impl Store {
             if blob.is_file() {
                 let _ = fs::remove_file(&temporary);
             } else {
+                self.ensure_intact(&blob)?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
                 let parent = blob.parent().expect("blob has a parent");
                 fs::create_dir_all(parent).map_err(io_at(parent))?;
+                self.ensure_intact(&blob)?;
                 fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
             }
             Ok((digest, emitted, offsets))
@@ -479,21 +973,41 @@ impl Store {
         target_needle: &[u8],
         alias: Option<&str>,
     ) -> Result<(Digest, bool), String> {
-        let temporary = self.layout.tmp().join(temporary_name("wt-ingest"));
+        self.ensure_intact(&self.layout.root).map_err(|error| error.to_string())?;
         let sentinel = self.ws_sentinel();
-        let result = (|| -> Result<(Digest, bool), String> {
-            let mut input = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            let mut output = fs::File::create(&temporary).map_err(|error| format!("{}: {error}", temporary.display()))?;
+        let alias_bytes = alias.map(str::as_bytes);
+        let sentinel_bytes = sentinel.as_bytes();
+        if let Some(from) = alias_bytes {
+            assert_eq!(from.len(), sentinel_bytes.len());
+        }
+        let alias_table = alias_bytes.filter(|bytes| !bytes.is_empty()).map(bmh_table);
+        let ws_table = (!ws_needle.is_empty()).then(|| bmh_table(ws_needle));
+        let target_table = (!target_needle.is_empty()).then(|| bmh_table(target_needle));
+        let mut input = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let meta = input.metadata().map_err(|error| format!("{}: {error}", path.display()))?;
+        let file_size = meta.len();
+        let mtime = mtime_nanos(&meta);
+        let overlap = ws_needle.len().max(target_needle.len()).max(alias_bytes.map_or(0, <[u8]>::len));
+        let keep_max = overlap.saturating_sub(1);
+        let chunk_size = usize::try_from(file_size).unwrap_or(HASH_CHUNK_BYTES).clamp(4096, HASH_CHUNK_BYTES);
+        let (digest, emitted, offsets) = if let Some(scanned) = scan_worktree_mmap(
+            &input,
+            file_size,
+            path,
+            ws_needle,
+            ws_table.as_ref(),
+            target_needle,
+            target_table.as_ref(),
+            alias_bytes,
+            alias_table.as_ref(),
+            sentinel_bytes,
+        ) {
+            drop(input);
+            scanned?
+        } else {
             let mut hasher = Sha256::new();
-            let alias_bytes = alias.map(str::as_bytes);
-            let sentinel_bytes = sentinel.as_bytes();
-            if let Some(from) = alias_bytes {
-                assert_eq!(from.len(), sentinel_bytes.len());
-            }
-            let overlap = ws_needle.len().max(target_needle.len()).max(alias_bytes.map_or(0, <[u8]>::len));
-            let keep_max = overlap.saturating_sub(1);
-            let mut window: Vec<u8> = Vec::with_capacity(HASH_CHUNK_BYTES + overlap);
-            let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+            let mut window: Vec<u8> = Vec::with_capacity(chunk_size + overlap);
+            let mut buffer = vec![0u8; chunk_size];
             let mut emitted = 0u64;
             let mut offsets: Vec<u64> = Vec::new();
             loop {
@@ -502,45 +1016,106 @@ impl Store {
                     break;
                 }
                 window.extend_from_slice(&buffer[..read]);
-                if let Some(from) = alias_bytes {
-                    replace_fixed_offsets(&mut window, from, sentinel_bytes, emitted, &mut offsets);
+                if let (Some(from), Some(table)) = (alias_bytes, &alias_table) {
+                    replace_fixed_offsets_with(&mut window, from, sentinel_bytes, table, emitted, &mut offsets);
                 }
-                if contains_bytes(&window, ws_needle) || contains_bytes(&window, target_needle) {
+                if ws_table
+                    .as_ref()
+                    .is_some_and(|table| contains_bytes_with(&window, ws_needle, table))
+                    || target_table
+                        .as_ref()
+                        .is_some_and(|table| contains_bytes_with(&window, target_needle, table))
+                {
                     return Err(format!("{} holds the workspace or target path", path.display()));
                 }
                 if window.len() > keep_max {
                     let flush = window.len() - keep_max;
                     hasher.update(&window[..flush]);
-                    output.write_all(&window[..flush]).map_err(|error| error.to_string())?;
                     emitted += flush as u64;
                     window.drain(..flush);
                 }
             }
             if !window.is_empty() {
                 hasher.update(&window);
-                output.write_all(&window).map_err(|error| error.to_string())?;
+                emitted += window.len() as u64;
             }
-            drop(output);
-            let digest = hasher.finish();
-            let relocated = !offsets.is_empty();
-            if relocated {
-                self.write_offsets(&digest, &offsets).map_err(|error| error.to_string())?;
+            drop(input);
+            (hasher.finish(), emitted, offsets)
+        };
+        let relocated = !offsets.is_empty();
+        if relocated {
+            self.write_offsets(&digest, &offsets).map_err(|error| error.to_string())?;
+        }
+        let blob = self.layout.blob(&digest);
+        if blob.is_file() {
+            return Ok((digest, relocated));
+        }
+        let temporary = self.layout.tmp().join(temporary_name("wt-ingest"));
+        let copied_result = (|| -> Result<(), String> {
+            let patch = if relocated {
+                Some((offsets.as_slice(), alias_bytes.expect("relocated has alias"), sentinel_bytes))
+            } else {
+                None
+            };
+            copy_and_patch_file(path, &temporary, Some(emitted), patch, None).map_err(|error| error.to_string())?;
+            let after = fs::metadata(path).map_err(|error| error.to_string())?;
+            if after.len() != file_size || mtime_nanos(&after) != mtime {
+                return Err(format!("{} changed while storing", path.display()));
             }
-            let blob = self.layout.blob(&digest);
             if blob.is_file() {
                 let _ = fs::remove_file(&temporary);
             } else {
+                self.ensure_intact(&blob).map_err(|error| error.to_string())?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(|error| error.to_string())?;
                 let parent = blob.parent().expect("blob has a parent");
                 fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                self.ensure_intact(&blob).map_err(|error| error.to_string())?;
                 fs::rename(&temporary, &blob).map_err(|error| error.to_string())?;
             }
-            Ok((digest, relocated))
+            Ok(())
         })();
-        if result.is_err() {
+        if copied_result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        result
+        copied_result?;
+        Ok((digest, relocated))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_relocated_blob(
+        &self,
+        digest: &Digest,
+        offsets: &[u64],
+        bytes: u64,
+        staging: &Path,
+        executable: bool,
+        ws: &str,
+        abort: Option<&AtomicBool>,
+    ) -> Result<String, StoreError> {
+        let alias = self.ensure_ws_alias(ws)?;
+        let sentinel = self.ws_sentinel();
+        if alias.len() != sentinel.len() {
+            return Err(StoreError::Corrupt(
+                self.layout.blob(digest),
+                "workspace alias length mismatch".to_string(),
+            ));
+        }
+        let source = self.layout.blob(digest);
+        let result = (|| -> io::Result<()> {
+            copy_and_patch_file(
+                &source,
+                staging,
+                Some(bytes),
+                Some((offsets, sentinel.as_bytes(), alias.as_bytes())),
+                abort,
+            )?;
+            fs::set_permissions(staging, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(staging);
+        }
+        result.map_err(io_at(&source))?;
+        Ok(alias)
     }
 
     pub fn restore_blob_for_ws(
@@ -567,48 +1142,13 @@ impl Store {
                 "relocated blob requires a workspace root".to_string(),
             ));
         };
-        let alias = self.ensure_ws_alias(ws)?;
-        let sentinel = self.ws_sentinel();
-        if alias.len() != sentinel.len() {
-            return Err(StoreError::Corrupt(
-                self.layout.blob(digest),
-                "workspace alias length mismatch".to_string(),
-            ));
-        }
-        let source = self.layout.blob(digest);
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
-        let result = (|| {
-            let copied = fs::copy(&source, &temporary)?;
-            if copied != bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("blob has {copied} bytes, record says {bytes}"),
-                ));
-            }
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
-            let mut file = fs::OpenOptions::new().read(true).write(true).open(&temporary)?;
-            let mut probe = vec![0u8; sentinel.len()];
-            for offset in offsets {
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(&mut probe)?;
-                if probe.as_slice() != sentinel.as_bytes() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("relocation offset {offset} does not hold sentinel"),
-                    ));
-                }
-                file.seek(SeekFrom::Start(offset))?;
-                file.write_all(alias.as_bytes())?;
-            }
-            drop(file);
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
-            fs::rename(&temporary, destination)
-        })();
-        if result.is_err() {
+        let alias = self.stage_relocated_blob(digest, &offsets, bytes, &temporary, executable, ws, None)?;
+        if let Err(error) = fs::rename(&temporary, destination) {
             let _ = fs::remove_file(&temporary);
+            return Err(io_at(destination)(error));
         }
-        result.map_err(io_at(&source))?;
         self.note_written_relocated(destination, digest, &alias);
         Ok(())
     }
@@ -623,7 +1163,7 @@ impl Store {
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
         let result = (|| {
-            let copied = fs::copy(&source, &temporary)?;
+            let copied = copy_file_fast(&source, &temporary)?;
             if copied != bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -660,7 +1200,7 @@ impl Store {
     }
 
     pub fn write_action(&self, key: &Digest, action: &Action) -> Result<(), StoreError> {
-        write_atomic(&self.layout.action(key), &action.encode(), 0o444)
+        self.write_atomic_checked(&self.layout.action(key), &action.encode(), 0o444)
     }
 
     pub fn manifests(&self, pre_key: &Digest) -> Vec<(Digest, PathBuf)> {
@@ -698,12 +1238,15 @@ impl Store {
                 let _ = file.set_modified(SystemTime::now());
             }
         } else {
-            write_atomic(&path, text.as_bytes(), 0o444)?;
+            self.write_atomic_checked(&path, text.as_bytes(), 0o444)?;
         }
         Ok(digest)
     }
 
     pub fn append_event(&self, line: &str) {
+        if !self.root_intact() {
+            return;
+        }
         append_line(&self.layout.events(), line);
     }
 }

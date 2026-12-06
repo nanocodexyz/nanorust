@@ -11,11 +11,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime};
 
 pub const REAL_SUFFIX: &str = ".nanorust-real";
 pub const REAL_DIRECTORY: &str = ".nanorust-real";
 pub const OUT_FILES_MAX: usize = 20000;
+pub const RECORD_THREADS_MAX: usize = 16;
+pub const DETACHED_SCRIPT_BYTES_MIN: u64 = 16 * 1024 * 1024;
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -101,8 +105,16 @@ struct Context {
 }
 
 fn prepare(config: &Config, program: &Digest) -> Result<Context, String> {
+    prepare_with(config, program, false)
+}
+
+fn prepare_with(config: &Config, program: &Digest, existing_only: bool) -> Result<Context, String> {
     let root = config.store.as_ref().ok_or("store disabled")?;
-    let store = Store::open(root).map_err(|error| error.to_string())?;
+    let store = if existing_only {
+        Store::open_existing(root).map_err(|error| error.to_string())?
+    } else {
+        Store::open(root).map_err(|error| error.to_string())?
+    };
     let package = std::env::current_dir()
         .map_err(|error| error.to_string())?
         .to_str()
@@ -278,54 +290,142 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     let mut directories = Vec::new();
     let mut names = Vec::new();
     walk_out_dir(out_dir, "", &mut directories, &mut names)?;
-    let mut held = [false; 4];
-    let mut files = Vec::new();
-    for name in names {
-        let path = out_dir.join(&name);
-        let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let executable = metadata.permissions().mode() & 0o111 != 0;
-        let bytes = fs::read(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let ws_rewrite = context
-            .roots
-            .get(Root::Ws)
-            .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
-            .map(|ws| (context.store.ws_alias_path(ws), ws));
-        let relocated = std::str::from_utf8(&bytes).ok().and_then(|text| {
-            let owned;
-            let text = match &ws_rewrite {
-                Some((alias, ws)) if text.contains(alias.as_str()) => {
-                    owned = text.replace(alias.as_str(), ws);
-                    owned.as_str()
+    let ws_rewrite = context
+        .roots
+        .get(Root::Ws)
+        .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
+        .map(|ws| (context.store.ws_alias_path(ws), ws.to_string()));
+    let threads = if names.len() >= 16 {
+        std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .clamp(1, RECORD_THREADS_MAX)
+            .min(names.len())
+    } else {
+        1
+    };
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let (mut ordered_files, held) = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let (names, next, aborted, first_error, ws_rewrite) = (&names, &next, &aborted, &first_error, &ws_rewrite);
+            handles.push(scope.spawn(move || {
+                let mut local_files: Vec<(usize, ScriptFile)> = Vec::new();
+                let mut local_held = [false; 4];
+                loop {
+                    if aborted.load(Ordering::Relaxed) || !context.store.root_intact() {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(name) = names.get(idx) else {
+                        break;
+                    };
+                    let path = out_dir.join(name);
+                    let metadata = match fs::metadata(&path) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = first_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(io_at(&path)(error).to_string());
+                            }
+                            break;
+                        }
+                    };
+                    let executable = metadata.permissions().mode() & 0o111 != 0;
+                    let bytes = match fs::read(&path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            if let Ok(mut slot) = first_error.lock()
+                                && slot.is_none()
+                            {
+                                *slot = Some(io_at(&path)(error).to_string());
+                            }
+                            break;
+                        }
+                    };
+                    let relocated = std::str::from_utf8(&bytes).ok().and_then(|text| {
+                        let owned;
+                        let text = match ws_rewrite {
+                            Some((alias, ws)) if text.contains(alias.as_str()) => {
+                                owned = text.replace(alias.as_str(), ws.as_str());
+                                owned.as_str()
+                            }
+                            _ => text,
+                        };
+                        derive::round_trip(&context.roots, text).ok()
+                    });
+                    let file = match relocated {
+                        Some(text) => match context.store.put_blob(text.as_bytes()) {
+                            Ok(digest) => ScriptFile {
+                                path: name.clone(),
+                                digest,
+                                bytes: text.len() as u64,
+                                executable,
+                                relocated: true,
+                            },
+                            Err(error) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                if let Ok(mut slot) = first_error.lock()
+                                    && slot.is_none()
+                                {
+                                    *slot = Some(error.to_string());
+                                }
+                                break;
+                            }
+                        },
+                        None => {
+                            context.roots.held_in(&bytes, &mut local_held);
+                            match context.store.put_blob(&bytes) {
+                                Ok(digest) => ScriptFile {
+                                    path: name.clone(),
+                                    digest,
+                                    bytes: bytes.len() as u64,
+                                    executable,
+                                    relocated: false,
+                                },
+                                Err(error) => {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    if let Ok(mut slot) = first_error.lock()
+                                        && slot.is_none()
+                                    {
+                                        *slot = Some(error.to_string());
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    local_files.push((idx, file));
                 }
-                _ => text,
-            };
-            derive::round_trip(&context.roots, text).ok()
-        });
-        let file = match relocated {
-            Some(text) => {
-                let digest = context.store.put_blob(text.as_bytes()).map_err(|error| error.to_string())?;
-                ScriptFile {
-                    path: name,
-                    digest,
-                    bytes: text.len() as u64,
-                    executable,
-                    relocated: true,
+                (local_files, local_held)
+            }));
+        }
+        let mut all = Vec::with_capacity(names.len());
+        let mut merged_held = [false; 4];
+        for handle in handles {
+            if let Ok((part, part_held)) = handle.join() {
+                all.extend(part);
+                for slot in 0..4 {
+                    merged_held[slot] |= part_held[slot];
                 }
             }
-            None => {
-                context.roots.held_in(&bytes, &mut held);
-                let digest = context.store.put_blob(&bytes).map_err(|error| error.to_string())?;
-                ScriptFile {
-                    path: name,
-                    digest,
-                    bytes: bytes.len() as u64,
-                    executable,
-                    relocated: false,
-                }
-            }
-        };
-        files.push(file);
+        }
+        (all, merged_held)
+    });
+    if let Ok(mut slot) = first_error.lock()
+        && let Some(error) = slot.take()
+    {
+        return Err(error);
     }
+    if !context.store.root_intact() {
+        return Err("store removed".to_string());
+    }
+    ordered_files.sort_by_key(|(idx, _)| *idx);
+    let files: Vec<ScriptFile> = ordered_files.into_iter().map(|(_, file)| file).collect();
     let stdout_text = std::str::from_utf8(stdout).map_err(|_| "build script stdout is not UTF-8")?;
     let stderr_text = std::str::from_utf8(stderr).map_err(|_| "build script stderr is not UTF-8")?;
     let found: Directives = derive::directives(stdout_text);
@@ -348,7 +448,10 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     };
     let manifest_digest = manifest.digest();
     let action = context.store.layout.action(&key::action_key(&context.pre_key, &manifest_digest));
-    write_atomic(&action, &run.encode(), 0o444).map_err(|error: StoreError| error.to_string())?;
+    context
+        .store
+        .write_atomic_checked(&action, &run.encode(), 0o444)
+        .map_err(|error: StoreError| error.to_string())?;
     context
         .store
         .write_manifest(&context.pre_key, &manifest)
@@ -365,6 +468,88 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     } else {
         format!("watches {watched} pinned={}", pins.join(","))
     })
+}
+
+fn on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
+}
+
+fn configure_c_compiler(command: &mut Command) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
+        return;
+    }
+    if std::env::var("NANORUST_CLANG_CC").is_ok_and(|value| value == "0") {
+        return;
+    }
+    let host = std::env::var("HOST").ok().filter(|value| !value.is_empty());
+    let target = std::env::var("TARGET").ok().filter(|value| !value.is_empty());
+    if let (Some(host), Some(target)) = (&host, &target)
+        && host != target
+    {
+        return;
+    }
+    let cc_env = std::env::var("CC").ok().filter(|value| !value.is_empty());
+    let cxx_env = std::env::var("CXX").ok().filter(|value| !value.is_empty());
+    let cc_is_nanorust = cc_env
+        .as_deref()
+        .is_some_and(|value| value.ends_with("/nanorust-cc") || value == "nanorust-cc");
+    let cxx_is_nanorust = cxx_env
+        .as_deref()
+        .is_some_and(|value| value.ends_with("/nanorust-c++") || value == "nanorust-c++");
+    if (cc_env.is_some() && !cc_is_nanorust) || (cxx_env.is_some() && !cxx_is_nanorust) {
+        return;
+    }
+    if !on_path("clang") || !on_path("clang++") {
+        return;
+    }
+    if std::env::var("NANORUST_REAL_CC").ok().filter(|value| !value.is_empty()).is_none() {
+        command.env("NANORUST_REAL_CC", "clang");
+    }
+    if std::env::var("NANORUST_REAL_CXX").ok().filter(|value| !value.is_empty()).is_none() {
+        command.env("NANORUST_REAL_CXX", "clang++");
+    }
+    if let Some(target) = target {
+        let under = target.replace('-', "_");
+        let cc_target = format!("CC_{under}");
+        let cc_dash = format!("CC_{target}");
+        if std::env::var(&cc_target).ok().filter(|v| !v.is_empty()).is_none()
+            && std::env::var(&cc_dash).ok().filter(|v| !v.is_empty()).is_none()
+            && std::env::var("TARGET_CC").ok().filter(|v| !v.is_empty()).is_none()
+        {
+            command.env(&cc_target, cc_env.as_deref().unwrap_or("clang"));
+        }
+        let cxx_target = format!("CXX_{under}");
+        let cxx_dash = format!("CXX_{target}");
+        if std::env::var(&cxx_target).ok().filter(|v| !v.is_empty()).is_none()
+            && std::env::var(&cxx_dash).ok().filter(|v| !v.is_empty()).is_none()
+            && std::env::var("TARGET_CXX").ok().filter(|v| !v.is_empty()).is_none()
+        {
+            command.env(&cxx_target, cxx_env.as_deref().unwrap_or("clang++"));
+        }
+    }
+}
+
+fn out_dir_bytes_at_least(directory: &Path, limit: u64) -> bool {
+    let mut stack = vec![directory.to_path_buf()];
+    let mut total = 0u64;
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total >= limit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn run_teed(
@@ -393,6 +578,7 @@ fn run_teed(
             command.env(variable, updated);
         }
     }
+    configure_c_compiler(&mut command);
     let mut child = command.spawn()?;
     let err_rewrite = rewrite.map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()));
     let child_err = child.stderr.take().expect("piped stderr");
@@ -499,8 +685,11 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         log(&config, Some(&context), "failed", elapsed, "");
         return code;
     }
-    if has_pending(Path::new(&context.out_dir)) {
-        defer_record(&context, &program, &stdout, &stderr, started);
+    let pending = has_pending(Path::new(&context.out_dir));
+    let detach_large = std::env::var("NANORUST_DETACHED_RECORD").map_or(true, |value| value != "0")
+        && out_dir_bytes_at_least(Path::new(&context.out_dir), DETACHED_SCRIPT_BYTES_MIN);
+    if pending || detach_large {
+        defer_record(&context, &program, &stdout, &stderr, started, if pending { 0 } else { elapsed });
         return 0;
     }
     match record(&context, &stdout, &stderr, started) {
@@ -528,7 +717,7 @@ fn has_pending(directory: &Path) -> bool {
     false
 }
 
-fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8], started: SystemTime) {
+fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8], started: SystemTime, elapsed: u128) {
     use std::os::unix::process::CommandExt;
     let temporary = context.store.layout.tmp().join(temporary_name("script-output"));
     let mut bytes = (stdout.len() as u64).to_le_bytes().to_vec();
@@ -542,7 +731,13 @@ fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8
         .map_or(0, |elapsed| elapsed.as_nanos());
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = Command::new(exe)
-        .args(["__record-script", &program.hex(), &nanos.to_string(), &temporary.to_string_lossy()])
+        .args([
+            "__record-script",
+            &program.hex(),
+            &nanos.to_string(),
+            &temporary.to_string_lossy(),
+            &elapsed.to_string(),
+        ])
         .env_remove("NANORUST_WRAPPER")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -555,8 +750,12 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
     let (Some(program), Ok(nanos), Some(temporary)) = (Digest::from_hex(program), nanos.parse::<u128>(), rest.first()) else {
         return 2;
     };
+    let elapsed = rest.get(1).and_then(|text| text.parse::<u128>().ok()).unwrap_or(0);
     let config = Config::from_env();
-    let Ok(context) = prepare(&config, &program) else { return 1 };
+    let Ok(context) = prepare_with(&config, &program, true) else {
+        let _ = fs::remove_file(temporary);
+        return 1;
+    };
     let Ok(bytes) = fs::read(temporary) else { return 1 };
     let _ = fs::remove_file(temporary);
     if bytes.len() < 8 {
@@ -568,15 +767,21 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
     let (stdout, stderr) = (&bytes[8..split], &bytes[split..]);
     let clock = std::time::Instant::now();
     while has_pending(Path::new(&context.out_dir)) {
+        if !context.store.root_intact() {
+            return 0;
+        }
         if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
             return 1;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    if !context.store.root_intact() {
+        return 0;
+    }
     let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
     match record(&context, stdout, stderr, started) {
-        Ok(detail) => log(&config, Some(&context), "miss", 0, &format!("deferred {detail}")),
-        Err(reason) => log(&config, Some(&context), "unstored", 0, &format!("deferred {reason}")),
+        Ok(detail) => log(&config, Some(&context), "miss", elapsed, &format!("deferred {detail}")),
+        Err(reason) => log(&config, Some(&context), "unstored", elapsed, &format!("deferred {reason}")),
     }
     0
 }

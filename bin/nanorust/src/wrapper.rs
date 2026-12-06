@@ -1206,7 +1206,7 @@ fn conclude(
     let program = derive::program(&recording.relocatable, &manifest, &facts);
     let program_path = store.layout.program(&action_key);
     if !program_path.is_file() {
-        let _ = write_atomic(&program_path, format!("{}\n", program.hex()).as_bytes(), 0o644);
+        let _ = store.write_atomic_checked(&program_path, format!("{}\n", program.hex()).as_bytes(), 0o644);
     }
     note_identities(store, &program, &action);
     Ok((detail, program, manifest_digest))
@@ -1297,9 +1297,9 @@ fn detach_record(
             }
             let pinned = job.join(format!("o-{name}"));
             if invocation.links() {
-                fs::copy(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+                crate::store::copy_file_fast(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
             } else if fs::hard_link(&path, &pinned).is_err() {
-                fs::copy(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+                crate::store::copy_file_fast(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
             }
             let metadata = fs::metadata(&pinned).map_err(|error| io_at(&pinned)(error).to_string())?;
             text.push_str(&format!(
@@ -1402,7 +1402,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
     }
     let config = Config::from_env();
     let root = config.store.ok_or("store disabled")?;
-    let store = Store::open(&root).map_err(|error| error.to_string())?;
+    let store = Store::open_existing(&root).map_err(|error| error.to_string())?;
     let mut held = [false; 4];
     let mut outputs = Vec::with_capacity(pinned.len());
     for (executable, bytes, mtime, name) in pinned {
@@ -1468,7 +1468,7 @@ fn note_identities(store: &Store, program: &Digest, action: &Action) {
             continue;
         }
         let identity = derive::output_identity(program, &output.name).hex();
-        let _ = write_atomic(&path, format!("{identity}\n").as_bytes(), 0o644);
+        let _ = store.write_atomic_checked(&path, format!("{identity}\n").as_bytes(), 0o644);
     }
 }
 
