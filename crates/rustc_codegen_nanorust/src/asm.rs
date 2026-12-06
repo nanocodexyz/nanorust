@@ -162,6 +162,7 @@ fn constraint(reg: &InlineAsmRegOrRegClass) -> R<nanorust_asm::Constraint> {
         InlineAsmRegOrRegClass::RegClass(class) => match class.name().as_str() {
             "reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg)),
             "reg_abcd" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegAbcd)),
+            "reg_byte" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegByte)),
             "xmm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Xmm)),
             "ymm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Ymm)),
             other => unsupported(format!("inline assembly register class {other}")),

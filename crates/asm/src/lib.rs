@@ -32,6 +32,7 @@ impl std::error::Error for AsmError {}
 pub enum Class {
     Reg,
     RegAbcd,
+    RegByte,
     Xmm,
     Ymm,
 }
@@ -213,7 +214,7 @@ pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
         } else {
             CLASS_ORDER
                 .iter()
-                .find(|gpr| !taken.contains(gpr) && (class == Class::Reg || [RAX, RBX, RCX, RDX].contains(gpr)))
+                .find(|gpr| !taken.contains(gpr) && (class != Class::RegAbcd || [RAX, RBX, RCX, RDX].contains(gpr)))
                 .copied()
         };
         let Some(gpr) = pick else {
@@ -258,7 +259,9 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
                     text.push_str(&format!("{}mm{}", if ymm { 'y' } else { 'x' }, gpr.0 - XMM_BASE));
                     continue;
                 }
+                let byte_class = spec.constraint == Constraint::Class(Class::RegByte);
                 let bytes = match modifier {
+                    None if byte_class => 1,
                     None | Some('r') => 8,
                     Some('e') => 4,
                     Some('x') => 2,
