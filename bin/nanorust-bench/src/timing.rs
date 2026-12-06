@@ -411,7 +411,9 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
                         config.compiler.name(),
                         config.profile.name()
                     );
-                    checkout::clean(&prepared.checkout.source)?;
+                    if let Err(error) = checkout::clean(&prepared.checkout.source) {
+                        eprintln!("failure repo={} checkout still dirty after a failed sequence: {error}", repo.name);
+                    }
                 }
             }
         }
