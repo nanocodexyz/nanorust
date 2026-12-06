@@ -96,6 +96,7 @@ pub enum Canary {
     SyntaxResolveOldestLocal,
     SyntaxFormatArgsNlDropsNewline,
     SyntaxOriginShiftsFragments,
+    SyntaxMacroGlobImportIgnored,
     ExportMirMove,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
@@ -226,6 +227,7 @@ impl Canary {
         Canary::SyntaxResolveOldestLocal,
         Canary::SyntaxFormatArgsNlDropsNewline,
         Canary::SyntaxOriginShiftsFragments,
+        Canary::SyntaxMacroGlobImportIgnored,
         Canary::ExportMirMove,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
@@ -249,6 +251,7 @@ impl Canary {
             Canary::SyntaxResolveOldestLocal => "syntax-resolve-oldest-local",
             Canary::SyntaxFormatArgsNlDropsNewline => "syntax-format-args-nl-drops-newline",
             Canary::SyntaxOriginShiftsFragments => "syntax-origin-shifts-fragments",
+            Canary::SyntaxMacroGlobImportIgnored => "syntax-macro-glob-import-ignored",
             Canary::ExportMirMove => "export-mir-move",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
@@ -344,7 +347,8 @@ impl Canary {
             | Canary::SyntaxMacroSeparatorAfterLast
             | Canary::SyntaxResolveOldestLocal
             | Canary::SyntaxFormatArgsNlDropsNewline
-            | Canary::SyntaxOriginShiftsFragments => Check::Syntax,
+            | Canary::SyntaxOriginShiftsFragments
+            | Canary::SyntaxMacroGlobImportIgnored => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove => Check::Export,
             Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,

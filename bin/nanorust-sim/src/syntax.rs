@@ -162,7 +162,8 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
         .and_then(|()| check_macros(seed, &rustc, &dir, stats))
         .and_then(|()| check_resolution(seed, &rustc, &dir, stats))
-        .and_then(|()| check_std_expansion(seed, &rustc, &dir, &source, stats));
+        .and_then(|()| check_std_expansion(seed, &rustc, &dir, &source, stats))
+        .and_then(|()| check_cross_crate(seed, &rustc, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -1294,6 +1295,132 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
                 source,
             ));
         }
+    }
+    stats.programs += 1;
+    Ok(())
+}
+
+fn check_cross_crate(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let standard = standard_library(rustc);
+    if standard.is_empty() {
+        return Ok(());
+    }
+    let program = macro_program(seed);
+    let main_at = program.find("fn main()").unwrap_or(program.len());
+    let mut lib = String::new();
+    let mut bin = String::from("use genlib::*;\n");
+    let mut rng = Prng::new(seed ^ 0x6372_6f73_7363_7201);
+    for line in program[..main_at].lines() {
+        if line.starts_with("macro_rules!") {
+            lib.push_str("#[macro_export]\n");
+            lib.push_str(line);
+            lib.push('\n');
+        } else {
+            bin.push_str(line);
+            bin.push('\n');
+        }
+    }
+    lib.push_str("pub fn f(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n");
+    let mut body = program[main_at..].to_string();
+    for index in 0..10 {
+        let name = format!("    let v = m{index}!");
+        if rng.chance(500) {
+            body = body.replace(&name, &format!("    let v = genlib::m{index}!"));
+        }
+    }
+    bin.push_str(&body);
+    std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    std::fs::write(dir.join("genlib.rs"), &lib).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    std::fs::write(dir.join("crossbin.rs"), &bin).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let built = Command::new(rustc)
+        .current_dir(dir)
+        .args([
+            "--crate-type",
+            "rlib",
+            "--crate-name",
+            "genlib",
+            "--edition",
+            "2024",
+            "genlib.rs",
+            "--out-dir",
+            ".",
+        ])
+        .output()
+        .map_err(|error| violation("SyntaxCrossRustc", seed, error.to_string(), &lib))?;
+    if !built.status.success() {
+        return Err(violation(
+            "SyntaxCrossRustc",
+            seed,
+            format!(
+                "rustc rejects the macro library: {}",
+                String::from_utf8_lossy(&built.stderr).lines().next().unwrap_or("")
+            ),
+            &lib,
+        ));
+    }
+    let output = Command::new(rustc)
+        .current_dir(dir)
+        .args([
+            "-Zunpretty=expanded",
+            "--edition",
+            "2024",
+            "--extern",
+            "genlib=libgenlib.rlib",
+            "crossbin.rs",
+        ])
+        .output()
+        .map_err(|error| violation("SyntaxCrossRustc", seed, error.to_string(), &bin))?;
+    if output.stdout.is_empty() {
+        return Err(violation(
+            "SyntaxCrossRustc",
+            seed,
+            format!(
+                "rustc printed no expansion: {}",
+                String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("")
+            ),
+            &bin,
+        ));
+    }
+    let mut library = standard.clone();
+    library.add_source("genlib", "", &lib);
+    let options = nanorust_syntax::expand::Options {
+        edition: Edition::E2024,
+        file_name: "crossbin.rs",
+        crate_name: "crossbin",
+        cfg: &nanorust_syntax::expand::HOST_CFG,
+        env: Some(&[]),
+        library: Some(&library),
+    };
+    let ours = nanorust_syntax::expand::expand_with(&bin, &options)
+        .map_err(|error| violation("SyntaxCrossExpand", seed, format!("{error:?}"), &bin))?;
+    let theirs = nanorust_syntax::expand::comparable_tokens(
+        &nanorust_syntax::expand::strip_expanded_header(&String::from_utf8_lossy(&output.stdout)),
+        Edition::E2024,
+    );
+    let mine = nanorust_syntax::expand::comparable_tokens(&ours.source, Edition::E2024);
+    if mine != theirs {
+        let at = mine
+            .iter()
+            .zip(&theirs)
+            .position(|(a, b)| a != b)
+            .unwrap_or(mine.len().min(theirs.len()));
+        let window = |tokens: &[(nanorust_syntax::T, String)]| {
+            tokens[at.saturating_sub(5)..(at + 6).min(tokens.len())]
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        return Err(violation(
+            "SyntaxCrossExpansion",
+            seed,
+            format!(
+                "cross-crate expansion differs from rustc at token {at}: ours [{}] rustc [{}]",
+                window(&mine),
+                window(&theirs)
+            ),
+            &bin,
+        ));
     }
     stats.programs += 1;
     Ok(())

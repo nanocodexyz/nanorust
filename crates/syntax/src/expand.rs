@@ -616,6 +616,7 @@ struct LibraryMacro {
     module: String,
     name: String,
     definition: Definition,
+    edition: Edition,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -639,6 +640,10 @@ fn single_rule(stream: &Stream, matcher_open: usize) -> Option<Vec<Rule>> {
 
 impl Library {
     pub fn add_source(&mut self, krate: &str, module: &str, source: &str) -> usize {
+        self.add_source_edition(krate, module, source, Edition::E2024)
+    }
+
+    pub fn add_source_edition(&mut self, krate: &str, module: &str, source: &str, edition: Edition) -> usize {
         let mut tokens = Tokens::default();
         lex(source, Edition::E2024, &mut tokens);
         if !tokens.errors.is_empty() {
@@ -753,6 +758,7 @@ impl Library {
                 module,
                 name,
                 definition,
+                edition,
             });
             added += 1;
         }
@@ -774,15 +780,19 @@ impl Library {
             .iter()
             .find_map(|krate| exact(krate, module).or_else(|| exact(krate, "")))
             .or_else(|| {
-                self.macros
-                    .iter()
-                    .find(|candidate| candidate.name == name && krate.is_none_or(|krate| candidate.krate == krate))
+                self.macros.iter().find(|candidate| {
+                    candidate.name == name
+                        && krate.map_or(LIBRARY_CRATES.contains(&candidate.krate.as_str()), |krate| candidate.krate == krate)
+                })
             })
-            .or_else(|| self.macros.iter().find(|candidate| candidate.name == name))
     }
 
     pub fn len(&self) -> usize {
         self.macros.len()
+    }
+
+    pub fn has_crate(&self, krate: &str) -> bool {
+        self.macros.iter().any(|candidate| candidate.krate == krate)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1315,6 +1325,17 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     _ => {}
                 }
             }
+            let mut imports: Vec<(String, Vec<String>)> = Vec::new();
+            for node in 0..ast.kind.len() {
+                if ast.kind[node] == N::ItemUse {
+                    let lo = crate::spans::skip_outer_attrs(&tokens, ast.lo[node], ast.hi[node]) as usize;
+                    let mut at = lo;
+                    while tokens.kind[at] != T::KwUse {
+                        at += 1;
+                    }
+                    use_imports(&stream, at + 1, ast.hi[node] as usize - 1, &mut Vec::new(), &mut imports);
+                }
+            }
             invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
             let mut covered_until = 0u32;
             for invocation in &invocations {
@@ -1336,11 +1357,18 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 } else {
                     None
                 };
+                let imported = if local.is_none() && segments.len() == 1 {
+                    imported_macro(&imports, name)
+                } else {
+                    None
+                };
                 let library = if local.is_some() {
                     None
+                } else if let Some((krate, module, imported_name)) = &imported {
+                    options.library.and_then(|library| library.find(Some(krate), module, imported_name))
                 } else if segments.len() == 1 {
                     options.library.and_then(|library| library.find(None, "", name))
-                } else if LIBRARY_CRATES.contains(&segments[0]) {
+                } else if options.library.is_some_and(|library| library.has_crate(segments[0])) {
                     options
                         .library
                         .and_then(|library| library.find(Some(segments[0]), &segments[1..segments.len() - 1].join("::"), name))
@@ -1349,7 +1377,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let (definition, crate_path, definition_edition) = match (local, library) {
                     (Some(local), _) => (Definition::Rules(local.rules.clone()), "crate".to_string(), edition),
-                    (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), Edition::E2024),
+                    (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), found.edition),
                     (None, None) => continue,
                 };
                 let start = tokens.start[invocation.path_lo as usize] as usize;
@@ -1670,6 +1698,76 @@ fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &O
         merged.push(edit);
     }
     Some(merged)
+}
+
+fn use_imports(stream: &Stream, mut at: usize, end: usize, prefix: &mut Vec<String>, out: &mut Vec<(String, Vec<String>)>) {
+    let base = prefix.len();
+    let kinds = &stream.tokens.kind;
+    while at < end {
+        match kinds[at] {
+            T::Colon => at += 1,
+            T::OpenBrace => {
+                let close = stream.close(at);
+                let mut start = at + 1;
+                let mut cursor = at + 1;
+                while cursor <= close {
+                    if cursor == close || (kinds[cursor] == T::Comma) {
+                        if cursor > start {
+                            use_imports(stream, start, cursor, prefix, out);
+                        }
+                        start = cursor + 1;
+                    } else if kinds[cursor].is_open() {
+                        cursor = stream.close(cursor);
+                    }
+                    cursor += 1;
+                }
+                at = close + 1;
+            }
+            T::Star => {
+                out.push(("*".to_string(), prefix.clone()));
+                at += 1;
+            }
+            T::KwAs => {
+                if let Some(path) = (prefix.len() > base).then(|| prefix.clone()) {
+                    out.push((stream.tok(at + 1).text, path));
+                }
+                prefix.truncate(base);
+                return;
+            }
+            kind if kind.is_ident_like() => {
+                prefix.push(stream.tok(at).text);
+                at += 1;
+                if at >= end || kinds[at] != T::Colon {
+                    let path = prefix.clone();
+                    if at < end && kinds[at] == T::KwAs {
+                        continue;
+                    }
+                    out.push((path.last().cloned().unwrap_or_default(), path));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    prefix.truncate(base);
+}
+
+fn imported_macro(imports: &[(String, Vec<String>)], name: &str) -> Option<(String, String, String)> {
+    for (local, path) in imports {
+        if local == name && path.len() >= 2 {
+            let krate = if path[0].is_empty() {
+                path.get(1)?.clone()
+            } else {
+                path[0].clone()
+            };
+            return Some((krate, path[1..path.len() - 1].join("::"), path[path.len() - 1].clone()));
+        }
+    }
+    for (local, path) in imports {
+        if local == "*" && !path.is_empty() && !armed(Canary::SyntaxMacroGlobImportIgnored) {
+            return Some((path[0].clone(), path[1..].join("::"), name.to_string()));
+        }
+    }
+    None
 }
 
 fn needs_semicolon(rendered: &str, edition: Edition) -> bool {
