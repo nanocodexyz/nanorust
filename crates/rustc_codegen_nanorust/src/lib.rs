@@ -195,12 +195,15 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
 }
 
 pub const NATIVE_PENDING_SUFFIX: &str = ".nanorust-pending";
+pub const NATIVE_FAILED_SUFFIX: &str = ".nanorust-failed";
+pub const NATIVE_FAILED_BYTES_MAX: u64 = 64 * 1024;
 pub const NATIVE_PENDING_POLL_MS: u64 = 20;
 pub const NATIVE_PENDING_SECONDS_DEFAULT: u64 = 1800;
 
-fn pending_markers(sess: &Session) -> Vec<std::path::PathBuf> {
+fn pending_markers(sess: &Session) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     use rustc_session::search_paths::PathKind;
     let mut pending = Vec::new();
+    let mut failed = Vec::new();
     for search in sess.opts.search_paths.iter() {
         if !matches!(search.kind, PathKind::Native | PathKind::All) {
             continue;
@@ -209,13 +212,18 @@ fn pending_markers(sess: &Session) -> Vec<std::path::PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(NATIVE_PENDING_SUFFIX) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(NATIVE_PENDING_SUFFIX) {
                 pending.push(entry.path());
+            } else if name.ends_with(NATIVE_FAILED_SUFFIX) {
+                failed.push(entry.path());
             }
         }
     }
     pending.sort();
-    pending
+    failed.sort();
+    (pending, failed)
 }
 
 fn wait_for_native_archives(sess: &Session) {
@@ -228,7 +236,19 @@ fn wait_for_native_archives(sess: &Session) {
         .unwrap_or(NATIVE_PENDING_SECONDS_DEFAULT);
     let start = std::time::Instant::now();
     loop {
-        let pending = pending_markers(sess);
+        let (pending, failed) = pending_markers(sess);
+        if let Some(path) = failed.first() {
+            let mut detail = String::new();
+            if let Ok(file) = std::fs::File::open(path) {
+                use std::io::Read;
+                let _ = file.take(NATIVE_FAILED_BYTES_MAX).read_to_string(&mut detail);
+            }
+            sess.dcx().fatal(format!(
+                "nanorust: building native archive failed ({}):
+{detail}",
+                path.display()
+            ));
+        }
         if pending.is_empty() {
             if start.elapsed().as_millis() > 50 {
                 driver::timing("waited for native archives", start);
