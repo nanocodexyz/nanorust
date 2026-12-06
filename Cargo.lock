@@ -78,6 +78,20 @@ name = "nanorust-ir"
 version = "0.1.0"
 
 [[package]]
+name = "nanorust-ld"
+version = "0.1.0"
+dependencies = [
+ "nanorust-link",
+]
+
+[[package]]
+name = "nanorust-link"
+version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
+
+[[package]]
 name = "nanorust-object"
 version = "0.1.0"
 dependencies = [

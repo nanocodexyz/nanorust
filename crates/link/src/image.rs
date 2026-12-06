@@ -1,0 +1,1959 @@
+use crate::ehframe::{EhFrame, NONE};
+use crate::elf::{self, align_up, put_u16, put_u32, put_u64};
+use crate::input::STATE_LIVE;
+use crate::resolve::{EXPORT, Linker, STRONG_REF, State};
+use crate::{FastMap, LinkError};
+
+pub const R_X86_64_NONE: u32 = 0;
+pub const R_X86_64_64: u32 = 1;
+pub const R_X86_64_PC32: u32 = 2;
+pub const R_X86_64_PLT32: u32 = 4;
+pub const R_X86_64_GLOB_DAT: u32 = 6;
+pub const R_X86_64_RELATIVE: u32 = 8;
+pub const R_X86_64_GOTPCREL: u32 = 9;
+pub const R_X86_64_32: u32 = 10;
+pub const R_X86_64_32S: u32 = 11;
+pub const R_X86_64_DTPMOD64: u32 = 16;
+pub const R_X86_64_DTPOFF64: u32 = 17;
+pub const R_X86_64_TPOFF64: u32 = 18;
+pub const R_X86_64_TLSGD: u32 = 19;
+pub const R_X86_64_TLSLD: u32 = 20;
+pub const R_X86_64_DTPOFF32: u32 = 21;
+pub const R_X86_64_GOTTPOFF: u32 = 22;
+pub const R_X86_64_TPOFF32: u32 = 23;
+pub const R_X86_64_PC64: u32 = 24;
+pub const R_X86_64_GOTOFF64: u32 = 25;
+pub const R_X86_64_GOTPC32: u32 = 26;
+pub const R_X86_64_GOTPC64: u32 = 29;
+pub const R_X86_64_GOTPCRELX: u32 = 41;
+pub const R_X86_64_REX_GOTPCRELX: u32 = 42;
+
+const PAGE_BYTES: u64 = 4096;
+const PLT_ENTRY_BYTES: u64 = 16;
+const GOT_ENTRY_BYTES: u64 = 8;
+const BUILD_ID_BYTES: usize = 20;
+const NOTE_HEADER_BYTES: usize = 16;
+const EH_FRAME_HDR_HEADER_BYTES: u64 = 12;
+const DYNAMIC_ENTRY_BYTES: u64 = 16;
+const VERNEED_ENTRY_BYTES: u64 = 16;
+const GNU_HASH_SHIFT: u32 = 26;
+const TLS_MODULE_EXECUTABLE: u64 = 1;
+const DEFAULT_INTERPRETER: &str = "/lib64/ld-linux-x86-64.so.2";
+const UNDEFINED_REPORTED_MAX: usize = 64;
+const SHF_EXCLUDE_ALLOC_MASK: u64 = elf::SHF_WRITE | elf::SHF_ALLOC | elf::SHF_EXECINSTR | elf::SHF_TLS;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Target {
+    Section { object: u32, section: u32, offset: u64 },
+    Absolute(u64),
+    Shared(u32),
+    Synthetic(u32),
+    Zero,
+    Undefined(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum GotKey {
+    Address(Target),
+    TlsGd(Target),
+    TlsLd,
+    TpOff(Target),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Synthetic {
+    None,
+    Interp,
+    BuildId,
+    Dynsym,
+    Dynstr,
+    GnuHash,
+    Versym,
+    Verneed,
+    RelaDyn,
+    Plt,
+    Got,
+    Dynamic,
+    EhFrame,
+    EhFrameHdr,
+}
+
+struct Out<'a> {
+    name: &'a [u8],
+    kind: u32,
+    flags: u64,
+    align: u64,
+    entsize: u64,
+    synthetic: Synthetic,
+    members: Vec<(u32, u32)>,
+    size: u64,
+    address: u64,
+    class: u8,
+    rank: u8,
+}
+
+type VerneedFile = (u32, Vec<(u32, u32, u16)>);
+
+#[derive(Default)]
+struct SymbolTable {
+    present: bool,
+    offset: u64,
+    count: u64,
+    locals: u64,
+    strings_offset: u64,
+    strings_bytes: u64,
+}
+
+struct Dyn {
+    offset: u64,
+    info: u64,
+    addend: i64,
+}
+
+struct Segment {
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    address: u64,
+    file_bytes: u64,
+    memory_bytes: u64,
+    align: u64,
+}
+
+pub struct Image<'l, 'a> {
+    linker: &'l Linker<'a>,
+    frames: &'l mut [EhFrame],
+    got_slot: FastMap<GotKey, u32>,
+    got_keys: Vec<GotKey>,
+    got_slots: u32,
+    got_dynamic: u64,
+    section_dynamic: u64,
+    plt: Vec<u32>,
+    plt_index: FastMap<u32, u32>,
+    imports: Vec<u32>,
+    dynsym_index: FastMap<u32, u32>,
+    exports: Vec<u32>,
+    export_hashes: Vec<u32>,
+    undefined: Vec<String>,
+    outputs: Vec<Out<'a>>,
+    addresses: Vec<Vec<u64>>,
+    out_index: Vec<Vec<u32>>,
+    dynstr: Vec<u8>,
+    dynstr_map: FastMap<Vec<u8>, u32>,
+    needed: Vec<u32>,
+    runpath: Option<u32>,
+    versym: Vec<u16>,
+    verneed: Vec<VerneedFile>,
+    dynamic_tags: Vec<u64>,
+    gnu_hash_buckets: u32,
+    gnu_hash_mask_words: u32,
+    eh_fdes: u64,
+    eh_bytes: u64,
+    tls_start: u64,
+    tls_bytes: u64,
+    tls_align: u64,
+    segments: Vec<Segment>,
+    phdr_count: u64,
+    file_bytes: u64,
+    image_end: u64,
+    text_end: u64,
+    data_end: u64,
+    shstrtab: Vec<u8>,
+    shstrtab_offset: u64,
+    symtab: SymbolTable,
+    section_headers_offset: u64,
+    synthetic_values: FastMap<u32, u64>,
+}
+
+fn output_name(name: &[u8], kind: u32, flags: u64) -> &[u8] {
+    if flags & elf::SHF_TLS != 0 {
+        return if kind == elf::SHT_NOBITS { b".tbss" } else { b".tdata" };
+    }
+    const PREFIXES: &[&[u8]] = &[
+        b".text",
+        b".rodata",
+        b".data.rel.ro",
+        b".data",
+        b".bss.rel.ro",
+        b".bss",
+        b".gcc_except_table",
+        b".init_array",
+        b".fini_array",
+        b".preinit_array",
+        b".ctors",
+        b".dtors",
+        b".ldata",
+        b".lrodata",
+        b".lbss",
+    ];
+    for &prefix in PREFIXES {
+        if name.starts_with(prefix) && (name.len() == prefix.len() || name[prefix.len()] == b'.') {
+            return prefix;
+        }
+    }
+    name
+}
+
+fn relro(name: &[u8], kind: u32, flags: u64) -> bool {
+    flags & elf::SHF_TLS != 0
+        || matches!(kind, elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY)
+        || matches!(
+            name,
+            b".init_array"
+                | b".fini_array"
+                | b".preinit_array"
+                | b".data.rel.ro"
+                | b".bss.rel.ro"
+                | b".dynamic"
+                | b".got"
+                | b".ctors"
+                | b".dtors"
+                | b".jcr"
+        )
+}
+
+fn class_rank(name: &[u8], kind: u32, flags: u64) -> (u8, u8) {
+    if flags & elf::SHF_EXECINSTR != 0 {
+        let rank = match name {
+            b".init" => 0,
+            b".plt" => 1,
+            b".text" => 2,
+            b".fini" => 4,
+            _ => 3,
+        };
+        return (1, rank);
+    }
+    if flags & elf::SHF_WRITE == 0 {
+        let rank = match name {
+            b".interp" => 0,
+            _ if kind == elf::SHT_NOTE => 1,
+            b".dynsym" => 2,
+            b".gnu.version" => 3,
+            b".gnu.version_r" => 4,
+            b".gnu.hash" => 5,
+            b".dynstr" => 6,
+            b".rela.dyn" => 7,
+            b".rodata" => 8,
+            b".eh_frame_hdr" => 10,
+            b".eh_frame" => 11,
+            b".gcc_except_table" => 12,
+            _ => 9,
+        };
+        return (0, rank);
+    }
+    if relro(name, kind, flags) {
+        let rank = match name {
+            b".tdata" => 0,
+            b".tbss" => 1,
+            b".preinit_array" => 2,
+            b".init_array" => 3,
+            b".fini_array" => 4,
+            b".data.rel.ro" => 5,
+            b".dynamic" => 7,
+            b".got" => 8,
+            _ => 6,
+        };
+        return (2, rank);
+    }
+    let rank = match name {
+        b".data" => 0,
+        b".bss" => 2,
+        _ if kind == elf::SHT_NOBITS => 3,
+        _ => 1,
+    };
+    (3, rank)
+}
+
+fn init_priority(name: &[u8]) -> u32 {
+    for prefix in [&b".init_array."[..], b".fini_array.", b".preinit_array."] {
+        if let Some(digits) = name.strip_prefix(prefix) {
+            return std::str::from_utf8(digits)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(u32::MAX - 1);
+        }
+    }
+    u32::MAX
+}
+
+fn gnu_hash(name: &[u8]) -> u32 {
+    name.iter()
+        .fold(5381u32, |hash, &byte| hash.wrapping_mul(33).wrapping_add(byte as u32))
+}
+
+fn elf_hash(name: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    for &byte in name {
+        hash = (hash << 4).wrapping_add(byte as u32);
+        let high = hash & 0xf000_0000;
+        if high != 0 {
+            hash ^= high >> 24;
+        }
+        hash &= !high;
+    }
+    hash
+}
+
+fn fits_i32(value: i64) -> bool {
+    value >= i32::MIN as i64 && value <= i32::MAX as i64
+}
+
+impl<'l, 'a> Image<'l, 'a> {
+    pub fn new(linker: &'l Linker<'a>, frames: &'l mut [EhFrame]) -> Image<'l, 'a> {
+        Image {
+            linker,
+            frames,
+            got_slot: FastMap::default(),
+            got_keys: Vec::new(),
+            got_slots: 0,
+            got_dynamic: 0,
+            section_dynamic: 0,
+            plt: Vec::new(),
+            plt_index: FastMap::default(),
+            imports: Vec::new(),
+            dynsym_index: FastMap::default(),
+            exports: Vec::new(),
+            export_hashes: Vec::new(),
+            undefined: Vec::new(),
+            outputs: Vec::new(),
+            addresses: Vec::new(),
+            out_index: Vec::new(),
+            dynstr: vec![0],
+            dynstr_map: FastMap::default(),
+            needed: Vec::new(),
+            runpath: None,
+            versym: Vec::new(),
+            verneed: Vec::new(),
+            dynamic_tags: Vec::new(),
+            gnu_hash_buckets: 1,
+            gnu_hash_mask_words: 1,
+            eh_fdes: 0,
+            eh_bytes: 0,
+            tls_start: 0,
+            tls_bytes: 0,
+            tls_align: 1,
+            segments: Vec::new(),
+            phdr_count: 0,
+            file_bytes: 0,
+            image_end: 0,
+            text_end: 0,
+            data_end: 0,
+            shstrtab: vec![0],
+            shstrtab_offset: 0,
+            symtab: SymbolTable::default(),
+            section_headers_offset: 0,
+            synthetic_values: FastMap::default(),
+        }
+    }
+
+    pub fn build(mut self) -> Result<Vec<u8>, LinkError> {
+        self.scan()?;
+        self.dynamic_symbols();
+        self.layout()?;
+        self.write()
+    }
+
+    fn global_target(&self, id: u32) -> Target {
+        let symbol = &self.linker.symbols[id as usize];
+        match symbol.state {
+            State::Defined { object, index } => {
+                let sym = self.linker.objects[object as usize].symbol(index);
+                if sym.shndx == elf::SHN_ABS {
+                    Target::Absolute(sym.value)
+                } else if sym.regular() {
+                    Target::Section {
+                        object,
+                        section: sym.shndx,
+                        offset: sym.value,
+                    }
+                } else {
+                    Target::Zero
+                }
+            }
+            State::Shared { .. } => Target::Shared(id),
+            State::Synthetic => Target::Synthetic(id),
+            State::Undefined | State::Lazy { .. } => Target::Undefined(id),
+        }
+    }
+
+    fn target(&self, object: u32, index: u32) -> Target {
+        let file = &self.linker.objects[object as usize];
+        if let Some(id) = file.global(index)
+            && id != u32::MAX
+        {
+            let target = self.global_target(id);
+            if matches!(target, Target::Undefined(_)) && file.symbol(index).weak() {
+                return Target::Zero;
+            }
+            return target;
+        }
+        if index == 0 {
+            return Target::Zero;
+        }
+        let sym = file.symbol(index);
+        if sym.shndx == elf::SHN_ABS {
+            Target::Absolute(sym.value)
+        } else if sym.regular() {
+            Target::Section {
+                object,
+                section: sym.shndx,
+                offset: sym.value,
+            }
+        } else {
+            Target::Zero
+        }
+    }
+
+    fn import(&mut self, id: u32) {
+        if !self.dynsym_index.contains_key(&id) {
+            self.imports.push(id);
+            self.dynsym_index.insert(id, self.imports.len() as u32);
+        }
+    }
+
+    fn got(&mut self, key: GotKey) {
+        if self.got_slot.contains_key(&key) {
+            return;
+        }
+        self.got_slot.insert(key, self.got_slots);
+        self.got_keys.push(key);
+        let (slots, dynamic) = match key {
+            GotKey::Address(Target::Section { .. } | Target::Synthetic(_) | Target::Shared(_)) => (1, 1),
+            GotKey::Address(_) => (1, 0),
+            GotKey::TlsGd(Target::Shared(_)) => (2, 2),
+            GotKey::TlsGd(_) | GotKey::TlsLd => (2, 0),
+            GotKey::TpOff(Target::Shared(_)) => (1, 1),
+            GotKey::TpOff(_) => (1, 0),
+        };
+        self.got_slots += slots;
+        self.got_dynamic += dynamic;
+        if let GotKey::Address(Target::Shared(id)) | GotKey::TlsGd(Target::Shared(id)) | GotKey::TpOff(Target::Shared(id)) = key {
+            self.import(id);
+        }
+    }
+
+    fn symbol_label(&self, object: u32, index: u32) -> String {
+        let file = &self.linker.objects[object as usize];
+        let sym = file.symbol(index);
+        let name = if sym.kind() == elf::STT_SECTION && sym.regular() {
+            file.section_name(sym.shndx)
+        } else {
+            file.symbol_name(&sym)
+        };
+        format!("{} in {}", String::from_utf8_lossy(name), self.linker.names[file.file as usize])
+    }
+
+    fn shared_kind(&self, id: u32) -> u8 {
+        match self.linker.symbols[id as usize].state {
+            State::Shared { file, index } => self.linker.shared[file as usize].symbol(index).kind(),
+            _ => elf::STT_NOTYPE,
+        }
+    }
+
+    fn scan_rela(&mut self, object: u32, rela: elf::Rela, writable: bool) -> Result<(), LinkError> {
+        if rela.kind == R_X86_64_NONE {
+            return Ok(());
+        }
+        let target = self.target(object, rela.symbol);
+        if let Target::Undefined(id) = target {
+            if self.undefined.len() < UNDEFINED_REPORTED_MAX {
+                let name = String::from_utf8_lossy(self.linker.symbols[id as usize].name).into_owned();
+                let referenced = format!(
+                    "{name} (referenced from {})",
+                    self.linker.names[self.linker.objects[object as usize].file as usize]
+                );
+                if !self.undefined.iter().any(|seen| seen.starts_with(&format!("{name} "))) {
+                    self.undefined.push(referenced);
+                }
+            }
+            return Ok(());
+        }
+        match rela.kind {
+            R_X86_64_64 => match target {
+                Target::Section { .. } | Target::Synthetic(_) | Target::Shared(_) => {
+                    if !writable {
+                        return Err(LinkError::Unsupported(format!(
+                            "text relocation R_X86_64_64 against {}",
+                            self.symbol_label(object, rela.symbol)
+                        )));
+                    }
+                    self.section_dynamic += 1;
+                    if let Target::Shared(id) = target {
+                        self.import(id);
+                    }
+                }
+                _ => {}
+            },
+            R_X86_64_PC32 | R_X86_64_PLT32 => {
+                if let Target::Shared(id) = target {
+                    let kind = self.shared_kind(id);
+                    if kind != elf::STT_FUNC && kind != elf::STT_GNU_IFUNC {
+                        return Err(LinkError::Unsupported(format!(
+                            "copy relocation for {}",
+                            self.symbol_label(object, rela.symbol)
+                        )));
+                    }
+                    if !self.plt_index.contains_key(&id) {
+                        self.plt_index.insert(id, self.plt.len() as u32);
+                        self.plt.push(id);
+                    }
+                    self.got(GotKey::Address(target));
+                }
+            }
+            R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => self.got(GotKey::Address(target)),
+            R_X86_64_32 | R_X86_64_32S | R_X86_64_PC64 | R_X86_64_TPOFF32 => {
+                let absolute = matches!(target, Target::Absolute(_) | Target::Zero);
+                let shared = matches!(target, Target::Shared(_));
+                if (rela.kind == R_X86_64_32 || rela.kind == R_X86_64_32S) && !absolute || shared {
+                    return Err(LinkError::Unsupported(format!(
+                        "relocation {} against {} in a position-independent executable",
+                        rela.kind,
+                        self.symbol_label(object, rela.symbol)
+                    )));
+                }
+            }
+            R_X86_64_TLSGD => self.got(GotKey::TlsGd(target)),
+            R_X86_64_TLSLD => self.got(GotKey::TlsLd),
+            R_X86_64_GOTTPOFF => self.got(GotKey::TpOff(target)),
+            R_X86_64_DTPOFF32 | R_X86_64_DTPOFF64 | R_X86_64_GOTOFF64 | R_X86_64_GOTPC32 | R_X86_64_GOTPC64 => {}
+            _ => {
+                return Err(LinkError::Unsupported(format!(
+                    "relocation type {} against {}",
+                    rela.kind,
+                    self.symbol_label(object, rela.symbol)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn scan(&mut self) -> Result<(), LinkError> {
+        let linker = self.linker;
+        for (object_index, object) in linker.objects.iter().enumerate() {
+            for section in 0..object.sections.len() {
+                if object.state[section] != STATE_LIVE {
+                    continue;
+                }
+                let writable = object.sections[section].flags & elf::SHF_WRITE != 0;
+                let table = object.relocations(section as u32);
+                let count = object.symbol_count();
+                for index in 0..table.len() / elf::RELA_BYTES {
+                    let rela = elf::rela_at(table, index);
+                    if rela.symbol >= count {
+                        return Err(LinkError::Malformed {
+                            file: linker.names[object.file as usize].clone(),
+                            what: "relocation symbol out of range".to_string(),
+                        });
+                    }
+                    self.scan_rela(object_index as u32, rela, writable)?;
+                }
+            }
+        }
+        let mut eh_bytes = 0u64;
+        let mut eh_fdes = 0u64;
+        for frame_index in 0..self.frames.len() {
+            let object = self.frames[frame_index].object;
+            let section = self.frames[frame_index].section;
+            let table = linker.objects[object as usize].relocations(section);
+            for record_index in 0..self.frames[frame_index].records.len() {
+                let record = self.frames[frame_index].records[record_index];
+                if !record.live {
+                    continue;
+                }
+                self.frames[frame_index].records[record_index].output = eh_bytes as u32;
+                eh_bytes += record.size as u64;
+                if record.cie != NONE {
+                    eh_fdes += 1;
+                }
+                for index in record.relocation_first..record.relocation_end {
+                    self.scan_rela(object, elf::rela_at(table, index as usize), false)?;
+                }
+            }
+        }
+        if eh_bytes + 4 > u32::MAX as u64 {
+            return Err(LinkError::Overflow(".eh_frame larger than 4 GiB".to_string()));
+        }
+        self.eh_bytes = if self.frames.is_empty() { 0 } else { eh_bytes + 4 };
+        self.eh_fdes = eh_fdes;
+        if !self.undefined.is_empty() {
+            return Err(LinkError::Undefined(std::mem::take(&mut self.undefined)));
+        }
+        Ok(())
+    }
+
+    fn string(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&offset) = self.dynstr_map.get(bytes) {
+            return offset;
+        }
+        let offset = self.dynstr.len() as u32;
+        self.dynstr.extend_from_slice(bytes);
+        self.dynstr.push(0);
+        self.dynstr_map.insert(bytes.to_vec(), offset);
+        offset
+    }
+
+    fn soname(&self, file: u32) -> Vec<u8> {
+        let shared = &self.linker.shared[file as usize];
+        if !shared.soname.is_empty() {
+            return shared.soname.to_vec();
+        }
+        shared.path.rsplit('/').next().unwrap_or(&shared.path).as_bytes().to_vec()
+    }
+
+    fn dynamic_symbols(&mut self) {
+        let linker = self.linker;
+        for (file, shared) in linker.shared.iter().enumerate() {
+            if shared.needed {
+                let name = self.soname(file as u32);
+                let offset = self.string(&name);
+                self.needed.push(offset);
+            }
+        }
+        if !linker.options.runpath.is_empty() {
+            let joined = linker.options.runpath.join(":");
+            self.runpath = Some(self.string(joined.as_bytes()));
+        }
+        let mut exports: Vec<(u32, u32)> = Vec::new();
+        for (id, symbol) in linker.symbols.iter().enumerate() {
+            let State::Defined { object, index } = symbol.state else { continue };
+            if symbol.flags & EXPORT == 0 && !linker.options.export_dynamic {
+                continue;
+            }
+            let sym = linker.objects[object as usize].symbol(index);
+            let visible = sym.visibility() == elf::STV_DEFAULT || sym.visibility() == elf::STV_PROTECTED;
+            if visible && sym.binding() != elf::STB_LOCAL && symbol.version.is_empty() {
+                exports.push((gnu_hash(symbol.name), id as u32));
+            }
+        }
+        let buckets = (exports.len() as u32 / 4).max(1);
+        let mask_words = (exports.len() as u32 * 12 / 64).max(1).next_power_of_two();
+        exports.sort_by_key(|&(hash, id)| (hash % buckets, id));
+        self.gnu_hash_buckets = buckets;
+        self.gnu_hash_mask_words = mask_words;
+        self.export_hashes = exports.iter().map(|&(hash, _)| hash).collect();
+        self.exports = exports.iter().map(|&(_, id)| id).collect();
+        let first_export = self.imports.len() as u32 + 1;
+        for (offset, &id) in self.exports.clone().iter().enumerate() {
+            self.dynsym_index.insert(id, first_export + offset as u32);
+        }
+        self.versym = vec![0];
+        let mut version_index: FastMap<(u32, u16), u16> = FastMap::default();
+        let mut next_version = 2u16;
+        for position in 0..self.imports.len() {
+            let id = self.imports[position];
+            let symbol = &linker.symbols[id as usize];
+            self.string(symbol.name);
+            let State::Shared { file, index } = symbol.state else {
+                unreachable!()
+            };
+            let shared = &linker.shared[file as usize];
+            let version = shared.version(index) & elf::VERSYM_INDEX;
+            if version <= elf::VERSION_BASE || !shared.needed {
+                self.versym.push(elf::VERSION_BASE);
+                continue;
+            }
+            let assigned = match version_index.get(&(file, version)) {
+                Some(&assigned) => assigned,
+                None => {
+                    let assigned = next_version;
+                    next_version += 1;
+                    version_index.insert((file, version), assigned);
+                    let file_name = self.soname(file);
+                    let file_offset = self.string(&file_name);
+                    let version_name = shared.version_name(version);
+                    let name_offset = self.string(version_name);
+                    let entry = (elf_hash(version_name), name_offset, assigned);
+                    match self.verneed.iter_mut().find(|(offset, _)| *offset == file_offset) {
+                        Some((_, versions)) => versions.push(entry),
+                        None => self.verneed.push((file_offset, vec![entry])),
+                    }
+                    assigned
+                }
+            };
+            self.versym.push(assigned);
+        }
+        for position in 0..self.exports.len() {
+            let name = linker.symbols[self.exports[position] as usize].name;
+            self.string(name);
+            self.versym.push(elf::VERSION_BASE);
+        }
+    }
+
+    fn dynsym_count(&self) -> u64 {
+        1 + self.imports.len() as u64 + self.exports.len() as u64
+    }
+
+    fn gnu_hash_bytes(&self) -> u64 {
+        16 + 8 * self.gnu_hash_mask_words as u64 + 4 * self.gnu_hash_buckets as u64 + 4 * self.exports.len() as u64
+    }
+
+    fn verneed_bytes(&self) -> u64 {
+        self.verneed
+            .iter()
+            .map(|(_, versions)| VERNEED_ENTRY_BYTES * (1 + versions.len() as u64))
+            .sum()
+    }
+
+    fn add_synthetic(&mut self, name: &'static [u8], kind: u32, flags: u64, align: u64, size: u64, synthetic: Synthetic) {
+        let (class, rank) = class_rank(name, kind, flags);
+        let entsize = match synthetic {
+            Synthetic::Dynsym => elf::SYM_BYTES as u64,
+            Synthetic::RelaDyn => elf::RELA_BYTES as u64,
+            Synthetic::Dynamic => DYNAMIC_ENTRY_BYTES,
+            Synthetic::Got => GOT_ENTRY_BYTES,
+            Synthetic::Versym => 2,
+            _ => 0,
+        };
+        self.outputs.push(Out {
+            name,
+            kind,
+            flags,
+            align,
+            entsize,
+            synthetic,
+            members: Vec::new(),
+            size,
+            address: 0,
+            class,
+            rank,
+        });
+    }
+
+    fn collect(&mut self) {
+        let linker = self.linker;
+        let mut by_name: FastMap<&'a [u8], u32> = FastMap::default();
+        self.addresses = linker.objects.iter().map(|object| vec![u64::MAX; object.sections.len()]).collect();
+        self.out_index = linker.objects.iter().map(|object| vec![u32::MAX; object.sections.len()]).collect();
+        for (object_index, object) in linker.objects.iter().enumerate() {
+            for section in 0..object.sections.len() {
+                if object.state[section] != STATE_LIVE {
+                    continue;
+                }
+                let header = object.sections[section];
+                let name = output_name(object.section_name(section as u32), header.kind, header.flags);
+                let index = match by_name.get(name) {
+                    Some(&index) => index,
+                    None => {
+                        let index = self.outputs.len() as u32;
+                        let kind = if header.kind == elf::SHT_NOBITS {
+                            elf::SHT_NOBITS
+                        } else {
+                            header.kind
+                        };
+                        let (class, rank) = class_rank(name, kind, header.flags);
+                        self.outputs.push(Out {
+                            name,
+                            kind,
+                            flags: header.flags & SHF_EXCLUDE_ALLOC_MASK,
+                            align: 1,
+                            entsize: 0,
+                            synthetic: Synthetic::None,
+                            members: Vec::new(),
+                            size: 0,
+                            address: 0,
+                            class,
+                            rank,
+                        });
+                        by_name.insert(name, index);
+                        index
+                    }
+                };
+                let out = &mut self.outputs[index as usize];
+                out.align = out.align.max(header.align);
+                out.flags |= header.flags & SHF_EXCLUDE_ALLOC_MASK;
+                if header.kind != elf::SHT_NOBITS && out.kind == elf::SHT_NOBITS {
+                    out.kind = elf::SHT_PROGBITS;
+                }
+                out.members.push((object_index as u32, section as u32));
+            }
+        }
+        for out in &mut self.outputs {
+            if out.kind == elf::SHT_NOBITS && out.flags & elf::SHF_TLS == 0 && out.class != 3 {
+                out.kind = elf::SHT_PROGBITS;
+            }
+            if matches!(out.name, b".init_array" | b".fini_array" | b".preinit_array") {
+                out.members
+                    .sort_by_key(|&(object, section)| init_priority(linker.objects[object as usize].section_name(section)));
+            }
+        }
+    }
+}
+
+impl<'l, 'a> Image<'l, 'a> {
+    fn layout(&mut self) -> Result<(), LinkError> {
+        self.collect();
+        let linker = self.linker;
+        let options = linker.options;
+        let interpreter = options.dynamic_linker.clone().unwrap_or_else(|| DEFAULT_INTERPRETER.to_string());
+        let alloc = elf::SHF_ALLOC;
+        let write = elf::SHF_WRITE;
+        self.add_synthetic(
+            b".interp",
+            elf::SHT_PROGBITS,
+            alloc,
+            1,
+            interpreter.len() as u64 + 1,
+            Synthetic::Interp,
+        );
+        if options.build_id {
+            self.add_synthetic(
+                b".note.gnu.build-id",
+                elf::SHT_NOTE,
+                alloc,
+                4,
+                (NOTE_HEADER_BYTES + BUILD_ID_BYTES) as u64,
+                Synthetic::BuildId,
+            );
+        }
+        let dynsym_bytes = self.dynsym_count() * elf::SYM_BYTES as u64;
+        self.add_synthetic(b".dynsym", elf::SHT_DYNSYM, alloc, 8, dynsym_bytes, Synthetic::Dynsym);
+        self.add_synthetic(
+            b".gnu.version",
+            elf::SHT_GNU_VERSYM,
+            alloc,
+            2,
+            self.dynsym_count() * 2,
+            Synthetic::Versym,
+        );
+        if !self.verneed.is_empty() {
+            self.add_synthetic(
+                b".gnu.version_r",
+                elf::SHT_GNU_VERNEED,
+                alloc,
+                4,
+                self.verneed_bytes(),
+                Synthetic::Verneed,
+            );
+        }
+        self.add_synthetic(b".gnu.hash", elf::SHT_GNU_HASH, alloc, 8, self.gnu_hash_bytes(), Synthetic::GnuHash);
+        let rela_bytes = (self.section_dynamic + self.got_dynamic) * elf::RELA_BYTES as u64;
+        self.add_synthetic(b".rela.dyn", elf::SHT_RELA, alloc, 8, rela_bytes, Synthetic::RelaDyn);
+        if !self.plt.is_empty() {
+            let plt_bytes = self.plt.len() as u64 * PLT_ENTRY_BYTES;
+            self.add_synthetic(
+                b".plt",
+                elf::SHT_PROGBITS,
+                alloc | elf::SHF_EXECINSTR,
+                16,
+                plt_bytes,
+                Synthetic::Plt,
+            );
+        }
+        self.add_synthetic(
+            b".got",
+            elf::SHT_PROGBITS,
+            alloc | write,
+            8,
+            self.got_slots as u64 * GOT_ENTRY_BYTES,
+            Synthetic::Got,
+        );
+        if self.eh_bytes > 0 {
+            self.add_synthetic(b".eh_frame", elf::SHT_PROGBITS, alloc, 8, self.eh_bytes, Synthetic::EhFrame);
+            if options.eh_frame_hdr {
+                let hdr_bytes = EH_FRAME_HDR_HEADER_BYTES + 8 * self.eh_fdes;
+                self.add_synthetic(b".eh_frame_hdr", elf::SHT_PROGBITS, alloc, 4, hdr_bytes, Synthetic::EhFrameHdr);
+            }
+        }
+        self.dynamic_tags = self.tags();
+        let dynamic_bytes = self.dynamic_tags.len() as u64 * DYNAMIC_ENTRY_BYTES;
+        self.add_synthetic(b".dynamic", elf::SHT_DYNAMIC, alloc | write, 8, dynamic_bytes, Synthetic::Dynamic);
+        let dynstr_bytes = self.dynstr.len() as u64;
+        self.add_synthetic(b".dynstr", elf::SHT_STRTAB, alloc, 1, dynstr_bytes, Synthetic::Dynstr);
+        for out in &mut self.outputs {
+            let (class, rank) = class_rank(out.name, out.kind, out.flags);
+            out.class = class;
+            out.rank = rank;
+        }
+        let mut order: Vec<u32> = (0..self.outputs.len() as u32).collect();
+        order.sort_by_key(|&index| {
+            let out = &self.outputs[index as usize];
+            (out.class, out.rank, index)
+        });
+        let mut sorted: Vec<Out<'a>> = Vec::with_capacity(self.outputs.len());
+        let mut taken: Vec<Option<Out<'a>>> = std::mem::take(&mut self.outputs).into_iter().map(Some).collect();
+        for &index in &order {
+            sorted.push(taken[index as usize].take().expect("each output section is placed once"));
+        }
+        self.outputs = sorted;
+        self.place_members();
+        self.assign_addresses();
+        self.synthetic_symbols();
+        Ok(())
+    }
+
+    fn tags(&self) -> Vec<u64> {
+        let linker = self.linker;
+        let mut tags = vec![elf::DT_NEEDED; self.needed.len()];
+        if self.runpath.is_some() {
+            tags.push(elf::DT_RUNPATH);
+        }
+        tags.extend_from_slice(&[
+            elf::DT_GNU_HASH,
+            elf::DT_STRTAB,
+            elf::DT_SYMTAB,
+            elf::DT_STRSZ,
+            elf::DT_SYMENT,
+            elf::DT_DEBUG,
+            elf::DT_RELA,
+            elf::DT_RELASZ,
+            elf::DT_RELAENT,
+            elf::DT_RELACOUNT,
+        ]);
+        let defined = |name: &[u8]| {
+            linker
+                .lookup(name)
+                .is_some_and(|id| matches!(linker.symbols[id as usize].state, State::Defined { .. }))
+        };
+        if defined(b"_init") {
+            tags.push(elf::DT_INIT);
+        }
+        if defined(b"_fini") {
+            tags.push(elf::DT_FINI);
+        }
+        let has = |name: &[u8]| self.outputs.iter().any(|out| out.name == name);
+        if has(b".preinit_array") {
+            tags.extend_from_slice(&[elf::DT_PREINIT_ARRAY, elf::DT_PREINIT_ARRAYSZ]);
+        }
+        if has(b".init_array") {
+            tags.extend_from_slice(&[elf::DT_INIT_ARRAY, elf::DT_INIT_ARRAYSZ]);
+        }
+        if has(b".fini_array") {
+            tags.extend_from_slice(&[elf::DT_FINI_ARRAY, elf::DT_FINI_ARRAYSZ]);
+        }
+        tags.push(elf::DT_VERSYM);
+        if !self.verneed.is_empty() {
+            tags.extend_from_slice(&[elf::DT_VERNEED, elf::DT_VERNEEDNUM]);
+        }
+        if linker.options.bind_now {
+            tags.push(elf::DT_FLAGS);
+        }
+        tags.push(elf::DT_FLAGS_1);
+        tags.push(elf::DT_NULL);
+        tags
+    }
+
+    fn place_members(&mut self) {
+        let linker = self.linker;
+        for (out_index, out) in self.outputs.iter_mut().enumerate() {
+            if out.synthetic != Synthetic::None {
+                continue;
+            }
+            let mut cursor = 0u64;
+            for &(object, section) in &out.members {
+                let header = linker.objects[object as usize].sections[section as usize];
+                cursor = align_up(cursor, header.align);
+                self.addresses[object as usize][section as usize] = cursor;
+                self.out_index[object as usize][section as usize] = out_index as u32;
+                cursor += header.size;
+            }
+            out.size = cursor;
+        }
+    }
+
+    fn segment_flags(class: u8) -> u32 {
+        match class {
+            0 => elf::PF_R,
+            1 => elf::PF_R | elf::PF_X,
+            _ => elf::PF_R | elf::PF_W,
+        }
+    }
+
+    fn assign_addresses(&mut self) {
+        let options = self.linker.options;
+        let classes: Vec<u8> = {
+            let mut classes: Vec<u8> = self.outputs.iter().map(|out| out.class).collect();
+            classes.dedup();
+            classes
+        };
+        let notes = self.outputs.iter().filter(|out| out.kind == elf::SHT_NOTE).count() as u64;
+        let tls = self.outputs.iter().any(|out| out.flags & elf::SHF_TLS != 0);
+        let relro = options.relro && classes.contains(&2);
+        let eh_frame_hdr = self.outputs.iter().any(|out| out.synthetic == Synthetic::EhFrameHdr);
+        self.phdr_count = 4 + classes.len() as u64 + notes + tls as u64 + relro as u64 + eh_frame_hdr as u64;
+        let mut cursor = (elf::EHDR_BYTES + elf::PHDR_BYTES * self.phdr_count as usize) as u64;
+        let mut loads: Vec<Segment> = Vec::new();
+        let mut file_end = cursor;
+        let mut previous_class = u8::MAX;
+        let mut tls_start = u64::MAX;
+        let mut tls_end = 0u64;
+        let mut tls_align = 1u64;
+        for out in &self.outputs {
+            if out.flags & elf::SHF_TLS != 0 {
+                tls_align = tls_align.max(out.align);
+            }
+        }
+        for index in 0..self.outputs.len() {
+            let class = self.outputs[index].class;
+            if class != previous_class {
+                if class != 0 {
+                    cursor = align_up(cursor, PAGE_BYTES);
+                }
+                let start = if class == 0 { 0 } else { cursor };
+                loads.push(Segment {
+                    kind: elf::PT_LOAD,
+                    flags: Self::segment_flags(class),
+                    offset: start,
+                    address: start,
+                    file_bytes: 0,
+                    memory_bytes: 0,
+                    align: PAGE_BYTES,
+                });
+                previous_class = class;
+            }
+            let out = &mut self.outputs[index];
+            let tls = out.flags & elf::SHF_TLS != 0;
+            let align = if tls && tls_start == u64::MAX { tls_align } else { out.align };
+            if tls && out.kind == elf::SHT_NOBITS {
+                let address = align_up(cursor, align);
+                out.address = address;
+                tls_start = tls_start.min(address);
+                tls_end = tls_end.max(address + out.size);
+                continue;
+            }
+            cursor = align_up(cursor, align);
+            out.address = cursor;
+            if tls {
+                tls_start = tls_start.min(cursor);
+                tls_end = tls_end.max(cursor + out.size);
+            }
+            cursor += out.size;
+            if out.kind != elf::SHT_NOBITS {
+                file_end = cursor;
+            }
+            let segment = loads.last_mut().expect("a segment is open");
+            segment.file_bytes = file_end.max(segment.offset) - segment.offset;
+            segment.memory_bytes = cursor - segment.address;
+        }
+        self.image_end = cursor;
+        self.data_end = file_end;
+        self.text_end = loads
+            .iter()
+            .find(|segment| segment.flags & elf::PF_X != 0)
+            .map_or(0, |segment| segment.address + segment.memory_bytes);
+        if tls_start != u64::MAX {
+            self.tls_start = tls_start;
+            self.tls_bytes = tls_end - tls_start;
+            self.tls_align = tls_align;
+        }
+        for (object, section) in self.out_index.iter().enumerate() {
+            for (index, &out) in section.iter().enumerate() {
+                if out != u32::MAX {
+                    self.addresses[object][index] += self.outputs[out as usize].address;
+                }
+            }
+        }
+        self.segments = self.program_headers(loads, relro, tls);
+        assert_eq!(self.segments.len() as u64, self.phdr_count);
+        for out in &self.outputs {
+            self.shstrtab.extend_from_slice(out.name);
+            self.shstrtab.push(0);
+        }
+        self.shstrtab.extend_from_slice(b".shstrtab\0");
+        self.shstrtab_offset = file_end;
+        let mut cursor = file_end + self.shstrtab.len() as u64;
+        if !options.strip_all {
+            self.shstrtab.extend_from_slice(b".symtab\0.strtab\0");
+            cursor = file_end + self.shstrtab.len() as u64;
+            let (locals, globals, strings) = self.symtab_plan();
+            self.symtab = SymbolTable {
+                present: true,
+                offset: align_up(cursor, 8),
+                count: 1 + locals + globals,
+                locals: 1 + locals,
+                strings_offset: 0,
+                strings_bytes: 1 + strings,
+            };
+            self.symtab.strings_offset = self.symtab.offset + self.symtab.count * elf::SYM_BYTES as u64;
+            cursor = self.symtab.strings_offset + self.symtab.strings_bytes;
+        }
+        self.section_headers_offset = align_up(cursor, 8);
+        self.file_bytes = self.section_headers_offset + (elf::SHDR_BYTES * self.section_header_count()) as u64;
+    }
+
+    fn section_header_count(&self) -> usize {
+        self.outputs.len() + 2 + if self.symtab.present { 2 } else { 0 }
+    }
+
+    fn listed(&self, object: u32, index: u32, sym: &elf::Sym) -> bool {
+        let file = &self.linker.objects[object as usize];
+        let live = |shndx: u32| file.state[shndx as usize] == STATE_LIVE;
+        if index < file.first_global {
+            if !matches!(sym.kind(), elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_TLS)
+                || sym.name == 0
+                || !sym.regular()
+                || !live(sym.shndx)
+            {
+                return false;
+            }
+            let name = file.symbol_name(sym);
+            return !name.is_empty() && !name.starts_with(b".L");
+        }
+        let Some(id) = file.global(index) else { return false };
+        if id == u32::MAX {
+            return false;
+        }
+        let defined_here =
+            matches!(self.linker.symbols[id as usize].state, State::Defined { object: owner, index: at } if owner == object && at == index);
+        defined_here && (sym.shndx == elf::SHN_ABS || (sym.regular() && live(sym.shndx)))
+    }
+
+    fn symtab_plan(&self) -> (u64, u64, u64) {
+        let (mut locals, mut globals, mut strings) = (0u64, 0u64, 0u64);
+        for (object_index, file) in self.linker.objects.iter().enumerate() {
+            for index in 1..file.symbol_count() {
+                let sym = file.symbol(index);
+                if self.listed(object_index as u32, index, &sym) {
+                    if index < file.first_global {
+                        locals += 1;
+                    } else {
+                        globals += 1;
+                    }
+                    strings += file.symbol_name(&sym).len() as u64 + 1;
+                }
+            }
+        }
+        (locals, globals, strings)
+    }
+
+    fn write_symtab(&self, out: &mut [u8]) {
+        if !self.symtab.present {
+            return;
+        }
+        let mut at = self.symtab.offset as usize + elf::SYM_BYTES;
+        let mut name = 1usize;
+        let strings = self.symtab.strings_offset as usize;
+        for pass_globals in [false, true] {
+            for (object_index, file) in self.linker.objects.iter().enumerate() {
+                let range = if pass_globals {
+                    file.first_global.max(1)..file.symbol_count()
+                } else {
+                    1..file.first_global
+                };
+                for index in range {
+                    let sym = file.symbol(index);
+                    if !self.listed(object_index as u32, index, &sym) {
+                        continue;
+                    }
+                    let text = file.symbol_name(&sym);
+                    out[strings + name..strings + name + text.len()].copy_from_slice(text);
+                    let (shndx, mut value) = if sym.shndx == elf::SHN_ABS {
+                        (elf::SHN_ABS as u16, sym.value)
+                    } else {
+                        let target = Target::Section {
+                            object: object_index as u32,
+                            section: sym.shndx,
+                            offset: sym.value,
+                        };
+                        (
+                            (self.out_index[object_index][sym.shndx as usize] + 1) as u16,
+                            self.value(target).unwrap_or(0),
+                        )
+                    };
+                    if sym.kind() == elf::STT_TLS {
+                        value = value.wrapping_sub(self.tls_start);
+                    }
+                    put_u32(out, at, name as u32);
+                    out[at + 4] = sym.info;
+                    out[at + 5] = sym.other;
+                    put_u16(out, at + 6, shndx);
+                    put_u64(out, at + 8, value);
+                    put_u64(out, at + 16, sym.size);
+                    name += text.len() + 1;
+                    at += elf::SYM_BYTES;
+                }
+            }
+        }
+        assert_eq!(at as u64, self.symtab.strings_offset);
+        assert_eq!(name as u64, self.symtab.strings_bytes);
+    }
+
+    fn output_named(&self, name: &[u8]) -> Option<&Out<'a>> {
+        self.outputs.iter().find(|out| out.name == name)
+    }
+
+    fn synthetic_address(&self, synthetic: Synthetic) -> (u64, u64) {
+        self.outputs
+            .iter()
+            .find(|out| out.synthetic == synthetic)
+            .map_or((0, 0), |out| (out.address, out.size))
+    }
+
+    fn program_headers(&self, loads: Vec<Segment>, relro: bool, tls: bool) -> Vec<Segment> {
+        let options = self.linker.options;
+        let headers = elf::PHDR_BYTES as u64 * self.phdr_count;
+        let mut segments = vec![Segment {
+            kind: elf::PT_PHDR,
+            flags: elf::PF_R,
+            offset: elf::EHDR_BYTES as u64,
+            address: elf::EHDR_BYTES as u64,
+            file_bytes: headers,
+            memory_bytes: headers,
+            align: 8,
+        }];
+        let (interp, interp_bytes) = self.synthetic_address(Synthetic::Interp);
+        segments.push(Segment {
+            kind: elf::PT_INTERP,
+            flags: elf::PF_R,
+            offset: interp,
+            address: interp,
+            file_bytes: interp_bytes,
+            memory_bytes: interp_bytes,
+            align: 1,
+        });
+        segments.extend(loads);
+        let (dynamic, dynamic_bytes) = self.synthetic_address(Synthetic::Dynamic);
+        segments.push(Segment {
+            kind: elf::PT_DYNAMIC,
+            flags: elf::PF_R | elf::PF_W,
+            offset: dynamic,
+            address: dynamic,
+            file_bytes: dynamic_bytes,
+            memory_bytes: dynamic_bytes,
+            align: 8,
+        });
+        if relro {
+            let start = self.outputs.iter().find(|out| out.class == 2).map_or(0, |out| out.address);
+            let end = self
+                .outputs
+                .iter()
+                .filter(|out| out.class == 2 && out.kind != elf::SHT_NOBITS)
+                .map(|out| out.address + out.size)
+                .max()
+                .unwrap_or(start);
+            let end = align_up(end, PAGE_BYTES);
+            segments.push(Segment {
+                kind: elf::PT_GNU_RELRO,
+                flags: elf::PF_R,
+                offset: start,
+                address: start,
+                file_bytes: end - start,
+                memory_bytes: end - start,
+                align: 1,
+            });
+        }
+        if let Some(out) = self.outputs.iter().find(|out| out.synthetic == Synthetic::EhFrameHdr) {
+            segments.push(Segment {
+                kind: elf::PT_GNU_EH_FRAME,
+                flags: elf::PF_R,
+                offset: out.address,
+                address: out.address,
+                file_bytes: out.size,
+                memory_bytes: out.size,
+                align: 4,
+            });
+        }
+        let stack_flags = if options.execstack {
+            elf::PF_R | elf::PF_W | elf::PF_X
+        } else {
+            elf::PF_R | elf::PF_W
+        };
+        segments.push(Segment {
+            kind: elf::PT_GNU_STACK,
+            flags: stack_flags,
+            offset: 0,
+            address: 0,
+            file_bytes: 0,
+            memory_bytes: 0,
+            align: 16,
+        });
+        for out in self.outputs.iter().filter(|out| out.kind == elf::SHT_NOTE) {
+            segments.push(Segment {
+                kind: elf::PT_NOTE,
+                flags: elf::PF_R,
+                offset: out.address,
+                address: out.address,
+                file_bytes: out.size,
+                memory_bytes: out.size,
+                align: out.align,
+            });
+        }
+        if tls {
+            let tdata_end = self
+                .outputs
+                .iter()
+                .filter(|out| out.flags & elf::SHF_TLS != 0 && out.kind != elf::SHT_NOBITS)
+                .map(|out| out.address + out.size)
+                .max();
+            let file_bytes = tdata_end.map_or(0, |end| end - self.tls_start);
+            segments.push(Segment {
+                kind: elf::PT_TLS,
+                flags: elf::PF_R,
+                offset: self.tls_start,
+                address: self.tls_start,
+                file_bytes,
+                memory_bytes: self.tls_bytes,
+                align: self.tls_align,
+            });
+        }
+        segments
+    }
+
+    fn synthetic_symbols(&mut self) {
+        let linker = self.linker;
+        let bounds = |name: &[u8]| self.output_named(name).map(|out| (out.address, out.address + out.size));
+        let mut values: FastMap<u32, u64> = FastMap::default();
+        for (id, symbol) in linker.symbols.iter().enumerate() {
+            if symbol.state != State::Synthetic {
+                continue;
+            }
+            let name = symbol.name;
+            let value = match name {
+                b"__ehdr_start" | b"__executable_start" | b"__dso_handle" => 0,
+                b"_GLOBAL_OFFSET_TABLE_" => self.synthetic_address(Synthetic::Got).0,
+                b"_DYNAMIC" => self.synthetic_address(Synthetic::Dynamic).0,
+                b"__init_array_start" => bounds(b".init_array").map_or(0, |(start, _)| start),
+                b"__init_array_end" => bounds(b".init_array").map_or(0, |(_, end)| end),
+                b"__fini_array_start" => bounds(b".fini_array").map_or(0, |(start, _)| start),
+                b"__fini_array_end" => bounds(b".fini_array").map_or(0, |(_, end)| end),
+                b"__preinit_array_start" => bounds(b".preinit_array").map_or(0, |(start, _)| start),
+                b"__preinit_array_end" => bounds(b".preinit_array").map_or(0, |(_, end)| end),
+                b"_end" | b"end" => self.image_end,
+                b"_etext" | b"etext" => self.text_end,
+                b"_edata" | b"edata" => self.data_end,
+                b"__bss_start" => bounds(b".bss").map_or(self.data_end, |(start, _)| start),
+                b"__GNU_EH_FRAME_HDR" => self.synthetic_address(Synthetic::EhFrameHdr).0,
+                b"__rela_iplt_start" | b"__rela_iplt_end" => 0,
+                b"_TLS_MODULE_BASE_" => self.tls_start,
+                _ => {
+                    if let Some(section) = name.strip_prefix(b"__start_") {
+                        bounds(section).map_or(0, |(start, _)| start)
+                    } else if let Some(section) = name.strip_prefix(b"__stop_") {
+                        bounds(section).map_or(0, |(_, end)| end)
+                    } else {
+                        0
+                    }
+                }
+            };
+            values.insert(id as u32, value);
+        }
+        self.synthetic_values = values;
+    }
+
+    fn tp_base(&self) -> u64 {
+        self.tls_start + align_up(self.tls_bytes, self.tls_align)
+    }
+
+    fn value(&self, target: Target) -> Result<u64, LinkError> {
+        Ok(match target {
+            Target::Section { object, section, offset } => {
+                let base = self.addresses[object as usize][section as usize];
+                if base == u64::MAX {
+                    let file = &self.linker.objects[object as usize];
+                    return Err(LinkError::Malformed {
+                        file: self.linker.names[file.file as usize].clone(),
+                        what: format!(
+                            "relocation against discarded or unallocated section {}",
+                            String::from_utf8_lossy(file.section_name(section))
+                        ),
+                    });
+                }
+                base.wrapping_add(offset)
+            }
+            Target::Absolute(value) => value,
+            Target::Shared(id) => match self.plt_index.get(&id) {
+                Some(&slot) => self.synthetic_address(Synthetic::Plt).0 + slot as u64 * PLT_ENTRY_BYTES,
+                None => 0,
+            },
+            Target::Synthetic(id) => self.synthetic_values.get(&id).copied().unwrap_or(0),
+            Target::Zero | Target::Undefined(_) => 0,
+        })
+    }
+
+    fn got_address(&self, key: GotKey) -> u64 {
+        let slot = *self.got_slot.get(&key).expect("every GOT reference was scanned");
+        self.synthetic_address(Synthetic::Got).0 + slot as u64 * GOT_ENTRY_BYTES
+    }
+}
+
+#[derive(Default)]
+struct Dynamics {
+    relative: Vec<Dyn>,
+    symbolic: Vec<Dyn>,
+}
+
+fn write_i32(bytes: &mut [u8], at: usize, value: i64) -> Result<(), ()> {
+    if !fits_i32(value) {
+        return Err(());
+    }
+    put_u32(bytes, at, value as i32 as u32);
+    Ok(())
+}
+
+fn relocation_bytes(kind: u32) -> usize {
+    match kind {
+        R_X86_64_64 | R_X86_64_PC64 | R_X86_64_DTPOFF64 | R_X86_64_GOTOFF64 | R_X86_64_GOTPC64 => 8,
+        R_X86_64_NONE => 0,
+        _ => 4,
+    }
+}
+
+fn digest(bytes: &[u8]) -> [u8; BUILD_ID_BYTES] {
+    let mut lanes = [0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4fu64, 0x1656_67b1_9e37_79f9u64];
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        lanes[0] = (lanes[0] ^ word).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
+        lanes[1] = lanes[1].wrapping_add(word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+        lanes[2] = (lanes[2] ^ lanes[0].wrapping_add(lanes[1])).rotate_left(17).wrapping_add(word);
+    }
+    for &byte in rest {
+        lanes[0] = (lanes[0] ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    lanes[1] ^= bytes.len() as u64;
+    let mut out = [0u8; BUILD_ID_BYTES];
+    out[..8].copy_from_slice(&lanes[0].wrapping_mul(0xff51_afd7_ed55_8ccd).to_le_bytes());
+    out[8..16].copy_from_slice(&lanes[1].wrapping_mul(0xc4ce_b9fe_1a85_ec53).to_le_bytes());
+    out[16..].copy_from_slice(&(lanes[2] as u32).to_le_bytes());
+    out
+}
+
+impl<'l, 'a> Image<'l, 'a> {
+    fn overflow(&self, object: u32, rela: elf::Rela) -> LinkError {
+        LinkError::Overflow(format!(
+            "relocation {} at offset {:#x} against {} out of range",
+            rela.kind,
+            rela.offset,
+            self.symbol_label(object, rela.symbol)
+        ))
+    }
+
+    fn dynsym_of(&self, id: u32) -> u64 {
+        *self.dynsym_index.get(&id).expect("every imported symbol has a dynamic symbol") as u64
+    }
+
+    fn relocate(
+        &self,
+        object: u32,
+        rela: elf::Rela,
+        bytes: &mut [u8],
+        at: usize,
+        place: u64,
+        dynamics: &mut Dynamics,
+    ) -> Result<(), LinkError> {
+        let target = self.target(object, rela.symbol);
+        let s = self.value(target)? as i64;
+        let a = rela.addend;
+        let p = place as i64;
+        let got_start = self.synthetic_address(Synthetic::Got).0 as i64;
+        let tls_start = self.tls_start as i64;
+        let result = match rela.kind {
+            R_X86_64_NONE => Ok(()),
+            R_X86_64_64 => {
+                match target {
+                    Target::Section { .. } | Target::Synthetic(_) => {
+                        dynamics.relative.push(Dyn {
+                            offset: place,
+                            info: R_X86_64_RELATIVE as u64,
+                            addend: s.wrapping_add(a),
+                        });
+                        put_u64(bytes, at, s.wrapping_add(a) as u64);
+                    }
+                    Target::Shared(id) => {
+                        dynamics.symbolic.push(Dyn {
+                            offset: place,
+                            info: (self.dynsym_of(id) << 32) | R_X86_64_64 as u64,
+                            addend: a,
+                        });
+                        put_u64(bytes, at, 0);
+                    }
+                    _ => put_u64(bytes, at, s.wrapping_add(a) as u64),
+                }
+                Ok(())
+            }
+            R_X86_64_PC32 | R_X86_64_PLT32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => write_i32(
+                bytes,
+                at,
+                (self.got_address(GotKey::Address(target)) as i64).wrapping_add(a).wrapping_sub(p),
+            ),
+            R_X86_64_32 => {
+                let value = s.wrapping_add(a);
+                if value < 0 || value > u32::MAX as i64 {
+                    Err(())
+                } else {
+                    put_u32(bytes, at, value as u32);
+                    Ok(())
+                }
+            }
+            R_X86_64_32S => write_i32(bytes, at, s.wrapping_add(a)),
+            R_X86_64_PC64 => {
+                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(p) as u64);
+                Ok(())
+            }
+            R_X86_64_TLSGD => write_i32(
+                bytes,
+                at,
+                (self.got_address(GotKey::TlsGd(target)) as i64).wrapping_add(a).wrapping_sub(p),
+            ),
+            R_X86_64_TLSLD => write_i32(bytes, at, (self.got_address(GotKey::TlsLd) as i64).wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_DTPOFF32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(tls_start)),
+            R_X86_64_DTPOFF64 => {
+                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(tls_start) as u64);
+                Ok(())
+            }
+            R_X86_64_GOTTPOFF => write_i32(
+                bytes,
+                at,
+                (self.got_address(GotKey::TpOff(target)) as i64).wrapping_add(a).wrapping_sub(p),
+            ),
+            R_X86_64_TPOFF32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(self.tp_base() as i64)),
+            R_X86_64_GOTOFF64 => {
+                put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(got_start) as u64);
+                Ok(())
+            }
+            R_X86_64_GOTPC32 => write_i32(bytes, at, got_start.wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_GOTPC64 => {
+                put_u64(bytes, at, got_start.wrapping_add(a).wrapping_sub(p) as u64);
+                Ok(())
+            }
+            other => unreachable!("relocation type {other} passed the scan"),
+        };
+        result.map_err(|()| self.overflow(object, rela))
+    }
+
+    fn write_sections(&self, out: &mut [u8], dynamics: &mut Dynamics) -> Result<(), LinkError> {
+        let linker = self.linker;
+        for output in &self.outputs {
+            if output.synthetic != Synthetic::None {
+                continue;
+            }
+            for &(object, section) in &output.members {
+                let file = &linker.objects[object as usize];
+                let header = file.sections[section as usize];
+                if header.kind == elf::SHT_NOBITS {
+                    continue;
+                }
+                let address = self.addresses[object as usize][section as usize];
+                let start = address as usize;
+                let size = header.size as usize;
+                let bytes = &mut out[start..start + size];
+                bytes.copy_from_slice(file.data(section));
+                let table = file.relocations(section);
+                for index in 0..table.len() / elf::RELA_BYTES {
+                    let rela = elf::rela_at(table, index);
+                    if rela
+                        .offset
+                        .checked_add(relocation_bytes(rela.kind) as u64)
+                        .is_none_or(|end| end > header.size)
+                    {
+                        return Err(LinkError::Malformed {
+                            file: linker.names[file.file as usize].clone(),
+                            what: format!("relocation offset {:#x} outside its section", rela.offset),
+                        });
+                    }
+                    self.relocate(object, rela, bytes, rela.offset as usize, address + rela.offset, dynamics)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_eh_frame(&self, out: &mut [u8], dynamics: &mut Dynamics) -> Result<Vec<(u64, u64)>, LinkError> {
+        let (eh_address, eh_bytes) = self.synthetic_address(Synthetic::EhFrame);
+        let mut fdes: Vec<(u64, u64)> = Vec::with_capacity(self.eh_fdes as usize);
+        if eh_bytes == 0 {
+            return Ok(fdes);
+        }
+        for frame in self.frames.iter() {
+            let file = &self.linker.objects[frame.object as usize];
+            let data = file.data(frame.section);
+            let table = file.relocations(frame.section);
+            for record in frame.records.iter().filter(|record| record.live) {
+                let at = (eh_address + record.output as u64) as usize;
+                let input = record.input as usize;
+                out[at..at + record.size as usize].copy_from_slice(&data[input..input + record.size as usize]);
+                if record.cie != NONE {
+                    let cie_output = frame.records[record.cie as usize].output;
+                    put_u32(out, at + 4, record.output + 4 - cie_output);
+                }
+                for index in record.relocation_first..record.relocation_end {
+                    let rela = elf::rela_at(table, index as usize);
+                    let delta = (rela.offset - record.input as u64) as usize;
+                    if delta + relocation_bytes(rela.kind) > record.size as usize {
+                        return Err(LinkError::Malformed {
+                            file: self.linker.names[file.file as usize].clone(),
+                            what: ".eh_frame relocation crosses its record".to_string(),
+                        });
+                    }
+                    self.relocate(frame.object, rela, out, at + delta, (at + delta) as u64, dynamics)?;
+                    if record.cie != NONE && index == record.relocation_first && delta == 8 {
+                        let pc = self.value(self.target(frame.object, rela.symbol))?.wrapping_add(rela.addend as u64);
+                        fdes.push((pc, at as u64));
+                    }
+                }
+            }
+        }
+        fdes.sort_unstable();
+        Ok(fdes)
+    }
+
+    fn write_got_plt(&self, out: &mut [u8], dynamics: &mut Dynamics) -> Result<(), LinkError> {
+        let got = self.synthetic_address(Synthetic::Got).0;
+        let tp_base = self.tp_base();
+        for &key in &self.got_keys {
+            let at = got + *self.got_slot.get(&key).expect("GOT key has a slot") as u64 * GOT_ENTRY_BYTES;
+            let index = at as usize;
+            match key {
+                GotKey::Address(Target::Shared(id)) => {
+                    dynamics.symbolic.push(Dyn {
+                        offset: at,
+                        info: (self.dynsym_of(id) << 32) | R_X86_64_GLOB_DAT as u64,
+                        addend: 0,
+                    });
+                }
+                GotKey::Address(target @ (Target::Section { .. } | Target::Synthetic(_))) => {
+                    let value = self.value(target)?;
+                    put_u64(out, index, value);
+                    dynamics.relative.push(Dyn {
+                        offset: at,
+                        info: R_X86_64_RELATIVE as u64,
+                        addend: value as i64,
+                    });
+                }
+                GotKey::Address(target) => put_u64(out, index, self.value(target)?),
+                GotKey::TlsGd(Target::Shared(id)) => {
+                    let symbol = self.dynsym_of(id) << 32;
+                    dynamics.symbolic.push(Dyn {
+                        offset: at,
+                        info: symbol | R_X86_64_DTPMOD64 as u64,
+                        addend: 0,
+                    });
+                    dynamics.symbolic.push(Dyn {
+                        offset: at + 8,
+                        info: symbol | R_X86_64_DTPOFF64 as u64,
+                        addend: 0,
+                    });
+                }
+                GotKey::TlsGd(target) => {
+                    put_u64(out, index, TLS_MODULE_EXECUTABLE);
+                    put_u64(out, index + 8, self.value(target)?.wrapping_sub(self.tls_start));
+                }
+                GotKey::TlsLd => put_u64(out, index, TLS_MODULE_EXECUTABLE),
+                GotKey::TpOff(Target::Shared(id)) => {
+                    dynamics.symbolic.push(Dyn {
+                        offset: at,
+                        info: (self.dynsym_of(id) << 32) | R_X86_64_TPOFF64 as u64,
+                        addend: 0,
+                    });
+                }
+                GotKey::TpOff(target) => put_u64(out, index, self.value(target)?.wrapping_sub(tp_base)),
+            }
+        }
+        let plt = self.synthetic_address(Synthetic::Plt).0;
+        for (slot, &id) in self.plt.iter().enumerate() {
+            let at = plt + slot as u64 * PLT_ENTRY_BYTES;
+            let index = at as usize;
+            let entry = &mut out[index..index + PLT_ENTRY_BYTES as usize];
+            entry.fill(0xcc);
+            entry[0] = 0xff;
+            entry[1] = 0x25;
+            let displacement = self.got_address(GotKey::Address(Target::Shared(id))) as i64 - (at as i64 + 6);
+            put_u32(entry, 2, displacement as i32 as u32);
+        }
+        Ok(())
+    }
+
+    fn write_dynsym(&self, out: &mut [u8]) {
+        let linker = self.linker;
+        let base = self.synthetic_address(Synthetic::Dynsym).0 as usize;
+        let mut at = base + elf::SYM_BYTES;
+        for &id in &self.imports {
+            let symbol = &linker.symbols[id as usize];
+            let binding = if symbol.flags & STRONG_REF != 0 {
+                elf::STB_GLOBAL
+            } else {
+                elf::STB_WEAK
+            };
+            let kind = match self.shared_kind(id) {
+                elf::STT_GNU_IFUNC => elf::STT_FUNC,
+                kind => kind,
+            };
+            put_u32(out, at, *self.dynstr_map.get(symbol.name).expect("import name interned"));
+            out[at + 4] = (binding << 4) | kind;
+            at += elf::SYM_BYTES;
+        }
+        for &id in &self.exports {
+            let symbol = &linker.symbols[id as usize];
+            let State::Defined { object, index } = symbol.state else {
+                unreachable!()
+            };
+            let sym = linker.objects[object as usize].symbol(index);
+            let binding = if sym.binding() == elf::STB_WEAK {
+                elf::STB_WEAK
+            } else {
+                elf::STB_GLOBAL
+            };
+            let target = self.global_target(id);
+            let (shndx, value) = match target {
+                Target::Section { object, section, .. } => (
+                    (self.out_index[object as usize][section as usize] + 1) as u16,
+                    self.value(target).unwrap_or(0),
+                ),
+                Target::Absolute(value) => (elf::SHN_ABS as u16, value),
+                _ => (0, 0),
+            };
+            put_u32(out, at, *self.dynstr_map.get(symbol.name).expect("export name interned"));
+            out[at + 4] = (binding << 4) | sym.kind();
+            out[at + 5] = sym.other & 0x3;
+            put_u16(out, at + 6, shndx);
+            put_u64(out, at + 8, value);
+            put_u64(out, at + 16, sym.size);
+            at += elf::SYM_BYTES;
+        }
+    }
+
+    fn write_gnu_hash(&self, out: &mut [u8]) {
+        let base = self.synthetic_address(Synthetic::GnuHash).0 as usize;
+        let buckets = self.gnu_hash_buckets;
+        let mask_words = self.gnu_hash_mask_words;
+        let first = 1 + self.imports.len() as u32;
+        put_u32(out, base, buckets);
+        put_u32(out, base + 4, first);
+        put_u32(out, base + 8, mask_words);
+        put_u32(out, base + 12, GNU_HASH_SHIFT);
+        let bloom = base + 16;
+        let bucket_base = bloom + 8 * mask_words as usize;
+        let chain_base = bucket_base + 4 * buckets as usize;
+        for (position, &hash) in self.export_hashes.iter().enumerate() {
+            let word = bloom + 8 * ((hash / 64) % mask_words) as usize;
+            let bits = (1u64 << (hash % 64)) | (1u64 << ((hash >> GNU_HASH_SHIFT) % 64));
+            let current = elf::u64_at(out, word);
+            put_u64(out, word, current | bits);
+            let bucket = hash % buckets;
+            let slot = bucket_base + 4 * bucket as usize;
+            if elf::u32_at(out, slot) == 0 {
+                put_u32(out, slot, first + position as u32);
+            }
+            let last = self.export_hashes.get(position + 1).is_none_or(|&next| next % buckets != bucket);
+            put_u32(out, chain_base + 4 * position, (hash & !1) | last as u32);
+        }
+    }
+
+    fn write_verneed(&self, out: &mut [u8]) {
+        let mut at = self.synthetic_address(Synthetic::Verneed).0 as usize;
+        for (file_index, (file, versions)) in self.verneed.iter().enumerate() {
+            let entry_bytes = VERNEED_ENTRY_BYTES as u32 * (1 + versions.len() as u32);
+            put_u16(out, at, 1);
+            put_u16(out, at + 2, versions.len() as u16);
+            put_u32(out, at + 4, *file);
+            put_u32(out, at + 8, VERNEED_ENTRY_BYTES as u32);
+            put_u32(out, at + 12, if file_index + 1 == self.verneed.len() { 0 } else { entry_bytes });
+            at += VERNEED_ENTRY_BYTES as usize;
+            for (version_index, &(hash, name, assigned)) in versions.iter().enumerate() {
+                put_u32(out, at, hash);
+                put_u16(out, at + 4, 0);
+                put_u16(out, at + 6, assigned);
+                put_u32(out, at + 8, name);
+                put_u32(
+                    out,
+                    at + 12,
+                    if version_index + 1 == versions.len() {
+                        0
+                    } else {
+                        VERNEED_ENTRY_BYTES as u32
+                    },
+                );
+                at += VERNEED_ENTRY_BYTES as usize;
+            }
+        }
+    }
+
+    fn dynamic_value(&self, tag: u64, needed: &mut usize, relative: usize) -> u64 {
+        let linker = self.linker;
+        let options = linker.options;
+        let symbol = |name: &[u8]| linker.lookup(name).map_or(0, |id| self.value(self.global_target(id)).unwrap_or(0));
+        let bounds = |name: &[u8]| self.output_named(name).map_or((0, 0), |out| (out.address, out.size));
+        match tag {
+            elf::DT_NEEDED => {
+                *needed += 1;
+                self.needed[*needed - 1] as u64
+            }
+            elf::DT_RUNPATH => self.runpath.unwrap_or(0) as u64,
+            elf::DT_GNU_HASH => self.synthetic_address(Synthetic::GnuHash).0,
+            elf::DT_STRTAB => self.synthetic_address(Synthetic::Dynstr).0,
+            elf::DT_SYMTAB => self.synthetic_address(Synthetic::Dynsym).0,
+            elf::DT_STRSZ => self.dynstr.len() as u64,
+            elf::DT_SYMENT => elf::SYM_BYTES as u64,
+            elf::DT_RELA => self.synthetic_address(Synthetic::RelaDyn).0,
+            elf::DT_RELASZ => self.synthetic_address(Synthetic::RelaDyn).1,
+            elf::DT_RELAENT => elf::RELA_BYTES as u64,
+            elf::DT_RELACOUNT => relative as u64,
+            elf::DT_INIT => symbol(b"_init"),
+            elf::DT_FINI => symbol(b"_fini"),
+            elf::DT_PREINIT_ARRAY => bounds(b".preinit_array").0,
+            elf::DT_PREINIT_ARRAYSZ => bounds(b".preinit_array").1,
+            elf::DT_INIT_ARRAY => bounds(b".init_array").0,
+            elf::DT_INIT_ARRAYSZ => bounds(b".init_array").1,
+            elf::DT_FINI_ARRAY => bounds(b".fini_array").0,
+            elf::DT_FINI_ARRAYSZ => bounds(b".fini_array").1,
+            elf::DT_VERSYM => self.synthetic_address(Synthetic::Versym).0,
+            elf::DT_VERNEED => self.synthetic_address(Synthetic::Verneed).0,
+            elf::DT_VERNEEDNUM => self.verneed.len() as u64,
+            elf::DT_FLAGS => elf::DF_BIND_NOW,
+            elf::DT_FLAGS_1 => elf::DF_1_PIE | if options.bind_now { elf::DF_1_NOW } else { 0 },
+            _ => 0,
+        }
+    }
+
+    fn write_tables(&self, out: &mut [u8], dynamics: &Dynamics, fdes: &[(u64, u64)]) {
+        let options = self.linker.options;
+        let interpreter = options.dynamic_linker.clone().unwrap_or_else(|| DEFAULT_INTERPRETER.to_string());
+        let (interp, _) = self.synthetic_address(Synthetic::Interp);
+        out[interp as usize..interp as usize + interpreter.len()].copy_from_slice(interpreter.as_bytes());
+        self.write_dynsym(out);
+        let dynstr = self.synthetic_address(Synthetic::Dynstr).0 as usize;
+        out[dynstr..dynstr + self.dynstr.len()].copy_from_slice(&self.dynstr);
+        let versym = self.synthetic_address(Synthetic::Versym).0 as usize;
+        for (index, &version) in self.versym.iter().enumerate() {
+            put_u16(out, versym + 2 * index, version);
+        }
+        self.write_verneed(out);
+        self.write_gnu_hash(out);
+        let mut at = self.synthetic_address(Synthetic::RelaDyn).0 as usize;
+        for entry in dynamics.relative.iter().chain(dynamics.symbolic.iter()) {
+            put_u64(out, at, entry.offset);
+            put_u64(out, at + 8, entry.info);
+            put_u64(out, at + 16, entry.addend as u64);
+            at += elf::RELA_BYTES;
+        }
+        let mut at = self.synthetic_address(Synthetic::Dynamic).0 as usize;
+        let mut needed = 0;
+        for &tag in &self.dynamic_tags {
+            put_u64(out, at, tag);
+            put_u64(out, at + 8, self.dynamic_value(tag, &mut needed, dynamics.relative.len()));
+            at += DYNAMIC_ENTRY_BYTES as usize;
+        }
+        let (hdr, _) = self.synthetic_address(Synthetic::EhFrameHdr);
+        if hdr != 0 {
+            let (eh, _) = self.synthetic_address(Synthetic::EhFrame);
+            let at = hdr as usize;
+            out[at..at + 4].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+            put_u32(out, at + 4, (eh as i64 - (hdr as i64 + 4)) as i32 as u32);
+            put_u32(out, at + 8, fdes.len() as u32);
+            for (index, &(pc, fde)) in fdes.iter().enumerate() {
+                let entry = at + EH_FRAME_HDR_HEADER_BYTES as usize + 8 * index;
+                put_u32(out, entry, (pc as i64 - hdr as i64) as i32 as u32);
+                put_u32(out, entry + 4, (fde as i64 - hdr as i64) as i32 as u32);
+            }
+        }
+    }
+
+    fn write_headers(&self, out: &mut [u8]) {
+        let linker = self.linker;
+        let entry = linker
+            .lookup(linker.options.entry.as_bytes())
+            .map(|id| self.value(self.global_target(id)).unwrap_or(0))
+            .filter(|&value| value != 0)
+            .or_else(|| self.output_named(b".text").map(|out| out.address))
+            .unwrap_or(0);
+        out[..16].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        put_u16(out, 16, elf::ET_DYN);
+        put_u16(out, 18, elf::EM_X86_64);
+        put_u32(out, 20, 1);
+        put_u64(out, 24, entry);
+        put_u64(out, 32, elf::EHDR_BYTES as u64);
+        put_u64(out, 40, self.section_headers_offset);
+        put_u32(out, 48, 0);
+        put_u16(out, 52, elf::EHDR_BYTES as u16);
+        put_u16(out, 54, elf::PHDR_BYTES as u16);
+        put_u16(out, 56, self.phdr_count as u16);
+        put_u16(out, 58, elf::SHDR_BYTES as u16);
+        put_u16(out, 60, self.section_header_count() as u16);
+        put_u16(out, 62, (self.outputs.len() + 1) as u16);
+        for (index, segment) in self.segments.iter().enumerate() {
+            let at = elf::EHDR_BYTES + index * elf::PHDR_BYTES;
+            put_u32(out, at, segment.kind);
+            put_u32(out, at + 4, segment.flags);
+            put_u64(out, at + 8, segment.offset);
+            put_u64(out, at + 16, segment.address);
+            put_u64(out, at + 24, segment.address);
+            put_u64(out, at + 32, segment.file_bytes);
+            put_u64(out, at + 40, segment.memory_bytes);
+            put_u64(out, at + 48, segment.align);
+        }
+        let shstrtab = self.shstrtab_offset as usize;
+        out[shstrtab..shstrtab + self.shstrtab.len()].copy_from_slice(&self.shstrtab);
+        let index_of = |synthetic: Synthetic| {
+            self.outputs
+                .iter()
+                .position(|out| out.synthetic == synthetic)
+                .map_or(0, |index| index as u32 + 1)
+        };
+        let dynstr = index_of(Synthetic::Dynstr);
+        let dynsym = index_of(Synthetic::Dynsym);
+        let mut name = 1u32;
+        for (index, output) in self.outputs.iter().enumerate() {
+            let at = self.section_headers_offset as usize + (index + 1) * elf::SHDR_BYTES;
+            let (link, info) = match output.synthetic {
+                Synthetic::Dynsym => (dynstr, 1),
+                Synthetic::GnuHash | Synthetic::Versym | Synthetic::RelaDyn => (dynsym, 0),
+                Synthetic::Verneed => (dynstr, self.verneed.len() as u32),
+                Synthetic::Dynamic => (dynstr, 0),
+                _ => (0, 0),
+            };
+            put_u32(out, at, name);
+            put_u32(out, at + 4, output.kind);
+            put_u64(out, at + 8, output.flags);
+            put_u64(out, at + 16, output.address);
+            put_u64(out, at + 24, output.address.min(self.data_end));
+            put_u64(out, at + 32, output.size);
+            put_u32(out, at + 40, link);
+            put_u32(out, at + 44, info);
+            put_u64(out, at + 48, output.align);
+            put_u64(out, at + 56, output.entsize);
+            name += output.name.len() as u32 + 1;
+        }
+        let at = self.section_headers_offset as usize + (self.outputs.len() + 1) * elf::SHDR_BYTES;
+        put_u32(out, at, name);
+        put_u32(out, at + 4, elf::SHT_STRTAB);
+        put_u64(out, at + 24, self.shstrtab_offset);
+        put_u64(out, at + 32, self.shstrtab.len() as u64);
+        put_u64(out, at + 48, 1);
+        if self.symtab.present {
+            let symtab_index = self.outputs.len() as u32 + 2;
+            let at = at + elf::SHDR_BYTES;
+            name += ".shstrtab".len() as u32 + 1;
+            put_u32(out, at, name);
+            put_u32(out, at + 4, elf::SHT_SYMTAB);
+            put_u64(out, at + 24, self.symtab.offset);
+            put_u64(out, at + 32, self.symtab.count * elf::SYM_BYTES as u64);
+            put_u32(out, at + 40, symtab_index + 1);
+            put_u32(out, at + 44, self.symtab.locals as u32);
+            put_u64(out, at + 48, 8);
+            put_u64(out, at + 56, elf::SYM_BYTES as u64);
+            let at = at + elf::SHDR_BYTES;
+            name += ".symtab".len() as u32 + 1;
+            put_u32(out, at, name);
+            put_u32(out, at + 4, elf::SHT_STRTAB);
+            put_u64(out, at + 24, self.symtab.strings_offset);
+            put_u64(out, at + 32, self.symtab.strings_bytes);
+            put_u64(out, at + 48, 1);
+        }
+    }
+
+    fn write(&mut self) -> Result<Vec<u8>, LinkError> {
+        let mut out = vec![0u8; self.file_bytes as usize];
+        let mut dynamics = Dynamics::default();
+        self.write_sections(&mut out, &mut dynamics)?;
+        let fdes = self.write_eh_frame(&mut out, &mut dynamics)?;
+        self.write_got_plt(&mut out, &mut dynamics)?;
+        assert_eq!(
+            (dynamics.relative.len() + dynamics.symbolic.len()) as u64,
+            self.section_dynamic + self.got_dynamic
+        );
+        self.write_tables(&mut out, &dynamics, &fdes);
+        self.write_headers(&mut out);
+        self.write_symtab(&mut out);
+        let (note, note_bytes) = self.synthetic_address(Synthetic::BuildId);
+        if note_bytes != 0 {
+            let at = note as usize;
+            put_u32(&mut out, at, 4);
+            put_u32(&mut out, at + 4, BUILD_ID_BYTES as u32);
+            put_u32(&mut out, at + 8, 3);
+            out[at + 12..at + 16].copy_from_slice(b"GNU\0");
+            let id = digest(&out);
+            out[at + NOTE_HEADER_BYTES..at + NOTE_HEADER_BYTES + BUILD_ID_BYTES].copy_from_slice(&id);
+        }
+        Ok(out)
+    }
+}

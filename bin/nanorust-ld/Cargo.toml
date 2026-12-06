@@ -1,0 +1,12 @@
+[package]
+name = "nanorust-ld"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanorust-ld"
+path = "src/main.rs"
+
+[dependencies]
+nanorust-link = { path = "../../crates/link" }

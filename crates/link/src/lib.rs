@@ -1,0 +1,141 @@
+mod archive;
+mod args;
+mod ehframe;
+mod elf;
+mod gc;
+mod image;
+mod input;
+mod resolve;
+mod script;
+
+pub use args::{Machine, Options};
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
+
+pub trait Files: Sync {
+    fn read(&self, path: &str) -> Option<&[u8]>;
+}
+
+#[derive(Debug)]
+pub enum LinkError {
+    Unsupported(String),
+    Usage(String),
+    Malformed { file: String, what: String },
+    Missing(String),
+    Undefined(Vec<String>),
+    Duplicate(String),
+    Overflow(String),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkError::Unsupported(what) => write!(f, "unsupported: {what}"),
+            LinkError::Usage(what) => write!(f, "usage: {what}"),
+            LinkError::Malformed { file, what } => write!(f, "{file}: {what}"),
+            LinkError::Missing(what) => write!(f, "cannot find {what}"),
+            LinkError::Undefined(names) => write!(f, "undefined symbols: {}", names.join(", ")),
+            LinkError::Duplicate(what) => write!(f, "duplicate symbol {what}"),
+            LinkError::Overflow(what) => write!(f, "{what}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+const HASH_MULTIPLIER: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_MULTIPLIER);
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(HASH_MULTIPLIER);
+        }
+        self.0 = hash;
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.0 = (self.0.rotate_left(5) ^ value as u64).wrapping_mul(HASH_MULTIPLIER);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0.rotate_left(5) ^ value as u64).wrapping_mul(HASH_MULTIPLIER);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(HASH_MULTIPLIER);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.0 = (self.0.rotate_left(5) ^ value as u64).wrapping_mul(HASH_MULTIPLIER);
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
+
+pub enum Outcome {
+    Version,
+    Linked { path: String, bytes: Vec<u8> },
+}
+
+pub fn link(arguments: &[String], files: &dyn Files) -> Result<Outcome, LinkError> {
+    let options = args::parse(arguments, files)?;
+    if options.print_version {
+        return Ok(Outcome::Version);
+    }
+    if !options.pie {
+        return Err(LinkError::Unsupported("non-PIE executable".to_string()));
+    }
+    if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
+        return Err(LinkError::Unsupported("target other than x86-64".to_string()));
+    }
+    let mut linker = resolve::Linker::new(&options, files);
+    linker.load()?;
+    if let Some(object) = linker.objects.iter().find(|object| object.machine != elf::EM_X86_64) {
+        return Err(LinkError::Unsupported(format!(
+            "{} is not an x86-64 object",
+            linker.names[object.file as usize]
+        )));
+    }
+    linker.define_synthetic();
+    gc::classify(&mut linker);
+    let mut frames = Vec::new();
+    for (index, object) in linker.objects.iter().enumerate() {
+        for section in 0..object.sections.len() as u32 {
+            if object.state[section as usize] == input::STATE_EH_FRAME {
+                let frame = ehframe::EhFrame::parse(index as u32, object, section).map_err(|what| LinkError::Malformed {
+                    file: linker.names[object.file as usize].clone(),
+                    what: what.to_string(),
+                })?;
+                frames.push(frame);
+            }
+        }
+    }
+    if options.gc_sections {
+        gc::mark(&mut linker, &frames)?;
+    }
+    for frame in &mut frames {
+        frame.decide(&linker.objects[frame.object as usize]);
+    }
+    let bytes = image::Image::new(&linker, &mut frames).build()?;
+    Ok(Outcome::Linked {
+        path: options.output.clone(),
+        bytes,
+    })
+}

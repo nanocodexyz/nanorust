@@ -1,0 +1,11 @@
+[package]
+name = "nanorust-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_link"
+
+[dependencies]
+nanorust-sim-core = { path = "../sim-core" }
