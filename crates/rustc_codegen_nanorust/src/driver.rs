@@ -220,7 +220,11 @@ fn merge_shards(
             function.linkage = nanorust_ir::Linkage::Export;
             promoted.insert(function.name.clone());
         }
-        for data in module.datas.iter_mut().filter(|data| data.linkage == nanorust_ir::Linkage::Local) {
+        for data in module
+            .datas
+            .iter_mut()
+            .filter(|data| data.linkage == nanorust_ir::Linkage::Local && !data.name.starts_with(crate::constant::ALLOC_NAME_PREFIX))
+        {
             data.linkage = nanorust_ir::Linkage::Export;
             promoted.insert(data.name.clone());
         }
