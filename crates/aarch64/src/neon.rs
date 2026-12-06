@@ -1,0 +1,823 @@
+use crate::encode::EncodeError;
+use crate::regs::Reg;
+use crate::sample::Rng;
+
+type Encoded = Result<u32, EncodeError>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Elem {
+    B,
+    H,
+    S,
+    D,
+}
+
+impl Elem {
+    pub fn size(self) -> u32 {
+        self as u32
+    }
+
+    pub fn bits(self) -> u32 {
+        8 << self.size()
+    }
+
+    pub fn lanes(self) -> u32 {
+        128 / self.bits()
+    }
+
+    pub fn name(self) -> char {
+        match self {
+            Elem::B => 'b',
+            Elem::H => 'h',
+            Elem::S => 's',
+            Elem::D => 'd',
+        }
+    }
+
+    fn imm5(self, index: u8) -> Encoded {
+        if u32::from(index) >= self.lanes() {
+            return Err(EncodeError::ImmediateOutOfRange {
+                what: "lane index",
+                value: i64::from(index),
+            });
+        }
+        let low = 1u32 << self.size();
+        Ok((u32::from(index) << (self.size() + 1)) | low)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Arr {
+    pub elem: Elem,
+    pub q: bool,
+}
+
+pub const ARRANGEMENTS: [Arr; 7] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4, Arr::D2];
+
+impl Arr {
+    pub const B16: Arr = Arr { elem: Elem::B, q: true };
+    pub const H8: Arr = Arr { elem: Elem::H, q: true };
+    pub const S4: Arr = Arr { elem: Elem::S, q: true };
+    pub const D2: Arr = Arr { elem: Elem::D, q: true };
+    pub const B8: Arr = Arr { elem: Elem::B, q: false };
+    pub const H4: Arr = Arr { elem: Elem::H, q: false };
+    pub const S2: Arr = Arr { elem: Elem::S, q: false };
+
+    pub fn full(elem: Elem) -> Arr {
+        Arr { elem, q: true }
+    }
+
+    fn q(self) -> u32 {
+        let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64NeonQBit);
+        u32::from(self.q && !planted) << 30
+    }
+
+    fn count(self) -> u32 {
+        if self.q { self.elem.lanes() } else { self.elem.lanes() / 2 }
+    }
+
+    pub fn name(self) -> String {
+        format!("{}{}", self.count(), self.elem.name())
+    }
+
+    fn wide(self) -> Arr {
+        let elem = match self.elem {
+            Elem::B => Elem::H,
+            Elem::H => Elem::S,
+            _ => Elem::D,
+        };
+        Arr { elem, q: true }
+    }
+
+    fn check(self, ok: bool, what: &'static str) -> Result<(), EncodeError> {
+        if ok { Ok(()) } else { Err(EncodeError::BadOperands { what }) }
+    }
+
+    fn not_1d(self) -> Result<(), EncodeError> {
+        self.check(self.q || self.elem != Elem::D, "a 1d arrangement")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Op3 {
+    Add,
+    Sub,
+    Mul,
+    Smax,
+    Smin,
+    Umax,
+    Umin,
+    Cmeq,
+    Cmgt,
+    Cmge,
+    Cmhi,
+    Cmhs,
+    Urhadd,
+    Sqadd,
+    Uqadd,
+    Sqsub,
+    Uqsub,
+    Sshl,
+    Ushl,
+    Addp,
+    And,
+    Bic,
+    Orr,
+    Orn,
+    Eor,
+    Bsl,
+    Bit,
+    Bif,
+    Fadd,
+    Fsub,
+    Fmul,
+    Fdiv,
+    Fmax,
+    Fmin,
+    Fcmeq,
+    Fcmge,
+    Fcmgt,
+    Uzp1,
+    Trn1,
+    Zip1,
+    Uzp2,
+    Trn2,
+    Zip2,
+    Smull,
+    Umull,
+    Tbl,
+}
+
+pub const OPS3: [Op3; 46] = [
+    Op3::Add,
+    Op3::Sub,
+    Op3::Mul,
+    Op3::Smax,
+    Op3::Smin,
+    Op3::Umax,
+    Op3::Umin,
+    Op3::Cmeq,
+    Op3::Cmgt,
+    Op3::Cmge,
+    Op3::Cmhi,
+    Op3::Cmhs,
+    Op3::Urhadd,
+    Op3::Sqadd,
+    Op3::Uqadd,
+    Op3::Sqsub,
+    Op3::Uqsub,
+    Op3::Sshl,
+    Op3::Ushl,
+    Op3::Addp,
+    Op3::And,
+    Op3::Bic,
+    Op3::Orr,
+    Op3::Orn,
+    Op3::Eor,
+    Op3::Bsl,
+    Op3::Bit,
+    Op3::Bif,
+    Op3::Fadd,
+    Op3::Fsub,
+    Op3::Fmul,
+    Op3::Fdiv,
+    Op3::Fmax,
+    Op3::Fmin,
+    Op3::Fcmeq,
+    Op3::Fcmge,
+    Op3::Fcmgt,
+    Op3::Uzp1,
+    Op3::Trn1,
+    Op3::Zip1,
+    Op3::Uzp2,
+    Op3::Trn2,
+    Op3::Zip2,
+    Op3::Smull,
+    Op3::Umull,
+    Op3::Tbl,
+];
+
+enum Class3 {
+    Same { u: u32, opcode: u32 },
+    Logic { u: u32, size: u32 },
+    Float { u: u32, high: u32, opcode: u32 },
+    Permute { opcode: u32 },
+    Long { u: u32 },
+    Table,
+}
+
+impl Op3 {
+    pub fn name(self) -> &'static str {
+        match self {
+            Op3::Add => "add",
+            Op3::Sub => "sub",
+            Op3::Mul => "mul",
+            Op3::Smax => "smax",
+            Op3::Smin => "smin",
+            Op3::Umax => "umax",
+            Op3::Umin => "umin",
+            Op3::Cmeq => "cmeq",
+            Op3::Cmgt => "cmgt",
+            Op3::Cmge => "cmge",
+            Op3::Cmhi => "cmhi",
+            Op3::Cmhs => "cmhs",
+            Op3::Urhadd => "urhadd",
+            Op3::Sqadd => "sqadd",
+            Op3::Uqadd => "uqadd",
+            Op3::Sqsub => "sqsub",
+            Op3::Uqsub => "uqsub",
+            Op3::Sshl => "sshl",
+            Op3::Ushl => "ushl",
+            Op3::Addp => "addp",
+            Op3::And => "and",
+            Op3::Bic => "bic",
+            Op3::Orr => "orr",
+            Op3::Orn => "orn",
+            Op3::Eor => "eor",
+            Op3::Bsl => "bsl",
+            Op3::Bit => "bit",
+            Op3::Bif => "bif",
+            Op3::Fadd => "fadd",
+            Op3::Fsub => "fsub",
+            Op3::Fmul => "fmul",
+            Op3::Fdiv => "fdiv",
+            Op3::Fmax => "fmax",
+            Op3::Fmin => "fmin",
+            Op3::Fcmeq => "fcmeq",
+            Op3::Fcmge => "fcmge",
+            Op3::Fcmgt => "fcmgt",
+            Op3::Uzp1 => "uzp1",
+            Op3::Trn1 => "trn1",
+            Op3::Zip1 => "zip1",
+            Op3::Uzp2 => "uzp2",
+            Op3::Trn2 => "trn2",
+            Op3::Zip2 => "zip2",
+            Op3::Smull => "smull",
+            Op3::Umull => "umull",
+            Op3::Tbl => "tbl",
+        }
+    }
+
+    fn class(self) -> Class3 {
+        let same = |u, opcode| Class3::Same { u, opcode };
+        let logic = |u, size| Class3::Logic { u, size };
+        let float = |u, high, opcode| Class3::Float { u, high, opcode };
+        match self {
+            Op3::Add => same(0, 0b10000),
+            Op3::Sub => same(1, 0b10000),
+            Op3::Mul => same(0, 0b10011),
+            Op3::Smax => same(0, 0b01100),
+            Op3::Smin => same(0, 0b01101),
+            Op3::Umax => same(1, 0b01100),
+            Op3::Umin => same(1, 0b01101),
+            Op3::Cmeq => same(1, 0b10001),
+            Op3::Cmgt => same(0, 0b00110),
+            Op3::Cmge => same(0, 0b00111),
+            Op3::Cmhi => same(1, 0b00110),
+            Op3::Cmhs => same(1, 0b00111),
+            Op3::Urhadd => same(1, 0b00010),
+            Op3::Sqadd => same(0, 0b00001),
+            Op3::Uqadd => same(1, 0b00001),
+            Op3::Sqsub => same(0, 0b00101),
+            Op3::Uqsub => same(1, 0b00101),
+            Op3::Sshl => same(0, 0b01000),
+            Op3::Ushl => same(1, 0b01000),
+            Op3::Addp => same(0, 0b10111),
+            Op3::And => logic(0, 0),
+            Op3::Bic => logic(0, 1),
+            Op3::Orr => logic(0, 2),
+            Op3::Orn => logic(0, 3),
+            Op3::Eor => logic(1, 0),
+            Op3::Bsl => logic(1, 1),
+            Op3::Bit => logic(1, 2),
+            Op3::Bif => logic(1, 3),
+            Op3::Fadd => float(0, 0, 0b11010),
+            Op3::Fsub => float(0, 1, 0b11010),
+            Op3::Fmul => float(1, 0, 0b11011),
+            Op3::Fdiv => float(1, 0, 0b11111),
+            Op3::Fmax => float(0, 0, 0b11110),
+            Op3::Fmin => float(0, 1, 0b11110),
+            Op3::Fcmeq => float(0, 0, 0b11100),
+            Op3::Fcmge => float(1, 0, 0b11100),
+            Op3::Fcmgt => float(1, 1, 0b11100),
+            Op3::Uzp1 => Class3::Permute { opcode: 0b001 },
+            Op3::Trn1 => Class3::Permute { opcode: 0b010 },
+            Op3::Zip1 => Class3::Permute { opcode: 0b011 },
+            Op3::Uzp2 => Class3::Permute { opcode: 0b101 },
+            Op3::Trn2 => Class3::Permute { opcode: 0b110 },
+            Op3::Zip2 => Class3::Permute { opcode: 0b111 },
+            Op3::Smull => Class3::Long { u: 0 },
+            Op3::Umull => Class3::Long { u: 1 },
+            Op3::Tbl => Class3::Table,
+        }
+    }
+
+    pub fn arrangements(self) -> &'static [Arr] {
+        const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
+        const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
+        match self.class() {
+            Class3::Same { .. } => match self {
+                Op3::Mul | Op3::Smax | Op3::Smin | Op3::Umax | Op3::Umin | Op3::Urhadd => &NO_D,
+                _ => &ARRANGEMENTS,
+            },
+            Class3::Logic { .. } | Class3::Table => &BYTES,
+            Class3::Float { .. } => &FLOATS,
+            Class3::Permute { .. } => &ARRANGEMENTS,
+            Class3::Long { .. } => &NO_D,
+        }
+    }
+
+    pub fn encode(self, arr: Arr, rd: Reg, rn: Reg, rm: Reg) -> Encoded {
+        arr.check(self.arrangements().contains(&arr), "arrangement for this vector operation")?;
+        let regs = (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?;
+        let size = arr.elem.size() << 22;
+        Ok(regs
+            | arr.q()
+            | match self.class() {
+                Class3::Same { u, opcode } => 0x0e20_0400 | (u << 29) | size | (opcode << 11),
+                Class3::Logic { u, size } => 0x0e20_1c00 | (u << 29) | (size << 22),
+                Class3::Float { u, high, opcode } => {
+                    let sz = u32::from(arr.elem == Elem::D);
+                    0x0e20_0400 | (u << 29) | (high << 23) | (sz << 22) | (opcode << 11)
+                }
+                Class3::Permute { opcode } => 0x0e00_0800 | size | (opcode << 12),
+                Class3::Long { u } => 0x0e20_c000 | (u << 29) | size,
+                Class3::Table => 0x0e00_0000,
+            })
+    }
+
+    pub fn text(self, arr: Arr, rd: Reg, rn: Reg, rm: Reg) -> String {
+        let (d, n, m) = (rd.vector_name('v'), rn.vector_name('v'), rm.vector_name('v'));
+        let a = arr.name();
+        match self.class() {
+            Class3::Long { .. } => {
+                let suffix = if arr.q { "2" } else { "" };
+                format!("{}{suffix} {d}.{}, {n}.{a}, {m}.{a}", self.name(), arr.wide().name())
+            }
+            Class3::Table => format!("tbl {d}.{a}, {{ {n}.16b }}, {m}.{a}"),
+            _ => format!("{} {d}.{a}, {n}.{a}, {m}.{a}", self.name()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Op2 {
+    Not,
+    Neg,
+    CmltZero,
+    Xtn,
+    Sqxtn,
+    Sqxtun,
+    Addv,
+    AddpScalar,
+}
+
+pub const OPS2: [Op2; 8] = [
+    Op2::Not,
+    Op2::Neg,
+    Op2::CmltZero,
+    Op2::Xtn,
+    Op2::Sqxtn,
+    Op2::Sqxtun,
+    Op2::Addv,
+    Op2::AddpScalar,
+];
+
+impl Op2 {
+    pub fn arrangements(self) -> &'static [Arr] {
+        const NARROW: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const ACROSS: [Arr; 5] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S4];
+        const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
+        const PAIR: [Arr; 1] = [Arr::D2];
+        match self {
+            Op2::Not => &BYTES,
+            Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
+            Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun => &NARROW,
+            Op2::Addv => &ACROSS,
+            Op2::AddpScalar => &PAIR,
+        }
+    }
+
+    pub fn encode(self, arr: Arr, rd: Reg, rn: Reg) -> Encoded {
+        arr.check(self.arrangements().contains(&arr), "arrangement for this vector operation")?;
+        let regs = (vr(rn, "source")? << 5) | vr(rd, "destination")?;
+        let size = arr.elem.size() << 22;
+        let misc = |u: u32, opcode: u32| 0x0e20_0800 | (u << 29) | (opcode << 12);
+        Ok(regs
+            | match self {
+                Op2::Not => arr.q() | misc(1, 0b00101),
+                Op2::Neg => arr.q() | size | misc(1, 0b01011),
+                Op2::CmltZero => arr.q() | size | misc(0, 0b01010),
+                Op2::Xtn => arr.q() | size | misc(0, 0b10010),
+                Op2::Sqxtn => arr.q() | size | misc(0, 0b10100),
+                Op2::Sqxtun => arr.q() | size | misc(1, 0b10010),
+                Op2::Addv => arr.q() | size | 0x0e31_b800,
+                Op2::AddpScalar => 0x5ef1_b800,
+            })
+    }
+
+    pub fn text(self, arr: Arr, rd: Reg, rn: Reg) -> String {
+        let (d, n) = (rd.vector_name('v'), rn.vector_name('v'));
+        let a = arr.name();
+        let narrow = |name: &str| {
+            let suffix = if arr.q { "2" } else { "" };
+            format!("{name}{suffix} {d}.{a}, {n}.{}", arr.wide().name())
+        };
+        match self {
+            Op2::Not => format!("mvn {d}.{a}, {n}.{a}"),
+            Op2::Neg => format!("neg {d}.{a}, {n}.{a}"),
+            Op2::CmltZero => format!("cmlt {d}.{a}, {n}.{a}, #0"),
+            Op2::Xtn => narrow("xtn"),
+            Op2::Sqxtn => narrow("sqxtn"),
+            Op2::Sqxtun => narrow("sqxtun"),
+            Op2::Addv => format!("addv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::AddpScalar => format!("addp {}, {n}.2d", rd.vector_name('d')),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ShiftOp {
+    Shl,
+    Ushr,
+    Sshr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Neon {
+    Op3 {
+        op: Op3,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Op2 {
+        op: Op2,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+    },
+    Shift {
+        op: ShiftOp,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        amount: u8,
+    },
+    Ext {
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+        index: u8,
+    },
+    Dup {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+    },
+    DupElem {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        index: u8,
+    },
+    DupScalar {
+        elem: Elem,
+        rd: Reg,
+        rn: Reg,
+        index: u8,
+    },
+    Umov {
+        elem: Elem,
+        rd: Reg,
+        rn: Reg,
+        index: u8,
+    },
+    InsGpr {
+        elem: Elem,
+        rd: Reg,
+        index: u8,
+        rn: Reg,
+    },
+    InsElem {
+        elem: Elem,
+        rd: Reg,
+        index: u8,
+        rn: Reg,
+        from: u8,
+    },
+    Movi {
+        rd: Reg,
+        imm8: u8,
+    },
+}
+
+fn vr(reg: Reg, what: &'static str) -> Encoded {
+    if reg.is_vector() {
+        Ok(u32::from(reg.number()))
+    } else {
+        Err(EncodeError::BadRegister { what, reg })
+    }
+}
+
+fn gz(reg: Reg, what: &'static str) -> Encoded {
+    if reg.is_gpr() || reg.is_zr() {
+        Ok(u32::from(reg.number()))
+    } else {
+        Err(EncodeError::BadRegister { what, reg })
+    }
+}
+
+fn gpr_name(reg: Reg, elem: Elem) -> String {
+    reg.gpr_name(if elem == Elem::D {
+        crate::regs::Size::X
+    } else {
+        crate::regs::Size::W
+    })
+}
+
+fn lane(reg: Reg, elem: Elem, index: u8) -> String {
+    format!("{}.{}[{index}]", reg.vector_name('v'), elem.name())
+}
+
+fn out_of_range(what: &'static str, value: u32) -> Encoded {
+    Err(EncodeError::ImmediateOutOfRange {
+        what,
+        value: i64::from(value),
+    })
+}
+
+impl Neon {
+    pub fn encode(self) -> Encoded {
+        match self {
+            Neon::Op3 { op, arr, rd, rn, rm } => op.encode(arr, rd, rn, rm),
+            Neon::Op2 { op, arr, rd, rn } => op.encode(arr, rd, rn),
+            Neon::Shift { op, arr, rd, rn, amount } => {
+                arr.not_1d()?;
+                let bits = arr.elem.bits();
+                let amount = u32::from(amount);
+                let (immhb, u, opcode) = match op {
+                    ShiftOp::Shl if amount < bits => (bits + amount, 0, 0b01010),
+                    ShiftOp::Ushr | ShiftOp::Sshr if amount != 0 && amount <= bits => {
+                        (2 * bits - amount, u32::from(op == ShiftOp::Ushr), 0)
+                    }
+                    _ => return out_of_range("vector shift", amount),
+                };
+                Ok(0x0f00_0400 | arr.q() | (u << 29) | (immhb << 16) | (opcode << 11) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Ext { rd, rn, rm, index } => {
+                if index >= 16 {
+                    return out_of_range("ext index", u32::from(index));
+                }
+                Ok(0x6e00_0000
+                    | (vr(rm, "second source")? << 16)
+                    | (u32::from(index) << 11)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
+            Neon::Dup { arr, rd, rn } => {
+                arr.not_1d()?;
+                Ok(0x0e00_0c00 | arr.q() | (arr.elem.imm5(0)? << 16) | (gz(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::DupElem { arr, rd, rn, index } => {
+                arr.not_1d()?;
+                Ok(0x0e00_0400 | arr.q() | (arr.elem.imm5(index)? << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::DupScalar { elem, rd, rn, index } => {
+                Ok(0x5e00_0400 | (elem.imm5(index)? << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Umov { elem, rd, rn, index } => {
+                let q = u32::from(elem == Elem::D) << 30;
+                Ok(0x0e00_3c00 | q | (elem.imm5(index)? << 16) | (vr(rn, "source")? << 5) | gz(rd, "destination")?)
+            }
+            Neon::InsGpr { elem, rd, index, rn } => {
+                Ok(0x4e00_1c00 | (elem.imm5(index)? << 16) | (gz(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::InsElem { elem, rd, index, rn, from } => {
+                elem.imm5(from)?;
+                let imm4 = u32::from(from) << elem.size();
+                Ok(0x6e00_0400 | (elem.imm5(index)? << 16) | (imm4 << 11) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Movi { rd, imm8 } => {
+                let imm8 = u32::from(imm8);
+                Ok(0x6f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
+            }
+        }
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Neon::Op3 { op, arr, rd, rn, rm } => op.text(arr, rd, rn, rm),
+            Neon::Op2 { op, arr, rd, rn } => op.text(arr, rd, rn),
+            Neon::Shift { op, arr, rd, rn, amount } => {
+                let name = match op {
+                    ShiftOp::Shl => "shl",
+                    ShiftOp::Ushr => "ushr",
+                    ShiftOp::Sshr => "sshr",
+                };
+                let a = arr.name();
+                format!("{name} {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
+            }
+            Neon::Ext { rd, rn, rm, index } => format!(
+                "ext {}.16b, {}.16b, {}.16b, #{index}",
+                rd.vector_name('v'),
+                rn.vector_name('v'),
+                rm.vector_name('v')
+            ),
+            Neon::Dup { arr, rd, rn } => format!("dup {}.{}, {}", rd.vector_name('v'), arr.name(), gpr_name(rn, arr.elem)),
+            Neon::DupElem { arr, rd, rn, index } => format!("dup {}.{}, {}", rd.vector_name('v'), arr.name(), lane(rn, arr.elem, index)),
+            Neon::DupScalar { elem, rd, rn, index } => format!("mov {}, {}", rd.vector_name(elem.name()), lane(rn, elem, index)),
+            Neon::Umov { elem, rd, rn, index } => format!("umov {}, {}", gpr_name(rd, elem), lane(rn, elem, index)),
+            Neon::InsGpr { elem, rd, index, rn } => format!("mov {}, {}", lane(rd, elem, index), gpr_name(rn, elem)),
+            Neon::InsElem { elem, rd, index, rn, from } => format!("mov {}, {}", lane(rd, elem, index), lane(rn, elem, from)),
+            Neon::Movi { rd, imm8 } => {
+                let mut value = 0u64;
+                for byte in 0..8 {
+                    if imm8 & (1 << byte) != 0 {
+                        value |= 0xff << (8 * byte);
+                    }
+                }
+                format!("movi {}.2d, #{value:#x}", rd.vector_name('v'))
+            }
+        }
+    }
+
+    pub fn map_regs(self, f: &mut dyn FnMut(Reg) -> Reg) -> Neon {
+        let mut g = |reg: Reg| if reg.is_zr() || reg.is_sp() { reg } else { f(reg) };
+        match self {
+            Neon::Op3 { op, arr, rd, rn, rm } => Neon::Op3 {
+                op,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Op2 { op, arr, rd, rn } => Neon::Op2 {
+                op,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+            },
+            Neon::Shift { op, arr, rd, rn, amount } => Neon::Shift {
+                op,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                amount,
+            },
+            Neon::Ext { rd, rn, rm, index } => Neon::Ext {
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+                index,
+            },
+            Neon::Dup { arr, rd, rn } => Neon::Dup { arr, rd: g(rd), rn: g(rn) },
+            Neon::DupElem { arr, rd, rn, index } => Neon::DupElem {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                index,
+            },
+            Neon::DupScalar { elem, rd, rn, index } => Neon::DupScalar {
+                elem,
+                rd: g(rd),
+                rn: g(rn),
+                index,
+            },
+            Neon::Umov { elem, rd, rn, index } => Neon::Umov {
+                elem,
+                rd: g(rd),
+                rn: g(rn),
+                index,
+            },
+            Neon::InsGpr { elem, rd, index, rn } => Neon::InsGpr {
+                elem,
+                rd: g(rd),
+                index,
+                rn: g(rn),
+            },
+            Neon::InsElem { elem, rd, index, rn, from } => Neon::InsElem {
+                elem,
+                rd: g(rd),
+                index,
+                rn: g(rn),
+                from,
+            },
+            Neon::Movi { rd, imm8 } => Neon::Movi { rd: g(rd), imm8 },
+        }
+    }
+
+    pub fn sample(rng: &mut Rng) -> Neon {
+        let v = |rng: &mut Rng| Reg::v(rng.below(32) as u8);
+        let g = |rng: &mut Rng| if rng.chance(1, 8) { Reg::ZR } else { Reg::x(rng.below(31) as u8) };
+        let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
+        let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
+        match rng.below(10) {
+            0 | 1 => {
+                let op = rng.pick(&OPS3);
+                let arr = rng.pick(op.arrangements());
+                Neon::Op3 {
+                    op,
+                    arr,
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                }
+            }
+            2 => {
+                let op = rng.pick(&OPS2);
+                let arr = rng.pick(op.arrangements());
+                Neon::Op2 {
+                    op,
+                    arr,
+                    rd: v(rng),
+                    rn: v(rng),
+                }
+            }
+            3 => {
+                let op = rng.pick(&[ShiftOp::Shl, ShiftOp::Ushr, ShiftOp::Sshr]);
+                let arr = rng.pick(&ARRANGEMENTS);
+                let bits = u64::from(arr.elem.bits());
+                let amount = if op == ShiftOp::Shl { rng.below(bits) } else { 1 + rng.below(bits) } as u8;
+                Neon::Shift {
+                    op,
+                    arr,
+                    rd: v(rng),
+                    rn: v(rng),
+                    amount,
+                }
+            }
+            4 => Neon::Ext {
+                rd: v(rng),
+                rn: v(rng),
+                rm: v(rng),
+                index: rng.below(16) as u8,
+            },
+            5 => {
+                let arr = rng.pick(&ARRANGEMENTS);
+                if rng.chance(1, 2) {
+                    Neon::Dup {
+                        arr,
+                        rd: v(rng),
+                        rn: g(rng),
+                    }
+                } else {
+                    let index = lanes(rng, arr.elem);
+                    Neon::DupElem {
+                        arr,
+                        rd: v(rng),
+                        rn: v(rng),
+                        index,
+                    }
+                }
+            }
+            6 => {
+                let elem = elem(rng);
+                let index = lanes(rng, elem);
+                Neon::DupScalar {
+                    elem,
+                    rd: v(rng),
+                    rn: v(rng),
+                    index,
+                }
+            }
+            7 => {
+                let elem = elem(rng);
+                let index = lanes(rng, elem);
+                if rng.chance(1, 2) {
+                    Neon::Umov {
+                        elem,
+                        rd: g(rng),
+                        rn: v(rng),
+                        index,
+                    }
+                } else {
+                    Neon::InsGpr {
+                        elem,
+                        rd: v(rng),
+                        index,
+                        rn: g(rng),
+                    }
+                }
+            }
+            8 => {
+                let elem = elem(rng);
+                let index = lanes(rng, elem);
+                let from = lanes(rng, elem);
+                Neon::InsElem {
+                    elem,
+                    rd: v(rng),
+                    index,
+                    rn: v(rng),
+                    from,
+                }
+            }
+            _ => Neon::Movi {
+                rd: v(rng),
+                imm8: rng.next_u64() as u8,
+            },
+        }
+    }
+}

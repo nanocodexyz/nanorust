@@ -11,6 +11,7 @@ use nanorust_object::RelocKind;
 use nanorust_object::unwind::Cfi;
 
 pub const SPILL_SLOT_BYTES: u32 = 8;
+pub const VECTOR_SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 24;
 pub const SPILL_AREA_MAX_BYTES: u32 = 32760;
@@ -33,6 +34,7 @@ pub struct Frame {
     pub realign_bytes: u32,
     pub frameless: bool,
     pub wide: bool,
+    pub vector: bool,
 }
 
 impl Frame {
@@ -43,6 +45,7 @@ impl Frame {
         used: PRegSet,
         has_calls: bool,
         wide: bool,
+        vector: bool,
     ) -> Option<Frame> {
         let int_pairs: Vec<(u8, u8)> = INT_PAIRS
             .iter()
@@ -55,7 +58,8 @@ impl Frame {
             .filter(|&(a, b)| used.contains(PReg::new(RegClass::Float, a)) || used.contains(PReg::new(RegClass::Float, b)))
             .collect();
         let spill_base = u64::from(outgoing_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
-        let spill_end = spill_base + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        let slot_bytes = if vector { VECTOR_SPILL_SLOT_BYTES } else { SPILL_SLOT_BYTES };
+        let spill_end = spill_base + u64::from(spill_slots) * u64::from(slot_bytes);
         if spill_end > u64::from(SPILL_AREA_MAX_BYTES) && !wide {
             return None;
         }
@@ -85,6 +89,7 @@ impl Frame {
             realign_bytes,
             frameless,
             wide,
+            vector,
         })
     }
 
@@ -93,7 +98,8 @@ impl Frame {
     }
 
     fn spill_offset(&self, slot: u32) -> u64 {
-        u64::from(self.spill_base) + u64::from(slot) * u64::from(SPILL_SLOT_BYTES)
+        let slot_bytes = if self.vector { VECTOR_SPILL_SLOT_BYTES } else { SPILL_SLOT_BYTES };
+        u64::from(self.spill_base) + u64::from(slot) * u64::from(slot_bytes)
     }
 }
 
@@ -401,6 +407,7 @@ impl Emitter<'_> {
                 shift: Shift::Lsl,
                 amount: 0,
             }),
+            RegClass::Float if self.frame.vector => self.put(Inst::VecMov { rd: dst, rn: src }),
             RegClass::Float => self.put(Inst::FpUnary {
                 op: FpUnOp::Fmov,
                 ty: Fp::D,
@@ -410,8 +417,10 @@ impl Emitter<'_> {
         }
     }
 
-    fn spill_op(class: RegClass, load: bool) -> MemOp {
+    fn spill_op(&self, class: RegClass, load: bool) -> MemOp {
         match (class, load) {
+            (RegClass::Float, true) if self.frame.vector => MemOp::LdrQ,
+            (RegClass::Float, false) if self.frame.vector => MemOp::StrQ,
             (RegClass::Int, true) => MemOp::LdrX,
             (RegClass::Int, false) => MemOp::StrX,
             (RegClass::Float, true) => MemOp::LdrD,
@@ -424,18 +433,22 @@ impl Emitter<'_> {
             (Location::Reg(from), Location::Reg(to)) => self.copy(class, hw(to), hw(from)),
             (Location::Slot(slot), Location::Reg(to)) => {
                 let offset = self.frame.spill_offset(slot) as i64;
-                self.base_mem(Self::spill_op(class, true), hw(to), Hw::SP, offset)
+                self.base_mem(self.spill_op(class, true), hw(to), Hw::SP, offset)
             }
             (Location::Reg(from), Location::Slot(slot)) => {
                 let offset = self.frame.spill_offset(slot) as i64;
-                self.base_mem(Self::spill_op(class, false), hw(from), Hw::SP, offset)
+                self.base_mem(self.spill_op(class, false), hw(from), Hw::SP, offset)
             }
             (Location::Slot(from), Location::Slot(to)) => {
                 let scratch = Hw::x(EMIT_SCRATCH);
                 let source = self.frame.spill_offset(from) as i64;
                 let target = self.frame.spill_offset(to) as i64;
-                self.base_mem(MemOp::LdrX, scratch, Hw::SP, source)?;
-                self.base_mem(MemOp::StrX, scratch, Hw::SP, target)
+                let words = if class == RegClass::Float && self.frame.vector { 2 } else { 1 };
+                for word in 0..words {
+                    self.base_mem(MemOp::LdrX, scratch, Hw::SP, source + 8 * word)?;
+                    self.base_mem(MemOp::StrX, scratch, Hw::SP, target + 8 * word)?;
+                }
+                Ok(())
             }
         }
     }

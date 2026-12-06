@@ -16,6 +16,7 @@ pub const CALLER_SAVED_INTS: [u8; 19] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 1
 pub const CALLER_SAVED_FLOATS: [u8; 24] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
 ];
+pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsupported {
@@ -145,6 +146,7 @@ pub struct Lower<'a> {
     pub block_insts: Vec<IrInst>,
     pub inst_index: usize,
     pub has_calls: bool,
+    pub vector: bool,
     forward: Vec<Block>,
     reachable: Vec<bool>,
 }
@@ -156,9 +158,7 @@ impl<'a> Lower<'a> {
             return unsupported("function without a body");
         };
         let vector_sig = |sig: &Signature| sig.params.iter().chain(sig.returns.iter()).any(|param| param.ty == Type::V128);
-        if vector_sig(&function.sig) || body.values.iter().any(|value| value.ty == Type::V128) {
-            return unsupported("v128 vector values");
-        }
+        let vector = vector_sig(&function.sig) || body.values.iter().any(|value| value.ty == Type::V128);
         for slot in &body.slots {
             if slot.align > SLOT_ALIGN_MAX_BYTES {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
@@ -193,6 +193,7 @@ impl<'a> Lower<'a> {
             block_insts: Vec::new(),
             inst_index: 0,
             has_calls: false,
+            vector,
             forward: (0..body.blocks.len()).map(Block::new).collect(),
             reachable: vec![false; body.blocks.len()],
         };
@@ -311,7 +312,7 @@ impl<'a> Lower<'a> {
 
     fn fresh_vals(&mut self, ty: Type) -> Vals {
         match ty {
-            Type::F32 | Type::F64 => Vals::One(self.float()),
+            Type::F32 | Type::F64 | Type::V128 => Vals::One(self.float()),
             Type::I128 => {
                 let lo = self.int();
                 let hi = self.int();
@@ -490,6 +491,7 @@ impl<'a> Lower<'a> {
 
     pub fn materialize(&mut self, data: &InstData, vals: Vals) -> Lowered<()> {
         match *data {
+            InstData::Iconst { ty: Type::V128, imm } => self.vector_const_into(vals.one(), imm),
             InstData::Iconst { ty, imm } => match vals {
                 Vals::Two(lo, hi) => {
                     self.mov_imm(lo, imm as u64, Size::X);
@@ -650,6 +652,7 @@ impl<'a> Lower<'a> {
             has_landing_pads: self.has_landing_pads,
             catch_pads,
             has_calls: self.has_calls || self.has_landing_pads,
+            vector: self.vector,
         })
     }
 
@@ -734,6 +737,9 @@ impl<'a> Lower<'a> {
                         dst: Reg::Virtual(hi),
                         src: int_reg(hi_number),
                     });
+                }
+                (ArgLoc::Float(number), Vals::One(dst)) if self.func.vreg_class(dst) == RegClass::Int => {
+                    self.int_from_vector_reg(dst, number)
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Float,
@@ -850,6 +856,48 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn int_from_vector_reg(&mut self, dst: VReg, number: u8) {
+        let bits = self.float();
+        self.push(MInst::Copy {
+            class: RegClass::Float,
+            dst: Reg::Virtual(bits),
+            src: float_reg(number),
+        });
+        self.op(
+            Inst::FmovToGpr {
+                ty: Fp::D,
+                size: Size::X,
+                rd: x(0),
+                rn: v(1),
+            },
+            &[def(dst), use_(bits)],
+        );
+    }
+
+    fn vector_reg_from_int(&mut self, src: VReg) -> VReg {
+        let bits = self.float();
+        self.op(
+            Inst::FmovFromGpr {
+                ty: Fp::D,
+                size: Size::X,
+                rd: v(0),
+                rn: x(1),
+            },
+            &[def(bits), use_(src)],
+        );
+        bits
+    }
+
+    pub fn call_clobbers(&self) -> PRegSet {
+        let mut set = caller_saved();
+        if self.vector {
+            for number in CALLEE_SAVED_FLOAT_LOW_HALVES {
+                set.insert(float_preg(number));
+            }
+        }
+        set
+    }
+
     pub fn note_outgoing(&mut self, bytes: u32) {
         self.outgoing_bytes = self.outgoing_bytes.max(bytes);
     }
@@ -940,6 +988,11 @@ impl<'a> Lower<'a> {
                     uses.insert(int_preg(lo_number));
                     uses.insert(int_preg(hi_number));
                 }
+                (ArgLoc::Float(number), Vals::One(reg)) if self.func.vreg_class(reg) == RegClass::Int => {
+                    let bits = self.vector_reg_from_int(reg);
+                    moves.push((float_reg(number), bits, RegClass::Float));
+                    uses.insert(float_preg(number));
+                }
                 (ArgLoc::Float(number), Vals::One(reg)) => {
                     moves.push((float_reg(number), reg, RegClass::Float));
                     uses.insert(float_preg(number));
@@ -948,6 +1001,7 @@ impl<'a> Lower<'a> {
                     let reg = if ty.is_float() { reg } else { self.extend_for_abi(kind, ty, reg) };
                     let anonymous = sig.variadic.is_some_and(|fixed| index as u32 >= fixed);
                     let op = match (self.abi, ty) {
+                        (_, Type::V128) => MemOp::StrQ,
                         (_, Type::F32) if self.abi == Abi::Aapcs64 || anonymous => MemOp::StrS,
                         (_, Type::F64) if self.abi == Abi::Aapcs64 || anonymous => MemOp::StrD,
                         (Abi::Aapcs64, _) => MemOp::StrX,
@@ -1032,7 +1086,7 @@ impl<'a> Lower<'a> {
             target,
             uses,
             defs,
-            clobbers: caller_saved(),
+            clobbers: self.call_clobbers(),
             landing_pad,
         });
         let Some(inst) = results else {
@@ -1057,6 +1111,9 @@ impl<'a> Lower<'a> {
                         dst: Reg::Virtual(hi),
                         src: int_reg(hi_number),
                     });
+                }
+                (ArgLoc::Float(number), Vals::One(dst)) if self.func.vreg_class(dst) == RegClass::Int => {
+                    self.int_from_vector_reg(dst, number)
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Float,
@@ -1085,6 +1142,11 @@ impl<'a> Lower<'a> {
                     moves.push((int_reg(hi_number), hi, RegClass::Int));
                     uses.insert(int_preg(lo_number));
                     uses.insert(int_preg(hi_number));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) if self.func.vreg_class(reg) == RegClass::Int => {
+                    let bits = self.vector_reg_from_int(reg);
+                    moves.push((float_reg(number), bits, RegClass::Float));
+                    uses.insert(float_preg(number));
                 }
                 (ArgLoc::Float(number), Vals::One(reg)) => {
                     moves.push((float_reg(number), reg, RegClass::Float));
@@ -1258,4 +1320,5 @@ pub struct LoweredFunction {
     pub has_landing_pads: bool,
     pub catch_pads: Vec<u32>,
     pub has_calls: bool,
+    pub vector: bool,
 }

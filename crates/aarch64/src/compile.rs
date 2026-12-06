@@ -82,6 +82,7 @@ impl Compiler {
             self.allocation.used,
             lowered.has_calls,
             false,
+            lowered.vector,
         );
         if frame.is_none() {
             let mut narrow = machine_env();
@@ -94,6 +95,7 @@ impl Compiler {
                 self.allocation.used,
                 lowered.has_calls,
                 true,
+                lowered.vector,
             );
         }
         let Some(frame) = frame else {

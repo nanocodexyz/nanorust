@@ -687,4 +687,5 @@ pub enum Inst {
         rd: Reg,
         rn: Reg,
     },
+    Neon(crate::neon::Neon),
 }

@@ -821,6 +821,7 @@ pub fn encode(inst: &Inst) -> Encoded {
         }
         Inst::Cnt8 { rd, rn } => Ok(0x0e20_5800 | (vr(rn, "source")? << 5) | vr(rd, "destination")?),
         Inst::Uaddlv8 { rd, rn } => Ok(0x2e30_3800 | (vr(rn, "source")? << 5) | vr(rd, "destination")?),
+        Inst::Neon(neon) => neon.encode(),
     }
 }
 

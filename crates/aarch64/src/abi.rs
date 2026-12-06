@@ -28,6 +28,7 @@ pub struct AbiLayout {
 
 fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
     let (size, align) = match abi {
+        _ if ty == Type::V128 => (16, 16),
         Abi::Aapcs64 => (8, 8),
         Abi::Darwin => (ty.bytes(), ty.bytes()),
     };
@@ -45,7 +46,7 @@ pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>) -> 
     for (index, param) in params.iter().enumerate() {
         let anonymous = variadic.is_some_and(|fixed| index as u32 >= fixed);
         if anonymous && abi == Abi::Darwin {
-            let align = if param.ty == Type::I128 { 16 } else { 8 };
+            let align = if param.ty.bytes() == 16 { 16 } else { 8 };
             stack = stack.next_multiple_of(align);
             let offset = stack;
             stack += align.max(param.ty.bytes().next_multiple_of(8));
@@ -66,8 +67,13 @@ pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>) -> 
             locs.push(ArgLoc::Int(INDIRECT_RESULT_REG));
             continue;
         }
+        if param.kind == ParamKind::Vector && param.ty != Type::I64 {
+            return unsupported(format!("{}-byte vector parameter outside v128", param.ty.bytes()));
+        }
+        let vector_bits = param.kind == ParamKind::Vector;
+        let float_class = vector_bits || matches!(param.ty, Type::F32 | Type::F64 | Type::V128);
         let loc = match param.ty {
-            Type::F32 | Type::F64 => {
+            _ if float_class => {
                 if next_float < FLOAT_ARG_REGS {
                     next_float += 1;
                     ArgLoc::Float(next_float - 1)
@@ -114,8 +120,19 @@ pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
     let mut next_float = 0u8;
     let mut locs = Vec::with_capacity(returns.len());
     for ret in returns {
+        if ret.kind == ParamKind::Vector && ret.ty != Type::I64 {
+            return unsupported(format!("{}-byte vector return outside v128", ret.ty.bytes()));
+        }
+        let vector_bits = ret.kind == ParamKind::Vector;
         let loc = match ret.ty {
-            Type::F32 | Type::F64 => {
+            _ if vector_bits => {
+                if next_float >= FLOAT_ARG_REGS {
+                    return unsupported("more than eight float return values");
+                }
+                next_float += 1;
+                ArgLoc::Float(next_float - 1)
+            }
+            Type::F32 | Type::F64 | Type::V128 => {
                 if next_float >= FLOAT_ARG_REGS {
                     return unsupported("more than eight float return values");
                 }

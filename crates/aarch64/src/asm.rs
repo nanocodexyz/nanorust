@@ -543,5 +543,6 @@ pub fn text(inst: &Inst) -> String {
         ),
         Inst::Cnt8 { rd, rn } => format!("cnt {}.8b, {}.8b", rd.vector_name('v'), rn.vector_name('v')),
         Inst::Uaddlv8 { rd, rn } => format!("uaddlv {}, {}.8b", rd.vector_name('h'), rn.vector_name('v')),
+        Inst::Neon(neon) => neon.text(),
     }
 }

@@ -392,6 +392,7 @@ pub fn map_regs(inst: &Inst, f: &mut dyn FnMut(Reg) -> Reg) -> Inst {
             rd: g(f, rd),
             rn: g(f, rn),
         },
+        Inst::Neon(neon) => Inst::Neon(neon.map_regs(f)),
         Inst::B { .. }
         | Inst::Bl { .. }
         | Inst::BCond { .. }

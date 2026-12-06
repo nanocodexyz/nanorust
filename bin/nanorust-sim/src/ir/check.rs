@@ -204,15 +204,20 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
         return NativeOutcome::InterpTrap(format!("{}({:x?}) trapped: {:?}", trapped.name, trapped.args, trapped.result));
     }
     let mut ran = 0;
-    for target in native::targets() {
+    let mut skipped: Vec<String> = Vec::new();
+    'targets: for target in native::targets() {
         let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
         for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
             let object = match native::compile_for(module, target, opt) {
                 Ok(object) => object,
-                Err(native::NativeError::Unsupported(what)) if ran > 0 => {
-                    return NativeOutcome::RanPartly(ran, format!("{}: {what}", target.name()));
+                Err(native::NativeError::Unsupported(what)) => {
+                    skipped.push(if target == nanorust_object::Target::X86_64Linux {
+                        what
+                    } else {
+                        format!("{}: {what}", target.name())
+                    });
+                    continue 'targets;
                 }
-                Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
                 Err(native::NativeError::Failed(detail)) => {
                     return NativeOutcome::BackendFailed(format!("{} {opt:?}: {detail}", target.name()));
                 }
@@ -236,7 +241,11 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
             }
         }
     }
-    NativeOutcome::Ran(ran)
+    match (ran, skipped.is_empty()) {
+        (_, true) => NativeOutcome::Ran(ran),
+        (0, false) => NativeOutcome::Unsupported(skipped.join("; ")),
+        (_, false) => NativeOutcome::RanPartly(ran, skipped.join("; ")),
+    }
 }
 
 fn compare_native(

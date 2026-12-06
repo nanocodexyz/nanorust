@@ -1,0 +1,621 @@
+use crate::inst::{CselOp, Inst, MulOp};
+use crate::lower::{Lower, Lowered, Vals, unsupported};
+use crate::minst::{def, mod_, use_, v, x};
+use crate::neon::{Arr, Elem, Neon, Op2, Op3, ShiftOp};
+use crate::regs::{Cond, Fp, Reg as Hw, Size};
+use nanorust_codegen::{RegClass, VReg};
+use nanorust_ir::{Inst as IrInst, Lanes, Value, VectorOp, VectorShiftOp, X86Op};
+
+pub fn arr_of(lanes: Lanes) -> Arr {
+    Arr::full(elem_of(lanes))
+}
+
+pub fn elem_of(lanes: Lanes) -> Elem {
+    match lanes {
+        Lanes::I8x16 => Elem::B,
+        Lanes::I16x8 => Elem::H,
+        Lanes::I32x4 | Lanes::F32x4 => Elem::S,
+        Lanes::I64x2 | Lanes::F64x2 => Elem::D,
+    }
+}
+
+fn lane_pattern(elem: Elem, lane: u64) -> u128 {
+    let bits = elem.bits();
+    let mut out = 0u128;
+    for index in 0..elem.lanes() {
+        out |= u128::from(lane) << (index * bits);
+    }
+    out
+}
+
+fn byte_mask_imm8(bits: u128) -> Option<u8> {
+    let lo = bits as u64;
+    if (bits >> 64) as u64 != lo {
+        return None;
+    }
+    let mut imm8 = 0u8;
+    for byte in 0..8 {
+        match (lo >> (8 * byte)) & 0xff {
+            0 => {}
+            0xff => imm8 |= 1 << byte,
+            _ => return None,
+        }
+    }
+    Some(imm8)
+}
+
+impl Lower<'_> {
+    fn neon(&mut self, inst: Neon, operands: &[nanorust_codegen::Operand]) {
+        self.op(Inst::Neon(inst), operands);
+    }
+
+    fn v3(&mut self, op: Op3, arr: Arr, a: VReg, b: VReg) -> VReg {
+        let dst = self.float();
+        self.neon(
+            Neon::Op3 {
+                op,
+                arr,
+                rd: v(0),
+                rn: v(1),
+                rm: v(2),
+            },
+            &[def(dst), use_(a), use_(b)],
+        );
+        dst
+    }
+
+    fn v2(&mut self, op: Op2, arr: Arr, a: VReg) -> VReg {
+        let dst = self.float();
+        self.neon(
+            Neon::Op2 {
+                op,
+                arr,
+                rd: v(0),
+                rn: v(1),
+            },
+            &[def(dst), use_(a)],
+        );
+        dst
+    }
+
+    fn v2_high(&mut self, op: Op2, arr: Arr, dst: VReg, a: VReg) {
+        self.neon(
+            Neon::Op2 {
+                op,
+                arr,
+                rd: v(0),
+                rn: v(1),
+            },
+            &[mod_(dst), use_(a)],
+        );
+    }
+
+    fn bsl(&mut self, mask: VReg, when_set: VReg, when_clear: VReg) -> VReg {
+        let dst = self.float();
+        self.copy(RegClass::Float, dst, mask);
+        self.neon(
+            Neon::Op3 {
+                op: Op3::Bsl,
+                arr: Arr::B16,
+                rd: v(0),
+                rn: v(1),
+                rm: v(2),
+            },
+            &[mod_(dst), use_(when_set), use_(when_clear)],
+        );
+        dst
+    }
+
+    fn shift_imm(&mut self, op: ShiftOp, arr: Arr, a: VReg, amount: u8) -> VReg {
+        let dst = self.float();
+        self.neon(
+            Neon::Shift {
+                op,
+                arr,
+                rd: v(0),
+                rn: v(1),
+                amount,
+            },
+            &[def(dst), use_(a)],
+        );
+        dst
+    }
+
+    fn dup_gpr(&mut self, arr: Arr, src: VReg) -> VReg {
+        let dst = self.float();
+        self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+        dst
+    }
+
+    fn umov(&mut self, elem: Elem, dst: VReg, src: VReg, index: u8) {
+        self.neon(
+            Neon::Umov {
+                elem,
+                rd: x(0),
+                rn: v(1),
+                index,
+            },
+            &[def(dst), use_(src)],
+        );
+    }
+
+    fn ins_gpr(&mut self, elem: Elem, dst: VReg, index: u8, src: VReg) {
+        self.neon(
+            Neon::InsGpr {
+                elem,
+                rd: v(0),
+                index,
+                rn: x(1),
+            },
+            &[mod_(dst), use_(src)],
+        );
+    }
+
+    fn low_to_gpr(&mut self, dst: VReg, src: VReg) {
+        self.op(
+            Inst::FmovToGpr {
+                ty: Fp::D,
+                size: Size::X,
+                rd: x(0),
+                rn: v(1),
+            },
+            &[def(dst), use_(src)],
+        );
+    }
+
+    fn gpr_to_low(&mut self, dst: VReg, src: VReg) {
+        self.op(
+            Inst::FmovFromGpr {
+                ty: Fp::D,
+                size: Size::X,
+                rd: v(0),
+                rn: x(1),
+            },
+            &[def(dst), use_(src)],
+        );
+    }
+
+    pub fn vector_from_pair(&mut self, dst: VReg, lo: VReg, hi: VReg) {
+        self.gpr_to_low(dst, lo);
+        self.ins_gpr(Elem::D, dst, 1, hi);
+    }
+
+    pub fn vector_to_pair(&mut self, src: VReg, lo: VReg, hi: VReg) {
+        self.low_to_gpr(lo, src);
+        self.umov(Elem::D, hi, src, 1);
+    }
+
+    pub fn vector_const_into(&mut self, dst: VReg, bits: u128) {
+        if let Some(imm8) = byte_mask_imm8(bits) {
+            self.neon(Neon::Movi { rd: v(0), imm8 }, &[def(dst)]);
+            return;
+        }
+        let lo = bits as u64;
+        let hi = (bits >> 64) as u64;
+        if lo == hi {
+            let word = lo as u32;
+            if lane_pattern(Elem::S, u64::from(word)) == bits {
+                let src = self.imm_reg(u64::from(word), Size::W);
+                self.neon(
+                    Neon::Dup {
+                        arr: Arr::S4,
+                        rd: v(0),
+                        rn: x(1),
+                    },
+                    &[def(dst), use_(src)],
+                );
+            } else {
+                let src = self.imm_reg(lo, Size::X);
+                self.neon(
+                    Neon::Dup {
+                        arr: Arr::D2,
+                        rd: v(0),
+                        rn: x(1),
+                    },
+                    &[def(dst), use_(src)],
+                );
+            }
+            return;
+        }
+        let lo_reg = self.imm_reg(lo, Size::X);
+        let hi_reg = self.imm_reg(hi, Size::X);
+        self.vector_from_pair(dst, lo_reg, hi_reg);
+    }
+
+    fn vector_const(&mut self, bits: u128) -> VReg {
+        let dst = self.float();
+        self.vector_const_into(dst, bits);
+        dst
+    }
+
+    fn lanes_via_gprs(&mut self, op: VectorOp, a: VReg, b: VReg) -> Lowered<VReg> {
+        if op != VectorOp::Mul {
+            return unsupported(format!("vector {op} on 64-bit lanes"));
+        }
+        let dst = self.float();
+        let mut out = [self.int(), self.int()];
+        for (index, slot) in out.iter_mut().enumerate() {
+            let (left, right) = (self.int(), self.int());
+            self.umov(Elem::D, left, a, index as u8);
+            self.umov(Elem::D, right, b, index as u8);
+            self.op(
+                Inst::MulAdd {
+                    op: MulOp::Madd,
+                    size: Size::X,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                    ra: Hw::ZR,
+                },
+                &[def(*slot), use_(left), use_(right)],
+            );
+        }
+        self.vector_from_pair(dst, out[0], out[1]);
+        Ok(dst)
+    }
+
+    pub fn lower_vector(&mut self, inst: IrInst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
+        let a = self.get_one(args[0])?;
+        let b = self.get_one(args[1])?;
+        let result = self.vector_op(op, lanes, a, b)?;
+        let dst = self.result(inst, 0).one();
+        self.copy(RegClass::Float, dst, result);
+        Ok(())
+    }
+
+    fn vector_op(&mut self, op: VectorOp, lanes: Lanes, a: VReg, b: VReg) -> Lowered<VReg> {
+        let arr = arr_of(lanes);
+        let float = lanes.is_float();
+        let wide = arr.elem == Elem::D;
+        Ok(match op {
+            VectorOp::And => self.v3(Op3::And, Arr::B16, a, b),
+            VectorOp::Or => self.v3(Op3::Orr, Arr::B16, a, b),
+            VectorOp::Xor => self.v3(Op3::Eor, Arr::B16, a, b),
+            VectorOp::AndNot => self.v3(Op3::Bic, Arr::B16, b, a),
+            VectorOp::Add => self.v3(if float { Op3::Fadd } else { Op3::Add }, arr, a, b),
+            VectorOp::Sub => self.v3(if float { Op3::Fsub } else { Op3::Sub }, arr, a, b),
+            VectorOp::Mul if float => self.v3(Op3::Fmul, arr, a, b),
+            VectorOp::Mul if wide => self.lanes_via_gprs(op, a, b)?,
+            VectorOp::Mul => self.v3(Op3::Mul, arr, a, b),
+            VectorOp::Div => self.v3(Op3::Fdiv, arr, a, b),
+            VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU if wide => {
+                let signed = matches!(op, VectorOp::MinS | VectorOp::MaxS);
+                let greater = self.v3(if signed { Op3::Cmgt } else { Op3::Cmhi }, arr, a, b);
+                if matches!(op, VectorOp::MinS | VectorOp::MinU) {
+                    self.bsl(greater, b, a)
+                } else {
+                    self.bsl(greater, a, b)
+                }
+            }
+            VectorOp::MinS => self.v3(Op3::Smin, arr, a, b),
+            VectorOp::MaxS => self.v3(Op3::Smax, arr, a, b),
+            VectorOp::MinU => self.v3(Op3::Umin, arr, a, b),
+            VectorOp::MaxU => self.v3(Op3::Umax, arr, a, b),
+            VectorOp::CmpEq => self.v3(if float { Op3::Fcmeq } else { Op3::Cmeq }, arr, a, b),
+            VectorOp::CmpGtS => self.v3(Op3::Cmgt, arr, a, b),
+            VectorOp::CmpLt => self.v3(Op3::Fcmgt, arr, b, a),
+            VectorOp::CmpLe => self.v3(Op3::Fcmge, arr, b, a),
+            VectorOp::CmpUnord => {
+                let left = self.v3(Op3::Fcmeq, arr, a, a);
+                let right = self.v3(Op3::Fcmeq, arr, b, b);
+                let both = self.v3(Op3::And, Arr::B16, left, right);
+                self.v2(Op2::Not, Arr::B16, both)
+            }
+            VectorOp::AvgU => self.v3(Op3::Urhadd, arr, a, b),
+            VectorOp::AddSatS => self.v3(Op3::Sqadd, arr, a, b),
+            VectorOp::AddSatU => self.v3(Op3::Uqadd, arr, a, b),
+            VectorOp::SubSatS => self.v3(Op3::Sqsub, arr, a, b),
+            VectorOp::SubSatU => self.v3(Op3::Uqsub, arr, a, b),
+            VectorOp::FMin => {
+                let less = self.v3(Op3::Fcmgt, arr, b, a);
+                self.bsl(less, a, b)
+            }
+            VectorOp::FMax => {
+                let greater = self.v3(Op3::Fcmgt, arr, a, b);
+                self.bsl(greater, a, b)
+            }
+            VectorOp::UnpackLo => self.v3(Op3::Zip1, arr, a, b),
+            VectorOp::UnpackHi => self.v3(Op3::Zip2, arr, a, b),
+            VectorOp::PackS | VectorOp::PackU => {
+                let narrow = if lanes == Lanes::I16x8 { Elem::B } else { Elem::H };
+                let convert = if op == VectorOp::PackS { Op2::Sqxtn } else { Op2::Sqxtun };
+                let dst = self.v2(convert, Arr { elem: narrow, q: false }, a);
+                self.v2_high(convert, Arr::full(narrow), dst, b);
+                dst
+            }
+            VectorOp::MulHiS | VectorOp::MulHiU => {
+                let multiply = if op == VectorOp::MulHiS { Op3::Smull } else { Op3::Umull };
+                let low = self.v3(multiply, Arr::H4, a, b);
+                let high = self.v3(multiply, Arr::H8, a, b);
+                self.v3(Op3::Uzp2, Arr::H8, low, high)
+            }
+        })
+    }
+
+    pub fn lower_vector_shift(&mut self, inst: IrInst, op: VectorShiftOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
+        let arr = arr_of(lanes);
+        let bits = arr.elem.bits();
+        let a = self.get_one(args[0])?;
+        let dst = self.result(inst, 0).one();
+        let amount_ty = self.value_type(args[1]);
+        if let Some(amount) = self.const_of(args[1]) {
+            let amount = amount & amount_ty.mask();
+            let clamped = amount.min(u128::from(bits)) as u8;
+            let result = match op {
+                _ if clamped == 0 => a,
+                VectorShiftOp::Shl if u32::from(clamped) == bits => self.vector_const(0),
+                VectorShiftOp::Shl => self.shift_imm(ShiftOp::Shl, arr, a, clamped),
+                VectorShiftOp::ShrU => self.shift_imm(ShiftOp::Ushr, arr, a, clamped),
+                VectorShiftOp::ShrS => self.shift_imm(ShiftOp::Sshr, arr, a, clamped),
+            };
+            self.copy(RegClass::Float, dst, result);
+            return Ok(());
+        }
+        let limit = self.imm_reg(u64::from(bits), Size::X);
+        let clamped = self.int();
+        match self.get(args[1])? {
+            Vals::One(raw) => {
+                let wide = self.extended(raw, amount_ty, false, Size::X);
+                self.cmp_imm(Size::X, wide, u64::from(bits));
+                self.csel(Size::X, clamped, limit, wide, Cond::Hi);
+            }
+            Vals::Two(lo, hi) => {
+                let low = self.int();
+                self.cmp_imm(Size::X, lo, u64::from(bits));
+                self.csel(Size::X, low, limit, lo, Cond::Hi);
+                self.cmp_imm(Size::X, hi, 0);
+                self.csel(Size::X, clamped, limit, low, Cond::Ne);
+            }
+        }
+        let count = if op == VectorShiftOp::Shl {
+            clamped
+        } else {
+            let negated = self.int();
+            self.op(
+                Inst::AddShifted {
+                    op: crate::inst::AddOp::Sub,
+                    flags: false,
+                    size: Size::X,
+                    rd: x(0),
+                    rn: Hw::ZR,
+                    rm: x(1),
+                    shift: crate::inst::Shift::Lsl,
+                    amount: 0,
+                },
+                &[def(negated), use_(clamped)],
+            );
+            negated
+        };
+        let counts = self.dup_gpr(arr, count);
+        let shift = if op == VectorShiftOp::ShrS { Op3::Sshl } else { Op3::Ushl };
+        let result = self.v3(shift, arr, a, counts);
+        self.copy(RegClass::Float, dst, result);
+        Ok(())
+    }
+
+    pub fn lower_splat(&mut self, inst: IrInst, lanes: Lanes, arg: Value) -> Lowered<()> {
+        let src = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let arr = arr_of(lanes);
+        if lanes.is_float() {
+            self.neon(
+                Neon::DupElem {
+                    arr,
+                    rd: v(0),
+                    rn: v(1),
+                    index: 0,
+                },
+                &[def(dst), use_(src)],
+            );
+        } else {
+            self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+        }
+        Ok(())
+    }
+
+    pub fn lower_extract_lane(&mut self, inst: IrInst, lanes: Lanes, lane: u8, arg: Value) -> Lowered<()> {
+        let src = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let elem = elem_of(lanes);
+        if !lanes.is_float() {
+            self.umov(elem, dst, src, lane);
+        } else if lane == 0 {
+            self.copy(RegClass::Float, dst, src);
+        } else {
+            self.neon(
+                Neon::DupScalar {
+                    elem,
+                    rd: v(0),
+                    rn: v(1),
+                    index: lane,
+                },
+                &[def(dst), use_(src)],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn lower_insert_lane(&mut self, inst: IrInst, lanes: Lanes, lane: u8, args: [Value; 2]) -> Lowered<()> {
+        let vector = self.get_one(args[0])?;
+        let value = self.get_one(args[1])?;
+        let dst = self.result(inst, 0).one();
+        let elem = elem_of(lanes);
+        let built = self.float();
+        self.copy(RegClass::Float, built, vector);
+        if lanes.is_float() {
+            self.neon(
+                Neon::InsElem {
+                    elem,
+                    rd: v(0),
+                    index: lane,
+                    rn: v(1),
+                    from: 0,
+                },
+                &[mod_(built), use_(value)],
+            );
+        } else {
+            self.ins_gpr(elem, built, lane, value);
+        }
+        self.copy(RegClass::Float, dst, built);
+        Ok(())
+    }
+
+    pub fn lower_movemask(&mut self, inst: IrInst, lanes: Lanes, arg: Value) -> Lowered<()> {
+        let src = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let elem = elem_of(lanes);
+        let arr = Arr::full(elem);
+        let negative = self.v2(Op2::CmltZero, arr, src);
+        let mut weights = 0u128;
+        for index in 0..elem.lanes() {
+            let weight = 1u128 << (index % 8);
+            weights |= weight << (index * elem.bits());
+        }
+        let weight_reg = self.vector_const(weights);
+        let weighted = self.v3(Op3::And, Arr::B16, negative, weight_reg);
+        let summed = match elem {
+            Elem::B => {
+                let high = self.float();
+                self.neon(
+                    Neon::Ext {
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                        index: 8,
+                    },
+                    &[def(high), use_(weighted), use_(weighted)],
+                );
+                let zipped = self.v3(Op3::Zip1, Arr::B16, weighted, high);
+                let sum = self.v2(Op2::Addv, Arr::H8, zipped);
+                self.umov(Elem::H, dst, sum, 0);
+                return Ok(());
+            }
+            Elem::H => unreachable!("the verifier refuses movemask.i16x8"),
+            Elem::S => self.v2(Op2::Addv, Arr::S4, weighted),
+            Elem::D => self.v2(Op2::AddpScalar, Arr::D2, weighted),
+        };
+        self.umov(Elem::S, dst, summed, 0);
+        Ok(())
+    }
+
+    pub fn lower_shuffle(&mut self, inst: IrInst, args: [Value; 2], mask: u32) -> Lowered<()> {
+        let mut bytes = self.body.shuffles[mask as usize];
+        let same = self.body.resolve(args[0]) == self.body.resolve(args[1]);
+        if same {
+            for byte in &mut bytes {
+                *byte %= 16;
+            }
+        }
+        let a = self.get_one(args[0])?;
+        let b = self.get_one(args[1])?;
+        let dst = self.result(inst, 0).one();
+        let result = self.shuffle_bytes(a, b, &bytes);
+        self.copy(RegClass::Float, dst, result);
+        Ok(())
+    }
+
+    fn table(&mut self, source: VReg, indices: [u8; 16]) -> VReg {
+        let identity = indices.iter().enumerate().all(|(index, byte)| usize::from(*byte) == index);
+        if identity {
+            return source;
+        }
+        let index_reg = self.vector_const(u128::from_le_bytes(indices));
+        self.v3(Op3::Tbl, Arr::B16, source, index_reg)
+    }
+
+    fn shuffle_bytes(&mut self, a: VReg, b: VReg, bytes: &[u8; 16]) -> VReg {
+        assert!(bytes.iter().all(|byte| *byte < 32));
+        let start = bytes[0];
+        let contiguous = bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| usize::from(*byte) == usize::from(start) + index);
+        if contiguous && start > 0 && start < 16 {
+            let dst = self.float();
+            self.neon(
+                Neon::Ext {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    index: start,
+                },
+                &[def(dst), use_(a), use_(b)],
+            );
+            return dst;
+        }
+        let from_a = bytes.iter().all(|byte| *byte < 16);
+        let from_b = bytes.iter().all(|byte| *byte >= 16);
+        if from_a {
+            return self.table(a, *bytes);
+        }
+        if from_b {
+            return self.table(b, bytes.map(|byte| byte - 16));
+        }
+        let left = self.table(a, bytes.map(|byte| if byte < 16 { byte } else { 0xff }));
+        let right = self.table(b, bytes.map(|byte| if byte >= 16 { byte - 16 } else { 0xff }));
+        self.v3(Op3::Orr, Arr::B16, left, right)
+    }
+
+    pub fn lower_x86(&mut self, inst: IrInst, op: X86Op, args: &[Value]) -> Lowered<()> {
+        if !matches!(op, X86Op::Pmaddwd | X86Op::Psadbw) || args.len() != 2 {
+            return unsupported(format!("x86 operation {op} on AArch64"));
+        }
+        let a = self.get_one(args[0])?;
+        let b = self.get_one(args[1])?;
+        let dst = self.result(inst, 0).one();
+        let result = if op == X86Op::Pmaddwd {
+            let low = self.v3(Op3::Smull, Arr::H4, a, b);
+            let high = self.v3(Op3::Smull, Arr::H8, a, b);
+            self.v3(Op3::Addp, Arr::S4, low, high)
+        } else {
+            let larger = self.v3(Op3::Umax, Arr::B16, a, b);
+            let smaller = self.v3(Op3::Umin, Arr::B16, a, b);
+            let distance = self.v3(Op3::Sub, Arr::B16, larger, smaller);
+            let upper = self.float();
+            self.neon(
+                Neon::Ext {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    index: 8,
+                },
+                &[def(upper), use_(distance), use_(distance)],
+            );
+            let low_sum = self.float();
+            self.op(Inst::Uaddlv8 { rd: v(0), rn: v(1) }, &[def(low_sum), use_(distance)]);
+            let high_sum = self.float();
+            self.op(Inst::Uaddlv8 { rd: v(0), rn: v(1) }, &[def(high_sum), use_(upper)]);
+            self.neon(
+                Neon::InsElem {
+                    elem: Elem::D,
+                    rd: v(0),
+                    index: 1,
+                    rn: v(1),
+                    from: 0,
+                },
+                &[mod_(low_sum), use_(high_sum)],
+            );
+            low_sum
+        };
+        self.copy(RegClass::Float, dst, result);
+        Ok(())
+    }
+
+    pub fn select_vector(&mut self, dst: VReg, cond: Cond, when_true: VReg, when_false: VReg) {
+        let mask_bits = self.int();
+        self.op(
+            Inst::CondSel {
+                op: CselOp::Csinv,
+                size: Size::X,
+                rd: x(0),
+                rn: Hw::ZR,
+                rm: Hw::ZR,
+                cond: cond.invert(),
+            },
+            &[def(mask_bits)],
+        );
+        let mask = self.dup_gpr(Arr::D2, mask_bits);
+        let result = self.bsl(mask, when_true, when_false);
+        self.copy(RegClass::Float, dst, result);
+    }
+}

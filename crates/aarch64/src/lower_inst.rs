@@ -233,7 +233,7 @@ impl Lower<'_> {
         self.bitfield(BitfieldOp::Ubfm, size, dst, a, (bits - amount) % bits, bits - 1 - amount);
     }
 
-    fn csel(&mut self, size: Size, dst: VReg, a: VReg, b: VReg, cond: Cond) {
+    pub(crate) fn csel(&mut self, size: Size, dst: VReg, a: VReg, b: VReg, cond: Cond) {
         self.rrr(
             Inst::CondSel {
                 op: CselOp::Csel,
@@ -282,7 +282,7 @@ impl Lower<'_> {
         self.op(inst, &[use_(a), use_(b)]);
     }
 
-    fn cmp_imm(&mut self, size: Size, a: VReg, imm: u64) {
+    pub(crate) fn cmp_imm(&mut self, size: Size, a: VReg, imm: u64) {
         if imm < 4096 {
             let inst = Inst::AddImm {
                 op: AddOp::Sub,
@@ -616,7 +616,7 @@ impl Lower<'_> {
                 self.libcall("memset", &[Type::Ptr, ty, Type::I64], &[], &args, None)
             }
             InstData::AtomicLoad { ty, order, addr } => {
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic load of {ty}"));
                 }
                 let base = self.get_one(addr)?;
@@ -637,7 +637,7 @@ impl Lower<'_> {
             }
             InstData::AtomicStore { order, args } => {
                 let ty = self.value_type(args[0]);
-                if ty.is_float() || ty == Type::I128 {
+                if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic store of {ty}"));
                 }
                 let src = self.get_one(args[0])?;
@@ -732,14 +732,17 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
-            InstData::Vector { .. }
-            | InstData::VectorShift { .. }
-            | InstData::Splat { .. }
-            | InstData::ExtractLane { .. }
-            | InstData::InsertLane { .. }
-            | InstData::Shuffle { .. }
-            | InstData::Movemask { .. }
-            | InstData::X86 { .. } => unsupported("vector instruction"),
+            InstData::Vector { op, lanes, args } => self.lower_vector(inst, op, lanes, args),
+            InstData::VectorShift { op, lanes, args } => self.lower_vector_shift(inst, op, lanes, args),
+            InstData::Splat { lanes, arg } => self.lower_splat(inst, lanes, arg),
+            InstData::ExtractLane { lanes, lane, arg } => self.lower_extract_lane(inst, lanes, lane, arg),
+            InstData::InsertLane { lanes, lane, args } => self.lower_insert_lane(inst, lanes, lane, args),
+            InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
+            InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
+            InstData::X86 { op, args, .. } => {
+                let args = self.body.list(args).to_vec();
+                self.lower_x86(inst, op, &args)
+            }
             InstData::Invoke {
                 callee,
                 args,
@@ -1885,6 +1888,7 @@ impl Lower<'_> {
         let a = self.get(args[1])?;
         let b = self.get(args[2])?;
         match (self.result(inst, 0), a, b) {
+            (Vals::One(dst), Vals::One(a), Vals::One(b)) if ty == Type::V128 => self.select_vector(dst, cond, a, b),
             (Vals::One(dst), Vals::One(a), Vals::One(b)) => {
                 if ty.is_float() {
                     self.op(
@@ -2023,6 +2027,16 @@ impl Lower<'_> {
                     &[def(dst), use_(wide)],
                 );
             }
+            CastOp::Bitcast if to == Type::V128 => {
+                let (lo, hi) = self.get_two(arg)?;
+                let dst = self.result(inst, 0).one();
+                self.vector_from_pair(dst, lo, hi);
+            }
+            CastOp::Bitcast if from == Type::V128 => {
+                let src = self.get_one(arg)?;
+                let (lo, hi) = self.result(inst, 0).two();
+                self.vector_to_pair(src, lo, hi);
+            }
             CastOp::Bitcast => {
                 let src = self.get_one(arg)?;
                 let dst = self.result(inst, 0).one();
@@ -2054,7 +2068,7 @@ impl Lower<'_> {
     }
 
     fn lower_rmw(&mut self, inst: IrInst, ty: Type, op: RmwOp, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
-        if ty.is_float() || ty == Type::I128 {
+        if !ty.is_int() || ty == Type::I128 {
             return unsupported(format!("atomic rmw of {ty}"));
         }
         let addr = self.get_one(args[0])?;
@@ -2093,7 +2107,7 @@ impl Lower<'_> {
     }
 
     fn lower_cas(&mut self, inst: IrInst, ty: Type, success: AtomicOrdering, failure: AtomicOrdering, args: [Value; 3]) -> Lowered<()> {
-        if ty.is_float() || ty == Type::I128 {
+        if !ty.is_int() || ty == Type::I128 {
             return unsupported(format!("atomic compare-and-swap of {ty}"));
         }
         let addr = self.get_one(args[0])?;

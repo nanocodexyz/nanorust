@@ -292,7 +292,7 @@ impl FunctionBuilder {
     }
 
     pub fn iconst(&mut self, ty: Type, imm: u128) -> Value {
-        assert!(ty.is_int(), "iconst of a float type");
+        assert!(!ty.is_float(), "iconst of a float type");
         self.ins1(InstData::Iconst { ty, imm: imm & ty.mask() }, ty)
     }
 

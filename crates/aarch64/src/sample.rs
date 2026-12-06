@@ -7,7 +7,7 @@ use crate::inst::{
 use crate::regs::{CONDS, Fp, Reg, Size};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 52;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 56;
 pub const LLVM_MC_ARGS: [&str; 3] = ["-triple=aarch64", "-mattr=+lse,+fullfp16", "-show-encoding"];
 
 pub struct Rng(u64);
@@ -654,6 +654,7 @@ pub fn random_instruction(rng: &mut Rng) -> Inst {
                 },
             }
         }
+        52..=54 => Inst::Neon(crate::neon::Neon::sample(rng)),
         _ => match rng.below(3) {
             0 => Inst::VecMov {
                 rd: vreg(rng),

@@ -41,6 +41,7 @@ pub enum Canary {
     VerifyIgnoresStdout,
     X86MirrorKeepsDefs,
     X86LayoutFallthrough,
+    Aarch64NeonQBit,
 }
 
 impl Check {
@@ -102,6 +103,7 @@ impl Canary {
         Canary::VerifyIgnoresStdout,
         Canary::X86MirrorKeepsDefs,
         Canary::X86LayoutFallthrough,
+        Canary::Aarch64NeonQBit,
     ];
 
     pub fn name(self) -> &'static str {
@@ -132,6 +134,7 @@ impl Canary {
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
             Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
+            Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
         }
     }
 
@@ -156,7 +159,7 @@ impl Canary {
             | Canary::VerifyKeepsDurations
             | Canary::VerifyIgnoresStdout => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
+            Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase | Canary::Aarch64NeonQBit => Check::Encodings,
             Canary::AllocatorIgnoresClobbers
             | Canary::AllocatorBackEdgeLiveness
             | Canary::X86MirrorKeepsDefs
