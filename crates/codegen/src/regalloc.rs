@@ -60,26 +60,7 @@ enum Home {
     Spilled { slot: u32 },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Owner {
-    Vreg(u32),
-    Tiny,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Active {
-    end: u32,
-    preg: PReg,
-    owner: Owner,
-    cursor: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Phase {
-    Ended,
-    Covering,
-    Hole,
-}
+const OWNER_TINY: u32 = u32::MAX;
 
 const PREG_NONE: u8 = u8::MAX;
 
@@ -120,8 +101,12 @@ pub struct Allocator {
     homes: Vec<Home>,
     regular: Vec<(u32, u32)>,
     tiny: BinaryHeap<Reverse<(u32, u32, u32)>>,
-    active: Vec<Active>,
-    inactive: Vec<Active>,
+    union: Vec<Vec<(u32, u32, u32)>>,
+    union_touched: PRegSet,
+    fixed_touched: PRegSet,
+    clobber_touched: PRegSet,
+    now: u32,
+    victims: Vec<u32>,
     occurrences: Vec<(u32, u32, u32)>,
     occurrence_start: Vec<u32>,
     occurrence_list: Vec<(u32, u32)>,
@@ -139,9 +124,6 @@ pub struct Allocator {
     targets: Vec<u32>,
     live_in_starts: Vec<u32>,
     live_in_blocks: Vec<u32>,
-    blocked: PRegSet,
-    next_expiry: u32,
-    expired: Vec<Active>,
     slot_ends: Vec<(RegClass, u32)>,
     edge_pending: Vec<Move>,
     loop_depth: Vec<u32>,
@@ -502,53 +484,6 @@ impl Allocator {
         self.ranges_start[vreg as usize] as usize..self.ranges_start[vreg as usize + 1] as usize
     }
 
-    fn phase(&self, entry: &mut Active, now: u32) -> Phase {
-        match entry.owner {
-            Owner::Tiny => {
-                if entry.end < now {
-                    Phase::Ended
-                } else {
-                    Phase::Covering
-                }
-            }
-            Owner::Vreg(vreg) => {
-                let last = self.ranges_start[vreg as usize + 1];
-                while entry.cursor < last && self.ranges[entry.cursor as usize].1 < now {
-                    entry.cursor += 1;
-                }
-                if entry.cursor == last {
-                    Phase::Ended
-                } else if self.ranges[entry.cursor as usize].0 <= now {
-                    Phase::Covering
-                } else {
-                    Phase::Hole
-                }
-            }
-        }
-    }
-
-    fn intersects_current(&self, entry: &Active) -> bool {
-        let Owner::Vreg(vreg) = entry.owner else {
-            return true;
-        };
-        let theirs = &self.ranges[entry.cursor as usize..self.ranges_start[vreg as usize + 1] as usize];
-        let mut left = 0usize;
-        let mut right = 0usize;
-        while left < theirs.len() && right < self.current.len() {
-            let (a, b) = theirs[left];
-            let (c, d) = self.current[right];
-            if a <= d && c <= b {
-                return true;
-            }
-            if b < d {
-                left += 1;
-            } else {
-                right += 1;
-            }
-        }
-        false
-    }
-
     fn build_refs<I: MachInst>(&mut self, func: &MachFunction<I>) {
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.refs_start, vreg_count + 1, 0);
@@ -578,15 +513,17 @@ impl Allocator {
         if self.fixed.len() != PREG_COUNT {
             self.fixed = vec![Vec::new(); PREG_COUNT];
         }
-        for ranges in &mut self.fixed {
-            ranges.clear();
+        for preg in self.fixed_touched.iter() {
+            self.fixed[preg.index()].clear();
         }
         if self.clobber_points.len() != PREG_COUNT {
             self.clobber_points = vec![Vec::new(); PREG_COUNT];
         }
-        for points in &mut self.clobber_points {
-            points.clear();
+        for preg in self.clobber_touched.iter() {
+            self.clobber_points[preg.index()].clear();
         }
+        self.fixed_touched = PRegSet::EMPTY;
+        self.clobber_touched = PRegSet::EMPTY;
         let mut targets = std::mem::take(&mut self.targets);
         reset(&mut self.fixed_open, PREG_COUNT, (POSITION_NONE, 0));
         let mut open = PRegSet::EMPTY;
@@ -613,6 +550,7 @@ impl Allocator {
                     if operand.kind != OperandKind::Use {
                         if operand.kind == OperandKind::Def && self.fixed_open[slot].0 != POSITION_NONE {
                             self.fixed[slot].push(self.fixed_open[slot]);
+                            self.fixed_touched.insert(preg);
                         }
                         if operand.kind == OperandKind::Def || self.fixed_open[slot].0 == POSITION_NONE {
                             self.fixed_open[slot] = (def_at, def_at);
@@ -632,8 +570,10 @@ impl Allocator {
                     for preg in clobbers.iter() {
                         if targets.is_empty() {
                             self.clobber_points[preg.index()].push((def_at, inst));
+                            self.clobber_touched.insert(preg);
                         } else {
                             self.fixed[preg.index()].push((def_at, def_at));
+                            self.fixed_touched.insert(preg);
                         }
                         out.used.insert(preg);
                     }
@@ -643,13 +583,15 @@ impl Allocator {
                 let slot = preg.index();
                 if self.fixed_open[slot].0 != POSITION_NONE {
                     self.fixed[slot].push(self.fixed_open[slot]);
+                    self.fixed_touched.insert(preg);
                     self.fixed_open[slot] = (POSITION_NONE, 0);
                 }
             }
             open = PRegSet::EMPTY;
         }
         self.targets = targets;
-        for ranges in &mut self.fixed {
+        for preg in self.fixed_touched.iter() {
+            let ranges = &mut self.fixed[preg.index()];
             ranges.sort_unstable();
             let mut merged = 0usize;
             for index in 0..ranges.len() {
@@ -759,8 +701,50 @@ impl Allocator {
         })
     }
 
+    fn union_conflict(&self, preg: PReg) -> bool {
+        let list = &self.union[preg.index()];
+        let future = !nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresInactive);
+        self.current.iter().any(|&(from, to)| {
+            let at = list.partition_point(|entry| entry.1 < from);
+            at < list.len() && list[at].0 <= to && (future || list[at].0 <= self.now)
+        })
+    }
+
+    fn union_insert(&mut self, preg: PReg, owner: u32, ranges: std::ops::Range<usize>) {
+        self.union_touched.insert(preg);
+        let list = &mut self.union[preg.index()];
+        for index in ranges {
+            let (from, to) = if owner == OWNER_TINY {
+                self.current[index]
+            } else {
+                self.ranges[index]
+            };
+            if list.last().is_none_or(|last| last.0 < from) {
+                list.push((from, to, owner));
+            } else {
+                let at = list.partition_point(|entry| entry.0 < from);
+                list.insert(at, (from, to, owner));
+            }
+        }
+    }
+
+    fn blockers(&mut self, preg: PReg) {
+        self.victims.clear();
+        let list = &self.union[preg.index()];
+        for &(from, to) in &self.current {
+            let mut at = list.partition_point(|entry| entry.1 < from);
+            while at < list.len() && list[at].0 <= to {
+                let owner = list[at].2;
+                if !self.victims.contains(&owner) {
+                    self.victims.push(owner);
+                }
+                at += 1;
+            }
+        }
+    }
+
     fn free_for(&self, preg: PReg) -> bool {
-        !self.blocked.contains(preg) && !self.fixed_conflict(preg) && !self.clobber_conflict(preg)
+        !self.union_conflict(preg) && !self.fixed_conflict(preg) && !self.clobber_conflict(preg)
     }
 
     fn save_cost(&self, preg: PReg) -> Option<u64> {
@@ -792,29 +776,21 @@ impl Allocator {
         }
     }
 
-    fn cheapest_eviction(&self, class: RegClass, order: &[PReg], now: u32) -> Option<(u64, PReg)> {
+    fn cheapest_eviction(&mut self, class: RegClass, order: &[PReg], now: u32) -> Option<(u64, PReg)> {
         let mut best: Option<(u64, PReg)> = None;
         for &preg in order {
             if preg.class() != class || self.fixed_conflict(preg) || self.clobber_conflict(preg) {
                 continue;
             }
+            self.blockers(preg);
             let mut cost = 0u64;
             let mut evictable = true;
-            let blockers = self.active.iter().filter(|entry| entry.preg == preg).chain(
-                self.inactive
-                    .iter()
-                    .filter(|entry| entry.preg == preg && self.intersects_current(entry)),
-            );
-            for entry in blockers {
-                match entry.owner {
-                    Owner::Tiny => evictable = false,
-                    Owner::Vreg(owner) => {
-                        if self.straddles(owner, now) {
-                            evictable = false;
-                        }
-                        cost = cost.saturating_add(self.weight[owner as usize]);
-                    }
+            for &owner in &self.victims {
+                if owner == OWNER_TINY || self.straddles(owner, now) {
+                    evictable = false;
+                    break;
                 }
+                cost = cost.saturating_add(self.weight[owner as usize]);
             }
             if evictable && best.is_none_or(|(lowest, _)| cost < lowest) {
                 best = Some((cost, preg));
@@ -824,25 +800,13 @@ impl Allocator {
     }
 
     fn evict<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation, preg: PReg, now: u32) {
-        let mut victims: Vec<u32> = Vec::new();
-        for entry in &self.active {
-            if entry.preg == preg
-                && let Owner::Vreg(owner) = entry.owner
-            {
-                victims.push(owner);
-            }
-        }
-        for entry in &self.inactive {
-            if entry.preg == preg
-                && self.intersects_current(entry)
-                && let Owner::Vreg(owner) = entry.owner
-            {
-                victims.push(owner);
-            }
-        }
-        for owner in victims {
+        self.blockers(preg);
+        let victims = std::mem::take(&mut self.victims);
+        for &owner in &victims {
+            assert!(owner != OWNER_TINY, "tiny intervals are never evicted");
             self.spill(func, out, owner, now);
         }
+        self.victims = victims;
     }
 
     fn scan<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
@@ -856,9 +820,14 @@ impl Allocator {
         }
         self.regular.sort_unstable();
         self.tiny.clear();
-        self.active.clear();
-        self.inactive.clear();
-        self.next_expiry = 0;
+        if self.union.len() != PREG_COUNT {
+            self.union = vec![Vec::new(); PREG_COUNT];
+        }
+        for preg in self.union_touched.iter() {
+            self.union[preg.index()].clear();
+        }
+        self.union_touched = PRegSet::EMPTY;
+        self.now = 0;
         self.call_saves.clear();
         self.slot_ends.clear();
         let mut next_regular = 0usize;
@@ -873,93 +842,17 @@ impl Allocator {
             };
             if take_tiny {
                 let Reverse((from, to, operand)) = self.tiny.pop().expect("tiny head");
-                self.expire(from);
+                assert!(from >= self.now, "intervals are taken in start order");
+                self.now = from;
                 self.allocate_tiny(func, env, out, operand, from, to);
             } else {
                 next_regular += 1;
                 let (from, vreg) = regular_head.expect("regular head");
-                self.expire(from);
+                assert!(from >= self.now, "intervals are taken in start order");
+                self.now = from;
                 self.allocate_regular(func, env, out, vreg, from);
             }
         }
-    }
-
-    fn expire(&mut self, now: u32) {
-        if now < self.next_expiry {
-            return;
-        }
-        let mut moved = std::mem::take(&mut self.expired);
-        moved.clear();
-        let mut index = 0usize;
-        while index < self.active.len() {
-            let mut entry = self.active[index];
-            match self.phase(&mut entry, now) {
-                Phase::Covering => {
-                    self.active[index] = entry;
-                    index += 1;
-                }
-                Phase::Ended => {
-                    self.active.swap_remove(index);
-                }
-                Phase::Hole => {
-                    self.active.swap_remove(index);
-                    moved.push(entry);
-                }
-            }
-        }
-        index = 0;
-        while index < self.inactive.len() {
-            let mut entry = self.inactive[index];
-            match self.phase(&mut entry, now) {
-                Phase::Hole => {
-                    self.inactive[index] = entry;
-                    index += 1;
-                }
-                Phase::Ended => {
-                    self.inactive.swap_remove(index);
-                }
-                Phase::Covering => {
-                    self.inactive.swap_remove(index);
-                    self.active.push(entry);
-                }
-            }
-        }
-        self.inactive.append(&mut moved);
-        self.expired = moved;
-        let mut next = POSITION_NONE;
-        for entry in &self.active {
-            next = next.min(self.leaves_at(entry));
-        }
-        for entry in &self.inactive {
-            next = next.min(self.ranges[entry.cursor as usize].0);
-        }
-        self.next_expiry = next;
-    }
-
-    fn leaves_at(&self, entry: &Active) -> u32 {
-        match entry.owner {
-            Owner::Tiny => entry.end + 1,
-            Owner::Vreg(_) => self.ranges[entry.cursor as usize].1 + 1,
-        }
-    }
-
-    fn push_active(&mut self, entry: Active) {
-        self.next_expiry = self.next_expiry.min(self.leaves_at(&entry));
-        self.active.push(entry);
-    }
-
-    fn compute_blocked(&mut self) {
-        let mut blocked = PRegSet::EMPTY;
-        for entry in &self.active {
-            blocked.insert(entry.preg);
-        }
-        let skip_inactive = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresInactive);
-        for entry in &self.inactive {
-            if !skip_inactive && !blocked.contains(entry.preg) && self.intersects_current(entry) {
-                blocked.insert(entry.preg);
-            }
-        }
-        self.blocked = blocked;
     }
 
     fn hinted(&self, vreg: u32, class: RegClass) -> [Option<PReg>; 3] {
@@ -989,7 +882,6 @@ impl Allocator {
         self.current.clear();
         let range = self.vreg_ranges(vreg);
         self.current.extend_from_slice(&self.ranges[range]);
-        self.compute_blocked();
         for preg in self.hinted(vreg, class).into_iter().flatten() {
             if order.contains(&preg) && self.free_for(preg) {
                 self.assign(vreg, preg, to);
@@ -1004,7 +896,7 @@ impl Allocator {
         }
         let mut saved: Option<(u64, PReg)> = None;
         for &preg in order {
-            if self.blocked.contains(preg) || self.fixed_conflict(preg) {
+            if self.union_conflict(preg) || self.fixed_conflict(preg) {
                 continue;
             }
             if let Some(cost) = self.save_cost(preg)
@@ -1032,13 +924,10 @@ impl Allocator {
 
     fn assign(&mut self, vreg: u32, preg: PReg, to: u32) {
         assert!(self.homes[vreg as usize] == Home::Unassigned);
+        let _ = to;
         self.homes[vreg as usize] = Home::Reg(preg);
-        self.push_active(Active {
-            end: to,
-            preg,
-            owner: Owner::Vreg(vreg),
-            cursor: self.ranges_start[vreg as usize],
-        });
+        let ranges = self.vreg_ranges(vreg);
+        self.union_insert(preg, vreg, ranges);
     }
 
     fn straddles(&self, vreg: u32, now: u32) -> bool {
@@ -1072,9 +961,8 @@ impl Allocator {
             Home::Unassigned => None,
             Home::Spilled { .. } => unreachable!("a vreg is spilled once"),
         };
-        if held.is_some() {
-            self.active.retain(|entry| entry.owner != Owner::Vreg(vreg));
-            self.inactive.retain(|entry| entry.owner != Owner::Vreg(vreg));
+        if let Some(preg) = held {
+            self.union[preg.index()].retain(|entry| entry.2 != vreg);
         }
         let slot = self.spill_slot(class, self.start[vreg as usize], self.end[vreg as usize], out);
         self.homes[vreg as usize] = Home::Spilled { slot };
@@ -1138,7 +1026,6 @@ impl Allocator {
         let order = &env.order[class.index()];
         self.current.clear();
         self.current.push((from, to));
-        self.compute_blocked();
         let mut chosen: Option<PReg> = order.iter().copied().find(|preg| self.free_for(*preg));
         if chosen.is_none() {
             let (_, preg) = self
@@ -1148,12 +1035,7 @@ impl Allocator {
             chosen = Some(preg);
         }
         let preg = chosen.expect("chosen");
-        self.push_active(Active {
-            end: to,
-            preg,
-            owner: Owner::Tiny,
-            cursor: 0,
-        });
+        self.union_insert(preg, OWNER_TINY, 0..1);
         self.place_tiny(out, operand, preg, slot, class);
     }
 

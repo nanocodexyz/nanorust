@@ -51,8 +51,67 @@ impl Opt {
     }
 }
 
+struct Counter {
+    file: Option<std::fs::File>,
+}
+
+impl Counter {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    fn open() -> Counter {
+        use std::os::fd::FromRawFd;
+        let mut attr = [0u64; PERF_ATTR_WORDS];
+        attr[0] = (PERF_ATTR_WORDS as u64 * 8) << 32;
+        attr[1] = PERF_COUNT_HW_INSTRUCTIONS;
+        attr[5] = PERF_EXCLUDE_KERNEL | PERF_EXCLUDE_HV;
+        let result: i64;
+        unsafe {
+            std::arch::asm!(
+                "syscall",
+                inlateout("rax") PERF_EVENT_OPEN_SYSCALL => result,
+                in("rdi") attr.as_ptr(),
+                in("rsi") 0i64,
+                in("rdx") -1i64,
+                in("r10") -1i64,
+                in("r8") PERF_FLAG_FD_CLOEXEC,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack)
+            );
+        }
+        let file = (result >= 0).then(|| unsafe { std::fs::File::from_raw_fd(result as i32) });
+        Counter { file }
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    fn open() -> Counter {
+        Counter { file: None }
+    }
+
+    fn read(&mut self) -> u64 {
+        use std::io::Read;
+        let Some(file) = &mut self.file else {
+            return 0;
+        };
+        let mut bytes = [0u8; 8];
+        match file.read_exact(&mut bytes) {
+            Ok(()) => u64::from_le_bytes(bytes),
+            Err(_) => 0,
+        }
+    }
+}
+
+pub const PERF_ATTR_WORDS: usize = 16;
+pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
+pub const PERF_EXCLUDE_KERNEL: u64 = 1 << 5;
+pub const PERF_EXCLUDE_HV: u64 = 1 << 6;
+pub const PERF_EVENT_OPEN_SYSCALL: i64 = 298;
+pub const PERF_FLAG_FD_CLOEXEC: u64 = 8;
+
 #[derive(Clone, Copy, Default)]
 struct Round {
+    lower_instructions: u64,
+    regalloc_instructions: u64,
+    emit_instructions: u64,
     lower_ns: u128,
     regalloc_ns: u128,
     emit_ns: u128,
@@ -64,6 +123,10 @@ struct Round {
 impl Round {
     fn total(self) -> u128 {
         self.lower_ns + self.regalloc_ns + self.emit_ns
+    }
+
+    fn instructions(self) -> u64 {
+        self.lower_instructions + self.regalloc_instructions + self.emit_instructions
     }
 }
 
@@ -154,9 +217,11 @@ impl Backend {
     }
 }
 
-fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, u64, u64, u64, u64, u64) {
+fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, Round, u64, u64, u64, u64, u64) {
     let mut compiler = Backend::new(target);
+    let mut counter = Counter::open();
     let mut best: Option<Round> = None;
+    let mut fewest: Option<Round> = None;
     let mut functions = 0u64;
     let mut ir_insts = 0u64;
     let mut code_bytes = 0u64;
@@ -183,20 +248,29 @@ fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, u64, u64, u6
                 let allocations_start = ALLOCATIONS.load(Ordering::Relaxed);
                 let mut allocations_lowered = allocations_start;
                 let mut allocations_allocated = allocations_start;
+                let instructions_start = counter.read();
+                let mut instructions_lowered = instructions_start;
+                let mut instructions_allocated = instructions_start;
                 let start = Instant::now();
                 let mut lowered = start;
                 let mut allocated = start;
                 let result = compiler.compile(module, FuncId::new(index), &mut |phase| match phase {
                     Phase::Lowered => {
                         lowered = Instant::now();
+                        instructions_lowered = counter.read();
                         allocations_lowered = ALLOCATIONS.load(Ordering::Relaxed);
                     }
                     Phase::Allocated => {
                         allocated = Instant::now();
+                        instructions_allocated = counter.read();
                         allocations_allocated = ALLOCATIONS.load(Ordering::Relaxed);
                     }
                 });
                 let end = Instant::now();
+                let instructions_end = counter.read();
+                times.lower_instructions += instructions_lowered - instructions_start;
+                times.regalloc_instructions += instructions_allocated - instructions_lowered;
+                times.emit_instructions += instructions_end - instructions_allocated;
                 let allocations_end = ALLOCATIONS.load(Ordering::Relaxed);
                 times.lower_allocations += allocations_lowered - allocations_start;
                 times.regalloc_allocations += allocations_allocated - allocations_lowered;
@@ -218,8 +292,19 @@ fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, u64, u64, u6
         if best.is_none_or(|best| times.total() < best.total()) {
             best = Some(times);
         }
+        if fewest.is_none_or(|fewest| times.instructions() < fewest.instructions()) {
+            fewest = Some(times);
+        }
     }
-    (best.unwrap_or_default(), functions, ir_insts, code_bytes, unsupported, allocations)
+    (
+        best.unwrap_or_default(),
+        fewest.unwrap_or_default(),
+        functions,
+        ir_insts,
+        code_bytes,
+        unsupported,
+        allocations,
+    )
 }
 
 fn per_second(count: u64, nanos: u128) -> u128 {
@@ -272,14 +357,15 @@ pub fn run(args: &[String]) -> Fallible<()> {
         for &opt in &opts {
             let corpus = load(dir, opt)?;
             for &target in &targets {
-                let (best, functions, ir_insts, code_bytes, unsupported, allocations) = measure(&corpus, rounds, target);
+                let (best, fewest, functions, ir_insts, code_bytes, unsupported, allocations) = measure(&corpus, rounds, target);
+                let per_ir = |count: u64| count as f64 / ir_insts.max(1) as f64;
                 let total = best.total();
                 let name = dir
                     .file_name()
                     .map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned());
                 let per_function = |count: u64| count as f64 / functions.max(1) as f64;
                 println!(
-                    "bound component={} ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2}",
+                    "bound component={} ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2} insns_per_ir_inst={:.1} lower_insns_per_ir_inst={:.1} regalloc_insns_per_ir_inst={:.1} emit_insns_per_ir_inst={:.1}",
                     target.name(),
                     opt.name(),
                     corpus.modules.len(),
@@ -296,6 +382,10 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     per_function(best.lower_allocations),
                     per_function(best.regalloc_allocations),
                     per_function(best.emit_allocations),
+                    per_ir(fewest.instructions()),
+                    per_ir(fewest.lower_instructions),
+                    per_ir(fewest.regalloc_instructions),
+                    per_ir(fewest.emit_instructions),
                 );
             }
         }
