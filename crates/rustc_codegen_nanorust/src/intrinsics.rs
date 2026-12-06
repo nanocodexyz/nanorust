@@ -489,6 +489,19 @@ fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Span
         let v = scalars(fx, &values)?;
         return Ok(Some(fx.b.binary(op, v[0], v[1])));
     }
+    if matches!(base, "fma" | "fmuladd") && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+        let values = operands(fx, args)?;
+        if values.len() != 3 {
+            return unsupported(format!("float intrinsic {name} arity"));
+        }
+        let v = scalars(fx, &values)?;
+        let op = if ty == Type::F32 {
+            nanorust_ir::X86Op::Fmadd32
+        } else {
+            nanorust_ir::X86Op::Fmadd64
+        };
+        return Ok(Some(fx.b.x86(op, &v, 0)));
+    }
     let suffix = if ty == Type::F32 { "f" } else { "" };
     let (libm, arity): (&str, usize) = match base {
         "sin" => ("sin", 1),

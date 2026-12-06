@@ -557,6 +557,29 @@ impl Lower<'_> {
     }
 
     pub fn lower_x86(&mut self, inst: IrInst, op: X86Op, args: &[Value]) -> Lowered<()> {
+        if matches!(op, X86Op::Fmadd64 | X86Op::Fmadd32) && args.len() == 3 {
+            let ty = if op == X86Op::Fmadd64 {
+                crate::regs::Fp::D
+            } else {
+                crate::regs::Fp::S
+            };
+            let a = self.get_one(args[0])?;
+            let b = self.get_one(args[1])?;
+            let c = self.get_one(args[2])?;
+            let dst = self.result(inst, 0).one();
+            self.op(
+                Inst::FpMulAdd {
+                    op: crate::inst::FpMulAddOp::Fmadd,
+                    ty,
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    ra: v(3),
+                },
+                &[def(dst), use_(a), use_(b), use_(c)],
+            );
+            return Ok(());
+        }
         if !matches!(op, X86Op::Pmaddwd | X86Op::Psadbw) || args.len() != 2 {
             return unsupported(format!("x86 operation {op} on AArch64"));
         }
