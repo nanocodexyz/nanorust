@@ -238,12 +238,18 @@ impl Workspace {
     }
 }
 
+fn is_generated_function(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("pub fn f") else { return false };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && matches!(rest.as_bytes().get(digits), Some(b'(' | b'<'))
+}
+
 fn item_starts(text: &str) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut offset = 0;
     let mut previous = "";
     for line in text.split_inclusive('\n') {
-        if line.starts_with("pub fn f") && !previous.starts_with("#[") {
+        if is_generated_function(line) && !previous.starts_with("#[") {
             starts.push(offset);
         }
         previous = line;
@@ -268,7 +274,8 @@ fn function_names(text: &str) -> Vec<String> {
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("pub fn f") else { continue };
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if !digits.is_empty() {
+        let after = rest[digits.len()..].chars().next();
+        if !digits.is_empty() && matches!(after, Some('(' | '<')) {
             names.push(format!("f{digits}"));
         }
     }
