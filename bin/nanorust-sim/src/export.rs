@@ -9,6 +9,57 @@ use std::time::Duration;
 const EXTERN_EVERY_SEEDS: u64 = 8;
 const DETERMINISM_EVERY_SEEDS: u64 = 4;
 const COMPILE_TIMEOUT_SECONDS: u64 = 300;
+const FIXTURE: &str = r#"
+#[allow(dead_code)]
+mod export_fixture {
+    pub struct Hash(pub [u8; 4]);
+    impl Hash {
+        pub const ZERO: Hash = Hash([0; 4]);
+        pub const LEN: usize = 4;
+        pub fn get(&self, at: usize) -> u8 {
+            self.0[at]
+        }
+    }
+    pub trait Shape: Clone {
+        type Unit: Copy + Default;
+        const SIDES: u32 = 0;
+        fn area(&self) -> Self::Unit;
+        fn sides(&self) -> u32 {
+            Self::SIDES
+        }
+    }
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Square<T = u32>(pub T);
+    impl<T: Copy + Default + core::ops::Mul<Output = T>> Shape for Square<T> {
+        type Unit = T;
+        const SIDES: u32 = 4;
+        fn area(&self) -> T {
+            self.0 * self.0
+        }
+    }
+    pub enum Tree<'a, K: Ord, const N: usize = 2> {
+        Leaf,
+        Node { key: K, kids: [Option<&'a Tree<'a, K, N>>; N] },
+    }
+    pub fn evens(limit: u32) -> impl Iterator<Item = u32> {
+        (0..limit).filter(|value| value % 2 == 0)
+    }
+    #[inline]
+    pub fn total<S: Shape<Unit = u32>>(shapes: &[S]) -> u32 {
+        shapes.iter().map(|shape| shape.area()).sum::<u32>() + shapes.len() as u32
+    }
+    pub fn boxed(value: u64) -> Box<dyn Fn(u64) -> u64 + Send> {
+        Box::new(move |other| value.wrapping_mul(other))
+    }
+    pub static GREETING: &str = "hello";
+    pub fn touch() -> u64 {
+        let squares = [Square(3u32), Square(4)];
+        let tree: Tree<'_, u8> = Tree::Leaf;
+        let leaves = matches!(tree, Tree::Leaf) as u64;
+        total(&squares) as u64 + evens(10).count() as u64 + boxed(3)(5) + Hash::ZERO.get(0) as u64 + leaves + GREETING.len() as u64
+    }
+}
+"#;
 
 fn violation(kind: &str, seed: u64, detail: String, source: &str) -> Violation {
     Violation {
@@ -69,7 +120,9 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         return Ok(());
     };
     let program = crate::rust::stmt::generate(seed);
-    let source = program.source();
+    let mut source = program.source();
+    source.push_str(FIXTURE);
+    source.push_str("\n#[used]\nstatic EXPORT_FIXTURE: fn() -> u64 = export_fixture::touch;\n");
     let dir = settings.work.join(format!("export-{seed}"));
     let _ = std::fs::create_dir_all(&dir);
     let result = check_in(seed, &plugin, &settings.toolchain.rustc, &dir, &source, stats);

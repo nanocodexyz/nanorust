@@ -200,6 +200,8 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
     }
     if cnum == LOCAL_CRATE {
         cx.monos();
+    } else {
+        cx.extern_monos(cnum);
     }
     if timing {
         eprintln!(
@@ -333,7 +335,7 @@ impl<'tcx> Cx<'tcx> {
                 let ty = tcx.type_of(def).instantiate_identity().skip_normalization();
                 let ty_id = self.ty(ty);
                 self.b.set(S::DefType, id, ty_id as u128);
-                let has_value = kind != DefKind::AssocConst || tcx.defaultness(def).has_value();
+                let has_value = kind != DefKind::AssocConst || self.defaultness(def).0;
                 if matches!(kind, DefKind::Const | DefKind::AssocConst)
                     && has_value
                     && tcx.generics_of(def).count() == 0
@@ -359,7 +361,7 @@ impl<'tcx> Cx<'tcx> {
                         _ => true,
                     }
                 } else {
-                    tcx.defaultness(def).has_value()
+                    self.defaultness(def).0
                 };
                 if has_type {
                     let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
@@ -830,11 +832,11 @@ impl<'tcx> Cx<'tcx> {
                 ),
                 ty::AssocKind::Const { .. } => (schema::ASSOC_CONST, 0),
             };
-            let defaultness = item.defaultness(tcx);
-            if defaultness.has_value() {
+            let (has_value, is_final) = self.defaultness(item.def_id);
+            if has_value {
                 flags |= schema::ASSOC_HAS_VALUE;
             }
-            if defaultness.is_final() {
+            if is_final {
                 flags |= schema::ASSOC_FINAL;
             }
             let name = self
@@ -847,6 +849,17 @@ impl<'tcx> Cx<'tcx> {
             rows.push((item_def, kind, name, container, trait_item, flags));
         }
         rows
+    }
+
+    fn defaultness(&self, def: DefId) -> (bool, bool) {
+        let tcx = self.tcx;
+        match tcx.associated_item(def).container {
+            ty::AssocContainer::InherentImpl => (true, true),
+            ty::AssocContainer::Trait | ty::AssocContainer::TraitImpl(_) => {
+                let defaultness = tcx.defaultness(def);
+                (defaultness.has_value(), defaultness.is_final())
+            }
+        }
     }
 
     fn push_assoc(&mut self, rows: Vec<(u32, u8, u32, u32, u32, u8)>) -> u32 {
@@ -1206,33 +1219,74 @@ impl<'tcx> Cx<'tcx> {
 
     fn monos(&mut self) {
         let tcx = self.tcx;
-        let typing_env = TypingEnv::fully_monomorphized();
-        let mcx = ModuleCx::new(tcx);
-        let mut items: Vec<(String, MonoItem<'tcx>)> = Vec::new();
+        let mut items: Vec<MonoItem<'tcx>> = Vec::new();
         let mut seen = HashSet::new();
         for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
             for (&item, _) in cgu.items() {
-                if !seen.insert(item) {
-                    continue;
+                if seen.insert(item) {
+                    items.push(item);
                 }
-                let symbol = match item {
-                    MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
-                    MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
-                    MonoItem::GlobalAsm(_) => continue,
-                };
-                items.push((symbol, item));
             }
+        }
+        self.emit_monos(items, true);
+    }
+
+    fn extern_monos(&mut self, cnum: CrateNum) {
+        use rustc_middle::middle::exported_symbols::ExportedSymbol;
+        let tcx = self.tcx;
+        let mut items: Vec<MonoItem<'tcx>> = Vec::new();
+        let symbols = tcx
+            .exported_non_generic_symbols(cnum)
+            .iter()
+            .chain(tcx.exported_generic_symbols(cnum).iter());
+        for &(symbol, _) in symbols {
+            let item = match symbol {
+                ExportedSymbol::NonGeneric(def) => match tcx.def_kind(def) {
+                    DefKind::Static { .. } => MonoItem::Static(def),
+                    DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..) | DefKind::Closure => MonoItem::Fn(Instance::mono(tcx, def)),
+                    _ => continue,
+                },
+                ExportedSymbol::Generic(def, args) => MonoItem::Fn(Instance::new_raw(def, args)),
+                ExportedSymbol::DropGlue(ty) => MonoItem::Fn(Instance::resolve_drop_glue(tcx, ty)),
+                ExportedSymbol::ThreadLocalShim(def) => MonoItem::Fn(Instance {
+                    def: ty::InstanceKind::Shim(ty::ShimKind::ThreadLocal(def)),
+                    args: ty::GenericArgs::empty(),
+                }),
+                _ => continue,
+            };
+            items.push(item);
+        }
+        self.emit_monos(items, false);
+    }
+
+    fn emit_monos(&mut self, mono_items: Vec<MonoItem<'tcx>>, locals: bool) {
+        let tcx = self.tcx;
+        let typing_env = TypingEnv::fully_monomorphized();
+        let mcx = ModuleCx::new(tcx);
+        let mut items: Vec<(String, MonoItem<'tcx>)> = Vec::new();
+        for item in mono_items {
+            let symbol = match item {
+                MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
+                MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
+                MonoItem::GlobalAsm(_) => continue,
+            };
+            items.push((symbol, item));
         }
         items.sort_by(|a, b| a.0.cmp(&b.0));
         for (symbol, item) in items {
             let symbol = self.b.str(&symbol);
             match item {
                 MonoItem::Fn(instance) => {
-                    let mir = tcx.instance_mir(instance.def);
-                    for local in mir.local_decls.iter() {
-                        let ty =
-                            instance.instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, ty::EarlyBinder::bind(tcx, local.ty));
-                        self.layout(ty);
+                    if locals {
+                        let mir = tcx.instance_mir(instance.def);
+                        for local in mir.local_decls.iter() {
+                            let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                                tcx,
+                                typing_env,
+                                ty::EarlyBinder::bind(tcx, local.ty),
+                            );
+                            self.layout(ty);
+                        }
                     }
                     let def = self.def(instance.def_id());
                     let list = self.args(instance.args);
@@ -1342,7 +1396,7 @@ fn ir_type_code(ty: nanorust_ir::Type) -> u8 {
         .unwrap_or(u8::MAX)
 }
 
-fn sig_text(sig: &nanorust_ir::Signature) -> String {
+pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
     use nanorust_ir::ParamKind;
     let param = |param: &nanorust_ir::AbiParam| match param.kind {
         ParamKind::Plain => param.ty.name().to_string(),

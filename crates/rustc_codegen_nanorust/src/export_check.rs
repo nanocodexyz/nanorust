@@ -678,6 +678,60 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             tcx.symbol_name(*instance).name.to_string(),
         );
         compared += 1;
+        let abi = record.u32(S::MonoAbi, row);
+        if abi == NONE {
+            continue;
+        }
+        let mut from_record = String::new();
+        for arg in record.csr(S::AbiArgStart, abi as usize) {
+            let layout = record.u32(S::ArgLayout, arg);
+            let size = if layout == NONE {
+                u64::MAX
+            } else {
+                record.u64(S::LaySize, layout as usize)
+            };
+            let _ = write!(from_record, "{}:{} ", record.u8(S::ArgMode, arg), size);
+            for part in record.csr(S::ArgCastStart, arg) {
+                let _ = write!(
+                    from_record,
+                    "@{}:{} ",
+                    record.u64(S::CastOffset, part),
+                    record.u8(S::CastType, part)
+                );
+            }
+        }
+        let _ = write!(from_record, "| {}", record.str(record.u32(S::MonoSig, row)));
+        let fn_abi = crate::module::ModuleCx::new(tcx).fn_abi(*instance);
+        let mut from_rustc = String::new();
+        for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
+            let mode = match &arg.mode {
+                rustc_target::callconv::PassMode::Ignore => schema::PASS_IGNORE,
+                rustc_target::callconv::PassMode::Direct(_) => schema::PASS_DIRECT,
+                rustc_target::callconv::PassMode::Pair(..) => schema::PASS_PAIR,
+                rustc_target::callconv::PassMode::Cast { .. } => schema::PASS_CAST,
+                rustc_target::callconv::PassMode::Indirect {
+                    mode: rustc_target::callconv::IndirectMode::Pointer,
+                    ..
+                } => schema::PASS_INDIRECT,
+                rustc_target::callconv::PassMode::Indirect { .. } => schema::PASS_INDIRECT_ON_STACK,
+                rustc_target::callconv::PassMode::IndirectUnsized { .. } => schema::PASS_INDIRECT_UNSIZED,
+            };
+            let _ = write!(from_rustc, "{mode}:{} ", arg.layout.size.bytes());
+            if let rustc_target::callconv::PassMode::Cast { cast, .. } = &arg.mode
+                && let Ok(parts) = crate::abi::cast_parts(cast)
+            {
+                for (offset, ty) in parts {
+                    let code = nanorust_ir::Type::ALL.iter().position(|candidate| *candidate == ty).unwrap_or(255);
+                    let _ = write!(from_rustc, "@{offset}:{code} ");
+                }
+            }
+        }
+        let sig = crate::abi::signature(tcx, fn_abi)
+            .map(|sig| crate::export::sig_text(&sig))
+            .unwrap_or_default();
+        let _ = write!(from_rustc, "| {sig}");
+        push(format!("abi {symbol}"), from_record, from_rustc);
+        compared += 1;
     }
     compared
 }
