@@ -374,6 +374,14 @@ pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llv
     if no_store {
         command.env("NANORUST_NO_STORE", "1");
     }
+    if !no_store
+        && !llvm
+        && crate::fnstore::enabled()
+        && std::env::var_os(crate::fnstore::ENV_ROOT).is_none()
+        && let Some(store) = &config.store
+    {
+        command.env(crate::fnstore::ENV_ROOT, crate::fnstore::root(store));
+    }
     if config.backend.is_none() && !llvm && config.debug {
         eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
     }

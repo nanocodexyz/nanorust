@@ -2,6 +2,7 @@ mod buildscript;
 mod config;
 mod doctor;
 mod driver;
+mod fnstore;
 mod http;
 mod incremental;
 mod mirror;

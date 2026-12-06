@@ -427,6 +427,15 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
         human_bytes(live_bytes),
         human_bytes(limit)
     );
+    let functions = crate::fnstore::gc(&store.layout.root, now);
+    if functions.removed > 0 {
+        say!(
+            "removed {} function record sets ({}) unused for 3 days; {} kept",
+            functions.removed,
+            human_bytes(functions.freed_bytes),
+            functions.kept
+        );
+    }
     0
 }
 

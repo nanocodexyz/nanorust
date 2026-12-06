@@ -8,6 +8,7 @@ use std::hash::{DefaultHasher, Hasher};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -17,8 +18,33 @@ pub const ENV_STATS: &str = "NANORUST_FNCACHE_STATS";
 pub const BACKEND_FLAG: &str = "-Zcodegen-backend=";
 pub const BACKEND_NAME_PREFIX: &str = "nanorust_";
 pub const NULL_ROOT: &str = "null";
+pub const USED_STAMP: &str = "used";
+pub const SALT_DIRECTORY_BYTES: usize = 8;
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "linux")]
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+#[cfg(target_os = "macos")]
+const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+
+#[repr(C)]
+struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+unsafe extern "C" {
+    fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+}
+
+fn thread_cpu_nanos() -> u64 {
+    let mut time = Timespec { seconds: 0, nanos: 0 };
+    let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    if status != 0 {
+        return 0;
+    }
+    (time.seconds as u64) * 1_000_000_000 + time.nanos as u64
+}
 
 pub struct DirStore {
     root: PathBuf,
@@ -63,14 +89,20 @@ impl DirStore {
             return;
         }
         let parent = path.parent().expect("record paths have a parent");
-        let _ = fs::create_dir_all(parent);
         let temporary = parent.join(format!(
             ".{}.{}.{}.tmp",
             &key.hex()[2..],
             std::process::id(),
             TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = fs::File::create(&temporary).and_then(|mut file| file.write_all(bytes));
+        let file = fs::File::create(&temporary).or_else(|error| {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            fs::create_dir_all(parent)?;
+            fs::File::create(&temporary)
+        });
+        let written = file.and_then(|mut file| file.write_all(bytes));
         if written.is_err() || fs::rename(&temporary, &path).is_err() {
             let _ = fs::remove_file(&temporary);
         }
@@ -116,25 +148,49 @@ fn salt_from_backend() -> Option<[u8; SALT_BYTES]> {
     Some(salt)
 }
 
-pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
-    let root = std::env::var_os(ENV_ROOT).filter(|value| !value.is_empty())?;
+struct Config {
+    root: PathBuf,
+    null: bool,
+    salt: [u8; SALT_BYTES],
+}
+
+static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+
+fn configure() -> Option<Config> {
+    let root = std::env::var_os(ENV_ROOT).filter(|value| !value.is_empty() && value != "0")?;
     let salt = match std::env::var(ENV_SALT) {
         Ok(hex) => salt_from_hex(&hex)?,
         Err(_) => salt_from_backend()?,
     };
     let null = root == NULL_ROOT;
-    let store = DirStore {
-        root: PathBuf::from(root),
+    let mut directory = PathBuf::from(root);
+    if !null {
+        let prefix: String = salt[..SALT_DIRECTORY_BYTES].iter().map(|byte| format!("{byte:02x}")).collect();
+        directory.push(prefix);
+        fs::create_dir_all(&directory).ok()?;
+        fs::File::create(directory.join(USED_STAMP)).ok()?;
+    }
+    Some(Config {
+        root: directory,
         null,
+        salt,
+    })
+}
+
+pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
+    let config = CONFIG.get_or_init(configure).as_ref()?;
+    let store = DirStore {
+        root: config.root.clone(),
+        null: config.null,
         get_nanos: Cell::new(0),
         put_nanos: Cell::new(0),
     };
-    Some((store, salt))
+    Some((store, config.salt))
 }
 
-fn note(path: &Path, name: &str, stats: Stats, store: &DirStore, nanos: u128) {
+fn note(path: &Path, name: &str, stats: Stats, store: &DirStore, nanos: u128, cpu_nanos: u64) {
     let line = format!(
-        "fncache cgu={name} functions={} hits={} misses={} rejected={} unencodable={} ns={nanos} get_ns={} put_ns={}\n",
+        "fncache cgu={name} functions={} hits={} misses={} rejected={} unencodable={} ns={nanos} cpu_ns={cpu_nanos} get_ns={} put_ns={}\n",
         stats.functions,
         stats.hits,
         stats.misses,
@@ -158,11 +214,19 @@ pub fn compile(
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     let clock = Instant::now();
+    let cpu = thread_cpu_nanos();
     let context = KeyContext { target, opt, salt };
     let mut stats = Stats::default();
     let result = nanorust_fncache::compile_module(module, &context, precompiled, store, &mut stats);
     if let Some(path) = std::env::var_os(ENV_STATS).filter(|value| !value.is_empty()) {
-        note(Path::new(&path), name, stats, store, clock.elapsed().as_nanos());
+        note(
+            Path::new(&path),
+            name,
+            stats,
+            store,
+            clock.elapsed().as_nanos(),
+            thread_cpu_nanos().saturating_sub(cpu),
+        );
     }
     result
 }
