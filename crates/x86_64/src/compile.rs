@@ -1,4 +1,4 @@
-use crate::emit::{Frame, emit_function};
+use crate::emit::{Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
@@ -47,6 +47,12 @@ pub struct CompiledCode {
 
 pub const PERSONALITY: &str = "rust_eh_personality";
 
+pub fn frameless_env() -> MachineEnv {
+    let mut env = machine_env();
+    env.order[RegClass::Int.index()].push(gpr_preg(Gpr::Rbp));
+    env
+}
+
 pub fn machine_env() -> MachineEnv {
     let ints = ALLOCATABLE_GPRS.iter().map(|gpr| gpr_preg(*gpr)).collect();
     let floats = (0..SCRATCH_XMM).map(xmm_preg).collect();
@@ -59,6 +65,7 @@ pub fn machine_env() -> MachineEnv {
 
 pub struct Compiler {
     env: MachineEnv,
+    env_frameless: MachineEnv,
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
@@ -75,6 +82,7 @@ impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
             env: machine_env(),
+            env_frameless: frameless_env(),
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
@@ -88,7 +96,13 @@ impl Compiler {
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
         let lowered = self.lower(module, func)?;
-        self.allocator.allocate(&lowered.func, &self.env, &mut self.allocation);
+        let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
+        let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
+            &self.env
+        } else {
+            &self.env_frameless
+        };
+        self.allocator.allocate(&lowered.func, env, &mut self.allocation);
         let Some(frame) = Frame::layout(
             &lowered.slots,
             self.allocation.spill_slots,

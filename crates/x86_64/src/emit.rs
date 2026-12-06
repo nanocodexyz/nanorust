@@ -8,7 +8,7 @@ use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
 use nanorust_sim_core::{Canary, armed};
 
-pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
@@ -240,6 +240,10 @@ impl Frame {
             }
         }
         let frame_pointer = align_max > STACK_ALIGN_BYTES;
+        assert!(
+            !frame_pointer || !saved.contains(&Gpr::Rbp) || nanorust_sim_core::armed(Canary::X86RbpUnderFramePointer),
+            "rbp is allocated only without a frame pointer"
+        );
         let frame_bytes = if frame_pointer {
             (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES)) - saved_bytes
         } else if leaf && cursor == 0 {
