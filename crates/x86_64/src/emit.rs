@@ -1,7 +1,6 @@
-use crate::compile::{SCRATCH_GPR, SCRATCH_XMM};
 use crate::encode::Encoder;
 use crate::inst::{AluOp, ExtendFrom, Inst, Label, LogicOp, Mem};
-use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst, gpr_preg, xmm_preg};
+use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst};
 use crate::regs::{Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -23,15 +22,13 @@ pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
 pub struct Mirrors {
     slots: [u32; PREG_COUNT],
     held: PRegSet,
-    scratch: [PReg; 2],
 }
 
 impl Mirrors {
-    fn new(scratch: [PReg; 2]) -> Mirrors {
+    fn new() -> Mirrors {
         Mirrors {
             slots: [MIRROR_SLOT_NONE; PREG_COUNT],
             held: PRegSet::EMPTY,
-            scratch,
         }
     }
 
@@ -47,7 +44,7 @@ impl Mirrors {
     }
 
     fn set(&mut self, preg: PReg, slot: u32) {
-        if self.scratch.contains(&preg) || slot == MIRROR_SLOT_NONE {
+        if slot == MIRROR_SLOT_NONE {
             self.forget(preg);
         } else {
             self.slots[preg.index()] = slot;
@@ -1270,7 +1267,7 @@ pub fn emit_function(
         order: &order,
         position: &position,
     };
-    let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
+    let mut mirrors = Mirrors::new();
     for (at, &block_index) in order.iter().enumerate() {
         let block_index = block_index as usize;
         let block = &func.blocks[block_index];

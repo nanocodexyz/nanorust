@@ -12,14 +12,11 @@ pub struct Move {
     pub to: Location,
 }
 
-pub fn resolve_parallel(pending: &mut Vec<Move>, scratch: PReg, out: &mut Vec<Move>) {
+pub fn resolve_parallel(pending: &mut Vec<Move>, scratch: Location, out: &mut Vec<Move>) {
     pending.retain(|item| item.from != item.to);
     for (index, item) in pending.iter().enumerate() {
-        assert!(
-            item.to != Location::Reg(scratch),
-            "the scratch register is never a move destination"
-        );
-        assert!(item.from != Location::Reg(scratch), "the scratch register is never a move source");
+        assert!(item.to != scratch, "the scratch location is never a move destination");
+        assert!(item.from != scratch, "the scratch location is never a move source");
         for other in &pending[index + 1..] {
             assert!(other.to != item.to, "parallel move destinations are distinct");
         }
@@ -44,11 +41,11 @@ pub fn resolve_parallel(pending: &mut Vec<Move>, scratch: PReg, out: &mut Vec<Mo
         let first = pending[0];
         out.push(Move {
             from: first.to,
-            to: Location::Reg(scratch),
+            to: scratch,
         });
         for item in pending.iter_mut() {
             if item.from == first.to {
-                item.from = Location::Reg(scratch);
+                item.from = scratch;
             }
         }
     }

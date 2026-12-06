@@ -48,7 +48,8 @@ impl LocalAllocator {
 
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         for class in REG_CLASSES {
-            assert!(!env.order[class.index()].contains(&env.scratch[class.index()]));
+            let scratch = env.scratch[class.index()].expect("the local allocator needs scratch registers");
+            assert!(!env.order[class.index()].contains(&scratch));
         }
         out.edits.clear();
         out.spill_slots = 0;
@@ -337,7 +338,9 @@ impl LocalAllocator {
         }
         let data = func.blocks[block as usize];
         let terminator = data.insts_end - 1;
-        let scratch = PRegSet::EMPTY.with(env.scratch[0]).with(env.scratch[1]);
+        let scratch = PRegSet::EMPTY
+            .with(env.scratch[0].expect("the local allocator needs scratch registers"))
+            .with(env.scratch[1].expect("the local allocator needs scratch registers"));
         for inst in data.insts_start..data.insts_end {
             if inst == terminator {
                 self.edge_moves(func, env, block, inst, out);
@@ -680,7 +683,8 @@ impl LocalAllocator {
         }
         for class in REG_CLASSES {
             self.resolved.clear();
-            resolve_parallel(&mut self.moves[class.index()], env.scratch[class.index()], &mut self.resolved);
+            let scratch = env.scratch[class.index()].expect("the local allocator needs scratch registers");
+            resolve_parallel(&mut self.moves[class.index()], Location::Reg(scratch), &mut self.resolved);
             for item in &self.resolved {
                 Self::edit(out, inst, false, EDIT_STAGE_EDGE, class, item.from, item.to);
             }

@@ -1,7 +1,9 @@
 use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
-use crate::lower::{ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, classify_params, classify_returns, unsupported};
+use crate::lower::{
+    ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, classify_params, classify_returns, unsupported,
+};
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
@@ -9,7 +11,7 @@ use nanorust_codegen::{Allocation, Allocator, MachFunction, MachInst, MachineEnv
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
-pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
+pub const ALLOCATABLE_GPRS: [Gpr; 14] = [
     Gpr::Rax,
     Gpr::Rcx,
     Gpr::Rdx,
@@ -18,16 +20,15 @@ pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
     Gpr::R8,
     Gpr::R9,
     Gpr::R10,
+    Gpr::R11,
     Gpr::Rbx,
     Gpr::R12,
     Gpr::R13,
     Gpr::R14,
     Gpr::R15,
 ];
-pub const SCRATCH_GPR: Gpr = Gpr::R11;
 pub const STENCIL_REGISTERS_MIN: usize = 4;
 pub const STENCIL_FLOAT_REGISTERS_MIN: usize = 2;
-pub const SCRATCH_XMM: u8 = 15;
 pub const FUNCTION_ALIGN_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,11 +58,11 @@ pub fn frameless_env() -> MachineEnv {
 
 pub fn machine_env() -> MachineEnv {
     let ints = ALLOCATABLE_GPRS.iter().map(|gpr| gpr_preg(*gpr)).collect();
-    let floats = (0..SCRATCH_XMM).map(xmm_preg).collect();
+    let floats = (0..XMM_COUNT).map(xmm_preg).collect();
     let _ = RegClass::Int;
     MachineEnv {
         order: [ints, floats],
-        scratch: [gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)],
+        scratch: [None, None],
     }
 }
 
@@ -169,7 +170,7 @@ fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &
             writes.insert(preg);
         }
     }
-    for preg in env.scratch {
+    for preg in env.scratch.into_iter().flatten() {
         writes.insert(preg);
     }
     writes
@@ -259,7 +260,7 @@ impl Compiler {
                     .filter(|preg| scratch.contains(*preg))
                     .collect();
                 ints.sort_by_key(|preg| pinned.contains(preg));
-                let floats: Vec<PReg> = (0..SCRATCH_XMM).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
+                let floats: Vec<PReg> = (0..XMM_COUNT).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
                 let uses_floats = lowered.func.vreg_classes.contains(&RegClass::Float);
                 if uses_floats && floats.len() < STENCIL_FLOAT_REGISTERS_MIN {
                     return unsupported("a pinned float stencil needs STENCIL_FLOAT_REGISTERS_MIN allowed vector registers");

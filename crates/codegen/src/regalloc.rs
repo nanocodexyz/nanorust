@@ -13,7 +13,7 @@ pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 #[derive(Clone, Debug)]
 pub struct MachineEnv {
     pub order: [Vec<PReg>; 2],
-    pub scratch: [PReg; 2],
+    pub scratch: [Option<PReg>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -176,7 +176,9 @@ impl Allocator {
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         func.verify_edges_with(&mut self.verify_targets, &mut self.verify_successors);
         for class in REG_CLASSES {
-            assert!(!env.order[class.index()].contains(&env.scratch[class.index()]));
+            if let Some(scratch) = env.scratch[class.index()] {
+                assert!(!env.order[class.index()].contains(&scratch));
+            }
             for preg in &env.order[class.index()] {
                 assert!(preg.class() == class);
             }
@@ -427,7 +429,18 @@ impl Allocator {
         self.occurrences = occurrences;
         let mut live_in_starts = std::mem::take(&mut self.live_in_starts);
         let mut live_in_blocks = std::mem::take(&mut self.live_in_blocks);
-        group_by_first(&live_in, vreg_count, &mut live_in_starts, &mut live_in_blocks, &mut self.cursor);
+        let mut pairs = std::mem::take(&mut self.pairs);
+        pairs.clear();
+        pairs.extend(live_in.iter().map(|&(vreg, block)| (block, vreg)));
+        group_by_first(&pairs, block_count, &mut self.group_start, &mut self.group, &mut self.cursor);
+        pairs.clear();
+        for block in 0..block_count {
+            let first = self.group_start[block] as usize;
+            let last = self.group_start[block + 1] as usize;
+            pairs.extend(self.group[first..last].iter().map(|&vreg| (vreg, block as u32)));
+        }
+        group_by_first(&pairs, vreg_count, &mut live_in_starts, &mut live_in_blocks, &mut self.cursor);
+        self.pairs = pairs;
         self.live_in = live_in;
         reset(&mut self.live_in_stamp, block_count, 0);
         self.ranges.clear();
@@ -446,20 +459,23 @@ impl Allocator {
             }
             let stamp = vreg as u32 + 1;
             self.range_blocks.clear();
-            for &block in &live_in_blocks[live_in_starts[vreg] as usize..live_in_starts[vreg + 1] as usize] {
+            let live = &live_in_blocks[live_in_starts[vreg] as usize..live_in_starts[vreg + 1] as usize];
+            for &block in live {
                 self.live_in_stamp[block as usize] = stamp;
-                self.range_blocks.push(block);
             }
-            let mut previous = u32::MAX;
+            let mut live_at = 0usize;
             for index in occurrence_first..occurrence_last {
                 let block = self.occurrence_list[index].0;
-                if block != previous && self.live_in_stamp[block as usize] != stamp {
+                while live_at < live.len() && live[live_at] < block {
+                    self.range_blocks.push(live[live_at]);
+                    live_at += 1;
+                }
+                if self.range_blocks.last() != Some(&block) && self.live_in_stamp[block as usize] != stamp {
                     self.range_blocks.push(block);
                 }
-                previous = block;
             }
-            self.range_blocks.sort_unstable();
-            self.range_blocks.dedup();
+            self.range_blocks.extend_from_slice(&live[live_at..]);
+            assert!(self.range_blocks.is_sorted(), "range blocks are merged in order");
             let mut occurrence = occurrence_first;
             for position in 0..self.range_blocks.len() {
                 let block = self.range_blocks[position];
@@ -1174,7 +1190,14 @@ impl Allocator {
                         to: self.location(param.0),
                     });
                 }
-                resolve_parallel(&mut self.edge_pending, env.scratch[class.index()], &mut self.edge_out);
+                let scratch = match env.scratch[class.index()] {
+                    Some(preg) => Location::Reg(preg),
+                    None => Location::Slot(out.spill_slots),
+                };
+                resolve_parallel(&mut self.edge_pending, scratch, &mut self.edge_out);
+                if scratch == Location::Slot(out.spill_slots) && self.edge_out.iter().any(|item| item.to == scratch) {
+                    out.spill_slots += 1;
+                }
                 for item in &self.edge_out {
                     out.edits.push(Edit {
                         inst: terminator,

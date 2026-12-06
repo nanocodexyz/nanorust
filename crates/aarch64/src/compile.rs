@@ -44,7 +44,7 @@ pub fn machine_env() -> MachineEnv {
             ALLOCATABLE_INTS.iter().map(|n| int_preg(*n)).collect(),
             ALLOCATABLE_FLOATS.iter().map(|n| float_preg(*n)).collect(),
         ],
-        scratch: [int_preg(SCRATCH_INT), float_preg(SCRATCH_FLOAT)],
+        scratch: [Some(int_preg(SCRATCH_INT)), Some(float_preg(SCRATCH_FLOAT))],
     }
 }
 
