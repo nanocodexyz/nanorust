@@ -9,4 +9,5 @@ nanorust-backend = { path = "../../crates/backend" }
 nanorust-ir = { path = "../../crates/ir" }
 nanorust-opt = { path = "../../crates/opt" }
 nanorust-x86-64 = { path = "../../crates/x86_64" }
+nanorust-template = { path = "../../crates/template" }
 nanorust-aarch64 = { path = "../../crates/aarch64" }

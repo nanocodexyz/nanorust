@@ -673,7 +673,7 @@ impl FunctionGen<'_> {
         } else {
             2
         };
-        let escapes = if self.noalias.is_some() { 10 } else { 0 };
+        let escapes = if self.noalias.is_some() { 40 } else { 0 };
         let made = match self.prng.weighted(&[
             12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2, escapes,
         ]) {

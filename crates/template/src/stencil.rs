@@ -15,6 +15,7 @@ pub enum HoleKind {
     Disp(u8),
     Imm32,
     Imm64,
+    Imm8,
     Reloc(RelocKind, i64, u8),
 }
 
@@ -92,6 +93,7 @@ pub enum Shape {
     StoreImm,
     CopySmall,
     SetSmall,
+    ShiftImm,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -148,7 +150,7 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         | Shape::Test
         | Shape::Overflow => true,
         Shape::IcmpImm | Shape::IcmpImmFlags => b >= 2,
-        Shape::Shift => a == 0 || a >= 3 || b >= 2,
+        Shape::Shift | Shape::ShiftImm => a == 0 || a >= 3 || b >= 2,
         Shape::Div | Shape::MulHi => b >= 2,
         _ => false,
     }
@@ -162,6 +164,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::LoadSlot
         | Shape::Icmp
         | Shape::Shift
+        | Shape::ShiftImm
         | Shape::Unary
         | Shape::Copy
         | Shape::Load
@@ -344,6 +347,30 @@ fn shape_insts(shape: Shape, a: usize, b: usize) -> (Vec<Inst>, Option<(usize, u
     }
 }
 
+pub const SHIFT_PROBES: [u8; 2] = [2, 3];
+
+fn shift_imm(a: usize, b: usize, amount: u8) -> Vec<Inst> {
+    let op = SHIFT_OPS[a];
+    let value = match (op, b) {
+        (ShiftOp::Sar, 0 | 1) => load_signed(Gpr::Rax, b, slot(0)),
+        _ => load_plain(Gpr::Rax, b, slot(0)),
+    };
+    let width = match op {
+        ShiftOp::Rol | ShiftOp::Ror => WIDTHS[b],
+        _ => reg_width(b),
+    };
+    vec![
+        value,
+        Inst::ShiftRI {
+            op,
+            width,
+            dst: Gpr::Rax,
+            amount,
+        },
+        store(2, Gpr::Rax),
+    ]
+}
+
 fn slot_rcx_zero() -> Mem {
     Mem::base(Gpr::Rcx, 0)
 }
@@ -398,6 +425,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             insts.push(store(2, Gpr::Rax));
             insts
         }
+        Shape::ShiftImm => shift_imm(a, b, SHIFT_PROBES[0]),
         Shape::Div => {
             let signed = a == 1 || a == 3;
             let remainder = a >= 2;
@@ -1163,6 +1191,29 @@ impl Table {
             self.encoder.emit(inst);
         }
         self.encoder.finish().expect("stencils are small");
+        let mut imm8: Option<usize> = None;
+        if shape == Shape::ShiftImm {
+            let mut probe = Encoder::new();
+            let mut other = shift_imm(a, b, SHIFT_PROBES[1]);
+            if variant & KEEP != 0 {
+                other.pop();
+            }
+            if variant & IN_RAX != 0 {
+                other.remove(0);
+            }
+            for inst in &other {
+                probe.emit(inst);
+            }
+            probe.finish().expect("stencils are small");
+            let differs: Vec<usize> = (0..probe.bytes.len())
+                .filter(|&at| probe.bytes[at] != self.encoder.bytes[at])
+                .collect();
+            assert!(
+                differs.len() == 1 && probe.bytes.len() == self.encoder.bytes.len(),
+                "shift amount is one byte"
+            );
+            imm8 = Some(differs[0]);
+        }
         let code = &self.encoder.bytes;
         let start = self.bytes.len() as u32;
         let holes_start = self.holes.len() as u32;
@@ -1194,6 +1245,12 @@ impl Table {
                 }
                 None => at += 1,
             }
+        }
+        if let Some(at) = imm8 {
+            self.holes.push(Hole {
+                at: at as u16,
+                kind: HoleKind::Imm8,
+            });
         }
         for reloc in &self.encoder.relocs {
             self.holes.push(Hole {

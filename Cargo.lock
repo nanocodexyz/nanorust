@@ -47,6 +47,7 @@ dependencies = [
  "nanorust-backend",
  "nanorust-ir",
  "nanorust-opt",
+ "nanorust-template",
  "nanorust-x86-64",
 ]
 

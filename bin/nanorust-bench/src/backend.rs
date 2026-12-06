@@ -162,6 +162,7 @@ fn load(dir: &Path, opt: Opt) -> Fallible<Corpus> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     X86_64,
+    Template,
     Aarch64,
     Aarch64Local,
 }
@@ -170,6 +171,7 @@ impl Target {
     fn name(self) -> &'static str {
         match self {
             Target::X86_64 => "x86_64",
+            Target::Template => "template",
             Target::Aarch64 => "aarch64",
             Target::Aarch64Local => "aarch64-local",
         }
@@ -178,6 +180,7 @@ impl Target {
 
 enum Backend {
     X86_64(Box<nanorust_x86_64::Compiler>),
+    Template(Box<nanorust_x86_64::Compiler>),
     Aarch64(Box<nanorust_aarch64::Compiler>),
 }
 
@@ -191,6 +194,7 @@ impl Backend {
     fn new(target: Target) -> Backend {
         match target {
             Target::X86_64 => Backend::X86_64(Box::new(nanorust_x86_64::Compiler::new())),
+            Target::Template => Backend::Template(Box::new(nanorust_x86_64::Compiler::new())),
             Target::Aarch64 => Backend::Aarch64(Box::new(nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64))),
             Target::Aarch64Local => {
                 let mut compiler = nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64);
@@ -211,6 +215,10 @@ impl Backend {
                 })
                 .ok()
                 .map(|code| code.code.len()),
+            Backend::Template(compiler) => match nanorust_template::compile_function(module, func) {
+                Ok(code) => Some(code.code.len()),
+                Err(_) => compiler.compile_function(module, func).ok().map(|code| code.code.len()),
+            },
             Backend::Aarch64(compiler) => compiler
                 .compile_function_observed(module, func, &mut |phase| {
                     observe(match phase {
@@ -320,17 +328,17 @@ fn per_second(count: u64, nanos: u128) -> u128 {
 
 fn object_target(target: Target) -> nanorust_backend::Target {
     match target {
-        Target::X86_64 => nanorust_backend::Target::X86_64Linux,
+        Target::X86_64 | Target::Template => nanorust_backend::Target::X86_64Linux,
         Target::Aarch64 | Target::Aarch64Local => nanorust_backend::Target::Aarch64Linux,
     }
 }
 
 fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt) -> (u128, u64, u64, u64) {
     let object = object_target(target);
-    let level = if opt == Opt::Speed {
-        nanorust_backend::OptLevel::Speed
-    } else {
-        nanorust_backend::OptLevel::None
+    let level = match (opt, target) {
+        (Opt::Speed, _) => nanorust_backend::OptLevel::Speed,
+        (Opt::None, Target::Template) => nanorust_backend::OptLevel::Template,
+        (Opt::None, _) => nanorust_backend::OptLevel::None,
     };
     let mut generator = nanorust_backend::code_generator(object);
     let compiled: Vec<Vec<Option<nanorust_backend::CompiledFunction>>> = corpus
@@ -390,6 +398,7 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     .split(',')
                     .map(|name| match name {
                         "x86_64" => Ok(Target::X86_64),
+                        "template" => Ok(Target::Template),
                         "aarch64" => Ok(Target::Aarch64),
                         "aarch64-local" => Ok(Target::Aarch64Local),
                         other => Err(format!("--target takes x86_64 or aarch64, not {other:?}")),

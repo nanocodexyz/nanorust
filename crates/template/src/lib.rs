@@ -14,6 +14,7 @@ use stencil::{HoleKind, Stencil};
 pub const FRAME_BYTES_MAX: u64 = 1 << 28;
 pub const TLS_GET_ADDR: &str = "__tls_get_addr";
 pub const SMALL_COPY_BYTES_MAX: i64 = 128;
+pub const ADDR_CHAIN_MAX: u32 = 8;
 pub const RETURNS_MAX: usize = 2;
 pub const DWARF_RBP: u16 = 6;
 pub const REG_RAX: usize = 6;
@@ -134,6 +135,20 @@ fn signature_supported(sig: &Signature) -> Result<()> {
     Ok(())
 }
 
+fn swap_cond(cond: IntCC) -> IntCC {
+    match cond {
+        IntCC::Slt => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Slt,
+        IntCC::Sle => IntCC::Sge,
+        IntCC::Sge => IntCC::Sle,
+        IntCC::Ult => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ult,
+        IntCC::Ule => IntCC::Uge,
+        IntCC::Uge => IntCC::Ule,
+        other => other,
+    }
+}
+
 fn cond_index(cond: IntCC) -> usize {
     match cond {
         IntCC::Eq => 0,
@@ -218,6 +233,13 @@ enum Def {
     None,
     Const(i64),
     Stack(i32),
+    Add(Value, i32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Addr {
+    Slot(i32),
+    Base(Value, i32),
 }
 
 impl Emitter {
@@ -274,6 +296,7 @@ impl Emitter {
                 HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
                 HoleKind::Imm32 => self.code[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
                 HoleKind::Imm64 => self.code[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
+                HoleKind::Imm8 => self.code[at] = imm as u8,
                 HoleKind::Reloc(kind, addend, symbol) => self.relocs.push(CodeReloc {
                     offset: at as u32,
                     kind,
@@ -312,6 +335,9 @@ impl Emitter {
         }
         let at = self.code.len() as u32;
         self.code.extend_from_slice(&[0; 4]);
+        if cond.is_none() {
+            self.rax = None;
+        }
         at
     }
 
@@ -423,6 +449,10 @@ impl Function<'_> {
                 None => e.put(Shape::Const64, 0, 0, [0, 0, to, 0], imm, None),
             },
             Def::Stack(disp) => e.put(Shape::StackAddr, 0, 0, [disp, 0, to, 0], 0, None),
+            Def::Add(base, delta) => {
+                self.materialize(e, base);
+                e.put(Shape::BinImm, 0, 1, [slot(base), 0, to, 0], i64::from(delta), None);
+            }
             Def::None => unreachable!("only deferred values are put"),
         }
     }
@@ -432,6 +462,28 @@ impl Function<'_> {
             Def::None => e.copy(self.v(value), to),
             def => self.put_def(e, def, to),
         }
+    }
+
+    fn addr(&self, e: &mut Emitter, value: Value, offset: i32) -> Addr {
+        let mut value = self.body.resolve(value);
+        let mut offset = i64::from(offset);
+        for _ in 0..ADDR_CHAIN_MAX {
+            match e.defs[value.index()] {
+                Def::Stack(disp) => {
+                    if let Ok(total) = i32::try_from(offset + i64::from(disp)) {
+                        return Addr::Slot(total);
+                    }
+                    break;
+                }
+                Def::Add(base, delta) if i32::try_from(offset + i64::from(delta)).is_ok() => {
+                    offset += i64::from(delta);
+                    value = base;
+                }
+                _ => break,
+            }
+        }
+        self.materialize(e, value);
+        Addr::Base(value, offset as i32)
     }
 
     fn small_len(&self, e: &Emitter, len: Value) -> Option<usize> {
@@ -455,6 +507,15 @@ impl Function<'_> {
         imm32(imm).map(|small| (index, i64::from(small)))
     }
 
+    fn icmp_order(&self, e: &Emitter, cond: IntCC, args: [Value; 2]) -> (IntCC, [Value; 2]) {
+        let constant = |value: Value| matches!(self.def(e, value), Def::Const(_));
+        if constant(args[0]) && !constant(args[1]) {
+            (swap_cond(cond), [args[1], args[0]])
+        } else {
+            (cond, args)
+        }
+    }
+
     fn cmp_imm(&self, e: &Emitter, w: usize, cond: usize, value: Value) -> Option<i64> {
         let Def::Const(imm) = self.def(e, value) else { return None };
         let signed = (2..6).contains(&cond);
@@ -469,11 +530,16 @@ impl Function<'_> {
     fn prepare(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
         let data = self.body.insts[inst.index()];
         let immediate = match data {
-            InstData::Binary { op, args } => self.bin_imm(e, op, args).map(|_| args[0]),
+            InstData::Binary { op, args } if self.bin_imm(e, op, args).is_some() => Some(args[0]),
             InstData::Icmp { cond, args } => {
                 let w = width(self.ty(args[0]))?;
+                let (cond, args) = self.icmp_order(e, cond, args);
                 self.cmp_imm(e, w, cond_index(cond), args[1]).map(|_| args[0])
             }
+            InstData::Binary {
+                op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
+                args,
+            } if matches!(self.def(e, args[1]), Def::Const(_)) => Some(args[0]),
             _ => None,
         };
         if let Some(first) = immediate {
@@ -485,18 +551,16 @@ impl Function<'_> {
             InstData::Jump { .. } => return Ok(()),
             InstData::Brif { cond, .. } => operands[0] = Some(cond),
             InstData::Switch { arg, .. } => operands[0] = Some(arg),
-            InstData::Load { addr, .. } => {
-                if !matches!(self.def(e, addr), Def::Stack(_)) {
-                    operands[0] = Some(addr);
-                }
-            }
+            InstData::Load { .. } => {}
             InstData::Store { args, .. } => {
-                if !matches!(self.def(e, args[1]), Def::Stack(_)) {
-                    operands[0] = Some(args[1]);
-                }
                 if !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
                     operands[1] = Some(args[0]);
                 }
+            }
+            InstData::Binary { .. }
+                if self.body.inst_results(inst).len() == 1 && matches!(e.defs[self.body.inst_results(inst)[0].index()], Def::Add(..)) =>
+            {
+                return Ok(());
             }
             InstData::Call { args, .. } | InstData::Invoke { args, .. } | InstData::Return { args } => {
                 for value in self.body.list(args).iter() {
@@ -650,6 +714,7 @@ impl Function<'_> {
                     .expect("float condition");
                 e.put(Shape::Fcmp, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
             }
+            InstData::Binary { .. } if results.len() == 1 && matches!(e.defs[results[0].index()], Def::Add(..)) => {}
             InstData::Binary { op, args } if self.bin_imm(e, op, args).is_some() => {
                 let (index, imm) = self.bin_imm(e, op, args).expect("checked");
                 let w = width(self.ty(args[0]))?;
@@ -661,6 +726,29 @@ impl Function<'_> {
                     imm,
                     None,
                 );
+            }
+            InstData::Binary {
+                op: op @ (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr),
+                args,
+            } if matches!(self.def(e, args[1]), Def::Const(_)) => {
+                let w = width(self.ty(args[0]))?;
+                let Def::Const(raw) = self.def(e, args[1]) else {
+                    unreachable!("checked")
+                };
+                let bits = 8u64 << w;
+                let amount = (raw as u64 & self.ty(args[1]).mask() as u64) % bits;
+                let index = match op {
+                    BinaryOp::Ishl => 0,
+                    BinaryOp::Ushr => 1,
+                    BinaryOp::Sshr => 2,
+                    BinaryOp::Rotl => 3,
+                    _ => 4,
+                };
+                if amount == 0 {
+                    e.copy(self.v(args[0]), result);
+                } else {
+                    e.put(Shape::ShiftImm, index, w, [self.v(args[0]), 0, result, 0], amount as i64, None);
+                }
             }
             InstData::Binary { op, args } => {
                 let w = width(self.ty(args[0]))?;
@@ -711,6 +799,7 @@ impl Function<'_> {
             InstData::Icmp { cond, args } => {
                 let w = width(self.ty(args[0]))?;
                 let fused = e.fuse == Some(result);
+                let (cond, args) = self.icmp_order(e, cond, args);
                 let index = cond_index(cond);
                 match self.cmp_imm(e, w, index, args[1]) {
                     Some(imm) => {
@@ -771,9 +860,9 @@ impl Function<'_> {
             }
             InstData::Load { ty, offset, addr, .. } => {
                 let w = width(ty)?;
-                match self.def(e, addr) {
-                    Def::Stack(disp) => e.put(Shape::LoadSlot, 0, w, [disp + offset, 0, result, 0], 0, None),
-                    _ => e.put(Shape::Load, 0, w, [self.v(addr), 0, result, offset], 0, None),
+                match self.addr(e, addr, offset) {
+                    Addr::Slot(disp) => e.put(Shape::LoadSlot, 0, w, [disp, 0, result, 0], 0, None),
+                    Addr::Base(base, offset) => e.put(Shape::Load, 0, w, [slot(base), 0, result, offset], 0, None),
                 }
             }
             InstData::Store { offset, args, .. } => {
@@ -782,11 +871,11 @@ impl Function<'_> {
                     Def::Const(imm) => imm32(imm),
                     _ => None,
                 };
-                match (self.def(e, args[1]), value) {
-                    (Def::Stack(disp), Some(imm)) => e.put(Shape::StoreSlotImm, 0, w, [disp + offset, 0, 0, 0], i64::from(imm), None),
-                    (Def::Stack(disp), None) => e.put(Shape::StoreSlot, 0, w, [disp + offset, self.v(args[0]), 0, 0], 0, None),
-                    (_, Some(imm)) => e.put(Shape::StoreImm, 0, w, [self.v(args[1]), 0, 0, offset], i64::from(imm), None),
-                    (_, None) => e.put(Shape::Store, 0, w, [self.v(args[1]), self.v(args[0]), 0, offset], 0, None),
+                match (self.addr(e, args[1], offset), value) {
+                    (Addr::Slot(disp), Some(imm)) => e.put(Shape::StoreSlotImm, 0, w, [disp, 0, 0, 0], i64::from(imm), None),
+                    (Addr::Slot(disp), None) => e.put(Shape::StoreSlot, 0, w, [disp, self.v(args[0]), 0, 0], 0, None),
+                    (Addr::Base(base, offset), Some(imm)) => e.put(Shape::StoreImm, 0, w, [slot(base), 0, 0, offset], i64::from(imm), None),
+                    (Addr::Base(base, offset), None) => e.put(Shape::Store, 0, w, [slot(base), self.v(args[0]), 0, offset], 0, None),
                 }
             }
             InstData::StackAddr { slot: stack, offset } => {
@@ -1008,6 +1097,8 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.block_offsets.clear();
     e.block_offsets.resize(body.blocks.len(), u32::MAX);
     e.outgoing = 0;
+    e.rax = None;
+    e.pending = None;
     e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
     let frame_hole = e.code.len() - 4;
     let mut locs = std::mem::take(&mut e.locs);
@@ -1035,6 +1126,13 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
                 InstData::StackAddr { slot: stack, offset } => match f.frame.slots[stack.index()] {
                     (disp, 0) => Def::Stack(disp + offset),
+                    _ => Def::None,
+                },
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, delta],
+                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => match e.defs[body.resolve(delta).index()] {
+                    Def::Const(imm) => imm32(imm).map_or(Def::None, |small| Def::Add(body.resolve(base), small)),
                     _ => Def::None,
                 },
                 _ => Def::None,
