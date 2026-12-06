@@ -105,7 +105,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("push") => push_all(&store),
         _ => {
             eprintln!(
-                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] | push"
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] | push"
             );
             2
         }
@@ -152,6 +152,7 @@ fn push_all(store: &Store) -> i32 {
 }
 
 pub const SERVE_CONNECTIONS_MAX: usize = 64;
+pub const SERVE_GC_INTERVAL: Duration = Duration::from_secs(600);
 pub const SERVE_LISTEN_DEFAULT: &str = "127.0.0.1:7878";
 
 fn serve_one(store: &Store, stream: std::net::TcpStream, read_only: bool, token: Option<&str>) -> std::io::Result<()> {
@@ -184,7 +185,12 @@ fn serve_one(store: &Store, stream: std::net::TcpStream, read_only: bool, token:
             crate::http::respond(&mut writer, if names.is_empty() { 404 } else { 200 }, body.as_bytes())
         }
         ("GET", _) => match fs::read(&path) {
-            Ok(bytes) => crate::http::respond(&mut writer, 200, &bytes),
+            Ok(bytes) => {
+                if let Object::Action(key) = &object {
+                    store.touch_action(key);
+                }
+                crate::http::respond(&mut writer, 200, &bytes)
+            }
             Err(_) => crate::http::respond(&mut writer, 404, b""),
         },
         ("HEAD", _) => crate::http::respond(&mut writer, if path.is_file() { 200 } else { 404 }, b""),
@@ -208,6 +214,16 @@ fn serve(store: Store, args: &[String]) -> i32 {
         .and_then(|index| args.get(index + 1))
         .map_or(SERVE_LISTEN_DEFAULT, String::as_str);
     let read_only = args.iter().any(|arg| arg == "--read-only");
+    let limit = match args.iter().position(|arg| arg == "--max-size") {
+        None => None,
+        Some(index) => match args.get(index + 1).and_then(|text| parse_size(text)) {
+            Some(bytes) => Some(bytes),
+            None => {
+                eprintln!("nanorust store serve: --max-size needs a size like 40G");
+                return 2;
+            }
+        },
+    };
     let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
     let listener = match crate::http::bind(listen) {
         Ok(listener) => listener,
@@ -223,6 +239,15 @@ fn serve(store: Store, args: &[String]) -> i32 {
         if token.is_some() { ", token required" } else { "" }
     );
     let store = std::sync::Arc::new(store);
+    if let Some(limit) = limit {
+        let collected = store.clone();
+        std::thread::spawn(move || {
+            loop {
+                gc(&collected, limit);
+                std::thread::sleep(SERVE_GC_INTERVAL);
+            }
+        });
+    }
     let token = std::sync::Arc::new(token);
     let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for stream in listener.incoming() {

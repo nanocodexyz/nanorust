@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PORT="${NANORUST_SERVE_PORT:-7878}"
+STORE="${NANORUST_SERVE_STORE:-$HOME/.nanorust-server/store}"
+MAX="${NANORUST_SERVE_MAX:-30G}"
+ADDRESS="${NANORUST_SERVE_ADDRESS:-$(tailscale ip -4 2>/dev/null | head -1 || true)}"
+ADDRESS="${ADDRESS:-127.0.0.1}"
+cargo build --release --quiet -p nanorust
+mkdir -p "$(dirname "$STORE")"
+BIN="$(dirname "$STORE")/nanorust"
+cp target/release/nanorust "$BIN.new" && mv "$BIN.new" "$BIN"
+if [ -f "$(dirname "$STORE")/serve.pid" ]; then
+  kill "$(cat "$(dirname "$STORE")/serve.pid")" 2>/dev/null || true
+fi
+NANORUST_STORE="$STORE" nohup "$BIN" store serve --listen "$ADDRESS:$PORT" --max-size "$MAX" >> "$(dirname "$STORE")/serve.log" 2>&1 &
+echo $! > "$(dirname "$STORE")/serve.pid"
+echo "store server pid $! on http://$ADDRESS:$PORT (store $STORE, max $MAX)"
+echo "point a machine at it:  mkdir -p ~/.nanorust && echo http://$ADDRESS:$PORT > ~/.nanorust/remote"

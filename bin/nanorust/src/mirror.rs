@@ -14,8 +14,22 @@ pub struct Mirror {
     down_marker: PathBuf,
 }
 
+pub const REMOTE_FILE: &str = "remote";
+
+pub fn remote_url(home: &std::path::Path) -> Option<String> {
+    if let Ok(url) = std::env::var("NANORUST_REMOTE") {
+        return Some(url).filter(|url| !url.is_empty() && url != "off");
+    }
+    let shared = crate::config::home_dir().join(".nanorust").join(REMOTE_FILE);
+    [home.join(REMOTE_FILE), shared]
+        .iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .and_then(|text| text.lines().next().map(|line| line.trim().to_string()))
+        .filter(|url| !url.is_empty() && url != "off")
+}
+
 pub fn from_env(home: &std::path::Path) -> Option<Mirror> {
-    let url = std::env::var("NANORUST_REMOTE").ok().filter(|url| !url.is_empty())?;
+    let url = remote_url(home)?;
     let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
     let remote = match Remote::parse(&url, token) {
         Ok(remote) => remote,
@@ -154,9 +168,7 @@ impl Mirror {
 }
 
 pub fn spawn_push(pre_key: &Digest, manifest: &Digest) {
-    if std::env::var_os("NANORUST_REMOTE").is_none_or(|url| url.is_empty())
-        || std::env::var("NANORUST_REMOTE_PUSH").is_ok_and(|value| value == "0")
-    {
+    if remote_url(&crate::config::nanorust_home()).is_none() || std::env::var("NANORUST_REMOTE_PUSH").is_ok_and(|value| value == "0") {
         return;
     }
     let Ok(exe) = std::env::current_exe() else { return };

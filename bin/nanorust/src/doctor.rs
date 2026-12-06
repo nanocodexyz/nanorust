@@ -163,9 +163,7 @@ pub fn run(_args: &[String]) -> i32 {
             Err(error) => report.line(Verdict::Fail, "store", &error.to_string()),
         },
     }
-    if let Ok(url) = std::env::var("NANORUST_REMOTE")
-        && !url.is_empty()
-    {
+    if let Some(url) = crate::mirror::remote_url(&config.home) {
         let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
         let probe = nanorust::remote::path_of(&nanorust::remote::Object::Manifests(nanorust::sha256::digest(b"nanorust doctor")));
         match crate::http::Remote::parse(&url, token).map(|remote| remote.request("GET", &probe, &[])) {

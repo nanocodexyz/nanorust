@@ -98,6 +98,13 @@ Keys name the backend by digest, so machines share results when they run the sam
 `librustc_codegen_nanorust.so` bytes and toolchain. There is no TLS: serve on localhost, a tailnet or an
 SSH tunnel.
 
+The remote comes from `NANORUST_REMOTE`, else the first line of `$NANORUST_HOME/remote`, else of
+`~/.nanorust/remote` (`off` or an empty value turns it off), so one file points every build on a
+machine at a server whatever its `NANORUST_HOME`. `scripts/store-server` builds the driver, (re)starts
+`store serve --max-size` (gc every 10 minutes, actions served count as used) on the machine's tailnet
+address or `NANORUST_SERVE_ADDRESS`, and prints the line to write into `~/.nanorust/remote`. A new
+machine starts warm by copying an old server's store directory before starting its server.
+
 ## Verify
 
     nanorust verify [--timeout S] [--bisect] test|run [cargo args] [-- program args]

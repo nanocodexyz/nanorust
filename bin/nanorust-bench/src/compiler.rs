@@ -327,6 +327,7 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
             Some(Nanorust::Driver(_)) => {
                 command
                     .env(NANORUST_STORE_ENV, dirs.store)
+                    .env("NANORUST_REMOTE", "off")
                     .env("NANORUST_TOOLCHAIN", &tools.toolchain);
             }
             Some(Nanorust::Backend(path)) => {
