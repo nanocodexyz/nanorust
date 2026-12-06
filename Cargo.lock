@@ -58,6 +58,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-export"
+version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+ "nanorust-syntax",
+]
+
+[[package]]
+name = "nanorust-export-tool"
+version = "0.1.0"
+dependencies = [
+ "nanorust-export",
+]
+
+[[package]]
 name = "nanorust-fncache"
 version = "0.1.0"
 dependencies = [
@@ -120,6 +135,7 @@ dependencies = [
  "nanorust-aarch64",
  "nanorust-asm",
  "nanorust-backend",
+ "nanorust-export",
  "nanorust-fncache",
  "nanorust-interp",
  "nanorust-ir",
@@ -174,6 +190,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-asm",
  "nanorust-backend",
+ "nanorust-export",
  "nanorust-fncache",
  "nanorust-ir",
  "nanorust-sim-core",

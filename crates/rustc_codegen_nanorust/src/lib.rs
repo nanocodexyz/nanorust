@@ -26,6 +26,8 @@ mod abi;
 mod asm;
 mod constant;
 mod driver;
+mod export;
+mod export_check;
 mod fncache;
 mod intrinsics;
 mod lower;
@@ -122,6 +124,9 @@ impl CodegenBackend for NanorustBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let Some(dir) = export::requested() {
+            export::run(tcx, &dir);
+        }
         if tcx.sess.lto() != rustc_session::config::Lto::No {
             driver::since_start("front end done");
         }

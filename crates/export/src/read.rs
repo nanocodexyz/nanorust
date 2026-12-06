@@ -1,0 +1,278 @@
+use crate::schema::{self, NONE};
+use crate::section::{S, SECTION_COUNT, WIDTH_BYTES};
+use crate::{HEADER_BYTES, MAGIC, SECTION_ALIGN_BYTES, SECTION_ENTRY_BYTES, VERSION};
+use std::fmt;
+use std::ops::Range;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordError {
+    Short,
+    Magic,
+    Version(u32),
+    Sections(u32),
+    Bounds(&'static str),
+    Csr(&'static str),
+    Utf8,
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecordError::Short => write!(f, "export record shorter than its header"),
+            RecordError::Magic => write!(f, "export record magic"),
+            RecordError::Version(version) => write!(f, "export record version {version}"),
+            RecordError::Sections(count) => write!(f, "export record holds {count} sections"),
+            RecordError::Bounds(section) => write!(f, "export section {section} out of bounds"),
+            RecordError::Csr(section) => write!(f, "export CSR {section} not monotonic"),
+            RecordError::Utf8 => write!(f, "export strings are not UTF-8"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Record<'a> {
+    bytes: &'a [u8],
+    offsets: [usize; SECTION_COUNT],
+    rows: [usize; SECTION_COUNT],
+}
+
+const CSR_CHECKED: [(S, S); 8] = [
+    (S::ListStart, S::ListItem),
+    (S::GenParamStart, S::ParamName),
+    (S::AdtVariantStart, S::VarDef),
+    (S::VarFieldStart, S::FieldDef),
+    (S::LayFieldStart, S::FieldOffset),
+    (S::LayVariantStart, S::VariantLayout),
+    (S::AbiArgStart, S::ArgMode),
+    (S::ArgCastStart, S::CastOffset),
+];
+
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+}
+
+impl<'a> Record<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Record<'a>, RecordError> {
+        if bytes.len() < HEADER_BYTES {
+            return Err(RecordError::Short);
+        }
+        if bytes[..8] != MAGIC {
+            return Err(RecordError::Magic);
+        }
+        let version = read_u32(bytes, 8);
+        if version != VERSION {
+            return Err(RecordError::Version(version));
+        }
+        let count = read_u32(bytes, 12);
+        if count as usize != SECTION_COUNT {
+            return Err(RecordError::Sections(count));
+        }
+        if bytes.len() < HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT {
+            return Err(RecordError::Short);
+        }
+        let mut record = Record {
+            bytes,
+            offsets: [0; SECTION_COUNT],
+            rows: [0; SECTION_COUNT],
+        };
+        for section in 0..SECTION_COUNT {
+            let entry = HEADER_BYTES + section * SECTION_ENTRY_BYTES;
+            let offset = read_u64(bytes, entry);
+            let rows = read_u64(bytes, entry + 8);
+            let width = WIDTH_BYTES[section] as u64;
+            let name = crate::section::NAMES[section];
+            if !offset.is_multiple_of(SECTION_ALIGN_BYTES as u64) {
+                return Err(RecordError::Bounds(name));
+            }
+            let end = rows.checked_mul(width).and_then(|len| len.checked_add(offset));
+            if end.is_none_or(|end| end > bytes.len() as u64) {
+                return Err(RecordError::Bounds(name));
+            }
+            record.offsets[section] = offset as usize;
+            record.rows[section] = rows as usize;
+        }
+        if std::str::from_utf8(record.section_bytes(S::StrBytes)).is_err() {
+            return Err(RecordError::Utf8);
+        }
+        record.check_monotonic(S::StrEnd, record.rows(S::StrBytes))?;
+        for (start, target) in CSR_CHECKED {
+            record.check_monotonic(start, record.rows(target))?;
+        }
+        Ok(record)
+    }
+
+    fn check_monotonic(&self, section: S, bound: usize) -> Result<(), RecordError> {
+        let mut last = 0u32;
+        for row in 0..self.rows(section) {
+            let value = self.u32(section, row);
+            if value < last || value as usize > bound {
+                return Err(RecordError::Csr(crate::section::NAMES[section as usize]));
+            }
+            last = value;
+        }
+        Ok(())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn section_bytes(&self, section: S) -> &'a [u8] {
+        let offset = self.offsets[section as usize];
+        &self.bytes[offset..offset + self.rows[section as usize] * WIDTH_BYTES[section as usize] as usize]
+    }
+
+    pub fn rows(&self, section: S) -> usize {
+        self.rows[section as usize]
+    }
+
+    fn at(&self, section: S, row: usize, width: usize) -> usize {
+        assert!(
+            WIDTH_BYTES[section as usize] as usize == width,
+            "{section:?} is not {width} bytes wide"
+        );
+        assert!(
+            row < self.rows[section as usize],
+            "{section:?} row {row} past {}",
+            self.rows[section as usize]
+        );
+        self.offsets[section as usize] + row * width
+    }
+
+    pub fn u8(&self, section: S, row: usize) -> u8 {
+        self.bytes[self.at(section, row, 1)]
+    }
+
+    pub fn u32(&self, section: S, row: usize) -> u32 {
+        read_u32(self.bytes, self.at(section, row, 4))
+    }
+
+    pub fn u64(&self, section: S, row: usize) -> u64 {
+        read_u64(self.bytes, self.at(section, row, 8))
+    }
+
+    pub fn u128(&self, section: S, row: usize) -> u128 {
+        let at = self.at(section, row, 16);
+        u128::from_le_bytes(self.bytes[at..at + 16].try_into().expect("16 bytes"))
+    }
+
+    pub fn krate(&self) -> &'a str {
+        self.str(read_u32(self.bytes, 16))
+    }
+
+    pub fn stable_crate_id(&self) -> u64 {
+        read_u64(self.bytes, 24)
+    }
+
+    pub fn str(&self, id: u32) -> &'a str {
+        let start = if id == 0 {
+            0
+        } else {
+            self.u32(S::StrEnd, id as usize - 1) as usize
+        };
+        let end = self.u32(S::StrEnd, id as usize) as usize;
+        let blob = self.section_bytes(S::StrBytes);
+        std::str::from_utf8(&blob[start..end]).expect("validated UTF-8 at a char boundary")
+    }
+
+    pub fn csr(&self, start: S, row: usize) -> Range<usize> {
+        let lo = self.u32(start, row) as usize;
+        let hi = self.u32(start, row + 1) as usize;
+        lo..hi
+    }
+
+    pub fn list(&self, list: u32) -> impl Iterator<Item = u32> + 'a {
+        let record = *self;
+        self.csr(S::ListStart, list as usize).map(move |at| record.u32(S::ListItem, at))
+    }
+
+    pub fn list_len(&self, list: u32) -> usize {
+        self.csr(S::ListStart, list as usize).len()
+    }
+
+    pub fn defs(&self) -> usize {
+        self.rows(S::DefHash)
+    }
+
+    pub fn def_hash(&self, def: u32) -> u128 {
+        self.u128(S::DefHash, def as usize)
+    }
+
+    pub fn def_segment(&self, def: u32) -> &'a str {
+        self.str(self.u32(S::DefPath, def as usize))
+    }
+
+    pub fn def_path(&self, def: u32, out: &mut String) {
+        let parent = self.def_parent(def);
+        if parent == NONE {
+            out.push_str(self.str(self.u32(S::DefKrate, def as usize)));
+        } else {
+            self.def_path(parent, out);
+            out.push_str("::");
+            out.push_str(self.def_segment(def));
+        }
+    }
+
+    pub fn def_path_string(&self, def: u32) -> String {
+        let mut out = String::new();
+        self.def_path(def, &mut out);
+        out
+    }
+
+    pub fn def_name(&self, def: u32) -> &'a str {
+        self.str(self.u32(S::DefName, def as usize))
+    }
+
+    pub fn def_flags(&self, def: u32) -> u8 {
+        self.u8(S::DefFlags, def as usize)
+    }
+
+    pub fn def_kind(&self, def: u32) -> u8 {
+        self.u8(S::DefKind, def as usize)
+    }
+
+    pub fn def_generics(&self, def: u32) -> u32 {
+        self.u32(S::DefGenerics, def as usize)
+    }
+
+    pub fn def_type(&self, def: u32) -> u32 {
+        self.u32(S::DefType, def as usize)
+    }
+
+    pub fn def_extra(&self, def: u32) -> u32 {
+        self.u32(S::DefExtra, def as usize)
+    }
+
+    pub fn def_parent(&self, def: u32) -> u32 {
+        self.u32(S::DefParent, def as usize)
+    }
+
+    pub fn find_def(&self, hash: u128) -> Option<u32> {
+        (0..self.defs() as u32).find(|&def| self.def_hash(def) == hash)
+    }
+
+    pub fn ty_kind(&self, ty: u32) -> schema::Ty {
+        schema::Ty::from_u8(self.u8(S::TyKind, ty as usize)).expect("a type kind")
+    }
+
+    pub fn ty_ops(&self, ty: u32) -> [u32; 3] {
+        let row = ty as usize;
+        [self.u32(S::TyA, row), self.u32(S::TyB, row), self.u32(S::TyC, row)]
+    }
+
+    pub fn ty_list(&self, ty: u32) -> u32 {
+        self.u32(S::TyList, ty as usize)
+    }
+
+    pub fn ty_hash(&self, ty: u32) -> u128 {
+        self.u128(S::TyHash, ty as usize)
+    }
+
+    pub fn none() -> u32 {
+        NONE
+    }
+}

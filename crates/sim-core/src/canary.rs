@@ -14,6 +14,7 @@ pub enum Check {
     Incremental,
     FunctionCache,
     Syntax,
+    Export,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -85,6 +86,7 @@ pub enum Canary {
     SyntaxLayoutIgnoresColumns,
     SyntaxModuleDirIgnoresParent,
     SyntaxMacroSeparatorAfterLast,
+    ExportFieldOffset,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
@@ -107,6 +109,7 @@ impl Check {
         Check::Incremental,
         Check::FunctionCache,
         Check::Syntax,
+        Check::Export,
     ];
 
     pub fn name(self) -> &'static str {
@@ -123,6 +126,7 @@ impl Check {
             Check::Incremental => "incr",
             Check::FunctionCache => "fncache",
             Check::Syntax => "syntax",
+            Check::Export => "export",
         }
     }
 
@@ -199,6 +203,7 @@ impl Canary {
         Canary::SyntaxLayoutIgnoresColumns,
         Canary::SyntaxModuleDirIgnoresParent,
         Canary::SyntaxMacroSeparatorAfterLast,
+        Canary::ExportFieldOffset,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
@@ -214,6 +219,7 @@ impl Canary {
             Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
             Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
             Canary::SyntaxMacroSeparatorAfterLast => "syntax-macro-separator-after-last",
+            Canary::ExportFieldOffset => "export-field-offset",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -299,6 +305,7 @@ impl Canary {
             | Canary::SyntaxLayoutIgnoresColumns
             | Canary::SyntaxModuleDirIgnoresParent
             | Canary::SyntaxMacroSeparatorAfterLast => Check::Syntax,
+            Canary::ExportFieldOffset => Check::Export,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

@@ -1,4 +1,5 @@
 mod corpus_mode;
+mod export;
 mod hostsim;
 mod incr;
 mod ir;
@@ -405,6 +406,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,
             Check::Syntax => syntax::check(seed, settings, &mut stats)?,
+            Check::Export => export::check(seed, settings, &mut stats)?,
             Check::FunctionCache => ir::fncache::check(seed, &mut stats)?,
         }
     }
@@ -668,7 +670,7 @@ fn run_canaries() -> ExitCode {
         .map(|canary| {
             let seeds = match canary.check() {
                 Check::RustPrograms | Check::RustCrates | Check::Incremental => 2,
-                Check::Native | Check::Encodings | Check::Objects | Check::Syntax => CANARY_SEEDS_MAX,
+                Check::Native | Check::Encodings | Check::Objects | Check::Syntax | Check::Export => CANARY_SEEDS_MAX,
                 _ => CANARY_CHEAP_SEEDS_MAX,
             };
             Command::new(&executable)

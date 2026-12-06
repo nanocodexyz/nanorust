@@ -1,0 +1,12 @@
+[package]
+name = "nanorust-export-tool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanorust-export"
+path = "src/main.rs"
+
+[dependencies]
+nanorust-export = { path = "../../crates/export" }

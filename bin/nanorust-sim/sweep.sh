@@ -17,4 +17,5 @@ SIM=target/release/nanorust-sim
 "$SIM" --seeds "0..$RUST_SEEDS" --check crates --crates-opt "${CRATES_OPT:-seed}" "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$INCR_SEEDS" --check incr "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$RUST_SEEDS" --check syntax "${SCOREBOARD[@]}"
+"$SIM" --seeds "0..$RUST_SEEDS" --check export "${SCOREBOARD[@]}"
 "$SIM" --canaries

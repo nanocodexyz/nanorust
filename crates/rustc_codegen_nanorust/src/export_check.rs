@@ -1,0 +1,425 @@
+use nanorust_export::schema::{self, NONE};
+use nanorust_export::{Record, S};
+use rustc_abi::{FieldsShape, Variants};
+use rustc_hir::def_id::DefId;
+use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
+use rustc_middle::ty::{self, GenericArgKind, Instance, Ty, TyCtxt, TypingEnv};
+use rustc_span::def_id::DefPathHash;
+use std::fmt::Write;
+
+pub struct Mismatch {
+    pub what: String,
+    pub record: String,
+    pub rustc: String,
+}
+
+pub struct Side<'tcx> {
+    pub tys: Vec<Option<Ty<'tcx>>>,
+    pub instances: Vec<Option<Instance<'tcx>>>,
+}
+
+struct Printer<'tcx> {
+    tcx: TyCtxt<'tcx>,
+}
+
+const INTS: [&str; 6] = ["isize", "i8", "i16", "i32", "i64", "i128"];
+const UINTS: [&str; 6] = ["usize", "u8", "u16", "u32", "u64", "u128"];
+
+impl<'tcx> Printer<'tcx> {
+    fn path(&self, out: &mut String, def: DefId) {
+        out.push_str(self.tcx.crate_name(def.krate).as_str());
+        out.push_str(&self.tcx.def_path(def).to_string_no_crate_verbose());
+    }
+
+    fn arg(&self, out: &mut String, arg: ty::GenericArg<'tcx>) {
+        match arg.kind() {
+            GenericArgKind::Type(ty) => self.ty(out, ty),
+            GenericArgKind::Lifetime(region) => self.region(out, region),
+            GenericArgKind::Const(konst) => self.konst(out, konst),
+        }
+    }
+
+    fn args(&self, out: &mut String, args: &[ty::GenericArg<'tcx>], open: &str, close: &str) {
+        if args.is_empty() {
+            return;
+        }
+        out.push_str(open);
+        for (at, &arg) in args.iter().enumerate() {
+            if at > 0 {
+                out.push_str(", ");
+            }
+            self.arg(out, arg);
+        }
+        out.push_str(close);
+    }
+
+    fn region(&self, out: &mut String, region: ty::Region<'tcx>) {
+        match region.kind() {
+            ty::ReStatic => out.push_str("'static"),
+            ty::ReErased => out.push_str("'{erased}"),
+            ty::ReEarlyParam(param) => out.push_str(param.name.as_str()),
+            ty::ReBound(index, bound) => {
+                let _ = write!(out, "'^{}_{}", bound_index(index), bound.var.as_u32());
+            }
+            ty::ReLateParam(_) => out.push_str("'?4_0_0"),
+            ty::RePlaceholder(_) => out.push_str("'?5_0_0"),
+            ty::ReVar(var) => {
+                let _ = write!(out, "'?6_{}_0", var.as_u32());
+            }
+            ty::ReError(_) => out.push_str("'?7_0_0"),
+        }
+    }
+
+    fn konst(&self, out: &mut String, konst: ty::Const<'tcx>) {
+        match konst.kind() {
+            ty::ConstKind::Param(param) => out.push_str(param.name.as_str()),
+            ty::ConstKind::Value(value) => match value.valtree.try_to_leaf() {
+                Some(leaf) => {
+                    let _ = write!(out, "{}_", leaf.to_bits_unchecked());
+                    self.ty(out, value.ty);
+                }
+                None => {
+                    out.push('{');
+                    let branches = value.valtree.try_to_branch().unwrap_or_default();
+                    for (at, child) in branches.iter().enumerate() {
+                        if at > 0 {
+                            out.push_str(", ");
+                        }
+                        self.konst(out, child);
+                    }
+                    out.push('}');
+                }
+            },
+            ty::ConstKind::Alias(_, alias) => {
+                let def: DefId = match alias.kind {
+                    ty::AliasConstKind::Projection { def_id } => def_id.into(),
+                    ty::AliasConstKind::InherentSelf { def_id } | ty::AliasConstKind::InherentImpl { def_id } => def_id.into(),
+                    ty::AliasConstKind::Free { def_id } => def_id.into(),
+                    ty::AliasConstKind::Anon { def_id } => def_id.into(),
+                };
+                out.push_str("const ");
+                self.path(out, def);
+                let args: Vec<_> = alias.args.iter().collect();
+                self.args(out, &args, "::<", ">");
+            }
+            ty::ConstKind::Bound(index, bound) => {
+                let _ = write!(
+                    out,
+                    "const?{}_{}_{}",
+                    schema::Const::Bound as u8,
+                    bound_index(index),
+                    bound.var.as_u32()
+                );
+            }
+            ty::ConstKind::Expr(_) => {
+                let _ = write!(out, "const?{}_0_0", schema::Const::Expr as u8);
+            }
+            ty::ConstKind::Error(_) => {
+                let _ = write!(out, "const?{}_0_0", schema::Const::Error as u8);
+            }
+            ty::ConstKind::Placeholder(_) => {
+                let _ = write!(out, "const?{}_0_0", schema::Const::Placeholder as u8);
+            }
+            ty::ConstKind::Infer(_) => {
+                let _ = write!(out, "const?{}_0_0", schema::Const::Infer as u8);
+            }
+        }
+    }
+
+    fn term(&self, out: &mut String, term: ty::Term<'tcx>) {
+        match term.kind() {
+            ty::TermKind::Ty(ty) => self.ty(out, ty),
+            ty::TermKind::Const(konst) => self.konst(out, konst),
+        }
+    }
+
+    fn existential(&self, out: &mut String, pred: ty::PolyExistentialPredicate<'tcx>) {
+        let bound = pred.bound_vars().len();
+        if bound > 0 {
+            let _ = write!(out, "for<{bound}> ");
+        }
+        match pred.skip_binder() {
+            ty::ExistentialPredicate::Trait(trait_ref) => {
+                self.path(out, trait_ref.def_id.into());
+                let args: Vec<_> = trait_ref.args.iter().collect();
+                self.args(out, &args, "<", ">");
+            }
+            ty::ExistentialPredicate::Projection(projection) => {
+                self.path(out, projection.def_id.into());
+                let args: Vec<_> = projection.args.iter().collect();
+                self.args(out, &args, "<", ">");
+                out.push_str(" = ");
+                self.term(out, projection.term);
+            }
+            ty::ExistentialPredicate::AutoTrait(def) => self.path(out, def.into()),
+        }
+    }
+
+    fn ty(&self, out: &mut String, ty: Ty<'tcx>) {
+        match *ty.kind() {
+            ty::Bool => out.push_str("bool"),
+            ty::Char => out.push_str("char"),
+            ty::Int(int) => out.push_str(INTS[int as usize]),
+            ty::Uint(uint) => out.push_str(UINTS[uint as usize]),
+            ty::Float(float) => out.push_str(["f16", "f32", "f64", "f128"][float as usize]),
+            ty::Str => out.push_str("str"),
+            ty::Never => out.push('!'),
+            ty::Adt(adt, args) => {
+                self.path(out, adt.did());
+                let args: Vec<_> = args.iter().collect();
+                self.args(out, &args, "<", ">");
+            }
+            ty::Foreign(def) => self.path(out, def.into()),
+            ty::Array(element, len) => {
+                out.push('[');
+                self.ty(out, element);
+                out.push_str("; ");
+                self.konst(out, len);
+                out.push(']');
+            }
+            ty::Slice(element) => {
+                out.push('[');
+                self.ty(out, element);
+                out.push(']');
+            }
+            ty::RawPtr(pointee, mutability) => {
+                out.push_str(if mutability.is_mut() { "*mut " } else { "*const " });
+                self.ty(out, pointee);
+            }
+            ty::Ref(region, pointee, mutability) => {
+                out.push('&');
+                self.region(out, region);
+                out.push(' ');
+                if mutability.is_mut() {
+                    out.push_str("mut ");
+                }
+                self.ty(out, pointee);
+            }
+            ty::FnDef(def, args) => {
+                out.push_str("fn-item ");
+                self.path(out, def.into());
+                let args: Vec<_> = args.skip_binder().iter().collect();
+                self.args(out, &args, "::<", ">");
+            }
+            ty::FnPtr(sig_tys, header) => {
+                let bound = sig_tys.bound_vars().len();
+                if bound > 0 {
+                    let _ = write!(out, "for<{bound}> ");
+                }
+                if header.safety().is_unsafe() {
+                    out.push_str("unsafe ");
+                }
+                let abi = format!("{}", header.abi());
+                let abi = abi.trim_matches('"');
+                if abi != "Rust" {
+                    let _ = write!(out, "extern \"{abi}\" ");
+                }
+                out.push_str("fn(");
+                let tys = sig_tys.skip_binder().inputs_and_output;
+                let (output, inputs) = tys.split_last().expect("an output");
+                for (at, &input) in inputs.iter().enumerate() {
+                    if at > 0 {
+                        out.push_str(", ");
+                    }
+                    self.ty(out, input);
+                }
+                if header.c_variadic() {
+                    out.push_str(", ...");
+                }
+                out.push_str(") -> ");
+                self.ty(out, *output);
+            }
+            ty::Dynamic(preds, region) => {
+                out.push_str("dyn ");
+                for (at, pred) in preds.iter().enumerate() {
+                    if at > 0 {
+                        out.push_str(" + ");
+                    }
+                    self.existential(out, pred);
+                }
+                out.push_str(" + ");
+                self.region(out, region);
+            }
+            ty::Closure(def, args) => self.opaque(out, "Closure", def.into(), args),
+            ty::CoroutineClosure(def, args) => self.opaque(out, "CoroutineClosure", def.into(), args),
+            ty::Coroutine(def, args) => self.opaque(out, "Coroutine", def.into(), args),
+            ty::CoroutineWitness(def, args) => self.opaque(out, "CoroutineWitness", def.into(), args),
+            ty::Tuple(tys) => {
+                out.push('(');
+                for (at, item) in tys.iter().enumerate() {
+                    if at > 0 {
+                        out.push_str(", ");
+                    }
+                    self.ty(out, item);
+                }
+                if tys.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            ty::Alias(_, alias) => {
+                let args: Vec<_> = alias.args.iter().collect();
+                let (code, def): (u32, DefId) = match alias.kind {
+                    ty::AliasTyKind::Projection { def_id } => (schema::ALIAS_PROJECTION, def_id.into()),
+                    ty::AliasTyKind::Inherent { def_id } => (schema::ALIAS_INHERENT, def_id.into()),
+                    ty::AliasTyKind::Opaque { def_id } => (schema::ALIAS_OPAQUE, def_id.into()),
+                    ty::AliasTyKind::Free { def_id } => (schema::ALIAS_FREE, def_id.into()),
+                };
+                if code == schema::ALIAS_PROJECTION && !args.is_empty() {
+                    out.push('<');
+                    self.arg(out, args[0]);
+                    out.push_str(" as ");
+                    self.path(out, self.tcx.parent(def));
+                    self.args(out, &args[1..], "<", ">");
+                    out.push_str(">::");
+                    if let Some(name) = self.tcx.opt_item_name(def) {
+                        out.push_str(name.as_str());
+                    }
+                } else {
+                    let _ = write!(out, "alias{code} ");
+                    self.path(out, def);
+                    self.args(out, &args, "<", ">");
+                }
+            }
+            ty::Param(param) => out.push_str(param.name.as_str()),
+            ty::Bound(index, bound) => {
+                let _ = write!(out, "^{}_{}", bound_index(index), bound.var.as_u32());
+            }
+            ty::Pat(..) => out.push_str("Pat"),
+            ty::UnsafeBinder(_) => out.push_str("UnsafeBinder"),
+            ty::Placeholder(_) | ty::Infer(_) => out.push_str("Placeholder"),
+            ty::Error(_) => out.push_str("Error"),
+        }
+    }
+
+    fn opaque(&self, out: &mut String, kind: &str, def: DefId, args: ty::GenericArgs<'tcx>) {
+        let _ = write!(out, "{{{kind} ");
+        self.path(out, def);
+        let args: Vec<_> = args.iter().collect();
+        self.args(out, &args, "<", ">");
+        out.push('}');
+    }
+}
+
+fn bound_index(index: ty::BoundVarIndexKind) -> u32 {
+    match index {
+        ty::BoundVarIndexKind::Bound(debruijn) => debruijn.as_u32(),
+        ty::BoundVarIndexKind::Canonical => u32::MAX - 1,
+    }
+}
+
+pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut Vec<Mismatch>) -> usize {
+    let record = match Record::parse(bytes) {
+        Ok(record) => record,
+        Err(error) => {
+            out.push(Mismatch {
+                what: "parse".to_string(),
+                record: error.to_string(),
+                rustc: String::new(),
+            });
+            return 0;
+        }
+    };
+    let printer = Printer { tcx };
+    let text = nanorust_export::Text { record: &record };
+    let mut compared = 0;
+    let mut push = |what: String, record: String, rustc: String| {
+        if record != rustc {
+            out.push(Mismatch { what, record, rustc });
+        }
+    };
+    for def in 0..record.defs() as u32 {
+        let hash = record.def_hash(def);
+        let path_hash = DefPathHash(rustc_data_structures::fingerprint::Fingerprint::new(
+            (hash >> 64) as u64,
+            hash as u64,
+        ));
+        let Some(def_id) = tcx.def_path_hash_to_def_id(path_hash) else {
+            push(format!("def {def} hash"), record.def_path_string(def), "<no def>".to_string());
+            continue;
+        };
+        let mut expected = String::new();
+        printer.path(&mut expected, def_id);
+        push(format!("def {def} path"), record.def_path_string(def), expected);
+        compared += 1;
+    }
+    for (id, ty) in side.tys.iter().enumerate() {
+        let Some(ty) = ty else {
+            continue;
+        };
+        let mut from_record = String::new();
+        text.ty(&mut from_record, id as u32);
+        let mut from_rustc = String::new();
+        printer.ty(&mut from_rustc, *ty);
+        push(format!("type {id}"), from_record, from_rustc);
+        compared += 1;
+    }
+    let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
+    for row in 0..record.rows(S::LayTy) {
+        let ty_id = record.u32(S::LayTy, row);
+        if ty_id == NONE {
+            continue;
+        }
+        let Some(ty) = side.tys.get(ty_id as usize).copied().flatten() else {
+            push(format!("layout {row}"), format!("type {ty_id}"), "<no type>".to_string());
+            continue;
+        };
+        let Ok(layout) = cx.layout_of(ty) else {
+            push(format!("layout {row}"), "layout".to_string(), "<error>".to_string());
+            continue;
+        };
+        let mut expected = String::new();
+        let _ = write!(expected, "size={} align={}", layout.size.bytes(), layout.align.bytes());
+        let mut actual = String::new();
+        let _ = write!(
+            actual,
+            "size={} align={}",
+            record.u64(S::LaySize, row),
+            1u64 << record.u8(S::LayAlign, row)
+        );
+        if let FieldsShape::Arbitrary { offsets, .. } = &layout.fields {
+            expected.push_str(" offsets=");
+            for offset in offsets.iter() {
+                let _ = write!(expected, "{},", offset.bytes());
+            }
+            actual.push_str(" offsets=");
+            for at in record.csr(S::LayFieldStart, row) {
+                let _ = write!(actual, "{},", record.u64(S::FieldOffset, at));
+            }
+        }
+        if let Variants::Multiple { variants, tag_field, .. } = &layout.variants {
+            let _ = write!(expected, " tag_field={}", tag_field.as_u32());
+            let _ = write!(actual, " tag_field={}", record.u32(S::LayTagField, row));
+            for (at, variant) in variants.iter().enumerate() {
+                let _ = write!(expected, " v{at}=");
+                for offset in variant.field_offsets.iter() {
+                    let _ = write!(expected, "{},", offset.bytes());
+                }
+            }
+            for (at, variant_row) in record.csr(S::LayVariantStart, row).enumerate() {
+                let _ = write!(actual, " v{at}=");
+                let variant_row = record.u32(S::VariantLayout, variant_row) as usize;
+                for field in record.csr(S::LayFieldStart, variant_row) {
+                    let _ = write!(actual, "{},", record.u64(S::FieldOffset, field));
+                }
+            }
+        }
+        let mut name = String::new();
+        printer.ty(&mut name, ty);
+        push(format!("layout {name}"), actual, expected);
+        compared += 1;
+    }
+    for (row, instance) in side.instances.iter().enumerate() {
+        let Some(instance) = instance else {
+            continue;
+        };
+        let symbol = record.str(record.u32(S::MonoSymbol, row));
+        push(
+            format!("mono {row}"),
+            symbol.to_string(),
+            tcx.symbol_name(*instance).name.to_string(),
+        );
+        compared += 1;
+    }
+    compared
+}

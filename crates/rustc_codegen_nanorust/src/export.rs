@@ -1,0 +1,1204 @@
+use crate::abi;
+use crate::module::ModuleCx;
+use nanorust_export::schema::{self, NONE, TAG_CONST, TAG_PRED, TAG_REGION, TAG_TY, tagged};
+use nanorust_export::{Builder, S};
+use rustc_abi::{BackendRepr, FieldIdx, FieldsShape, Float, Integer, Primitive, Scalar, TagEncoding, Variants};
+use rustc_hir::def::{CtorKind, DefKind};
+use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
+use rustc_middle::mono::MonoItem;
+use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
+use rustc_middle::ty::{self, GenericArgKind, Instance, Ty, TyCtxt, TypingEnv};
+use rustc_target::callconv::PassMode;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MISMATCHES_SHOWN_MAX: usize = 16;
+
+pub fn requested() -> Option<PathBuf> {
+    std::env::var_os("NANORUST_EXPORT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
+    let mut crates = vec![LOCAL_CRATE];
+    if crate::env_flag("NANORUST_EXPORT_EXTERN") {
+        crates.extend(tcx.crates(()).iter().copied());
+    }
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        tcx.dcx().fatal(format!("nanorust-export: create {}: {error}", dir.display()));
+    }
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+        && canary == nanorust_sim_core::Canary::ExportFieldOffset
+    {
+        nanorust_sim_core::arm(canary);
+    }
+    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let mut out = Vec::new();
+    for cnum in crates {
+        let start = Instant::now();
+        let (defs, side) = export_crate(tcx, cnum, &mut out);
+        let elapsed = start.elapsed();
+        if check {
+            let mut mismatches = Vec::new();
+            let compared = crate::export_check::check(tcx, &out, &side, &mut mismatches);
+            eprintln!(
+                "nanorust-export: check {} compared={compared} mismatches={}",
+                tcx.crate_name(cnum),
+                mismatches.len()
+            );
+            for mismatch in mismatches.iter().take(MISMATCHES_SHOWN_MAX) {
+                eprintln!(
+                    "nanorust-export: mismatch {}: record {:?} rustc {:?}",
+                    mismatch.what, mismatch.record, mismatch.rustc
+                );
+            }
+            if !mismatches.is_empty() {
+                tcx.dcx()
+                    .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
+            }
+        }
+        let name = format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64());
+        let path = dir.join(&name);
+        let temporary = dir.join(format!(".{name}.{}", std::process::id()));
+        if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
+            tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
+        }
+        eprintln!(
+            "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+            tcx.crate_name(cnum),
+            out.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+fn kind_code(kind: DefKind) -> schema::DefKind {
+    use schema::DefKind as K;
+    match kind {
+        DefKind::Mod => K::Mod,
+        DefKind::Struct => K::Struct,
+        DefKind::Union => K::Union,
+        DefKind::Enum => K::Enum,
+        DefKind::Variant => K::Variant,
+        DefKind::Trait => K::Trait,
+        DefKind::TyAlias => K::TyAlias,
+        DefKind::ForeignTy => K::ForeignTy,
+        DefKind::TraitAlias => K::TraitAlias,
+        DefKind::AssocTy => K::AssocTy,
+        DefKind::TyParam => K::TyParam,
+        DefKind::Fn => K::Fn,
+        DefKind::Const => K::Const,
+        DefKind::ConstParam => K::ConstParam,
+        DefKind::Static { .. } => K::Static,
+        DefKind::Ctor(..) => K::Ctor,
+        DefKind::AssocFn => K::AssocFn,
+        DefKind::AssocConst => K::AssocConst,
+        DefKind::Macro(_) => K::Macro,
+        DefKind::ExternCrate => K::ExternCrate,
+        DefKind::Use => K::Use,
+        DefKind::ForeignMod => K::ForeignMod,
+        DefKind::AnonConst => K::AnonConst,
+        DefKind::OpaqueTy => K::OpaqueTy,
+        DefKind::Field => K::Field,
+        DefKind::LifetimeParam => K::LifetimeParam,
+        DefKind::GlobalAsm => K::GlobalAsm,
+        DefKind::Impl { .. } => K::Impl,
+        DefKind::Closure => K::Closure,
+        DefKind::SyntheticCoroutineBody => K::SyntheticCoroutineBody,
+        _ => K::Other,
+    }
+}
+
+fn int_code(int: Integer) -> u32 {
+    match int {
+        Integer::I8 => 0,
+        Integer::I16 => 1,
+        Integer::I32 => 2,
+        Integer::I64 => 3,
+        Integer::I128 => 4,
+    }
+}
+
+struct Cx<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    b: Builder,
+    cnum: CrateNum,
+    tys: HashMap<Ty<'tcx>, u32>,
+    regions: HashMap<ty::Region<'tcx>, u32>,
+    consts: HashMap<ty::Const<'tcx>, u32>,
+    generics: HashMap<DefId, u32>,
+    layouts: HashMap<Ty<'tcx>, u32>,
+    side: crate::export_check::Side<'tcx>,
+}
+
+fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (usize, crate::export_check::Side<'tcx>) {
+    let mut cx = Cx {
+        tcx,
+        b: Builder::new(),
+        cnum,
+        tys: HashMap::new(),
+        regions: HashMap::new(),
+        consts: HashMap::new(),
+        generics: HashMap::new(),
+        layouts: HashMap::new(),
+        side: crate::export_check::Side {
+            tys: Vec::new(),
+            instances: Vec::new(),
+        },
+    };
+    let defs: Vec<DefId> = if cnum == LOCAL_CRATE {
+        tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
+    } else {
+        (0..tcx.num_extern_def_ids(cnum))
+            .map(|index| DefId {
+                krate: cnum,
+                index: DefIndex::from_usize(index),
+            })
+            .collect()
+    };
+    let mut exported = 0;
+    for &def in &defs {
+        if cx.item(def) {
+            exported += 1;
+        }
+    }
+    let lang: Vec<(DefId, rustc_attr_ir::LangItem)> = if cnum == LOCAL_CRATE {
+        tcx.lang_items()
+            .iter()
+            .filter(|(_, def)| def.is_local())
+            .map(|(item, def)| (def, item))
+            .collect()
+    } else {
+        tcx.defined_lang_items(cnum).to_vec()
+    };
+    for (def, item) in lang {
+        let name = cx.b.str(item.name().as_str());
+        let def = cx.def(def);
+        cx.b.push(S::LangName, name as u128);
+        cx.b.push(S::LangDef, def as u128);
+    }
+    if cnum == LOCAL_CRATE {
+        cx.monos();
+    }
+    let krate = tcx.crate_name(cnum).to_string();
+    let stable = tcx.stable_crate_id(cnum).as_u64();
+    cx.b.finish(&krate, stable, out);
+    (exported, cx.side)
+}
+
+impl<'tcx> Cx<'tcx> {
+    fn def(&mut self, def: DefId) -> u32 {
+        let tcx = self.tcx;
+        let (hi, lo) = tcx.def_path_hash(def).0.split();
+        let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
+        if let Some(id) = self.b.def_of(hash) {
+            return id;
+        }
+        let path = match tcx.def_key(def).disambiguated_data {
+            data if def.index == rustc_hir::def_id::CRATE_DEF_INDEX => {
+                let _ = data;
+                String::new()
+            }
+            data => data.as_sym(true).to_string(),
+        };
+        let name = tcx.opt_item_name(def).map(|name| name.to_string()).unwrap_or_default();
+        let kind = tcx.def_kind(def);
+        let mut flags = 0;
+        if def.krate != self.cnum {
+            flags |= schema::DEF_FOREIGN;
+        }
+        let krate = tcx.crate_name(def.krate).to_string();
+        let id = self.b.def(hash, &path, &name, kind_code(kind), &krate, flags);
+        if let Some(parent) = tcx.opt_parent(def) {
+            let parent = self.def(parent);
+            self.b.set(S::DefParent, id, parent as u128);
+        }
+        id
+    }
+
+    fn flag(&mut self, id: u32, flag: u8) {
+        let flags = self.b.get(S::DefFlags, id) as u8 | flag;
+        self.b.set(S::DefFlags, id, flags as u128);
+    }
+
+    fn item(&mut self, def: DefId) -> bool {
+        let tcx = self.tcx;
+        let kind = tcx.def_kind(def);
+        let exported = matches!(
+            kind,
+            DefKind::Mod
+                | DefKind::Struct
+                | DefKind::Union
+                | DefKind::Enum
+                | DefKind::Variant
+                | DefKind::Trait
+                | DefKind::TyAlias
+                | DefKind::ForeignTy
+                | DefKind::TraitAlias
+                | DefKind::AssocTy
+                | DefKind::Fn
+                | DefKind::Const
+                | DefKind::Static { .. }
+                | DefKind::Ctor(..)
+                | DefKind::AssocFn
+                | DefKind::AssocConst
+                | DefKind::Impl { .. }
+        );
+        if !exported {
+            return false;
+        }
+        let id = self.def(def);
+        if !matches!(kind, DefKind::Impl { .. } | DefKind::Ctor(..)) && tcx.visibility(def).is_public() {
+            self.flag(id, schema::DEF_PUBLIC);
+        }
+        match kind {
+            DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                let generics = self.generics(def);
+                self.b.set(S::DefGenerics, id, generics as u128);
+                let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+                self.b.set(S::DefType, id, ty as u128);
+                let adt = self.adt(def);
+                self.b.set(S::DefExtra, id, adt as u128);
+                if tcx.generics_of(def).count() == 0 {
+                    self.layout(tcx.type_of(def).instantiate_identity().skip_normalization());
+                }
+            }
+            DefKind::Trait => {
+                let generics = self.generics(def);
+                self.b.set(S::DefGenerics, id, generics as u128);
+                let row = self.trait_row(def);
+                self.b.set(S::DefExtra, id, row as u128);
+            }
+            DefKind::Impl { .. } => {
+                let generics = self.generics(def);
+                self.b.set(S::DefGenerics, id, generics as u128);
+                let row = self.impl_row(def);
+                self.b.set(S::DefExtra, id, row as u128);
+            }
+            DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(_, CtorKind::Fn) => {
+                if !matches!(kind, DefKind::Ctor(..)) {
+                    let generics = self.generics(def);
+                    self.b.set(S::DefGenerics, id, generics as u128);
+                }
+                let sig = self.fn_sig(tcx.fn_sig(def).instantiate_identity().skip_normalization());
+                self.b.set(S::DefType, id, sig as u128);
+                if tcx.is_mir_available(def) {
+                    self.flag(id, schema::DEF_MIR);
+                }
+                if tcx.is_const_fn(def) {
+                    self.flag(id, schema::DEF_CONST_FN);
+                }
+                if !matches!(kind, DefKind::Ctor(..)) && tcx.cross_crate_inlinable(def) {
+                    self.flag(id, schema::DEF_INLINE);
+                }
+            }
+            DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } | DefKind::TyAlias => {
+                if !matches!(kind, DefKind::Static { .. }) {
+                    let generics = self.generics(def);
+                    self.b.set(S::DefGenerics, id, generics as u128);
+                }
+                let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+                self.b.set(S::DefType, id, ty as u128);
+            }
+            DefKind::AssocTy => {
+                let generics = self.generics(def);
+                self.b.set(S::DefGenerics, id, generics as u128);
+                if tcx.defaultness(def).has_value() {
+                    let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+                    self.b.set(S::DefType, id, ty as u128);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn args(&mut self, args: ty::GenericArgs<'tcx>) -> u32 {
+        let items: Vec<u32> = args.iter().map(|arg| self.arg(arg)).collect();
+        self.b.list(&items)
+    }
+
+    fn arg(&mut self, arg: ty::GenericArg<'tcx>) -> u32 {
+        match arg.kind() {
+            GenericArgKind::Type(ty) => tagged(TAG_TY, self.ty(ty)),
+            GenericArgKind::Lifetime(region) => tagged(TAG_REGION, self.region(region)),
+            GenericArgKind::Const(konst) => tagged(TAG_CONST, self.konst(konst)),
+        }
+    }
+
+    fn term(&mut self, term: ty::Term<'tcx>) -> u32 {
+        match term.kind() {
+            ty::TermKind::Ty(ty) => tagged(TAG_TY, self.ty(ty)),
+            ty::TermKind::Const(konst) => tagged(TAG_CONST, self.konst(konst)),
+        }
+    }
+
+    fn tys(&mut self, tys: &[Ty<'tcx>]) -> u32 {
+        let items: Vec<u32> = tys.iter().map(|&ty| tagged(TAG_TY, self.ty(ty))).collect();
+        self.b.list(&items)
+    }
+
+    fn fn_sig(&mut self, sig: ty::PolyFnSig<'tcx>) -> u32 {
+        let bound = sig.bound_vars().len() as u32;
+        let sig = sig.skip_binder();
+        let mut flags = 0;
+        if sig.safety().is_unsafe() {
+            flags |= schema::FN_PTR_UNSAFE;
+        }
+        if sig.c_variadic() {
+            flags |= schema::FN_PTR_VARIADIC;
+        }
+        let abi = self.b.str(format!("{}", sig.abi()).trim_matches('"'));
+        let list = self.tys(sig.inputs_and_output);
+        self.b.ty(schema::Ty::FnPtr, flags, bound, abi, list)
+    }
+
+    fn region(&mut self, region: ty::Region<'tcx>) -> u32 {
+        if let Some(&id) = self.regions.get(&region) {
+            return id;
+        }
+        use schema::Region as K;
+        let id = match region.kind() {
+            ty::ReStatic => self.b.region(K::Static, 0, 0),
+            ty::ReErased => self.b.region(K::Erased, 0, 0),
+            ty::ReEarlyParam(param) => {
+                let name = self.b.str(param.name.as_str());
+                self.b.region(K::EarlyParam, param.index, name)
+            }
+            ty::ReBound(index, bound) => self.b.region(K::Bound, bound_index(index), bound.var.as_u32()),
+            ty::ReLateParam(_) => self.b.region(K::LateParam, 0, 0),
+            ty::RePlaceholder(_) => self.b.region(K::Placeholder, 0, 0),
+            ty::ReVar(var) => self.b.region(K::Var, var.as_u32(), 0),
+            ty::ReError(_) => self.b.region(K::Error, 0, 0),
+        };
+        self.regions.insert(region, id);
+        id
+    }
+
+    fn konst(&mut self, konst: ty::Const<'tcx>) -> u32 {
+        if let Some(&id) = self.consts.get(&konst) {
+            return id;
+        }
+        use schema::Const as K;
+        let id = match konst.kind() {
+            ty::ConstKind::Param(param) => {
+                let name = self.b.str(param.name.as_str());
+                self.b.konst(K::Param, param.index, name, 0, 0)
+            }
+            ty::ConstKind::Value(value) => {
+                let ty = self.ty(value.ty);
+                match value.valtree.try_to_leaf() {
+                    Some(leaf) => self.b.konst(K::Leaf, ty, leaf.size().bytes() as u32, 0, leaf.to_bits_unchecked()),
+                    None => {
+                        let branches = value.valtree.try_to_branch().unwrap_or_default();
+                        let children: Vec<u32> = branches.iter().map(|child| tagged(TAG_CONST, self.konst(child))).collect();
+                        let list = self.b.list(&children);
+                        self.b.konst(K::Branch, ty, 0, list, 0)
+                    }
+                }
+            }
+            ty::ConstKind::Alias(_, alias) => {
+                let def = match alias.kind {
+                    ty::AliasConstKind::Projection { def_id } => def_id,
+                    ty::AliasConstKind::InherentSelf { def_id } | ty::AliasConstKind::InherentImpl { def_id } => def_id,
+                    ty::AliasConstKind::Free { def_id } => def_id,
+                    ty::AliasConstKind::Anon { def_id } => def_id,
+                };
+                let def = self.def(def);
+                let list = self.args(alias.args);
+                self.b.konst(K::Unevaluated, def, 0, list, 0)
+            }
+            ty::ConstKind::Bound(index, bound) => self.b.konst(K::Bound, bound_index(index), bound.var.as_u32(), 0, 0),
+            ty::ConstKind::Expr(_) => self.b.konst(K::Expr, 0, 0, 0, 0),
+            ty::ConstKind::Error(_) => self.b.konst(K::Error, 0, 0, 0, 0),
+            ty::ConstKind::Placeholder(_) => self.b.konst(K::Placeholder, 0, 0, 0, 0),
+            ty::ConstKind::Infer(_) => self.b.konst(K::Infer, 0, 0, 0, 0),
+        };
+        self.consts.insert(konst, id);
+        id
+    }
+
+    fn ty(&mut self, ty: Ty<'tcx>) -> u32 {
+        if let Some(&id) = self.tys.get(&ty) {
+            return id;
+        }
+        use schema::Ty as K;
+        let id = match *ty.kind() {
+            ty::Bool => self.b.ty(K::Bool, 0, 0, 0, 0),
+            ty::Char => self.b.ty(K::Char, 0, 0, 0, 0),
+            ty::Int(int) => self.b.ty(K::Int, int as u32, 0, 0, 0),
+            ty::Uint(uint) => self.b.ty(K::Uint, uint as u32, 0, 0, 0),
+            ty::Float(float) => self.b.ty(K::Float, float as u32, 0, 0, 0),
+            ty::Str => self.b.ty(K::Str, 0, 0, 0, 0),
+            ty::Never => self.b.ty(K::Never, 0, 0, 0, 0),
+            ty::Adt(adt, args) => {
+                let def = self.def(adt.did());
+                let list = self.args(args);
+                self.b.ty(K::Adt, def, 0, 0, list)
+            }
+            ty::Foreign(def) => {
+                let def = self.def(def);
+                self.b.ty(K::Foreign, def, 0, 0, 0)
+            }
+            ty::Array(element, len) => {
+                let element = self.ty(element);
+                let len = self.konst(len);
+                self.b.ty(K::Array, element, len, 0, 0)
+            }
+            ty::Pat(base, _) => {
+                let base = self.ty(base);
+                self.b.ty(K::Pat, base, 0, 0, 0)
+            }
+            ty::Slice(element) => {
+                let element = self.ty(element);
+                self.b.ty(K::Slice, element, 0, 0, 0)
+            }
+            ty::RawPtr(pointee, mutability) => {
+                let pointee = self.ty(pointee);
+                self.b.ty(K::RawPtr, pointee, mutability.is_mut() as u32, 0, 0)
+            }
+            ty::Ref(region, pointee, mutability) => {
+                let pointee = self.ty(pointee);
+                let region = self.region(region);
+                self.b.ty(K::Ref, pointee, mutability.is_mut() as u32, region, 0)
+            }
+            ty::FnDef(def, args) => {
+                let def = self.def(def);
+                let list = self.args(args.skip_binder());
+                self.b.ty(K::FnDef, def, 0, 0, list)
+            }
+            ty::FnPtr(sig_tys, header) => {
+                let bound = sig_tys.bound_vars().len() as u32;
+                let mut flags = 0;
+                if header.safety().is_unsafe() {
+                    flags |= schema::FN_PTR_UNSAFE;
+                }
+                if header.c_variadic() {
+                    flags |= schema::FN_PTR_VARIADIC;
+                }
+                let abi = self.b.str(format!("{}", header.abi()).trim_matches('"'));
+                let list = self.tys(sig_tys.skip_binder().inputs_and_output);
+                self.b.ty(K::FnPtr, flags, bound, abi, list)
+            }
+            ty::UnsafeBinder(_) => self.b.ty(K::UnsafeBinder, 0, 0, 0, 0),
+            ty::Dynamic(preds, region) => {
+                let items: Vec<u32> = preds.iter().map(|pred| tagged(TAG_PRED, self.existential(pred))).collect();
+                let list = self.b.list(&items);
+                let region = self.region(region);
+                self.b.ty(K::Dynamic, region, 0, 0, list)
+            }
+            ty::Closure(def, args) => self.def_args(K::Closure, def, args),
+            ty::CoroutineClosure(def, args) => self.def_args(K::CoroutineClosure, def, args),
+            ty::Coroutine(def, args) => self.def_args(K::Coroutine, def, args),
+            ty::CoroutineWitness(def, args) => self.def_args(K::CoroutineWitness, def, args),
+            ty::Tuple(tys) => {
+                let list = self.tys(tys);
+                self.b.ty(K::Tuple, 0, 0, 0, list)
+            }
+            ty::Alias(_, alias) => {
+                let (code, def) = match alias.kind {
+                    ty::AliasTyKind::Projection { def_id } => (schema::ALIAS_PROJECTION, def_id),
+                    ty::AliasTyKind::Inherent { def_id } => (schema::ALIAS_INHERENT, def_id),
+                    ty::AliasTyKind::Opaque { def_id } => (schema::ALIAS_OPAQUE, def_id),
+                    ty::AliasTyKind::Free { def_id } => (schema::ALIAS_FREE, def_id),
+                };
+                let def = self.def(def);
+                let list = self.args(alias.args);
+                self.b.ty(K::Alias, code, def, 0, list)
+            }
+            ty::Param(param) => {
+                let name = self.b.str(param.name.as_str());
+                self.b.ty(K::Param, param.index, name, 0, 0)
+            }
+            ty::Bound(index, bound) => self.b.ty(K::Bound, bound_index(index), bound.var.as_u32(), 0, 0),
+            ty::Placeholder(_) | ty::Infer(_) => self.b.ty(K::Placeholder, 0, 0, 0, 0),
+            ty::Error(_) => self.b.ty(K::Error, 0, 0, 0, 0),
+        };
+        self.tys.insert(ty, id);
+        if self.side.tys.len() <= id as usize {
+            self.side.tys.resize(id as usize + 1, None);
+        }
+        if self.side.tys[id as usize].is_none() {
+            self.side.tys[id as usize] = Some(ty);
+        }
+        id
+    }
+
+    fn def_args(&mut self, kind: schema::Ty, def: DefId, args: ty::GenericArgs<'tcx>) -> u32 {
+        let def = self.def(def);
+        let list = self.args(args);
+        self.b.ty(kind, def, 0, 0, list)
+    }
+
+    fn existential(&mut self, pred: ty::PolyExistentialPredicate<'tcx>) -> u32 {
+        use schema::Pred as K;
+        let bound = pred.bound_vars().len() as u32;
+        match pred.skip_binder() {
+            ty::ExistentialPredicate::Trait(trait_ref) => {
+                let def = self.def(trait_ref.def_id);
+                let list = self.args(trait_ref.args);
+                self.b.pred(K::ExTrait, def, list, 0, bound)
+            }
+            ty::ExistentialPredicate::Projection(projection) => {
+                let def = self.def(projection.def_id);
+                let list = self.args(projection.args);
+                let term = self.term(projection.term);
+                self.b.pred(K::ExProjection, def, list, term, bound)
+            }
+            ty::ExistentialPredicate::AutoTrait(def) => {
+                let def = self.def(def);
+                self.b.pred(K::ExAuto, def, 0, 0, bound)
+            }
+        }
+    }
+
+    fn clause(&mut self, clause: ty::Clause<'tcx>) -> u32 {
+        use schema::Pred as K;
+        let kind = clause.kind();
+        let bound = kind.bound_vars().len() as u32;
+        match kind.skip_binder() {
+            ty::ClauseKind::Trait(predicate) => {
+                let def = self.def(predicate.trait_ref.def_id);
+                let list = self.args(predicate.trait_ref.args);
+                let polarity = match predicate.polarity {
+                    ty::ClausePolarity::Positive => schema::POLARITY_POSITIVE,
+                    ty::ClausePolarity::Negative => schema::POLARITY_NEGATIVE,
+                };
+                self.b.pred(K::Trait, def, list, polarity, bound)
+            }
+            ty::ClauseKind::Projection(projection) => {
+                let def = self.def(projection.projection_term.expect_projection_def_id());
+                let list = self.args(projection.projection_term.args);
+                let term = self.term(projection.term);
+                self.b.pred(K::Projection, def, list, term, bound)
+            }
+            ty::ClauseKind::TypeOutlives(ty::OutlivesClause(ty, region)) => {
+                let items = [tagged(TAG_TY, self.ty(ty)), tagged(TAG_REGION, self.region(region))];
+                let list = self.b.list(&items);
+                self.b.pred(K::TypeOutlives, NONE, list, 0, bound)
+            }
+            ty::ClauseKind::RegionOutlives(ty::OutlivesClause(a, region)) => {
+                let items = [tagged(TAG_REGION, self.region(a)), tagged(TAG_REGION, self.region(region))];
+                let list = self.b.list(&items);
+                self.b.pred(K::RegionOutlives, NONE, list, 0, bound)
+            }
+            ty::ClauseKind::ConstArgHasType(konst, ty) => {
+                let items = [tagged(TAG_CONST, self.konst(konst)), tagged(TAG_TY, self.ty(ty))];
+                let list = self.b.list(&items);
+                self.b.pred(K::ConstArgHasType, NONE, list, 0, bound)
+            }
+            ty::ClauseKind::WellFormed(term) => {
+                let items = [self.term(term)];
+                let list = self.b.list(&items);
+                self.b.pred(K::WellFormed, NONE, list, 0, bound)
+            }
+            ty::ClauseKind::HostEffect(effect) => {
+                let def = self.def(effect.trait_ref.def_id);
+                let list = self.args(effect.trait_ref.args);
+                self.b.pred(K::HostEffect, def, list, 0, bound)
+            }
+            ty::ClauseKind::ConstEvaluatable(konst) => {
+                let items = [tagged(TAG_CONST, self.konst(konst))];
+                let list = self.b.list(&items);
+                self.b.pred(K::Other, NONE, list, 0, bound)
+            }
+            _ => self.b.pred(K::Other, NONE, 0, 0, bound),
+        }
+    }
+
+    fn generics(&mut self, def: DefId) -> u32 {
+        if let Some(&id) = self.generics.get(&def) {
+            return id;
+        }
+        let tcx = self.tcx;
+        let generics = tcx.generics_of(def);
+        let parent = generics.parent.map(|parent| self.generics(parent)).unwrap_or(NONE);
+        let clauses: Vec<u32> = tcx
+            .clauses_of(def)
+            .clauses
+            .iter()
+            .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
+            .collect();
+        let preds = self.b.list(&clauses);
+        let mut params = Vec::with_capacity(generics.own_params.len());
+        for param in &generics.own_params {
+            let kind = match param.kind {
+                ty::GenericParamDefKind::Lifetime => schema::PARAM_LIFETIME,
+                ty::GenericParamDefKind::Type { .. } => schema::PARAM_TYPE,
+                ty::GenericParamDefKind::Const { .. } => schema::PARAM_CONST,
+            };
+            let name = self.b.str(param.name.as_str());
+            let param_def = self.def(param.def_id);
+            params.push((name, kind, param.index, param_def));
+        }
+        let id = self.b.rows(S::GenParent);
+        self.b.push(S::GenParent, parent as u128);
+        self.b.push(S::GenFlags, generics.has_self as u128);
+        self.b.push(S::GenPreds, preds as u128);
+        self.b.open(S::GenParamStart);
+        for (name, kind, index, param_def) in params {
+            self.b.push(S::ParamName, name as u128);
+            self.b.push(S::ParamKind, kind as u128);
+            self.b.push(S::ParamIndex, index as u128);
+            self.b.push(S::ParamDef, param_def as u128);
+            self.b.push(S::ParamDefault, NONE as u128);
+        }
+        self.generics.insert(def, id);
+        id
+    }
+
+    fn adt(&mut self, def: DefId) -> u32 {
+        let tcx = self.tcx;
+        let adt = tcx.adt_def(def);
+        let repr = adt.repr();
+        let mut flags = 0u32;
+        if repr.c() {
+            flags |= schema::REPR_C;
+        }
+        if repr.transparent() {
+            flags |= schema::REPR_TRANSPARENT;
+        }
+        if repr.simd() {
+            flags |= schema::REPR_SIMD;
+        }
+        if repr.linear() {
+            flags |= schema::REPR_LINEAR;
+        }
+        if let Some(pack) = repr.pack {
+            flags |= schema::REPR_PACKED | ((pack.bytes().trailing_zeros()) << schema::REPR_PACK_SHIFT);
+        }
+        if let Some(align) = repr.align {
+            flags |= schema::REPR_ALIGN | ((align.bytes().trailing_zeros()) << schema::REPR_ALIGN_SHIFT);
+        }
+        if let Some(int) = repr.int {
+            let (code, signed) = match int {
+                rustc_abi::IntegerType::Pointer(signed) => (7, signed),
+                rustc_abi::IntegerType::Fixed(int, signed) => (int_code(int), signed),
+            };
+            flags |= schema::REPR_INT | (((code << 1) | signed as u32) << schema::REPR_INT_SHIFT);
+        }
+        if adt.is_variant_list_non_exhaustive() {
+            flags |= schema::REPR_NON_EXHAUSTIVE;
+        }
+        let kind = if adt.is_enum() {
+            schema::ADT_ENUM
+        } else if adt.is_union() {
+            schema::ADT_UNION
+        } else {
+            schema::ADT_STRUCT
+        };
+        let mut variants = Vec::new();
+        let discriminants: Vec<u128> = if adt.is_enum() {
+            adt.discriminants(tcx).map(|(_, discr)| discr.val).collect()
+        } else {
+            vec![0]
+        };
+        for (at, variant) in adt.variants().iter().enumerate() {
+            let variant_def = self.def(variant.def_id);
+            let name = self.b.str(variant.name.as_str());
+            let ctor = match variant.ctor_kind() {
+                None => schema::CTOR_NONE,
+                Some(CtorKind::Fn) => schema::CTOR_FN,
+                Some(CtorKind::Const) => schema::CTOR_CONST,
+            };
+            let mut fields = Vec::new();
+            for field in &variant.fields {
+                let field_def = self.def(field.did);
+                let field_name = self.b.str(field.name.as_str());
+                let ty = self.ty(tcx.type_of(field.did).instantiate_identity().skip_normalization());
+                let public = field.vis.is_public() as u8;
+                fields.push((field_def, field_name, ty, public));
+            }
+            variants.push((variant_def, name, discriminants[at], ctor, fields));
+        }
+        let id = self.b.rows(S::AdtDef);
+        let adt_def = self.def(def);
+        self.b.push(S::AdtDef, adt_def as u128);
+        self.b.push(S::AdtKind, kind as u128);
+        self.b.push(S::AdtRepr, flags as u128);
+        self.b.open(S::AdtVariantStart);
+        for (variant_def, name, discr, ctor, fields) in variants {
+            self.b.push(S::VarDef, variant_def as u128);
+            self.b.push(S::VarName, name as u128);
+            self.b.push(S::VarDiscr, discr);
+            self.b.push(S::VarCtor, ctor as u128);
+            self.b.open(S::VarFieldStart);
+            for (field_def, field_name, ty, public) in fields {
+                self.b.push(S::FieldDef, field_def as u128);
+                self.b.push(S::FieldName, field_name as u128);
+                self.b.push(S::FieldTy, ty as u128);
+                self.b.push(S::FieldVis, public as u128);
+            }
+        }
+        id
+    }
+
+    fn assoc_rows(&mut self, def: DefId) -> Vec<(u32, u8, u32, u32, u32, u8)> {
+        let tcx = self.tcx;
+        let container = self.def(def);
+        let mut rows = Vec::new();
+        for item in tcx.associated_items(def).in_definition_order() {
+            let item_def = self.def(item.def_id);
+            let (kind, mut flags) = match item.kind {
+                ty::AssocKind::Fn { has_self, .. } => (schema::ASSOC_FN, if has_self { schema::ASSOC_HAS_SELF } else { 0 }),
+                ty::AssocKind::Type { data } => (
+                    schema::ASSOC_TYPE,
+                    if matches!(data, ty::AssocTypeData::Rpitit(_)) {
+                        schema::ASSOC_RPITIT
+                    } else {
+                        0
+                    },
+                ),
+                ty::AssocKind::Const { .. } => (schema::ASSOC_CONST, 0),
+            };
+            let defaultness = item.defaultness(tcx);
+            if defaultness.has_value() {
+                flags |= schema::ASSOC_HAS_VALUE;
+            }
+            if defaultness.is_final() {
+                flags |= schema::ASSOC_FINAL;
+            }
+            let name = self
+                .b
+                .str(item.opt_name().map(|name| name.to_string()).unwrap_or_default().as_str());
+            let trait_item = match item.trait_item_def_id() {
+                Some(trait_item) => self.def(trait_item),
+                None => NONE,
+            };
+            rows.push((item_def, kind, name, container, trait_item, flags));
+        }
+        rows
+    }
+
+    fn push_assoc(&mut self, rows: Vec<(u32, u8, u32, u32, u32, u8)>) -> u32 {
+        let first = self.b.rows(S::AssocDef);
+        let ids: Vec<u32> = (first..first + rows.len() as u32).collect();
+        for (item_def, kind, name, container, trait_item, flags) in rows {
+            self.b.push(S::AssocDef, item_def as u128);
+            self.b.push(S::AssocKind, kind as u128);
+            self.b.push(S::AssocName, name as u128);
+            self.b.push(S::AssocContainer, container as u128);
+            self.b.push(S::AssocTraitItem, trait_item as u128);
+            self.b.push(S::AssocFlags, flags as u128);
+        }
+        self.b.list(&ids)
+    }
+
+    fn trait_row(&mut self, def: DefId) -> u32 {
+        let tcx = self.tcx;
+        let trait_def = tcx.trait_def(def);
+        let mut flags = 0;
+        if tcx.trait_is_auto(def) {
+            flags |= schema::TRAIT_AUTO;
+        }
+        if trait_def.is_marker {
+            flags |= schema::TRAIT_MARKER;
+        }
+        if trait_def.safety.is_unsafe() {
+            flags |= schema::TRAIT_UNSAFE;
+        }
+        if tcx.is_dyn_compatible(def) {
+            flags |= schema::TRAIT_DYN_COMPATIBLE;
+        }
+        if trait_def.is_fundamental {
+            flags |= schema::TRAIT_FUNDAMENTAL;
+        }
+        let rows = self.assoc_rows(def);
+        let id = self.b.rows(S::TraitDef);
+        let trait_id = self.def(def);
+        self.b.push(S::TraitDef, trait_id as u128);
+        self.b.push(S::TraitFlags, flags as u128);
+        let assoc = self.push_assoc(rows);
+        self.b.push(S::TraitAssoc, assoc as u128);
+        id
+    }
+
+    fn impl_row(&mut self, def: DefId) -> u32 {
+        let tcx = self.tcx;
+        let self_ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
+        let mut flags = 0;
+        let (trait_def, trait_list) = match tcx.impl_opt_trait_ref(def) {
+            Some(trait_ref) => {
+                let trait_ref = trait_ref.instantiate_identity().skip_normalization();
+                match tcx.impl_polarity(def) {
+                    ty::ImplPolarity::Negative => flags |= schema::IMPL_NEGATIVE,
+                    ty::ImplPolarity::Positive => {}
+                }
+                (self.def(trait_ref.def_id), self.args(trait_ref.args))
+            }
+            None => (NONE, 0),
+        };
+        let simple = self.simple(tcx.type_of(def).instantiate_identity().skip_normalization());
+        let rows = self.assoc_rows(def);
+        let id = self.b.rows(S::ImplDef);
+        let impl_id = self.def(def);
+        self.b.push(S::ImplDef, impl_id as u128);
+        self.b.push(S::ImplTrait, trait_def as u128);
+        self.b.push(S::ImplList, trait_list as u128);
+        self.b.push(S::ImplSelf, self_ty as u128);
+        self.b.push(S::ImplFlags, flags as u128);
+        self.b.push(S::ImplSimple, simple);
+        let assoc = self.push_assoc(rows);
+        self.b.push(S::ImplAssoc, assoc as u128);
+        id
+    }
+
+    fn simple(&mut self, ty: Ty<'tcx>) -> u128 {
+        match *ty.kind() {
+            ty::Adt(adt, _) => {
+                let def = self.def(adt.did());
+                self.b.def_hash(def)
+            }
+            ty::Foreign(def) => {
+                let def = self.def(def);
+                self.b.def_hash(def)
+            }
+            ty::Ref(_, pointee, mutability) => self.simple(pointee) ^ (0x5245_4600 | mutability.is_mut() as u128),
+            _ => {
+                let kind = std::mem::discriminant(ty.kind());
+                let _ = kind;
+                0
+            }
+        }
+    }
+
+    fn scalar(&mut self, scalar: Scalar) -> u32 {
+        let (value, union, start, end) = match scalar {
+            Scalar::Initialized { value, valid_range } => (value, 0, valid_range.start, valid_range.end),
+            Scalar::Union { value } => (value, schema::SCALAR_UNION, 0, 0),
+        };
+        self.b.scalar(prim_code(value), union, start, end)
+    }
+
+    fn layout(&mut self, ty: Ty<'tcx>) -> u32 {
+        if let Some(&id) = self.layouts.get(&ty) {
+            return id;
+        }
+        let tcx = self.tcx;
+        let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
+        let Ok(layout) = cx.layout_of(ty) else {
+            self.layouts.insert(ty, NONE);
+            return NONE;
+        };
+        self.layouts.insert(ty, NONE);
+        for at in 0..layout.fields.count() {
+            let field = layout.field(&cx, at);
+            self.layout(field.ty);
+        }
+        if let Variants::Multiple { variants, .. } = &layout.variants {
+            for index in variants.indices() {
+                let variant = layout.for_variant(&cx, index);
+                for at in 0..variant.fields.count() {
+                    let field = variant.field(&cx, at);
+                    self.layout(field.ty);
+                }
+            }
+        }
+        let ty_id = self.ty(ty);
+        let id = self.layout_data(ty_id, layout.layout.0.0);
+        self.layouts.insert(ty, id);
+        id
+    }
+
+    fn repr(&mut self, repr: BackendRepr, uninhabited: bool) -> (u8, u32, u32) {
+        let (kind, a, b) = match repr {
+            BackendRepr::Scalar(scalar) => (schema::REPR_SCALAR, self.scalar(scalar), NONE),
+            BackendRepr::ScalarPair { a, b, .. } => (schema::REPR_SCALAR_PAIR, self.scalar(a), self.scalar(b)),
+            BackendRepr::SimdVector { element, count } => (schema::REPR_SIMD_VECTOR, self.scalar(element), count.as_u32()),
+            BackendRepr::SimdScalableVector { element, count, .. } => (schema::REPR_SCALABLE_VECTOR, self.scalar(element), count.as_u32()),
+            BackendRepr::Memory { sized: true } => (schema::REPR_MEMORY_SIZED, NONE, NONE),
+            BackendRepr::Memory { sized: false } => (schema::REPR_MEMORY, NONE, NONE),
+        };
+        (kind | if uninhabited { 0x80 } else { 0 }, a, b)
+    }
+
+    fn layout_data(&mut self, ty: u32, data: &rustc_abi::LayoutData<FieldIdx, rustc_abi::VariantIdx>) -> u32 {
+        let mut variant_rows = Vec::new();
+        let (variants_kind, variant_index, tag, tag_field, niche) = match &data.variants {
+            Variants::Empty => (schema::VARIANTS_EMPTY, NONE, NONE, NONE, None),
+            Variants::Single { index } => (schema::VARIANTS_SINGLE, index.as_u32(), NONE, NONE, None),
+            Variants::Multiple {
+                tag,
+                tag_encoding,
+                tag_field,
+                variants,
+            } => {
+                for variant in variants.iter() {
+                    let (repr, a, b) = self.repr(variant.backend_repr, false);
+                    variant_rows.push((
+                        variant.size.bytes(),
+                        repr,
+                        a,
+                        b,
+                        variant.field_offsets.iter().map(|o| o.bytes()).collect::<Vec<u64>>(),
+                    ));
+                }
+                let tag = self.scalar(*tag);
+                match tag_encoding {
+                    TagEncoding::Direct => (schema::VARIANTS_DIRECT, NONE, tag, tag_field.as_u32(), None),
+                    TagEncoding::Niche {
+                        untagged_variant,
+                        niche_variants,
+                        niche_start,
+                    } => (
+                        schema::VARIANTS_NICHE,
+                        NONE,
+                        tag,
+                        tag_field.as_u32(),
+                        Some((
+                            untagged_variant.as_u32(),
+                            niche_variants.start.as_u32(),
+                            niche_variants.last.as_u32(),
+                            *niche_start,
+                        )),
+                    ),
+                }
+            }
+        };
+        let mut variant_ids = Vec::new();
+        for (size, repr, a, b, offsets) in variant_rows {
+            let id = self.b.rows(S::LayTy);
+            self.b.push(S::LayTy, NONE as u128);
+            self.b.push(S::LaySize, size as u128);
+            self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
+            self.b.push(S::LayRepr, repr as u128);
+            self.b.push(S::LayScA, a as u128);
+            self.b.push(S::LayScB, b as u128);
+            self.b.push(S::LayFields, schema::FIELDS_ARBITRARY as u128);
+            self.b.open(S::LayFieldStart);
+            for offset in offsets {
+                self.b.push(S::FieldOffset, offset as u128);
+                self.b.push(S::FieldMemIndex, NONE as u128);
+            }
+            self.b.push(S::LayVariants, schema::VARIANTS_SINGLE as u128);
+            self.b.push(S::LayVariantIndex, variant_ids.len() as u128);
+            self.layout_tail(NONE, NONE, None, None);
+            self.b.open(S::LayVariantStart);
+            variant_ids.push(id);
+        }
+        let (repr, a, b) = self.repr(data.backend_repr, data.uninhabited);
+        let largest = data.largest_niche.map(|niche| {
+            let scalar = self
+                .b
+                .scalar(prim_code(niche.value), 0, niche.valid_range.start, niche.valid_range.end);
+            (niche.offset.bytes(), scalar)
+        });
+        let id = self.b.rows(S::LayTy);
+        self.b.push(S::LayTy, ty as u128);
+        self.b.push(S::LaySize, data.size.bytes() as u128);
+        self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
+        self.b.push(S::LayRepr, repr as u128);
+        self.b.push(S::LayScA, a as u128);
+        self.b.push(S::LayScB, b as u128);
+        match &data.fields {
+            FieldsShape::Primitive => {
+                self.b.push(S::LayFields, schema::FIELDS_PRIMITIVE as u128);
+                self.b.open(S::LayFieldStart);
+            }
+            FieldsShape::Union(count) => {
+                self.b.push(S::LayFields, schema::FIELDS_UNION as u128);
+                self.b.open(S::LayFieldStart);
+                self.b.push(S::FieldOffset, count.get() as u128);
+                self.b.push(S::FieldMemIndex, NONE as u128);
+            }
+            FieldsShape::Array { stride, count } => {
+                self.b.push(S::LayFields, schema::FIELDS_ARRAY as u128);
+                self.b.open(S::LayFieldStart);
+                self.b.push(S::FieldOffset, stride.bytes() as u128);
+                self.b.push(S::FieldMemIndex, NONE as u128);
+                self.b.push(S::FieldOffset, *count as u128);
+                self.b.push(S::FieldMemIndex, NONE as u128);
+            }
+            FieldsShape::Arbitrary { offsets, in_memory_order } => {
+                self.b.push(S::LayFields, schema::FIELDS_ARBITRARY as u128);
+                self.b.open(S::LayFieldStart);
+                for (at, offset) in offsets.iter().enumerate() {
+                    let planted = at == 1 && nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportFieldOffset);
+                    self.b.push(S::FieldOffset, (offset.bytes() + planted as u64) as u128);
+                    self.b.push(S::FieldMemIndex, in_memory_order[at as u32].as_u32() as u128);
+                }
+            }
+        }
+        self.b.push(S::LayVariants, variants_kind as u128);
+        self.b.push(S::LayVariantIndex, variant_index as u128);
+        self.layout_tail(tag, tag_field, niche, largest);
+        self.b.open(S::LayVariantStart);
+        for variant in variant_ids {
+            self.b.push(S::VariantLayout, variant as u128);
+        }
+        id
+    }
+
+    fn layout_tail(&mut self, tag: u32, tag_field: u32, niche: Option<(u32, u32, u32, u128)>, largest: Option<(u64, u32)>) {
+        self.b.push(S::LayTag, tag as u128);
+        self.b.push(S::LayTagField, tag_field as u128);
+        let (untagged, lo, hi, start) = niche.unwrap_or((NONE, NONE, NONE, 0));
+        self.b.push(S::LayUntagged, untagged as u128);
+        self.b.push(S::LayNicheLo, lo as u128);
+        self.b.push(S::LayNicheHi, hi as u128);
+        self.b.push(S::LayNicheStart, start);
+        let (offset, scalar) = largest.unwrap_or((u64::MAX, NONE));
+        self.b.push(S::LayNicheOffset, offset as u128);
+        self.b.push(S::LayNicheScalar, scalar as u128);
+    }
+
+    fn monos(&mut self) {
+        let tcx = self.tcx;
+        let typing_env = TypingEnv::fully_monomorphized();
+        let mcx = ModuleCx::new(tcx);
+        let mut items: Vec<(String, MonoItem<'tcx>)> = Vec::new();
+        let mut seen = HashSet::new();
+        for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
+            for (&item, _) in cgu.items() {
+                if !seen.insert(item) {
+                    continue;
+                }
+                let symbol = match item {
+                    MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
+                    MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
+                    MonoItem::GlobalAsm(_) => continue,
+                };
+                items.push((symbol, item));
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (symbol, item) in items {
+            let symbol = self.b.str(&symbol);
+            match item {
+                MonoItem::Fn(instance) => {
+                    let mir = tcx.instance_mir(instance.def);
+                    for local in mir.local_decls.iter() {
+                        let ty =
+                            instance.instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, ty::EarlyBinder::bind(tcx, local.ty));
+                        self.layout(ty);
+                    }
+                    let def = self.def(instance.def_id());
+                    let list = self.args(instance.args);
+                    let kind = match instance.def {
+                        ty::InstanceKind::Item(_) => schema::MONO_ITEM,
+                        _ => schema::MONO_SHIM,
+                    };
+                    let fn_abi = mcx.fn_abi(instance);
+                    let sig_text = match abi::signature(tcx, fn_abi) {
+                        Ok(sig) => sig_text(&sig),
+                        Err(_) => String::new(),
+                    };
+                    let sig = self.b.str(&sig_text);
+                    let mut args = Vec::with_capacity(fn_abi.args.len() + 1);
+                    for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
+                        let layout = self.layout(arg.layout.ty);
+                        let (mode, cast) = match &arg.mode {
+                            PassMode::Ignore => (schema::PASS_IGNORE, None),
+                            PassMode::Direct(_) => (schema::PASS_DIRECT, None),
+                            PassMode::Pair(..) => (schema::PASS_PAIR, None),
+                            PassMode::Cast { cast, .. } => (schema::PASS_CAST, abi::cast_parts(cast).ok()),
+                            PassMode::Indirect {
+                                mode: rustc_target::callconv::IndirectMode::Pointer,
+                                ..
+                            } => (schema::PASS_INDIRECT, None),
+                            PassMode::Indirect { .. } => (schema::PASS_INDIRECT_ON_STACK, None),
+                            PassMode::IndirectUnsized { .. } => (schema::PASS_INDIRECT_UNSIZED, None),
+                        };
+                        args.push((mode, layout, cast));
+                    }
+                    let abi_id = self.b.rows(S::AbiConv);
+                    self.b.push(S::AbiConv, 0);
+                    let mut abi_flags = 0;
+                    if fn_abi.c_variadic {
+                        abi_flags |= schema::ABI_VARIADIC;
+                    }
+                    if fn_abi.can_unwind {
+                        abi_flags |= schema::ABI_CAN_UNWIND;
+                    }
+                    self.b.push(S::AbiFlags, abi_flags as u128);
+                    self.b.open(S::AbiArgStart);
+                    for (mode, layout, cast) in args {
+                        self.b.push(S::ArgMode, mode as u128);
+                        self.b.push(S::ArgLayout, layout as u128);
+                        self.b.push(S::ArgAttrs, 0);
+                        self.b.open(S::ArgCastStart);
+                        for (offset, ty) in cast.unwrap_or_default() {
+                            self.b.push(S::CastOffset, offset as u128);
+                            self.b.push(S::CastType, ir_type_code(ty) as u128);
+                        }
+                    }
+                    self.side.instances.push(Some(instance));
+                    self.b.push(S::MonoDef, def as u128);
+                    self.b.push(S::MonoList, list as u128);
+                    self.b.push(S::MonoKind, kind as u128);
+                    self.b.push(S::MonoSymbol, symbol as u128);
+                    self.b.push(S::MonoAbi, abi_id as u128);
+                    self.b.push(S::MonoSig, sig as u128);
+                }
+                MonoItem::Static(def) => {
+                    self.side.instances.push(Some(Instance::mono(tcx, def)));
+                    let def = self.def(def);
+                    self.b.push(S::MonoDef, def as u128);
+                    self.b.push(S::MonoList, 0);
+                    self.b.push(S::MonoKind, schema::MONO_STATIC as u128);
+                    self.b.push(S::MonoSymbol, symbol as u128);
+                    self.b.push(S::MonoAbi, NONE as u128);
+                    self.b.push(S::MonoSig, 0);
+                }
+                MonoItem::GlobalAsm(_) => {}
+            }
+        }
+    }
+}
+
+fn bound_index(index: ty::BoundVarIndexKind) -> u32 {
+    match index {
+        ty::BoundVarIndexKind::Bound(debruijn) => debruijn.as_u32(),
+        ty::BoundVarIndexKind::Canonical => u32::MAX - 1,
+    }
+}
+
+fn prim_code(value: Primitive) -> u8 {
+    match value {
+        Primitive::Int(int, signed) => schema::PRIM_INT | int_code(int) as u8 | if signed { schema::PRIM_SIGNED } else { 0 },
+        Primitive::Float(float) => {
+            schema::PRIM_FLOAT
+                | match float {
+                    Float::F16 => 0,
+                    Float::F32 => 1,
+                    Float::F64 => 2,
+                    Float::F128 => 3,
+                    Float::F16B => 4,
+                    Float::X87F80 => 5,
+                    Float::PpcF128 => 6,
+                }
+        }
+        Primitive::Pointer(space) => schema::PRIM_POINTER | (space.0 as u8 & 0x3f),
+    }
+}
+
+fn ir_type_code(ty: nanorust_ir::Type) -> u8 {
+    nanorust_ir::Type::ALL
+        .iter()
+        .position(|candidate| *candidate == ty)
+        .map(|at| at as u8)
+        .unwrap_or(u8::MAX)
+}
+
+fn sig_text(sig: &nanorust_ir::Signature) -> String {
+    use nanorust_ir::ParamKind;
+    let param = |param: &nanorust_ir::AbiParam| match param.kind {
+        ParamKind::Plain => param.ty.name().to_string(),
+        ParamKind::Zext => format!("{} zext", param.ty),
+        ParamKind::Sext => format!("{} sext", param.ty),
+        ParamKind::Sret => format!("{} sret", param.ty),
+        ParamKind::NoAlias { bytes: 0 } => format!("{} noalias", param.ty),
+        ParamKind::NoAlias { bytes } => format!("{} noalias({bytes})", param.ty),
+        ParamKind::Vector => format!("{} vector", param.ty),
+        ParamKind::ByVal { size, align } => format!("{} byval({size}, {align})", param.ty),
+    };
+    let mut params: Vec<String> = sig.params.iter().map(param).collect();
+    if let Some(fixed) = sig.variadic {
+        params.insert((fixed as usize).min(params.len()), "...".to_string());
+    }
+    let returns: Vec<String> = sig.returns.iter().map(param).collect();
+    format!("{} ({}) -> ({})", sig.call_conv, params.join(", "), returns.join(", "))
+}

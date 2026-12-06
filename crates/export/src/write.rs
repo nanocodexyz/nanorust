@@ -1,0 +1,360 @@
+use crate::schema::{self, NONE, Op, TAG_CONST, TAG_REGION, TAG_TY};
+use crate::section::{S, SECTION_COUNT, WIDTH_BYTES};
+use crate::{HEADER_BYTES, MAGIC, SECTION_ALIGN_BYTES, SECTION_ENTRY_BYTES, VERSION};
+use nanorust_syntax::hash::Hasher;
+use std::collections::HashMap;
+
+const CSR: [(S, S); 7] = [
+    (S::ListStart, S::ListItem),
+    (S::GenParamStart, S::ParamName),
+    (S::AdtVariantStart, S::VarDef),
+    (S::VarFieldStart, S::FieldDef),
+    (S::LayFieldStart, S::FieldOffset),
+    (S::LayVariantStart, S::VariantLayout),
+    (S::AbiArgStart, S::ArgMode),
+];
+
+const CAST_CSR: (S, S) = (S::ArgCastStart, S::CastOffset);
+
+pub struct Builder {
+    cols: Vec<Vec<u8>>,
+    strings: HashMap<Box<str>, u32>,
+    lists: HashMap<Box<[u32]>, u32>,
+    defs: HashMap<u128, u32>,
+    def_hashes: Vec<u128>,
+    tys: HashMap<(u8, u32, u32, u32, u32), u32>,
+    ty_hashes: Vec<u128>,
+    regions: HashMap<(u8, u32, u32), u32>,
+    region_hashes: Vec<u128>,
+    consts: HashMap<(u8, u32, u32, u32, u128), u32>,
+    const_hashes: Vec<u128>,
+    preds: HashMap<(u8, u32, u32, u32, u32), u32>,
+    pred_hashes: Vec<u128>,
+    scalars: HashMap<(u8, u8, u128, u128), u32>,
+    string_bytes: Vec<String>,
+}
+
+impl Default for Builder {
+    fn default() -> Builder {
+        Builder::new()
+    }
+}
+
+impl Builder {
+    pub fn new() -> Builder {
+        let mut builder = Builder {
+            cols: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
+            strings: HashMap::new(),
+            lists: HashMap::new(),
+            defs: HashMap::new(),
+            def_hashes: Vec::new(),
+            tys: HashMap::new(),
+            ty_hashes: Vec::new(),
+            regions: HashMap::new(),
+            region_hashes: Vec::new(),
+            consts: HashMap::new(),
+            const_hashes: Vec::new(),
+            preds: HashMap::new(),
+            pred_hashes: Vec::new(),
+            scalars: HashMap::new(),
+            string_bytes: Vec::new(),
+        };
+        builder.str("");
+        builder.list(&[]);
+        builder
+    }
+
+    pub fn rows(&self, section: S) -> u32 {
+        let width = WIDTH_BYTES[section as usize] as usize;
+        (self.cols[section as usize].len() / width) as u32
+    }
+
+    pub fn push(&mut self, section: S, value: u128) {
+        let width = WIDTH_BYTES[section as usize] as usize;
+        assert!(
+            width == 16 || value >> (width * 8) == 0,
+            "{section:?} value {value} past width {width}"
+        );
+        self.cols[section as usize].extend_from_slice(&value.to_le_bytes()[..width]);
+    }
+
+    pub fn set(&mut self, section: S, row: u32, value: u128) {
+        let width = WIDTH_BYTES[section as usize] as usize;
+        assert!(width == 16 || value >> (width * 8) == 0);
+        let at = row as usize * width;
+        self.cols[section as usize][at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    }
+
+    pub fn get(&self, section: S, row: u32) -> u128 {
+        let width = WIDTH_BYTES[section as usize] as usize;
+        let at = row as usize * width;
+        let mut bytes = [0u8; 16];
+        bytes[..width].copy_from_slice(&self.cols[section as usize][at..at + width]);
+        u128::from_le_bytes(bytes)
+    }
+
+    pub fn open(&mut self, start: S) {
+        let target = CSR
+            .iter()
+            .chain(std::iter::once(&CAST_CSR))
+            .find(|(candidate, _)| *candidate == start)
+            .map(|(_, target)| *target)
+            .expect("a CSR start section");
+        let rows = self.rows(target);
+        self.push(start, rows as u128);
+    }
+
+    pub fn str(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.strings.get(text) {
+            return id;
+        }
+        let id = self.rows(S::StrEnd);
+        self.cols[S::StrBytes as usize].extend_from_slice(text.as_bytes());
+        let end = self.cols[S::StrBytes as usize].len();
+        assert!(end <= u32::MAX as usize);
+        self.push(S::StrEnd, end as u128);
+        self.strings.insert(text.into(), id);
+        self.string_bytes.push(text.to_owned());
+        id
+    }
+
+    pub fn string(&self, id: u32) -> &str {
+        &self.string_bytes[id as usize]
+    }
+
+    pub fn list(&mut self, items: &[u32]) -> u32 {
+        if let Some(&id) = self.lists.get(items) {
+            return id;
+        }
+        let id = self.rows(S::ListStart);
+        self.open(S::ListStart);
+        for &item in items {
+            self.push(S::ListItem, item as u128);
+        }
+        self.lists.insert(items.into(), id);
+        id
+    }
+
+    pub fn list_items(&self, list: u32) -> Vec<u32> {
+        let start = self.get(S::ListStart, list) as u32;
+        let end = if list + 1 < self.rows(S::ListStart) {
+            self.get(S::ListStart, list + 1) as u32
+        } else {
+            self.rows(S::ListItem)
+        };
+        (start..end).map(|at| self.get(S::ListItem, at) as u32).collect()
+    }
+
+    pub fn def_of(&self, hash: u128) -> Option<u32> {
+        self.defs.get(&hash).copied()
+    }
+
+    pub fn def(&mut self, hash: u128, path: &str, name: &str, kind: schema::DefKind, krate: &str, flags: u8) -> u32 {
+        if let Some(&id) = self.defs.get(&hash) {
+            return id;
+        }
+        let id = self.rows(S::DefHash);
+        let path = self.str(path);
+        let name = self.str(name);
+        let krate = self.str(krate);
+        self.push(S::DefHash, hash);
+        self.push(S::DefPath, path as u128);
+        self.push(S::DefName, name as u128);
+        self.push(S::DefKind, kind as u128);
+        self.push(S::DefParent, NONE as u128);
+        self.push(S::DefKrate, krate as u128);
+        self.push(S::DefFlags, flags as u128);
+        self.push(S::DefGenerics, NONE as u128);
+        self.push(S::DefType, NONE as u128);
+        self.push(S::DefExtra, NONE as u128);
+        self.defs.insert(hash, id);
+        self.def_hashes.push(hash);
+        id
+    }
+
+    pub fn def_hash(&self, def: u32) -> u128 {
+        self.def_hashes[def as usize]
+    }
+
+    fn op_hash(&self, hasher: &mut Hasher, op: Op, value: u32) {
+        if value == NONE && op != Op::Int {
+            hasher.word(u64::MAX);
+            return;
+        }
+        match op {
+            Op::Int => hasher.word(value as u64),
+            Op::Def => word128(hasher, self.def_hashes[value as usize]),
+            Op::Ty => word128(hasher, self.ty_hashes[value as usize]),
+            Op::Region => word128(hasher, self.region_hashes[value as usize]),
+            Op::Const => word128(hasher, self.const_hashes[value as usize]),
+            Op::Str => hasher.bytes(self.string_bytes[value as usize].as_bytes()),
+            Op::Arg => word128(hasher, self.arg_hash(value)),
+        }
+    }
+
+    pub fn arg_hash(&self, arg: u32) -> u128 {
+        let (tag, id) = schema::untag(arg);
+        match tag {
+            TAG_TY => self.ty_hashes[id as usize],
+            TAG_REGION => self.region_hashes[id as usize],
+            TAG_CONST => self.const_hashes[id as usize],
+            _ => self.pred_hashes[id as usize],
+        }
+    }
+
+    fn list_hash(&self, hasher: &mut Hasher, list: u32) {
+        let items = self.list_items(list);
+        hasher.word(items.len() as u64);
+        for item in items {
+            word128(hasher, self.arg_hash(item));
+        }
+    }
+
+    pub fn ty_hash(&self, ty: u32) -> u128 {
+        self.ty_hashes[ty as usize]
+    }
+
+    pub fn ty(&mut self, kind: schema::Ty, a: u32, b: u32, c: u32, list: u32) -> u32 {
+        let key = (kind as u8, a, b, c, list);
+        if let Some(&id) = self.tys.get(&key) {
+            return id;
+        }
+        let mut hasher = Hasher::new();
+        hasher.word(0x7479_7065 ^ ((kind as u64) << 32));
+        let ops = kind.ops();
+        self.op_hash(&mut hasher, ops[0], a);
+        self.op_hash(&mut hasher, ops[1], b);
+        self.op_hash(&mut hasher, ops[2], c);
+        self.list_hash(&mut hasher, list);
+        let id = self.rows(S::TyKind);
+        assert!(id <= schema::ID_MAX);
+        self.push(S::TyKind, kind as u128);
+        self.push(S::TyA, a as u128);
+        self.push(S::TyB, b as u128);
+        self.push(S::TyC, c as u128);
+        self.push(S::TyList, list as u128);
+        let hash = hasher.finish();
+        self.push(S::TyHash, hash);
+        self.ty_hashes.push(hash);
+        self.tys.insert(key, id);
+        id
+    }
+
+    pub fn region(&mut self, kind: schema::Region, a: u32, b: u32) -> u32 {
+        let key = (kind as u8, a, b);
+        if let Some(&id) = self.regions.get(&key) {
+            return id;
+        }
+        let mut hasher = Hasher::new();
+        hasher.word(0x7265_6769 ^ ((kind as u64) << 32));
+        let ops = kind.ops();
+        self.op_hash(&mut hasher, ops[0], a);
+        self.op_hash(&mut hasher, ops[1], b);
+        let id = self.rows(S::RegKind);
+        self.push(S::RegKind, kind as u128);
+        self.push(S::RegA, a as u128);
+        self.push(S::RegB, b as u128);
+        let hash = hasher.finish();
+        self.push(S::RegHash, hash);
+        self.region_hashes.push(hash);
+        self.regions.insert(key, id);
+        id
+    }
+
+    pub fn konst(&mut self, kind: schema::Const, a: u32, b: u32, list: u32, value: u128) -> u32 {
+        let key = (kind as u8, a, b, list, value);
+        if let Some(&id) = self.consts.get(&key) {
+            return id;
+        }
+        let mut hasher = Hasher::new();
+        hasher.word(0x636f_6e73 ^ ((kind as u64) << 32));
+        let ops = kind.ops();
+        self.op_hash(&mut hasher, ops[0], a);
+        self.op_hash(&mut hasher, ops[1], b);
+        self.list_hash(&mut hasher, list);
+        word128(&mut hasher, value);
+        let id = self.rows(S::ConstKind);
+        self.push(S::ConstKind, kind as u128);
+        self.push(S::ConstA, a as u128);
+        self.push(S::ConstB, b as u128);
+        self.push(S::ConstList, list as u128);
+        self.push(S::ConstValue, value);
+        let hash = hasher.finish();
+        self.push(S::ConstHash, hash);
+        self.const_hashes.push(hash);
+        self.consts.insert(key, id);
+        id
+    }
+
+    pub fn pred(&mut self, kind: schema::Pred, def: u32, list: u32, term: u32, bound: u32) -> u32 {
+        let key = (kind as u8, def, list, term, bound);
+        if let Some(&id) = self.preds.get(&key) {
+            return id;
+        }
+        let mut hasher = Hasher::new();
+        hasher.word(0x7072_6564 ^ ((kind as u64) << 32));
+        self.op_hash(&mut hasher, Op::Def, def);
+        self.list_hash(&mut hasher, list);
+        self.op_hash(&mut hasher, kind.term_op(), term);
+        hasher.word(bound as u64);
+        let id = self.rows(S::PredKind);
+        self.push(S::PredKind, kind as u128);
+        self.push(S::PredDef, def as u128);
+        self.push(S::PredList, list as u128);
+        self.push(S::PredTerm, term as u128);
+        self.push(S::PredBound, bound as u128);
+        let hash = hasher.finish();
+        self.push(S::PredHash, hash);
+        self.pred_hashes.push(hash);
+        self.preds.insert(key, id);
+        id
+    }
+
+    pub fn scalar(&mut self, prim: u8, flags: u8, start: u128, end: u128) -> u32 {
+        let key = (prim, flags, start, end);
+        if let Some(&id) = self.scalars.get(&key) {
+            return id;
+        }
+        let id = self.rows(S::ScPrim);
+        self.push(S::ScPrim, prim as u128);
+        self.push(S::ScFlags, flags as u128);
+        self.push(S::ScStart, start);
+        self.push(S::ScEnd, end);
+        self.scalars.insert(key, id);
+        id
+    }
+
+    pub fn finish(mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
+        let krate = self.str(krate);
+        for (start, target) in CSR.iter().chain(std::iter::once(&CAST_CSR)) {
+            let rows = self.rows(*target);
+            self.push(*start, rows as u128);
+        }
+        out.clear();
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());
+        out.extend_from_slice(&krate.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&stable_crate_id.to_le_bytes());
+        assert!(out.len() == HEADER_BYTES);
+        let table = out.len();
+        out.resize(table + SECTION_ENTRY_BYTES * SECTION_COUNT, 0);
+        for section in 0..SECTION_COUNT {
+            while !out.len().is_multiple_of(SECTION_ALIGN_BYTES) {
+                out.push(0);
+            }
+            let offset = out.len() as u64;
+            let rows = (self.cols[section].len() / WIDTH_BYTES[section] as usize) as u64;
+            let entry = table + section * SECTION_ENTRY_BYTES;
+            out[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
+            out[entry + 8..entry + 16].copy_from_slice(&rows.to_le_bytes());
+            out.extend_from_slice(&self.cols[section]);
+        }
+    }
+}
+
+fn word128(hasher: &mut Hasher, value: u128) {
+    hasher.word(value as u64);
+    hasher.word((value >> 64) as u64);
+}
