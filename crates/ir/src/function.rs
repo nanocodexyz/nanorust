@@ -181,6 +181,7 @@ impl Body {
         }
     }
 
+    #[inline]
     pub fn resolve(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
         while let ValueDef::Alias(target) = self.values[value.index()].def {

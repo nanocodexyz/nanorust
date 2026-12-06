@@ -73,6 +73,9 @@ impl Mirrors {
     }
 
     fn after_inst(&mut self, inst: &MInst) {
+        if self.held.is_empty() {
+            return;
+        }
         let mut copy = *inst;
         copy.visit(&mut |reg, kind| {
             if kind != OperandKind::Use

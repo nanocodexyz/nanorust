@@ -195,20 +195,33 @@ impl<I: MachInst> MachFunction<I> {
                 inst.branch_targets(targets);
                 table |= inst.has_table_targets();
             }
-            targets.sort_unstable();
-            targets.dedup();
-            successors.clear();
-            successors.extend(edges.iter().map(|edge| edge.block));
-            successors.sort_unstable();
-            successors.dedup();
-            if table {
-                assert!(!successors.is_empty(), "block {index} with a jump table has edges");
+            if !table && targets.len() <= 2 && edges.len() <= 2 {
+                let covered = |list: &[u32], other: &[u32]| list.iter().all(|item| other.contains(item));
+                let edge_blocks = [
+                    edges.first().map_or(u32::MAX, |edge| edge.block),
+                    edges.last().map_or(u32::MAX, |edge| edge.block),
+                ];
+                let edge_blocks = &edge_blocks[..edges.len().min(2)];
                 assert!(
-                    targets.iter().all(|target| successors.binary_search(target).is_ok()),
-                    "block {index} edges cover its branch targets"
+                    covered(targets, edge_blocks) && covered(edge_blocks, targets),
+                    "block {index} edges match its branch targets"
                 );
             } else {
-                assert!(targets == successors, "block {index} edges match its branch targets");
+                targets.sort_unstable();
+                targets.dedup();
+                successors.clear();
+                successors.extend(edges.iter().map(|edge| edge.block));
+                successors.sort_unstable();
+                successors.dedup();
+                if table {
+                    assert!(!successors.is_empty(), "block {index} with a jump table has edges");
+                    assert!(
+                        targets.iter().all(|target| successors.binary_search(target).is_ok()),
+                        "block {index} edges cover its branch targets"
+                    );
+                } else {
+                    assert!(targets == successors, "block {index} edges match its branch targets");
+                }
             }
             for edge in edges {
                 assert!((edge.block as usize) < self.blocks.len(), "edge to a missing block");
