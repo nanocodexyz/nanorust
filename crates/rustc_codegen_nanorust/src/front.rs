@@ -46,7 +46,10 @@ pub fn prepare(tcx: TyCtxt<'_>, dir: &Path) {
     }
     if let Ok(name) = std::env::var("NANORUST_CANARY")
         && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
-        && canary == nanorust_sim_core::Canary::FrontOverflowUnchecked
+        && matches!(
+            canary,
+            nanorust_sim_core::Canary::FrontOverflowUnchecked | nanorust_sim_core::Canary::FrontDropIgnoresMoves
+        )
     {
         nanorust_sim_core::arm(canary);
     }

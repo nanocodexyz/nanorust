@@ -76,6 +76,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str) -> Option<Source
         ctx.fns.insert(
             def,
             FnAbi {
+                can_unwind: false,
                 func,
                 args,
                 ret,

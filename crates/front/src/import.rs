@@ -131,6 +131,7 @@ pub fn mono_row(world: &mut World, rec_id: u16, row: u32) -> Option<Mono> {
         local: Some(rec_id) == world.ext.local_rec,
         arg_casts: casts,
         ret_cast,
+        can_unwind: rec.u8(S::AbiFlags, abi) & schema::ABI_CAN_UNWIND != 0,
     })
 }
 
@@ -297,7 +298,8 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         stats.layouts += 1;
     }
     for row in 0..rec.rows(S::MonoDef) {
-        if rec.u8(S::MonoKind, row) != schema::MONO_ITEM {
+        let drop_glue = rec.u8(S::MonoKind, row) == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
+        if rec.u8(S::MonoKind, row) != schema::MONO_ITEM && !drop_glue {
             continue;
         }
         let Some(def) = world.def_for_hash(rec.def_hash(rec.u32(S::MonoDef, row))) else {

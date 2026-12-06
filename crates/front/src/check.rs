@@ -416,11 +416,8 @@ impl<'a> Cx<'a> {
                     return unsupported("type annotations needed", self.t.base + index as u32);
                 }
                 self.t.ty[index] = ty;
-                if !self.world.tys.has_param(ty) && self.world.needs_drop(ty) != Some(false) {
-                    return unsupported(
-                        "value whose type needs drop (drops are not lowered yet)",
-                        self.t.base + index as u32,
-                    );
+                if !self.world.tys.has_param(ty) && self.world.needs_drop(ty).is_none() {
+                    return unsupported("type whose drop glue is unknown", self.t.base + index as u32);
                 }
             }
             let args = self.t.args[index];
@@ -1816,6 +1813,19 @@ impl<'a> Cx<'a> {
                 }
             }
             ValueRes::TypeDef(_) => unsupported("type used as a value", expr),
+            ValueRes::Assoc(def, impl_self, self_ty) if impl_self.is_none() => {
+                let sig = self.world.ext_def_ty(def);
+                if sig.is_none() {
+                    return unsupported("trait fn whose signature did not import", expr);
+                }
+                let Some(args) = self.method_args(def, Ty::NONE, &Some(vec![self_ty]), self_ty)? else {
+                    return unsupported("trait fn arguments", expr);
+                };
+                self.set_res(expr, Res::Def(def));
+                let args_tuple = self.world.tys.tuple(&args);
+                self.set_args(expr, args_tuple);
+                Ok(self.world.tys.fn_def(def, &args))
+            }
             ValueRes::Assoc(def, impl_self, self_ty) => {
                 let sig = self.world.ext_def_ty(def);
                 if sig.is_none() {
@@ -1941,37 +1951,48 @@ impl<'a> Cx<'a> {
 
     fn assoc_fn_candidates(&mut self, self_ty: Ty, name: u32) -> R<Option<(u32, Ty)>> {
         let text = self.world.syms.str(name).to_string();
-        let mut out: Vec<(u32, Ty)> = Vec::new();
+        let mut out: Vec<(u32, Ty, u32)> = Vec::new();
         let impls: Vec<u32> = self.world.trait_impls.values().flatten().copied().collect();
         for imp in impls {
             if let Some(item) = self.world.impl_items.get(&(imp, name))
                 && self.world.kind(*item) == DefKind::AssocFn
                 && let Some(impl_self) = self.world.impl_self.get(&imp)
             {
-                out.push((*item, *impl_self));
+                let trait_def = self.world.impl_trait.get(&imp).map(|(trait_def, _)| *trait_def).unwrap_or(NONE);
+                out.push((*item, *impl_self, trait_def));
             }
         }
         if !self.world.ext.recs.is_empty() {
             for candidate in self.world.trait_candidates(self_ty, &text, None) {
                 if !candidate.from_trait {
-                    out.push((candidate.method, candidate.self_ty));
+                    out.push((candidate.method, candidate.self_ty, candidate.trait_def));
                 }
             }
         }
-        let mut applicable = Vec::new();
-        for (def, impl_self) in out {
-            if applicable.iter().any(|(seen, _)| *seen == def) {
+        let mut applicable: Vec<(u32, Ty, u32)> = Vec::new();
+        for (def, impl_self, trait_def) in out {
+            if applicable.iter().any(|(seen, _, _)| *seen == def) {
                 continue;
             }
             let snapshot = self.snapshot();
             let fits = self.method_args(def, impl_self, &None, self_ty)?.is_some();
             self.rollback(snapshot);
             if fits {
-                applicable.push((def, impl_self));
+                applicable.push((def, impl_self, trait_def));
             }
         }
         if applicable.len() == 1 {
-            return Ok(applicable.pop());
+            let (def, impl_self, _) = applicable[0];
+            return Ok(Some((def, impl_self)));
+        }
+        if applicable.len() > 1 {
+            let trait_def = applicable[0].2;
+            if trait_def != NONE
+                && applicable.iter().all(|candidate| candidate.2 == trait_def)
+                && let Some(method) = self.world.trait_method(trait_def, &text)
+            {
+                return Ok(Some((method, Ty::NONE)));
+            }
         }
         Ok(None)
     }

@@ -179,6 +179,7 @@ pub struct Mono {
     pub local: bool,
     pub arg_casts: Vec<Vec<(u64, nanorust_ir::Type)>>,
     pub ret_cast: Vec<(u64, nanorust_ir::Type)>,
+    pub can_unwind: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

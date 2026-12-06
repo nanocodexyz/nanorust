@@ -115,6 +115,7 @@ pub enum Canary {
     LowerShardKeepsLocal,
     FrontOverflowUnchecked,
     VerifyParallelLastError,
+    FrontDropIgnoresMoves,
 }
 
 impl Check {
@@ -255,12 +256,14 @@ impl Canary {
         Canary::LowerShardKeepsLocal,
         Canary::FrontOverflowUnchecked,
         Canary::VerifyParallelLastError,
+        Canary::FrontDropIgnoresMoves,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Canary::None => "none",
             Canary::FrontOverflowUnchecked => "front-overflow-unchecked",
+            Canary::FrontDropIgnoresMoves => "front-drop-ignores-moves",
             Canary::SyntaxCallSpan => "syntax-call-span",
             Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
             Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
@@ -381,7 +384,7 @@ impl Canary {
             | Canary::SyntaxResolveCtorKindIgnored
             | Canary::SyntaxResolveIgnoresHygiene => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
-            Canary::FrontOverflowUnchecked => Check::Front,
+            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

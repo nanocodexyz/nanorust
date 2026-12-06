@@ -111,6 +111,8 @@ struct Gen {
     try_o: bool,
     try_r: bool,
     has_v: bool,
+    guards: Vec<(String, u32)>,
+    next_guard: u64,
     arrays: Vec<(String, Ty, u64)>,
 }
 
@@ -454,6 +456,7 @@ impl Gen {
         let mut out = String::new();
         let scope = self.vars.len();
         let arrays = self.arrays.len();
+        let guards = self.guards.len();
         for _ in 0..count {
             let pad = " ".repeat(indent);
             match self.rng.below(9) {
@@ -546,6 +549,20 @@ impl Gen {
                     let index = self.expr(Ty::Usize);
                     let value = self.expr(ty);
                     let _ = writeln!(out, "{pad}{name}[{index} % {len}] = {value};");
+                }
+                7 if self.rng.chance(300) => {
+                    self.next_guard += 1;
+                    let name = format!("g{}", self.next_guard);
+                    let _ = writeln!(out, "{pad}let {name} = Guard {{ id: {} }};", self.next_guard);
+                    self.guards.push((name, self.loop_depth));
+                }
+                7 if self.guards.iter().any(|(_, depth)| *depth == self.loop_depth) && self.rng.chance(300) => {
+                    let movable: Vec<usize> = (0..self.guards.len())
+                        .filter(|index| self.guards[*index].1 == self.loop_depth)
+                        .collect();
+                    let index = *self.rng.pick(&movable);
+                    let (name, _) = self.guards.remove(index);
+                    let _ = writeln!(out, "{pad}out(consume_guard({name}));");
                 }
                 7 if (self.try_o || self.try_r) && self.rng.chance(400) => {
                     let ty = self.variant_ty;
@@ -641,6 +658,7 @@ impl Gen {
         }
         self.vars.truncate(scope);
         self.arrays.truncate(arrays);
+        self.guards.truncate(guards.min(self.guards.len()));
         out
     }
 }
@@ -665,6 +683,8 @@ pub fn generate(seed: u64) -> String {
         try_o: false,
         try_r: false,
         has_v: false,
+        guards: Vec::new(),
+        next_guard: 0,
         arrays: Vec::new(),
     };
     g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
@@ -698,6 +718,7 @@ pub fn generate(seed: u64) -> String {
         score.join(" ^ "),
         from.join(", ")
     );
+    text.push_str("struct Guard {\n    id: u64,\n}\n\nimpl Drop for Guard {\n    fn drop(&mut self) {\n        out(500000 + self.id);\n    }\n}\n\nfn consume_guard(g: Guard) -> u64 {\n    g.id\n}\n\n");
     text.push_str("struct W<T> {\n    inner: T,\n    bump: u64,\n}\n\nimpl<T: Score> W<T> {\n    fn total(&self) -> u64 {\n        self.inner.score() ^ self.bump\n    }\n}\n\nfn pick<T: Score>(a: &T, b: &T) -> u64 {\n    let x = a.score();\n    let y = b.score();\n    if x > y { x - y } else { y - x }\n}\n\n");
     g.out.push_str(&text);
     let count = g.rng.between(2, FUNCTIONS_MAX as u64);
@@ -893,7 +914,7 @@ pub fn generate(seed: u64) -> String {
             }
         }
     }
-    g.out.push_str("    out(probe(g_probe()) as u64);\n}\n\nfn g_probe() -> u8 {\n    9\n}\n\nfn probe(x: u8) -> u8 {\n    x + 250\n}\n\nfn main() {\n    run();\n}\n");
+    g.out.push_str("    out(guard_probe());\n    out(probe(g_probe()) as u64);\n}\n\nfn guard_probe() -> u64 {\n    let g = Guard { id: 7 };\n    let h = Guard { id: 8 };\n    consume_guard(g) + h.id\n}\n\nfn g_probe() -> u8 {\n    9\n}\n\nfn probe(x: u8) -> u8 {\n    x + 250\n}\n\nfn main() {\n    run();\n}\n");
     g.out
 }
 

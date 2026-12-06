@@ -56,16 +56,16 @@ pub const PRELUDE_TYPES: &[(&str, &str)] = &[
     ("Eq", "core::cmp::Eq"),
     ("PartialOrd", "core::cmp::PartialOrd"),
     ("Ord", "core::cmp::Ord"),
-    ("Drop", "core::ops::drop::Drop"),
-    ("Fn", "core::ops::function::Fn"),
-    ("FnMut", "core::ops::function::FnMut"),
-    ("FnOnce", "core::ops::function::FnOnce"),
-    ("Iterator", "core::iter::traits::iterator::Iterator"),
-    ("IntoIterator", "core::iter::traits::collect::IntoIterator"),
-    ("Extend", "core::iter::traits::collect::Extend"),
-    ("FromIterator", "core::iter::traits::collect::FromIterator"),
-    ("DoubleEndedIterator", "core::iter::traits::double_ended::DoubleEndedIterator"),
-    ("ExactSizeIterator", "core::iter::traits::exact_size::ExactSizeIterator"),
+    ("Drop", "core::ops::Drop"),
+    ("Fn", "core::ops::Fn"),
+    ("FnMut", "core::ops::FnMut"),
+    ("FnOnce", "core::ops::FnOnce"),
+    ("Iterator", "core::iter::Iterator"),
+    ("IntoIterator", "core::iter::IntoIterator"),
+    ("Extend", "core::iter::Extend"),
+    ("FromIterator", "core::iter::FromIterator"),
+    ("DoubleEndedIterator", "core::iter::DoubleEndedIterator"),
+    ("ExactSizeIterator", "core::iter::ExactSizeIterator"),
     ("ToOwned", "alloc::borrow::ToOwned"),
     ("ToString", "alloc::string::ToString"),
 ];
@@ -853,7 +853,8 @@ impl World {
         let rows = self.ext.monos_by_def.get(&hash).cloned()?;
         for (rec_id, row) in rows {
             let rec = self.ext.recs[rec_id as usize];
-            if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM {
+            let drop_glue = rec.u8(S::MonoKind, row as usize) == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
+            if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM && !drop_glue {
                 continue;
             }
             let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {

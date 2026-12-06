@@ -80,6 +80,7 @@ pub fn splice_crate(
         ctx.fns.insert(
             def,
             FnAbi {
+                can_unwind: mono.can_unwind,
                 func,
                 args: mono.args.clone(),
                 ret: mono.ret,
@@ -121,6 +122,7 @@ pub fn splice_crate(
                     None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
                 };
                 let abi = FnAbi {
+                    can_unwind: mono.can_unwind,
                     func,
                     args: mono.args.clone(),
                     ret: mono.ret,

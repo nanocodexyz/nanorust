@@ -28,6 +28,7 @@ pub enum Place {
 
 #[derive(Clone, Debug)]
 pub struct FnAbi {
+    pub can_unwind: bool,
     pub func: FuncId,
     pub args: Vec<Pass>,
     pub ret: Pass,
@@ -44,7 +45,14 @@ pub struct Ctx {
     pub file_names: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Owned {
+    Local { addr: Value, flag: Variable, ty: Ty },
+    Temp { addr: Value, ty: Ty },
+}
+
 struct LoopTarget {
+    depth: usize,
     brk: Block,
     cont: Block,
     dest: Option<(Place, Ty)>,
@@ -65,6 +73,10 @@ pub struct Lower<'a> {
     sret: Option<Value>,
     abi: FnAbi,
     subst: Vec<Ty>,
+    scopes: Vec<Vec<Owned>>,
+    temps: Vec<Owned>,
+    flags: HashMap<u32, Variable>,
+    no_temps: u32,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -262,7 +274,168 @@ impl<'a> Lower<'a> {
             sret: None,
             abi,
             subst,
+            scopes: vec![Vec::new()],
+            temps: Vec::new(),
+            flags: HashMap::new(),
+            no_temps: 0,
         })
+    }
+
+    fn needs_drop(&mut self, ty: Ty) -> R<bool> {
+        match self.world.needs_drop(ty) {
+            Some(found) => Ok(found),
+            None => unsupported("type whose drop glue is unknown", NONE),
+        }
+    }
+
+    fn live_owned(&self, depth: usize) -> Vec<Owned> {
+        let mut out: Vec<Owned> = self.temps.iter().rev().copied().collect();
+        for scope in self.scopes[depth..].iter().rev() {
+            out.extend(scope.iter().rev().copied());
+        }
+        out
+    }
+
+    fn drop_glue(&mut self, addr: Value, ty: Ty, pad: Option<Block>) -> R<()> {
+        let Some(drop_in_place) = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place")) else {
+            return unsupported("drop_in_place lang item", NONE);
+        };
+        let args = self.world.tys.tuple(&[ty]);
+        let abi = self.abi_for(drop_in_place, args, NONE)?;
+        if abi.args.len() != 1 || abi.args[0] != Pass::Direct || !abi.sig.returns.is_empty() {
+            return unsupported("drop glue with an unexpected signature", NONE);
+        }
+        match (pad, abi.can_unwind) {
+            (Some(pad), true) => {
+                let next = self.b.create_block();
+                self.b
+                    .invoke(nanorust_ir::Callee::Direct(abi.func), &[addr], &[], (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+            }
+            _ => {
+                self.b.call(abi.func, &[addr], &[]);
+            }
+        }
+        Ok(())
+    }
+
+    fn flag_value(&mut self, flag: Variable) -> Value {
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::FrontDropIgnoresMoves) {
+            return self.b.iconst(Type::I8, 1);
+        }
+        self.b.use_var(flag)
+    }
+
+    fn drop_list(&mut self, list: &[Owned], in_cleanup: bool) -> R<()> {
+        for (index, owned) in list.iter().enumerate() {
+            let pad = if in_cleanup { None } else { self.pad_for(&list[index + 1..])? };
+            match *owned {
+                Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
+                Owned::Local { addr, flag, ty } => {
+                    let live = self.flag_value(flag);
+                    let drop_block = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.brif(live, drop_block, &[], join, &[]);
+                    self.b.switch_to_block(drop_block);
+                    self.drop_glue(addr, ty, pad)?;
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pad_for(&mut self, list: &[Owned]) -> R<Option<Block>> {
+        if list.is_empty() {
+            return Ok(None);
+        }
+        let saved = self.b.current_block();
+        let pad = self.b.create_block();
+        let exception = self.b.append_block_param(pad, Type::Ptr);
+        self.b.set_cold(pad);
+        self.b.switch_to_block(pad);
+        self.drop_list(list, true)?;
+        let resume = match self.module.func_by_name("_Unwind_Resume") {
+            Some(func) => func,
+            None => self.module.declare_func(
+                "_Unwind_Resume",
+                Signature::new(&[Type::Ptr], &[]),
+                Linkage::Import,
+                Visibility::Default,
+            ),
+        };
+        self.b.call(resume, &[exception], &[]);
+        self.b.trap();
+        if let Some(saved) = saved {
+            self.b.switch_to_block(saved);
+        }
+        Ok(Some(pad))
+    }
+
+    fn cleanup_pad(&mut self) -> R<Option<Block>> {
+        let live = self.live_owned(0);
+        self.pad_for(&live)
+    }
+
+    fn drop_to(&mut self, depth: usize) -> R<()> {
+        let live = self.live_owned(depth);
+        self.drop_list(&live, false)
+    }
+
+    fn flush_temps(&mut self) -> R<()> {
+        if self.temps.is_empty() || self.dead() {
+            self.temps.clear();
+            return Ok(());
+        }
+        let temps: Vec<Owned> = self.temps.iter().rev().copied().collect();
+        let mut rest: Vec<Owned> = Vec::new();
+        for scope in self.scopes.iter().rev() {
+            rest.extend(scope.iter().rev().copied());
+        }
+        for (index, owned) in temps.iter().enumerate() {
+            let mut remaining: Vec<Owned> = temps[index + 1..].to_vec();
+            remaining.extend(rest.iter().copied());
+            let pad = self.pad_for(&remaining)?;
+            if let Owned::Temp { addr, ty } = *owned {
+                self.drop_glue(addr, ty, pad)?;
+            }
+        }
+        self.temps.clear();
+        Ok(())
+    }
+
+    fn hold_temp(&mut self, value: V, ty: Ty) -> R<V> {
+        if !self.needs_drop(ty)? {
+            return Ok(value);
+        }
+        let place = self.spill(value, ty)?;
+        let Place::Mem(addr, _) = place else {
+            return Ok(value);
+        };
+        self.temps.push(Owned::Temp { addr, ty });
+        Ok(V::Mem(addr))
+    }
+
+    fn hold_arg(&mut self, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
+        if !self.needs_drop(ty)? {
+            return Ok(value);
+        }
+        let value = self.hold_temp(value, ty)?;
+        if let V::Mem(addr) = value {
+            held.push(addr);
+        }
+        Ok(value)
+    }
+
+    fn release_held(&mut self, held: &[Value]) {
+        self.temps
+            .retain(|owned| !matches!(owned, Owned::Temp { addr, .. } if held.contains(addr)));
+    }
+
+    fn release_temps(&mut self, count: usize) {
+        let keep = self.temps.len() - count.min(self.temps.len());
+        self.temps.truncate(keep);
     }
 
     fn sub(&mut self, ty: Ty) -> Ty {
@@ -294,8 +467,8 @@ impl<'a> Lower<'a> {
             if self.world.tys.has_param(ty) {
                 return unsupported("instance type still generic", NONE);
             }
-            if self.world.needs_drop(ty) != Some(false) {
-                return unsupported("value whose type needs drop (drops are not lowered yet)", NONE);
+            if self.world.needs_drop(ty).is_none() {
+                return unsupported("type whose drop glue is unknown", NONE);
             }
         }
         Ok(())
@@ -445,6 +618,22 @@ impl<'a> Lower<'a> {
 
     fn emit_return(&mut self, value: V) -> R<()> {
         let ret_ty = self.ret_ty;
+        let value = if self.live_owned(0).is_empty() {
+            value
+        } else {
+            let held = match value {
+                V::Mem(addr) => {
+                    let lay = self.lay(ret_ty)?;
+                    let copy = self.slot(lay.size.max(1), lay.align)?;
+                    let len = self.b.iconst(Type::I64, lay.size as u128);
+                    self.b.memcpy(copy, addr, len);
+                    V::Mem(copy)
+                }
+                other => other,
+            };
+            self.drop_to(0)?;
+            held
+        };
         match self.ret_pass {
             Pass::Ignore => self.b.ret(&[]),
             Pass::Direct => {
@@ -591,13 +780,29 @@ impl<'a> Lower<'a> {
     }
 
     fn bind_local(&mut self, local: u32, value: V, ty: Ty, owned: bool) -> R<()> {
-        if let (V::Mem(addr), true) = (value, owned) {
-            self.locals[local as usize] = Place::Mem(addr, None);
-            return Ok(());
+        let droppable = self.needs_drop(ty)?;
+        if droppable {
+            self.addr_taken[local as usize] = true;
         }
-        let place = self.new_local_place(local, ty)?;
+        let place = if let (V::Mem(addr), true) = (value, owned) {
+            Place::Mem(addr, None)
+        } else {
+            let place = self.new_local_place(local, ty)?;
+            self.store(place, value, ty)?;
+            place
+        };
         self.locals[local as usize] = place;
-        self.store(place, value, ty)
+        if droppable {
+            let Place::Mem(addr, _) = place else {
+                return unsupported("droppable local outside memory", NONE);
+            };
+            let flag = self.b.declare_var(Type::I8);
+            let one = self.b.iconst(Type::I8, 1);
+            self.b.def_var(flag, one);
+            self.flags.insert(local, flag);
+            self.scopes.last_mut().expect("a drop scope").push(Owned::Local { addr, flag, ty });
+        }
+        Ok(())
     }
 
     fn spill(&mut self, value: V, ty: Ty) -> R<Place> {
@@ -649,6 +854,34 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_block(&mut self, block: u32) -> R<V> {
+        self.scopes.push(Vec::new());
+        let result = self.lower_block_inner(block);
+        let scope = self.scopes.pop().expect("block scope");
+        let value = result?;
+        if !self.dead() {
+            let list: Vec<Owned> = scope.iter().rev().copied().collect();
+            let mut index = 0;
+            while index < list.len() {
+                let mut rest: Vec<Owned> = list[index + 1..].to_vec();
+                rest.extend(self.live_owned(0));
+                let pad = self.pad_for(&rest)?;
+                if let Owned::Local { addr, flag, ty } = list[index] {
+                    let live = self.flag_value(flag);
+                    let drop_block = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.brif(live, drop_block, &[], join, &[]);
+                    self.b.switch_to_block(drop_block);
+                    self.drop_glue(addr, ty, pad)?;
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                }
+                index += 1;
+            }
+        }
+        Ok(value)
+    }
+
+    fn lower_block_inner(&mut self, block: u32) -> R<V> {
         let stmts = self.src.children(block);
         let mut tail = V::Zst;
         for (index, stmt) in stmts.iter().enumerate() {
@@ -665,20 +898,35 @@ impl<'a> Lower<'a> {
                         .iter()
                         .copied()
                         .find(|child| self.src.kind(*child).category() == nanorust_syntax::Category::Expr);
-                    match init {
-                        Some(init) => {
-                            let value = self.operand(init)?;
-                            if self.dead() {
-                                return Ok(V::Zst);
-                            }
-                            self.bind_irrefutable(pat, value, ty)?;
-                        }
-                        None => self.declare_uninit(pat, ty)?,
+                    let extended = self.world.tys.kind(ty).is_ref();
+                    if extended {
+                        self.no_temps += 1;
                     }
+                    let result = match init {
+                        Some(init) => {
+                            let value = self.operand(init);
+                            match value {
+                                Ok(value) if !self.dead() => self.bind_irrefutable(pat, value, ty),
+                                Ok(_) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
+                        None => self.declare_uninit(pat, ty),
+                    };
+                    if extended {
+                        self.no_temps -= 1;
+                    }
+                    result?;
+                    self.flush_temps()?;
                 }
                 N::StmtSemi => {
                     let expr = self.src.children(*stmt)[0];
-                    self.operand(expr)?;
+                    let ty = self.node_ty(expr);
+                    let value = self.operand(expr)?;
+                    if !self.dead() && self.needs_drop(ty)? {
+                        self.hold_temp(value, ty)?;
+                    }
+                    self.flush_temps()?;
                 }
                 N::StmtExpr => {
                     let expr = self.src.children(*stmt)[0];
@@ -686,6 +934,7 @@ impl<'a> Lower<'a> {
                     if last {
                         tail = value;
                     }
+                    self.flush_temps()?;
                 }
                 N::StmtEmpty => {}
                 _ => return unsupported("statement kind", *stmt),
@@ -905,6 +1154,13 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(Place::Zst);
                 }
+                if self.needs_drop(ty)? {
+                    if self.no_temps > 0 {
+                        return unsupported("droppable temporary in a condition, scrutinee or extended let", expr);
+                    }
+                    let held = self.hold_temp(value, ty)?;
+                    return self.spill(held, ty);
+                }
                 self.spill(value, ty)
             }
         }
@@ -989,9 +1245,14 @@ impl<'a> Lower<'a> {
                 self.operand(inner)
             }
             N::ExprPath => match self.t.res(expr) {
-                Res::Local(_) => {
+                Res::Local(local) => {
                     let place = self.place(expr)?;
-                    self.read(place, ty)
+                    let value = self.read(place, ty)?;
+                    if let Some(flag) = self.flags.get(&local).copied() {
+                        let zero = self.b.iconst(Type::I8, 0);
+                        self.b.def_var(flag, zero);
+                    }
+                    Ok(value)
                 }
                 Res::Def(def) => match self.world.kind(def) {
                     DefKind::Fn | DefKind::AssocFn => Ok(V::Zst),
@@ -1001,6 +1262,9 @@ impl<'a> Lower<'a> {
                 _ => unsupported("path value", expr),
             },
             N::ExprField | N::ExprIndex => {
+                if self.needs_drop(ty)? {
+                    return unsupported("move out of a field or element", expr);
+                }
                 let place = self.place(expr)?;
                 if self.dead() {
                     return Ok(V::Zst);
@@ -1018,6 +1282,33 @@ impl<'a> Lower<'a> {
                 }
                 let place = self.place(children[0])?;
                 if self.dead() {
+                    return Ok(V::Zst);
+                }
+                if self.needs_drop(lhs_ty)? {
+                    let local = match (self.src.kind(children[0]), self.t.res(children[0])) {
+                        (N::ExprPath, Res::Local(local)) => local,
+                        _ => return unsupported("assignment of a droppable value to a place other than a local", expr),
+                    };
+                    let Some(flag) = self.flags.get(&local).copied() else {
+                        return unsupported("assignment to a droppable local without a drop flag", expr);
+                    };
+                    let Place::Mem(addr, _) = place else {
+                        return unsupported("droppable local outside memory", expr);
+                    };
+                    let held = self.hold_temp(value, lhs_ty)?;
+                    let pad = self.cleanup_pad()?;
+                    let live = self.b.use_var(flag);
+                    let drop_block = self.b.create_block();
+                    let join = self.b.create_block();
+                    self.b.brif(live, drop_block, &[], join, &[]);
+                    self.b.switch_to_block(drop_block);
+                    self.drop_glue(addr, lhs_ty, pad)?;
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                    self.release_temps(1);
+                    self.store(place, held, lhs_ty)?;
+                    let one = self.b.iconst(Type::I8, 1);
+                    self.b.def_var(flag, one);
                     return Ok(V::Zst);
                 }
                 self.store(place, value, lhs_ty)?;
@@ -1167,6 +1458,7 @@ impl<'a> Lower<'a> {
                 self.b.jump(header, &[]);
                 self.b.switch_to_block(header);
                 self.loops.push(LoopTarget {
+                    depth: self.scopes.len(),
                     brk: exit,
                     cont: header,
                     dest: None,
@@ -1191,6 +1483,7 @@ impl<'a> Lower<'a> {
                 self.b.jump(header, &[]);
                 self.b.switch_to_block(header);
                 self.loops.push(LoopTarget {
+                    depth: self.scopes.len(),
                     brk: exit,
                     cont: header,
                     dest: dest.map(|place| (place, ty)),
@@ -1226,6 +1519,8 @@ impl<'a> Lower<'a> {
                         self.store(place, value, dest_ty)?;
                     }
                 }
+                let depth = self.loops[target].depth;
+                self.drop_to(depth)?;
                 let brk = self.loops[target].brk;
                 self.b.jump(brk, &[]);
                 Ok(V::Zst)
@@ -1234,6 +1529,8 @@ impl<'a> Lower<'a> {
                 let Res::Field(target) = self.t.res(expr) else {
                     return unsupported("continue target", expr);
                 };
+                let depth = self.loops[target as usize].depth;
+                self.drop_to(depth)?;
                 let cont = self.loops[target as usize].cont;
                 self.b.jump(cont, &[]);
                 Ok(V::Zst)
@@ -1544,8 +1841,18 @@ impl<'a> Lower<'a> {
         let func = self.import(name, &types)?;
         let current = self.b.current_block().expect("panic inside a block");
         self.b.set_cold(current);
-        self.b.call(func, args, &[]);
-        self.b.trap();
+        match self.cleanup_pad()? {
+            Some(pad) => {
+                let next = self.b.create_block();
+                self.b.invoke(nanorust_ir::Callee::Direct(func), args, &[], (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+                self.b.trap();
+            }
+            None => {
+                self.b.call(func, args, &[]);
+                self.b.trap();
+            }
+        }
         Ok(())
     }
 
@@ -1901,7 +2208,18 @@ impl<'a> Lower<'a> {
             }
         }
         let returns = abi.sig.return_types();
-        let results = self.b.call(abi.func, &args, &returns);
+        let pad = if abi.can_unwind { self.cleanup_pad()? } else { None };
+        let results = match pad {
+            Some(pad) => {
+                let next = self.b.create_block();
+                let results = self
+                    .b
+                    .invoke(nanorust_ir::Callee::Direct(abi.func), &args, &returns, (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+                results
+            }
+            None => self.b.call(abi.func, &args, &returns),
+        };
         if self.world.tys.kind(ret_ty) == K::Never || ret_lay.repr == Repr::Uninhabited {
             self.b.unreachable();
             return Ok(V::Zst);
@@ -1928,6 +2246,7 @@ impl<'a> Lower<'a> {
         match self.t.res(expr) {
             Res::Def(def) => {
                 let mut values = Vec::new();
+                let mut held = Vec::new();
                 for arg in &children[1..] {
                     let arg_ty = self.adjusted_ty(*arg);
                     let arg_ty = self.coerced_ty(*arg, arg_ty);
@@ -1935,8 +2254,10 @@ impl<'a> Lower<'a> {
                     if self.dead() {
                         return Ok(V::Zst);
                     }
+                    let value = self.hold_arg(value, arg_ty, &mut held)?;
                     values.push((value, arg_ty));
                 }
+                self.release_held(&held);
                 let args = self.node_args(callee);
                 let abi = self.abi_for(def, args, expr)?;
                 if abi.args.len() == values.len() + 1 {
@@ -1983,6 +2304,7 @@ impl<'a> Lower<'a> {
             return unsupported("method resolution", expr);
         };
         let mut values = Vec::new();
+        let mut held = Vec::new();
         for arg in &children {
             if self.src.kind(*arg) == N::GenericArgs {
                 continue;
@@ -1993,8 +2315,10 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
+            let value = self.hold_arg(value, arg_ty, &mut held)?;
             values.push((value, arg_ty));
         }
+        self.release_held(&held);
         let args = self.node_args(expr);
         if self.is_slice_len(def) && values.len() == 1 {
             return match values[0].0 {
@@ -2123,6 +2447,7 @@ impl<'a> Lower<'a> {
                 .declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
         };
         Ok(FnAbi {
+            can_unwind: mono.can_unwind,
             func,
             args: mono.args,
             ret: mono.ret,
@@ -2133,6 +2458,13 @@ impl<'a> Lower<'a> {
     }
 
     fn cond(&mut self, cond: u32, fail: Block) -> R<()> {
+        self.no_temps += 1;
+        let result = self.cond_inner(cond, fail);
+        self.no_temps -= 1;
+        result
+    }
+
+    fn cond_inner(&mut self, cond: u32, fail: Block) -> R<()> {
         match self.src.kind(cond) {
             N::ExprLet => {
                 let children = self.src.children(cond);
@@ -2224,7 +2556,10 @@ impl<'a> Lower<'a> {
         let children = self.src.children(expr);
         let scrutinee = children[0];
         let scrut_ty = self.node_ty(scrutinee);
-        let place = self.place_or_temp(scrutinee)?;
+        self.no_temps += 1;
+        let place = self.place_or_temp(scrutinee);
+        self.no_temps -= 1;
+        let place = place?;
         if self.dead() {
             return Ok(V::Zst);
         }
@@ -2325,6 +2660,9 @@ impl<'a> Lower<'a> {
                         self.bind_local(local, value, local_ty, false)
                     }
                 } else {
+                    if self.needs_drop(ty)? {
+                        return unsupported("pattern binding that moves a droppable value", pat);
+                    }
                     let value = self.read(place, ty)?;
                     {
                         let local_ty = self.sub(info.ty);
