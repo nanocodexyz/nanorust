@@ -92,6 +92,7 @@ pub enum Canary {
     SyntaxMacroSeparatorAfterLast,
     ExportFieldOffset,
     SyntaxResolveOldestLocal,
+    SyntaxFormatArgsNlDropsNewline,
     ExportMirMove,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
@@ -218,6 +219,7 @@ impl Canary {
         Canary::SyntaxMacroSeparatorAfterLast,
         Canary::ExportFieldOffset,
         Canary::SyntaxResolveOldestLocal,
+        Canary::SyntaxFormatArgsNlDropsNewline,
         Canary::ExportMirMove,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
@@ -239,6 +241,7 @@ impl Canary {
             Canary::SyntaxMacroSeparatorAfterLast => "syntax-macro-separator-after-last",
             Canary::ExportFieldOffset => "export-field-offset",
             Canary::SyntaxResolveOldestLocal => "syntax-resolve-oldest-local",
+            Canary::SyntaxFormatArgsNlDropsNewline => "syntax-format-args-nl-drops-newline",
             Canary::ExportMirMove => "export-mir-move",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
@@ -330,7 +333,8 @@ impl Canary {
             | Canary::SyntaxLayoutIgnoresColumns
             | Canary::SyntaxModuleDirIgnoresParent
             | Canary::SyntaxMacroSeparatorAfterLast
-            | Canary::SyntaxResolveOldestLocal => Check::Syntax,
+            | Canary::SyntaxResolveOldestLocal
+            | Canary::SyntaxFormatArgsNlDropsNewline => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove => Check::Export,
             Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,

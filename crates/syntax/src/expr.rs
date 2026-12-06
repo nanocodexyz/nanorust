@@ -852,6 +852,9 @@ impl<'a> P<'a> {
             return Ok(());
         }
         self.outer_attrs()?;
+        if self.at(T::KwSuper) && self.nth(1) == T::KwLet {
+            self.bump();
+        }
         if self.at(T::KwLet) {
             self.bump();
             self.pat_top()?;

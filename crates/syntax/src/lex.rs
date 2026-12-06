@@ -655,7 +655,14 @@ fn blocks_with(
     (pos, count)
 }
 
+pub const INVISIBLE_OPEN: char = '\u{2e28}';
+pub const INVISIBLE_CLOSE: char = '\u{2e29}';
+
 pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
+    lex_with(source, edition, false, out);
+}
+
+pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
     let src = source.as_bytes();
     assert!(src.len() <= SOURCE_BYTES_MAX);
     out.kind.clear();
@@ -767,7 +774,11 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
                 if is_unicode_space(c) {
                     continue;
                 }
-                if is_id_start_char(c) {
+                if invisible && c == INVISIBLE_OPEN {
+                    T::OpenParen
+                } else if invisible && c == INVISIBLE_CLOSE {
+                    T::CloseParen
+                } else if is_id_start_char(c) {
                     lx.eat_ident_rest();
                     T::Ident
                 } else {

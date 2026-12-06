@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod builtin;
 pub mod crate_table;
 pub mod expand;
 pub mod expr;

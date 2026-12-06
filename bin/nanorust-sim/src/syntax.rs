@@ -161,7 +161,8 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let result = check_source(seed, &rustc, &dir, &source, stats)
         .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
         .and_then(|()| check_macros(seed, &rustc, &dir, stats))
-        .and_then(|()| check_resolution(seed, &rustc, &dir, stats));
+        .and_then(|()| check_resolution(seed, &rustc, &dir, stats))
+        .and_then(|()| check_std_expansion(seed, &rustc, &dir, &source, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -1124,6 +1125,118 @@ fn check_resolution(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> R
             seed,
             format!("only {compared} rustc paths compared; the hir-tree reader or the generator broke"),
             &source,
+        ));
+    }
+    stats.programs += 1;
+    Ok(())
+}
+
+static STANDARD_LIBRARY: std::sync::OnceLock<nanorust_syntax::expand::Library> = std::sync::OnceLock::new();
+
+fn standard_library(rustc: &Path) -> &'static nanorust_syntax::expand::Library {
+    STANDARD_LIBRARY.get_or_init(|| {
+        let sysroot = Command::new(rustc)
+            .args(["--print", "sysroot"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        let mut library = nanorust_syntax::expand::Library::default();
+        for krate in nanorust_syntax::expand::STANDARD_CRATES {
+            let root = format!("{sysroot}/lib/rustlib/src/rust/library/{krate}/src");
+            let mut stack = vec![root.clone()];
+            let mut files = Vec::new();
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path.to_string_lossy().into_owned());
+                    } else if path.extension().is_some_and(|extension| extension == "rs") {
+                        files.push(path.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            files.sort();
+            for path in files {
+                let Ok(source) = std::fs::read_to_string(&path) else { continue };
+                if source.contains("macro") {
+                    library.add_source(krate, &nanorust_syntax::expand::module_of(&path[root.len() + 1..]), &source);
+                }
+            }
+        }
+        library
+    })
+}
+
+fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats: &mut Stats) -> Result<(), Violation> {
+    let library = standard_library(rustc);
+    if library.is_empty() {
+        stats.skipped.insert("syntax std expansion: no rust-src in the sysroot".to_string());
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    std::fs::write(dir.join("program.rs"), source).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let output = Command::new(rustc)
+        .current_dir(dir)
+        .args(["-Zunpretty=expanded", "--edition", "2024", "program.rs"])
+        .output()
+        .map_err(|error| violation("SyntaxStdRustc", seed, error.to_string(), source))?;
+    if output.stdout.is_empty() {
+        return Err(violation(
+            "SyntaxStdRustc",
+            seed,
+            format!(
+                "rustc printed no expansion: {}",
+                String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("")
+            ),
+            source,
+        ));
+    }
+    let options = nanorust_syntax::expand::Options {
+        edition: Edition::E2024,
+        file_name: "program.rs",
+        crate_name: "program",
+        cfg: &nanorust_syntax::expand::HOST_CFG,
+        env: Some(&[]),
+        library: Some(library),
+    };
+    let ours = nanorust_syntax::expand::expand_with(source, &options)
+        .map_err(|error| violation("SyntaxStdExpand", seed, format!("{error:?}"), source))?;
+    if !ours.unsupported.is_empty() {
+        return Err(violation(
+            "SyntaxStdExpand",
+            seed,
+            format!("unsupported builtins: {:?}", ours.unsupported),
+            source,
+        ));
+    }
+    let theirs = nanorust_syntax::expand::comparable_tokens(
+        &nanorust_syntax::expand::strip_expanded_header(&String::from_utf8_lossy(&output.stdout)),
+        Edition::E2024,
+    );
+    let mine = nanorust_syntax::expand::comparable_tokens(&ours.source, Edition::E2024);
+    if mine != theirs {
+        let at = mine
+            .iter()
+            .zip(&theirs)
+            .position(|(a, b)| a != b)
+            .unwrap_or(mine.len().min(theirs.len()));
+        let window = |tokens: &[(nanorust_syntax::T, String)]| {
+            tokens[at.saturating_sub(5)..(at + 6).min(tokens.len())]
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        return Err(violation(
+            "SyntaxStdExpansion",
+            seed,
+            format!(
+                "std macro expansion differs from rustc at token {at}: ours [{}] rustc [{}]",
+                window(&mine),
+                window(&theirs)
+            ),
+            source,
         ));
     }
     stats.programs += 1;

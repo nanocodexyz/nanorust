@@ -187,9 +187,65 @@ fn crate_files(root: &str, edition: Edition) -> Result<usize, String> {
     Ok(ours_rs.saturating_sub(theirs.len()))
 }
 
-fn expand_compare(path: &str, edition: Edition) -> Result<usize, String> {
+fn standard_library() -> nanorust_syntax::expand::Library {
+    let sysroot = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string()))
+        .args(["--print", "sysroot"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut library = nanorust_syntax::expand::Library::default();
+    for krate in nanorust_syntax::expand::STANDARD_CRATES {
+        let root = format!("{sysroot}/lib/rustlib/src/rust/library/{krate}/src");
+        let mut stack = vec![root.clone()];
+        let mut files = Vec::new();
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path.to_string_lossy().into_owned());
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    files.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        files.sort();
+        for path in files {
+            let Ok(source) = std::fs::read_to_string(&path) else { continue };
+            if !source.contains("macro") {
+                continue;
+            }
+            let relative = &path[root.len() + 1..];
+            library.add_source(krate, &nanorust_syntax::expand::module_of(relative), &source);
+        }
+    }
+    library
+}
+
+fn expand_file(
+    path: &str,
+    edition: Edition,
+    library: &nanorust_syntax::expand::Library,
+) -> Result<nanorust_syntax::expand::Expansion, String> {
     let source = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-    let expansion = nanorust_syntax::expand::expand(&source, edition).map_err(|error| format!("{error:?}"))?;
+    let crate_name = std::path::Path::new(path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().replace('-', "_"))
+        .unwrap_or_default();
+    let options = nanorust_syntax::expand::Options {
+        edition,
+        file_name: path,
+        crate_name: &crate_name,
+        cfg: &nanorust_syntax::expand::HOST_CFG,
+        env: Some(&[]),
+        library: Some(library),
+    };
+    nanorust_syntax::expand::expand_with(&source, &options).map_err(|error| format!("{error:?}"))
+}
+
+fn expand_compare(path: &str, edition: Edition) -> Result<usize, String> {
+    let library = standard_library();
+    let expansion = expand_file(path, edition, &library)?;
     let edition_text = match edition {
         Edition::E2015 => "2015",
         Edition::E2018 => "2018",
@@ -324,11 +380,17 @@ fn main() -> ExitCode {
         }
         Some("expand") if arguments.len() >= 2 => {
             let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
-            let source = std::fs::read_to_string(&arguments[1]).expect("read");
-            match nanorust_syntax::expand::expand(&source, edition) {
+            let library = standard_library();
+            match expand_file(&arguments[1], edition, &library) {
                 Ok(expansion) => {
                     print!("{}", expansion.source);
-                    eprintln!("expanded {} invocations in {} passes", expansion.expanded, expansion.passes);
+                    eprintln!(
+                        "expanded {} invocations in {} passes ({} library macros), unsupported: {:?}",
+                        expansion.expanded,
+                        expansion.passes,
+                        library.len(),
+                        expansion.unsupported
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
