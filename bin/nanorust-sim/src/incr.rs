@@ -31,10 +31,11 @@ enum Edit {
     Env,
     AddItem,
     RemoveItem,
+    Worktree,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 15] = [
+    const RANDOM: [Edit; 16] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -50,15 +51,16 @@ impl Edit {
         Edit::Env,
         Edit::AddItem,
         Edit::RemoveItem,
+        Edit::Worktree,
     ];
 
     fn neutral(self) -> bool {
-        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank)
+        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree)
     }
 
     fn needed(self) -> u64 {
         match self {
-            Edit::Touch | Edit::Comment | Edit::Blank => 0,
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree => 0,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
             Edit::KnobBody | Edit::Env | Edit::AddItem | Edit::RemoveItem => 1,
             Edit::KnobInline | Edit::KnobGeneric | Edit::Signature | Edit::Feature => 2,
@@ -307,7 +309,7 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
-        Edit::Touch => true,
+        Edit::Touch | Edit::Worktree => true,
         Edit::Comment | Edit::Blank => {
             let in_binary = prng.chance(300);
             let text = if in_binary { &mut workspace.binary } else { &mut workspace.library };
@@ -451,13 +453,12 @@ fn compiled_crates(stderr: &str) -> u64 {
 struct Runner<'a> {
     settings: &'a Settings,
     cargo: PathBuf,
-    ws: PathBuf,
     work: PathBuf,
     optimize: bool,
 }
 
 impl Runner<'_> {
-    fn build(&self, nanorust: Option<bool>, target: &Path, env: &Option<String>) -> Result<Built, BuildError> {
+    fn build(&self, ws: &Path, nanorust: Option<bool>, target: &Path, env: &Option<String>) -> Result<Built, BuildError> {
         let mut command = match nanorust {
             None => {
                 let mut command = Command::new(&self.cargo);
@@ -484,7 +485,7 @@ impl Runner<'_> {
             }
         };
         command
-            .current_dir(&self.ws)
+            .current_dir(ws)
             .arg("build")
             .arg("--offline")
             .env("CARGO_TARGET_DIR", target);
@@ -544,7 +545,6 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let runner = Runner {
         settings,
         cargo: settings.toolchain.rustc.with_file_name("cargo"),
-        ws: work.join("ws"),
         work: work.clone(),
         optimize,
     };
@@ -572,10 +572,12 @@ fn run_steps(
         let other = index + prng.index(edits.len() - index);
         edits.swap(index, other);
     }
-    let write = |workspace: &Workspace| {
+    let mut checkout = 0;
+    let mut ws = runner.work.join("ws0");
+    let write = |workspace: &Workspace, ws: &Path| {
         workspace
             .write(
-                &runner.ws,
+                ws,
                 runner.optimize,
                 program.overflow_checks,
                 program.codegen_units,
@@ -583,15 +585,15 @@ fn run_steps(
             )
             .map_err(|error| incremental("Harness", seed, error, &[], workspace))
     };
-    write(&workspace)?;
-    let incremental_target = runner.work.join("incremental");
+    write(&workspace, &ws)?;
+    let mut incremental_target = runner.work.join("incremental0");
     let mut history: Vec<String> = vec!["initial".to_string()];
     let mut step = 0;
     let mut pending: Option<Edit> = None;
     loop {
         let reference_target = runner.work.join("llvm");
         let _ = std::fs::remove_dir_all(&reference_target);
-        let reference = match runner.build(None, &reference_target, &workspace.knobs.env) {
+        let reference = match runner.build(&ws, None, &reference_target, &workspace.knobs.env) {
             Ok(built) => built.outcome,
             Err(BuildError::Timeout) => return Ok(()),
             Err(BuildError::Failed(detail)) => {
@@ -622,7 +624,7 @@ fn run_steps(
         }
         let _ = std::fs::remove_dir_all(&reference_target);
         stats.runs += 1;
-        let incremental_build = match runner.build(Some(true), &incremental_target, &workspace.knobs.env) {
+        let incremental_build = match runner.build(&ws, Some(true), &incremental_target, &workspace.knobs.env) {
             Ok(built) => built,
             Err(BuildError::Timeout) => {
                 return Err(incremental(
@@ -672,7 +674,7 @@ fn run_steps(
         }
         let clean_target = runner.work.join("clean");
         let _ = std::fs::remove_dir_all(&clean_target);
-        match runner.build(Some(false), &clean_target, &workspace.knobs.env) {
+        match runner.build(&ws, Some(false), &clean_target, &workspace.knobs.env) {
             Ok(clean) => {
                 stats.runs += 1;
                 if clean.outcome != reference {
@@ -711,11 +713,14 @@ fn run_steps(
         let applied = apply(edit, &mut workspace, prng, step as u64);
         let edit = if applied { edit } else { Edit::Touch };
         history.push(format!("{edit:?}"));
-        write(&workspace)?;
+        if edit == Edit::Worktree {
+            checkout += 1;
+            ws = runner.work.join(format!("ws{checkout}"));
+            incremental_target = runner.work.join(format!("incremental{checkout}"));
+        }
+        write(&workspace, &ws)?;
         if edit == Edit::Touch {
-            let target = runner
-                .ws
-                .join(["knobs/src/lib.rs", "genlib/src/lib.rs", "main/src/main.rs"][prng.index(3)]);
+            let target = ws.join(["knobs/src/lib.rs", "genlib/src/lib.rs", "main/src/main.rs"][prng.index(3)]);
             let bytes =
                 std::fs::read(&target).map_err(|error| incremental("Harness", seed, format!("read: {error}"), &history, &workspace))?;
             std::thread::sleep(Duration::from_millis(20));
