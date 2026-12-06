@@ -77,6 +77,37 @@ impl Gen {
         };
         let fields: Vec<Ty> = (0..count).map(|_| self.ty(2)).collect();
         self.structs.push(fields.clone());
+        let scalar = fields
+            .iter()
+            .all(|field| matches!(field, Ty::Int(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char));
+        let packed = scalar && self.chance(250);
+        self.packed.push(packed);
+        let repr = if packed {
+            self.prng
+                .pick(&[
+                    "#[repr(C, packed)]
+",
+                    "#[repr(packed(2))]
+",
+                    "#[repr(packed)]
+",
+                ])
+                .to_string()
+        } else {
+            self.prng
+                .pick(&[
+                    "",
+                    "",
+                    "",
+                    "#[repr(C)]
+",
+                    "#[repr(align(16))]
+",
+                    "#[repr(C, align(32))]
+",
+                ])
+                .to_string()
+        };
         let copy = if self.is_copy(&Ty::Struct(index)) { "Clone, Copy" } else { "Clone" };
         let declared: Vec<String> = fields
             .iter()
@@ -84,7 +115,13 @@ impl Gen {
             .map(|(field, ty)| format!("    pub f{field}: {},\n", ty.name()))
             .collect();
         let hashed: Vec<String> = (0..fields.len())
-            .map(|field| format!("        a = mix(a, self.f{field}.hsh());\n"))
+            .map(|field| {
+                if packed {
+                    format!("        a = mix(a, {{ self.f{field} }}.hsh());\n")
+                } else {
+                    format!("        a = mix(a, self.f{field}.hsh());\n")
+                }
+            })
             .collect();
         let drop = if copy == "Clone" && self.chance(400) {
             format!("\nimpl Drop for S{index} {{\n    fn drop(&mut self) {{\n        drop_note(self.hsh() ^ {index});\n    }}\n}}\n")
@@ -92,7 +129,7 @@ impl Gen {
             String::new()
         };
         format!(
-            "#[derive({copy}, Debug, PartialEq)]\npub struct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n{drop}",
+            "{repr}#[derive({copy}, Debug, PartialEq)]\npub struct S{index} {{\n{}}}\n\nimpl Hsh for S{index} {{\n    fn hsh(&self) -> u64 {{\n        let mut a: u64 = {};\n{}        a\n    }}\n}}\n{drop}",
             declared.concat(),
             0x51 + index,
             hashed.concat()

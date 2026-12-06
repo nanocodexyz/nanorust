@@ -73,6 +73,7 @@ enum Step {
 pub struct Gen {
     pub prng: Prng,
     pub structs: Vec<Vec<Ty>>,
+    pub packed: Vec<bool>,
     pub enums: Vec<Vec<Variant>>,
     pub traits: Vec<Vec<Ty>>,
     pub sigs: Vec<Sig>,
@@ -108,6 +109,7 @@ impl Gen {
         Gen {
             prng,
             structs: Vec::new(),
+            packed: Vec::new(),
             enums: Vec::new(),
             traits: Vec::new(),
             sigs: Vec::new(),
@@ -442,7 +444,7 @@ impl Gen {
         declared && !self.frozen.contains(&var.name) && !self.copy_only
     }
 
-    fn walk(&self, ty: &Ty, want: &Ty, depth: u32, path: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+    fn walk(&self, ty: &Ty, want: &Ty, depth: u32, writable: bool, path: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
         if ty == want {
             out.push(path.clone());
         }
@@ -453,25 +455,28 @@ impl Gen {
             Ty::Tuple(items) => {
                 for (index, item) in items.iter().enumerate() {
                     path.push(Step::TupleField(index));
-                    self.walk(item, want, depth - 1, path, out);
+                    self.walk(item, want, depth - 1, writable, path, out);
                     path.pop();
                 }
             }
             Ty::Struct(index) => {
+                if writable && self.packed[*index] {
+                    return;
+                }
                 for (field, item) in self.structs[*index].iter().enumerate() {
                     path.push(Step::Field(field));
-                    self.walk(item, want, depth - 1, path, out);
+                    self.walk(item, want, depth - 1, writable, path, out);
                     path.pop();
                 }
             }
             Ty::Array(item, length) => {
                 path.push(Step::Index(*length));
-                self.walk(item, want, depth - 1, path, out);
+                self.walk(item, want, depth - 1, writable, path, out);
                 path.pop();
             }
             Ty::Boxed(item) => {
                 path.push(Step::Deref);
-                self.walk(item, want, depth - 1, path, out);
+                self.walk(item, want, depth - 1, writable, path, out);
                 path.pop();
             }
             _ => {}
@@ -489,7 +494,7 @@ impl Gen {
                 continue;
             }
             let mut paths = Vec::new();
-            self.walk(&var.ty, want, PLACE_DEPTH_MAX, &mut Vec::new(), &mut paths);
+            self.walk(&var.ty, want, PLACE_DEPTH_MAX, writable, &mut Vec::new(), &mut paths);
             for path in paths {
                 candidates.push((var.clone(), path));
             }
@@ -500,7 +505,18 @@ impl Gen {
         let (var, path) = candidates[self.prng.index(candidates.len())].clone();
         let mut text = var.root();
         let mut arguments = Vec::new();
+        let mut crossed_packed = false;
+        let mut current = var.ty.clone();
         for step in path {
+            match (&current, step) {
+                (Ty::Struct(index), Step::Field(field)) => {
+                    crossed_packed |= self.packed[*index];
+                    current = self.structs[*index][field].clone();
+                }
+                (Ty::Tuple(items), Step::TupleField(field)) => current = items[field].clone(),
+                (Ty::Array(item, _), Step::Index(_)) | (Ty::Boxed(item), Step::Deref) => current = (**item).clone(),
+                _ => {}
+            }
             match step {
                 Step::Field(index) => text = format!("{text}.f{index}"),
                 Step::TupleField(index) => text = format!("{text}.{index}"),
@@ -518,6 +534,9 @@ impl Gen {
                     }
                 }
             }
+        }
+        if crossed_packed {
+            text = format!("{{ {text} }}");
         }
         Some(Expr::op(want.clone(), text, arguments))
     }
