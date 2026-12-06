@@ -44,6 +44,7 @@ pub enum Canary {
     VerifyIgnoresStdout,
     X86MirrorKeepsDefs,
     X86LayoutFallthrough,
+    X86FramelessIncoming,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
@@ -115,6 +116,7 @@ impl Canary {
         Canary::VerifyIgnoresStdout,
         Canary::X86MirrorKeepsDefs,
         Canary::X86LayoutFallthrough,
+        Canary::X86FramelessIncoming,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
@@ -155,6 +157,7 @@ impl Canary {
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
             Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
+            Canary::X86FramelessIncoming => "x86-frameless-incoming",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
@@ -200,6 +203,7 @@ impl Canary {
             | Canary::AllocatorSkipsClobberRestore
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough
+            | Canary::X86FramelessIncoming
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
         }

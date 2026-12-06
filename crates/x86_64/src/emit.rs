@@ -14,6 +14,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
+pub const RETURN_ADDRESS_BYTES: u64 = 8;
 pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -205,10 +206,18 @@ pub struct Frame {
     pub spill_base: u32,
     pub align_max: u32,
     pub frame_bytes: u32,
+    pub frame_pointer: bool,
 }
 
 impl Frame {
-    pub fn layout(slots: &[(u32, u32)], spill_slots: u32, outgoing_bytes: u32, outgoing_align: u32, used: PRegSet) -> Option<Frame> {
+    pub fn layout(
+        slots: &[(u32, u32)],
+        spill_slots: u32,
+        outgoing_bytes: u32,
+        outgoing_align: u32,
+        used: PRegSet,
+        leaf: bool,
+    ) -> Option<Frame> {
         let saved: Vec<Gpr> = CALLEE_SAVED
             .iter()
             .copied()
@@ -230,8 +239,17 @@ impl Frame {
                 return None;
             }
         }
-        let total = (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES));
-        if total > u64::from(FRAME_BYTES_MAX) {
+        let frame_pointer = align_max > STACK_ALIGN_BYTES;
+        let frame_bytes = if frame_pointer {
+            (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES)) - saved_bytes
+        } else if leaf && cursor == 0 {
+            0
+        } else {
+            (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
+                - saved_bytes
+                - RETURN_ADDRESS_BYTES
+        };
+        if frame_bytes + saved_bytes > u64::from(FRAME_BYTES_MAX) {
             return None;
         }
         Some(Frame {
@@ -240,7 +258,8 @@ impl Frame {
             spill_slots,
             spill_base,
             align_max,
-            frame_bytes: (total - saved_bytes) as u32,
+            frame_bytes: frame_bytes as u32,
+            frame_pointer,
         })
     }
 
@@ -317,7 +336,19 @@ impl Emitter<'_> {
                     disp,
                 }
             }
-            Amode::Incoming { offset } => Mem::base(Gpr::Rbp, 16 + offset),
+            Amode::Incoming { offset } => {
+                if self.frame.frame_pointer {
+                    Mem::base(Gpr::Rbp, 16 + offset)
+                } else {
+                    let saved = if armed(Canary::X86FramelessIncoming) {
+                        0
+                    } else {
+                        self.frame.saved_bytes()
+                    };
+                    let above = self.frame.frame_bytes + saved + RETURN_ADDRESS_BYTES as u32;
+                    Mem::base(Gpr::Rsp, above as i32 + offset)
+                }
+            }
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
             Amode::Label { label, addend } => {
@@ -338,6 +369,32 @@ impl Emitter<'_> {
     }
 
     pub fn prologue(&mut self, cfi: &mut Vec<(u32, Cfi)>) {
+        if !self.frame.frame_pointer {
+            for index in 0..self.frame.saved.len() {
+                let src = self.frame.saved[index];
+                self.put(Inst::Push { src });
+                let pushed = 8 * (index as i64 + 1);
+                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(8 + pushed)));
+                cfi.push((
+                    self.encoder.offset(),
+                    Cfi::Offset {
+                        register: dwarf_register(src),
+                        cfa_offset: -8 - pushed,
+                    },
+                ));
+            }
+            if self.frame.frame_bytes > 0 {
+                self.put(Inst::AluRI {
+                    op: AluOp::Sub,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    imm: self.frame.frame_bytes as i32,
+                });
+                let total = 8 + i64::from(self.frame.saved_bytes()) + i64::from(self.frame.frame_bytes);
+                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
+            }
+            return;
+        }
         self.put(Inst::Push { src: Gpr::Rbp });
         cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(16)));
         cfi.push((
@@ -384,6 +441,22 @@ impl Emitter<'_> {
     }
 
     pub fn epilogue(&mut self) {
+        if !self.frame.frame_pointer {
+            if self.frame.frame_bytes > 0 {
+                self.put(Inst::AluRI {
+                    op: AluOp::Add,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    imm: self.frame.frame_bytes as i32,
+                });
+            }
+            for index in (0..self.frame.saved.len()).rev() {
+                let dst = self.frame.saved[index];
+                self.put(Inst::Pop { dst });
+            }
+            self.put(Inst::Ret);
+            return;
+        }
         if self.frame.saved.is_empty() {
             self.put(Inst::MovRR {
                 width: Width::W64,

@@ -2,7 +2,7 @@ use crate::emit::{Frame, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
 use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
-use crate::minst::LANDING_PAD_NONE;
+use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
 use nanorust_codegen::{Allocation, Allocator, MachineEnv, RegClass};
@@ -95,6 +95,11 @@ impl Compiler {
             lowered.outgoing_bytes,
             lowered.outgoing_align,
             self.allocation.used,
+            !lowered
+                .func
+                .insts
+                .iter()
+                .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. })),
         ) else {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         };
