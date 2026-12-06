@@ -162,6 +162,20 @@ fn lane_binary(fx: &mut FunctionCx<'_, '_>, op: &str, ty: Type, a: Value, b: Val
             fx.convert_int(distance, ty, false)?
         }
         "addp" => fx.b.binary(BinaryOp::Iadd, a, b),
+        "sqdmulh" | "sqrdmulh" => {
+            let x = fx.convert_int(a, Type::I128, true)?;
+            let y = fx.convert_int(b, Type::I128, true)?;
+            let product = fx.b.binary(BinaryOp::Imul, x, y);
+            let two = imm(fx, Type::I128, 2);
+            let mut doubled = fx.b.binary(BinaryOp::Imul, product, two);
+            if op == "sqrdmulh" {
+                let half = imm(fx, Type::I128, 1i128 << (ty.bits() - 1));
+                doubled = fx.b.binary(BinaryOp::Iadd, doubled, half);
+            }
+            let bits = imm(fx, Type::I128, i128::from(ty.bits()));
+            let high = fx.b.binary(BinaryOp::Sshr, doubled, bits);
+            clamp(fx, high, ty, true)?
+        }
         "ushl" | "sshl" => {
             let byte = fx.convert_int(b, Type::I8, false)?;
             let count = fx.convert_int(byte, Type::I64, true)?;
@@ -269,6 +283,62 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 let wide = fx.convert_int(lane, Type::I128, source_signed)?;
                 let narrowed = clamp(fx, wide, shape.ty, result_signed)?;
                 st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("sqshrn" | "uqshrn" | "sqshrun" | "sqrshrn" | "uqrshrn" | "sqrshrun", [narrow]) => {
+            let Some(shape) = shape(narrow) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let source_ty = match shape.ty {
+                Type::I8 => Type::I16,
+                Type::I16 => Type::I32,
+                _ => Type::I64,
+            };
+            let source_signed = op.starts_with('s');
+            let result_signed = source_signed && !op.ends_with("un");
+            let rounding = op.contains("rshr");
+            let amount = values[1].load_scalar(fx)?;
+            let amount = fx.convert_int(amount, Type::I128, false)?;
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let lane = ld(fx, ptr, source_ty, index);
+                let mut wide = fx.convert_int(lane, Type::I128, source_signed)?;
+                if rounding {
+                    let one = imm(fx, Type::I128, 1);
+                    let less = fx.b.binary(BinaryOp::Isub, amount, one);
+                    let half = fx.b.binary(BinaryOp::Ishl, one, less);
+                    wide = fx.b.binary(BinaryOp::Iadd, wide, half);
+                }
+                let shifted = fx.b.binary(BinaryOp::Sshr, wide, amount);
+                let narrowed = clamp(fx, shifted, shape.ty, result_signed)?;
+                st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("uaddlp" | "saddlp", [result, source]) => {
+            let (Some(result_shape), Some(source_shape)) = (shape(result), shape(source)) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || source_shape.count != 2 * result_shape.count {
+                return Ok(false);
+            }
+            let signed = op == "saddlp";
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..result_shape.count {
+                let x = ld(fx, ptr, source_shape.ty, 2 * index);
+                let y = ld(fx, ptr, source_shape.ty, 2 * index + 1);
+                let x = fx.convert_int(x, result_shape.ty, signed)?;
+                let y = fx.convert_int(y, result_shape.ty, signed)?;
+                let sum = fx.b.binary(BinaryOp::Iadd, x, y);
+                st(fx, out, index, sum);
             }
             finish(fx, dest, temp)?;
             Ok(true)
