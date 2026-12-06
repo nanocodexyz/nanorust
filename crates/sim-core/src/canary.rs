@@ -66,6 +66,7 @@ pub enum Canary {
     Aarch64CrcPolynomial,
     LocalSkipsGlobalStore,
     LocalInheritsAnyBlock,
+    LocalPinsClobbered,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -204,6 +205,7 @@ impl Canary {
         Canary::Aarch64CrcPolynomial,
         Canary::LocalSkipsGlobalStore,
         Canary::LocalInheritsAnyBlock,
+        Canary::LocalPinsClobbered,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -315,6 +317,7 @@ impl Canary {
             Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
             Canary::LocalSkipsGlobalStore => "local-skips-global-store",
             Canary::LocalInheritsAnyBlock => "local-inherits-any-block",
+            Canary::LocalPinsClobbered => "local-pins-clobbered",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -434,7 +437,8 @@ impl Canary {
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide
             | Canary::LocalSkipsGlobalStore
-            | Canary::LocalInheritsAnyBlock => Check::Native,
+            | Canary::LocalInheritsAnyBlock
+            | Canary::LocalPinsClobbered => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses

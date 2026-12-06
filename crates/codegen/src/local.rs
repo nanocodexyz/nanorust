@@ -6,6 +6,11 @@ use crate::regalloc::{Allocation, EDIT_STAGE_EDGE, EDIT_STAGE_OPERAND, Edit, Mac
 const NONE: u32 = u32::MAX;
 const BLOCK_MANY: u32 = u32::MAX - 1;
 const HOME_NONE: u8 = u8::MAX;
+const PIN_WEIGHT_MIN: u32 = 2;
+const PIN_WEIGHT_SAVED_MIN: u32 = 4;
+const USE_HINT_DISTANCE_MAX: u32 = 16;
+const LOCAL_REGISTERS_MIN: usize = 8;
+const LOCAL_REGISTERS_MARGIN: usize = 2;
 
 #[derive(Default)]
 pub struct LocalAllocator {
@@ -19,10 +24,18 @@ pub struct LocalAllocator {
     occupant: Vec<u32>,
     pending: Vec<PRegSet>,
     sole_pred: Vec<u32>,
+    weight: Vec<u32>,
+    pin: Vec<u8>,
+    ranked: Vec<(u32, u32)>,
+    touched: PRegSet,
+    calls: bool,
+    pressure: usize,
+    reserved: PRegSet,
     free_slots: Vec<u32>,
     moves: [Vec<Move>; 2],
     resolved: Vec<Move>,
     dying: Vec<u32>,
+    stolen: Vec<u32>,
     occupied: PRegSet,
     next_slot: u32,
 }
@@ -43,10 +56,11 @@ impl LocalAllocator {
         out.operand_pregs.clear();
         self.collect(func);
         self.scan_blocks(func);
+        self.choose_pins(func, env);
         self.next_slot = 0;
         self.free_slots.clear();
         for vreg in 0..self.block_of.len() {
-            if self.block_of[vreg] == BLOCK_MANY {
+            if self.block_of[vreg] == BLOCK_MANY && self.pin[vreg] == HOME_NONE {
                 self.slot[vreg] = self.next_slot;
                 self.next_slot += 1;
             }
@@ -87,6 +101,12 @@ impl LocalAllocator {
         reset(&mut self.dirty, vregs, false);
         reset(&mut self.pending, func.insts.len(), PRegSet::EMPTY);
         reset(&mut self.sole_pred, func.blocks.len(), NONE);
+        reset(&mut self.weight, vregs, 0);
+        reset(&mut self.pin, vregs, HOME_NONE);
+        self.touched = PRegSet::EMPTY;
+        self.calls = false;
+        self.pressure = 0;
+        self.reserved = PRegSet::EMPTY;
     }
 
     fn note(&mut self, vreg: u32, block: u32, inst: u32, defines: bool) {
@@ -100,6 +120,35 @@ impl LocalAllocator {
         };
         let last = &mut self.last_use[vreg as usize];
         *last = (*last).max(inst);
+        self.weight[vreg as usize] += 1;
+    }
+
+    fn choose_pins<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv) {
+        let class = RegClass::Int;
+        let order = &env.order[class.index()];
+        let ignores_writes = nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalPinsClobbered);
+        let touched = self.touched;
+        let mut free = order.iter().copied().filter(|preg| ignores_writes || !touched.contains(*preg));
+        let limit = order
+            .len()
+            .saturating_sub(LOCAL_REGISTERS_MIN.max(self.pressure + LOCAL_REGISTERS_MARGIN));
+        let weight_min = if self.calls { PIN_WEIGHT_SAVED_MIN } else { PIN_WEIGHT_MIN };
+        self.ranked.clear();
+        for vreg in 0..self.weight.len() {
+            if self.block_of[vreg] == BLOCK_MANY && self.weight[vreg] >= weight_min && func.vreg_classes[vreg] == class {
+                self.ranked.push((u32::MAX - self.weight[vreg], vreg as u32));
+            }
+        }
+        self.ranked.sort_unstable();
+        for index in 0..self.ranked.len().min(limit) {
+            let Some(preg) = free.next() else {
+                break;
+            };
+            let vreg = self.ranked[index].1 as usize;
+            self.pin[vreg] = preg.index() as u8;
+            self.home[vreg] = preg.index() as u8;
+            self.reserved.insert(preg);
+        }
     }
 
     fn scan_blocks<I: MachInst>(&mut self, func: &MachFunction<I>) {
@@ -107,6 +156,7 @@ impl LocalAllocator {
             let index = index as u32;
             for param in func.block_params(index) {
                 self.block_of[param.index()] = BLOCK_MANY;
+                self.weight[param.index()] += 1;
             }
             for inst in block.insts_start..block.insts_end {
                 for position in self.starts[inst as usize]..self.starts[inst as usize + 1] {
@@ -128,9 +178,13 @@ impl LocalAllocator {
             for inst in (block.insts_start..block.insts_end).rev() {
                 let mut defined = PRegSet::EMPTY;
                 let mut used = PRegSet::EMPTY;
+                let clobbers = func.insts[inst as usize].clobbers();
+                self.calls |= !clobbers.is_empty();
+                self.touched = self.touched.union(clobbers);
                 for position in self.starts[inst as usize]..self.starts[inst as usize + 1] {
                     let operand = self.operands[position as usize];
                     if let Reg::Physical(preg) = operand.reg {
+                        self.touched.insert(preg);
                         match operand.kind {
                             OperandKind::Def => defined.insert(preg),
                             OperandKind::Use => used.insert(preg),
@@ -143,6 +197,8 @@ impl LocalAllocator {
                 }
                 pending = PRegSet((pending.0 & !defined.0) | used.0);
                 self.pending[inst as usize] = pending;
+                let operands = (self.starts[inst as usize + 1] - self.starts[inst as usize]) as usize;
+                self.pressure = self.pressure.max(operands + pending.0.count_ones() as usize);
             }
         }
     }
@@ -181,6 +237,9 @@ impl LocalAllocator {
     }
 
     fn release(&mut self, vreg: u32) {
+        if self.pin[vreg as usize] != HOME_NONE {
+            return;
+        }
         let home = self.home[vreg as usize];
         if home != HOME_NONE {
             self.occupant[home as usize] = NONE;
@@ -227,6 +286,7 @@ impl LocalAllocator {
 
     fn choose(&mut self, class: RegClass, env: &MachineEnv, blocked: PRegSet, inst: u32, out: &mut Allocation) -> PReg {
         let order = &env.order[class.index()];
+        let blocked = blocked.union(self.reserved);
         let taken = blocked.union(self.occupied);
         if let Some(preg) = order.iter().copied().find(|preg| !taken.contains(*preg)) {
             return preg;
@@ -319,7 +379,10 @@ impl LocalAllocator {
                     continue;
                 }
                 let class = func.vreg_classes[vreg.index()];
-                let preg = self.choose(class, env, locked, inst, out);
+                let preg = match self.load_hint(func, env, inst, vreg.0) {
+                    Some(preg) => preg,
+                    None => self.choose(class, env, locked, inst, out),
+                };
                 let slot = self.slot_of(vreg.0);
                 Self::edit(
                     out,
@@ -337,6 +400,7 @@ impl LocalAllocator {
                 locked.insert(preg);
             }
             self.dying.clear();
+            self.stolen.clear();
             for position in first..last {
                 let operand = self.operands[position];
                 if let Reg::Virtual(vreg) = operand.reg
@@ -371,6 +435,7 @@ impl LocalAllocator {
                     continue;
                 };
                 if operand.kind != OperandKind::Def
+                    || self.pin[vreg.index()] != HOME_NONE
                     || self.home[vreg.index()] != HOME_NONE && self.occupant[self.home[vreg.index()] as usize] == vreg.0
                 {
                     if operand.kind != OperandKind::Use {
@@ -380,7 +445,14 @@ impl LocalAllocator {
                     continue;
                 }
                 let class = func.vreg_classes[vreg.index()];
-                let preg = self.choose(class, env, def_blocked, inst, out);
+                let hint = match self.copy_hint(func, env, block, inst, vreg.0, def_blocked) {
+                    Some(preg) => Some(preg),
+                    None => self.use_hint(func, env, inst, vreg.0, def_blocked),
+                };
+                let preg = match hint {
+                    Some(preg) => preg,
+                    None => self.choose(class, env, def_blocked, inst, out),
+                };
                 self.home[vreg.index()] = preg.index() as u8;
                 self.occupant[preg.index()] = vreg.0;
                 self.occupied.insert(preg);
@@ -397,6 +469,9 @@ impl LocalAllocator {
                     }
                 };
                 out.operand_pregs.push(preg);
+            }
+            for &vreg in &self.stolen {
+                self.home[vreg as usize] = HOME_NONE;
             }
             for &vreg in &self.dying {
                 self.home[vreg as usize] = HOME_NONE;
@@ -416,6 +491,9 @@ impl LocalAllocator {
                             .iter()
                             .any(|other| other.reg == operand.reg && other.kind != OperandKind::Use)
                 {
+                    continue;
+                }
+                if self.pin[vreg.index()] != HOME_NONE {
                     continue;
                 }
                 let home = PReg::from_index(self.home[vreg.index()] as usize);
@@ -444,6 +522,87 @@ impl LocalAllocator {
                 if vreg != NONE {
                     self.release(vreg);
                 }
+            }
+        }
+    }
+
+    fn hintable(&self, env: &MachineEnv, class: RegClass, preg: PReg) -> bool {
+        preg.class() == class
+            && !self.reserved.contains(preg)
+            && self.occupant[preg.index()] == NONE
+            && env.order[class.index()].contains(&preg)
+    }
+
+    fn load_hint<I: MachInst>(&self, func: &MachFunction<I>, env: &MachineEnv, inst: u32, vreg: u32) -> Option<PReg> {
+        let (Reg::Physical(target), Reg::Virtual(source)) = func.insts[inst as usize].copy_regs()? else {
+            return None;
+        };
+        let class = func.vreg_classes[vreg as usize];
+        (source.0 == vreg && self.hintable(env, class, target) && !self.pending[inst as usize].contains(target)).then_some(target)
+    }
+
+    fn use_hint<I: MachInst>(&self, func: &MachFunction<I>, env: &MachineEnv, inst: u32, vreg: u32, blocked: PRegSet) -> Option<PReg> {
+        let last = self.last_use[vreg as usize];
+        if self.global(vreg) || last <= inst || last - inst > USE_HINT_DISTANCE_MAX {
+            return None;
+        }
+        let (Reg::Physical(target), Reg::Virtual(source)) = func.insts[last as usize].copy_regs()? else {
+            return None;
+        };
+        let class = func.vreg_classes[vreg as usize];
+        if source.0 != vreg || blocked.contains(target) || !self.hintable(env, class, target) {
+            return None;
+        }
+        for between in inst + 1..last {
+            if self.pending[between as usize].contains(target) || func.insts[between as usize].clobbers().contains(target) {
+                return None;
+            }
+            let operands = &self.operands[self.starts[between as usize] as usize..self.starts[between as usize + 1] as usize];
+            if operands.iter().any(|operand| operand.reg == Reg::Physical(target)) {
+                return None;
+            }
+        }
+        Some(target)
+    }
+
+    fn copy_hint<I: MachInst>(
+        &mut self,
+        func: &MachFunction<I>,
+        env: &MachineEnv,
+        block: u32,
+        inst: u32,
+        vreg: u32,
+        blocked: PRegSet,
+    ) -> Option<PReg> {
+        let (Reg::Virtual(target), source) = func.insts[inst as usize].copy_regs()? else {
+            return None;
+        };
+        if target.0 != vreg {
+            return None;
+        }
+        let class = func.vreg_classes[vreg as usize];
+        match source {
+            Reg::Physical(preg) => {
+                let next = inst + 1;
+                let live_after = next < func.blocks[block as usize].insts_end && self.pending[next as usize].contains(preg);
+                (self.hintable(env, class, preg) && !live_after).then_some(preg)
+            }
+            Reg::Virtual(source) => {
+                let home = self.home[source.index()];
+                if home == HOME_NONE || self.pin[source.index()] != HOME_NONE {
+                    return None;
+                }
+                let preg = PReg::from_index(home as usize);
+                if self.occupant[preg.index()] == NONE && !blocked.contains(preg) {
+                    return Some(preg);
+                }
+                if self.occupant[preg.index()] == source.0 && self.global(source.0) && !self.dirty[source.index()] {
+                    self.occupant[preg.index()] = NONE;
+                    self.occupied.0 &= !(1u64 << preg.index());
+                    self.stolen.push(source.0);
+                    return Some(preg);
+                }
+                None
             }
         }
     }
@@ -491,7 +650,11 @@ impl LocalAllocator {
             } else {
                 Location::Slot(self.slot_of(arg.0))
             };
-            let to = Location::Slot(self.slot_of(param.0));
+            let to = if self.pin[param.index()] != HOME_NONE {
+                Location::Reg(PReg::from_index(self.pin[param.index()] as usize))
+            } else {
+                Location::Slot(self.slot_of(param.0))
+            };
             let class = func.vreg_classes[param.index()];
             self.moves[class.index()].push(Move { from, to });
         }
