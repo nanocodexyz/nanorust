@@ -1,0 +1,729 @@
+use crate::programs::{RUN_TIMEOUT_SECONDS, Settings, difference, first_lines};
+use crate::rust::stmt::generate;
+use crate::toolchain::{Outcome, run_command};
+use crate::{Stats, Violation};
+use nanorust_sim_core::{Canary, Check, Prng};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+pub const STEPS_MIN: u64 = 3;
+pub const STEPS_MAX: u64 = 7;
+pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
+pub const ENV_KNOB: &str = "SIM_KNOB";
+pub const TYPES: [&str; 4] = ["u8", "u16", "u32", "u64"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    Touch,
+    Comment,
+    Blank,
+    Rename,
+    Move,
+    Literal,
+    KnobBody,
+    KnobInline,
+    KnobGeneric,
+    Instantiation,
+    Signature,
+    Feature,
+    Env,
+    AddItem,
+    RemoveItem,
+}
+
+impl Edit {
+    const RANDOM: [Edit; 15] = [
+        Edit::Touch,
+        Edit::Comment,
+        Edit::Blank,
+        Edit::Rename,
+        Edit::Move,
+        Edit::Literal,
+        Edit::KnobBody,
+        Edit::KnobInline,
+        Edit::KnobGeneric,
+        Edit::Instantiation,
+        Edit::Signature,
+        Edit::Feature,
+        Edit::Env,
+        Edit::AddItem,
+        Edit::RemoveItem,
+    ];
+
+    fn neutral(self) -> bool {
+        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank)
+    }
+
+    fn needed(self) -> u64 {
+        match self {
+            Edit::Touch | Edit::Comment | Edit::Blank => 0,
+            Edit::Rename | Edit::Move | Edit::Literal => 2,
+            Edit::KnobBody | Edit::Env | Edit::AddItem | Edit::RemoveItem => 1,
+            Edit::KnobInline | Edit::KnobGeneric | Edit::Signature | Edit::Feature => 2,
+            Edit::Instantiation => 1,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Knobs {
+    plain: u64,
+    inline: u64,
+    generic: u64,
+    two_args: bool,
+    ty: usize,
+    flip: bool,
+    env: Option<String>,
+    extras: Vec<u64>,
+}
+
+#[derive(Clone)]
+struct Workspace {
+    knobs: Knobs,
+    library: String,
+    binary: String,
+    knobs_extra: String,
+}
+
+impl Knobs {
+    fn source(&self, extra: &str) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "pub fn knob() -> u64 {{ {} }}", self.plain);
+        let _ = writeln!(out, "#[inline]\npub fn knob_inline() -> u64 {{ {} }}", self.inline);
+        let _ = writeln!(
+            out,
+            "pub fn knob_generic<T: Into<u64>>(x: T) -> u64 {{ x.into().wrapping_mul({}) }}",
+            self.generic
+        );
+        let _ = writeln!(
+            out,
+            "pub fn knob_env() -> u64 {{ option_env!(\"{ENV_KNOB}\").map_or(1, |v| v.len() as u64 + 2) }}"
+        );
+        if self.two_args {
+            out.push_str("pub fn knob_sig(a: u64, b: u64) -> u64 { a.wrapping_mul(31) ^ b }\n");
+        } else {
+            out.push_str("pub fn knob_sig(a: u64) -> u64 { a.wrapping_mul(17) }\n");
+        }
+        for extra in &self.extras {
+            let _ = writeln!(out, "pub fn knob_extra_{extra}() -> u64 {{ {extra} }}");
+        }
+        out.push_str(extra);
+        out
+    }
+
+    fn sig_call(&self) -> &'static str {
+        if self.two_args {
+            "knobs::knob_sig(3, 4)"
+        } else {
+            "knobs::knob_sig(3)"
+        }
+    }
+}
+
+const SIM_BLOCK_START: &str = "// sim knobs begin\n";
+const SIM_BLOCK_END: &str = "// sim knobs end\n";
+
+fn sim_block(knobs: &Knobs) -> String {
+    format!(
+        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
+        knobs.sig_call()
+    )
+}
+
+fn knob_line(knobs: &Knobs) -> String {
+    format!(
+        "    println!(\"knobs {{}} {{}} {{}}\", genlib::sim_knob(), knobs::knob_inline(), knobs::knob_generic(7 as {}));\n",
+        TYPES[knobs.ty]
+    )
+}
+
+impl Workspace {
+    fn new(library: String, binary: String) -> Workspace {
+        let knobs = Knobs {
+            plain: 1,
+            inline: 2,
+            generic: 3,
+            two_args: false,
+            ty: 0,
+            flip: false,
+            env: None,
+            extras: Vec::new(),
+        };
+        let library = format!("{library}\n{}", sim_block(&knobs));
+        let binary = binary.replacen("fn main() {\n", &format!("fn main() {{\n{}", knob_line(&knobs)), 1);
+        Workspace {
+            knobs,
+            library,
+            binary,
+            knobs_extra: String::new(),
+        }
+    }
+
+    fn refresh(&mut self) {
+        let start = self.library.find(SIM_BLOCK_START).expect("sim block");
+        let end = self.library.find(SIM_BLOCK_END).expect("sim block end") + SIM_BLOCK_END.len();
+        self.library.replace_range(start..end, &sim_block(&self.knobs));
+        let line_start = self.binary.find("    println!(\"knobs ").expect("knob line");
+        let line_end = line_start + self.binary[line_start..].find('\n').expect("line end") + 1;
+        self.binary.replace_range(line_start..line_end, &knob_line(&self.knobs));
+    }
+
+    fn write(&self, dir: &Path, optimize: bool, overflow_checks: bool, codegen_units: u32, debuginfo: u32) -> Result<(), String> {
+        let profile = if optimize { "release" } else { "dev" };
+        let files = [
+            (
+                "Cargo.toml".to_string(),
+                format!(
+                    "[workspace]\nmembers = [\"knobs\", \"genlib\", \"main\"]\nresolver = \"2\"\n\n[profile.{profile}]\nopt-level = {}\noverflow-checks = {overflow_checks}\ncodegen-units = {codegen_units}\ndebug = {debuginfo}\n",
+                    if optimize { 3 } else { 0 }
+                ),
+            ),
+            (
+                "knobs/Cargo.toml".to_string(),
+                "[package]\nname = \"knobs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_string(),
+            ),
+            ("knobs/src/lib.rs".to_string(), self.knobs.source(&self.knobs_extra)),
+            (
+                "genlib/Cargo.toml".to_string(),
+                "[package]\nname = \"genlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nknobs = { path = \"../knobs\" }\n\n[features]\nflip = []\n".to_string(),
+            ),
+            ("genlib/src/lib.rs".to_string(), self.library.clone()),
+            (
+                "main/Cargo.toml".to_string(),
+                format!(
+                    "[package]\nname = \"main\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nknobs = {{ path = \"../knobs\" }}\ngenlib = {{ path = \"../genlib\"{} }}\n",
+                    if self.knobs.flip { ", features = [\"flip\"]" } else { "" }
+                ),
+            ),
+            ("main/src/main.rs".to_string(), self.binary.clone()),
+        ];
+        for (name, text) in files {
+            let path = dir.join(&name);
+            if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+                continue;
+            }
+            std::fs::create_dir_all(path.parent().expect("parent")).map_err(|error| format!("mkdir: {error}"))?;
+            std::fs::write(&path, text).map_err(|error| format!("write {name}: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn sources(&self) -> String {
+        format!(
+            "// knobs/src/lib.rs\n{}\n// genlib/src/lib.rs\n{}\n// main/src/main.rs\n{}",
+            self.knobs.source(&self.knobs_extra),
+            self.library,
+            self.binary
+        )
+    }
+}
+
+fn item_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    let mut previous = "";
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("pub fn f") && !previous.starts_with("#[") {
+            starts.push(offset);
+        }
+        previous = line;
+        offset += line.len();
+    }
+    starts
+}
+
+fn item_end(text: &str, start: usize) -> usize {
+    let mut offset = start;
+    for line in text[start..].split_inclusive('\n') {
+        offset += line.len();
+        if line == "}\n" || (offset - line.len() == start && line.trim_end().ends_with('}')) {
+            return offset;
+        }
+    }
+    text.len()
+}
+
+fn function_names(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("pub fn f") else { continue };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !digits.is_empty() {
+            names.push(format!("f{digits}"));
+        }
+    }
+    names
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn rename(text: &str, from: &str, to: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        if text[index..].starts_with(from)
+            && (index == 0 || !is_ident(bytes[index - 1]))
+            && bytes.get(index + from.len()).is_none_or(|byte| !is_ident(*byte))
+        {
+            out.push_str(to);
+            index += from.len();
+        } else {
+            let character = text[index..].chars().next().expect("char");
+            out.push(character);
+            index += character.len_utf8();
+        }
+    }
+    out
+}
+
+fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut found = Vec::new();
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() && (index == 0 || !is_ident(bytes[index - 1])) {
+            let start = index;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+            }
+            let rest = &text[index..];
+            let suffix = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64"]
+                .iter()
+                .find(|suffix| rest.starts_with(**suffix) && rest.as_bytes().get(suffix.len()).is_none_or(|byte| !is_ident(*byte)));
+            if suffix.is_some() && index - start <= 3 {
+                found.push((start, index));
+            }
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
+fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
+    match edit {
+        Edit::Touch => true,
+        Edit::Comment | Edit::Blank => {
+            let in_binary = prng.chance(300);
+            let text = if in_binary { &mut workspace.binary } else { &mut workspace.library };
+            let starts = if in_binary {
+                text.find("fn main() {").into_iter().collect()
+            } else {
+                item_starts(text)
+            };
+            let Some(at) = starts.get(prng.index(starts.len().max(1))).copied() else {
+                return false;
+            };
+            let inserted = if edit == Edit::Comment {
+                format!("// sim edit {step}\n")
+            } else {
+                "\n\n".to_string()
+            };
+            text.insert_str(at, &inserted);
+            true
+        }
+        Edit::Rename => {
+            let names = function_names(&workspace.library);
+            if names.is_empty() {
+                return false;
+            }
+            let from = names[prng.index(names.len())].clone();
+            let to = format!("{from}_r{step}");
+            workspace.library = rename(&workspace.library, &from, &to);
+            workspace.binary = rename(&workspace.binary, &from, &to);
+            true
+        }
+        Edit::Move => {
+            let starts = item_starts(&workspace.library);
+            if starts.len() < 2 {
+                return false;
+            }
+            let start = starts[prng.index(starts.len() - 1)];
+            let end = item_end(&workspace.library, start);
+            let item: String = workspace.library[start..end].to_string();
+            workspace.library.replace_range(start..end, "");
+            let block = workspace.library.find(SIM_BLOCK_START).expect("sim block");
+            workspace.library.insert_str(block, &format!("{item}\n"));
+            true
+        }
+        Edit::Literal => {
+            let from = item_starts(&workspace.library).first().copied().unwrap_or(workspace.library.len());
+            let literals = suffixed_literals(&workspace.library, from);
+            if literals.is_empty() {
+                return false;
+            }
+            let (start, end) = literals[prng.index(literals.len())];
+            let value: u64 = workspace.library[start..end].parse().unwrap_or(0);
+            let next = if value > 0 && prng.chance(500) { value - 1 } else { value + 1 };
+            workspace.library.replace_range(start..end, &next.to_string());
+            true
+        }
+        Edit::KnobBody => {
+            workspace.knobs.plain = workspace.knobs.plain.wrapping_mul(3) + 1 + prng.below(7);
+            true
+        }
+        Edit::KnobInline => {
+            workspace.knobs.inline += 1 + prng.below(5);
+            true
+        }
+        Edit::KnobGeneric => {
+            workspace.knobs.generic += 1 + prng.below(5);
+            true
+        }
+        Edit::Instantiation => {
+            workspace.knobs.ty = (workspace.knobs.ty + 1 + prng.index(TYPES.len() - 1)) % TYPES.len();
+            workspace.refresh();
+            true
+        }
+        Edit::Signature => {
+            workspace.knobs.two_args = !workspace.knobs.two_args;
+            workspace.refresh();
+            true
+        }
+        Edit::Feature => {
+            workspace.knobs.flip = !workspace.knobs.flip;
+            true
+        }
+        Edit::Env => {
+            workspace.knobs.env = match workspace.knobs.env {
+                None => Some("a".to_string()),
+                Some(ref value) if value.len() < 3 => Some(format!("{value}bc")),
+                Some(_) => None,
+            };
+            true
+        }
+        Edit::AddItem => {
+            workspace.knobs.extras.push(step);
+            true
+        }
+        Edit::RemoveItem => {
+            if workspace.knobs.extras.is_empty() {
+                return false;
+            }
+            let index = prng.index(workspace.knobs.extras.len());
+            workspace.knobs.extras.remove(index);
+            true
+        }
+    }
+}
+
+struct Built {
+    outcome: Outcome,
+    compiled: u64,
+}
+
+enum BuildError {
+    Failed(String),
+    Timeout,
+}
+
+fn toolchain_name(rustc: &Path) -> String {
+    rustc
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn compiled_crates(stderr: &str) -> u64 {
+    let Some(line) = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("nanorust: ") && line.contains(" crates: "))
+    else {
+        return 0;
+    };
+    let number_before = |needle: &str| -> u64 {
+        line.find(needle)
+            .and_then(|at| line[..at].rsplit(' ').next())
+            .and_then(|word| word.parse().ok())
+            .unwrap_or(0)
+    };
+    number_before(" compiled and stored") + number_before(" not cacheable")
+}
+
+struct Runner<'a> {
+    settings: &'a Settings,
+    cargo: PathBuf,
+    ws: PathBuf,
+    work: PathBuf,
+    optimize: bool,
+}
+
+impl Runner<'_> {
+    fn build(&self, nanorust: Option<bool>, target: &Path, env: &Option<String>) -> Result<Built, BuildError> {
+        let mut command = match nanorust {
+            None => {
+                let mut command = Command::new(&self.cargo);
+                command.env("RUSTC", &self.settings.toolchain.rustc);
+                command
+            }
+            Some(store) => {
+                let mut command = Command::new(&self.settings.driver);
+                command
+                    .env("NANORUST_HOME", self.work.join("home"))
+                    .env("NANORUST_TOOLCHAIN", toolchain_name(&self.settings.toolchain.rustc))
+                    .env("NANORUST_BACKEND_BY_PATH", "1");
+                if let Some(backend) = &self.settings.toolchain.nanorust {
+                    command.env("NANORUST_BACKEND", backend);
+                }
+                let canary = nanorust_sim_core::armed_canary();
+                if canary != Canary::None {
+                    command.env("NANORUST_CANARY", canary.name());
+                }
+                if !store {
+                    command.arg("--no-store");
+                }
+                command
+            }
+        };
+        command
+            .current_dir(&self.ws)
+            .arg("build")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", target);
+        if self.optimize {
+            command.arg("--release");
+        }
+        match env {
+            Some(value) => command.env(ENV_KNOB, value),
+            None => command.env_remove(ENV_KNOB),
+        };
+        command.env_remove("RUSTC_WRAPPER").env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+        let built = run_command(&mut command, Duration::from_secs(BUILD_TIMEOUT_SECONDS)).map_err(BuildError::Failed)?;
+        if built.status == "timeout" {
+            return Err(BuildError::Timeout);
+        }
+        if built.status != "exit 0" {
+            return Err(BuildError::Failed(format!("{}\n{}", built.status, first_lines(&built.stderr, 30))));
+        }
+        let binary = target.join(if self.optimize { "release" } else { "debug" }).join("main");
+        let timeout = Duration::from_secs(RUN_TIMEOUT_SECONDS);
+        let mut outcome = self.settings.toolchain.run(&binary, timeout).map_err(BuildError::Failed)?;
+        if outcome.status == "timeout" {
+            outcome = self
+                .settings
+                .toolchain
+                .run(&binary, timeout * crate::programs::RETRY_TIMEOUT_FACTOR)
+                .map_err(BuildError::Failed)?;
+        }
+        Ok(Built {
+            outcome,
+            compiled: compiled_crates(&built.stderr),
+        })
+    }
+}
+
+fn incremental(kind: &str, seed: u64, detail: String, history: &[String], workspace: &Workspace) -> Violation {
+    Violation {
+        check: Check::Incremental,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: Some(format!("// edits: {}\n{}", history.join(", "), workspace.sources())),
+    }
+}
+
+pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
+    if settings.toolchain.nanorust.is_none() || !settings.driver.exists() {
+        stats.skipped.insert("incr: no nanorust plugin or driver".to_string());
+        return Ok(());
+    }
+    let program = generate(seed);
+    let (library, binary) = program.split_sources();
+    let mut prng = Prng::new(seed ^ 0x1c4e_3e17_a1b2_c3d4);
+    let optimize = prng.chance(250);
+    let work = settings.work.join(format!("incr-{seed}"));
+    let _ = std::fs::remove_dir_all(&work);
+    let runner = Runner {
+        settings,
+        cargo: settings.toolchain.rustc.with_file_name("cargo"),
+        ws: work.join("ws"),
+        work: work.clone(),
+        optimize,
+    };
+    let result = run_steps(seed, &runner, &mut prng, library, binary, &program, stats);
+    if result.is_ok() && !settings.keep {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    result
+}
+
+fn run_steps(
+    seed: u64,
+    runner: &Runner<'_>,
+    prng: &mut Prng,
+    library: String,
+    binary: String,
+    program: &crate::rust::ast::Program,
+    stats: &mut Stats,
+) -> Result<(), Violation> {
+    let mut workspace = Workspace::new(library, binary);
+    let steps = prng.between(STEPS_MIN, STEPS_MAX);
+    let mut edits: Vec<Edit> = vec![Edit::KnobInline];
+    edits.extend((1..steps).map(|_| *prng.pick(&Edit::RANDOM)));
+    for index in 0..edits.len() {
+        let other = index + prng.index(edits.len() - index);
+        edits.swap(index, other);
+    }
+    let write = |workspace: &Workspace| {
+        workspace
+            .write(
+                &runner.ws,
+                runner.optimize,
+                program.overflow_checks,
+                program.codegen_units,
+                program.debuginfo,
+            )
+            .map_err(|error| incremental("Harness", seed, error, &[], workspace))
+    };
+    write(&workspace)?;
+    let incremental_target = runner.work.join("incremental");
+    let mut history: Vec<String> = vec!["initial".to_string()];
+    let mut step = 0;
+    let mut pending: Option<Edit> = None;
+    loop {
+        let reference_target = runner.work.join("llvm");
+        let _ = std::fs::remove_dir_all(&reference_target);
+        let reference = match runner.build(None, &reference_target, &workspace.knobs.env) {
+            Ok(built) => built.outcome,
+            Err(BuildError::Timeout) => return Ok(()),
+            Err(BuildError::Failed(detail)) => {
+                if step == 0 {
+                    return Err(incremental(
+                        "GeneratorInvalid",
+                        seed,
+                        format!("cargo rejected the workspace: {detail}"),
+                        &history,
+                        &workspace,
+                    ));
+                }
+                return Err(incremental(
+                    "EditInvalid",
+                    seed,
+                    format!(
+                        "edit {} broke the LLVM build: {}",
+                        history.last().expect("edit"),
+                        first_lines(&detail, 12)
+                    ),
+                    &history,
+                    &workspace,
+                ));
+            }
+        };
+        if reference.status == "timeout" || reference.status.starts_with("signal") {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(&reference_target);
+        stats.runs += 1;
+        let incremental_build = match runner.build(Some(true), &incremental_target, &workspace.knobs.env) {
+            Ok(built) => built,
+            Err(BuildError::Timeout) => {
+                return Err(incremental(
+                    "CompilerTimeout",
+                    seed,
+                    "the incremental nanorust build did not finish".to_string(),
+                    &history,
+                    &workspace,
+                ));
+            }
+            Err(BuildError::Failed(detail)) => {
+                if detail.contains("unsupported") {
+                    *stats.unsupported.entry("incr: nanorust unsupported".to_string()).or_insert(0) += 1;
+                    return Ok(());
+                }
+                return Err(incremental(
+                    "IncrementalFailed",
+                    seed,
+                    first_lines(&detail, 12),
+                    &history,
+                    &workspace,
+                ));
+            }
+        };
+        stats.runs += 1;
+        if let Some(edit) = pending {
+            stats.incr_steps += 1;
+            stats.incr_rebuilt += incremental_build.compiled;
+            let over = incremental_build.compiled.saturating_sub(edit.needed());
+            stats.incr_over += over;
+            if edit.neutral() {
+                stats.incr_neutral_rebuilt += incremental_build.compiled;
+            }
+        }
+        if incremental_build.outcome != reference {
+            return Err(incremental(
+                "IncrementalMismatch",
+                seed,
+                format!(
+                    "after {}: llvm clean vs nanorust incremental: {}",
+                    history.join(" > "),
+                    difference(&reference, &incremental_build.outcome)
+                ),
+                &history,
+                &workspace,
+            ));
+        }
+        let clean_target = runner.work.join("clean");
+        let _ = std::fs::remove_dir_all(&clean_target);
+        match runner.build(Some(false), &clean_target, &workspace.knobs.env) {
+            Ok(clean) => {
+                stats.runs += 1;
+                if clean.outcome != reference {
+                    return Err(incremental(
+                        "CleanMismatch",
+                        seed,
+                        format!(
+                            "after {}: llvm clean vs nanorust clean: {}",
+                            history.join(" > "),
+                            difference(&reference, &clean.outcome)
+                        ),
+                        &history,
+                        &workspace,
+                    ));
+                }
+            }
+            Err(BuildError::Timeout) => {
+                return Err(incremental(
+                    "CompilerTimeout",
+                    seed,
+                    "the clean nanorust build did not finish".to_string(),
+                    &history,
+                    &workspace,
+                ));
+            }
+            Err(BuildError::Failed(detail)) => {
+                return Err(incremental("CleanFailed", seed, first_lines(&detail, 12), &history, &workspace));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&clean_target);
+        if step == edits.len() {
+            break;
+        }
+        let edit = edits[step];
+        step += 1;
+        let applied = apply(edit, &mut workspace, prng, step as u64);
+        let edit = if applied { edit } else { Edit::Touch };
+        history.push(format!("{edit:?}"));
+        write(&workspace)?;
+        if edit == Edit::Touch {
+            let target = runner
+                .ws
+                .join(["knobs/src/lib.rs", "genlib/src/lib.rs", "main/src/main.rs"][prng.index(3)]);
+            let bytes =
+                std::fs::read(&target).map_err(|error| incremental("Harness", seed, format!("read: {error}"), &history, &workspace))?;
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&target, bytes)
+                .map_err(|error| incremental("Harness", seed, format!("touch: {error}"), &history, &workspace))?;
+        }
+        pending = Some(edit);
+    }
+    stats.programs += 1;
+    Ok(())
+}

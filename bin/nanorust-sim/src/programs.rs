@@ -22,6 +22,7 @@ pub struct Settings {
     pub reduce_budget: usize,
     pub forge_strict: bool,
     pub crates_optimize: Option<bool>,
+    pub driver: PathBuf,
 }
 
 fn violation(kind: &str, seed: u64, detail: String) -> Violation {
@@ -34,7 +35,7 @@ fn violation(kind: &str, seed: u64, detail: String) -> Violation {
     }
 }
 
-fn first_lines(text: &str, count: usize) -> String {
+pub fn first_lines(text: &str, count: usize) -> String {
     text.lines().take(count).collect::<Vec<_>>().join("\n")
 }
 
@@ -54,7 +55,7 @@ fn describe(outcome: &Outcome) -> String {
     )
 }
 
-fn difference(expected: &Outcome, actual: &Outcome) -> String {
+pub fn difference(expected: &Outcome, actual: &Outcome) -> String {
     if expected.status != actual.status {
         return format!("status {} vs {}", expected.status, actual.status);
     }

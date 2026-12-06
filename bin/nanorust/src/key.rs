@@ -34,9 +34,11 @@ pub fn pre_key(input: &PreKeyInput<'_>) -> Digest {
     }
     hasher.field("inputs", &(input.inputs.len() as u64).to_le_bytes());
     let ignore_digests = nanorust_sim_core::armed(nanorust_sim_core::Canary::StoreKeyIgnoresInput);
+    let ignore_externs = nanorust_sim_core::armed(nanorust_sim_core::Canary::StoreKeyIgnoresExterns);
     for (path, digest) in input.inputs {
         hasher.field("input-path", path.as_bytes());
-        if !ignore_digests {
+        let external = path.ends_with(".rlib") || path.ends_with(".rmeta");
+        if !ignore_digests && !(ignore_externs && external) {
             hasher.field("input-digest", &digest.0);
         }
     }

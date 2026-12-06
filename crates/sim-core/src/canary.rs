@@ -11,6 +11,7 @@ pub enum Check {
     Objects,
     StoreKeys,
     Opt,
+    Incremental,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,6 +64,7 @@ pub enum Canary {
     AsmA64PairScale,
     CguSplitKeepsInternal,
     GcIgnoresIncremental,
+    StoreKeyIgnoresExterns,
 }
 
 impl Check {
@@ -76,6 +78,7 @@ impl Check {
         Check::Objects,
         Check::StoreKeys,
         Check::Opt,
+        Check::Incremental,
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,6 +92,7 @@ impl Check {
             Check::Objects => "objects",
             Check::StoreKeys => "keys",
             Check::Opt => "opt",
+            Check::Incremental => "incr",
         }
     }
 
@@ -146,6 +150,7 @@ impl Canary {
         Canary::AsmA64PairScale,
         Canary::CguSplitKeepsInternal,
         Canary::GcIgnoresIncremental,
+        Canary::StoreKeyIgnoresExterns,
     ];
 
     pub fn name(self) -> &'static str {
@@ -195,6 +200,7 @@ impl Canary {
             Canary::AsmSibScale => "asm-sib-scale",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
+            Canary::StoreKeyIgnoresExterns => "store-key-ignores-externs",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -249,6 +255,7 @@ impl Canary {
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
+            Canary::StoreKeyIgnoresExterns => Check::Incremental,
         }
     }
 

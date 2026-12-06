@@ -286,7 +286,11 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
         }
     }
     let skip: Vec<&str> = roots.get(Root::Target).into_iter().collect();
+    let trust_externs = nanorust_sim_core::armed(nanorust_sim_core::Canary::StoreKeyIgnoresExterns);
     for (path, digest) in &manifest.files {
+        if trust_externs && (path.ends_with(".rlib") || path.ends_with(".rmeta")) {
+            continue;
+        }
         let Ok(real) = roots.expand(path) else { return false };
         let real = absolute(cwd, &real);
         let found = match real.strip_suffix('/') {

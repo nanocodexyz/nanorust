@@ -54,6 +54,12 @@ environment:
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+        && canary != nanorust_sim_core::Canary::None
+    {
+        nanorust_sim_core::arm(canary);
+    }
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let Some(args) = raw
         .iter()

@@ -1,5 +1,6 @@
 mod corpus_mode;
 mod hostsim;
+mod incr;
 mod ir;
 mod journalsim;
 mod keys;
@@ -12,7 +13,7 @@ mod verdicts;
 
 use nanorust_sim_core::{Canary, Check, arm};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -43,13 +44,17 @@ pub struct Stats {
     pub encoded: u64,
     pub object_bytes: u64,
     pub keys: u64,
+    pub incr_steps: u64,
+    pub incr_rebuilt: u64,
+    pub incr_over: u64,
+    pub incr_neutral_rebuilt: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub notes: Vec<String>,
 }
 
 impl Stats {
-    fn counters(&mut self) -> [(&'static str, &mut u64); 10] {
+    fn counters(&mut self) -> [(&'static str, &mut u64); 14] {
         [
             ("programs", &mut self.programs),
             ("runs", &mut self.runs),
@@ -61,6 +66,10 @@ impl Stats {
             ("encoded", &mut self.encoded),
             ("object_bytes", &mut self.object_bytes),
             ("keys", &mut self.keys),
+            ("incr_steps", &mut self.incr_steps),
+            ("incr_rebuilt", &mut self.incr_rebuilt),
+            ("incr_over", &mut self.incr_over),
+            ("incr_neutral_rebuilt", &mut self.incr_neutral_rebuilt),
         ]
     }
 
@@ -115,7 +124,7 @@ impl Stats {
     fn summary(&self, options: &Options, configs: &[String], failures: usize) -> String {
         let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
         let mut out = format!(
-            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {failures} failures\n",
+            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {} edit steps ({} crates rebuilt, {} over-invalidated, {} after neutral edits), {failures} failures\n",
             options.seeds.0,
             options.seeds.1,
             checks.join(","),
@@ -129,7 +138,11 @@ impl Stats {
             self.native_calls,
             self.encoded,
             self.object_bytes,
-            self.keys
+            self.keys,
+            self.incr_steps,
+            self.incr_rebuilt,
+            self.incr_over,
+            self.incr_neutral_rebuilt
         );
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count}x: {construct}\n"));
@@ -312,6 +325,16 @@ fn replay(seed: u64, check: Check, canary: &str) -> String {
     )
 }
 
+fn driver_path(configured: &Path) -> PathBuf {
+    if configured.exists() {
+        return std::fs::canonicalize(configured).unwrap_or_else(|_| configured.to_path_buf());
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("nanorust")))
+        .unwrap_or_else(|| configured.to_path_buf())
+}
+
 fn settings(options: &Options) -> Result<programs::Settings, String> {
     let mut toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.forge.clone(), options.backend.clone())?;
     if options.no_forge {
@@ -327,6 +350,7 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
         reduce_budget: options.reduce_budget,
         forge_strict: options.forge_strict,
         crates_optimize: options.crates_optimize,
+        driver: driver_path(&options.nanorust),
     })
 }
 
@@ -350,6 +374,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 journalsim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
+            Check::Incremental => incr::check(seed, settings, &mut stats)?,
         }
     }
     Ok(stats)
@@ -611,7 +636,7 @@ fn run_canaries() -> ExitCode {
         .iter()
         .map(|canary| {
             let seeds = match canary.check() {
-                Check::RustPrograms | Check::RustCrates => 2,
+                Check::RustPrograms | Check::RustCrates | Check::Incremental => 2,
                 Check::Native | Check::Encodings | Check::Objects => CANARY_SEEDS_MAX,
                 _ => CANARY_CHEAP_SEEDS_MAX,
             };
