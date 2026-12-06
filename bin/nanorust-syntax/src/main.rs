@@ -1,0 +1,264 @@
+use nanorust_syntax::spans::{Span, category_name, our_spans, rustc_dump_spans};
+use nanorust_syntax::{Edition, File, identity};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+pub const STACK_BYTES: usize = 512 << 20;
+
+fn read_list(path: &str) -> Vec<(String, Edition)> {
+    let text = std::fs::read_to_string(path).expect("list");
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let file = fields.next()?.to_string();
+            let edition = fields.next().and_then(Edition::parse).unwrap_or(Edition::E2021);
+            let status = fields.next().unwrap_or("0");
+            if status != "0" {
+                return None;
+            }
+            Some((file, edition))
+        })
+        .collect()
+}
+
+fn in_threads<F: Fn(usize) + Sync>(count: usize, jobs: usize, work: F) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            return;
+                        }
+                        work(index);
+                    }
+                })
+                .expect("spawn");
+        }
+    });
+}
+
+fn describe(source: &str, file: &File) -> String {
+    let error = file.ast.error.expect("error");
+    let token = error.token as usize;
+    let offset = file.tokens.start.get(token).copied().unwrap_or(source.len() as u32);
+    let positions = nanorust_syntax::spans::Positions::new(source);
+    let (line, col) = positions.line_col(source, offset);
+    format!("{line}:{col}: {}", error.what)
+}
+
+fn rustc_spans(path: &str, edition: Edition) -> Result<Vec<Span>, String> {
+    let edition = match edition {
+        Edition::E2015 => "2015",
+        Edition::E2018 => "2018",
+        Edition::E2021 => "2021",
+        Edition::E2024 => "2024",
+    };
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(rustc)
+        .args(["-Zunpretty=ast-tree", "-Zparse-crate-root-only", "--edition", edition, path])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("").to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut spans = Vec::new();
+    rustc_dump_spans(&text, &mut spans);
+    Ok(spans)
+}
+
+pub const COMPARE_BYTES_MAX: usize = 400_000;
+
+fn compare(path: &str, edition: Edition, verbose: bool) -> Result<usize, String> {
+    let source = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    if source.len() > COMPARE_BYTES_MAX {
+        return Ok(0);
+    }
+    let mut file = File::default();
+    if file.parse(&source, edition).is_some() {
+        return Err(format!("parse error {}", describe(&source, &file)));
+    }
+    let mut ours = Vec::new();
+    our_spans(&source, &file.tokens, &file.ast, &mut ours);
+    ours.retain(|span| span.category != 4);
+    let mut theirs = rustc_spans(path, edition)?;
+    theirs.retain(|span| span.category != 4);
+    if ours == theirs {
+        return Ok(ours.len());
+    }
+    let mut missing = Vec::new();
+    let mut extra = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    while a < ours.len() || b < theirs.len() {
+        if b >= theirs.len() || (a < ours.len() && ours[a] < theirs[b]) {
+            extra.push(ours[a]);
+            a += 1;
+        } else if a >= ours.len() || theirs[b] < ours[a] {
+            missing.push(theirs[b]);
+            b += 1;
+        } else {
+            a += 1;
+            b += 1;
+        }
+    }
+    let show = |span: &Span| {
+        format!(
+            "{} {}:{}-{}:{}",
+            category_name(span.category),
+            span.lo_line,
+            span.lo_col,
+            span.hi_line,
+            span.hi_col
+        )
+    };
+    let limit = if verbose { 40 } else { 3 };
+    let mut text = format!("spans differ: {} only rustc, {} only ours", missing.len(), extra.len());
+    for span in missing.iter().take(limit) {
+        text.push_str(&format!("\n  rustc {}", show(span)));
+    }
+    for span in extra.iter().take(limit) {
+        text.push_str(&format!("\n  ours  {}", show(span)));
+    }
+    Err(text)
+}
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let jobs: usize = std::env::var("JOBS").ok().and_then(|value| value.parse().ok()).unwrap_or(32);
+    match arguments.first().map(String::as_str) {
+        Some("parse") => {
+            let list = read_list(&arguments[1]);
+            let failures = AtomicUsize::new(0);
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                let source = std::fs::read_to_string(path).expect("read");
+                let mut file = File::default();
+                if file.parse(&source, *edition).is_some() {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    println!("FAIL {path}:{}", describe(&source, &file));
+                }
+            });
+            println!("parsed {} files, {} failures", list.len(), failures.load(Ordering::Relaxed));
+            ExitCode::SUCCESS
+        }
+        Some("compare") => {
+            let list = read_list(&arguments[1]);
+            let verbose = list.len() == 1;
+            let failures = AtomicUsize::new(0);
+            let spans = AtomicUsize::new(0);
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                match compare(path, *edition, verbose) {
+                    Ok(count) => {
+                        spans.fetch_add(count, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        println!("FAIL {path}: {error}");
+                    }
+                }
+            });
+            println!(
+                "compared {} files, {} spans agree, {} failures",
+                list.len(),
+                spans.load(Ordering::Relaxed),
+                failures.load(Ordering::Relaxed)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("bench") => {
+            let list = read_list(&arguments[1]);
+            let sources: Vec<(String, Edition)> = list
+                .iter()
+                .map(|(path, edition)| (std::fs::read_to_string(path).expect("read"), *edition))
+                .collect();
+            let bytes: usize = sources.iter().map(|(source, _)| source.len()).sum();
+            let rounds: usize = arguments.get(2).and_then(|value| value.parse().ok()).unwrap_or(5);
+            let mut file = File::default();
+            let mut best_lex = f64::MAX;
+            let mut best_all = f64::MAX;
+            let mut tokens = 0usize;
+            let mut nodes = 0usize;
+            for _ in 0..rounds {
+                let start = Instant::now();
+                tokens = 0;
+                for (source, edition) in &sources {
+                    nanorust_syntax::lex(source, *edition, &mut file.tokens);
+                    tokens += file.tokens.kind.len();
+                }
+                best_lex = best_lex.min(start.elapsed().as_secs_f64());
+                let start = Instant::now();
+                nodes = 0;
+                for (source, edition) in &sources {
+                    file.parse(source, *edition);
+                    nodes += file.ast.kind.len();
+                }
+                best_all = best_all.min(start.elapsed().as_secs_f64());
+            }
+            let mb = bytes as f64 / 1e6;
+            println!(
+                "{} files {:.1} MB {} tokens {} nodes: lex {:.1} ms {:.0} MB/s, lex+parse {:.1} ms {:.0} MB/s, parse alone {:.0} MB/s",
+                sources.len(),
+                mb,
+                tokens,
+                nodes,
+                best_lex * 1e3,
+                mb / best_lex,
+                best_all * 1e3,
+                mb / best_all,
+                mb / (best_all - best_lex)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("items") if arguments.len() >= 2 => {
+            let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            let source = std::fs::read_to_string(&arguments[1]).expect("read");
+            let mut file = File::default();
+            if file.parse(&source, edition).is_some() {
+                eprintln!("{}: {}", arguments[1], describe(&source, &file));
+                return ExitCode::FAILURE;
+            }
+            let mut items = Vec::new();
+            identity::items(&source, &file.tokens, &file.ast, &mut items);
+            for item in &items {
+                println!(
+                    "{:032x} {:032x} {:032x} {:>6} {:?} {}",
+                    item.interface, item.body, item.layout, item.anchor, item.kind, item.key
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Some("diff") if arguments.len() >= 3 => {
+            let edition = arguments.get(3).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            let mut tables = Vec::new();
+            for path in &arguments[1..3] {
+                let source = std::fs::read_to_string(path).expect("read");
+                let mut file = File::default();
+                if file.parse(&source, edition).is_some() {
+                    eprintln!("{path}: {}", describe(&source, &file));
+                    return ExitCode::FAILURE;
+                }
+                let mut items = Vec::new();
+                identity::items(&source, &file.tokens, &file.ast, &mut items);
+                tables.push(items);
+            }
+            let mut changes = Vec::new();
+            identity::diff(&tables[0], &tables[1], &mut changes);
+            for (key, change) in &changes {
+                if *change != identity::Change::Unchanged {
+                    println!("{} {}", change.name(), if key.is_empty() { "<file>" } else { key });
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: nanorust-syntax parse|compare|bench LIST | items FILE [EDITION] | diff OLD NEW [EDITION]");
+            ExitCode::FAILURE
+        }
+    }
+}

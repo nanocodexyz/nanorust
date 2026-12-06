@@ -1,0 +1,12 @@
+[package]
+name = "nanorust-syntax-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanorust-syntax"
+path = "src/main.rs"
+
+[dependencies]
+nanorust-syntax = { path = "../../crates/syntax" }

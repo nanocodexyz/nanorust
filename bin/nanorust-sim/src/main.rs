@@ -8,6 +8,7 @@ mod machine;
 mod mirror;
 mod programs;
 mod rust;
+mod syntax;
 mod toolchain;
 mod verdicts;
 
@@ -400,6 +401,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,
+            Check::Syntax => syntax::check(seed, settings, &mut stats)?,
             Check::FunctionCache => ir::fncache::check(seed, &mut stats)?,
         }
     }
@@ -663,7 +665,7 @@ fn run_canaries() -> ExitCode {
         .map(|canary| {
             let seeds = match canary.check() {
                 Check::RustPrograms | Check::RustCrates | Check::Incremental => 2,
-                Check::Native | Check::Encodings | Check::Objects => CANARY_SEEDS_MAX,
+                Check::Native | Check::Encodings | Check::Objects | Check::Syntax => CANARY_SEEDS_MAX,
                 _ => CANARY_CHEAP_SEEDS_MAX,
             };
             Command::new(&executable)
@@ -729,7 +731,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }

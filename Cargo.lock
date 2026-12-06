@@ -121,12 +121,27 @@ dependencies = [
  "nanorust-object",
  "nanorust-opt",
  "nanorust-sim-core",
+ "nanorust-syntax",
  "nanorust-x86-64",
 ]
 
 [[package]]
 name = "nanorust-sim-core"
 version = "0.1.0"
+
+[[package]]
+name = "nanorust-syntax"
+version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
+
+[[package]]
+name = "nanorust-syntax-cli"
+version = "0.1.0"
+dependencies = [
+ "nanorust-syntax",
+]
 
 [[package]]
 name = "nanorust-template"

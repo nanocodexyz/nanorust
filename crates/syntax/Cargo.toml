@@ -1,0 +1,11 @@
+[package]
+name = "nanorust-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_syntax"
+
+[dependencies]
+nanorust-sim-core = { path = "../sim-core" }

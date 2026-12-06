@@ -13,6 +13,7 @@ pub enum Check {
     Opt,
     Incremental,
     FunctionCache,
+    Syntax,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +73,8 @@ pub enum Canary {
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
     LinkRelativeAddend,
+    SyntaxCallSpan,
+    SyntaxLayoutIgnoresColumns,
 }
 
 impl Check {
@@ -87,6 +90,7 @@ impl Check {
         Check::Opt,
         Check::Incremental,
         Check::FunctionCache,
+        Check::Syntax,
     ];
 
     pub fn name(self) -> &'static str {
@@ -102,6 +106,7 @@ impl Check {
             Check::Opt => "opt",
             Check::Incremental => "incr",
             Check::FunctionCache => "fncache",
+            Check::Syntax => "syntax",
         }
     }
 
@@ -166,11 +171,15 @@ impl Canary {
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
         Canary::LinkRelativeAddend,
+        Canary::SyntaxCallSpan,
+        Canary::SyntaxLayoutIgnoresColumns,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Canary::None => "none",
+            Canary::SyntaxCallSpan => "syntax-call-span",
+            Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -234,6 +243,7 @@ impl Canary {
             Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal | Canary::LinkRelativeAddend => {
                 Check::RustPrograms
             }
+            Canary::SyntaxCallSpan | Canary::SyntaxLayoutIgnoresColumns => Check::Syntax,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

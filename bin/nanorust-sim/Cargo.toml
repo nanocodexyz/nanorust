@@ -16,3 +16,4 @@ nanorust = { path = "../nanorust" }
 nanorust-object = { path = "../../crates/object" }
 nanorust-x86-64 = { path = "../../crates/x86_64" }
 nanorust-asm = { path = "../../crates/asm" }
+nanorust-syntax = { path = "../../crates/syntax" }
