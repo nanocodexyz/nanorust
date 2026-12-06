@@ -4,7 +4,7 @@ use std::hash::Hasher;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
-const MAGIC: &[u8; 8] = b"NRLINK06";
+const MAGIC: &[u8; 8] = b"NRLINK07";
 const NONE: u32 = u32::MAX;
 const IDENTITY_BYTES: usize = 24;
 const HEADER_WORDS: usize = 40;
@@ -15,9 +15,13 @@ const OBJECT_BYTES: usize = 80;
 const PLACED_BYTES: usize = 24;
 const DYNAMIC_BYTES: usize = 20;
 const GROUP_BYTES: usize = 8;
-const SYMBOL_BYTES: usize = 64;
+const SYMBOL_RECORD_BYTES: usize = 56;
 const FUNCTION_BYTES: usize = 48;
-const ADDRESS_BYTES: usize = 32;
+const ADDRESS_RECORD_BYTES: usize = 24;
+const BUCKET_BITS: u32 = 12;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+const BUCKET_SHIFT: u32 = 64 - BUCKET_BITS;
+const BUCKET_MIN: usize = 256;
 const DIGEST_BYTES: usize = 20;
 const GOT_ENTRY_BYTES: u64 = 8;
 const RELA_BYTES: usize = 24;
@@ -279,8 +283,12 @@ struct LinkState<'a> {
     bytes: &'a [u8],
     header: Header,
     output_identity: [u64; 3],
+    symbol_buckets_at: usize,
+    symbol_hashes_at: usize,
     symbols_at: usize,
     symbol_count: usize,
+    address_buckets_at: usize,
+    address_hashes_at: usize,
     addresses_at: usize,
     address_count: usize,
 }
@@ -325,10 +333,14 @@ impl<'a> LinkState<'a> {
         let _ = region(counts[2], PLACED_BYTES)?;
         let _ = region(counts[3], DYNAMIC_BYTES)?;
         let _ = region(counts[4], GROUP_BYTES)?;
-        let symbols_at = region(counts[5], SYMBOL_BYTES)?;
+        let symbol_buckets_at = if counts[5] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
+        let symbol_hashes_at = region(counts[5], 8)?;
+        let symbols_at = region(counts[5], SYMBOL_RECORD_BYTES)?;
         let _ = region(counts[6], 1)?;
         let _ = region(counts[7], FUNCTION_BYTES)?;
-        let addresses_at = region(counts[8], ADDRESS_BYTES)?;
+        let address_buckets_at = if counts[8] >= BUCKET_MIN { region(BUCKETS + 1, 4)? } else { 0 };
+        let address_hashes_at = region(counts[8], 8)?;
+        let addresses_at = region(counts[8], ADDRESS_RECORD_BYTES)?;
         let _ = region(counts[9], DIGEST_BYTES)?;
         if at != body {
             return None;
@@ -337,74 +349,82 @@ impl<'a> LinkState<'a> {
             bytes,
             header,
             output_identity,
+            symbol_buckets_at,
+            symbol_hashes_at,
             symbols_at,
             symbol_count: counts[5],
+            address_buckets_at,
+            address_hashes_at,
             addresses_at,
             address_count: counts[8],
         })
     }
 
+    fn bucket_range(&self, buckets_at: usize, count: usize, hash: u64) -> (usize, usize) {
+        if buckets_at == 0 {
+            return (0, count);
+        }
+        let bucket = (hash >> BUCKET_SHIFT) as usize;
+        let low = u32_at(self.bytes, buckets_at + bucket * 4) as usize;
+        let high = u32_at(self.bytes, buckets_at + (bucket + 1) * 4) as usize;
+        (low, high)
+    }
+
     fn symbol_at(&self, index: usize) -> SymbolRecord {
-        let at = self.symbols_at + index * SYMBOL_BYTES;
+        let hash = u64_at(self.bytes, self.symbol_hashes_at + index * 8);
+        let at = self.symbols_at + index * SYMBOL_RECORD_BYTES;
         SymbolRecord {
-            hash: u64_at(self.bytes, at),
-            check: u64_at(self.bytes, at + 8),
-            kind: u64_at(self.bytes, at + 16) as u8,
-            value: u64_at(self.bytes, at + 24),
-            plt: u64_at(self.bytes, at + 32),
-            dynsym: u32_at(self.bytes, at + 40),
-            got: u32_at(self.bytes, at + 44),
-            tls_gd: u32_at(self.bytes, at + 48),
-            tp_off: u32_at(self.bytes, at + 52),
-            got_offset: (at + 44) as u64,
+            hash,
+            check: u64_at(self.bytes, at),
+            kind: u64_at(self.bytes, at + 8) as u8,
+            value: u64_at(self.bytes, at + 16),
+            plt: u64_at(self.bytes, at + 24),
+            dynsym: u32_at(self.bytes, at + 32),
+            got: u32_at(self.bytes, at + 36),
+            tls_gd: u32_at(self.bytes, at + 40),
+            tp_off: u32_at(self.bytes, at + 44),
+            got_offset: (at + 36) as u64,
         }
     }
 
     fn symbol(&self, name: &[u8], version: &[u8]) -> Option<SymbolRecord> {
         let hash = symbol_key(name, version);
         let check = symbol_check(name, version);
-        let (mut low, mut high) = (0usize, self.symbol_count);
+        let (mut low, mut high) = self.bucket_range(self.symbol_buckets_at, self.symbol_count, hash);
         while low < high {
             let middle = (low + high) / 2;
-            if self.symbol_at(middle).hash < hash {
+            if u64_at(self.bytes, self.symbol_hashes_at + middle * 8) < hash {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
         (low..self.symbol_count)
-            .take_while(|&index| self.symbol_at(index).hash == hash)
-            .find(|&index| self.symbol_at(index).check == check)
+            .take_while(|&index| u64_at(self.bytes, self.symbol_hashes_at + index * 8) == hash)
+            .find(|&index| u64_at(self.bytes, self.symbols_at + index * SYMBOL_RECORD_BYTES) == check)
             .map(|index| self.symbol_at(index))
     }
 
     fn address(&self, name: &[u8], version: &[u8]) -> Option<(u64, u32, u64)> {
         let hash = symbol_key(name, version);
         let check = symbol_check(name, version);
-        let entry = |index: usize| {
-            let at = self.addresses_at + index * ADDRESS_BYTES;
-            (
-                u64_at(self.bytes, at),
-                u64_at(self.bytes, at + 8),
-                u64_at(self.bytes, at + 16),
-                u64_at(self.bytes, at + 24) as u32,
-                (at + 24) as u64,
-            )
-        };
-        let (mut low, mut high) = (0usize, self.address_count);
+        let (mut low, mut high) = self.bucket_range(self.address_buckets_at, self.address_count, hash);
         while low < high {
             let middle = (low + high) / 2;
-            let e = entry(middle);
-            if (e.0, e.1) < (hash, check) {
+            let h = u64_at(self.bytes, self.address_hashes_at + middle * 8);
+            let c = u64_at(self.bytes, self.addresses_at + middle * ADDRESS_RECORD_BYTES);
+            if (h, c) < (hash, check) {
                 low = middle + 1;
             } else {
                 high = middle;
             }
         }
         if low < self.address_count {
-            let e = entry(low);
-            if e.0 == hash && e.1 == check {
-                return Some((e.2, e.3, e.4));
+            let h = u64_at(self.bytes, self.address_hashes_at + low * 8);
+            let at = self.addresses_at + low * ADDRESS_RECORD_BYTES;
+            let c = u64_at(self.bytes, at);
+            if h == hash && c == check {
+                return Some((u64_at(self.bytes, at + 8), u64_at(self.bytes, at + 16) as u32, (at + 16) as u64));
             }
         }
         None
@@ -488,7 +508,7 @@ pub fn patch_binary(delta_obj: &[u8], binary: &Path) -> Result<PatchReport, Stri
     }
     let (state_path, image_path) = find_state_for_binary(binary)?;
     let state_bytes = std::fs::read(&state_path).map_err(|e| format!("{state_path}: {e}"))?;
-    let state = LinkState::parse(&state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK06 state"))?;
+    let state = LinkState::parse(&state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK07 state"))?;
     let current_id = identity_of(&image_path).ok_or_else(|| format!("{image_path}: missing image"))?;
     if current_id[0] != state.header.output_bytes {
         return Err(format!(
