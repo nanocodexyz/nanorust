@@ -4,7 +4,9 @@ use crate::inst::{AluOp, Inst, Mem};
 use crate::lower::{Lowered, RelocTarget, unsupported};
 use crate::regs::{Gpr, Width};
 pub use nanorust_codegen::{PReg, PRegSet};
-use nanorust_ir::{BinaryOp, CastOp, FuncId, IntCC, Module, SymbolRef, Type, UnaryOp, parse_module};
+use nanorust_ir::{
+    AtomicOrdering, BinaryOp, CastOp, FloatCC, FuncId, IntCC, Module, OverflowOp, RmwOp, SymbolRef, Type, UnaryOp, parse_module,
+};
 
 pub const SLOT_MARKER_BASE: u32 = 0x3A5A_0000;
 pub const SLOT_MARKER_STEP: u32 = 0x40;
@@ -60,6 +62,14 @@ pub enum Shape {
     Load { ty: Type, offset: i32 },
     Store { ty: Type, offset: i32 },
     Call { params: Vec<Type>, ret: Option<Type> },
+    Fcmp { cond: FloatCC, ty: Type },
+    Overflow { op: OverflowOp, ty: Type },
+    Memcpy { len: u32 },
+    Memset { len: u32 },
+    AtomicLoad { ty: Type, order: AtomicOrdering },
+    AtomicStore { ty: Type, order: AtomicOrdering },
+    AtomicRmw { ty: Type, op: RmwOp, order: AtomicOrdering },
+    AtomicCas { ty: Type, order: AtomicOrdering },
     Brif,
     Jump,
 }
@@ -106,16 +116,26 @@ impl Text<'_> {
     }
 
     fn output(&mut self, value: &str, ty: Type) {
-        let (index, place) = self.next_place();
-        match place {
-            Place::Slot => {
-                self.slot_owner.push(index);
-                self.store(value, ty);
+        self.outputs(&[(value, ty)]);
+    }
+
+    fn outputs(&mut self, values: &[(&str, Type)]) {
+        let mut returned: Vec<&str> = Vec::new();
+        for &(value, ty) in values {
+            let (index, place) = self.next_place();
+            match place {
+                Place::Slot => {
+                    self.slot_owner.push(index);
+                    self.store(value, ty);
+                }
+                Place::Reg(_) => {
+                    self.returns.push(ty);
+                    returned.push(value);
+                }
             }
-            Place::Reg(_) => {
-                self.returns.push(ty);
-                self.line(format!("return {value}"));
-            }
+        }
+        if !returned.is_empty() {
+            self.line(format!("return {}", returned.join(", ")));
         }
     }
 
@@ -244,6 +264,66 @@ fn module_text(shape: &Shape, imm: i64, places: &[Place]) -> Lowered<(String, Ve
                 None => text.line(format!("call f1({})", args.join(", "))),
             }
         }
+        Shape::Fcmp { cond, ty } => {
+            let left = text.input(*ty);
+            let right = text.input(*ty);
+            let result = text.value();
+            text.line(format!("{result} = fcmp {cond} {left}, {right}"));
+            text.output(&result, Type::I8);
+        }
+        Shape::Overflow { op, ty } => {
+            let left = text.input(*ty);
+            let right = text.input(*ty);
+            let result = text.value();
+            let flag = text.value();
+            text.line(format!("{result}, {flag} = {op}.{ty} {left}, {right}"));
+            text.outputs(&[(&result, *ty), (&flag, Type::I8)]);
+        }
+        Shape::Memcpy { len } | Shape::Memset { len } => {
+            let dst = text.input(Type::Ptr);
+            let source = if matches!(shape, Shape::Memcpy { .. }) {
+                text.input(Type::Ptr)
+            } else {
+                text.input(Type::I8)
+            };
+            let length = text.value();
+            text.line(format!("{length} = iconst.i64 {len}"));
+            let name = if matches!(shape, Shape::Memcpy { .. }) {
+                "memcpy"
+            } else {
+                "memset"
+            };
+            text.line(format!("{name} {dst}, {source}, {length}"));
+        }
+        Shape::AtomicLoad { ty, order } => {
+            let address = text.input(Type::Ptr);
+            let result = text.value();
+            text.line(format!("{result} = atomic_load.{ty} {order} {address}"));
+            text.output(&result, *ty);
+        }
+        Shape::AtomicStore { ty, order } => {
+            let value = text.input(*ty);
+            let address = text.input(Type::Ptr);
+            text.line(format!("atomic_store {order} {value}, {address}"));
+        }
+        Shape::AtomicRmw { ty, op, order } => {
+            let address = text.input(Type::Ptr);
+            let value = text.input(*ty);
+            let result = text.value();
+            text.line(format!("{result} = atomic_rmw.{ty} {op} {order} {address}, {value}"));
+            text.output(&result, *ty);
+        }
+        Shape::AtomicCas { ty, order } => {
+            let address = text.input(Type::Ptr);
+            let expected = text.input(*ty);
+            let replacement = text.input(*ty);
+            let old = text.value();
+            let flag = text.value();
+            text.line(format!(
+                "{old}, {flag} = atomic_cas.{ty} {order} {order} {address}, {expected}, {replacement}"
+            ));
+            text.outputs(&[(&old, *ty), (&flag, Type::I8)]);
+        }
         Shape::Brif | Shape::Jump => unreachable!("control stencils are encoded directly"),
     }
     if text.slots.len() > STENCIL_OPERANDS_MAX {
@@ -358,21 +438,47 @@ pub fn module_for(shape: &Shape, imm: i64) -> Lowered<Module> {
     module_with(shape, imm, &[]).map(|(module, _)| module)
 }
 
+pub fn results_of(shape: &Shape) -> usize {
+    match shape {
+        Shape::Store { .. }
+        | Shape::Call { ret: None, .. }
+        | Shape::Memcpy { .. }
+        | Shape::Memset { .. }
+        | Shape::AtomicStore { .. }
+        | Shape::Brif
+        | Shape::Jump => 0,
+        Shape::Overflow { .. } | Shape::AtomicCas { .. } => 2,
+        _ => 1,
+    }
+}
+
+pub fn operands_of(shape: &Shape) -> usize {
+    match shape {
+        Shape::Const { .. } | Shape::Jump => 0,
+        Shape::Unary { .. } | Shape::Copy { .. } | Shape::Cast { .. } | Shape::Load { .. } | Shape::AtomicLoad { .. } | Shape::Brif => 1,
+        Shape::Binary { .. }
+        | Shape::Icmp { .. }
+        | Shape::Fcmp { .. }
+        | Shape::Overflow { .. }
+        | Shape::Store { .. }
+        | Shape::Memcpy { .. }
+        | Shape::Memset { .. }
+        | Shape::AtomicStore { .. }
+        | Shape::AtomicRmw { .. } => 2,
+        Shape::Select { .. } | Shape::AtomicCas { .. } => 3,
+        Shape::Call { params, .. } => params.len(),
+    }
+}
+
 pub fn reference_module(shape: &Shape, imm: i64) -> Lowered<Module> {
     let (_, outputs) = reference_places(shape);
     module_with(shape, imm, &outputs).map(|(module, _)| module)
 }
 
 fn reference_places(shape: &Shape) -> (usize, Vec<Place>) {
-    let operands = match shape {
-        Shape::Const { .. } => 0,
-        Shape::Unary { .. } | Shape::Copy { .. } | Shape::Cast { .. } => 1,
-        Shape::Binary { .. } | Shape::Icmp { .. } => 2,
-        Shape::Select { .. } => 3,
-        _ => 0,
-    };
+    let operands = operands_of(shape);
     let pin = PReg::from_index(0);
-    (operands, vec![Place::Reg(pin); operands + 1])
+    (operands, vec![Place::Reg(pin); operands + results_of(shape)])
 }
 
 fn module_with(shape: &Shape, imm: i64, places: &[Place]) -> Lowered<(Module, Vec<usize>)> {
@@ -418,12 +524,13 @@ pub fn compile_pinned(shape: &Shape, pins: &Pins) -> Lowered<Stencil> {
     let (module, owners) = module_with(shape, marker, &pins.places)?;
     let markers: Vec<u32> = owners.iter().map(|owner| slot_marker(*owner)).collect();
     let mut inputs: Vec<PReg> = Vec::new();
-    let mut output: Option<PReg> = None;
-    let produces = !matches!(shape, Shape::Store { .. } | Shape::Call { ret: None, .. });
+    let mut outputs: Vec<PReg> = Vec::new();
+    let produced = results_of(shape);
+    let first_output = pins.places.len().saturating_sub(produced);
     for (index, place) in pins.places.iter().enumerate() {
         if let Place::Reg(preg) = place {
-            if produces && index + 1 == pins.places.len() {
-                output = Some(*preg);
+            if index >= first_output {
+                outputs.push(*preg);
             } else {
                 inputs.push(*preg);
             }
@@ -431,12 +538,12 @@ pub fn compile_pinned(shape: &Shape, pins: &Pins) -> Lowered<Stencil> {
     }
     let pinned = !pins.places.is_empty();
     let mut allowed = pins.scratch;
-    for preg in inputs.iter().chain(output.iter()) {
+    for preg in inputs.iter().chain(outputs.iter()) {
         allowed.insert(*preg);
     }
     let rewire = StencilRewire {
         inputs,
-        output,
+        outputs,
         scratch: if pinned { Some(allowed) } else { None },
     };
     let mut compiler = Compiler::new();

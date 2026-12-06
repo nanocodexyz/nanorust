@@ -26,6 +26,7 @@ pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
 ];
 pub const SCRATCH_GPR: Gpr = Gpr::R11;
 pub const STENCIL_REGISTERS_MIN: usize = 4;
+pub const STENCIL_FLOAT_REGISTERS_MIN: usize = 2;
 pub const SCRATCH_XMM: u8 = 15;
 pub const FUNCTION_ALIGN_BYTES: u64 = 16;
 
@@ -72,7 +73,7 @@ pub enum Phase {
 
 pub struct StencilRewire {
     pub inputs: Vec<PReg>,
-    pub output: Option<PReg>,
+    pub outputs: Vec<PReg>,
     pub scratch: Option<PRegSet>,
 }
 
@@ -91,13 +92,16 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
         return unsupported("stencil inputs and parameters differ");
     }
     let returns = classify_returns(&sig.returns)?;
-    let mut back: Option<(PReg, PReg)> = None;
-    if let Some(pin) = rewire.output {
-        back = match returns.first() {
-            Some(ArgLoc::Int(gpr)) => Some((gpr_preg(*gpr), pin)),
-            Some(ArgLoc::Float(number)) => Some((xmm_preg(*number), pin)),
+    let mut back: Vec<(PReg, PReg)> = Vec::new();
+    if !rewire.outputs.is_empty() && returns.len() != rewire.outputs.len() {
+        return unsupported("stencil outputs and returns differ");
+    }
+    for (loc, pin) in returns.iter().zip(&rewire.outputs) {
+        match *loc {
+            ArgLoc::Int(gpr) => back.push((gpr_preg(gpr), *pin)),
+            ArgLoc::Float(number) => back.push((xmm_preg(number), *pin)),
             _ => return unsupported("stencil output in an unsupported ABI location"),
-        };
+        }
     }
     let entry = func.blocks[0];
     for index in entry.insts_start..entry.insts_end {
@@ -111,12 +115,13 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
             *src = Reg::Physical(pin);
         }
     }
-    if let Some((from, pin)) = back {
+    if !back.is_empty() {
         for index in 0..func.insts.len() {
             if let MInst::Ret { uses } = &mut func.insts[index] {
                 let mut renamed = PRegSet::EMPTY;
                 for preg in uses.iter() {
-                    renamed.insert(if preg == from { pin } else { preg });
+                    let target = back.iter().find(|(from, _)| *from == preg).map_or(preg, |(_, pin)| *pin);
+                    renamed.insert(target);
                 }
                 *uses = renamed;
                 let mut at = index;
@@ -125,7 +130,9 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
                     let MInst::Copy { dst, .. } = &mut func.insts[at] else {
                         break;
                     };
-                    if *dst == Reg::Physical(from) {
+                    if let Reg::Physical(preg) = *dst
+                        && let Some(&(_, pin)) = back.iter().find(|(from, _)| *from == preg)
+                    {
                         *dst = Reg::Physical(pin);
                     }
                 }
@@ -215,7 +222,7 @@ impl Compiler {
     pub fn compile_stencil(&mut self, module: &Module, func: FuncId, slot_markers: &[u32]) -> Lowered<CompiledCode> {
         let rewire = StencilRewire {
             inputs: Vec::new(),
-            output: None,
+            outputs: Vec::new(),
             scratch: None,
         };
         self.compile_inner(module, func, &mut |_| {}, Some((slot_markers, &rewire)))
@@ -245,7 +252,7 @@ impl Compiler {
         if let Some((_, rewire)) = stencil {
             rewire_stencil(&mut lowered.func, module, func, rewire)?;
             if let Some(scratch) = rewire.scratch {
-                let pinned: Vec<PReg> = rewire.inputs.iter().chain(rewire.output.iter()).copied().collect();
+                let pinned: Vec<PReg> = rewire.inputs.iter().chain(rewire.outputs.iter()).copied().collect();
                 let mut ints: Vec<PReg> = ALLOCATABLE_GPRS
                     .iter()
                     .map(|gpr| gpr_preg(*gpr))
@@ -253,6 +260,10 @@ impl Compiler {
                     .collect();
                 ints.sort_by_key(|preg| pinned.contains(preg));
                 let floats: Vec<PReg> = (0..SCRATCH_XMM).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
+                let uses_floats = lowered.func.vreg_classes.contains(&RegClass::Float);
+                if uses_floats && floats.len() < STENCIL_FLOAT_REGISTERS_MIN {
+                    return unsupported("a pinned float stencil needs STENCIL_FLOAT_REGISTERS_MIN allowed vector registers");
+                }
                 if ints.len() < STENCIL_REGISTERS_MIN {
                     return unsupported("a pinned stencil needs at least STENCIL_REGISTERS_MIN allowed general registers");
                 }
