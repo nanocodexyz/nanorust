@@ -6,6 +6,7 @@ pub mod hash;
 pub mod identity;
 pub mod lex;
 pub mod parse;
+pub mod resolve;
 pub mod spans;
 pub mod token;
 

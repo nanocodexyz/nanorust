@@ -337,6 +337,37 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("resolve-all") => {
+            let list = read_list(&arguments[1]);
+            let paths = AtomicUsize::new(0);
+            let unresolved = AtomicUsize::new(0);
+            let start = Instant::now();
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                let source = std::fs::read_to_string(path).expect("read");
+                let mut file = File::default();
+                if file.parse(&source, *edition).is_some() {
+                    return;
+                }
+                let mut out = Vec::new();
+                nanorust_syntax::resolve::resolve(&source, &file.tokens, &file.ast, &mut out);
+                paths.fetch_add(out.len(), Ordering::Relaxed);
+                unresolved.fetch_add(
+                    out.iter()
+                        .filter(|resolution| resolution.res == nanorust_syntax::resolve::Res::Err)
+                        .count(),
+                    Ordering::Relaxed,
+                );
+            });
+            println!(
+                "resolved {} files: {} paths, {} unresolved within one file (std, other files, macros), {:.2} s",
+                list.len(),
+                paths.load(Ordering::Relaxed),
+                unresolved.load(Ordering::Relaxed),
+                start.elapsed().as_secs_f64()
+            );
+            ExitCode::SUCCESS
+        }
         Some("expand-all") => {
             let list = read_list(&arguments[1]);
             let failures = AtomicUsize::new(0);

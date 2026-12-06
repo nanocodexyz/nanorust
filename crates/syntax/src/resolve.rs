@@ -1,0 +1,935 @@
+use crate::ast::{Ast, N};
+use crate::lex::Tokens;
+use crate::token::T;
+use nanorust_sim_core::{Canary, armed};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const RIBS_MAX: usize = 1 << 20;
+pub const IMPORT_DEPTH_MAX: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Res {
+    Def(&'static str, String),
+    Local(u32),
+    Prim(String),
+    SelfTy,
+    External,
+    Err,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Ns {
+    Type,
+    Value,
+}
+
+#[derive(Clone, Debug)]
+struct Import {
+    name: String,
+    segments: Vec<String>,
+    glob: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Module {
+    parent: Option<usize>,
+    named: usize,
+    path: String,
+    types: BTreeMap<String, Res>,
+    values: BTreeMap<String, Res>,
+    imports: Vec<Import>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    pub token_lo: u32,
+    pub token_hi: u32,
+    pub res: Res,
+}
+
+const PRIMITIVES: [&str; 17] = [
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64",
+];
+const PRELUDE_TYPES: [&str; 12] = [
+    "Vec",
+    "Option",
+    "Result",
+    "String",
+    "Box",
+    "ToString",
+    "Clone",
+    "Copy",
+    "Default",
+    "Iterator",
+    "IntoIterator",
+    "Drop",
+];
+const PRELUDE_VALUES: [&str; 6] = ["Some", "None", "Ok", "Err", "drop", "Default"];
+const EXTERN_PRELUDE: [&str; 3] = ["std", "core", "alloc"];
+
+struct Resolver<'a> {
+    source: &'a str,
+    tokens: &'a Tokens,
+    ast: &'a Ast,
+    modules: Vec<Module>,
+    module_of_def: BTreeMap<String, usize>,
+    ribs: Vec<(Ns, String, Res)>,
+    self_allowed: usize,
+    out: Vec<Resolution>,
+    children: Vec<u32>,
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}::{name}")
+    }
+}
+
+impl<'a> Resolver<'a> {
+    fn text(&self, token: u32) -> &'a str {
+        let text = &self.source[self.tokens.start[token as usize] as usize..self.tokens.end[token as usize] as usize];
+        text.strip_prefix("r#").unwrap_or(text)
+    }
+
+    fn kids(&mut self, node: u32) -> Vec<u32> {
+        self.ast.children(node, &mut self.children);
+        self.children.clone()
+    }
+
+    fn kind(&self, node: u32) -> N {
+        self.ast.kind[node as usize]
+    }
+
+    fn item_name(&self, node: u32) -> Option<String> {
+        let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[node as usize], self.ast.hi[node as usize]);
+        let hi = self.ast.hi[node as usize];
+        let mut at = lo;
+        while at < hi {
+            let kind = self.tokens.kind[at as usize];
+            let keyword = matches!(
+                kind,
+                T::KwFn | T::KwStruct | T::KwEnum | T::KwTrait | T::KwType | T::KwConst | T::KwStatic | T::KwMod
+            ) || (kind == T::Ident && self.text(at) == "union" && self.tokens.kind[at as usize + 1].is_ident_like());
+            if keyword {
+                let mut name = at + 1;
+                while name < hi
+                    && matches!(
+                        self.tokens.kind[name as usize],
+                        T::KwMut | T::KwFn | T::KwUnsafe | T::KwConst | T::KwAsync | T::KwExtern | T::Str
+                    )
+                {
+                    name += 1;
+                }
+                if matches!(self.tokens.kind[name as usize], T::Ident | T::RawIdent | T::KwUnderscore) {
+                    return Some(self.text(name).to_string());
+                }
+            }
+            at += 1;
+        }
+        None
+    }
+
+    fn new_module(&mut self, parent: Option<usize>, named: Option<usize>, path: String) -> usize {
+        let index = self.modules.len();
+        self.modules.push(Module {
+            parent,
+            named: named.unwrap_or(index),
+            path,
+            ..Module::default()
+        });
+        index
+    }
+
+    fn use_tree(&mut self, node: u32, prefix: &[String], module: usize) {
+        let kids = self.kids(node);
+        let mut segments = prefix.to_vec();
+        let mut nested = Vec::new();
+        for &kid in &kids {
+            match self.kind(kid) {
+                N::Path => {
+                    let path_kids = self.kids(kid);
+                    for seg in path_kids {
+                        if self.kind(seg) == N::PathSeg {
+                            segments.push(self.text(self.ast.lo[seg as usize]).to_string());
+                        }
+                    }
+                }
+                N::UseTree => nested.push(kid),
+                _ => {}
+            }
+        }
+        let lo = self.ast.lo[node as usize];
+        let hi = self.ast.hi[node as usize];
+        let last = hi - 1;
+        if !nested.is_empty() {
+            for tree in nested {
+                self.use_tree(tree, &segments, module);
+            }
+            return;
+        }
+        if self.tokens.kind[last as usize] == T::Star {
+            self.modules[module].imports.push(Import {
+                name: String::new(),
+                segments,
+                glob: true,
+            });
+            return;
+        }
+        let renamed = last > lo && self.tokens.kind[last as usize - 1] == T::KwAs;
+        let mut name = if renamed {
+            self.text(last).to_string()
+        } else {
+            segments.last().cloned().unwrap_or_default()
+        };
+        if name == "self" && segments.len() >= 2 {
+            segments.pop();
+            if !renamed {
+                name = segments.last().cloned().unwrap_or_default();
+            }
+        }
+        if name != "_" {
+            self.modules[module].imports.push(Import {
+                name,
+                segments,
+                glob: false,
+            });
+        }
+    }
+
+    fn collect_items(&mut self, items: &[u32], module: usize, def_prefix: &str) {
+        for &item in items {
+            let kind = self.kind(item);
+            if kind == N::ItemUse {
+                let kids = self.kids(item);
+                for kid in kids {
+                    if self.kind(kid) == N::UseTree {
+                        self.use_tree(kid, &[], module);
+                    }
+                }
+                continue;
+            }
+            let Some(name) = self.item_name(item) else { continue };
+            let path = join_path(def_prefix, &name);
+            match kind {
+                N::ItemFn => {
+                    self.modules[module].values.insert(name, Res::Def("Fn", path));
+                }
+                N::ItemConst => {
+                    if name != "_" {
+                        self.modules[module].values.insert(name, Res::Def("Const", path));
+                    }
+                }
+                N::ItemStatic => {
+                    self.modules[module].values.insert(name, Res::Def("Static", path));
+                }
+                N::ItemType => {
+                    self.modules[module].types.insert(name, Res::Def("TyAlias", path));
+                }
+                N::ItemUnion => {
+                    self.modules[module].types.insert(name, Res::Def("Union", path));
+                }
+                N::ItemStruct => {
+                    let hi = self.ast.hi[item as usize];
+                    let kids = self.kids(item);
+                    let tuple =
+                        kids.iter().any(|&kid| self.kind(kid) == N::TupleField) || self.tokens.kind[hi as usize - 2] == T::CloseParen;
+                    let named =
+                        kids.iter().any(|&kid| self.kind(kid) == N::NamedField) || self.tokens.kind[hi as usize - 1] == T::CloseBrace;
+                    self.modules[module].types.insert(name.clone(), Res::Def("Struct", path.clone()));
+                    if tuple {
+                        self.modules[module].values.insert(name, Res::Def("Ctor(Struct,Fn)", path));
+                    } else if !named {
+                        self.modules[module].values.insert(name, Res::Def("Ctor(Struct,Const)", path));
+                    }
+                }
+                N::ItemEnum => {
+                    self.modules[module].types.insert(name.clone(), Res::Def("Enum", path.clone()));
+                    let child = self.new_module(Some(module), None, path.clone());
+                    self.module_of_def.insert(path.clone(), child);
+                    let kids = self.kids(item);
+                    for kid in kids {
+                        if self.kind(kid) != N::Variant {
+                            continue;
+                        }
+                        let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[kid as usize], self.ast.hi[kid as usize]);
+                        let mut at = lo;
+                        while !matches!(self.tokens.kind[at as usize], T::Ident | T::RawIdent) {
+                            at += 1;
+                        }
+                        let variant = self.text(at).to_string();
+                        let variant_path = join_path(&path, &variant);
+                        let fields = self.kids(kid);
+                        let tuple = fields.iter().any(|&field| self.kind(field) == N::TupleField)
+                            || self.tokens.kind[at as usize + 1] == T::OpenParen;
+                        let named = self.tokens.kind[at as usize + 1] == T::OpenBrace;
+                        self.modules[child]
+                            .types
+                            .insert(variant.clone(), Res::Def("Variant", variant_path.clone()));
+                        if tuple {
+                            self.modules[child]
+                                .values
+                                .insert(variant, Res::Def("Ctor(Variant,Fn)", variant_path));
+                        } else if !named {
+                            self.modules[child]
+                                .values
+                                .insert(variant, Res::Def("Ctor(Variant,Const)", variant_path));
+                        }
+                    }
+                }
+                N::ItemTrait => {
+                    self.modules[module].types.insert(name.clone(), Res::Def("Trait", path.clone()));
+                    let child = self.new_module(Some(module), None, path.clone());
+                    self.module_of_def.insert(path.clone(), child);
+                    let kids = self.kids(item);
+                    for kid in kids {
+                        let Some(member) = self.item_name(kid) else { continue };
+                        let member_path = join_path(&path, &member);
+                        match self.kind(kid) {
+                            N::ItemFn => {
+                                self.modules[child].values.insert(member, Res::Def("AssocFn", member_path));
+                            }
+                            N::ItemConst => {
+                                self.modules[child].values.insert(member, Res::Def("AssocConst", member_path));
+                            }
+                            N::ItemType => {
+                                self.modules[child].types.insert(member, Res::Def("AssocTy", member_path));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                N::ItemMod => {
+                    self.modules[module].types.insert(name.clone(), Res::Def("Mod", path.clone()));
+                    let child = self.new_module(Some(module), None, path.clone());
+                    self.module_of_def.insert(path.clone(), child);
+                    let kids = self.kids(item);
+                    let inner: Vec<u32> = kids.into_iter().filter(|&kid| self.kind(kid).is_item()).collect();
+                    self.collect_items(&inner, child, &path);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn lookup_in_module(&self, module: usize, name: &str, ns: Ns, visited: &mut BTreeSet<(usize, String, Ns)>) -> Option<Res> {
+        if !visited.insert((module, name.to_string(), ns)) || visited.len() > IMPORT_DEPTH_MAX * 64 {
+            return None;
+        }
+        let table = if ns == Ns::Type {
+            &self.modules[module].types
+        } else {
+            &self.modules[module].values
+        };
+        if let Some(res) = table.get(name) {
+            return Some(res.clone());
+        }
+        for import in &self.modules[module].imports {
+            if !import.glob
+                && import.name == name
+                && let Some(res) = self.resolve_import(module, &import.segments, ns, visited)
+            {
+                return Some(res);
+            }
+        }
+        for import in &self.modules[module].imports {
+            if import.glob {
+                if let Some(Res::Def(_, path)) = self.resolve_import(module, &import.segments, Ns::Type, visited) {
+                    if let Some(&target) = self.module_of_def.get(&path)
+                        && let Some(res) = self.lookup_in_module(target, name, ns, visited)
+                    {
+                        return Some(res);
+                    }
+                } else if self.resolve_import(module, &import.segments, Ns::Type, visited) == Some(Res::External) {
+                    continue;
+                }
+            }
+        }
+        None
+    }
+
+    fn named_parent(&self, module: usize) -> Option<usize> {
+        let named = self.modules[module].named;
+        self.modules[named].parent.map(|parent| self.modules[parent].named)
+    }
+
+    fn first_segment(&self, module: usize, name: &str, ns: Ns, single: bool, visited: &mut BTreeSet<(usize, String, Ns)>) -> Option<Res> {
+        match name {
+            "crate" => return Some(Res::Def("Mod", String::new())),
+            "self" if !single || ns == Ns::Type => return Some(Res::Def("Mod", self.modules[self.modules[module].named].path.clone())),
+            "super" => {
+                return self
+                    .named_parent(module)
+                    .map(|parent| Res::Def("Mod", self.modules[parent].path.clone()));
+            }
+            _ => {}
+        }
+        let mut scope = Some(module);
+        while let Some(current) = scope {
+            if let Some(res) = self.lookup_in_module(current, name, ns, visited) {
+                return Some(res);
+            }
+            if self.modules[current].named == current {
+                break;
+            }
+            scope = self.modules[current].parent;
+        }
+        if ns == Ns::Type {
+            if PRELUDE_TYPES.contains(&name) {
+                return Some(Res::External);
+            }
+            if PRIMITIVES.contains(&name) {
+                return Some(Res::Prim(name.to_string()));
+            }
+            if EXTERN_PRELUDE.contains(&name) {
+                return Some(Res::External);
+            }
+        } else if PRELUDE_VALUES.contains(&name) {
+            return Some(Res::External);
+        }
+        None
+    }
+
+    fn module_for(&self, res: &Res) -> Option<usize> {
+        match res {
+            Res::Def("Mod", path) if path.is_empty() => Some(0),
+            Res::Def(kind, path) if matches!(*kind, "Mod" | "Enum" | "Trait") => self.module_of_def.get(path).copied(),
+            _ => None,
+        }
+    }
+
+    fn resolve_import(&self, module: usize, segments: &[String], ns: Ns, visited: &mut BTreeSet<(usize, String, Ns)>) -> Option<Res> {
+        if segments.is_empty() {
+            return None;
+        }
+        let single = segments.len() == 1;
+        let mut res = self.first_segment(module, &segments[0], if single { ns } else { Ns::Type }, false, visited)?;
+        for (index, segment) in segments.iter().enumerate().skip(1) {
+            if res == Res::External {
+                return Some(Res::External);
+            }
+            let target = self.module_for(&res)?;
+            let last = index + 1 == segments.len();
+            res = self.lookup_in_module(target, segment, if last { ns } else { Ns::Type }, visited)?;
+        }
+        Some(res)
+    }
+
+    fn lexical(&self, name: &str, ns: Ns) -> Option<Res> {
+        if name == "Self" && ns == Ns::Type && self.self_allowed > 0 {
+            return Some(Res::SelfTy);
+        }
+        let matches = |(rib_ns, rib_name, _): &&(Ns, String, Res)| *rib_ns == ns && rib_name == name;
+        if armed(Canary::SyntaxResolveOldestLocal) {
+            return self.ribs.iter().find(matches).map(|(_, _, res)| res.clone());
+        }
+        self.ribs.iter().rev().find(matches).map(|(_, _, res)| res.clone())
+    }
+
+    fn resolve_path_node(&mut self, path: u32, ns: Ns, module: usize) {
+        let kids = self.kids(path);
+        let segments: Vec<u32> = kids.iter().copied().filter(|&kid| self.kind(kid) == N::PathSeg).collect();
+        if segments.is_empty() || kids.iter().any(|&kid| self.kind(kid).category() == crate::ast::Category::Ty) {
+            for kid in kids {
+                self.walk(kid, module);
+            }
+            return;
+        }
+        if self.tokens.kind[self.ast.lo[path as usize] as usize] == T::Colon {
+            let res = Res::External;
+            self.out.push(Resolution {
+                token_lo: self.ast.lo[path as usize],
+                token_hi: self.ast.hi[path as usize],
+                res,
+            });
+            return;
+        }
+        let names: Vec<String> = segments
+            .iter()
+            .map(|&seg| self.text(self.ast.lo[seg as usize]).to_string())
+            .collect();
+        let single = names.len() == 1;
+        let mut visited = BTreeSet::new();
+        let first_ns = if single { ns } else { Ns::Type };
+        let mut res = self
+            .lexical(&names[0], first_ns)
+            .or_else(|| self.first_segment(module, &names[0], first_ns, single, &mut visited))
+            .unwrap_or(Res::Err);
+        let mut resolved = 1;
+        while resolved < names.len() {
+            let Some(target) = self.module_for(&res) else { break };
+            let last = resolved + 1 == names.len();
+            visited.clear();
+            match self.lookup_in_module(target, &names[resolved], if last { ns } else { Ns::Type }, &mut visited) {
+                Some(next) => res = next,
+                None => {
+                    if matches!(&res, Res::Def(kind, _) if *kind == "Enum" || *kind == "Trait") {
+                        break;
+                    }
+                    res = Res::Err;
+                    resolved = names.len();
+                    break;
+                }
+            }
+            resolved += 1;
+        }
+        let lo = self.ast.lo[path as usize];
+        let hi = self.ast.hi[segments[resolved.min(segments.len()) - 1] as usize];
+        self.out.push(Resolution {
+            token_lo: lo,
+            token_hi: hi,
+            res,
+        });
+        for &seg in &segments {
+            let seg_kids = self.kids(seg);
+            for kid in seg_kids {
+                self.walk(kid, module);
+            }
+        }
+    }
+
+    fn bind_pattern(&mut self, pat: u32, module: usize, bindings: &mut Vec<(String, u32)>) {
+        match self.kind(pat) {
+            N::PatIdent => {
+                let lo = self.ast.lo[pat as usize];
+                let kids = self.kids(pat);
+                let plain = kids.is_empty() && !matches!(self.tokens.kind[lo as usize], T::KwRef | T::KwMut);
+                let name_token = (lo..self.ast.hi[pat as usize])
+                    .find(|&at| matches!(self.tokens.kind[at as usize], T::Ident | T::RawIdent | T::KwSelfValue))
+                    .unwrap_or(lo);
+                let name = self.text(name_token).to_string();
+                if plain {
+                    let mut visited = BTreeSet::new();
+                    let found = self
+                        .lexical(&name, Ns::Value)
+                        .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited));
+                    if let Some(Res::Def(kind, path)) = found
+                        && matches!(kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst")
+                    {
+                        self.out.push(Resolution {
+                            token_lo: lo,
+                            token_hi: self.ast.hi[pat as usize],
+                            res: Res::Def(kind, path),
+                        });
+                        return;
+                    }
+                }
+                bindings.push((name, lo));
+                for kid in kids {
+                    self.bind_pattern(kid, module, bindings);
+                }
+            }
+            N::PatPath | N::PatTupleStruct | N::PatStruct => {
+                let kids = self.kids(pat);
+                for kid in kids {
+                    match self.kind(kid) {
+                        N::Path => self.resolve_path_node(kid, if self.kind(pat) == N::PatStruct { Ns::Type } else { Ns::Value }, module),
+                        _ => self.bind_pattern(kid, module, bindings),
+                    }
+                }
+            }
+            N::PatRange | N::PatLit => {
+                let kids = self.kids(pat);
+                for kid in kids {
+                    self.walk(kid, module);
+                }
+            }
+            _ => {
+                let kids = self.kids(pat);
+                for kid in kids {
+                    if self.kind(kid) == N::Path {
+                        self.resolve_path_node(kid, Ns::Value, module);
+                    } else if self.kind(kid).category() == crate::ast::Category::Expr {
+                        self.walk(kid, module);
+                    } else {
+                        self.bind_pattern(kid, module, bindings);
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_bindings(&mut self, bindings: Vec<(String, u32)>) {
+        for (name, token) in bindings {
+            self.ribs.push((Ns::Value, name, Res::Local(token)));
+        }
+        assert!(self.ribs.len() < RIBS_MAX);
+    }
+
+    fn generics(&mut self, node: u32, owner: &str, module: usize) {
+        let kids = self.kids(node);
+        for kid in kids {
+            match self.kind(kid) {
+                N::TypeParam => {
+                    let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[kid as usize], self.ast.hi[kid as usize]);
+                    let name = self.text(lo).to_string();
+                    self.ribs
+                        .push((Ns::Type, name.clone(), Res::Def("TyParam", join_path(owner, &name))));
+                }
+                N::ConstParam => {
+                    let lo = crate::spans::skip_outer_attrs(self.tokens, self.ast.lo[kid as usize], self.ast.hi[kid as usize]);
+                    let name = self.text(lo + 1).to_string();
+                    self.ribs
+                        .push((Ns::Value, name.clone(), Res::Def("ConstParam", join_path(owner, &name))));
+                }
+                _ => {}
+            }
+        }
+        let kids = self.kids(node);
+        for kid in kids {
+            let inner = self.kids(kid);
+            for part in inner {
+                self.walk(part, module);
+            }
+        }
+    }
+
+    fn block_module(&mut self, block: u32, module: usize, owner: &str) -> usize {
+        let kids = self.kids(block);
+        let items: Vec<u32> = kids
+            .iter()
+            .filter(|&&kid| self.kind(kid) == N::StmtItem)
+            .flat_map(|&kid| {
+                let mut inner = Vec::new();
+                self.ast.children(kid, &mut inner);
+                inner
+            })
+            .filter(|&kid| self.kind(kid).is_item())
+            .collect();
+        if items.is_empty() {
+            return module;
+        }
+        let named = self.modules[module].named;
+        let child = self.new_module(Some(module), Some(named), owner.to_string());
+        self.modules[child].named = named;
+        self.collect_items(&items, child, owner);
+        child
+    }
+
+    fn item(&mut self, item: u32, module: usize, owner_prefix: &str) {
+        let kind = self.kind(item);
+        let name = self.item_name(item).unwrap_or_default();
+        let owner = join_path(owner_prefix, &name);
+        let mark = self.ribs.len();
+        let saved_self = self.self_allowed;
+        let kids = self.kids(item);
+        match kind {
+            N::ItemMod => {
+                let child = self.module_of_def.get(&owner).copied().unwrap_or(module);
+                let saved = std::mem::take(&mut self.ribs);
+                for kid in kids {
+                    if self.kind(kid).is_item() {
+                        self.item(kid, child, &owner);
+                    }
+                }
+                self.ribs = saved;
+            }
+            N::ItemImpl | N::ItemTrait => {
+                self.self_allowed += 1;
+                let impl_owner = if kind == N::ItemTrait {
+                    owner.clone()
+                } else {
+                    owner_prefix.to_string()
+                };
+                for kid in &kids {
+                    if self.kind(*kid) == N::Generics {
+                        self.generics(*kid, &impl_owner, module);
+                    }
+                }
+                for kid in kids {
+                    match self.kind(kid) {
+                        N::Generics => {}
+                        k if k.is_item() => self.item(kid, module, &impl_owner),
+                        N::TraitRef => {
+                            let inner = self.kids(kid);
+                            for part in inner {
+                                if self.kind(part) == N::Path {
+                                    self.resolve_path_node(part, Ns::Type, module);
+                                }
+                            }
+                        }
+                        _ => self.walk(kid, module),
+                    }
+                }
+            }
+            N::ItemFn => {
+                for kid in &kids {
+                    if self.kind(*kid) == N::Generics {
+                        self.generics(*kid, &owner, module);
+                    }
+                }
+                for kid in kids {
+                    match self.kind(kid) {
+                        N::Generics => {}
+                        N::Param | N::SelfParam => {
+                            let parts = self.kids(kid);
+                            let mut bindings = Vec::new();
+                            for part in parts {
+                                if self.kind(part).category() == crate::ast::Category::Pat {
+                                    self.bind_pattern(part, module, &mut bindings);
+                                } else {
+                                    self.walk(part, module);
+                                }
+                            }
+                            if self.kind(kid) == N::SelfParam {
+                                let self_token = (self.ast.lo[kid as usize]..self.ast.hi[kid as usize])
+                                    .find(|&at| self.tokens.kind[at as usize] == T::KwSelfValue)
+                                    .unwrap_or(self.ast.lo[kid as usize]);
+                                bindings.push(("self".to_string(), self_token));
+                            }
+                            self.push_bindings(bindings);
+                        }
+                        N::Block => {
+                            let inner = self.block_module(kid, module, &owner);
+                            self.block(kid, inner, &owner);
+                        }
+                        _ => self.walk(kid, module),
+                    }
+                }
+            }
+            N::ItemUse | N::ItemMacroRules | N::ItemMacCall | N::ItemExternCrate => {}
+            _ => {
+                for kid in &kids {
+                    if self.kind(*kid) == N::Generics {
+                        self.generics(*kid, &owner, module);
+                    }
+                }
+                for kid in kids {
+                    if self.kind(kid) != N::Generics {
+                        self.walk(kid, module);
+                    }
+                }
+            }
+        }
+        self.ribs.truncate(mark);
+        self.self_allowed = saved_self;
+    }
+
+    fn block(&mut self, block: u32, module: usize, owner: &str) {
+        let mark = self.ribs.len();
+        let kids = self.kids(block);
+        for stmt in kids {
+            match self.kind(stmt) {
+                N::StmtLet => {
+                    let parts = self.kids(stmt);
+                    let mut pattern = None;
+                    for part in parts {
+                        match self.kind(part) {
+                            k if k.category() == crate::ast::Category::Pat && pattern.is_none() => pattern = Some(part),
+                            N::LetElse => {
+                                let inner = self.kids(part);
+                                for block in inner {
+                                    let child = self.block_module(block, module, owner);
+                                    self.block(block, child, owner);
+                                }
+                            }
+                            _ => self.walk(part, module),
+                        }
+                    }
+                    if let Some(pattern) = pattern {
+                        let mut bindings = Vec::new();
+                        self.bind_pattern(pattern, module, &mut bindings);
+                        self.push_bindings(bindings);
+                    }
+                }
+                N::StmtItem => {
+                    let inner = self.kids(stmt);
+                    let saved = std::mem::take(&mut self.ribs);
+                    let generic_ribs: Vec<(Ns, String, Res)> = saved
+                        .iter()
+                        .filter(|(ns, _, res)| *ns == Ns::Type && matches!(res, Res::Def("TyParam", _)))
+                        .cloned()
+                        .collect();
+                    let _ = generic_ribs;
+                    for item in inner {
+                        if self.kind(item).is_item() {
+                            self.item(item, module, owner);
+                        }
+                    }
+                    self.ribs = saved;
+                }
+                _ => self.walk(stmt, module),
+            }
+        }
+        self.ribs.truncate(mark);
+    }
+
+    fn walk(&mut self, node: u32, module: usize) {
+        let kind = self.kind(node);
+        let kids = self.kids(node);
+        match kind {
+            N::ExprPath => {
+                if kids.is_empty() {
+                    let token = self.ast.lo[node as usize];
+                    let name = self.text(token).to_string();
+                    let mut visited = BTreeSet::new();
+                    let res = self
+                        .lexical(&name, Ns::Value)
+                        .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited))
+                        .unwrap_or(Res::Err);
+                    self.out.push(Resolution {
+                        token_lo: token,
+                        token_hi: token + 1,
+                        res,
+                    });
+                    return;
+                }
+                for kid in kids {
+                    if self.kind(kid) == N::Path {
+                        self.resolve_path_node(kid, Ns::Value, module);
+                    } else {
+                        self.walk(kid, module);
+                    }
+                }
+            }
+            N::TyPath | N::ExprStruct | N::TraitBound | N::TraitRef => {
+                for kid in kids {
+                    if self.kind(kid) == N::Path {
+                        self.resolve_path_node(kid, Ns::Type, module);
+                    } else {
+                        self.walk(kid, module);
+                    }
+                }
+            }
+            N::Block | N::ExprBlock if kind == N::Block => {
+                let owner = self.modules[module].path.clone();
+                let child = self.block_module(node, module, &owner);
+                self.block(node, child, &owner);
+            }
+            N::ExprClosure => {
+                let mark = self.ribs.len();
+                let mut bindings = Vec::new();
+                for kid in &kids {
+                    if self.kind(*kid) == N::ClosureParam {
+                        let parts = self.kids(*kid);
+                        for part in parts {
+                            if self.kind(part).category() == crate::ast::Category::Pat {
+                                self.bind_pattern(part, module, &mut bindings);
+                            } else {
+                                self.walk(part, module);
+                            }
+                        }
+                    }
+                }
+                self.push_bindings(bindings);
+                for kid in kids {
+                    if self.kind(kid) != N::ClosureParam {
+                        self.walk(kid, module);
+                    }
+                }
+                self.ribs.truncate(mark);
+            }
+            N::Arm => {
+                let mark = self.ribs.len();
+                let mut bindings = Vec::new();
+                let mut seen_pattern = false;
+                for kid in kids {
+                    if !seen_pattern && self.kind(kid).category() == crate::ast::Category::Pat {
+                        self.bind_pattern(kid, module, &mut bindings);
+                        self.push_bindings(std::mem::take(&mut bindings));
+                        seen_pattern = true;
+                    } else {
+                        self.walk(kid, module);
+                    }
+                }
+                self.ribs.truncate(mark);
+            }
+            N::ExprIf | N::ExprWhile => {
+                let mark = self.ribs.len();
+                for kid in kids {
+                    match self.kind(kid) {
+                        N::ExprLet => self.walk_let(kid, module),
+                        N::ExprBinary => self.walk_condition(kid, module),
+                        N::Block => {
+                            self.walk(kid, module);
+                            self.ribs.truncate(mark);
+                        }
+                        _ => self.walk(kid, module),
+                    }
+                }
+                self.ribs.truncate(mark);
+            }
+            N::ExprFor => {
+                let mark = self.ribs.len();
+                let pattern = kids[0];
+                for &kid in &kids[1..kids.len() - 1] {
+                    self.walk(kid, module);
+                }
+                let mut bindings = Vec::new();
+                self.bind_pattern(pattern, module, &mut bindings);
+                self.push_bindings(bindings);
+                self.walk(kids[kids.len() - 1], module);
+                self.ribs.truncate(mark);
+            }
+            N::ExprLet => self.walk_let(node, module),
+            N::ExprMac | N::StmtMac | N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => {}
+            k if k.is_item() => {
+                let owner = self.modules[module].path.clone();
+                self.item(node, module, &owner);
+            }
+            N::Path => self.resolve_path_node(node, Ns::Type, module),
+            _ => {
+                for kid in kids {
+                    if kind.category() == crate::ast::Category::Pat {
+                        let mut bindings = Vec::new();
+                        self.bind_pattern(kid, module, &mut bindings);
+                    } else {
+                        self.walk(kid, module);
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_condition(&mut self, node: u32, module: usize) {
+        let kids = self.kids(node);
+        for kid in kids {
+            match self.kind(kid) {
+                N::ExprLet => self.walk_let(kid, module),
+                N::ExprBinary => self.walk_condition(kid, module),
+                _ => self.walk(kid, module),
+            }
+        }
+    }
+
+    fn walk_let(&mut self, node: u32, module: usize) {
+        let kids = self.kids(node);
+        let pattern = kids[0];
+        for &kid in &kids[1..] {
+            self.walk(kid, module);
+        }
+        let mut bindings = Vec::new();
+        self.bind_pattern(pattern, module, &mut bindings);
+        self.push_bindings(bindings);
+    }
+}
+
+pub fn resolve(source: &str, tokens: &Tokens, ast: &Ast, out: &mut Vec<Resolution>) {
+    out.clear();
+    assert!(ast.error.is_none());
+    let mut resolver = Resolver {
+        source,
+        tokens,
+        ast,
+        modules: Vec::new(),
+        module_of_def: BTreeMap::new(),
+        ribs: Vec::new(),
+        self_allowed: 0,
+        out: Vec::new(),
+        children: Vec::new(),
+    };
+    let root = resolver.new_module(None, None, String::new());
+    resolver.module_of_def.insert(String::new(), root);
+    let top: Vec<u32> = resolver
+        .kids(ast.root())
+        .into_iter()
+        .filter(|&kid| ast.kind[kid as usize].is_item())
+        .collect();
+    resolver.collect_items(&top, root, "");
+    for item in top {
+        resolver.item(item, root, "");
+    }
+    resolver.out.sort_by_key(|resolution| (resolution.token_lo, resolution.token_hi));
+    *out = resolver.out;
+}

@@ -4,6 +4,7 @@ use nanorust_sim_core::{Check, Prng};
 use nanorust_syntax::identity::{self, Change, Item};
 use nanorust_syntax::spans::{Positions, Span, item_span, our_spans, rustc_dump_items, rustc_dump_spans};
 use nanorust_syntax::{Edition, File, T};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
@@ -159,7 +160,8 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let dir = settings.work.join(format!("syntax-{seed}"));
     let result = check_source(seed, &rustc, &dir, &source, stats)
         .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
-        .and_then(|()| check_macros(seed, &rustc, &dir, stats));
+        .and_then(|()| check_macros(seed, &rustc, &dir, stats))
+        .and_then(|()| check_resolution(seed, &rustc, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -712,6 +714,415 @@ fn check_macros(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Resul
                 window(&mine),
                 window(&theirs)
             ),
+            &source,
+        ));
+    }
+    stats.programs += 1;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct GenItem {
+    module: Vec<usize>,
+    name: String,
+    kind: &'static str,
+}
+
+fn module_path(module: &[usize]) -> String {
+    module.iter().map(|index| format!("m{index}")).collect::<Vec<_>>().join("::")
+}
+
+fn reference(rng: &mut Prng, from: &[usize], item: &GenItem, imported: &[(String, String)]) -> String {
+    if let Some((local, _)) = imported.iter().find(|(_, target)| *target == item.name).filter(|_| rng.chance(600)) {
+        return local.clone();
+    }
+    if item.module == from && rng.chance(500) {
+        return if rng.chance(500) {
+            item.name.clone()
+        } else {
+            format!("self::{}", item.name)
+        };
+    }
+    if !from.is_empty() && item.module == from[..from.len() - 1] && rng.chance(500) {
+        return format!("super::{}", item.name);
+    }
+    let path = module_path(&item.module);
+    if path.is_empty() {
+        format!("crate::{}", item.name)
+    } else {
+        format!("crate::{path}::{}", item.name)
+    }
+}
+
+fn resolution_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0x7265_736f_6c76_6501);
+    let module_count = rng.between(1, 5) as usize;
+    let mut modules: Vec<Vec<usize>> = vec![Vec::new()];
+    for index in 0..module_count {
+        let parent = modules[rng.index(modules.len())].clone();
+        let mut path = parent;
+        path.push(index);
+        modules.push(path);
+    }
+    let mut items: Vec<GenItem> = Vec::new();
+    for (index, module) in modules.iter().enumerate() {
+        for kind in ["tuple", "unit", "named", "enum", "const", "static", "fn"] {
+            if rng.chance(700) {
+                let name = match kind {
+                    "tuple" => format!("S{index}"),
+                    "unit" => format!("U{index}"),
+                    "named" => format!("N{index}"),
+                    "enum" => format!("E{index}"),
+                    "const" => format!("K{index}"),
+                    "static" => format!("G{index}"),
+                    _ => format!("f{index}"),
+                };
+                items.push(GenItem {
+                    module: module.clone(),
+                    name,
+                    kind,
+                });
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut bodies: Vec<String> = vec![String::new(); modules.len()];
+    for (index, module) in modules.iter().enumerate() {
+        let mut imported: Vec<(String, String)> = Vec::new();
+        let mut text = String::new();
+        for item in items.iter().filter(|item| item.module != *module) {
+            if rng.chance(250) {
+                let path = reference(&mut rng, module, item, &[]);
+                if rng.chance(300) {
+                    let local = format!("r{index}_{}", item.name);
+                    text.push_str(&format!("use {path} as {local};\n"));
+                    imported.push((local, item.name.clone()));
+                } else if !imported.iter().any(|(local, _)| *local == item.name)
+                    && !items.iter().any(|other| other.module == *module && other.name == item.name)
+                {
+                    text.push_str(&format!("use {path};\n"));
+                    imported.push((item.name.clone(), item.name.clone()));
+                }
+            }
+        }
+        for item in items.iter().filter(|item| item.module == *module) {
+            let i = item.name[1..].to_string();
+            match item.kind {
+                "tuple" => text.push_str(&format!(
+                    "pub struct {}(pub u32);\nimpl {} {{ pub fn new(v: u32) -> Self {{ {}(v) }} }}\n",
+                    item.name, item.name, item.name
+                )),
+                "unit" => text.push_str(&format!("pub struct {};\n", item.name)),
+                "named" => text.push_str(&format!("pub struct {} {{ pub a: u32 }}\n", item.name)),
+                "enum" => text.push_str(&format!("pub enum {} {{ A{i}, B{i}(u32), C{i} {{ x: u32 }} }}\n", item.name)),
+                "const" => text.push_str(&format!("pub const {}: u32 = {};\n", item.name, rng.below(100))),
+                "static" => text.push_str(&format!("pub static {}: u32 = {};\n", item.name, rng.below(100))),
+                _ => {}
+            }
+        }
+        let fns: Vec<GenItem> = items
+            .iter()
+            .filter(|item| item.module == *module && item.kind == "fn")
+            .cloned()
+            .collect();
+        let mut functions: Vec<String> = fns.iter().map(|item| item.name.clone()).collect();
+        if index == 0 {
+            functions.push("main".to_string());
+        }
+        for name in functions {
+            let (params, ret) = if name == "main" {
+                (String::new(), String::new())
+            } else {
+                ("p: u32, q: u32".to_string(), " -> u32".to_string())
+            };
+            let mut body = String::new();
+            let mut locals: Vec<String> = if name == "main" {
+                Vec::new()
+            } else {
+                vec!["p".to_string(), "q".to_string()]
+            };
+            let statements = rng.between(3, 10);
+            for counter in 0..statements {
+                let local = if !locals.is_empty() && rng.chance(150) {
+                    rng.pick(&locals).clone()
+                } else {
+                    format!("a{counter}")
+                };
+                let operand = |rng: &mut Prng, locals: &[String]| -> String {
+                    if !locals.is_empty() && rng.chance(600) {
+                        rng.pick(locals).clone()
+                    } else {
+                        format!("{}u32", rng.below(50))
+                    }
+                };
+                let item = items[rng.index(items.len().max(1)).min(items.len().saturating_sub(1))].clone();
+                if items.is_empty() {
+                    break;
+                }
+                let path = reference(&mut rng, module, &item, &imported);
+                let value = match item.kind {
+                    "tuple" => {
+                        if rng.chance(500) {
+                            format!("{path}({}).0", operand(&mut rng, &locals))
+                        } else {
+                            format!("{path}::new({}).0", operand(&mut rng, &locals))
+                        }
+                    }
+                    "unit" => format!("{{ let _u = {path}; 1u32 }}"),
+                    "named" => {
+                        if !locals.is_empty() && locals.contains(&"a".to_string()) && rng.chance(500) {
+                            format!("{path} {{ a }}.a")
+                        } else {
+                            format!("{path} {{ a: {} }}.a", operand(&mut rng, &locals))
+                        }
+                    }
+                    "enum" => {
+                        let i = item.name[1..].to_string();
+                        let scrutinee = format!("{path}::B{i}({})", operand(&mut rng, &locals));
+                        if rng.chance(500) {
+                            format!("match {scrutinee} {{ {path}::A{i} => 0u32, {path}::B{i}(v) => v, {path}::C{i} {{ x }} => x }}")
+                        } else {
+                            format!("if let {path}::B{i}(w) = {scrutinee} {{ w }} else {{ 0u32 }}")
+                        }
+                    }
+                    "const" | "static" => path.clone(),
+                    _ => format!("{path}({}, {})", operand(&mut rng, &locals), operand(&mut rng, &locals)),
+                };
+                let statement = match rng.below(5) {
+                    0 => format!("    let {local} = {{ let inner = {value}; inner }};\n"),
+                    1 => format!("    let {local} = (|z: u32| z + {})({value});\n", operand(&mut rng, &locals)),
+                    2 => format!("    fn helper{counter}(z: u32) -> u32 {{ z * 2 }}\n    let {local} = helper{counter}({value});\n"),
+                    3 => format!("    let mut {local} = 0u32;\n    for i in [1u32, 2] {{ {local} += i + {value}; }}\n"),
+                    _ => format!("    let {local} = {value};\n"),
+                };
+                body.push_str(&statement);
+                if !locals.contains(&local) {
+                    locals.push(local);
+                }
+            }
+            let tail = if name == "main" {
+                String::new()
+            } else {
+                format!("    {}\n", locals.last().cloned().unwrap_or("0u32".to_string()))
+            };
+            text.push_str(&format!("pub fn {name}({params}){ret} {{\n{body}{tail}}}\n"));
+        }
+        bodies[index] = text;
+    }
+    fn emit_module(index: usize, modules: &[Vec<usize>], bodies: &[String], out: &mut String) {
+        out.push_str(&bodies[index]);
+        for (child, path) in modules.iter().enumerate() {
+            if child != 0 && path.len() == modules[index].len() + 1 && path[..path.len() - 1] == modules[index][..] {
+                out.push_str(&format!("pub mod m{} {{\n", path[path.len() - 1]));
+                emit_module(child, modules, bodies, out);
+                out.push_str("}\n");
+            }
+        }
+    }
+    emit_module(0, &modules, &bodies, &mut out);
+    out
+}
+
+fn normalize_rustc_res(res: &str, bindings: &BTreeMap<String, String>) -> String {
+    let compact: String = res.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact = compact.trim_start_matches("res:").trim().trim_end_matches(',').to_string();
+    if let Some(rest) = compact.strip_prefix("Local(") {
+        let hir = rest
+            .trim()
+            .trim_end_matches(',')
+            .trim_end_matches(')')
+            .trim()
+            .trim_end_matches(',')
+            .to_string();
+        let key = hir.trim_end_matches(')').to_string();
+        return match bindings.iter().find(|(id, _)| id.trim_end_matches(')') == key) {
+            Some((_, span)) => format!("local {span}"),
+            None => format!("local ? {hir}"),
+        };
+    }
+    if compact.starts_with("PrimTy(") {
+        let words: Vec<&str> = compact
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        return format!("prim {}", words.last().unwrap_or(&""));
+    }
+    if compact.starts_with("SelfTy") {
+        return "self".to_string();
+    }
+    if compact == "Err" {
+        return "err".to_string();
+    }
+    if let Some(rest) = compact.strip_prefix("Def(") {
+        let Some(def_at) = rest.find("DefId(") else { return compact };
+        let kind_text = rest[..def_at].trim().trim_end_matches(',');
+        let kind: String = if kind_text.starts_with("Ctor") {
+            kind_text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .replace(",)", ")")
+        } else {
+            kind_text.split([' ', '{']).next().unwrap_or("").to_string()
+        };
+        let def = &rest[def_at + 6..];
+        let crate_index: u32 = def.split(':').next().unwrap_or("1").parse().unwrap_or(1);
+        if crate_index != 0 {
+            return "ext".to_string();
+        }
+        let path = def.split(" ~ ").nth(1).unwrap_or("");
+        let path = path.split(')').next().unwrap_or("");
+        let path = match path.find("]::") {
+            Some(at) => &path[at + 3..],
+            None => "",
+        };
+        let path = path.trim_end_matches("::{constructor#0}");
+        return format!("{kind} {path}");
+    }
+    compact
+}
+
+fn rustc_resolutions(dump: &str) -> (Vec<(String, String)>, BTreeMap<String, String>) {
+    let lines: Vec<&str> = dump.lines().collect();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let field = |start: usize, base: usize, name: &str| -> Option<String> {
+        let mut at = start + 1;
+        while at < lines.len() {
+            let line = lines[at];
+            let depth = indent(line);
+            if depth == base && line.trim_start().starts_with('}') {
+                return None;
+            }
+            if depth == base + 4 && line.trim_start().starts_with(&format!("{name}:")) {
+                let mut text = line.trim().to_string();
+                if !line.trim_end().ends_with(',') {
+                    let mut next = at + 1;
+                    while next < lines.len() {
+                        text.push(' ');
+                        text.push_str(lines[next].trim());
+                        if indent(lines[next]) == base + 4 {
+                            break;
+                        }
+                        next += 1;
+                    }
+                }
+                return Some(text);
+            }
+            at += 1;
+        }
+        None
+    };
+    let span_of = |text: &str| -> Option<String> {
+        let text = text.trim_start_matches("span:").trim().trim_end_matches(',');
+        if !text.ends_with("(#0)") {
+            return None;
+        }
+        let body = text.trim_end_matches("(#0)").trim();
+        let mut parts = body.rsplitn(4, ':');
+        let hi_col = parts.next()?.trim();
+        let hi_line = parts.next()?.trim();
+        let lo_col = parts.next()?.trim();
+        let lo_line = parts.next()?.rsplit(':').next()?.trim();
+        Some(format!("{lo_line}:{lo_col}-{hi_line}:{hi_col}"))
+    };
+    let mut paths = Vec::new();
+    let mut bindings = BTreeMap::new();
+    for (at, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let base = indent(line);
+        if trimmed.ends_with("Path {")
+            && !trimmed.starts_with("prefix")
+            && let (Some(span), Some(res)) = (field(at, base, "span").as_deref().and_then(span_of), field(at, base, "res"))
+            && !res.contains("PerNS")
+        {
+            paths.push((span, res));
+        }
+        if trimmed.ends_with("Pat {")
+            && let (Some(hir), Some(kind), Some(span)) = (
+                field(at, base, "hir_id"),
+                field(at, base, "kind"),
+                field(at, base, "span").as_deref().and_then(span_of),
+            )
+            && kind.starts_with("kind: Binding")
+        {
+            let id = hir.trim_start_matches("hir_id:").trim().trim_end_matches(',').to_string();
+            bindings.insert(id, span.split('-').next().unwrap_or("").to_string());
+        }
+    }
+    (paths, bindings)
+}
+
+fn check_resolution(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let source = resolution_program(seed);
+    std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    std::fs::write(dir.join("resolve.rs"), &source).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let output = Command::new(rustc)
+        .current_dir(dir)
+        .args(["-Zunpretty=hir-tree", "--edition", "2024", "resolve.rs"])
+        .output()
+        .map_err(|error| violation("SyntaxResolveRustc", seed, error.to_string(), &source))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("error[E04") || output.stdout.is_empty() {
+        return Err(violation(
+            "SyntaxResolveRustc",
+            seed,
+            format!(
+                "rustc does not resolve the program: {}",
+                stderr.lines().take(3).collect::<Vec<_>>().join(" | ")
+            ),
+            &source,
+        ));
+    }
+    let (theirs, bindings) = rustc_resolutions(&String::from_utf8_lossy(&output.stdout));
+    let parsed = parse(&source).map_err(|error| violation("SyntaxRejects", seed, error, &source))?;
+    let mut ours = Vec::new();
+    nanorust_syntax::resolve::resolve(&source, &parsed.file.tokens, &parsed.file.ast, &mut ours);
+    let positions = Positions::new(&source);
+    let mut mine: BTreeMap<String, String> = BTreeMap::new();
+    for resolution in &ours {
+        let (lo_line, lo_col) = positions.line_col(&source, parsed.file.tokens.start[resolution.token_lo as usize]);
+        let (hi_line, hi_col) = positions.line_col(&source, parsed.file.tokens.end[resolution.token_hi as usize - 1]);
+        let res = match &resolution.res {
+            nanorust_syntax::resolve::Res::Def(kind, path) => format!("{kind} {path}"),
+            nanorust_syntax::resolve::Res::Local(token) => {
+                let (line, col) = positions.line_col(&source, parsed.file.tokens.start[*token as usize]);
+                format!("local {line}:{col}")
+            }
+            nanorust_syntax::resolve::Res::Prim(name) => format!("prim {name}"),
+            nanorust_syntax::resolve::Res::SelfTy => "self".to_string(),
+            nanorust_syntax::resolve::Res::External => "ext".to_string(),
+            nanorust_syntax::resolve::Res::Err => "err".to_string(),
+        };
+        mine.insert(format!("{lo_line}:{lo_col}-{hi_line}:{hi_col}"), res);
+    }
+    let mut compared = 0u64;
+    for (span, res) in &theirs {
+        let expected = normalize_rustc_res(res, &bindings);
+        match mine.get(span) {
+            Some(found) if *found == expected => compared += 1,
+            Some(found) => {
+                return Err(violation(
+                    "SyntaxResolve",
+                    seed,
+                    format!("path at {span} resolves to {found}, rustc says {expected}"),
+                    &source,
+                ));
+            }
+            None => {
+                return Err(violation(
+                    "SyntaxResolve",
+                    seed,
+                    format!("no resolution for the path at {span}; rustc says {expected}"),
+                    &source,
+                ));
+            }
+        }
+    }
+    if compared < 8 {
+        return Err(violation(
+            "SyntaxResolveOracle",
+            seed,
+            format!("only {compared} rustc paths compared; the hir-tree reader or the generator broke"),
             &source,
         ));
     }

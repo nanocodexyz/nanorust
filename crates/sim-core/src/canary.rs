@@ -87,6 +87,7 @@ pub enum Canary {
     SyntaxModuleDirIgnoresParent,
     SyntaxMacroSeparatorAfterLast,
     ExportFieldOffset,
+    SyntaxResolveOldestLocal,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
@@ -204,6 +205,7 @@ impl Canary {
         Canary::SyntaxModuleDirIgnoresParent,
         Canary::SyntaxMacroSeparatorAfterLast,
         Canary::ExportFieldOffset,
+        Canary::SyntaxResolveOldestLocal,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
@@ -220,6 +222,7 @@ impl Canary {
             Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
             Canary::SyntaxMacroSeparatorAfterLast => "syntax-macro-separator-after-last",
             Canary::ExportFieldOffset => "export-field-offset",
+            Canary::SyntaxResolveOldestLocal => "syntax-resolve-oldest-local",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -304,7 +307,8 @@ impl Canary {
             Canary::SyntaxCallSpan
             | Canary::SyntaxLayoutIgnoresColumns
             | Canary::SyntaxModuleDirIgnoresParent
-            | Canary::SyntaxMacroSeparatorAfterLast => Check::Syntax,
+            | Canary::SyntaxMacroSeparatorAfterLast
+            | Canary::SyntaxResolveOldestLocal => Check::Syntax,
             Canary::ExportFieldOffset => Check::Export,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
