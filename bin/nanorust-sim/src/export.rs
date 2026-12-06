@@ -94,8 +94,23 @@ fn compile_with(
     externs: &str,
     check: bool,
 ) -> Result<String, String> {
+    compile_env(plugin, rustc, dir, out, arguments, externs, check, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_env(
+    plugin: &Path,
+    rustc: &Path,
+    dir: &Path,
+    out: &Path,
+    arguments: &[&str],
+    externs: &str,
+    check: bool,
+    env: &[(&str, &str)],
+) -> Result<String, String> {
     let mut command = Command::new(rustc);
     command
+        .envs(env.iter().copied())
         .current_dir(dir)
         .args(["--edition", "2024", "--cap-lints", "allow"])
         .args(arguments)
@@ -336,23 +351,72 @@ fn main_record(out: &Path) -> Result<Vec<u8>, String> {
         .ok_or_else(|| format!("no main record in {}", out.display()))
 }
 
+fn shard_files(incremental: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut sessions: Vec<PathBuf> = Vec::new();
+    for crate_dir in std::fs::read_dir(incremental).into_iter().flatten().flatten() {
+        let newest = std::fs::read_dir(crate_dir.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|session| session.path().is_dir() && session.path().join("nanorust-export.bin").exists())
+            .max_by_key(|session| session.metadata().and_then(|metadata| metadata.modified()).ok());
+        if let Some(session) = newest {
+            sessions.push(session.path());
+        }
+    }
+    let mut files = Vec::new();
+    for session in sessions {
+        for entry in std::fs::read_dir(&session).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".nrm")
+                && let Ok(bytes) = std::fs::read(entry.path())
+            {
+                files.push((name, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 fn check_reuse(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str) -> Result<(), Violation> {
-    let incremental = format!("incremental={}", dir.join("incremental").display());
-    let arguments = ["--crate-type", "bin", "main.rs", "-o", "main", "-C", incremental.as_str()];
+    let kept_incremental = dir.join("incremental");
+    let fresh_incremental = dir.join("incremental-fresh");
+    let kept_flag = format!("incremental={}", kept_incremental.display());
+    let fresh_flag = format!("incremental={}", fresh_incremental.display());
+    let kept_arguments = [
+        "--crate-type",
+        "bin",
+        "main.rs",
+        "-o",
+        "main",
+        "-C",
+        kept_flag.as_str(),
+        "-Zthreads=8",
+    ];
+    let fresh_arguments = ["--crate-type", "bin", "main.rs", "-o", "main", "-C", fresh_flag.as_str()];
+    let shards = [("NANORUST_EXPORT_SHARDS", "1"), ("NANORUST_EXPORT_SESSION", "1")];
     let kept = dir.join("kept");
     let _ = std::fs::remove_dir_all(&kept);
+    let _ = std::fs::remove_dir_all(&kept_incremental);
+    let _ = std::fs::remove_dir_all(&fresh_incremental);
     let fail = |kind: &str, detail: String| violation(kind, seed, detail, source);
-    compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
-    let again = compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
+    let build = |out: &Path, arguments: &[&str], check: bool| {
+        compile_env(plugin, rustc, dir, out, arguments, "", check, &shards).map_err(|error| fail("ExportReuse", error))
+    };
+    build(&kept, &kept_arguments, false)?;
+    let again = build(&kept, &kept_arguments, false)?;
     if !again.contains("nanorust-export: main unchanged") {
         return Err(fail("ExportReuseMissed", "an unchanged crate was exported again".to_string()));
     }
-    let edited = format!("{source}\npub fn export_edit_marker(value: u32) -> u32 {{\n    value.wrapping_mul(7)\n}}\n");
+    let edited = format!(
+        "{source}\npub fn export_edit_marker(value: u32) -> u32 {{\n    value.wrapping_mul(7)\n}}\n#[used]\nstatic EXPORT_EDIT: fn(u32) -> u32 = export_edit_marker;\n"
+    );
     std::fs::write(dir.join("main.rs"), &edited).map_err(|error| fail("ExportSetup", error.to_string()))?;
-    compile_with(plugin, rustc, dir, &kept, &arguments, "", false).map_err(|error| fail("ExportReuse", error))?;
+    build(&kept, &kept_arguments, false)?;
     let fresh = dir.join("fresh");
     let _ = std::fs::remove_dir_all(&fresh);
-    compile_with(plugin, rustc, dir, &fresh, &arguments, "", true).map_err(|error| fail("ExportReuse", error))?;
+    build(&fresh, &fresh_arguments, true)?;
     let reused = main_record(&kept).map_err(|error| fail("ExportSetup", error))?;
     let rebuilt = main_record(&fresh).map_err(|error| fail("ExportSetup", error))?;
     std::fs::write(dir.join("main.rs"), source).map_err(|error| fail("ExportSetup", error.to_string()))?;
@@ -360,6 +424,41 @@ fn check_reuse(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str)
         return Err(fail(
             "ExportStale",
             "after an edit, the kept record differs from a fresh export of the edited crate".to_string(),
+        ));
+    }
+    let kept_shards = shard_files(&kept_incremental);
+    let fresh_shards = shard_files(&fresh_incremental);
+    if kept_shards.is_empty() {
+        return Err(fail(
+            "ExportShardMissing",
+            "an incremental build in shard mode wrote no mono shards".to_string(),
+        ));
+    }
+    if kept_shards != fresh_shards {
+        let only_kept: Vec<&str> = kept_shards
+            .iter()
+            .filter(|(name, _)| !fresh_shards.iter().any(|(other, _)| other == name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let only_fresh: Vec<&str> = fresh_shards
+            .iter()
+            .filter(|(name, _)| !kept_shards.iter().any(|(other, _)| other == name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let differing: Vec<&str> = kept_shards
+            .iter()
+            .filter(|(name, bytes)| {
+                fresh_shards
+                    .iter()
+                    .any(|(other, other_bytes)| other == name && other_bytes != bytes)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        return Err(fail(
+            "ExportStaleShard",
+            format!(
+                "after an edit, kept mono shards differ from a fresh build's: only kept {only_kept:?}, only fresh {only_fresh:?}, differing {differing:?}"
+            ),
         ));
     }
     Ok(())

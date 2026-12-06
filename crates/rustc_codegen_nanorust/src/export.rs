@@ -24,6 +24,7 @@ pub fn session(tcx: TyCtxt<'_>) {
     if !crate::env_flag("NANORUST_EXPORT_SESSION") && !crate::env_flag("NANORUST_FASTPATH") {
         return;
     }
+    arm_canary();
     let Some(incremental) = tcx.incr_comp_session else {
         return;
     };
@@ -61,6 +62,112 @@ pub fn session(tcx: TyCtxt<'_>) {
 }
 
 const SESSION_RECORD: &str = "nanorust-export.bin";
+pub const SHARD_EXTENSION: &str = "nrm";
+
+fn arm_canary() {
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+        && matches!(
+            canary,
+            nanorust_sim_core::Canary::ExportFieldOffset
+                | nanorust_sim_core::Canary::ExportMirMove
+                | nanorust_sim_core::Canary::ExportStaleRecord
+                | nanorust_sim_core::Canary::ExportStaleShard
+        )
+    {
+        nanorust_sim_core::arm(canary);
+    }
+}
+
+fn shard_mode() -> bool {
+    crate::env_flag("NANORUST_EXPORT_SHARDS")
+}
+
+fn shard_name(tcx: TyCtxt<'_>, cgu: &str) -> String {
+    format!(
+        "{}-{:016x}.{cgu}.{SHARD_EXTENSION}",
+        tcx.crate_name(LOCAL_CRATE),
+        tcx.stable_crate_id(LOCAL_CRATE).as_u64()
+    )
+}
+
+pub fn shards(tcx: TyCtxt<'_>) {
+    if !shard_mode() {
+        return;
+    }
+    let Some(incremental) = tcx.incr_comp_session else {
+        return;
+    };
+    arm_canary();
+    let start = Instant::now();
+    let exporter = exporter_key(tcx);
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportStaleShard);
+    let marked = tcx.dep_graph.is_fully_enabled()
+        && tcx.sess.opts.jobs.frontend.is_parallel()
+        && !tcx.sess.opts.unstable_opts.disable_incr_comp_backend_caching
+        && std::env::var("NANORUST_PARALLEL_REUSE").map_or(true, |value| value != "0");
+    let mut reused = 0usize;
+    let mut written = 0usize;
+    let mut out = Vec::new();
+    for cgu in units {
+        let name = shard_name(tcx, cgu.name().as_str());
+        let path = incremental.new_session_directory.join(&name);
+        let previous = incremental.old_session_directory.as_deref().map(|old| old.join(&name));
+        let green = planted
+            || (marked
+                && tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some()
+                && tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)));
+        if crate::env_flag("NANORUST_EXPORT_SHARD_DEBUG") {
+            eprintln!(
+                "nanorust-export: shard {} previous={} green={} items={}",
+                cgu.name(),
+                tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some(),
+                tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)),
+                cgu.items().len()
+            );
+        }
+        if green
+            && let Some(previous) = previous.as_deref()
+            && read_meta(previous).is_some_and(|[_, key]| key == exporter)
+            && (std::fs::hard_link(previous, &path).is_ok() || std::fs::copy(previous, &path).is_ok())
+        {
+            reused += 1;
+            continue;
+        }
+        let mut items: Vec<MonoItem<'_>> = cgu.items().iter().map(|(&item, _)| item).collect();
+        items.sort_by_cached_key(|item| match *item {
+            MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
+            MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
+            MonoItem::GlobalAsm(_) => String::new(),
+        });
+        let mut cx = Cx::new(tcx, LOCAL_CRATE);
+        let root = cx.def(DefId {
+            krate: LOCAL_CRATE,
+            index: rustc_hir::def_id::CRATE_DEF_INDEX,
+        });
+        assert!(root == 0, "the crate root is def 0");
+        cx.emit_monos(items, true);
+        let mut hasher = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834u128;
+        for byte in cgu.name().as_str().bytes() {
+            hasher = mix(hasher, byte as u128);
+        }
+        cx.b.push(S::Meta, hasher);
+        cx.b.push(S::Meta, exporter);
+        let krate = tcx.crate_name(LOCAL_CRATE).to_string();
+        cx.b.finish(&krate, tcx.stable_crate_id(LOCAL_CRATE).as_u64(), &mut out);
+        write_record(tcx, &path, &out);
+        written += 1;
+    }
+    if crate::env_flag("NANORUST_EXPORT_TIMING") {
+        eprintln!(
+            "nanorust-export: shards {} cgus={} reused={reused} written={written} ms={:.1}",
+            tcx.crate_name(LOCAL_CRATE),
+            units.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
 
 static LOCAL_RECORD: std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>> = std::sync::Mutex::new(None);
 
@@ -195,17 +302,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     if let Err(error) = std::fs::create_dir_all(dir) {
         tcx.dcx().fatal(format!("nanorust-export: create {}: {error}", dir.display()));
     }
-    if let Ok(name) = std::env::var("NANORUST_CANARY")
-        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
-        && matches!(
-            canary,
-            nanorust_sim_core::Canary::ExportFieldOffset
-                | nanorust_sim_core::Canary::ExportMirMove
-                | nanorust_sim_core::Canary::ExportStaleRecord
-        )
-    {
-        nanorust_sim_core::arm(canary);
-    }
+    arm_canary();
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
     let mut out = Vec::new();
     let exporter = exporter_key(tcx);
@@ -435,24 +532,7 @@ fn export_crate<'tcx>(
     exporter: u128,
     out: &mut Vec<u8>,
 ) -> (usize, crate::export_check::Side<'tcx>) {
-    let mut cx = Cx {
-        tcx,
-        b: Builder::new(),
-        cnum,
-        tys: HashMap::default(),
-        regions: HashMap::default(),
-        consts: HashMap::default(),
-        generics: HashMap::default(),
-        layouts: HashMap::default(),
-        mir_consts: HashMap::default(),
-        allocs: HashMap::default(),
-        layout_flags: 0,
-        layout_infos: HashMap::default(),
-        side: crate::export_check::Side {
-            tys: Vec::new(),
-            instances: Vec::new(),
-        },
-    };
+    let mut cx = Cx::new(tcx, cnum);
     let mut defs: Vec<DefId> = if cnum == LOCAL_CRATE {
         tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
     } else {
@@ -501,7 +581,8 @@ fn export_crate<'tcx>(
         cx.b.push(S::LangName, name as u128);
         cx.b.push(S::LangDef, def as u128);
     }
-    if cnum == LOCAL_CRATE && all_monos() {
+    if cnum == LOCAL_CRATE && shard_mode() {
+    } else if cnum == LOCAL_CRATE && all_monos() {
         cx.monos();
     } else {
         cx.extern_monos(cnum);
@@ -526,6 +607,27 @@ fn export_crate<'tcx>(
 }
 
 impl<'tcx> Cx<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, cnum: CrateNum) -> Cx<'tcx> {
+        Cx {
+            tcx,
+            b: Builder::new(),
+            cnum,
+            tys: HashMap::default(),
+            regions: HashMap::default(),
+            consts: HashMap::default(),
+            generics: HashMap::default(),
+            layouts: HashMap::default(),
+            mir_consts: HashMap::default(),
+            allocs: HashMap::default(),
+            layout_flags: 0,
+            layout_infos: HashMap::default(),
+            side: crate::export_check::Side {
+                tys: Vec::new(),
+                instances: Vec::new(),
+            },
+        }
+    }
+
     pub fn def(&mut self, def: DefId) -> u32 {
         let tcx = self.tcx;
         let (hi, lo) = tcx.def_path_hash(def).0.split();
