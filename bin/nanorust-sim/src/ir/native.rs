@@ -46,6 +46,15 @@ pub fn compile_for(module: &Module, target: Target, opt: OptLevel) -> Result<Vec
     }
 }
 
+pub fn compile_merged(module: &Module, target: Target) -> Result<Vec<u8>, NativeError> {
+    let fail = |error: BackendError| match error {
+        BackendError::Unsupported { what, .. } => NativeError::Unsupported(what),
+        error => NativeError::Failed(error.to_string()),
+    };
+    let compiled = nanorust_backend::generate_functions_threads(module, target, OptLevel::None, 1).map_err(fail)?;
+    nanorust_backend::write_object_sections(module, target, &compiled, &std::collections::BTreeMap::new(), true).map_err(fail)
+}
+
 fn c_type(ty: Type) -> &'static str {
     match ty {
         Type::I8 => "uint8_t",

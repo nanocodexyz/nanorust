@@ -35,6 +35,7 @@ dependencies = [
  "nanorust-ir",
  "nanorust-object",
  "nanorust-opt",
+ "nanorust-sim-core",
  "nanorust-template",
  "nanorust-x86-64",
 ]

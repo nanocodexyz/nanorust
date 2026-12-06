@@ -253,6 +253,17 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
                 objects.push((opt, object));
             }
         }
+        match native::compile_merged(module, target) {
+            Ok(object) => {
+                if objects.iter().all(|(_, existing)| *existing != object) {
+                    objects.push((nanorust_backend::OptLevel::None, object));
+                }
+            }
+            Err(native::NativeError::Unsupported(_)) => {}
+            Err(native::NativeError::Failed(detail)) => {
+                return NativeOutcome::BackendFailed(format!("{} merged sections: {detail}", target.name()));
+            }
+        }
         for (opt, object) in objects {
             let checked = compare_native(module, calls, &expected, dir, target, opt, &object);
             match checked {

@@ -486,6 +486,7 @@ pub fn write_object_extra(
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
+    let local_branches = target.arch() == nanorust_object::Arch::X86_64;
     let mut object = Object::new(target);
     let defined = module.funcs.len() + module.datas.len();
     object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
@@ -657,6 +658,24 @@ pub fn write_object_extra(
         };
         object.section_mut(section).relocations.reserve(code.relocs.len());
         for reloc in &code.relocs {
+            if merged
+                && local_branches
+                && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
+                && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
+                && module.funcs[callee.index()].linkage == Linkage::Local
+                && let Some((callee_section, callee_base)) = func_sections[callee.index()]
+                && callee_section == section
+                && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
+            {
+                let at = (base + reloc.offset) as usize;
+                let value = if nanorust_sim_core::armed(nanorust_sim_core::Canary::MergedBranchSkipsAddend) {
+                    value - reloc.addend as i32
+                } else {
+                    value
+                };
+                object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                continue;
+            }
             let symbol = match &reloc.target {
                 CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
                 CodeTarget::Extern(name) => extern_symbol(name.as_str()),

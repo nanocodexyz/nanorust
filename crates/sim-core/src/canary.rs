@@ -86,6 +86,7 @@ pub enum Canary {
     FnidIgnoresNames,
     LtoFastKeepsUpstreamWeak,
     LtoFastSkipsDataRefs,
+    MergedBranchSkipsAddend,
     LinkRelativeAddend,
     LinkPatchSkipsTrampolines,
     LinkPatchKeepsChangedFunction,
@@ -221,6 +222,7 @@ impl Canary {
         Canary::FnidIgnoresNames,
         Canary::LtoFastKeepsUpstreamWeak,
         Canary::LtoFastSkipsDataRefs,
+        Canary::MergedBranchSkipsAddend,
         Canary::LinkRelativeAddend,
         Canary::LinkPatchSkipsTrampolines,
         Canary::LinkPatchKeepsChangedFunction,
@@ -328,6 +330,7 @@ impl Canary {
             Canary::FnidIgnoresNames => "fnid-ignores-names",
             Canary::LtoFastKeepsUpstreamWeak => "lto-fast-keeps-upstream-weak",
             Canary::LtoFastSkipsDataRefs => "lto-fast-skips-data-refs",
+            Canary::MergedBranchSkipsAddend => "merged-branch-skips-addend",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
             Canary::LinkPatchKeepsChangedFunction => "link-patch-keeps-changed-function",
@@ -392,6 +395,7 @@ impl Canary {
             | Canary::HostsetFollowsDevDeps
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
+            Canary::MergedBranchSkipsAddend => Check::Native,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::VerifyParallelLastError => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
