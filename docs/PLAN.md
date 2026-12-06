@@ -22,62 +22,62 @@ x86_64 Linux:
 
 ## Live Scoreboard
 
-Baseline measured at `16acc49` on 96-core `c7i.metal-24xl` x86_64 Linux
-(build benchmarks at 32 jobs; runtime and linker benchmarks at 24 jobs).
+Measured on 96-core `c7i.metal-24xl` x86_64 Linux (`--jobs 32`, `--runs 2` on
+small repos, `--runs 1` on heavy repos, `--runs 3` median on runtime sims).
+Baseline was `16acc49`; current head numbers below are measured at `f03118a`.
 Every lane updates its rows with measured head numbers before merging.
 
-### Build Wall-Clock vs Speed-of-Light Bounds (`16acc49` baseline)
+### Build Wall-Clock vs Speed-of-Light Bounds (`f03118a`)
 
-Format: `LLVM / Forge / nanorust (arithmetic bound)`.
+Format: `LLVM / Forge / nanorust (arithmetic bound)`. Bold marks targets met.
 
 | Repo | Cold debug | Cold release | No-op | Body edit | Comment edit | Fresh worktree |
 | --- | --- | --- | --- | --- | --- | --- |
-| `harnesslang` | 11.56s / 6.76s / 3.74s (6.69s) | 19.24s / 9.33s / 4.87s (7.55s) | 34ms / 15ms / **1ms** (73us) | 314ms / 395ms / 199ms (50ms) | 202ms / 288ms / 277ms (73us) | 11.44s / 776ms / **408ms** (1us) |
-| `nanoevolve` | 4.50s / 3.66s / 3.01s (1.25s) | 7.25s / 4.30s / 3.26s (1.29s) | 28ms / 17ms / **1ms** (7us) | 183ms / 228ms / 147ms (50ms) | 111ms / 145ms / 162ms (7us) | 4.52s / 353ms / **211ms** (1us) |
-| `nanograde` | 14.83s / 12.59s / 6.70s (4.47s) | 23.00s / 15.41s / 8.23s (5.47s) | 87ms / 67ms / **2ms** (5us) | 704ms / 1.47s / 462ms (50ms) | 518ms / 686ms / 359ms (5us) | 14.82s / 1.57s / **493ms** (1us) |
-| `nanoversion` | 3.14s / 1.80s / 1.82s (630ms) | 5.86s / 2.75s / 2.04s (670ms) | 36ms / 16ms / **1ms** (50us) | 903ms / 2.20s / 947ms (50ms) | 506ms / 583ms / 302ms (50us) | 3.17s / 228ms / **351ms** (7us) |
-| `libnanocode` | 25.97s / 24.67s / 15.55s (4.79s) | 173.36s / 38.86s / 29.48s (4.37s) | 136ms / 121ms / **3ms** (286us) | 1.92s / 4.96s / 1.60s (50ms) | 1.52s / 3.60s / 1.32s (286us) | 25.98s / 23.57s / 13.81s (3us) |
-| `nanocode` | 113.82s / 134.67s / 100.10s (35.19s) | 155.67s / 152.81s / 106.16s (34.21s) | 232ms / 213ms / **3ms** (2ms) | 8.74s / 45.81s / 6.46s (50ms) | 8.25s / 10.49s / 5.69s (2ms) | 97.98s / 62.94s / 79.71s (22us) |
-| **Target** | **10x LLVM** (`<=11.4s` on nanocode) | **5-10x LLVM** (`<=31s` on nanocode) | **`<10ms` everywhere** | **`<100ms` on nanocode** | **`<10ms` everywhere** | **`<1s` everywhere** |
+| `harnesslang` | 11.45s / 6.72s / 4.14s (6.69s) | 19.13s / 9.28s / 4.97s (7.54s) | 34ms / 15ms / **1ms** (77us) | 313ms / 389ms / 176ms (50ms) | 199ms / 290ms / **1ms** (77us) | 11.43s / 775ms / **2ms** (1us) |
+| `nanoevolve` | 4.50s / 3.63s / 3.22s (1.26s) | 7.24s / 4.30s / 3.39s (1.29s) | 30ms / 16ms / **1ms** (7us) | 181ms / 221ms / **18ms** (50ms) | 113ms / 147ms / **1ms** (7us) | 4.53s / 356ms / **1ms** (1us) |
+| `nanograde` | 14.76s / 12.70s / 7.02s (4.46s) | 22.98s / 15.42s / 8.31s (5.47s) | 86ms / 68ms / **2ms** (5us) | 697ms / 1.46s / **81ms** (50ms) | 520ms / 693ms / **1ms** (5us) | 14.74s / 1.57s / **3ms** (1us) |
+| `nanoversion` | 3.20s / 1.82s / 2.02s (630ms) | 5.86s / 2.79s / 2.20s (670ms) | 36ms / 16ms / **1ms** (53us) | 927ms / 2.23s / 1.09s (50ms) | 531ms / 606ms / **1ms** (53us) | 3.14s / 227ms / **2ms** (7us) |
+| `libnanocode` | 26.31s / 25.00s / 19.38s (4.81s) | 173.26s / 39.32s / **28.67s** (4.39s) | 149ms / 126ms / **2ms** (292us) | 1.93s / 4.98s / 1.39s (50ms) | 1.53s / 3.61s / **2ms** (292us) | 26.35s / 23.65s / **16ms** (3us) |
+| `nanocode` | 111.09s / 134.92s / 101.74s (32.82s) | 149.77s / 160.59s / 103.10s (30.17s) | 229ms / 217ms / **4ms** (2.3ms) | 8.77s / 45.44s / 8.17s (50ms) | 8.21s / 10.62s / **6ms** (2.3ms) | 98.86s / 63.54s / **451ms** (21us) |
+| **Target** | **10x LLVM** (`<=11.1s` on nanocode) | **5-10x LLVM** (`<=30s` on nanocode) | **`<10ms` everywhere (6/6 MET)** | **`<100ms` on nanocode (2/6 MET)** | **`<10ms` everywhere (6/6 MET)** | **`<1s` everywhere (6/6 MET)** |
 
 ### Component Speed-of-Light Bounds (`nanocode`)
 
-| Component | Baseline (`16acc49`) | Current Head | Speed-of-Light Bound | Gap | Primary Owner |
+| Component | Baseline (`16acc49`) | Current (`f03118a`) | Speed-of-Light Bound | Gap | Status |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `nanocode` cold-dbg `rustc-queries` | 26.23 s | 26.23 s | 30 ms | 865.6x | `front-fastpath` / `syntax-macros` |
-| `nanocode` cold-dbg `lowering` | 40.31 s | 40.31 s | 410 ms | 98.3x | `plugin-lower-export` |
-| `nanocode` cold-dbg `codegen` | 48.13 s | 48.13 s | 723 ms | 66.5x | `template-jit` |
-| `nanocode` cold-rel `codegen` | 139.59 s | 139.59 s | 1.64 s | 84.9x | `opt-codegen-perf` |
-| `nanocode-sim` (660 MB) `nanorust-ld` patch | 9.48 ms | **4.00 ms** | ~1.5 ms | 2.7x | `linker-bench-plan` (target `<10ms` **MET**) |
-| `nanocode-sim` (660 MB) `nanorust-ld` cold link | 639.2 ms | **486.1 ms** | ~150 ms | 3.2x | `linker-bench-plan` |
-| `nanoversion-sim` (12.8 MB) `nanorust-ld` patch | 3.83 ms | **1.65 ms** | ~0.5 ms | 3.3x | `linker-bench-plan` (target `<10ms` **MET**) |
-| `nanoversion-sim` (12.8 MB) `nanorust-ld` cold link | 30.72 ms | **21.89 ms** | ~8 ms | 2.7x | `linker-bench-plan` |
+| `nanocode` cold-dbg `rustc-queries` | 26.23 s | **11.24 s** | 30 ms | 370.8x | 2.33x faster |
+| `nanocode` cold-dbg `lowering` | 40.31 s | **29.56 s** | 383 ms | 77.1x | 1.36x faster |
+| `nanocode` cold-dbg `codegen` | 48.13 s | **34.04 s** | 717 ms | 47.4x | 1.41x faster |
+| `nanocode` cold-rel `codegen` | 139.59 s | **86.41 s** | 1.57 s | 54.9x | 1.62x faster |
+| `nanocode-sim` (660 MB) `nanorust-ld` patch | 9.48 ms | **4.00 ms** | ~1.5 ms | 2.7x | target `<10ms` **MET** |
+| `nanocode-sim` (660 MB) `nanorust-ld` cold link | 639.2 ms | **486.1 ms** | ~150 ms | 3.2x | 1.31x faster |
+| `nanoversion-sim` (12.8 MB) `nanorust-ld` patch | 3.83 ms | **1.65 ms** | ~0.5 ms | 3.3x | target `<10ms` **MET** |
+| `nanoversion-sim` (12.8 MB) `nanorust-ld` cold link | 30.72 ms | **21.89 ms** | ~8 ms | 2.7x | 1.40x faster |
 
-### Generated-Code Release Runtime (`nanorust-bench runtime`, median of 3 runs)
+### Generated-Code Release Runtime (`nanorust-bench runtime`, `f03118a`, median of 3 runs)
 
 All six corpus simulator specs verify identical duration-masked stdout FNV-1a
-hashes against LLVM `-O3` (`hash_match = yes`).
+hashes against LLVM `-O3` (`hash_match = yes`). 4-repo geomean improved from
+`1.466x` (`16acc49`) to `1.320x` (`f03118a`).
 
 | Repo | Spec | LLVM `-O3` | Forge | nanorust | nanorust / LLVM | `<= 1.10x` | Hash match |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1460.5 ms | 1255.8 ms | 1666.4 ms | 1.14x | FAIL | yes |
-| `nanograde` | `nanograde-sim --seeds 64` | 3680.4 ms | 3624.0 ms | 5035.5 ms | 1.37x | FAIL | yes |
-| `nanoversion` | `nanoversion-sim --seeds 0..32` | 19189.8 ms | 24475.9 ms | 29879.5 ms | 1.56x | FAIL | yes |
-| `nanocode` | `nanocode-sim --seeds 0..16` | 965.6 ms | 988.9 ms | 1820.8 ms | 1.89x | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 19.3 ms | 19.5 ms | 27.6 ms | 1.43x | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 3007.3 ms | 3007.3 ms | 3008.1 ms | 1.00x | PASS | yes |
+| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1228.1 ms | 1208.8 ms | 1500.9 ms | 1.22x | FAIL | yes |
+| `nanograde` | `nanograde-sim --seeds 64` | 3667.9 ms | 3516.8 ms | 4707.0 ms | 1.28x | FAIL | yes |
+| `nanoversion` | `nanoversion-sim --seeds 0..32` | 18000.9 ms | 23838.6 ms | 24306.6 ms | 1.35x | FAIL | yes |
+| `nanocode` | `nanocode-sim --seeds 0..16` | 953.2 ms | 995.8 ms | 1368.7 ms | 1.44x | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 16.1 ms | 16.9 ms | 23.5 ms | 1.46x | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 3004.0 ms | 3003.9 ms | 3004.4 ms | **1.00x** | **PASS** | yes |
 
 ### Active Workstream Lanes
 
 | Lane | Focus | Primary Targets | Status |
 | --- | --- | --- | --- |
-| `driver-fast` | Driver graph cache, comment-only fast path, warm worktree restore | No-op `<10ms`, comment `<10ms`, worktree `<1s` | Active |
-| `front-fastpath` | Fast front-end / rustc query bypass, incremental item-level rebuild | One-line edit `<100ms` on `nanocode` | Active |
-| `plugin-lower-export` | MIR lowering throughput, metadata / fnid export overhead | Cold lowering `40.31s -> <4s` | Active |
-| `template-jit` | Single-pass template codegen for debug builds | Cold debug codegen `48.13s -> <5s` (`10x` LLVM) | Active |
-| `opt-codegen-perf` | Release IR passes, inlining, regalloc, and x86_64/aarch64 code quality | Cold release `5-10x` LLVM; runtime `<=1.10x` LLVM `-O3` | Active |
-| `syntax-macros` | Syntax-only edit detection and proc-macro / build-script caching | Comment `<10ms`, edit `<100ms` | Active |
-| `linker-bench-plan` | `nanorust-ld` patch & parallel cold link, `nanorust-bench runtime`, plan scoreboard | Patch `<10ms` (**1.65ms / 4.00ms**), runtime bench, scoreboard | Wave 1 done |
+| `driver-fast` | Driver graph cache, comment-only fast path, warm worktree restore | No-op `<10ms`, comment `<10ms`, worktree `<1s` | **All 3 targets MET (6/6)**; Wave 3 tuning C/C++ cold & store cleanup |
+| `front-fastpath` | Fast front-end / rustc query bypass, lazy world/layout loading, live ELF patch | One-line edit `<100ms` on all repos (`nanoevolve` 18ms, `nanograde` 81ms) | Wave 3: unlock `harnesslang`, `nanoversion`, `libnanocode`, `nanocode` |
+| `plugin-lower-export` | MIR lowering throughput, metadata / shard export, template tier, IR scratch reuse | Cold debug `10x` LLVM, cold release `5-10x` LLVM | Wave 3 active |
+| `opt-codegen-perf` | Release IR passes, unwind-invoke inlining, LICM, x86_64 addressing-mode folding | Runtime `1.32x -> <=1.10x` LLVM `-O3` across all 4 sims | Wave 3 active |
+| `linker-bench-plan` | `nanorust-ld` patch & parallel cold link, `nanorust-bench runtime`, plan scoreboard | Patch `<10ms` (**1.65ms / 4.00ms**), runtime bench, scoreboard | **Targets MET** |
 
 ## Architecture Principles
 
@@ -89,6 +89,6 @@ hashes against LLVM `-O3` (`hash_match = yes`).
 ## Verification & Benchmarking Commands
 
 - Full repo check: `scripts/check` (format, clippy `-D warnings`, release build, `nanorust-sim` sweep, and canaries).
-- Corpus build benchmark: `target/release/nanorust-bench build --corpus bench/corpus.txt --corpus-root /home/ubuntu/corpus --jobs 24 --markdown`
-- Corpus runtime benchmark: `target/release/nanorust-bench runtime --corpus bench/corpus.txt --corpus-root /home/ubuntu/corpus --jobs 24 --runs 3`
+- Corpus build benchmark: `target/release/nanorust-bench build --corpus bench/corpus.txt --corpus-root /home/ubuntu/corpus --jobs 32 --markdown`
+- Corpus runtime benchmark: `target/release/nanorust-bench runtime --corpus bench/corpus.txt --corpus-root /home/ubuntu/corpus --jobs 32 --runs 3`
 - Component bounds: `target/release/nanorust-bench backend --ir <dir>`
