@@ -321,6 +321,37 @@ pub fn lower_simd<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spann
             }
             Ok(())
         }
+        "simd_funnel_shl" | "simd_funnel_shr" => {
+            let a = lanes_of(fx, values[0])?;
+            let b = lanes_of(fx, values[1])?;
+            let c = lanes_of(fx, values[2])?;
+            let out = dest_lanes(fx, dest)?;
+            let bits = u128::from(a.ty.bits());
+            for index in 0..a.count {
+                let x = load_lane(fx, &a, index);
+                let y = load_lane(fx, &b, index);
+                let shift = load_lane(fx, &c, index);
+                let modulus = fx.b.iconst(a.ty, bits - 1);
+                let shift = fx.b.binary(BinaryOp::Band, shift, modulus);
+                let width = fx.b.iconst(a.ty, bits);
+                let complement = fx.b.binary(BinaryOp::Isub, width, shift);
+                let zero = fx.b.iconst(a.ty, 0);
+                let is_zero = fx.b.icmp(IntCC::Eq, shift, zero);
+                let result = if name == "simd_funnel_shl" {
+                    let high = fx.b.binary(BinaryOp::Ishl, x, shift);
+                    let low = fx.b.binary(BinaryOp::Ushr, y, complement);
+                    let merged = fx.b.binary(BinaryOp::Bor, high, low);
+                    fx.b.select(is_zero, x, merged)
+                } else {
+                    let low = fx.b.binary(BinaryOp::Ushr, y, shift);
+                    let high = fx.b.binary(BinaryOp::Ishl, x, complement);
+                    let merged = fx.b.binary(BinaryOp::Bor, high, low);
+                    fx.b.select(is_zero, y, merged)
+                };
+                store_lane(fx, &out, index, result);
+            }
+            Ok(())
+        }
         "simd_bitmask" => {
             let a = lanes_of(fx, values[0])?;
             if a.ty.is_float() || a.count > 64 {
@@ -1053,6 +1084,29 @@ pub fn lower_llvm_intrinsic<'tcx>(
             st(fx, out, 8, b);
             st(fx, out, 4, c);
             st(fx, out, 0, d);
+            Ok(true)
+        }
+        "llvm.x86.avx.cvtt.ps2dq.256" | "llvm.x86.sse2.cvttps2dq" | "llvm.x86.avx.cvt.ps2dq.256" | "llvm.x86.sse2.cvtps2dq" => {
+            let truncate = name.contains("cvtt");
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes / 4 {
+                let x = ld(fx, a, Type::F32, index * 4);
+                let x = if truncate { x } else { fx.b.unary(UnaryOp::Nearest, x) };
+                let wide = fx.b.cast(CastOp::Fpromote, Type::F64, x);
+                let low = fx.b.fconst(Type::F64, (-2147483648.0f64).to_bits());
+                let high = fx.b.fconst(Type::F64, 2147483648.0f64.to_bits());
+                let below = fx.b.fcmp(FloatCC::Uge, wide, low);
+                let above = fx.b.fcmp(FloatCC::Olt, wide, high);
+                let in_range = fx.b.binary(BinaryOp::Band, below, above);
+                let ordered = fx.b.fcmp(FloatCC::Ord, wide, wide);
+                let valid = fx.b.binary(BinaryOp::Band, in_range, ordered);
+                let converted = fx.b.cast(CastOp::FtoSSat, Type::I32, x);
+                let indefinite = imm(fx, Type::I32, 0x8000_0000);
+                let result = fx.b.select(valid, converted, indefinite);
+                st(fx, out, index * 4, result);
+            }
             Ok(true)
         }
         "llvm.x86.sha256msg1" => {

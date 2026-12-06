@@ -541,6 +541,9 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
         "std" => Some(&[0xfd]),
         "clc" => Some(&[0xf8]),
         "stc" => Some(&[0xf9]),
+        "vzeroall" => Some(&[0xc5, 0xfc, 0x77]),
+        "vzeroupper" => Some(&[0xc5, 0xf8, 0x77]),
+        "endbr64" => Some(&[0xf3, 0x0f, 0x1e, 0xfa]),
         _ => None,
     };
     if let Some(bytes) = fixed {
