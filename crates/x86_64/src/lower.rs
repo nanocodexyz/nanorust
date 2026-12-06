@@ -926,9 +926,9 @@ impl<'a> Lower<'a> {
         if self.use_count(result) != 1 {
             return false;
         }
-        let calls: Vec<nanorust_ir::BlockCall> = match self.body.insts[terminator.index()] {
-            InstData::Jump { dest } => vec![dest],
-            InstData::Brif { then_dest, else_dest, .. } => vec![then_dest, else_dest],
+        let calls: [nanorust_ir::BlockCall; 2] = match self.body.insts[terminator.index()] {
+            InstData::Jump { dest } => [dest, dest],
+            InstData::Brif { then_dest, else_dest, .. } => [then_dest, else_dest],
             _ => return false,
         };
         calls.iter().any(|call| {

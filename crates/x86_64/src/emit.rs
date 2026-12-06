@@ -20,6 +20,7 @@ pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
 #[derive(Clone, Copy)]
 pub struct Mirrors {
     slots: [u32; PREG_COUNT],
+    held: PRegSet,
     scratch: [PReg; 2],
 }
 
@@ -27,12 +28,16 @@ impl Mirrors {
     fn new(scratch: [PReg; 2]) -> Mirrors {
         Mirrors {
             slots: [MIRROR_SLOT_NONE; PREG_COUNT],
+            held: PRegSet::EMPTY,
             scratch,
         }
     }
 
     fn clear(&mut self) {
-        self.slots = [MIRROR_SLOT_NONE; PREG_COUNT];
+        for preg in self.held.iter() {
+            self.slots[preg.index()] = MIRROR_SLOT_NONE;
+        }
+        self.held = PRegSet::EMPTY;
     }
 
     fn slot_of(&self, preg: PReg) -> u32 {
@@ -40,25 +45,31 @@ impl Mirrors {
     }
 
     fn set(&mut self, preg: PReg, slot: u32) {
-        self.slots[preg.index()] = if self.scratch.contains(&preg) { MIRROR_SLOT_NONE } else { slot };
+        if self.scratch.contains(&preg) || slot == MIRROR_SLOT_NONE {
+            self.forget(preg);
+        } else {
+            self.slots[preg.index()] = slot;
+            self.held.insert(preg);
+        }
     }
 
     fn forget(&mut self, preg: PReg) {
         self.slots[preg.index()] = MIRROR_SLOT_NONE;
+        self.held = PRegSet(self.held.0 & !(1u64 << preg.index()));
     }
 
     fn forget_slot(&mut self, slot: u32) {
-        for entry in &mut self.slots {
-            if *entry == slot {
-                *entry = MIRROR_SLOT_NONE;
+        for preg in self.held.iter() {
+            if self.slots[preg.index()] == slot {
+                self.forget(preg);
             }
         }
     }
 
     fn holder(&self, slot: u32, class: RegClass) -> Option<PReg> {
-        (0..PREG_COUNT)
-            .find(|index| self.slots[*index] == slot && PReg::from_index(*index).class() == class)
-            .map(PReg::from_index)
+        self.held
+            .iter()
+            .find(|preg| self.slots[preg.index()] == slot && preg.class() == class)
     }
 
     fn after_inst(&mut self, inst: &MInst) {
@@ -68,11 +79,14 @@ impl Mirrors {
                 && let Reg::Physical(preg) = *reg
                 && !armed(Canary::X86MirrorKeepsDefs)
             {
-                self.slots[preg.index()] = MIRROR_SLOT_NONE;
+                self.forget(preg);
             }
         });
-        for preg in inst.clobbers().iter() {
-            self.forget(preg);
+        let clobbers = inst.clobbers();
+        if !clobbers.is_empty() {
+            for preg in clobbers.iter() {
+                self.forget(preg);
+            }
         }
     }
 }

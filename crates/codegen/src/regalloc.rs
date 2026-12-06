@@ -131,7 +131,12 @@ pub struct Allocator {
     ranges: Vec<(u32, u32)>,
     ranges_start: Vec<u32>,
     current: Vec<(u32, u32)>,
+    cursor: Vec<u32>,
+    targets: Vec<u32>,
+    live_in_starts: Vec<u32>,
+    live_in_blocks: Vec<u32>,
     blocked: PRegSet,
+    next_expiry: u32,
     expired: Vec<Active>,
     slot_ends: Vec<(RegClass, u32)>,
     edge_pending: Vec<Move>,
@@ -149,7 +154,7 @@ fn reset<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
     vector.resize(len, value);
 }
 
-fn group_by_first(pairs: &[(u32, u32)], keys: usize, starts: &mut Vec<u32>, values: &mut Vec<u32>) {
+fn group_by_first(pairs: &[(u32, u32)], keys: usize, starts: &mut Vec<u32>, values: &mut Vec<u32>, cursor: &mut Vec<u32>) {
     reset(starts, keys + 1, 0);
     for &(key, _) in pairs {
         starts[key as usize + 1] += 1;
@@ -158,7 +163,8 @@ fn group_by_first(pairs: &[(u32, u32)], keys: usize, starts: &mut Vec<u32>, valu
         starts[index + 1] += starts[index];
     }
     reset(values, pairs.len(), 0);
-    let mut cursor: Vec<u32> = starts[..keys].to_vec();
+    cursor.clear();
+    cursor.extend_from_slice(&starts[..keys]);
     for &(key, value) in pairs {
         let at = &mut cursor[key as usize];
         values[*at as usize] = value;
@@ -319,7 +325,7 @@ impl Allocator {
                 pairs.push((edge.block, block));
             }
         }
-        group_by_first(&pairs, func.blocks.len(), &mut self.preds_start, &mut self.preds);
+        group_by_first(&pairs, func.blocks.len(), &mut self.preds_start, &mut self.preds, &mut self.cursor);
     }
 
     fn global_liveness<I: MachInst>(&mut self, func: &MachFunction<I>) {
@@ -327,8 +333,14 @@ impl Allocator {
         let block_count = func.blocks.len();
         let exposed = std::mem::take(&mut self.exposed);
         let def_blocks = std::mem::take(&mut self.def_blocks);
-        group_by_first(&exposed, vreg_count, &mut self.group_start, &mut self.group);
-        group_by_first(&def_blocks, vreg_count, &mut self.def_group_start, &mut self.def_group);
+        group_by_first(&exposed, vreg_count, &mut self.group_start, &mut self.group, &mut self.cursor);
+        group_by_first(
+            &def_blocks,
+            vreg_count,
+            &mut self.def_group_start,
+            &mut self.def_group,
+            &mut self.cursor,
+        );
         self.exposed = exposed;
         self.def_blocks = def_blocks;
         reset(&mut self.block_mark, block_count, 0);
@@ -395,9 +407,9 @@ impl Allocator {
         }
         self.occurrences = occurrences;
         let live_in = std::mem::take(&mut self.live_in);
-        let mut live_in_starts: Vec<u32> = Vec::new();
-        let mut live_in_blocks: Vec<u32> = Vec::new();
-        group_by_first(&live_in, vreg_count, &mut live_in_starts, &mut live_in_blocks);
+        let mut live_in_starts = std::mem::take(&mut self.live_in_starts);
+        let mut live_in_blocks = std::mem::take(&mut self.live_in_blocks);
+        group_by_first(&live_in, vreg_count, &mut live_in_starts, &mut live_in_blocks, &mut self.cursor);
         self.live_in = live_in;
         reset(&mut self.live_in_stamp, block_count, 0);
         self.ranges.clear();
@@ -473,6 +485,8 @@ impl Allocator {
             assert!(last_range.1 == self.end[vreg], "ranges end where the interval does");
         }
         self.ranges_start[vreg_count] = self.ranges.len() as u32;
+        self.live_in_starts = live_in_starts;
+        self.live_in_blocks = live_in_blocks;
     }
 
     fn vreg_ranges(&self, vreg: u32) -> std::ops::Range<usize> {
@@ -561,8 +575,9 @@ impl Allocator {
         for points in &mut self.clobber_points {
             points.clear();
         }
-        let mut targets: Vec<u32> = Vec::new();
+        let mut targets = std::mem::take(&mut self.targets);
         reset(&mut self.fixed_open, PREG_COUNT, (POSITION_NONE, 0));
+        let mut open = PRegSet::EMPTY;
         for (block_index, block) in func.blocks.iter().enumerate() {
             let entry = self.block_entry[block_index];
             for inst in block.insts_start..block.insts_end {
@@ -574,6 +589,7 @@ impl Allocator {
                         continue;
                     };
                     out.used.insert(preg);
+                    open.insert(preg);
                     let (use_at, def_at) = self.operand_positions(index);
                     let slot = preg.index();
                     if operand.kind != OperandKind::Def {
@@ -611,13 +627,16 @@ impl Allocator {
                     }
                 }
             }
-            for slot in 0..PREG_COUNT {
+            for preg in open.iter() {
+                let slot = preg.index();
                 if self.fixed_open[slot].0 != POSITION_NONE {
                     self.fixed[slot].push(self.fixed_open[slot]);
                     self.fixed_open[slot] = (POSITION_NONE, 0);
                 }
             }
+            open = PRegSet::EMPTY;
         }
+        self.targets = targets;
         for ranges in &mut self.fixed {
             ranges.sort_unstable();
             let mut merged = 0usize;
@@ -825,6 +844,7 @@ impl Allocator {
         self.tiny.clear();
         self.active.clear();
         self.inactive.clear();
+        self.next_expiry = 0;
         self.call_saves.clear();
         self.slot_ends.clear();
         let mut next_regular = 0usize;
@@ -851,6 +871,9 @@ impl Allocator {
     }
 
     fn expire(&mut self, now: u32) {
+        if now < self.next_expiry {
+            return;
+        }
         let mut moved = std::mem::take(&mut self.expired);
         moved.clear();
         let mut index = 0usize;
@@ -889,6 +912,26 @@ impl Allocator {
         }
         self.inactive.append(&mut moved);
         self.expired = moved;
+        let mut next = POSITION_NONE;
+        for entry in &self.active {
+            next = next.min(self.leaves_at(entry));
+        }
+        for entry in &self.inactive {
+            next = next.min(self.ranges[entry.cursor as usize].0);
+        }
+        self.next_expiry = next;
+    }
+
+    fn leaves_at(&self, entry: &Active) -> u32 {
+        match entry.owner {
+            Owner::Tiny => entry.end + 1,
+            Owner::Vreg(_) => self.ranges[entry.cursor as usize].1 + 1,
+        }
+    }
+
+    fn push_active(&mut self, entry: Active) {
+        self.next_expiry = self.next_expiry.min(self.leaves_at(&entry));
+        self.active.push(entry);
     }
 
     fn compute_blocked(&mut self) {
@@ -976,7 +1019,7 @@ impl Allocator {
     fn assign(&mut self, vreg: u32, preg: PReg, to: u32) {
         assert!(self.homes[vreg as usize] == Home::Unassigned);
         self.homes[vreg as usize] = Home::Reg(preg);
-        self.active.push(Active {
+        self.push_active(Active {
             end: to,
             preg,
             owner: Owner::Vreg(vreg),
@@ -1091,7 +1134,7 @@ impl Allocator {
             chosen = Some(preg);
         }
         let preg = chosen.expect("chosen");
-        self.active.push(Active {
+        self.push_active(Active {
             end: to,
             preg,
             owner: Owner::Tiny,
