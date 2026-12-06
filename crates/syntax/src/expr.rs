@@ -30,6 +30,7 @@ enum Op {
     Range,
 }
 
+#[inline]
 fn requires_semi(kind: N) -> bool {
     !matches!(
         kind,
@@ -49,10 +50,12 @@ impl<'a> P<'a> {
         result
     }
 
+    #[inline]
     fn at_range_op(&self) -> bool {
         self.at2(T::Dot, T::Dot)
     }
 
+    #[inline]
     fn range_op_len(&self) -> usize {
         if self.at3(T::Dot, T::Dot, T::Eq) || self.at3(T::Dot, T::Dot, T::Dot) {
             3
@@ -85,6 +88,7 @@ impl<'a> P<'a> {
         self.assoc_rest(r, min, mark, lo, lhs)
     }
 
+    #[inline]
     fn at_range_rhs_start(&self, r: u8) -> bool {
         if self.at(T::OpenBrace) {
             return r & NO_STRUCT == 0;
@@ -92,6 +96,7 @@ impl<'a> P<'a> {
         self.at_expr_start()
     }
 
+    #[inline]
     pub fn at_expr_start(&self) -> bool {
         match self.k() {
             T::Ident
@@ -137,6 +142,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn assoc_op(&self) -> Option<(Op, usize, u8)> {
         let t = self.k();
         let next_eq = self.nth(1) == T::Eq && self.joint(self.pos);
@@ -413,6 +419,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn label_opt(&mut self) {
         if matches!(self.k(), T::Lifetime | T::RawLifetime) {
             self.leaf(N::Label);
@@ -940,10 +947,12 @@ impl<'a> P<'a> {
         result
     }
 
+    #[inline]
     fn at_pat_range_op(&self) -> bool {
         self.at_range_op()
     }
 
+    #[inline]
     fn pat_range_end_start(&self) -> bool {
         match self.k() {
             T::Minus => true,
@@ -1128,6 +1137,7 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    #[inline]
     fn can_be_ident_pat(&self) -> bool {
         let next = self.nth(1);
         match next {
@@ -1138,6 +1148,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn nth_range_op(&self, n: usize) -> bool {
         self.nth(n) == T::Dot && self.nth(n + 1) == T::Dot && self.joint(self.pos + n)
     }

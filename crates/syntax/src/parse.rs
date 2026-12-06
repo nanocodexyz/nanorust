@@ -59,9 +59,6 @@ pub fn parse(tokens: &Tokens, source: &str, edition: Edition, ast: &mut Ast) {
         p.ast.error = Some(ParseError { token, what: error.what });
         return;
     }
-    if p.balanced().is_err() {
-        return;
-    }
     let _ = p.file();
 }
 
@@ -113,6 +110,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     pub fn eat2(&mut self, a: T, b: T) -> bool {
         if self.at2(a, b) {
             self.pos += 2;
@@ -122,6 +120,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     pub fn expect(&mut self, t: T, what: &'static str) -> R {
         if self.eat(t) { Ok(()) } else { self.err(what) }
     }
@@ -165,6 +164,7 @@ impl<'a> P<'a> {
         self.ast.size.push(size as u32);
     }
 
+    #[inline]
     pub fn leaf(&mut self, kind: N) {
         let mark = self.mark();
         let lo = self.pos;
@@ -172,12 +172,14 @@ impl<'a> P<'a> {
         self.finish(kind, mark, lo);
     }
 
+    #[inline]
     pub fn empty(&mut self, kind: N) {
         let mark = self.mark();
         let lo = self.pos;
         self.finish(kind, mark, lo);
     }
 
+    #[inline]
     pub fn enter(&mut self) -> R {
         self.depth += 1;
         if self.depth > DEPTH_MAX {
@@ -186,18 +188,22 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn leave(&mut self) {
         self.depth -= 1;
     }
 
+    #[inline]
     pub fn is_ident(t: T) -> bool {
         t == T::Ident || t == T::RawIdent
     }
 
+    #[inline]
     pub fn at_ident(&self) -> bool {
         P::is_ident(self.k())
     }
 
+    #[inline]
     pub fn ident(&mut self) -> R {
         if self.at_ident() {
             self.bump();
@@ -207,50 +213,36 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     pub fn at_path_sep(&self) -> bool {
         self.at2(T::Colon, T::Colon)
     }
 
+    #[inline]
     pub fn nth_path_sep(&self, n: usize) -> bool {
         self.nth(n) == T::Colon && self.nth(n + 1) == T::Colon && self.joint(self.pos + n)
     }
 
-    fn balanced(&mut self) -> R {
-        let mut stack: Vec<T> = Vec::new();
-        for at in 0..self.last {
-            let t = self.k[at];
+    #[inline]
+    pub fn skip_group(&mut self) -> R {
+        let base = self.ast.delimiters.len();
+        loop {
+            let t = self.k();
             match t {
-                T::OpenParen => stack.push(T::CloseParen),
-                T::OpenBracket => stack.push(T::CloseBracket),
-                T::OpenBrace => stack.push(T::CloseBrace),
+                T::OpenParen => self.ast.delimiters.push(T::CloseParen),
+                T::OpenBracket => self.ast.delimiters.push(T::CloseBracket),
+                T::OpenBrace => self.ast.delimiters.push(T::CloseBrace),
                 T::CloseParen | T::CloseBracket | T::CloseBrace => {
-                    if stack.pop() != Some(t) {
-                        self.pos = at;
+                    if self.ast.delimiters.len() == base || self.ast.delimiters.pop() != Some(t) {
                         return self.err("unbalanced delimiter");
                     }
                 }
+                T::Eof => return self.err("unclosed delimiter"),
                 _ => {}
             }
-        }
-        if !stack.is_empty() {
-            self.pos = self.last;
-            return self.err("unclosed delimiter");
-        }
-        Ok(())
-    }
-
-    pub fn skip_group(&mut self) {
-        let mut depth = 0u32;
-        loop {
-            let t = self.k();
-            if t.is_open() {
-                depth += 1;
-            } else if t.is_close() {
-                depth -= 1;
-            }
             self.bump();
-            if depth == 0 {
-                return;
+            if self.ast.delimiters.len() == base {
+                return Ok(());
             }
         }
     }
@@ -261,7 +253,7 @@ impl<'a> P<'a> {
         }
         let mark = self.mark();
         let lo = self.pos;
-        self.skip_group();
+        self.skip_group()?;
         self.finish(N::MacArgs, mark, lo);
         Ok(())
     }
@@ -452,6 +444,7 @@ impl<'a> P<'a> {
         kind
     }
 
+    #[inline]
     fn at_fn_qualified(&self) -> bool {
         let mut at = 0;
         loop {
@@ -686,6 +679,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn at_static(&self) -> bool {
         match self.k() {
             T::KwStatic => !matches!(self.nth(1), T::Or | T::KwMove) && !self.at2(T::Or, T::Or),
@@ -695,6 +689,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     pub fn at_path_start(&self) -> bool {
         match self.k() {
             T::Ident | T::RawIdent | T::KwSelfValue | T::KwSelfType | T::KwSuper | T::KwCrate | T::Lt => true,
@@ -755,6 +750,7 @@ impl<'a> P<'a> {
         self.expect(T::CloseParen, "expected ) after parameters")
     }
 
+    #[inline]
     fn at_self_param(&self) -> Option<usize> {
         let mut at = 0;
         if self.nth(at) == T::And {
@@ -933,6 +929,7 @@ impl<'a> P<'a> {
         Ok(N::ItemTrait)
     }
 
+    #[inline]
     fn at_impl_generics(&self) -> bool {
         if !self.at(T::Lt) {
             return false;
@@ -1121,6 +1118,7 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn at_bound_start(&self) -> bool {
         match self.k() {
             T::Lifetime
@@ -1330,7 +1328,7 @@ impl<'a> P<'a> {
                     if self.at(T::Lt) {
                         self.generic_args()?;
                     } else if self.at(T::OpenParen) {
-                        self.skip_group();
+                        self.skip_group()?;
                     }
                     if self.eat(T::Eq) {
                         if self.at_const_arg_start() {
@@ -1396,6 +1394,7 @@ impl<'a> P<'a> {
         false
     }
 
+    #[inline]
     fn at_const_arg_start(&self) -> bool {
         match self.k() {
             T::OpenBrace => true,
@@ -1424,6 +1423,7 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    #[inline]
     pub fn literal(&mut self) -> R {
         let t = self.k();
         if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
@@ -1438,6 +1438,7 @@ impl<'a> P<'a> {
         self.ty_with(true)
     }
 
+    #[inline]
     pub fn at_ty_start(&self) -> bool {
         match self.k() {
             T::OpenParen
@@ -1460,6 +1461,7 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline]
     fn at_dyn_2015(&self) -> bool {
         self.edition == Edition::E2015
             && self.at_word(b"dyn")

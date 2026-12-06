@@ -191,6 +191,7 @@ pub struct Ast {
     pub hi: Vec<u32>,
     pub size: Vec<u32>,
     pub error: Option<ParseError>,
+    pub delimiters: Vec<crate::token::T>,
 }
 
 impl Ast {
@@ -200,6 +201,7 @@ impl Ast {
         self.hi.clear();
         self.size.clear();
         self.error = None;
+        self.delimiters.clear();
     }
 
     pub fn root(&self) -> u32 {
