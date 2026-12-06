@@ -368,15 +368,26 @@ fn expand_one(
                 }
                 return None;
             }
-            let rest = expand_fmt_args(source, file, &non_empty[1..], newline)?;
-            if rest.1.is_empty() {
-                Some(format!("__nr_write(({writer}), {})", string_literal(&rest.0)))
+            let FmtArgs {
+                bindings,
+                template: tpl,
+                args: fmt_args,
+            } = expand_fmt_args(source, file, &non_empty[1..], newline)?;
+            let call = if fmt_args.is_empty() {
+                format!("__nr_write(({writer}), {})", string_literal(&tpl))
             } else {
-                Some(format!(
-                    "__nr_write(({writer}), {}, {})",
-                    string_literal(&rest.0),
-                    rest.1.join(", ")
-                ))
+                format!("__nr_write(({writer}), {}, {})", string_literal(&tpl), fmt_args.join(", "))
+            };
+            if bindings.is_empty() {
+                Some(call)
+            } else {
+                let mut block = String::from("{ ");
+                for (var, val) in bindings {
+                    block.push_str(&format!("let {var} = {val}; "));
+                }
+                block.push_str(&call);
+                block.push_str(" }");
+                Some(block)
             }
         }
         "stringify" => Some(string_literal(inner)),
@@ -417,15 +428,36 @@ fn expand_one(
 }
 
 fn expand_fmt_call(helper: &str, source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<String> {
-    let (tpl, args) = expand_fmt_args(source, file, parts, newline)?;
-    if args.is_empty() {
-        Some(format!("{helper}({})", string_literal(&tpl)))
+    let FmtArgs {
+        bindings,
+        template: tpl,
+        args,
+    } = expand_fmt_args(source, file, parts, newline)?;
+    let call = if args.is_empty() {
+        format!("{helper}({})", string_literal(&tpl))
     } else {
-        Some(format!("{helper}({}, {})", string_literal(&tpl), args.join(", ")))
+        format!("{helper}({}, {})", string_literal(&tpl), args.join(", "))
+    };
+    if bindings.is_empty() {
+        Some(call)
+    } else {
+        let mut block = String::from("{ ");
+        for (var, val) in bindings {
+            block.push_str(&format!("let {var} = {val}; "));
+        }
+        block.push_str(&call);
+        block.push_str(" }");
+        Some(block)
     }
 }
 
-fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<(String, Vec<String>)> {
+struct FmtArgs {
+    bindings: Vec<(String, String)>,
+    template: String,
+    args: Vec<String>,
+}
+
+fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<FmtArgs> {
     let &(t0, t1) = parts.first()?;
     if t1 != t0 + 1 || !matches!(file.tokens.kind[t0], T::Str | T::RawStr) {
         return None;
@@ -453,10 +485,53 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
             positional.push(slice_text(source, file, a, b).to_string());
         }
     }
+    let total = positional.len() + named.len();
+    let mut use_count = vec![0usize; total];
+    let mut next_pos = 0usize;
+    for piece in &pieces {
+        if let Piece::Argument(arg_ref, _) = piece {
+            match arg_ref {
+                ArgRef::Next => {
+                    if next_pos >= positional.len() {
+                        return None;
+                    }
+                    use_count[next_pos] += 1;
+                    next_pos += 1;
+                }
+                ArgRef::Index(idx) => {
+                    if *idx >= positional.len() {
+                        return None;
+                    }
+                    use_count[*idx] += 1;
+                }
+                ArgRef::Name(name) => {
+                    if let Some(pos) = named.iter().position(|(k, _)| k == name) {
+                        use_count[positional.len() + pos] += 1;
+                    }
+                }
+            }
+        }
+    }
+    if use_count.contains(&0) {
+        return None;
+    }
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut bound_names: Vec<Option<String>> = vec![None; total];
+    for (idx, &count) in use_count.iter().enumerate() {
+        let expr_str = if idx < positional.len() {
+            &positional[idx]
+        } else {
+            &named[idx - positional.len()].1
+        };
+        if count > 1 && !is_simple_ident(expr_str) {
+            let var = format!("__nr_fa{}", bindings.len());
+            bindings.push((var.clone(), expr_str.clone()));
+            bound_names[idx] = Some(var);
+        }
+    }
     let mut normalized = String::new();
     let mut out_args: Vec<String> = Vec::new();
-    let mut next_pos = 0usize;
-    let mut used = vec![false; positional.len() + named.len()];
+    next_pos = 0;
     for piece in pieces {
         match piece {
             Piece::Literal(text) => {
@@ -486,45 +561,15 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                 }
                 let expr_str = match arg_ref {
                     ArgRef::Next => {
-                        if next_pos >= positional.len() {
-                            return None;
-                        }
-                        if used[next_pos] {
-                            return None;
-                        }
-                        used[next_pos] = true;
-                        let s = positional[next_pos].clone();
+                        let idx = next_pos;
                         next_pos += 1;
-                        s
+                        bound_names[idx].clone().unwrap_or_else(|| positional[idx].clone())
                     }
-                    ArgRef::Index(idx) => {
-                        if idx >= positional.len() {
-                            return None;
-                        }
-                        if used[idx] {
-                            let s = &positional[idx];
-                            if !is_simple_ident(s) {
-                                return None;
-                            }
-                            s.clone()
-                        } else {
-                            used[idx] = true;
-                            positional[idx].clone()
-                        }
-                    }
+                    ArgRef::Index(idx) => bound_names[idx].clone().unwrap_or_else(|| positional[idx].clone()),
                     ArgRef::Name(name) => {
                         if let Some(pos) = named.iter().position(|(k, _)| k == &name) {
                             let uidx = positional.len() + pos;
-                            if used[uidx] {
-                                let s = &named[pos].1;
-                                if !is_simple_ident(s) {
-                                    return None;
-                                }
-                                s.clone()
-                            } else {
-                                used[uidx] = true;
-                                named[pos].1.clone()
-                            }
+                            bound_names[uidx].clone().unwrap_or_else(|| named[pos].1.clone())
                         } else {
                             name
                         }
@@ -539,13 +584,14 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
             }
         }
     }
-    if used.iter().any(|&u| !u) {
-        return None;
-    }
     if newline {
         normalized.push('\n');
     }
-    Some((normalized, out_args))
+    Some(FmtArgs {
+        bindings,
+        template: normalized,
+        args: out_args,
+    })
 }
 
 fn is_simple_ident(s: &str) -> bool {

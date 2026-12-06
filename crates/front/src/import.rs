@@ -129,7 +129,7 @@ pub fn mono_row(world: &mut World, rec_id: u16, row: u32) -> Option<Mono> {
         sig,
         args: passes,
         ret,
-        local: Some(rec_id) == world.ext.local_rec,
+        local: Some(rec_id) == world.ext.local_rec || world.ext.local_shards.contains(&rec_id),
         arg_casts: casts,
         ret_cast,
         can_unwind: rec.u8(S::AbiFlags, abi) & schema::ABI_CAN_UNWIND != 0,
@@ -304,21 +304,43 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
             world.def_ty[def as usize] = crate::ty::Ty::NONE;
         }
     }
-    let mut memo = HashMap::new();
-    for row in 0..rec.rows(S::LayTy) {
-        let ty_id = rec.u32(S::LayTy, row);
-        if ty_id == NONE {
+    let local_stable = rec.stable_crate_id();
+    let mut layout_recs = vec![local];
+    for (idx, other) in world.ext.recs.iter().enumerate() {
+        let id = idx as u16;
+        if id == local {
             continue;
         }
-        let Some(ty) = world.rec_ty(local, ty_id) else { continue };
-        let Some(id) = layout(world, &rec, &mut memo, row as u32) else {
-            stats.layout_failures.push(world.ty_name(ty));
-            continue;
-        };
-        world.layout_of.insert(ty, id);
-        stats.layouts += 1;
+        if other.krate() == krate && other.stable_crate_id() == local_stable {
+            world.ext.local_shards.insert(id);
+            layout_recs.push(id);
+        } else if other.rows(S::LayTy) > 0
+            && other.rows(S::ChildName) == 0
+            && other.rows(S::LangName) == 0
+            && other.rows(S::ImplDef) == 0
+            && other.rows(S::MirDef) == 0
+        {
+            layout_recs.push(id);
+        }
     }
-    stats.monos = rec.rows(S::MonoDef) as u32;
+    for rec_id in layout_recs {
+        let shard = world.ext.recs[rec_id as usize];
+        let mut memo = HashMap::new();
+        for row in 0..shard.rows(S::LayTy) {
+            let ty_id = shard.u32(S::LayTy, row);
+            if ty_id == NONE {
+                continue;
+            }
+            let Some(ty) = world.rec_ty(rec_id, ty_id) else { continue };
+            let Some(id) = layout(world, &shard, &mut memo, row as u32) else {
+                stats.layout_failures.push(world.ty_name(ty));
+                continue;
+            };
+            world.layout_of.insert(ty, id);
+            stats.layouts += 1;
+        }
+        stats.monos += shard.rows(S::MonoDef) as u32;
+    }
     world.exported = true;
     Ok(stats)
 }

@@ -78,6 +78,7 @@ pub struct Lower<'a> {
     temps: Vec<Owned>,
     flags: HashMap<u32, Variable>,
     no_temps: u32,
+    allow_pat_move: bool,
     moves: HashMap<u32, u8>,
     want_mut: bool,
     partial_locals: std::collections::HashSet<u32>,
@@ -287,6 +288,7 @@ impl<'a> Lower<'a> {
             temps: Vec::new(),
             flags: HashMap::new(),
             no_temps: 0,
+            allow_pat_move: false,
             moves: HashMap::new(),
             want_mut: false,
             partial_locals: std::collections::HashSet::new(),
@@ -2828,12 +2830,12 @@ impl<'a> Lower<'a> {
                         self.call_args(&abi, &[(arguments, args_ty)], ty)
                     }
                     3 | 4 => {
-                        let path = if tag == 3 {
-                            "std::io::stdio::_print"
+                        let (primary, fallback) = if tag == 3 {
+                            ("std::io::_print", "std::io::stdio::_print")
                         } else {
-                            "std::io::stdio::_eprint"
+                            ("std::io::_eprint", "std::io::stdio::_eprint")
                         };
-                        let Some(def) = self.world.path_def(path) else {
+                        let Some(def) = self.world.path_def(primary).or_else(|| self.world.path_def(fallback)) else {
                             return unsupported("std::io print", expr);
                         };
                         let abi = self.abi_for(def, Tys::UNIT, expr)?;
@@ -4147,9 +4149,143 @@ impl<'a> Lower<'a> {
         Ok(place)
     }
 
+    fn pat_moves_all_droppable_fields(&mut self, pat: u32, ty: Ty) -> R<Option<bool>> {
+        if self.src.kind(pat) != N::PatTupleStruct {
+            return Ok(None);
+        }
+        let Res::Def(variant_def) = self.t.res(pat) else {
+            return Ok(None);
+        };
+        if self.world.kind(variant_def) != DefKind::Variant || self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(ty);
+        if self.world.has_drop_impl(adt) {
+            return Ok(None);
+        }
+        let args = self.world.tys.args_of(ty).to_vec();
+        let fields = self.world.def_fields[variant_def as usize].clone();
+        let subpats: Vec<u32> = self
+            .src
+            .children(pat)
+            .into_iter()
+            .filter(|c| self.src.kind(*c).category() == nanorust_syntax::Category::Pat)
+            .collect();
+        if subpats.len() != fields.len() {
+            return Ok(None);
+        }
+        let mut any_moved = false;
+        let mut all_droppable_moved = true;
+        for (subpat, field) in subpats.iter().zip(fields.iter()) {
+            let fty = self.world.tys.subst(field.ty, &args);
+            let drops = self.needs_drop(fty)?;
+            if self.src.kind(*subpat) == N::PatIdent
+                && let Res::Local(local) = self.t.res(*subpat)
+                && self.t.locals[local as usize].by_ref == 0
+                && self.src.children(*subpat).is_empty()
+            {
+                if drops {
+                    any_moved = true;
+                }
+            } else if drops {
+                all_droppable_moved = false;
+            }
+        }
+        if any_moved && all_droppable_moved {
+            Ok(Some(true))
+        } else if !any_moved {
+            Ok(Some(false))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn lower_if(&mut self, expr: u32, ty: Ty) -> R<V> {
         let children = self.src.children(expr);
         let (cond, then, els) = (children[0], children[1], children.get(2).copied());
+        if self.src.kind(cond) == N::ExprLet {
+            let parts = self.src.children(cond);
+            let (pat, init) = (parts[0], parts[1]);
+            let init_ty = self.node_ty(init);
+            let is_rvalue = !matches!(
+                self.src.kind(init),
+                N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
+            );
+            if is_rvalue
+                && self.needs_drop(init_ty)?
+                && let Some(moved_all) = self.pat_moves_all_droppable_fields(pat, init_ty)?
+            {
+                let value = self.operand(init)?;
+                if self.dead() {
+                    return Ok(V::Zst);
+                }
+                let place = self.spill(value, init_ty)?;
+                let Place::Mem(place_addr, _) = place else {
+                    return unsupported("if let temp address", init);
+                };
+                let else_block = self.b.create_block();
+                let join = self.b.create_block();
+                let dest = self.dest(ty)?;
+                let scope_depth = self.scopes.len();
+                self.scopes.push(Vec::new());
+                let prev_move = self.allow_pat_move;
+                self.allow_pat_move = moved_all;
+                let pat_res = self.test_pat(pat, place, init_ty, else_block);
+                self.allow_pat_move = prev_move;
+                pat_res?;
+                let start = self.moves.clone();
+                let mut reached = Vec::new();
+                if !self.dead() {
+                    let value = self.lower_block(then)?;
+                    if !self.dead() {
+                        let then_ty = self.node_ty(then);
+                        let value = self.apply_coerce(then, value, then_ty)?;
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
+                        }
+                        self.drop_to(scope_depth)?;
+                        if !moved_all && !self.dead() {
+                            let pad = self.cleanup_pad()?;
+                            self.drop_glue(place_addr, init_ty, pad)?;
+                        }
+                        if !self.dead() {
+                            self.b.jump(join, &[]);
+                            reached.push(self.moves.clone());
+                        }
+                    }
+                }
+                self.scopes.pop();
+                self.moves = start.clone();
+                self.b.switch_to_block(else_block);
+                let pad = self.cleanup_pad()?;
+                self.drop_glue(place_addr, init_ty, pad)?;
+                if !self.dead() {
+                    if let Some(els) = els {
+                        let value = self.operand(els)?;
+                        if !self.dead() {
+                            if let Some(dest) = dest {
+                                self.store(dest, value, ty)?;
+                            }
+                            self.b.jump(join, &[]);
+                            reached.push(self.moves.clone());
+                        }
+                    } else {
+                        self.b.jump(join, &[]);
+                        reached.push(self.moves.clone());
+                    }
+                }
+                self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
+                self.b.switch_to_block(join);
+                if self.world.tys.kind(ty) == K::Never {
+                    self.b.unreachable();
+                    return Ok(V::Zst);
+                }
+                return match dest {
+                    Some(dest) => self.read(dest, ty),
+                    None => Ok(V::Zst),
+                };
+            }
+        }
         let else_block = self.b.create_block();
         let join = self.b.create_block();
         let dest = self.dest(ty)?;
@@ -4312,7 +4448,12 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     if self.needs_drop(ty)? {
-                        return unsupported("pattern binding that moves a droppable value", pat);
+                        if !self.allow_pat_move {
+                            return unsupported("pattern binding that moves a droppable value", pat);
+                        }
+                        let value = self.read(place, ty)?;
+                        let local_ty = self.sub(info.ty);
+                        return self.bind_local(local, value, local_ty, true);
                     }
                     let value = self.read(place, ty)?;
                     {

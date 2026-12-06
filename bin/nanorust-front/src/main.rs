@@ -117,6 +117,19 @@ fn main() -> ExitCode {
             };
             dep_paths.sort();
             let mut deps: Vec<&'static [u8]> = Vec::with_capacity(dep_paths.len());
+            if let Ok(rd) = std::fs::read_dir(session_dir) {
+                let mut shards: Vec<std::path::PathBuf> = rd
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "nrm"))
+                    .collect();
+                shards.sort();
+                for sp in shards {
+                    if let Ok(b) = std::fs::read(&sp) {
+                        deps.push(Box::leak(b.into_boxed_slice()));
+                    }
+                }
+            }
             for dp in dep_paths {
                 if let Ok(b) = std::fs::read(&dp) {
                     let leaked: &'static [u8] = Box::leak(b.into_boxed_slice());

@@ -20,6 +20,9 @@ pub struct Ext {
     pub drop_memo: HashMap<Ty, bool>,
     pub prelude: HashMap<(u32, bool), u32>,
     pub local_rec: Option<u16>,
+    pub local_shards: std::collections::HashSet<u16>,
+    pub dyn_hashes: Vec<u128>,
+    pub dyn_index: HashMap<u128, u32>,
     pub krates: std::collections::HashSet<String>,
     pub scope_traits: HashMap<u32, Vec<u32>>,
     pub inherent: HashMap<u128, Vec<(u16, u32)>>,
@@ -475,6 +478,45 @@ impl World {
                 self.tys.fn_ptr(&parts, 0)
             }
             schema::Ty::Param => self.tys.param(a),
+            schema::Ty::Dynamic => {
+                let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128;
+                let mix = |h: u128, v: u128| (h ^ v).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+                let items: Vec<u32> = rec.list(list).collect();
+                for item in items {
+                    let (tag, pid) = untag(item);
+                    hash = mix(hash, tag as u128);
+                    let pkind = rec.u8(S::PredKind, pid as usize);
+                    hash = mix(hash, pkind as u128);
+                    let pdef = rec.u32(S::PredDef, pid as usize);
+                    hash = mix(hash, rec.def_hash(pdef));
+                    let plist = rec.u32(S::PredList, pid as usize);
+                    if plist != 0
+                        && let Some(pargs) = self.rec_args(rec_id, plist)
+                    {
+                        for arg in pargs {
+                            hash = mix(hash, arg.0 as u128);
+                        }
+                    }
+                    let pterm = rec.u32(S::PredTerm, pid as usize);
+                    if pkind == schema::Pred::ExProjection as u8 {
+                        let (ttag, tid) = untag(pterm);
+                        if ttag == TAG_TY
+                            && let Some(tty) = self.rec_ty(rec_id, tid)
+                        {
+                            hash = mix(hash, tty.0 as u128);
+                        }
+                    }
+                }
+                let dyn_id = if let Some(&existing) = self.ext.dyn_index.get(&hash) {
+                    existing
+                } else {
+                    let next = self.ext.dyn_hashes.len() as u32;
+                    self.ext.dyn_hashes.push(hash);
+                    self.ext.dyn_index.insert(hash, next);
+                    next
+                };
+                self.tys.intern(K::Dyn, dyn_id, 0, &[])
+            }
             schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
                 let def = self.def_for_hash(rec.def_hash(b))?;
                 let args = self.rec_args(rec_id, list)?;
@@ -1147,7 +1189,8 @@ impl World {
         if !self.ext.mono_index.contains_key(&hash) {
             let mut rows = self.ext.monos_by_def.get(&hash).cloned().unwrap_or_default();
             let local = self.ext.local_rec;
-            rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local);
+            let shards = &self.ext.local_shards;
+            rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local && !shards.contains(rec_id));
             let mut index: HashMap<Ty, (u16, u32)> = HashMap::new();
             for (rec_id, row) in rows {
                 let rec = self.ext.recs[rec_id as usize];
@@ -1174,12 +1217,24 @@ impl World {
         };
         let _ = self.ext_mono(def, Tys::UNIT);
         let local = self.ext.local_rec;
+        let shards = &self.ext.local_shards;
         let mut found: Vec<Ty> = match self.ext.mono_index.get(&hash) {
-            Some(index) => index
-                .iter()
-                .filter(|(args, (rec_id, _))| **args != Tys::UNIT && Some(*rec_id) == local)
-                .map(|(args, _)| *args)
-                .collect(),
+            Some(index) => {
+                let local_only: Vec<Ty> = index
+                    .iter()
+                    .filter(|(args, (rec_id, _))| **args != Tys::UNIT && (Some(*rec_id) == local || shards.contains(rec_id)))
+                    .map(|(args, _)| *args)
+                    .collect();
+                if local_only.is_empty() {
+                    index
+                        .iter()
+                        .filter(|(args, _)| **args != Tys::UNIT)
+                        .map(|(args, _)| *args)
+                        .collect()
+                } else {
+                    local_only
+                }
+            }
             None => Vec::new(),
         };
         found.sort();
