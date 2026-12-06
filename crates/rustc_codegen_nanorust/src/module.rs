@@ -238,11 +238,20 @@ impl<'tcx> ModuleCx<'tcx> {
                 self.declare_instance(*instance, linkage, visibility)?;
             }
         }
+        let survey = std::env::var_os("NANORUST_SURVEY");
+        let mut first_error: Option<Unsupported> = None;
         for (item, data) in &items {
             match item {
                 MonoItem::Fn(instance) => {
-                    crate::lower::lower_fn(self, *instance)
-                        .map_err(|error| Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance))))?;
+                    let Err(error) = crate::lower::lower_fn(self, *instance) else {
+                        continue;
+                    };
+                    let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
+                    let Some(path) = &survey else {
+                        return Err(error);
+                    };
+                    survey_record(path, &error.0);
+                    first_error.get_or_insert(error);
                 }
                 MonoItem::Static(def_id) => {
                     let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
@@ -251,6 +260,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 MonoItem::GlobalAsm(_) => return unsupported("global_asm!"),
             }
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         crate::shims::maybe_create_entry_wrapper(self, cgu.is_primary())?;
         crate::constant::define_all(self)
     }
@@ -258,6 +270,14 @@ impl<'tcx> ModuleCx<'tcx> {
     pub fn is_thread_local(&self, def_id: DefId) -> bool {
         self.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
     }
+}
+
+fn survey_record(path: &std::ffi::OsStr, line: &str) {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
 }
 
 pub fn feature_bit(name: &str) -> u64 {
