@@ -275,9 +275,38 @@ impl<'a> Loader<'a> {
     }
 }
 
+const TRAMPOLINE_BYTES: usize = 5;
+const OPCODE_JUMP: u8 = 0xe9;
+
+pub fn redirect(memory: &mut [u8], base: u64, from: u64, to: u64) -> Result<(), LinkError> {
+    let at = from
+        .checked_sub(base)
+        .ok_or_else(|| LinkError::Overflow("redirect source below the region".to_string()))? as usize;
+    if at + TRAMPOLINE_BYTES > memory.len() {
+        return Err(LinkError::Overflow("redirect source outside the region".to_string()));
+    }
+    let displacement = to as i64 - (from as i64 + TRAMPOLINE_BYTES as i64);
+    if displacement < i32::MIN as i64 || displacement > i32::MAX as i64 {
+        return Err(LinkError::Overflow("redirect target out of range".to_string()));
+    }
+    memory[at] = OPCODE_JUMP;
+    put_u32(memory, at + 1, displacement as i32 as u32);
+    Ok(())
+}
+
 pub fn load_objects(
     objects: &[(&str, &[u8])],
     base: u64,
+    memory: &mut [u8],
+    resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+) -> Result<Loaded, LinkError> {
+    load_objects_from(objects, base, 0, memory, resolve)
+}
+
+pub fn load_objects_from(
+    objects: &[(&str, &[u8])],
+    base: u64,
+    start: u64,
     memory: &mut [u8],
     resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
 ) -> Result<Loaded, LinkError> {
@@ -301,7 +330,7 @@ pub fn load_objects(
     let discarded = loader.discard_groups();
     loader.define(&discarded)?;
     let (slot_targets, stub_targets) = loader.scan(resolve, &discarded)?;
-    let mut cursor = 0u64;
+    let mut cursor = start;
     loader.addresses = loader.objects.iter().map(|object| vec![u64::MAX; object.sections.len()]).collect();
     let mut eh_frames = Vec::new();
     for class in 0..3u8 {

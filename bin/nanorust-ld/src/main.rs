@@ -28,21 +28,20 @@ fn jit(arguments: &[String]) -> ExitCode {
         .position(|argument| argument == "--call")
         .and_then(|at| arguments.get(at + 1))
     else {
-        eprintln!("nanorust-ld --jit OBJECT... --call SYMBOL");
+        eprintln!("nanorust-ld --jit OBJECT... --call SYMBOL [--patch OBJECT...]");
         return ExitCode::FAILURE;
     };
     let paths: Vec<&String> = arguments.iter().skip(1).take_while(|argument| *argument != "--call").collect();
+    let patches: Vec<&String> = arguments.iter().skip_while(|argument| *argument != "--patch").skip(1).collect();
     let disk = Disk {
         maps: Mutex::new(HashMap::new()),
     };
-    let mut objects = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let Some(bytes) = disk.read(path) else {
-            eprintln!("nanorust-ld: cannot read {path}");
-            return ExitCode::FAILURE;
-        };
-        objects.push((path.as_str(), bytes));
-    }
+    let read_all =
+        |list: &[&String]| -> Option<Vec<(String, &[u8])>> { list.iter().map(|path| Some((path.to_string(), disk.read(path)?))).collect() };
+    let (Some(objects), Some(patch_objects)) = (read_all(&paths), read_all(&patches)) else {
+        eprintln!("nanorust-ld: cannot read an object");
+        return ExitCode::FAILURE;
+    };
     let region = unsafe {
         mmap(
             std::ptr::null_mut(),
@@ -57,6 +56,7 @@ fn jit(arguments: &[String]) -> ExitCode {
         eprintln!("nanorust-ld: cannot map the JIT region: {}", std::io::Error::last_os_error());
         return ExitCode::FAILURE;
     }
+    let base = region as u64;
     let memory = unsafe { std::slice::from_raw_parts_mut(region as *mut u8, JIT_REGION_BYTES) };
     let host: HashMap<Vec<u8>, u64> = std::env::current_exe()
         .ok()
@@ -72,31 +72,61 @@ fn jit(arguments: &[String]) -> ExitCode {
             )
         })
         .unwrap_or_default();
-    let mut resolve = |name: &[u8]| -> Option<u64> {
-        let text = std::ffi::CString::new(name).ok()?;
-        let address = unsafe { dlsym(std::ptr::null_mut(), text.as_ptr()) };
-        if !address.is_null() {
-            return Some(address as u64);
+    let mut loaded_symbols: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut used = 0u64;
+    for (round, list) in [objects, patch_objects].into_iter().enumerate() {
+        if list.is_empty() {
+            continue;
         }
-        host.get(name).copied()
-    };
-    let start = std::time::Instant::now();
-    let loaded = match nanorust_link::load_objects(&objects, region as u64, memory, &mut resolve) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            eprintln!("nanorust-ld: error: {error}");
+        let views: Vec<(&str, &[u8])> = list.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
+        let mut resolve = |name: &[u8]| -> Option<u64> {
+            if let Some(&address) = loaded_symbols.get(name) {
+                return Some(address);
+            }
+            let text = std::ffi::CString::new(name).ok()?;
+            let address = unsafe { dlsym(std::ptr::null_mut(), text.as_ptr()) };
+            if !address.is_null() {
+                return Some(address as u64);
+            }
+            host.get(name).copied()
+        };
+        let start = std::time::Instant::now();
+        let loaded = match nanorust_link::load_objects_from(&views, base, used, memory, &mut resolve) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("nanorust-ld: error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut redirected = 0;
+        for (name, address) in &loaded.symbols {
+            if let Some(&old) = loaded_symbols.get(name)
+                && old != *address
+            {
+                if let Err(error) = nanorust_link::redirect(memory, base, old, *address) {
+                    eprintln!("nanorust-ld: error: {error}");
+                    return ExitCode::FAILURE;
+                }
+                redirected += 1;
+            } else {
+                loaded_symbols.insert(name.clone(), *address);
+            }
+        }
+        eprintln!(
+            "nanorust-ld: round {round} loaded {} bytes, redirected {redirected} functions in {} us",
+            loaded.used_bytes - used,
+            start.elapsed().as_micros()
+        );
+        used = loaded.used_bytes;
+        let Some(&address) = loaded_symbols.get(entry.as_bytes()) else {
+            eprintln!("nanorust-ld: {entry} is not defined by the loaded objects");
             return ExitCode::FAILURE;
-        }
-    };
-    let loaded_us = start.elapsed().as_micros();
-    let Some(&(_, address)) = loaded.symbols.iter().find(|(name, _)| name.as_slice() == entry.as_bytes()) else {
-        eprintln!("nanorust-ld: {entry} is not defined by the loaded objects");
-        return ExitCode::FAILURE;
-    };
-    eprintln!("nanorust-ld: loaded {} bytes in {loaded_us} us", loaded.used_bytes);
-    let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address as usize) };
-    let status = function();
-    ExitCode::from(status as u8)
+        };
+        let function: extern "C" fn() -> i32 = unsafe { std::mem::transmute(address as usize) };
+        let status = function();
+        eprintln!("nanorust-ld: {entry} returned {status}");
+    }
+    ExitCode::SUCCESS
 }
 
 const PROT_READ: i32 = 1;

@@ -18,7 +18,7 @@ pub use patch::state_path;
 pub use state::IDENTITY_BYTES;
 
 pub use args::{Machine, Options};
-pub use load::{Loaded, load_objects};
+pub use load::{Loaded, load_objects, load_objects_from, redirect};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
