@@ -67,6 +67,11 @@ impl Lower<'_> {
     }
 
     pub fn pack_vector(&mut self, vals: crate::lower::Vals) -> VReg {
+        if let crate::lower::Vals::One(reg) = vals
+            && self.func.vreg_class(reg) == RegClass::Float
+        {
+            return reg;
+        }
         let packed = self.float();
         match vals {
             crate::lower::Vals::One(reg) => {
@@ -98,6 +103,12 @@ impl Lower<'_> {
     }
 
     pub fn unpack_vector(&mut self, packed: VReg, vals: crate::lower::Vals) {
+        if let crate::lower::Vals::One(reg) = vals
+            && self.func.vreg_class(reg) == RegClass::Float
+        {
+            self.copy(RegClass::Float, reg, packed);
+            return;
+        }
         match vals {
             crate::lower::Vals::One(reg) => {
                 self.push(MInst::MovFromXmm {

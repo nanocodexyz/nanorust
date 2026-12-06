@@ -742,6 +742,10 @@ impl Lower<'_> {
         let when_false = self.get(args[2])?;
         let cond = self.get_one(args[0])?;
         let dst = self.result(inst, 0);
+        if ty == Type::V128 {
+            self.select_vector(dst.one(), cond, cond_ty, when_true.one(), when_false.one());
+            return Ok(());
+        }
         if ty.is_float() {
             let width = int_width(ty);
             let true_bits = self.int();
@@ -866,6 +870,15 @@ impl Lower<'_> {
             CastOp::Bitcast => {
                 let src = self.get(arg)?;
                 let dst = self.result(inst, 0);
+                if from == Type::V128 || to == Type::V128 {
+                    if from == Type::V128 {
+                        self.unpack_vector(src.one(), dst);
+                    } else {
+                        let packed = self.pack_vector(src);
+                        self.copy(RegClass::Float, dst.one(), packed);
+                    }
+                    return Ok(());
+                }
                 match (from.is_float(), to.is_float()) {
                     (false, false) => self.copy_vals(dst, src),
                     (true, false) => self.push(MInst::MovFromXmm {

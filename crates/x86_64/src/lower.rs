@@ -85,6 +85,7 @@ pub enum ArgLoc {
     StackPair { offset: u32 },
     ByVal { offset: u32, size: u32 },
     Vector(u8),
+    StackVector { offset: u32 },
 }
 
 pub struct AbiLayout {
@@ -107,7 +108,13 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
             stack += size.next_multiple_of(8);
             continue;
         }
-        if param.kind == ParamKind::Vector && next_float < FLOAT_ARG_REGS {
+        if param.ty == Type::V128 && next_float >= FLOAT_ARG_REGS {
+            stack = stack.next_multiple_of(16);
+            locs.push(ArgLoc::StackVector { offset: stack });
+            stack += 16;
+            continue;
+        }
+        if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float < FLOAT_ARG_REGS {
             next_float += 1;
             locs.push(ArgLoc::Vector(next_float - 1));
             continue;
@@ -154,7 +161,7 @@ pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
     let mut next_float = 0u8;
     let mut locs = Vec::with_capacity(returns.len());
     for ret in returns {
-        if ret.kind == ParamKind::Vector {
+        if ret.kind == ParamKind::Vector || ret.ty == Type::V128 {
             if next_float >= FLOAT_RET_REGS {
                 return unsupported("more than two vector or float return values");
             }
@@ -261,6 +268,7 @@ pub struct Lower<'a> {
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
     cleanup_targets: Vec<bool>,
     pub has_landing_pads: bool,
+    pub features: u64,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     current_block: u32,
@@ -294,6 +302,7 @@ impl<'a> Lower<'a> {
             pending_pads: Vec::new(),
             cleanup_targets: vec![false; body.blocks.len()],
             has_landing_pads: false,
+            features: function.target_features,
             catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             current_block: BLOCK_NONE,
@@ -380,7 +389,7 @@ impl<'a> Lower<'a> {
 
     fn fresh_vals(&mut self, ty: Type) -> Vals {
         match ty {
-            Type::F32 | Type::F64 => Vals::One(self.float()),
+            Type::F32 | Type::F64 | Type::V128 => Vals::One(self.float()),
             Type::I128 => {
                 let lo = self.int();
                 let hi = self.int();
@@ -417,7 +426,7 @@ impl<'a> Lower<'a> {
 
     pub fn imm32_of(&self, value: Value) -> Option<i32> {
         let ty = self.value_type(value);
-        if ty == Type::I128 {
+        if ty == Type::I128 || ty == Type::V128 {
             return None;
         }
         let imm = self.const_of(value)?;
@@ -474,6 +483,17 @@ impl<'a> Lower<'a> {
 
     pub fn materialize(&mut self, data: &InstData, vals: Vals) -> Lowered<()> {
         match *data {
+            InstData::Iconst { ty: Type::V128, imm } => {
+                let dst = vals.one();
+                if imm == 0 {
+                    self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
+                } else {
+                    let lo = self.imm_reg(imm as u64 as i64);
+                    let hi = self.imm_reg((imm >> 64) as u64 as i64);
+                    let packed = self.pack_vector(Vals::Two(lo, hi));
+                    self.copy(RegClass::Float, dst, packed);
+                }
+            }
             InstData::Iconst { ty, imm } => match vals {
                 Vals::Two(lo, hi) => {
                     self.mov_imm(lo, imm as u64 as i64);
@@ -735,6 +755,10 @@ impl<'a> Lower<'a> {
                         src: gpr_reg(hi_gpr),
                     });
                 }
+                (ArgLoc::StackVector { offset }, Vals::One(dst)) => self.push(MInst::VectorLoad {
+                    dst: Reg::Virtual(dst),
+                    src: Amode::Incoming { offset: offset as i32 },
+                }),
                 (ArgLoc::Vector(number), vals) => {
                     let packed = self.float();
                     self.push(MInst::Copy {

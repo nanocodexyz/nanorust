@@ -92,14 +92,14 @@ impl Lower<'_> {
                 self.end();
                 Ok(())
             }
-            InstData::Vector { .. }
-            | InstData::VectorShift { .. }
-            | InstData::Splat { .. }
-            | InstData::ExtractLane { .. }
-            | InstData::InsertLane { .. }
-            | InstData::Shuffle { .. }
-            | InstData::Movemask { .. }
-            | InstData::X86 { .. } => unsupported("vector instruction"),
+            InstData::Vector { op, lanes, args } => self.lower_vector(inst, op, lanes, args),
+            InstData::VectorShift { op, lanes, args } => self.lower_vector_shift(inst, op, lanes, args),
+            InstData::Splat { lanes, arg } => self.lower_splat(inst, lanes, arg),
+            InstData::ExtractLane { lanes, lane, arg } => self.lower_extract_lane(inst, lanes, lane, arg),
+            InstData::InsertLane { lanes, lane, args } => self.lower_insert_lane(inst, lanes, lane, args),
+            InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
+            InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
+            InstData::X86 { op, imm, args } => self.lower_x86(inst, op, imm, args),
             InstData::Invoke {
                 callee,
                 args,
@@ -438,6 +438,12 @@ impl Lower<'_> {
                     moves.push((xmm_reg(number), packed, RegClass::Float));
                     uses.insert(xmm_preg(number));
                 }
+                (ArgLoc::StackVector { offset }, Vals::One(reg)) => {
+                    self.push(MInst::VectorStore {
+                        src: virt(reg),
+                        dst: Amode::Outgoing { offset: offset as i32 },
+                    });
+                }
                 (ArgLoc::Float(number), Vals::One(reg)) => {
                     moves.push((xmm_reg(number), reg, RegClass::Float));
                     uses.insert(xmm_preg(number));
@@ -674,6 +680,10 @@ impl Lower<'_> {
                     src: Self::offset_amode(amode, 8),
                 });
             }
+            Vals::One(dst) if ty == Type::V128 => self.push(MInst::VectorLoad {
+                dst: virt(dst),
+                src: amode,
+            }),
             Vals::One(dst) if ty.is_float() => self.push(MInst::FloatLoad {
                 precision: precision(ty),
                 dst: virt(dst),
@@ -721,6 +731,10 @@ impl Lower<'_> {
                     dst: Self::offset_amode(amode, 8),
                 });
             }
+            Vals::One(reg) if ty == Type::V128 => self.push(MInst::VectorStore {
+                src: virt(reg),
+                dst: amode,
+            }),
             Vals::One(reg) if ty.is_float() => self.push(MInst::FloatStore {
                 precision: precision(ty),
                 src: virt(reg),

@@ -8,6 +8,7 @@ mod lower_float;
 pub mod lower_inst;
 mod lower_int;
 mod lower_libcall;
+mod lower_vector;
 pub mod minst;
 pub mod packed;
 pub mod regs;

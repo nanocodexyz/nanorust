@@ -6,7 +6,7 @@ use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, R
 use nanorust_object::unwind::{Cfi, X86_64_RBP};
 
 pub const CALLEE_SAVED: [Gpr; 5] = [Gpr::Rbx, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
-pub const SPILL_SLOT_BYTES: u32 = 8;
+pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
@@ -63,8 +63,13 @@ impl Frame {
     }
 
     pub fn spill_mem(&self, slot: u32) -> Mem {
+        self.spill_mem_at(slot, 0)
+    }
+
+    pub fn spill_mem_at(&self, slot: u32, offset: u32) -> Mem {
         assert!(slot < self.spill_slots);
-        Mem::base(Gpr::Rsp, (self.spill_base + SPILL_SLOT_BYTES * slot) as i32)
+        assert!(offset < SPILL_SLOT_BYTES);
+        Mem::base(Gpr::Rsp, (self.spill_base + SPILL_SLOT_BYTES * slot + offset) as i32)
     }
 
     pub fn slot_mem(&self, slot: u32, offset: i32) -> Mem {
@@ -221,11 +226,7 @@ impl Emitter<'_> {
                         dst: preg_gpr(to),
                         src,
                     }),
-                    RegClass::Float => self.put(Inst::LoadScalar {
-                        precision: Precision::F64,
-                        dst: preg_xmm(to),
-                        src,
-                    }),
+                    RegClass::Float => self.put(Inst::LoadVector { dst: preg_xmm(to), src }),
                 }
             }
             (Location::Reg(from), Location::Slot(slot)) => {
@@ -236,18 +237,17 @@ impl Emitter<'_> {
                         dst,
                         src: preg_gpr(from),
                     }),
-                    RegClass::Float => self.put(Inst::StoreScalar {
-                        precision: Precision::F64,
-                        dst,
-                        src: preg_xmm(from),
-                    }),
+                    RegClass::Float => self.put(Inst::StoreVector { dst, src: preg_xmm(from) }),
                 }
             }
             (Location::Slot(from), Location::Slot(to)) => {
-                let src = self.frame.spill_mem(from);
-                let dst = self.frame.spill_mem(to);
-                self.put(Inst::PushM { src });
-                self.put(Inst::PopM { dst });
+                let words = if class == RegClass::Float { 2 } else { 1 };
+                for word in 0..words {
+                    let src = self.frame.spill_mem_at(from, 8 * word);
+                    let dst = self.frame.spill_mem_at(to, 8 * word);
+                    self.put(Inst::PushM { src });
+                    self.put(Inst::PopM { dst });
+                }
             }
         }
     }
@@ -581,6 +581,38 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
+            MInst::Packed { op, dst, src } => self.put(Inst::Packed {
+                op,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::PackedImm { op, dst, src, imm } => self.put(Inst::PackedImm {
+                op,
+                dst: xmm(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::PackedShiftImm { op, dst, imm } => self.put(Inst::PackedShiftImm { op, dst: xmm(dst), imm }),
+            MInst::Pextrw { dst, src, imm } => self.put(Inst::Pextrw {
+                dst: gpr(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::Pinsrw { dst, src, imm } => self.put(Inst::Pinsrw {
+                dst: xmm(dst),
+                src: gpr(src),
+                imm,
+            }),
+            MInst::Movmsk { op, dst, src } => self.put(Inst::Movmsk {
+                op,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::Crc32 { width, dst, src } => self.put(Inst::Crc32 {
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+            }),
             MInst::VectorLoad { dst, src } => {
                 let src = self.mem(&src);
                 self.put(Inst::LoadVector { dst: xmm(dst), src });

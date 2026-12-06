@@ -312,6 +312,42 @@ pub enum MInst {
     LockCmpxchg16b {
         dst: Amode,
     },
+    Packed {
+        op: crate::packed::PackedOp,
+        dst: Reg,
+        src: Reg,
+    },
+    PackedImm {
+        op: crate::packed::PackedImmOp,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    PackedShiftImm {
+        op: crate::packed::PackedShiftOp,
+        dst: Reg,
+        imm: u8,
+    },
+    Pextrw {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    Pinsrw {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    Movmsk {
+        op: crate::packed::MovmskOp,
+        dst: Reg,
+        src: Reg,
+    },
+    Crc32 {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
     VectorLoad {
         dst: Reg,
         src: Amode,
@@ -464,6 +500,34 @@ impl MInst {
             }
             MInst::Ret { uses } => set_operands(f, *uses, Use),
             MInst::JumpTable { target, .. } => f(target, Use),
+            MInst::Packed { op, dst, src } => {
+                f(dst, Mod);
+                f(src, Use);
+                if op.implicit_xmm0() {
+                    let mut reg = xmm_reg(0);
+                    f(&mut reg, Use);
+                    assert!(reg == xmm_reg(0), "fixed operands keep their register");
+                }
+            }
+            MInst::PackedImm { op, dst, src, .. } => {
+                use crate::packed::PackedImmOp;
+                let kind = if matches!(op, PackedImmOp::Pshufd | PackedImmOp::Pshuflw | PackedImmOp::Pshufhw) {
+                    Def
+                } else {
+                    Mod
+                };
+                f(src, Use);
+                f(dst, kind);
+            }
+            MInst::PackedShiftImm { dst, .. } => f(dst, Mod),
+            MInst::Pinsrw { dst, src, .. } | MInst::Crc32 { dst, src, .. } => {
+                f(dst, Mod);
+                f(src, Use);
+            }
+            MInst::Pextrw { dst, src, .. } | MInst::Movmsk { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
             MInst::LockCmpxchg16b { dst } => {
                 dst.visit(f);
                 fixed(f, Gpr::Rax, Mod);
