@@ -249,7 +249,12 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
     for name in &crates {
         hasher.field("llvm-crate", name.as_bytes());
     }
-    for name in ["NANORUST_THREADS", "NANORUST_RUSTC_FLAGS", "NANORUST_ATTEMPT_SECONDS"] {
+    for name in [
+        "NANORUST_THREADS",
+        "NANORUST_RUSTC_FLAGS",
+        "NANORUST_ATTEMPT_SECONDS",
+        "NANORUST_HOST_UNITS",
+    ] {
         hasher.field(name, std::env::var(name).unwrap_or_default().as_bytes());
     }
     let stamp = hasher.finish().hex();

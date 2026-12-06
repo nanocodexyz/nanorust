@@ -874,11 +874,12 @@ pub const HOST_OPT_LEVEL: &str = "2";
 fn host_speed(args: &[String]) -> Option<Vec<String>> {
     let crates = std::env::var("NANORUST_HOST_CRATES").ok()?;
     let invocation = invocation::parse(args).ok()?;
-    let listed = crates.split(',').any(|name| name == invocation.crate_name);
-    if !listed || invocation.test || invocation.is_build_script() || invocation.is_proc_macro() || !invocation.generates_code() {
+    let config = Config::from_env();
+    let host_unit = invocation.is_build_script() || invocation.is_proc_macro();
+    let listed = crates.split(',').any(|name| name == invocation.crate_name) || (host_unit && !config.host_units_llvm);
+    if !listed || invocation.test || (host_unit && config.host_units_llvm) || !invocation.generates_code() {
         return None;
     }
-    let config = Config::from_env();
     let llvm_listed = config.llvm_crates.iter().any(|name| name == &invocation.crate_name || name == "*");
     if invocation.codegen_backend.is_some() || config.mode == policy::Mode::Llvm || llvm_listed {
         return None;
@@ -926,6 +927,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             config.mode,
             config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches,
             &config.llvm_crates,
+            config.host_units_llvm,
         )
     };
     let backend = config.backend.as_deref();

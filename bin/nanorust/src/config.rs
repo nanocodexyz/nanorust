@@ -15,6 +15,7 @@ pub struct Config {
     pub llvm_crates: Vec<String>,
     pub build_log: Option<PathBuf>,
     pub debug: bool,
+    pub host_units_llvm: bool,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -101,6 +102,7 @@ impl Config {
             llvm_crates,
             build_log,
             debug: flag("NANORUST_DEBUG"),
+            host_units_llvm: env::var("NANORUST_HOST_UNITS").is_ok_and(|value| value == "llvm"),
         }
     }
 }

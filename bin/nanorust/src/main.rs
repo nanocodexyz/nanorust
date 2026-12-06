@@ -40,6 +40,8 @@ environment:
   NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
   NANORUST_TOOLCHAIN     rustup toolchain (default: the one setup recorded)
   NANORUST_HOST_OPT=0    leave crates that build scripts and proc macros link unoptimized
+  NANORUST_HOST_UNITS=llvm
+                         compile build scripts and proc macros with LLVM
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {

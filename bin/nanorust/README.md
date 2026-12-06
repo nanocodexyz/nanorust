@@ -6,15 +6,16 @@ backend, looks the compilation up in the store, and compiles and stores it on a 
 
 ## Backend per crate
 
-`policy::choose` picks LLVM for build scripts, proc-macros, crates that only emit metadata,
-crates whose profile wants LLVM bitcode (LTO), crates listed in `NANORUST_LLVM_CRATES`, and every
-crate when no backend is installed for the toolchain being wrapped. Everything else gets
+`policy::choose` picks LLVM for crates that only emit metadata, crates listed in
+`NANORUST_LLVM_CRATES`, every crate when no backend is installed for the toolchain being wrapped, and
+build scripts and proc macros only with `NANORUST_HOST_UNITS=llvm`. Everything else gets
 `-Zcodegen-backend=<librustc_codegen_nanorust.so>`.
 
 Build scripts and proc macros run during the build, so the crates they link are on its critical path.
 Before cargo starts, the driver reads `cargo metadata` (cached per workspace and `Cargo.lock`) and
 lists every library reachable from a build-dependency edge or a proc macro in `NANORUST_HOST_CRATES`.
-A listed crate compiled without optimization and without debuginfo gets `-C opt-level=2` (and
+Build scripts and proc macros themselves go through nanorust too. A listed crate, build script or
+proc macro compiled without optimization and without debuginfo gets `-C opt-level=2` (and
 `-C debug-assertions=on` unless the profile set it, so `cfg(debug_assertions)` and overflow checks
 stay as they were). `NANORUST_HOST_OPT=0` turns this off.
 

@@ -48,17 +48,17 @@ impl Choice {
     }
 }
 
-pub fn choose(invocation: &Invocation, mode: Mode, backend_available: bool, llvm_crates: &[String]) -> Choice {
+pub fn choose(invocation: &Invocation, mode: Mode, backend_available: bool, llvm_crates: &[String], host_units_llvm: bool) -> Choice {
     if !invocation.generates_code() {
         return Choice::Llvm(LlvmReason::NoCodegen);
     }
     if mode == Mode::Llvm {
         return Choice::Llvm(LlvmReason::Requested);
     }
-    if invocation.is_build_script() {
+    if host_units_llvm && invocation.is_build_script() {
         return Choice::Llvm(LlvmReason::BuildScript);
     }
-    if invocation.is_proc_macro() {
+    if host_units_llvm && invocation.is_proc_macro() {
         return Choice::Llvm(LlvmReason::ProcMacro);
     }
     if llvm_crates.iter().any(|name| name == &invocation.crate_name || name == "*") {

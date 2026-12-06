@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
-pub const DRIVER_VARIABLES: [&str; 19] = [
+pub const DRIVER_VARIABLES: [&str; 20] = [
     "NANORUST_WRAPPER",
     "NANORUST_WS",
     "NANORUST_HOME",
@@ -28,6 +28,7 @@ pub const DRIVER_VARIABLES: [&str; 19] = [
     "NANORUST_REMOTE",
     "NANORUST_REMOTE_PUSH",
     "NANORUST_REMOTE_TOKEN",
+    "NANORUST_HOST_UNITS",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
