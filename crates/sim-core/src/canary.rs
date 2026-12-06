@@ -67,6 +67,7 @@ pub enum Canary {
     LocalSkipsGlobalStore,
     LocalInheritsAnyBlock,
     LocalPinsClobbered,
+    Aarch64AbsorbsSharedAdd,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -210,6 +211,7 @@ impl Canary {
         Canary::LocalSkipsGlobalStore,
         Canary::LocalInheritsAnyBlock,
         Canary::LocalPinsClobbered,
+        Canary::Aarch64AbsorbsSharedAdd,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -328,6 +330,7 @@ impl Canary {
             Canary::LocalSkipsGlobalStore => "local-skips-global-store",
             Canary::LocalInheritsAnyBlock => "local-inherits-any-block",
             Canary::LocalPinsClobbered => "local-pins-clobbered",
+            Canary::Aarch64AbsorbsSharedAdd => "aarch64-absorbs-shared-add",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -452,7 +455,8 @@ impl Canary {
             | Canary::X86MagicDivide
             | Canary::LocalSkipsGlobalStore
             | Canary::LocalInheritsAnyBlock
-            | Canary::LocalPinsClobbered => Check::Native,
+            | Canary::LocalPinsClobbered
+            | Canary::Aarch64AbsorbsSharedAdd => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses

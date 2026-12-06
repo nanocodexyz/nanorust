@@ -344,6 +344,23 @@ impl<'a> Lower<'a> {
                     for inst in plan.absorbed.into_iter().flatten() {
                         lower.absorbed[inst.index()] = true;
                     }
+                    continue;
+                }
+                let folded = match body.insts[inst.index()] {
+                    InstData::Load { offset, addr, .. } => Some((addr, offset)),
+                    InstData::Store { offset, args, .. } => Some((args[1], offset)),
+                    _ => None,
+                };
+                let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
+                if let Some((addr, offset)) = folded
+                    && (planted || lower.use_count(addr) == 1 && lower.offset_fold(addr, i64::from(offset)).is_some())
+                    && let Some(InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        ..
+                    }) = lower.defining(addr)
+                    && let ValueDef::Result(add, 0) = body.values[body.resolve(addr).index()].def
+                {
+                    lower.absorbed[add.index()] = true;
                 }
             }
         }
@@ -1400,39 +1417,43 @@ impl<'a> Lower<'a> {
                 offset: i64::from(base) + offset,
             });
         }
-        if let Some(InstData::Binary {
+        match self.offset_fold(addr, offset) {
+            Some(OffsetFold::Slot { slot, offset }) => Ok(MemAddr::Slot { slot, offset }),
+            Some(OffsetFold::Base { base, offset }) => {
+                let base = self.get_one(base)?;
+                Ok(MemAddr::Base { base, offset })
+            }
+            None => {
+                let base = self.get_one(addr)?;
+                Ok(MemAddr::Base { base, offset })
+            }
+        }
+    }
+
+    fn offset_fold(&self, addr: Value, offset: i64) -> Option<OffsetFold> {
+        let Some(InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
             args,
         }) = self.defining(addr).copied()
-            && let Some(InstData::StackAddr { slot, offset: base }) = self.defining(args[0]).copied()
-            && let Some(imm) = self.const_of(args[1])
-            && let Ok(imm) = i64::try_from(self.value_type(args[1]).sign_extend(imm))
-            && let Some(total) = imm.checked_add(offset).and_then(|t| t.checked_add(i64::from(base)))
-        {
-            return Ok(MemAddr::Slot {
+        else {
+            return None;
+        };
+        let imm = self.const_of(args[1])?;
+        let imm = i64::try_from(self.value_type(args[1]).sign_extend(imm)).ok()?;
+        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(args[0]).copied() {
+            let total = imm.checked_add(offset).and_then(|total| total.checked_add(i64::from(base)))?;
+            return Some(OffsetFold::Slot {
                 slot: slot.0,
                 offset: total,
             });
         }
-        if let Some(InstData::Binary {
-            op: nanorust_ir::BinaryOp::Iadd,
-            args,
-        }) = self.defining(addr).copied()
-            && self.use_count(addr) == 1
-            && let Some(imm) = self.const_of(args[1])
-            && !self.is_remat(args[0])
-        {
-            let ty = self.value_type(args[1]);
-            let imm = ty.sign_extend(imm);
-            if let Ok(imm) = i64::try_from(imm)
-                && let Some(total) = imm.checked_add(offset)
-            {
-                let base = self.get_one(args[0])?;
-                return Ok(MemAddr::Base { base, offset: total });
-            }
+        if self.use_count(addr) != 1 || self.is_remat(args[0]) {
+            return None;
         }
-        let base = self.get_one(addr)?;
-        Ok(MemAddr::Base { base, offset })
+        Some(OffsetFold::Base {
+            base: args[0],
+            offset: imm.checked_add(offset)?,
+        })
     }
 
     pub fn mem(&mut self, op: MemOp, rt: VReg, addr: MemAddr) {
@@ -1504,6 +1525,11 @@ impl<'a> Lower<'a> {
             }
         }
     }
+}
+
+enum OffsetFold {
+    Slot { slot: u32, offset: i64 },
+    Base { base: Value, offset: i64 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
