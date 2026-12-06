@@ -202,7 +202,7 @@ fn ident_kind(src: &[u8], start: usize, end: usize, edition: Edition) -> T {
     keyword_packed(key, edition)
 }
 
-pub const WINDOW_BYTES: usize = 192;
+pub const BLOCK_SLACK_BYTES: usize = 96;
 
 const fn fast_table() -> [u8; 256] {
     let mut table = [0u8; 256];
@@ -245,12 +245,6 @@ fn plain_integer(word: u64, run: usize, after: u8) -> bool {
     let exponent = zero_bytes(lower ^ (LOW_BITS * b'e' as u64)) & HIGH_BITS & mask;
     let base_prefix = run > 1 && (word & 0xff) as u8 == b'0' && matches!((word >> 8) as u8, b'x' | b'b' | b'o');
     exponent == 0 && !base_prefix
-}
-
-#[inline]
-fn window_view(low: u64, high: u64, offset: usize) -> u64 {
-    assert!(offset < 64);
-    (low >> offset) | ((high << 1) << (63 - offset))
 }
 
 #[inline]
@@ -585,6 +579,82 @@ impl<'a> Lexer<'a> {
     }
 }
 
+struct Columns {
+    kinds: *mut T,
+    starts: *mut u32,
+    ends: *mut u32,
+    capacity: usize,
+}
+
+fn blocks(src: &[u8], pos: usize, limit: usize, count: usize, columns: &Columns, edition: Edition) -> (usize, usize) {
+    blocks_with(src, pos, limit, count, columns, edition, masks64)
+}
+
+#[inline(always)]
+fn blocks_with(
+    src: &[u8],
+    mut pos: usize,
+    limit: usize,
+    mut count: usize,
+    columns: &Columns,
+    edition: Edition,
+    masks: impl Fn(&[u8], usize) -> (u64, u64),
+) -> (usize, usize) {
+    let (kinds, starts_out, ends_out) = (columns.kinds, columns.starts, columns.ends);
+    'blocks: while pos < limit {
+        let (ident, space) = masks(src, pos);
+        assert!(pos + BLOCK_SLACK_BYTES <= src.len() && count + 64 < columns.capacity);
+        let block = unsafe { src.as_ptr().add(pos) };
+        let mut starts = (ident & !(ident << 1)) | (!ident & !space);
+        let ends = ident & !(ident >> 1);
+        while starts != 0 {
+            let offset = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            let start = pos + offset;
+            let (b, after, word, length) = unsafe {
+                let at = block.add(offset);
+                let b = *at;
+                let length = if FAST[b as usize] >= 2 {
+                    (ends >> offset).trailing_zeros() as usize + 1
+                } else {
+                    1
+                };
+                (b, *at.add(length), u64::from_le((at as *const u64).read_unaligned()), length)
+            };
+            let fast = FAST[b as usize];
+            let plain = match fast {
+                1 => true,
+                2 => offset + length < 64 && !AFTER_IDENT_SPECIAL[after as usize],
+                3 => offset + length < 64 && plain_integer(word, length, after),
+                _ => false,
+            };
+            if !plain {
+                pos = start;
+                break 'blocks;
+            }
+            let kind = match fast {
+                2 => {
+                    if length > KEYWORD_BYTES_MAX {
+                        T::Ident
+                    } else {
+                        keyword_packed(word & (u64::MAX >> (64 - 8 * length)), edition)
+                    }
+                }
+                3 => T::Int,
+                _ => PUNCT[b as usize],
+            };
+            unsafe {
+                kinds.add(count).write(kind);
+                starts_out.add(count).write(start as u32);
+                ends_out.add(count).write((start + length) as u32);
+            }
+            count += 1;
+        }
+        pos += 64;
+    }
+    (pos, count)
+}
+
 pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
     let src = source.as_bytes();
     assert!(src.len() <= SOURCE_BYTES_MAX);
@@ -609,81 +679,21 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
     }
     let errors = &mut out.errors;
     let kinds = out.kind.as_mut_ptr();
-    let starts = out.start.as_mut_ptr();
-    let ends = out.end.as_mut_ptr();
+    let starts_out = out.start.as_mut_ptr();
+    let ends_out = out.end.as_mut_ptr();
     let mut count = 0usize;
     let edition = lx.edition;
-    let window_limit = src.len().saturating_sub(WINDOW_BYTES);
-    let mut base = usize::MAX;
-    let mut ident_low = 0u64;
-    let mut ident_high = 0u64;
-    let mut space_low = 0u64;
-    let mut space_high = 0u64;
+    let block_limit = src.len().saturating_sub(BLOCK_SLACK_BYTES);
     while lx.pos < src.len() {
         let mut pos = lx.pos;
-        loop {
-            if base == usize::MAX || pos >= base + 128 || pos < base {
-                if pos >= window_limit {
-                    break;
-                }
-                base = pos;
-                (ident_low, space_low) = masks64(src, base);
-                (ident_high, space_high) = masks64(src, base + 64);
-            }
-            if pos >= base + 64 {
-                if base + 64 >= window_limit {
-                    break;
-                }
-                base += 64;
-                ident_low = ident_high;
-                space_low = space_high;
-                (ident_high, space_high) = masks64(src, base + 64);
-            }
-            let offset = pos - base;
-            let skip = (!window_view(space_low, space_high, offset)).trailing_zeros() as usize;
-            let start = pos + skip;
-            if start >= base + 64 {
-                pos = start;
-                continue;
-            }
-            assert!(start + 64 < src.len());
-            let b = src[start];
-            let fast = FAST[b as usize];
-            let run = (!window_view(ident_low, ident_high, start - base)).trailing_zeros() as usize;
-            let length = if fast >= 2 { run } else { 1 };
-            let (after, word) = unsafe {
-                let at = src.as_ptr().add(start);
-                (*at.add(length), u64::from_le((at as *const u64).read_unaligned()))
+        if pos < block_limit {
+            let columns = Columns {
+                kinds,
+                starts: starts_out,
+                ends: ends_out,
+                capacity,
             };
-            let plain = match fast {
-                1 => true,
-                2 => run < 64 && !AFTER_IDENT_SPECIAL[after as usize],
-                3 => plain_integer(word, run, after),
-                _ => false,
-            };
-            if !plain {
-                pos = start;
-                break;
-            }
-            let kind = match fast {
-                2 => {
-                    if length > KEYWORD_BYTES_MAX {
-                        T::Ident
-                    } else {
-                        keyword_packed(word & (u64::MAX >> (64 - 8 * length)), edition)
-                    }
-                }
-                3 => T::Int,
-                _ => PUNCT[b as usize],
-            };
-            assert!(count + 1 < capacity);
-            unsafe {
-                kinds.add(count).write(kind);
-                starts.add(count).write(start as u32);
-                ends.add(count).write((start + length) as u32);
-            }
-            count += 1;
-            pos = start + length;
+            (pos, count) = blocks(src, pos, block_limit, count, &columns, edition);
         }
         lx.pos = pos;
         if pos >= src.len() {
@@ -710,7 +720,7 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
                 let field = unsafe {
                     count > 0
                         && *kinds.add(count - 1) == T::Dot
-                        && !(count > 1 && *kinds.add(count - 2) == T::Dot && *ends.add(count - 2) == *starts.add(count - 1))
+                        && !(count > 1 && *kinds.add(count - 2) == T::Dot && *ends_out.add(count - 2) == *starts_out.add(count - 1))
                 };
                 lx.number(field, errors, start)
             }
@@ -780,16 +790,16 @@ pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
         assert!(count + 1 < capacity);
         unsafe {
             kinds.add(count).write(kind);
-            starts.add(count).write(start as u32);
-            ends.add(count).write(lx.pos as u32);
+            starts_out.add(count).write(start as u32);
+            ends_out.add(count).write(lx.pos as u32);
         }
         count += 1;
     }
     assert!(count < capacity);
     unsafe {
         kinds.add(count).write(T::Eof);
-        starts.add(count).write(src.len() as u32);
-        ends.add(count).write(src.len() as u32);
+        starts_out.add(count).write(src.len() as u32);
+        ends_out.add(count).write(src.len() as u32);
         out.kind.set_len(count + 1);
         out.start.set_len(count + 1);
         out.end.set_len(count + 1);
