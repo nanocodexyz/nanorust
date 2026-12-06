@@ -10,7 +10,7 @@ use nanorust_ir::{
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 use nanorust_x86_64::compile::PERSONALITY;
 use nanorust_x86_64::{CodeReloc, CompiledCode, RelocTarget};
-use stencil::{HoleKind, Stencil};
+use stencil::HoleKind;
 
 pub const FRAME_BYTES_MAX: u64 = 1 << 28;
 pub const TLS_GET_ADDR: &str = "__tls_get_addr";
@@ -205,8 +205,6 @@ fn layout(body: &Body, values: u64) -> Result<Frame> {
 }
 
 struct Emitter {
-    table: Table,
-    leaf: Table,
     frameless: bool,
     rbp_slots: bool,
     code: Vec<u8>,
@@ -261,8 +259,6 @@ enum Addr {
 impl Emitter {
     fn new() -> Emitter {
         Emitter {
-            table: Table::new(),
-            leaf: Table::leaf(),
             frameless: false,
             rbp_slots: false,
             code: Vec::new(),
@@ -320,17 +316,10 @@ impl Emitter {
         let narrow = disps.iter().all(|disp| (-128..128).contains(disp));
         let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP + usize::from(narrow) * stencil::DISP8;
         self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
-        let table = if self.frameless && !self.rbp_slots {
-            &mut self.leaf
-        } else {
-            &mut self.table
-        };
-        let stencil: Stencil = table.get(shape, a, b, variant);
+        let baked = stencil::shared_get(self.frameless && !self.rbp_slots, shape, a, b, variant);
         let base = self.code.len();
-        let start = stencil.start as usize;
-        self.code.extend_from_slice(&table.bytes[start..start + stencil.len as usize]);
-        let holes = stencil.holes_start as usize..stencil.holes_start as usize + stencil.holes_len as usize;
-        for hole in &table.holes[holes] {
+        self.code.extend_from_slice(&baked.bytes);
+        for hole in &baked.holes {
             let at = base + hole.at as usize;
             match hole.kind {
                 HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
@@ -871,6 +860,7 @@ impl Function<'_> {
                     UnaryOp::Bswap if w == 0 => e.copy(a, result),
                     UnaryOp::Clz => e.put(Shape::Clz, 0, int_width(self.ty(arg))?, [a, 0, result, 0], 0, None),
                     UnaryOp::Ctz => e.put(Shape::Ctz, 0, int_width(self.ty(arg))?, [a, 0, result, 0], 0, None),
+                    UnaryOp::Popcnt => e.put(Shape::Popcnt, 0, int_width(self.ty(arg))?, [a, 0, result, 0], 0, None),
                     UnaryOp::Bswap => e.put(Shape::Unary, 2, w, [a, 0, result, 0], 0, None),
                     UnaryOp::Fneg => e.put(Shape::Fsign, 0, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
                     UnaryOp::Fabs => e.put(Shape::Fsign, 1, precision(self.ty(arg)), [a, 0, result, 0], 0, None),

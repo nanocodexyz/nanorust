@@ -376,10 +376,7 @@ impl Compiler {
         self.put(Inst::Mem {
             op,
             rt: register,
-            addr: Addr::Scaled {
-                base: Reg::SP,
-                offset: offset / 8,
-            },
+            addr: Addr::Scaled { base: Reg::SP, offset },
         })
     }
 
@@ -417,7 +414,7 @@ impl Compiler {
                 size: Size::X,
                 rd: register,
                 imm16: piece,
-                shift: quarter,
+                shift: quarter * 16,
             })?;
             first = false;
         }
@@ -558,7 +555,7 @@ impl Compiler {
         if offset >= 0 && offset % bytes == 0 && offset / bytes <= 4095 {
             return Ok(Addr::Scaled {
                 base,
-                offset: (offset / bytes) as u32,
+                offset: offset as u32,
             });
         }
         if (-256..256).contains(&offset) {

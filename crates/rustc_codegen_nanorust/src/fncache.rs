@@ -169,10 +169,13 @@ static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
 
 fn configure() -> Option<Config> {
     let root = std::env::var_os(ENV_ROOT).filter(|value| !value.is_empty() && value != "0")?;
-    let salt = match std::env::var(ENV_SALT) {
+    let mut salt = match std::env::var(ENV_SALT) {
         Ok(hex) => salt_from_hex(&hex)?,
         Err(_) => salt_from_backend()?,
     };
+    if sync_tier() {
+        salt[0] ^= 0xa5;
+    }
     let null = root == NULL_ROOT;
     let mut directory = PathBuf::from(root);
     if !null {
@@ -201,7 +204,18 @@ pub fn identities() -> bool {
     CONFIG.get_or_init(configure).as_ref().is_some_and(|config| config.identities)
 }
 
+static FULL_TIER: OnceLock<bool> = OnceLock::new();
+
+fn sync_tier() -> bool {
+    *FULL_TIER.get_or_init(|| {
+        let full = std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "full");
+        nanorust_backend::set_full_tier(full);
+        full
+    })
+}
+
 pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
+    let _ = sync_tier();
     let config = CONFIG.get_or_init(configure).as_ref()?;
     let store = DirStore {
         root: config.root.clone(),

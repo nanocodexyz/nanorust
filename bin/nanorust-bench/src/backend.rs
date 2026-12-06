@@ -345,6 +345,63 @@ fn object_target(target: Target) -> nanorust_backend::Target {
     }
 }
 
+fn report_template_coverage(corpus: &Corpus, name: &str, opt: Opt, target: Target) {
+    if !matches!(target, Target::Template | Target::TemplateAarch64) {
+        return;
+    }
+    let mut a64 = (target == Target::TemplateAarch64).then(nanorust_template::a64::Compiler::new);
+    let mut total = 0u64;
+    let mut hits = 0u64;
+    let mut hit_insts = 0u64;
+    let mut total_insts = 0u64;
+    let mut reasons: std::collections::BTreeMap<&'static str, (u64, u64)> = std::collections::BTreeMap::new();
+    for module in &corpus.modules {
+        for (index, function) in module.funcs.iter().enumerate() {
+            let Some(body) = &function.body else {
+                continue;
+            };
+            let insts = body
+                .layout
+                .iter()
+                .map(|block| body.blocks[block.index()].insts.len() as u64)
+                .sum::<u64>();
+            total += 1;
+            total_insts += insts;
+            let func = FuncId::new(index);
+            let outcome = match &mut a64 {
+                Some(compiler) => compiler.compile_function(module, func).map(|_| ()),
+                None => nanorust_template::compile_function(module, func).map(|_| ()),
+            };
+            match outcome {
+                Ok(()) => {
+                    hits += 1;
+                    hit_insts += insts;
+                }
+                Err(error) => {
+                    let entry = reasons.entry(error.what).or_default();
+                    entry.0 += 1;
+                    entry.1 += insts;
+                }
+            }
+        }
+    }
+    let pct_funcs = 100.0 * hits as f64 / total.max(1) as f64;
+    let pct_insts = 100.0 * hit_insts as f64 / total_insts.max(1) as f64;
+    println!(
+        "template-coverage component={} ir={name} opt={} funcs={hits}/{total} ({pct_funcs:.2}%) ir_insts={hit_insts}/{total_insts} ({pct_insts:.2}%)",
+        target.name(),
+        opt.name(),
+    );
+    let mut ranked: Vec<(&'static str, u64, u64)> = reasons.into_iter().map(|(reason, (f, i))| (reason, f, i)).collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(b.0)));
+    for (reason, funcs, insts) in ranked.into_iter().take(20) {
+        println!(
+            "template-fallback component={} ir={name} funcs={funcs} ir_insts={insts} reason={reason}",
+            target.name()
+        );
+    }
+}
+
 fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt, merged: bool) -> (u128, u64, u64, u64) {
     let object = object_target(target);
     let level = match (opt, target) {
@@ -441,6 +498,7 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     .file_name()
                     .map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned());
                 let per_function = |count: u64| count as f64 / functions.max(1) as f64;
+                report_template_coverage(&corpus, &name, opt, target);
                 println!(
                     "bound component={} ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2} insns_per_ir_inst={:.1} lower_insns_per_ir_inst={:.1} regalloc_insns_per_ir_inst={:.1} emit_insns_per_ir_inst={:.1}",
                     target.name(),

@@ -84,13 +84,23 @@ pub trait CodeGenerator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError>;
 }
 
+static FULL_TIER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_full_tier(full: bool) {
+    FULL_TIER.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn full_tier() -> bool {
+    FULL_TIER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 struct X86Generator {
     compiler: nanorust_x86_64::Compiler,
 }
 
 impl CodeGenerator for X86Generator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
-        let templated = if opt == OptLevel::Template {
+        let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             nanorust_template::compile_function(module, func).ok()
         } else {
             None

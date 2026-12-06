@@ -6,7 +6,6 @@ pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4
 pub const IMM32_SENTINEL: i32 = 0x4a5b_0505;
 pub const IMM64_SENTINEL: i64 = 0x4a5b_0606_4a5b_0707;
 pub const DISP8_SENTINELS: [[i32; 4]; 2] = [[0x11, 0x22, 0x33, 0x44], [0x55, 0x66, 0x77, 0x08]];
-pub const KEYS_MAX: usize = 1 << 20;
 pub const IN_RAX: usize = 1;
 pub const KEEP: usize = 2;
 pub const DISP8: usize = 4;
@@ -110,6 +109,7 @@ pub enum Shape {
     CopySmall,
     SetSmall,
     ShiftImm,
+    Popcnt,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -147,9 +147,11 @@ pub const CONDS: [Cond; 10] = [
     Cond::Ae,
 ];
 
+pub const SLOTS_MAX: usize = 1 << 18;
+
 pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
-    assert!(a < 32 && b < 32 && variant < 8, "stencil parameters are small");
-    ((shape as usize) << 13) | (a << 8) | (b << 3) | variant
+    assert!(a < 32 && b < 16 && variant < 8, "stencil parameters are small");
+    ((shape as usize) << 12) | (a << 7) | (b << 3) | variant
 }
 
 pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
@@ -195,6 +197,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::Fcmp
         | Shape::Fsign
         | Shape::Clz
+        | Shape::Popcnt
         | Shape::AtomicXchg
         | Shape::AtomicAdd
         | Shape::Tls => true,
@@ -949,6 +952,116 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
             store(2, Gpr::Rcx),
         ],
+        Shape::Popcnt => vec![
+            load_plain(Gpr::Rax, b, slot(0)),
+            Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rax,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                amount: 1,
+            },
+            Inst::MovRI {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                imm: 0x5555_5555_5555_5555,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rdx,
+            },
+            Inst::AluRR {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+            Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rax,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                amount: 2,
+            },
+            Inst::MovRI {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                imm: 0x3333_3333_3333_3333,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rdx,
+            },
+            Inst::AluRR {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+            Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rax,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                amount: 4,
+            },
+            Inst::AluRR {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+            Inst::MovRI {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                imm: 0x0f0f_0f0f_0f0f_0f0f,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            },
+            Inst::MovRI {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                imm: 0x0101_0101_0101_0101,
+            },
+            Inst::ImulRR {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                amount: 56,
+            },
+            store(2, Gpr::Rax),
+        ],
         Shape::Tls => vec![
             Inst::TlsGd {
                 symbol: Symbol(0),
@@ -1136,11 +1249,68 @@ fn slot_rcx() -> Mem {
     Mem::base(Gpr::Rcx, disp(3))
 }
 
+const INDEX_INITIAL_CAP: usize = 512;
+
+struct KeyIndex {
+    entries: Vec<(u32, u32)>,
+    mask: usize,
+    len: usize,
+}
+
+impl KeyIndex {
+    fn new() -> KeyIndex {
+        KeyIndex {
+            entries: vec![(NONE, NONE); INDEX_INITIAL_CAP],
+            mask: INDEX_INITIAL_CAP - 1,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn slot(&self, key: u32) -> usize {
+        let mut at = (key.wrapping_mul(0x9e37_79b9) as usize) & self.mask;
+        loop {
+            let k = self.entries[at].0;
+            if k == key || k == NONE {
+                return at;
+            }
+            at = (at + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> u32 {
+        let at = self.slot(key);
+        if self.entries[at].0 == key { self.entries[at].1 } else { NONE }
+    }
+
+    fn insert(&mut self, key: u32, val: u32) {
+        if (self.len + 1) * 2 >= self.entries.len() {
+            let cap = self.entries.len() * 2;
+            let old = std::mem::replace(&mut self.entries, vec![(NONE, NONE); cap]);
+            self.mask = cap - 1;
+            self.len = 0;
+            for (k, v) in old {
+                if k != NONE {
+                    let at = self.slot(k);
+                    self.entries[at] = (k, v);
+                    self.len += 1;
+                }
+            }
+        }
+        let at = self.slot(key);
+        if self.entries[at].0 == NONE {
+            self.len += 1;
+        }
+        self.entries[at] = (key, val);
+    }
+}
+
 pub struct Table {
     pub bytes: Vec<u8>,
     pub holes: Vec<Hole>,
     pub stencils: Vec<Stencil>,
-    index: Vec<u32>,
+    index: KeyIndex,
     encoder: Encoder,
     frame: Gpr,
 }
@@ -1157,15 +1327,15 @@ impl Table {
             bytes: Vec::new(),
             holes: Vec::new(),
             stencils: Vec::new(),
-            index: vec![NONE; KEYS_MAX],
+            index: KeyIndex::new(),
             encoder: Encoder::new(),
             frame: Gpr::Rbp,
         }
     }
 
     pub fn get(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
-        let key = key(shape, a, b, variant);
-        let id = self.index[key];
+        let key = key(shape, a, b, variant) as u32;
+        let id = self.index.get(key);
         if id != NONE {
             return self.stencils[id as usize];
         }
@@ -1174,7 +1344,7 @@ impl Table {
         } else {
             self.build(shape, a, b, variant)
         };
-        self.index[key] = self.stencils.len() as u32;
+        self.index.insert(key, self.stencils.len() as u32);
         self.stencils.push(stencil);
         stencil
     }
@@ -1366,4 +1536,31 @@ impl Table {
             holes_len: (self.holes.len() as u32 - holes_start) as u16,
         }
     }
+}
+
+pub struct Baked {
+    pub bytes: Box<[u8]>,
+    pub holes: Box<[Hole]>,
+}
+
+static SHARED_RBP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
+static SHARED_RSP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
+
+#[inline]
+pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) -> &'static Baked {
+    let k = key(shape, a, b, variant);
+    let slot = if leaf { &SHARED_RSP[k] } else { &SHARED_RBP[k] };
+    if let Some(baked) = slot.get() {
+        return baked;
+    }
+    slot.get_or_init(|| {
+        let mut table = if leaf { Table::leaf() } else { Table::new() };
+        let stencil = table.get(shape, a, b, variant);
+        let start = stencil.start as usize;
+        let hs = stencil.holes_start as usize;
+        Baked {
+            bytes: table.bytes[start..start + stencil.len as usize].to_vec().into_boxed_slice(),
+            holes: table.holes[hs..hs + stencil.holes_len as usize].to_vec().into_boxed_slice(),
+        }
+    })
 }
