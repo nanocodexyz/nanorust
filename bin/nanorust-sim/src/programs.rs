@@ -21,6 +21,7 @@ pub struct Settings {
     pub reduce: bool,
     pub reduce_budget: usize,
     pub forge_strict: bool,
+    pub crates_optimize: Option<bool>,
 }
 
 fn violation(kind: &str, seed: u64, detail: String) -> Violation {
@@ -334,7 +335,7 @@ pub fn check_crates(seed: u64, settings: &Settings, stats: &mut Stats) -> Result
     }
     let program = generate(seed);
     let (library, binary) = program.split_sources();
-    let optimize = seed % 2 == 1;
+    let optimize = settings.crates_optimize.unwrap_or(seed % 2 == 1);
     let dir = settings.work.join(format!("crates-{seed}"));
     let result = check_split_program(seed, settings, &dir, &program, &library, &binary, optimize, stats);
     if result.is_ok() && !settings.keep {

@@ -163,6 +163,7 @@ struct Options {
     scoreboard: Option<PathBuf>,
     no_forge: bool,
     forge_strict: bool,
+    crates_optimize: Option<bool>,
     passthrough: Vec<String>,
 }
 
@@ -210,6 +211,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         scoreboard: None,
         no_forge: false,
         forge_strict: false,
+        crates_optimize: None,
         passthrough: Vec::new(),
     };
     let mut index = 0;
@@ -250,6 +252,14 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--corpus-root" => options.corpus_root = PathBuf::from(&value),
             "--repos" => options.repos = value.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect(),
             "--nanorust" => options.nanorust = PathBuf::from(&value),
+            "--crates-opt" => {
+                options.crates_optimize = match value.as_str() {
+                    "O0" => Some(false),
+                    "O3" => Some(true),
+                    "seed" => None,
+                    other => return Err(format!("--crates-opt takes O0, O3 or seed, not {other}")),
+                }
+            }
             "--scoreboard" => {
                 options.scoreboard = Some(PathBuf::from(&value));
                 forwarded = false;
@@ -312,6 +322,7 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
         reduce: options.reduce,
         reduce_budget: options.reduce_budget,
         forge_strict: options.forge_strict,
+        crates_optimize: options.crates_optimize,
     })
 }
 
