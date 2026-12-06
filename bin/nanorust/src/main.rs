@@ -46,6 +46,8 @@ environment:
                          neither seed rustc's incremental state from the store nor snapshot it
   NANORUST_STORE_MAX_SIZE
                          size the background store gc keeps the store under (default 20G)
+  NANORUST_LINKER=default
+                         link with rustc's default linker instead of mold when ld.mold is on PATH
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {

@@ -115,10 +115,36 @@ fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     if threads > 1 && !user_threads {
         flags.push(format!("-Zthreads={threads}"));
     }
+    if mold_linker(invocation) {
+        flags.push("-Clinker-features=-lld".to_string());
+        flags.push("-Clink-arg=-fuse-ld=mold".to_string());
+    }
     if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
         flags.extend(extra.split_whitespace().map(str::to_string));
     }
     flags
+}
+
+pub const MOLD_TARGET: &str = "x86_64-unknown-linux-gnu";
+
+fn mold_linker(invocation: &Invocation) -> bool {
+    if std::env::var("NANORUST_LINKER").is_ok_and(|value| value == "default") {
+        return false;
+    }
+    let host = cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"));
+    let target = invocation.target.as_deref().is_none_or(|target| target == MOLD_TARGET);
+    let chosen = invocation.linker.is_some()
+        || invocation.link_args.iter().any(|arg| arg.contains("fuse-ld"))
+        || invocation
+            .args
+            .iter()
+            .any(|arg| arg.contains("linker-features") || arg.contains("linker-flavor"));
+    host && target && !chosen && on_path("ld.mold")
+}
+
+fn on_path(program: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
 }
 
 fn attempt_limit() -> std::time::Duration {
