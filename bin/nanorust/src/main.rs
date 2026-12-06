@@ -64,6 +64,12 @@ fn main() {
 }
 
 fn run(args: &[String]) -> i32 {
+    let invoked_as_rustdoc = std::env::args_os()
+        .next()
+        .is_some_and(|argv0| std::path::Path::new(&argv0).file_name().is_some_and(|name| name == "rustdoc"));
+    if invoked_as_rustdoc && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC") {
+        return wrapper::run_rustdoc(&rustdoc, args);
+    }
     if let Some(first) = args.first()
         && std::env::var_os("NANORUST_WRAPPER").is_some()
         && wrapper::rustdoc_like(first)

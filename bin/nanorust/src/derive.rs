@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
-pub const DRIVER_VARIABLES: [&str; 20] = [
+pub const DRIVER_VARIABLES: [&str; 21] = [
     "NANORUST_WRAPPER",
     "NANORUST_WS",
     "NANORUST_HOME",
@@ -29,6 +29,7 @@ pub const DRIVER_VARIABLES: [&str; 20] = [
     "NANORUST_REMOTE_PUSH",
     "NANORUST_REMOTE_TOKEN",
     "NANORUST_HOST_UNITS",
+    "NANORUST_RUSTDOC",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -350,6 +351,10 @@ pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in facts.variables() {
         if script_keyed_variable(&name) {
+            let value = match name.as_str() {
+                "RUSTDOC" => facts.variable("NANORUST_RUSTDOC").unwrap_or(value),
+                _ => value,
+            };
             env.insert(name, roots.normalize(&value));
         }
     }

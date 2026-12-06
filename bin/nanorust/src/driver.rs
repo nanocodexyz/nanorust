@@ -218,6 +218,19 @@ fn backend_delegates(config: &Config, backend: &Path) -> bool {
     found
 }
 
+fn rustdoc_link(exe: &Path) -> Option<PathBuf> {
+    let directory = exe.parent()?;
+    let link = directory.join("rustdoc");
+    let target = fs::read_link(exe).unwrap_or_else(|_| exe.to_path_buf());
+    if fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
+        return Some(link);
+    }
+    let temporary = directory.join(crate::store::temporary_name("rustdoc"));
+    std::os::unix::fs::symlink(&target, &temporary).ok()?;
+    fs::rename(&temporary, &link).ok()?;
+    Some(link)
+}
+
 pub struct Prepared {
     pub command: Command,
     pub log: PathBuf,
@@ -311,12 +324,17 @@ pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llv
         .env("RUSTUP_TOOLCHAIN", &environment.toolchain)
         .env("RUSTC", &rustc)
         .env("RUSTC_WRAPPER", &exe)
-        .env("RUSTDOC_WRAPPER", &exe)
         .env("NANORUST_WRAPPER", "1")
         .env("NANORUST_BUILD_LOG", &log)
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
     if let Some(ws) = &ws {
         command.env("NANORUST_WS", ws);
+    }
+    let rustdoc = environment.sysroot.join("bin").join("rustdoc");
+    if std::env::var_os("RUSTDOC").is_none()
+        && let Some(link) = rustdoc_link(&exe)
+    {
+        command.env("RUSTDOC", link).env("NANORUST_RUSTDOC", &rustdoc);
     }
     let host_opt = std::env::var("NANORUST_HOST_OPT").map_or(true, |value| value != "0");
     if let Some(ws) = &ws

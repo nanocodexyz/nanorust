@@ -68,8 +68,14 @@ produced the script (its pre-key and its manifest without pins, the same whereve
 toolchain and the variables cargo gives build scripts, plus a manifest of what cargo itself watches: the
 `rerun-if-changed` paths (files, trees, or missing), the whole package when the script declares none, and the
 `rerun-if-env-changed` variables. OUT_DIR is stored file by file; UTF-8 files, stdout and stderr are relocated
-between checkouts, binary files that hold a root pin the run. A miss runs the real script at its own path,
-so `current_exe()` is what cargo gives it.
+between checkouts, binary files that hold a root pin the run. The real script is kept as
+`.nanorust-real/<name>` beside the launcher, and a miss runs it from there with `argv[0]` set to the
+launcher's path, so its file name and arguments are what cargo gives it. The launcher is never swapped
+with the real script, so a run cargo starts at the same moment always reads the launcher.
+
+rustdoc gets the same LTO handling as rustc: the driver points `RUSTDOC` at a `rustdoc` link to itself,
+which drops `-C lto` before running the toolchain's rustdoc, since doctests link against crates whose
+objects carry no LLVM bitcode.
 
 Every stored output also has an identity: the hash of its compilation's pre-key and manifest computed with
 each input's identity in place of its digest, without pins. Compilations of the same sources against
