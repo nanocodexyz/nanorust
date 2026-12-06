@@ -397,11 +397,14 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
                 let name = symbol.name.as_bytes();
                 if own.len() > name.len() && own.ends_with(name) && own[own.len() - name.len() - 1] == b'.' {
                     section_names[section.index()] + (own.len() - name.len()) as u32
-                } else {
+                } else if symbol.binding == Binding::Local {
                     strings.add(name)
+                } else {
+                    strings.append(b"", name)
                 }
             }
-            _ => strings.add(symbol.name.as_bytes()),
+            _ if symbol.binding == Binding::Local => strings.add(symbol.name.as_bytes()),
+            _ => strings.append(b"", symbol.name.as_bytes()),
         };
         symtab.u32(name);
         symtab.u8((bind << 4) | kind);

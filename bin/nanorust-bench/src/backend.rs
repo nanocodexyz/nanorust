@@ -333,7 +333,7 @@ fn object_target(target: Target) -> nanorust_backend::Target {
     }
 }
 
-fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt) -> (u128, u64, u64, u64) {
+fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt, merged: bool) -> (u128, u64, u64, u64) {
     let object = object_target(target);
     let level = match (opt, target) {
         (Opt::Speed, _) => nanorust_backend::OptLevel::Speed,
@@ -362,7 +362,8 @@ fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt) -> (u
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         let start = Instant::now();
         for (module, code) in corpus.modules.iter().zip(&compiled) {
-            if let Ok(written) = nanorust_backend::write_object(module, object, code) {
+            let none = std::collections::BTreeMap::new();
+            if let Ok(written) = nanorust_backend::write_object_sections(module, object, code, &none, merged) {
                 bytes += written.len() as u64;
             }
         }
@@ -450,15 +451,18 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     per_ir(fewest.regalloc_instructions),
                     per_ir(fewest.emit_instructions),
                 );
-                let (object_ns, written_functions, object_bytes, object_allocations) = measure_objects(&corpus, rounds, target, opt);
-                println!(
-                    "bound component={}-object ir={name} opt={} functions={written_functions} object_bytes={object_bytes} object_ms={:.1} ns_per_function={:.0} allocations_per_function={:.2}",
-                    target.name(),
-                    opt.name(),
-                    object_ns as f64 / 1e6,
-                    object_ns as f64 / written_functions.max(1) as f64,
-                    object_allocations as f64 / written_functions.max(1) as f64,
-                );
+                for (merged, suffix) in [(false, "object"), (true, "object-merged")] {
+                    let (object_ns, written_functions, object_bytes, object_allocations) =
+                        measure_objects(&corpus, rounds, target, opt, merged);
+                    println!(
+                        "bound component={}-{suffix} ir={name} opt={} functions={written_functions} object_bytes={object_bytes} object_ms={:.1} ns_per_function={:.0} allocations_per_function={:.2}",
+                        target.name(),
+                        opt.name(),
+                        object_ns as f64 / 1e6,
+                        object_ns as f64 / written_functions.max(1) as f64,
+                        object_allocations as f64 / written_functions.max(1) as f64,
+                    );
+                }
             }
         }
     }

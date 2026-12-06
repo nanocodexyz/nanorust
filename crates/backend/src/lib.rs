@@ -529,6 +529,13 @@ pub fn write_object_extra(
             SectionKind::Text,
             code.align,
         );
+        if merged && object.section(section).bytes.capacity() == 0 {
+            let text_bytes: usize = compiled.iter().flatten().map(|code| code.code.len() + code.align as usize).sum();
+            let relocations: usize = compiled.iter().flatten().map(|code| code.relocs.len()).sum();
+            let reserved = object.section_mut(section);
+            reserved.bytes.reserve(text_bytes);
+            reserved.relocations.reserve(relocations);
+        }
         let offset = object.append(section, &code.code, code.align);
         let symbol = object.define(
             &function.name,
