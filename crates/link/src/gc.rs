@@ -18,12 +18,15 @@ pub fn classify(linker: &mut Linker) {
                 continue;
             }
             let section = object.sections[index];
-            object.state[index] = if section.flags & elf::SHF_ALLOC == 0
+            object.state[index] = if section.flags & elf::SHF_ALLOC == 0 && object.name_is(index as u32, b".rustc") {
+                initial
+            } else if section.flags & elf::SHF_ALLOC == 0
                 || section.flags & SHF_EXCLUDE != 0
                 || matches!(
                     section.kind,
                     elf::SHT_GROUP | elf::SHT_SYMTAB | elf::SHT_STRTAB | elf::SHT_RELA | elf::SHT_REL
-                ) {
+                )
+            {
                 STATE_IGNORED
             } else if object.name_is(index as u32, b".eh_frame") {
                 STATE_EH_FRAME

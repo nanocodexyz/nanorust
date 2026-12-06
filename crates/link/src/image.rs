@@ -162,6 +162,7 @@ pub struct Image<'l, 'a> {
     dynstr_map: FastMap<Vec<u8>, u32>,
     needed: Vec<u32>,
     runpath: Option<u32>,
+    soname: Option<u32>,
     versym: Vec<u16>,
     verneed: Vec<VerneedFile>,
     dynamic_tags: Vec<u64>,
@@ -235,7 +236,12 @@ fn relro(name: &[u8], kind: u32, flags: u64) -> bool {
         )
 }
 
+const NON_ALLOC_CLASS: u8 = 4;
+
 fn class_rank(name: &[u8], kind: u32, flags: u64) -> (u8, u8) {
+    if flags & elf::SHF_ALLOC == 0 {
+        return (NON_ALLOC_CLASS, 0);
+    }
     if flags & elf::SHF_EXECINSTR != 0 {
         let rank = match name {
             b".init" => 0,
@@ -347,6 +353,7 @@ impl<'l, 'a> Image<'l, 'a> {
             dynstr_map: FastMap::default(),
             needed: Vec::new(),
             runpath: None,
+            soname: None,
             versym: Vec::new(),
             verneed: Vec::new(),
             dynamic_tags: Vec::new(),
@@ -463,9 +470,9 @@ impl<'l, 'a> Image<'l, 'a> {
             GotKey::Address(Target::Section { .. } | Target::Synthetic(_) | Target::Shared(_)) => (1, 1),
             GotKey::Address(_) => (1, 0),
             GotKey::TlsGd(Target::Shared(_)) => (2, 2),
-            GotKey::TlsGd(_) | GotKey::TlsLd => (2, 0),
+            GotKey::TlsGd(_) | GotKey::TlsLd => (2, self.linker.options.shared as u64),
             GotKey::TpOff(Target::Shared(_)) => (1, 1),
-            GotKey::TpOff(_) => (1, 0),
+            GotKey::TpOff(_) => (1, self.linker.options.shared as u64),
         };
         self.got_slots += slots;
         self.got_dynamic += dynamic;
@@ -549,7 +556,8 @@ impl<'l, 'a> Image<'l, 'a> {
             R_X86_64_32 | R_X86_64_32S | R_X86_64_PC64 | R_X86_64_TPOFF32 => {
                 let absolute = matches!(target, Target::Absolute(_) | Target::Zero);
                 let shared = matches!(target, Target::Shared(_));
-                if (rela.kind == R_X86_64_32 || rela.kind == R_X86_64_32S) && !absolute || shared {
+                let local_exec_in_library = rela.kind == R_X86_64_TPOFF32 && self.linker.options.shared;
+                if (rela.kind == R_X86_64_32 || rela.kind == R_X86_64_32S) && !absolute || shared || local_exec_in_library {
                     return Err(LinkError::Unsupported(format!(
                         "relocation {} against {} in a position-independent executable",
                         rela.kind,
@@ -659,6 +667,12 @@ impl<'l, 'a> Image<'l, 'a> {
         self.eh_bytes = if self.frames.is_empty() { 0 } else { eh_bytes + 4 };
         self.eh_fdes = eh_fdes;
         if !undefined.is_empty() {
+            if self.linker.options.shared {
+                return Err(LinkError::Unsupported(format!(
+                    "undefined symbols in a shared object: {}",
+                    undefined.join(", ")
+                )));
+            }
             return Err(LinkError::Undefined(undefined));
         }
         Ok(())
@@ -695,6 +709,9 @@ impl<'l, 'a> Image<'l, 'a> {
         if !linker.options.runpath.is_empty() {
             let joined = linker.options.runpath.join(":");
             self.runpath = Some(self.string(joined.as_bytes()));
+        }
+        if let Some(soname) = &linker.options.soname {
+            self.soname = Some(self.string(soname.as_bytes()));
         }
         let mut exports: Vec<(u32, u32)> = Vec::new();
         for (id, symbol) in linker.symbols.iter().enumerate() {
@@ -899,14 +916,16 @@ impl<'l, 'a> Image<'l, 'a> {
         let interpreter = options.dynamic_linker.clone().unwrap_or_else(|| DEFAULT_INTERPRETER.to_string());
         let alloc = elf::SHF_ALLOC;
         let write = elf::SHF_WRITE;
-        self.add_synthetic(
-            b".interp",
-            elf::SHT_PROGBITS,
-            alloc,
-            1,
-            interpreter.len() as u64 + 1,
-            Synthetic::Interp,
-        );
+        if !options.shared {
+            self.add_synthetic(
+                b".interp",
+                elf::SHT_PROGBITS,
+                alloc,
+                1,
+                interpreter.len() as u64 + 1,
+                Synthetic::Interp,
+            );
+        }
         if options.build_id {
             self.add_synthetic(
                 b".note.gnu.build-id",
@@ -1096,13 +1115,18 @@ impl<'l, 'a> Image<'l, 'a> {
         if self.runpath.is_some() {
             tags.push(elf::DT_RUNPATH);
         }
+        if self.soname.is_some() {
+            tags.push(elf::DT_SONAME);
+        }
+        if !linker.options.shared {
+            tags.push(elf::DT_DEBUG);
+        }
         tags.extend_from_slice(&[
             elf::DT_GNU_HASH,
             elf::DT_STRTAB,
             elf::DT_SYMTAB,
             elf::DT_STRSZ,
             elf::DT_SYMENT,
-            elf::DT_DEBUG,
             elf::DT_RELA,
             elf::DT_RELASZ,
             elf::DT_RELAENT,
@@ -1178,7 +1202,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let tls = self.outputs.iter().any(|out| out.flags & elf::SHF_TLS != 0);
         let relro = options.relro && classes.contains(&2);
         let eh_frame_hdr = self.outputs.iter().any(|out| out.synthetic == Synthetic::EhFrameHdr);
-        self.phdr_count = 4 + classes.len() as u64 + notes + tls as u64 + relro as u64 + eh_frame_hdr as u64;
+        let loads = classes.iter().filter(|&&class| class != NON_ALLOC_CLASS).count() as u64;
+        let interp = !options.shared as u64;
+        self.phdr_count = 3 + interp + loads + notes + tls as u64 + relro as u64 + eh_frame_hdr as u64;
         let mut cursor = (elf::EHDR_BYTES + elf::PHDR_BYTES * self.phdr_count as usize) as u64;
         let mut loads: Vec<Segment> = Vec::new();
         let mut file_end = cursor;
@@ -1193,6 +1219,9 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         for index in 0..self.outputs.len() {
             let class = self.outputs[index].class;
+            if class == NON_ALLOC_CLASS {
+                continue;
+            }
             if class != previous_class {
                 if class != 0 {
                     cursor = align_up(cursor, PAGE_BYTES);
@@ -1235,6 +1264,11 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         self.image_end = cursor;
         self.data_end = file_end;
+        for out in self.outputs.iter_mut().filter(|out| out.class == NON_ALLOC_CLASS) {
+            file_end = align_up(file_end, out.align);
+            out.address = file_end;
+            file_end += out.size;
+        }
         self.text_end = loads
             .iter()
             .find(|segment| segment.flags & elf::PF_X != 0)
@@ -1437,15 +1471,17 @@ impl<'l, 'a> Image<'l, 'a> {
             align: 8,
         }];
         let (interp, interp_bytes) = self.synthetic_address(Synthetic::Interp);
-        segments.push(Segment {
-            kind: elf::PT_INTERP,
-            flags: elf::PF_R,
-            offset: interp,
-            address: interp,
-            file_bytes: interp_bytes,
-            memory_bytes: interp_bytes,
-            align: 1,
-        });
+        if !options.shared {
+            segments.push(Segment {
+                kind: elf::PT_INTERP,
+                flags: elf::PF_R,
+                offset: interp,
+                address: interp,
+                file_bytes: interp_bytes,
+                memory_bytes: interp_bytes,
+                align: 1,
+            });
+        }
         segments.extend(loads);
         let (dynamic, dynamic_bytes) = self.synthetic_address(Synthetic::Dynamic);
         segments.push(Segment {
@@ -2156,8 +2192,23 @@ impl<'l, 'a> Image<'l, 'a> {
                     });
                 }
                 GotKey::TlsGd(target) => {
-                    put_u64(out, index, TLS_MODULE_EXECUTABLE);
+                    if self.linker.options.shared {
+                        dynamics.symbolic.push(Dyn {
+                            offset: at,
+                            info: R_X86_64_DTPMOD64 as u64,
+                            addend: 0,
+                        });
+                    } else {
+                        put_u64(out, index, TLS_MODULE_EXECUTABLE);
+                    }
                     put_u64(out, index + 8, self.value(target)?.wrapping_sub(self.tls_start));
+                }
+                GotKey::TlsLd if self.linker.options.shared => {
+                    dynamics.symbolic.push(Dyn {
+                        offset: at,
+                        info: R_X86_64_DTPMOD64 as u64,
+                        addend: 0,
+                    });
                 }
                 GotKey::TlsLd => put_u64(out, index, TLS_MODULE_EXECUTABLE),
                 GotKey::TpOff(Target::Shared(id)) => {
@@ -2165,6 +2216,14 @@ impl<'l, 'a> Image<'l, 'a> {
                         offset: at,
                         info: (self.dynsym_of(id) << 32) | R_X86_64_TPOFF64 as u64,
                         addend: 0,
+                    });
+                }
+                GotKey::TpOff(target) if self.linker.options.shared => {
+                    let offset = self.value(target)?.wrapping_sub(self.tls_start);
+                    dynamics.symbolic.push(Dyn {
+                        offset: at,
+                        info: R_X86_64_TPOFF64 as u64,
+                        addend: offset as i64,
                     });
                 }
                 GotKey::TpOff(target) => put_u64(out, index, self.value(target)?.wrapping_sub(tp_base)),
@@ -2310,7 +2369,8 @@ impl<'l, 'a> Image<'l, 'a> {
             elf::DT_VERNEED => self.synthetic_address(Synthetic::Verneed).0,
             elf::DT_VERNEEDNUM => self.verneed.len() as u64,
             elf::DT_FLAGS => elf::DF_BIND_NOW,
-            elf::DT_FLAGS_1 => elf::DF_1_PIE | if options.bind_now { elf::DF_1_NOW } else { 0 },
+            elf::DT_FLAGS_1 => (if options.shared { 0 } else { elf::DF_1_PIE }) | (if options.bind_now { elf::DF_1_NOW } else { 0 }),
+            elf::DT_SONAME => self.soname.unwrap_or(0) as u64,
             _ => 0,
         }
     }
@@ -2318,8 +2378,10 @@ impl<'l, 'a> Image<'l, 'a> {
     fn write_tables(&self, out: &mut [u8], dynamics: &Dynamics, fdes: &[(u64, u64)]) {
         let options = self.linker.options;
         let interpreter = options.dynamic_linker.clone().unwrap_or_else(|| DEFAULT_INTERPRETER.to_string());
-        let (interp, _) = self.synthetic_address(Synthetic::Interp);
-        out[interp as usize..interp as usize + interpreter.len()].copy_from_slice(interpreter.as_bytes());
+        let (interp, interp_bytes) = self.synthetic_address(Synthetic::Interp);
+        if interp_bytes != 0 {
+            out[interp as usize..interp as usize + interpreter.len()].copy_from_slice(interpreter.as_bytes());
+        }
         self.write_dynsym(out);
         let dynstr = self.synthetic_address(Synthetic::Dynstr).0 as usize;
         out[dynstr..dynstr + self.dynstr.len()].copy_from_slice(&self.dynstr);
@@ -2374,8 +2436,12 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn write_headers(&self, out: &mut [u8]) {
         let linker = self.linker;
-        let entry = linker
-            .lookup(linker.options.entry.as_bytes())
+        let entry = if linker.options.shared {
+            None
+        } else {
+            linker.lookup(linker.options.entry.as_bytes())
+        };
+        let entry = entry
             .map(|id| self.value(self.global_target(id)).unwrap_or(0))
             .filter(|&value| value != 0)
             .or_else(|| self.output_named(b".text").map(|out| out.address))
@@ -2428,8 +2494,17 @@ impl<'l, 'a> Image<'l, 'a> {
             put_u32(out, at, name);
             put_u32(out, at + 4, output.kind);
             put_u64(out, at + 8, output.flags);
-            put_u64(out, at + 16, output.address);
-            put_u64(out, at + 24, output.address.min(self.data_end));
+            let non_alloc = output.class == NON_ALLOC_CLASS;
+            put_u64(out, at + 16, if non_alloc { 0 } else { output.address });
+            put_u64(
+                out,
+                at + 24,
+                if non_alloc {
+                    output.address
+                } else {
+                    output.address.min(self.data_end)
+                },
+            );
             put_u64(out, at + 32, output.size);
             put_u32(out, at + 40, link);
             put_u32(out, at + 44, info);

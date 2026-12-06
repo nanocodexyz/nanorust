@@ -11,6 +11,7 @@ mod patch;
 mod resolve;
 mod script;
 mod state;
+mod version;
 
 pub use patch::state_path;
 pub use state::IDENTITY_BYTES;
@@ -145,6 +146,39 @@ pub enum Outcome {
     },
 }
 
+fn mark_exports(linker: &mut resolve::Linker, files: &dyn Files) -> Result<(), LinkError> {
+    let script = match &linker.options.version_script {
+        Some(path) => {
+            let text = files.read(path).ok_or_else(|| LinkError::Missing(path.clone()))?;
+            Some(version::parse(text).map_err(|what| match what.starts_with("unsupported") {
+                true => LinkError::Unsupported(what),
+                false => LinkError::Malformed { file: path.clone(), what },
+            })?)
+        }
+        None => None,
+    };
+    for index in 0..linker.symbols.len() {
+        let symbol = &linker.symbols[index];
+        let resolve::State::Defined { object, index: at } = symbol.state else {
+            continue;
+        };
+        let sym = linker.objects[object as usize].symbol(at);
+        let visible = sym.visibility() == elf::STV_DEFAULT || sym.visibility() == elf::STV_PROTECTED;
+        let wanted = visible
+            && symbol.version.is_empty()
+            && script
+                .as_ref()
+                .is_none_or(|script| script.globals.iter().any(|pattern| version::matches(pattern, symbol.name)));
+        let symbol = &mut linker.symbols[index];
+        if wanted {
+            symbol.flags |= resolve::EXPORT;
+        } else {
+            symbol.flags &= !resolve::EXPORT;
+        }
+    }
+    Ok(())
+}
+
 pub fn link(
     arguments: &[String],
     files: &dyn Files,
@@ -156,7 +190,7 @@ pub fn link(
     if options.print_version {
         return Ok(Outcome::Version);
     }
-    if !options.pie {
+    if !options.pie && !options.shared {
         return Err(LinkError::Unsupported("non-PIE executable".to_string()));
     }
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
@@ -179,6 +213,9 @@ pub fn link(
         )));
     }
     linker.define_synthetic();
+    if options.shared {
+        mark_exports(&mut linker, files)?;
+    }
     gc::classify(&mut linker);
     mark("classify");
     let parsed = par::map(linker.objects.len(), |index| {
