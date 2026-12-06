@@ -50,6 +50,7 @@ pub enum K {
     Dyn,
     Foreign,
     Error,
+    Region,
 }
 
 impl K {
@@ -198,6 +199,8 @@ impl Default for Tys {
         assert_eq!(unit, Tys::UNIT);
         let error = tys.intern(K::Error, 0, 0, &[]);
         assert_eq!(error, Tys::ERROR);
+        let region = tys.intern(K::Region, 0, 0, &[]);
+        assert_eq!(region, Tys::REGION);
         tys
     }
 }
@@ -215,6 +218,7 @@ impl Tys {
     pub const NEVER: Ty = Ty(K::Never as u32);
     pub const UNIT: Ty = Ty(K::Never as u32 + 1);
     pub const ERROR: Ty = Ty(K::Never as u32 + 2);
+    pub const REGION: Ty = Ty(K::Never as u32 + 3);
 
     pub fn prim(kind: K) -> Ty {
         assert!(kind <= K::Never);

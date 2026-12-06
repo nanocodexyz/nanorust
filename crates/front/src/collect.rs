@@ -31,6 +31,7 @@ pub struct Items {
     pub bodies: Vec<u32>,
     pub pending: Vec<(u32, u32)>,
     pub impl_counts: HashMap<u32, u32>,
+    pub signature_errors: Vec<(u32, Error)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,7 +72,16 @@ pub fn module_of(world: &World, mut def: u32) -> u32 {
     def
 }
 
-pub fn lookup_in(world: &World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+pub fn lookup_in(world: &mut World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+    let found = lookup_local(world, items, module, name, types, depth);
+    if found.is_some() || depth > 0 {
+        return found;
+    }
+    let text = world.syms.str(name).to_string();
+    world.prelude_def(&text, types)
+}
+
+fn lookup_local(world: &mut World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
     if depth > 16 {
         return None;
     }
@@ -90,12 +100,13 @@ pub fn lookup_in(world: &World, items: &Items, module: u32, name: u32, types: bo
             let src = items.files[*file as usize].src();
             if let Some(PathRes::Def(target)) = resolve_module_path(world, items, module, &src, &segments(&src, *path), depth + 1) {
                 let found = if matches!(world.kind(target), DefKind::Enum) {
+                    world.load_adt(target);
                     world.def_variants[target as usize]
                         .iter()
                         .copied()
                         .find(|variant| world.def_name[*variant as usize] == name)
                 } else {
-                    lookup_in(world, items, target, name, types, depth + 1)
+                    lookup_local(world, items, target, name, types, depth + 1)
                 };
                 if found.is_some() {
                     return found;
@@ -106,15 +117,18 @@ pub fn lookup_in(world: &World, items: &Items, module: u32, name: u32, types: bo
     None
 }
 
-fn resolve_use_path(world: &World, items: &Items, module: u32, src: &Src, path: u32, types: bool, depth: u32) -> Option<u32> {
+fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, path: u32, types: bool, depth: u32) -> Option<u32> {
     let segs = segments(src, path);
+    if let Some(found) = extern_path(world, src, &segs) {
+        return Some(found);
+    }
     let (last, prefix) = segs.split_last()?;
     let parent = if prefix.is_empty() {
         PathRes::Module(module)
     } else {
         resolve_module_path(world, items, module, src, prefix, depth)?
     };
-    let name = world.syms.get(seg_name(src, *last))?;
+    let name = world.syms.intern(seg_name(src, *last));
     let parent = match parent {
         PathRes::Module(def) | PathRes::Def(def) => def,
         _ => return None,
@@ -122,18 +136,33 @@ fn resolve_use_path(world: &World, items: &Items, module: u32, src: &Src, path: 
     member(world, items, parent, name, types, depth)
 }
 
-pub fn member(world: &World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
+    let first = seg_name(src, *segs.first()?);
+    if !matches!(first, "std" | "core" | "alloc") || world.ext.recs.is_empty() {
+        return None;
+    }
+    let path: Vec<&str> = segs.iter().map(|seg| seg_name(src, *seg)).collect();
+    world.path_def(&path.join("::"))
+}
+
+pub fn member(world: &mut World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
     match world.kind(parent) {
-        DefKind::Mod | DefKind::Crate => lookup_in(world, items, parent, name, types, depth),
-        DefKind::Enum => world.def_variants[parent as usize]
-            .iter()
-            .copied()
-            .find(|variant| world.def_name[*variant as usize] == name),
+        DefKind::Mod | DefKind::Crate => lookup_local(world, items, parent, name, types, depth),
+        DefKind::Enum => {
+            world.load_adt(parent);
+            world.def_variants[parent as usize]
+                .iter()
+                .copied()
+                .find(|variant| world.def_name[*variant as usize] == name)
+        }
         _ => None,
     }
 }
 
-pub fn resolve_module_path(world: &World, items: &Items, module: u32, src: &Src, segs: &[u32], depth: u32) -> Option<PathRes> {
+pub fn resolve_module_path(world: &mut World, items: &Items, module: u32, src: &Src, segs: &[u32], depth: u32) -> Option<PathRes> {
+    if let Some(found) = extern_path(world, src, segs) {
+        return Some(PathRes::Def(found));
+    }
     let mut current: Option<u32> = None;
     for (index, seg) in segs.iter().enumerate() {
         let text = seg_name(src, *seg);
@@ -147,7 +176,7 @@ pub fn resolve_module_path(world: &World, items: &Items, module: u32, src: &Src,
                 module_of(world, parent)
             }
             _ => {
-                let name = world.syms.get(text)?;
+                let name = world.syms.intern(text);
                 match current {
                     None => {
                         let found = lookup_in(world, items, module, name, true, depth).or_else(|| {
@@ -451,7 +480,7 @@ pub struct TyCx<'a> {
 }
 
 impl TyCx<'_> {
-    pub fn resolve_path(&self, world: &World, path: u32) -> Option<(PathRes, Vec<u32>)> {
+    pub fn resolve_path(&self, world: &mut World, path: u32) -> Option<(PathRes, Vec<u32>)> {
         let src = self.items.files[self.file as usize].src();
         let segs = segments(&src, path);
         let first = seg_name(&src, segs[0]);
@@ -537,6 +566,36 @@ impl TyCx<'_> {
                     PathRes::Prim(kind) => Ok(Tys::prim(kind)),
                     PathRes::Param(index) => Ok(world.tys.param(index)),
                     PathRes::SelfTy if segs.len() == 1 && !self.self_ty.is_none() => Ok(self.self_ty),
+                    PathRes::Def(def)
+                        if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union)
+                            && world.ext.def_src.get(&def).is_some_and(|src| Some(src.0) != world.ext.local_rec) =>
+                    {
+                        let Some(kinds) = world.param_kinds(def) else {
+                            return unsupported("generics of an extern type", node);
+                        };
+                        let mut full = Vec::with_capacity(kinds.len());
+                        let mut given = args.into_iter();
+                        for (index, kind) in kinds.iter().enumerate() {
+                            match *kind {
+                                nanorust_export::schema::PARAM_LIFETIME => full.push(Tys::REGION),
+                                nanorust_export::schema::PARAM_TYPE => match given.next() {
+                                    Some(arg) => full.push(arg),
+                                    None => {
+                                        let Some(default) = world.param_default(def, index) else {
+                                            return unsupported("missing generic argument of an extern type", node);
+                                        };
+                                        let default = world.tys.subst(default, &full);
+                                        full.push(default);
+                                    }
+                                },
+                                _ => return unsupported("const generic argument", node),
+                            }
+                        }
+                        if given.next().is_some() {
+                            return unsupported("too many generic arguments", node);
+                        }
+                        Ok(world.tys.adt(def, &full))
+                    }
                     PathRes::Def(def) if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) => {
                         if args.len() as u32 != world.def_params[def as usize] {
                             return unsupported("type with defaulted or missing generic arguments", node);
@@ -586,7 +645,8 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
             if (pass == 0) != alias_pass {
                 continue;
             }
-            if lower_signature(world, items, *def, *file).is_err() {
+            if let Err(error) = lower_signature(world, items, *def, *file) {
+                items.signature_errors.push((*def, error));
                 world.def_ty[*def as usize] = if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
                     Tys::ERROR
                 } else {

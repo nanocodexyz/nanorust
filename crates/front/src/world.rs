@@ -223,6 +223,7 @@ pub struct World {
     pub exported: bool,
     pub def_hash: HashMap<u32, u128>,
     pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub ext: crate::deps::Ext,
 }
 
 impl World {
@@ -315,6 +316,7 @@ impl World {
                 format!("fn({}) -> {}", list(self, inputs), self.ty_name(*output))
             }
             K::Param => format!("P{}", tys.a(ty)),
+            K::Region => "'_".to_string(),
             K::Var => format!("?{}", tys.a(ty)),
             K::IntVar => format!("{{integer{}}}", tys.a(ty)),
             K::FloatVar => format!("{{float{}}}", tys.a(ty)),

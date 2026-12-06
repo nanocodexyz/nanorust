@@ -415,6 +415,12 @@ impl<'a> Cx<'a> {
                     return unsupported("type annotations needed", self.t.base + index as u32);
                 }
                 self.t.ty[index] = ty;
+                if self.world.needs_drop(ty) != Some(false) {
+                    return unsupported(
+                        "value whose type needs drop (drops are not lowered yet)",
+                        self.t.base + index as u32,
+                    );
+                }
             }
             let args = self.t.args[index];
             if !args.is_none() {
@@ -844,7 +850,7 @@ impl<'a> Cx<'a> {
         self.src.kind(expr) == N::ExprLit && matches!(self.src.tok(self.src.lo(expr)), T::Str | T::RawStr)
     }
 
-    fn pat_ident_is_path(&self, pat: u32) -> bool {
+    fn pat_ident_is_path(&mut self, pat: u32) -> bool {
         if !self.src.children(pat).is_empty() || self.src.hi(pat) != self.src.lo(pat) + 1 {
             return false;
         }
@@ -904,12 +910,38 @@ impl<'a> Cx<'a> {
         } else {
             def
         };
+        if self.is_ext(adt) && !self.world.load_adt(adt) {
+            return unsupported("extern type whose fields did not import", NONE);
+        }
         if self.world.def_ty[adt as usize] == Tys::ERROR {
             return unsupported("type whose fields did not lower", NONE);
         }
-        let count = self.world.def_params[adt as usize];
-        let args: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
+        let args = self.fresh_args(adt)?;
         Ok(self.world.tys.adt(adt, &args))
+    }
+
+    pub fn is_ext(&self, def: u32) -> bool {
+        match self.world.ext.def_src.get(&def) {
+            Some((rec, _)) => Some(*rec) != self.world.ext.local_rec,
+            None => false,
+        }
+    }
+
+    fn fresh_args(&mut self, def: u32) -> R<Vec<Ty>> {
+        if self.is_ext(def) {
+            let kinds = self.world.param_kinds(def).unwrap_or_default();
+            let mut out = Vec::with_capacity(kinds.len());
+            for kind in kinds {
+                match kind {
+                    nanorust_export::schema::PARAM_LIFETIME => out.push(Tys::REGION),
+                    nanorust_export::schema::PARAM_TYPE => out.push(self.fresh(K::Var)),
+                    _ => return unsupported("const generic parameter", NONE),
+                }
+            }
+            return Ok(out);
+        }
+        let count = self.world.def_params[def as usize];
+        Ok((0..count).map(|_| self.fresh(K::Var)).collect())
     }
 
     fn resolve_ctor_path(&mut self, path: u32, expected: Ty, node: u32) -> R<u32> {
@@ -959,9 +991,7 @@ impl<'a> Cx<'a> {
             {
                 return Ok(ValueRes::Local(local));
             }
-            let Some(sym) = self.world.syms.get(text) else {
-                return unsupported("unresolved name", path);
-            };
+            let sym = self.sym(text);
             if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0) {
                 return Ok(ValueRes::Def(def, segs[0]));
             }
@@ -978,9 +1008,7 @@ impl<'a> Cx<'a> {
             crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &self.src, prefix, 0)
         };
         let name_text = seg_name(&self.src, *last);
-        let Some(name) = self.world.syms.get(name_text) else {
-            return unsupported("unresolved path member", path);
-        };
+        let name = self.sym(name_text);
         let self_ty = match module_res {
             Some(PathRes::Def(parent)) | Some(PathRes::Module(parent)) => match self.world.kind(parent) {
                 DefKind::Mod | DefKind::Crate => {
@@ -999,21 +1027,12 @@ impl<'a> Cx<'a> {
                         }
                         return Ok(ValueRes::Def(def, *last));
                     }
-                    let count = self.world.def_params[parent as usize];
-                    if count != 0 {
-                        return unsupported("associated item of a generic type", path);
-                    }
-                    self.world.tys.adt(parent, &[])
+                    self.type_relative_self(parent, path)?
                 }
-                DefKind::Struct | DefKind::Union => {
-                    let count = self.world.def_params[parent as usize];
-                    if count != 0 {
-                        return unsupported("associated item of a generic type", path);
-                    }
-                    self.world.tys.adt(parent, &[])
-                }
+                DefKind::Struct | DefKind::Union => self.type_relative_self(parent, path)?,
                 _ => return unsupported("path through this item kind", path),
             },
+            Some(PathRes::Prim(kind)) if prefix.len() == 1 && seg_generic_args(&self.src, prefix[0]).is_none() => Tys::prim(kind),
             Some(PathRes::Prim(_)) | Some(PathRes::Param(_)) | Some(PathRes::SelfTy) | Some(PathRes::SelfValue) => {
                 return unsupported("associated item of a primitive or parameter", path);
             }
@@ -1023,8 +1042,10 @@ impl<'a> Cx<'a> {
                         return unsupported("Self outside an impl", path);
                     }
                     self.tycx.self_ty
-                } else if prefix.len() == 1 && K::from_prim_name(prefix_text).is_some() {
-                    return unsupported("associated item of a primitive", path);
+                } else if prefix.len() == 1
+                    && let Some(kind) = K::from_prim_name(prefix_text)
+                {
+                    Tys::prim(kind)
                 } else {
                     return unsupported("unresolved path", path);
                 }
@@ -1046,7 +1067,33 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        if !self.world.ext.recs.is_empty() {
+            let candidates = self.world.ext_methods(self_ty, name_text, false);
+            if candidates.len() == 1 {
+                if seg_generic_args(&self.src, *last).is_some() {
+                    return unsupported("turbofish on an extern associated fn", path);
+                }
+                return Ok(ValueRes::Assoc(candidates[0].0, candidates[0].1, self_ty));
+            }
+        }
         unsupported("associated item not found", path)
+    }
+
+    fn type_relative_self(&mut self, parent: u32, path: u32) -> R<Ty> {
+        if self.is_ext(parent) {
+            let segs = segments(&self.src, path);
+            let prefix_last = segs[segs.len() - 2];
+            if seg_generic_args(&self.src, prefix_last).is_some() {
+                return unsupported("generic arguments on an extern type path", path);
+            }
+            let args = self.fresh_args(parent)?;
+            return Ok(self.world.tys.adt(parent, &args));
+        }
+        let count = self.world.def_params[parent as usize];
+        if count != 0 {
+            return unsupported("associated item of a generic type", path);
+        }
+        Ok(self.world.tys.adt(parent, &[]))
     }
 
     fn explicit_args(&mut self, seg: u32, expected_count: u32) -> R<Vec<Ty>> {
@@ -1629,12 +1676,19 @@ impl<'a> Cx<'a> {
                 self.set_res(expr, Res::Def(def));
                 match self.world.kind(def) {
                     DefKind::Fn | DefKind::AssocFn => {
-                        let sig = self.world.def_ty[def as usize];
+                        let sig = self.world.ext_def_ty(def);
                         if sig.is_none() {
                             return unsupported("call of a fn whose signature did not lower", expr);
                         }
-                        let count = self.world.def_params[def as usize];
-                        let args = self.explicit_args(seg, count)?;
+                        let args = if self.is_ext(def) {
+                            if seg_generic_args(&self.src, seg).is_some() {
+                                return unsupported("turbofish on an extern fn", expr);
+                            }
+                            self.fresh_args(def)?
+                        } else {
+                            let count = self.world.def_params[def as usize];
+                            self.explicit_args(seg, count)?
+                        };
                         let args_tuple = self.world.tys.tuple(&args);
                         self.set_args(expr, args_tuple);
                         Ok(self.world.tys.fn_def(def, &args))
@@ -1689,6 +1743,21 @@ impl<'a> Cx<'a> {
                 }
             }
             ValueRes::TypeDef(_) => unsupported("type used as a value", expr),
+            ValueRes::Assoc(def, impl_self, self_ty) => {
+                let sig = self.world.ext_def_ty(def);
+                if sig.is_none() {
+                    return unsupported("extern fn whose signature did not import", expr);
+                }
+                let args = self.fresh_args(def)?;
+                let impl_self = self.world.tys.subst(impl_self, &args);
+                if !self.unify(impl_self, self_ty) {
+                    return unsupported("associated fn of a different instantiation", expr);
+                }
+                self.set_res(expr, Res::Def(def));
+                let args_tuple = self.world.tys.tuple(&args);
+                self.set_args(expr, args_tuple);
+                Ok(self.world.tys.fn_def(def, &args))
+            }
         }
     }
 
@@ -1736,21 +1805,25 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn method_candidates(&mut self, ty: Ty, name: u32) -> Option<u32> {
+    fn method_candidates(&mut self, ty: Ty, name: u32) -> Vec<(u32, Ty)> {
         let s = self.shallow(ty);
-        if self.world.tys.kind(s) != K::Adt {
-            return None;
-        }
-        let adt = self.world.tys.a(s);
-        for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
-            if let Some(item) = self.world.impl_items.get(&(imp, name))
-                && self.world.kind(*item) == DefKind::AssocFn
-                && self.world.def_has_self[*item as usize]
-            {
-                return Some(*item);
+        let mut out = Vec::new();
+        if self.world.tys.kind(s) == K::Adt {
+            let adt = self.world.tys.a(s);
+            for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
+                if let Some(item) = self.world.impl_items.get(&(imp, name))
+                    && self.world.kind(*item) == DefKind::AssocFn
+                    && self.world.def_has_self[*item as usize]
+                {
+                    out.push((*item, self.world.impl_self[&imp]));
+                }
             }
         }
-        None
+        if out.is_empty() && !self.world.ext.recs.is_empty() {
+            let text = self.world.syms.str(name).to_string();
+            out = self.world.ext_methods(s, &text, true);
+        }
+        out
     }
 
     fn check_method(&mut self, expr: u32) -> R<Ty> {
@@ -1771,9 +1844,7 @@ impl<'a> Cx<'a> {
             .filter(|child| self.src.kind(*child) != N::GenericArgs)
             .collect();
         let recv_ty = self.check_expr(receiver, Expect::None)?;
-        let Some(name) = self.world.syms.get(name_text) else {
-            return unsupported("method not found", expr);
-        };
+        let name = self.world.syms.intern(name_text);
         let mut current = recv_ty;
         let mut derefs = 0u8;
         loop {
@@ -1782,16 +1853,17 @@ impl<'a> Cx<'a> {
             if k.is_infer() {
                 return unsupported("method call on an uninferred type", expr);
             }
-            if let Some(method) = self.method_candidates(s, name) {
-                let impl_def = self.world.def_parent[method as usize];
-                let impl_self = self.world.impl_self[&impl_def];
-                let count = self.world.def_params[method as usize];
-                let generic: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
+            let candidates = self.method_candidates(s, name);
+            if candidates.len() > 1 {
+                return unsupported("several inherent methods of that name", expr);
+            }
+            if let Some((method, impl_self)) = candidates.first().copied() {
+                let generic = self.fresh_args(method)?;
                 let impl_self = self.world.tys.subst(impl_self, &generic);
                 if !self.unify(impl_self, s) {
                     return unsupported("method on a different instantiation", expr);
                 }
-                let sig = self.world.def_ty[method as usize];
+                let sig = self.world.ext_def_ty(method);
                 if sig.is_none() {
                     return unsupported("method whose signature did not lower", expr);
                 }
@@ -1800,9 +1872,13 @@ impl<'a> Cx<'a> {
                 let (output, inputs) = inputs.split_last().expect("output");
                 let self_param = self.shallow(inputs[0]);
                 let sk = self.world.tys.kind(self_param);
-                let autoref = if sk.is_ref() && self.world.tys.inner(self_param) == s {
+                let autoref = if sk.is_ref() {
+                    let inner = self.world.tys.inner(self_param);
+                    if !self.unify(inner, s) {
+                        return unsupported("method with a custom self type", expr);
+                    }
                     if sk == K::RefMut { 2 } else { 1 }
-                } else if self_param == s {
+                } else if self.unify(self_param, s) {
                     0
                 } else {
                     return unsupported("method with a custom self type", expr);
@@ -1851,6 +1927,9 @@ impl<'a> Cx<'a> {
                 }
                 K::Adt => {
                     let adt = self.world.tys.a(s);
+                    if self.is_ext(adt) && !self.world.load_adt(adt) {
+                        return unsupported("field of an extern type that did not import", expr);
+                    }
                     if self.world.def_ty[adt as usize] == Tys::ERROR {
                         return unsupported("field of a type whose fields did not lower", expr);
                     }
@@ -2079,4 +2158,5 @@ pub enum ValueRes {
     Def(u32, u32),
     TypeDef(u32),
     SelfCtor(Ty),
+    Assoc(u32, Ty, Ty),
 }

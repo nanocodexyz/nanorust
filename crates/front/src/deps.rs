@@ -1,0 +1,570 @@
+use crate::ty::{K, Ty, Tys};
+use crate::world::{DefKind, Field, NONE, World};
+use nanorust_export::Record;
+use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
+use nanorust_export::section::S;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct Ext {
+    pub recs: Vec<Record<'static>>,
+    pub by_hash: HashMap<u128, (u16, u32)>,
+    pub inherent: HashMap<u128, Vec<(u16, u32)>>,
+    pub trait_impls: HashMap<u128, Vec<(u16, u32)>>,
+    pub monos_by_def: HashMap<u128, Vec<(u16, u32)>>,
+    pub lang: HashMap<String, u128>,
+    pub paths: HashMap<String, u128>,
+    pub def_of_hash: HashMap<u128, u32>,
+    pub def_src: HashMap<u32, (u16, u32)>,
+    pub ty_memo: HashMap<(u16, u32), Ty>,
+    pub adt_loaded: HashMap<u32, bool>,
+    pub drop_memo: HashMap<Ty, bool>,
+    pub prelude: HashMap<(u32, bool), u32>,
+    pub local_rec: Option<u16>,
+}
+
+pub const PRELUDE_TYPES: &[(&str, &str)] = &[
+    ("Option", "core::option::Option"),
+    ("Result", "core::result::Result"),
+    ("Vec", "alloc::vec::Vec"),
+    ("String", "alloc::string::String"),
+    ("Box", "alloc::boxed::Box"),
+];
+
+pub const PRELUDE_VALUES: &[(&str, &str)] = &[
+    ("Some", "core::option::Option::Some"),
+    ("None", "core::option::Option::None"),
+    ("Ok", "core::result::Result::Ok"),
+    ("Err", "core::result::Result::Err"),
+];
+
+fn map_kind(kind: u8) -> Option<DefKind> {
+    use schema::DefKind as D;
+    let kinds = [
+        D::Other,
+        D::Mod,
+        D::Struct,
+        D::Union,
+        D::Enum,
+        D::Variant,
+        D::Trait,
+        D::TyAlias,
+        D::ForeignTy,
+        D::TraitAlias,
+        D::AssocTy,
+        D::TyParam,
+        D::Fn,
+        D::Const,
+        D::ConstParam,
+        D::Static,
+        D::Ctor,
+        D::AssocFn,
+        D::AssocConst,
+    ];
+    let kind = *kinds.get(kind as usize).unwrap_or(&D::Other);
+    Some(match kind {
+        D::Mod => DefKind::Mod,
+        D::Struct => DefKind::Struct,
+        D::Union => DefKind::Union,
+        D::Enum => DefKind::Enum,
+        D::Variant => DefKind::Variant,
+        D::Trait => DefKind::Trait,
+        D::TyAlias => DefKind::TyAlias,
+        D::AssocTy => DefKind::AssocTy,
+        D::Fn => DefKind::Fn,
+        D::Const => DefKind::Const,
+        D::Static => DefKind::Static,
+        D::AssocFn => DefKind::AssocFn,
+        D::AssocConst => DefKind::AssocConst,
+        _ => DefKind::Foreign,
+    })
+}
+
+pub fn int_kind(code: u32, signed: bool) -> Option<K> {
+    Some(match (code, signed) {
+        (schema::INT_ISIZE, true) => K::Isize,
+        (schema::INT_I8, true) => K::I8,
+        (schema::INT_I16, true) => K::I16,
+        (schema::INT_I32, true) => K::I32,
+        (schema::INT_I64, true) => K::I64,
+        (schema::INT_I128, true) => K::I128,
+        (schema::INT_ISIZE, false) => K::Usize,
+        (schema::INT_I8, false) => K::U8,
+        (schema::INT_I16, false) => K::U16,
+        (schema::INT_I32, false) => K::U32,
+        (schema::INT_I64, false) => K::U64,
+        (schema::INT_I128, false) => K::U128,
+        _ => return None,
+    })
+}
+
+fn int_code(kind: K) -> u128 {
+    match kind {
+        K::Isize | K::Usize => 0,
+        K::I8 | K::U8 => 1,
+        K::I16 | K::U16 => 2,
+        K::I32 | K::U32 => 3,
+        K::I64 | K::U64 => 4,
+        _ => 5,
+    }
+}
+
+impl World {
+    pub fn load_records(&mut self, records: Vec<&'static [u8]>, local: Option<usize>) -> Result<(), String> {
+        for (index, bytes) in records.into_iter().enumerate() {
+            let rec = Record::parse(bytes).map_err(|error| format!("{error:?}"))?;
+            let id = self.ext.recs.len() as u16;
+            if Some(index) == local {
+                self.ext.local_rec = Some(id);
+            }
+            for def in 0..rec.defs() as u32 {
+                if rec.def_flags(def) & schema::DEF_FOREIGN == 0 {
+                    self.ext.by_hash.insert(rec.def_hash(def), (id, def));
+                }
+            }
+            for row in 0..rec.rows(S::ImplDef) {
+                let def = rec.u32(S::ImplDef, row);
+                if rec.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                    continue;
+                }
+                let trait_def = rec.u32(S::ImplTrait, row);
+                if trait_def == NONE {
+                    self.ext
+                        .inherent
+                        .entry(rec.u128(S::ImplSimple, row))
+                        .or_default()
+                        .push((id, row as u32));
+                } else {
+                    self.ext
+                        .trait_impls
+                        .entry(rec.def_hash(trait_def))
+                        .or_default()
+                        .push((id, row as u32));
+                }
+            }
+            for row in 0..rec.rows(S::MonoDef) {
+                let def = rec.u32(S::MonoDef, row);
+                self.ext.monos_by_def.entry(rec.def_hash(def)).or_default().push((id, row as u32));
+            }
+            for row in 0..rec.rows(S::LangName) {
+                let name = rec.str(rec.u32(S::LangName, row)).to_string();
+                let def = rec.u32(S::LangDef, row);
+                self.ext.lang.entry(name).or_insert(rec.def_hash(def));
+            }
+            if Some(index) != local {
+                for def in 0..rec.defs() as u32 {
+                    if rec.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                        continue;
+                    }
+                    if !matches!(rec.def_kind(def), 1 | 2 | 3 | 4 | 5 | 6 | 7 | 12 | 13 | 15) {
+                        continue;
+                    }
+                    self.ext.paths.insert(rec.def_path_string(def), rec.def_hash(def));
+                }
+            }
+            self.ext.recs.push(rec);
+        }
+        Ok(())
+    }
+
+    pub fn path_def(&mut self, path: &str) -> Option<u32> {
+        let mut candidates = vec![path.to_string()];
+        if let Some(rest) = path.strip_prefix("std::") {
+            candidates.push(format!("core::{rest}"));
+            candidates.push(format!("alloc::{rest}"));
+        }
+        for candidate in candidates {
+            if let Some(hash) = self.ext.paths.get(&candidate).copied() {
+                return self.def_for_hash(hash);
+            }
+        }
+        None
+    }
+
+    pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
+        let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
+        let path = table.iter().find(|(short, _)| *short == name)?.1;
+        let def = self.path_def(path)?;
+        if !types {
+            let parent = self.def_parent[def as usize];
+            self.load_adt(parent);
+        }
+        Some(def)
+    }
+
+    pub fn def_for_hash(&mut self, hash: u128) -> Option<u32> {
+        if let Some(def) = self.ext.def_of_hash.get(&hash) {
+            return Some(*def);
+        }
+        let (rec_id, row) = *self.ext.by_hash.get(&hash)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let kind = map_kind(rec.def_kind(row))?;
+        let parent_row = rec.def_parent(row);
+        let parent = if parent_row == NONE {
+            NONE
+        } else {
+            self.def_for_hash(rec.def_hash(parent_row)).unwrap_or(NONE)
+        };
+        let name = self.syms.intern(rec.def_name(row));
+        let def = self.add_def(kind, name, parent, NONE);
+        self.ext.def_of_hash.insert(hash, def);
+        self.ext.def_src.insert(def, (rec_id, row));
+        self.def_hash.insert(def, hash);
+        self.def_params[def as usize] = generics_count(&rec, rec.def_generics(row));
+        Some(def)
+    }
+
+    pub fn param_kinds(&self, def: u32) -> Option<Vec<u8>> {
+        let (rec_id, row) = *self.ext.def_src.get(&def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let mut out = Vec::new();
+        generics_kinds(&rec, rec.def_generics(row), &mut out);
+        Some(out)
+    }
+
+    pub fn param_default(&mut self, def: u32, index: usize) -> Option<Ty> {
+        let (rec_id, row) = *self.ext.def_src.get(&def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(row);
+        if generics == NONE {
+            return None;
+        }
+        for at in rec.csr(S::GenParamStart, generics as usize) {
+            if rec.u32(S::ParamIndex, at) as usize == index {
+                let default = rec.u32(S::ParamDefault, at);
+                if default == NONE {
+                    return None;
+                }
+                let (tag, id) = untag(default);
+                if tag != TAG_TY {
+                    return None;
+                }
+                return self.rec_ty(rec_id, id);
+            }
+        }
+        None
+    }
+
+    pub fn load_adt(&mut self, def: u32) -> bool {
+        if def == NONE {
+            return false;
+        }
+        if let Some(done) = self.ext.adt_loaded.get(&def) {
+            return *done;
+        }
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return false;
+        };
+        self.ext.adt_loaded.insert(def, false);
+        let rec = self.ext.recs[rec_id as usize];
+        let adt_row = rec.def_extra(row);
+        if adt_row == NONE || adt_row as usize >= rec.rows(S::AdtDef) || rec.u32(S::AdtDef, adt_row as usize) != row {
+            return false;
+        }
+        let is_enum = rec.u8(S::AdtKind, adt_row as usize) == schema::ADT_ENUM;
+        let mut ok = true;
+        let mut variants = Vec::new();
+        for variant_row in rec.csr(S::AdtVariantStart, adt_row as usize) {
+            let mut fields = Vec::new();
+            for field_row in rec.csr(S::VarFieldStart, variant_row) {
+                let name = self.syms.intern(rec.str(rec.u32(S::FieldName, field_row)));
+                match self.rec_ty(rec_id, rec.u32(S::FieldTy, field_row)) {
+                    Some(ty) => fields.push(Field { name, ty, def: NONE }),
+                    None => ok = false,
+                }
+            }
+            let discr = rec.u128(S::VarDiscr, variant_row);
+            let ctor_fn = rec.u8(S::VarCtor, variant_row) == schema::CTOR_FN;
+            if is_enum {
+                let variant_hash = rec.def_hash(rec.u32(S::VarDef, variant_row));
+                let Some(variant) = self.def_for_hash(variant_hash) else {
+                    ok = false;
+                    continue;
+                };
+                self.def_fields[variant as usize] = fields;
+                self.def_discr[variant as usize] = discr;
+                self.def_ctor_fn[variant as usize] = ctor_fn;
+                variants.push(variant);
+            } else {
+                self.def_fields[def as usize] = fields;
+                self.def_ctor_fn[def as usize] = ctor_fn;
+            }
+        }
+        if is_enum {
+            self.def_variants[def as usize] = variants;
+        }
+        if !ok {
+            self.def_ty[def as usize] = Tys::ERROR;
+        }
+        self.ext.adt_loaded.insert(def, ok);
+        ok
+    }
+
+    fn rec_args(&mut self, rec_id: u16, list: u32) -> Option<Vec<Ty>> {
+        let rec = self.ext.recs[rec_id as usize];
+        let items: Vec<u32> = rec.list(list).collect();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let (tag, id) = untag(item);
+            match tag {
+                TAG_TY => out.push(self.rec_ty(rec_id, id)?),
+                TAG_REGION => out.push(Tys::REGION),
+                TAG_CONST => return None,
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    pub fn rec_ty(&mut self, rec_id: u16, id: u32) -> Option<Ty> {
+        if let Some(ty) = self.ext.ty_memo.get(&(rec_id, id)) {
+            return Some(*ty);
+        }
+        let rec = self.ext.recs[rec_id as usize];
+        let [a, b, _c] = rec.ty_ops(id);
+        let list = rec.ty_list(id);
+        let ty = match rec.ty_kind(id) {
+            schema::Ty::Bool => Tys::BOOL,
+            schema::Ty::Char => Tys::CHAR,
+            schema::Ty::Int => Tys::prim(int_kind(a, true)?),
+            schema::Ty::Uint => Tys::prim(int_kind(a, false)?),
+            schema::Ty::Float => match a {
+                schema::FLOAT_F32 => Tys::prim(K::F32),
+                schema::FLOAT_F64 => Tys::F64,
+                _ => return None,
+            },
+            schema::Ty::Str => Tys::STR,
+            schema::Ty::Never => Tys::NEVER,
+            schema::Ty::Tuple => {
+                let elems = self.rec_args(rec_id, list)?;
+                self.tys.tuple(&elems)
+            }
+            schema::Ty::Ref => {
+                let inner = self.rec_ty(rec_id, a)?;
+                self.tys.reference(inner, b != 0)
+            }
+            schema::Ty::RawPtr => {
+                let inner = self.rec_ty(rec_id, a)?;
+                self.tys.ptr(inner, b != 0)
+            }
+            schema::Ty::Slice => {
+                let inner = self.rec_ty(rec_id, a)?;
+                self.tys.slice(inner)
+            }
+            schema::Ty::Array => {
+                let inner = self.rec_ty(rec_id, a)?;
+                if rec.u8(S::ConstKind, b as usize) != schema::Const::Leaf as u8 {
+                    return None;
+                }
+                let len = u32::try_from(rec.u128(S::ConstValue, b as usize)).ok()?;
+                self.tys.array(inner, len)
+            }
+            schema::Ty::Adt => {
+                let def = self.def_for_hash(rec.def_hash(a))?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.adt(def, &args)
+            }
+            schema::Ty::FnDef => {
+                let def = self.def_for_hash(rec.def_hash(a))?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.fn_def(def, &args)
+            }
+            schema::Ty::FnPtr => {
+                let parts = self.rec_args(rec_id, list)?;
+                self.tys.fn_ptr(&parts, 0)
+            }
+            schema::Ty::Param => self.tys.param(a),
+            _ => return None,
+        };
+        self.ext.ty_memo.insert((rec_id, id), ty);
+        Some(ty)
+    }
+
+    pub fn ext_def_ty(&mut self, def: u32) -> Ty {
+        let ty = self.def_ty[def as usize];
+        if !ty.is_none() {
+            return ty;
+        }
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return Ty::NONE;
+        };
+        let rec = self.ext.recs[rec_id as usize];
+        let ty_id = rec.def_type(row);
+        if ty_id == NONE {
+            return Ty::NONE;
+        }
+        let ty = self.rec_ty(rec_id, ty_id).unwrap_or(Ty::NONE);
+        self.def_ty[def as usize] = ty;
+        ty
+    }
+
+    pub fn simple_key(&self, ty: Ty) -> Option<u128> {
+        let tag = |code: u128, extra: u128| schema::SIMPLE_TAG | (code << 64) | extra;
+        let kind = self.tys.kind(ty);
+        Some(match kind {
+            K::Adt => *self.def_hash.get(&self.tys.a(ty))?,
+            K::Bool => tag(1, 0),
+            K::Char => tag(2, 0),
+            k if k.is_signed() => tag(3, int_code(k)),
+            k if k.is_int() => tag(4, int_code(k)),
+            K::F32 => tag(5, 1),
+            K::F64 => tag(5, 2),
+            K::Str => tag(6, 0),
+            K::Array => tag(7, 0),
+            K::Slice => tag(9, 0),
+            K::Ptr => tag(10, 0),
+            K::PtrMut => tag(10, 1),
+            K::Ref => tag(11, 0),
+            K::RefMut => tag(11, 1),
+            _ => return None,
+        })
+    }
+
+    pub fn ext_methods(&mut self, ty: Ty, name: &str, want_self: bool) -> Vec<(u32, Ty)> {
+        let mut out = Vec::new();
+        let Some(key) = self.simple_key(ty) else {
+            return out;
+        };
+        let impls = self.ext.inherent.get(&key).cloned().unwrap_or_default();
+        for (rec_id, row) in impls {
+            let rec = self.ext.recs[rec_id as usize];
+            let assoc = rec.u32(S::ImplAssoc, row as usize);
+            let items: Vec<u32> = rec.list(assoc).collect();
+            for item in items {
+                let item = item as usize;
+                if rec.u8(S::AssocKind, item) != schema::ASSOC_FN || rec.str(rec.u32(S::AssocName, item)) != name {
+                    continue;
+                }
+                let has_self = rec.u8(S::AssocFlags, item) & schema::ASSOC_HAS_SELF != 0;
+                if has_self != want_self {
+                    continue;
+                }
+                let Some(def) = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, item))) else {
+                    continue;
+                };
+                let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize)) else {
+                    continue;
+                };
+                self.def_has_self[def as usize] = has_self;
+                out.push((def, self_ty));
+            }
+        }
+        out
+    }
+
+    pub fn ext_mono(&mut self, def: u32, args: Ty) -> Option<u32> {
+        if let Some(mono) = self.monos.get(&(def, args)) {
+            return Some(*mono);
+        }
+        let hash = *self.def_hash.get(&def)?;
+        let rows = self.ext.monos_by_def.get(&hash).cloned()?;
+        for (rec_id, row) in rows {
+            let rec = self.ext.recs[rec_id as usize];
+            if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM {
+                continue;
+            }
+            let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
+                continue;
+            };
+            let tuple = self.tys.tuple(&list);
+            if tuple != args {
+                continue;
+            }
+            let mono = crate::import::mono_row(self, rec_id, row)?;
+            return Some(self.add_mono(def, args, mono));
+        }
+        None
+    }
+
+    pub fn lang_fn_symbol(&mut self, name: &str) -> Option<(String, nanorust_ir::Signature)> {
+        let hash = *self.ext.lang.get(name)?;
+        let def = self.def_for_hash(hash)?;
+        let mono = self.ext_mono(def, Tys::UNIT)?;
+        let mono = &self.mono[mono as usize];
+        Some((mono.symbol.clone(), mono.sig.clone()))
+    }
+
+    pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
+        if let Some(found) = self.ext.drop_memo.get(&ty) {
+            return Some(*found);
+        }
+        self.ext.drop_memo.insert(ty, false);
+        let kind = self.tys.kind(ty);
+        let result = match kind {
+            K::Array => self.needs_drop(self.tys.inner(ty))?,
+            K::Tuple => {
+                let elems = self.tys.args_of(ty).to_vec();
+                let mut any = false;
+                for elem in elems {
+                    any |= self.needs_drop(elem)?;
+                }
+                any
+            }
+            K::Adt => {
+                let def = self.tys.a(ty);
+                let args = self.tys.args_of(ty).to_vec();
+                let hash = self.def_hash.get(&def).copied();
+                let manually_drop = hash.is_some() && hash == self.ext.lang.get("manually_drop").copied();
+                if manually_drop || self.kind(def) == DefKind::Union {
+                    false
+                } else {
+                    let drop_trait = self.ext.lang.get("drop").copied();
+                    let has_drop_impl = match (drop_trait, hash) {
+                        (Some(drop_trait), Some(hash)) => self.ext.trait_impls.get(&drop_trait).is_some_and(|impls| {
+                            impls
+                                .iter()
+                                .any(|(rec_id, row)| self.ext.recs[*rec_id as usize].u128(S::ImplSimple, *row as usize) == hash)
+                        }),
+                        _ => false,
+                    };
+                    if has_drop_impl {
+                        true
+                    } else {
+                        if self.ext.def_src.contains_key(&def) && !self.load_adt(def) {
+                            return None;
+                        }
+                        let mut fields: Vec<Ty> = Vec::new();
+                        if self.kind(def) == DefKind::Enum {
+                            for variant in self.def_variants[def as usize].clone() {
+                                fields.extend(self.def_fields[variant as usize].iter().map(|field| field.ty));
+                            }
+                        } else {
+                            fields.extend(self.def_fields[def as usize].iter().map(|field| field.ty));
+                        }
+                        let mut any = false;
+                        for field in fields {
+                            let field = self.tys.subst(field, &args);
+                            if self.tys.has_param(field) {
+                                return None;
+                            }
+                            any |= self.needs_drop(field)?;
+                        }
+                        any
+                    }
+                }
+            }
+            K::Param | K::Var | K::IntVar | K::FloatVar | K::Dyn | K::Closure | K::Foreign | K::Error => return None,
+            _ => false,
+        };
+        self.ext.drop_memo.insert(ty, result);
+        Some(result)
+    }
+}
+
+fn generics_count(rec: &Record, generics: u32) -> u32 {
+    if generics == NONE {
+        return 0;
+    }
+    let parent = rec.u32(S::GenParent, generics as usize);
+    generics_count(rec, parent) + rec.csr(S::GenParamStart, generics as usize).len() as u32
+}
+
+fn generics_kinds(rec: &Record, generics: u32, out: &mut Vec<u8>) {
+    if generics == NONE {
+        return;
+    }
+    generics_kinds(rec, rec.u32(S::GenParent, generics as usize), out);
+    for at in rec.csr(S::GenParamStart, generics as usize) {
+        out.push(rec.u8(S::ParamKind, at));
+    }
+}

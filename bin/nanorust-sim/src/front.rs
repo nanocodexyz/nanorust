@@ -79,6 +79,15 @@ struct Function {
     by_enum: bool,
     ret: Ty,
     ret_s: bool,
+    by_option: bool,
+    by_result: bool,
+    ret_o: bool,
+}
+
+impl Function {
+    fn plain(&self) -> bool {
+        !self.ret_s && !self.by_struct && !self.by_enum && !self.by_option && !self.by_result && !self.ret_o
+    }
 }
 
 struct Gen {
@@ -93,6 +102,8 @@ struct Gen {
     loop_depth: u32,
     has_s: bool,
     has_e: bool,
+    has_o: bool,
+    has_r: bool,
     s_mut: bool,
     arrays: Vec<(String, Ty, u64)>,
 }
@@ -130,6 +141,65 @@ impl Gen {
     }
 
     fn leaf(&mut self, ty: Ty) -> String {
+        if let Some(text) = self.std_leaf(ty) {
+            return text;
+        }
+        self.plain_leaf(ty)
+    }
+
+    fn std_leaf(&mut self, ty: Ty) -> Option<String> {
+        let vt = self.variant_ty;
+        if self.has_o && self.rng.chance(250) {
+            if ty == vt {
+                let fallback = self.literal(vt);
+                return Some(if self.rng.chance(900) {
+                    format!("o.unwrap_or({fallback})")
+                } else {
+                    "o.unwrap()".to_string()
+                });
+            }
+            if ty == Ty::Bool {
+                return Some(if self.rng.chance(500) {
+                    "o.is_some()".to_string()
+                } else {
+                    "o.is_none()".to_string()
+                });
+            }
+        }
+        if self.has_r && self.rng.chance(250) {
+            if ty == vt {
+                let fallback = self.literal(vt);
+                return Some(format!("r.unwrap_or({fallback})"));
+            }
+            if ty == Ty::Bool {
+                return Some(if self.rng.chance(500) {
+                    "r.is_ok()".to_string()
+                } else {
+                    "r.is_err()".to_string()
+                });
+            }
+        }
+        if self.rng.chance(150) && self.depth < DEPTH_MAX {
+            let callable: Vec<usize> = (0..self.functions.len())
+                .filter(|index| {
+                    let f = &self.functions[*index];
+                    f.ret_o && f.ret == ty && !f.ret_s && !f.by_struct && !f.by_enum && !f.by_option && !f.by_result
+                })
+                .collect();
+            if !callable.is_empty() {
+                let index = *self.rng.pick(&callable);
+                let params: Vec<Ty> = self.functions[index].params.iter().map(|(_, ty)| *ty).collect();
+                self.depth += 1;
+                let args: Vec<String> = params.iter().map(|param| self.expr(*param)).collect();
+                self.depth -= 1;
+                let fallback = self.literal(ty);
+                return Some(format!("{}({}).unwrap_or({fallback})", self.functions[index].name, args.join(", ")));
+            }
+        }
+        None
+    }
+
+    fn plain_leaf(&mut self, ty: Ty) -> String {
         if self.rng.chance(700)
             && let Some(name) = self.pick_var(ty)
         {
@@ -156,7 +226,13 @@ impl Gen {
         }
         if ty != Ty::Bool && self.rng.chance(200) && self.depth < DEPTH_MAX {
             let callable: Vec<usize> = (0..self.functions.len())
-                .filter(|index| self.functions[*index].ret_s && !self.functions[*index].by_struct && !self.functions[*index].by_enum)
+                .filter(|index| {
+                    self.functions[*index].ret_s
+                        && !self.functions[*index].by_struct
+                        && !self.functions[*index].by_enum
+                        && !self.functions[*index].by_option
+                        && !self.functions[*index].by_result
+                })
                 .collect();
             let fields: Vec<String> = self
                 .fields
@@ -273,12 +349,7 @@ impl Gen {
                 }
                 10 => {
                     let callable: Vec<usize> = (0..self.functions.len())
-                        .filter(|index| {
-                            self.functions[*index].ret == ty
-                                && !self.functions[*index].ret_s
-                                && !self.functions[*index].by_struct
-                                && !self.functions[*index].by_enum
-                        })
+                        .filter(|index| self.functions[*index].ret == ty && self.functions[*index].plain())
                         .collect();
                     if callable.is_empty() {
                         self.leaf(ty)
@@ -398,6 +469,55 @@ impl Gen {
                     let value = self.expr(ty);
                     let _ = writeln!(out, "{pad}{name}[{index} % {len}] = {value};");
                 }
+                7 if self.has_o && self.rng.chance(500) => {
+                    let ty = self.variant_ty;
+                    let name = self.fresh();
+                    let x = self.fresh();
+                    self.vars.push(Var {
+                        name: x.clone(),
+                        ty,
+                        mutable: false,
+                    });
+                    let some = self.expr(ty);
+                    self.vars.pop();
+                    let none = self.expr(ty);
+                    if self.rng.chance(500) {
+                        let _ = writeln!(
+                            out,
+                            "{pad}let {name}: {t} = match o {{ Some({x}) => {some}, None => {none} }};",
+                            t = ty.name()
+                        );
+                        self.vars.push(Var { name, ty, mutable: false });
+                    } else {
+                        let _ = writeln!(out, "{pad}if let Some({x}) = o {{\n{pad}    out({some} as u64);\n{pad}}}");
+                    }
+                }
+                7 if self.has_r && self.rng.chance(500) => {
+                    let ty = self.variant_ty;
+                    let name = self.fresh();
+                    let x = self.fresh();
+                    let e = self.fresh();
+                    self.vars.push(Var {
+                        name: x.clone(),
+                        ty,
+                        mutable: false,
+                    });
+                    let ok = self.expr(ty);
+                    self.vars.pop();
+                    self.vars.push(Var {
+                        name: e.clone(),
+                        ty: Ty::U8,
+                        mutable: false,
+                    });
+                    let err = format!("({} as {})", self.expr(Ty::U8), ty.name());
+                    self.vars.pop();
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {name}: {t} = match r {{ Ok({x}) => {ok}, Err({e}) => {err} }};",
+                        t = ty.name()
+                    );
+                    self.vars.push(Var { name, ty, mutable: false });
+                }
                 7 if self.has_e => {
                     let ty = self.variant_ty;
                     let name = self.fresh();
@@ -453,6 +573,8 @@ pub fn generate(seed: u64) -> String {
         loop_depth: 0,
         has_s: false,
         has_e: false,
+        has_o: false,
+        has_r: false,
         s_mut: false,
         arrays: Vec::new(),
     };
@@ -486,6 +608,9 @@ pub fn generate(seed: u64) -> String {
         let struct_mode = if by_struct { g.rng.between(1, 3) as u8 } else { 0 };
         let by_enum = g.rng.chance(400);
         let ret_s = g.rng.chance(200);
+        let by_option = g.rng.chance(350);
+        let by_result = g.rng.chance(250);
+        let ret_o = !ret_s && g.rng.chance(250);
         let ret = if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) };
         g.vars = params
             .iter()
@@ -509,21 +634,43 @@ pub fn generate(seed: u64) -> String {
         if by_enum {
             list.push("e: E".to_string());
         }
+        let vt = g.variant_ty.name();
+        if by_option {
+            list.push(format!("o: Option<{vt}>"));
+        }
+        if by_result {
+            list.push(format!("r: Result<{vt}, u8>"));
+        }
         let name = format!("f{index}");
-        let ret_name = if ret_s { "S" } else { ret.name() };
+        let ret_text = format!("Option<{}>", ret.name());
+        let ret_name = if ret_s {
+            "S"
+        } else if ret_o {
+            ret_text.as_str()
+        } else {
+            ret.name()
+        };
         let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));
         g.has_s = by_struct;
         g.s_mut = struct_mode == 3;
         g.has_e = by_enum;
+        g.has_o = by_option;
+        g.has_r = by_result;
         let body_count = g.rng.between(2, 7);
         let body = g.stmts(body_count, 4);
         let tail = if ret_s {
             let fields: Vec<Ty> = g.fields.iter().map(|field| field.ty).collect();
             let inits: Vec<String> = fields.iter().enumerate().map(|(i, ty)| format!("f{i}: {}", g.expr(*ty))).collect();
             format!("S {{ {} }}", inits.join(", "))
+        } else if ret_o {
+            let cond = g.expr(Ty::Bool);
+            let value = g.expr(ret);
+            format!("if {cond} {{ Some({value}) }} else {{ None }}")
         } else {
             g.expr(ret)
         };
+        g.has_o = false;
+        g.has_r = false;
         g.s_mut = false;
         g.has_s = false;
         g.has_e = false;
@@ -536,6 +683,9 @@ pub fn generate(seed: u64) -> String {
             by_enum,
             ret,
             ret_s,
+            by_option,
+            by_result,
+            ret_o,
         });
     }
     g.out.push_str("fn run() {\n");
@@ -566,6 +716,32 @@ pub fn generate(seed: u64) -> String {
                     _ => format!("E::C {{ x: {}, y: {} }}", g.literal(vt), g.literal(vt)),
                 };
                 args.push(variant);
+            }
+            let vt = g.variant_ty;
+            if g.functions[index].by_option {
+                let value = if g.rng.chance(700) {
+                    format!("Some({})", g.literal(vt))
+                } else {
+                    "None".to_string()
+                };
+                args.push(value);
+            }
+            if g.functions[index].by_result {
+                let value = if g.rng.chance(700) {
+                    format!("Ok({})", g.literal(vt))
+                } else {
+                    format!("Err({})", g.literal(Ty::U8))
+                };
+                args.push(value);
+            }
+            if g.functions[index].ret_o {
+                let _ = writeln!(
+                    g.out,
+                    "    out(match {}({}) {{ Some(v) => v as u64, None => 77777 }});",
+                    g.functions[index].name,
+                    args.join(", ")
+                );
+                continue;
             }
             if g.functions[index].ret_s {
                 let call = format!("{}({})", g.functions[index].name, args.join(", "));
@@ -683,7 +859,9 @@ fn check_spliced(
         ])
         .arg(format!("-Zcodegen-backend={}", backend.display()))
         .env("NANORUST_EXPORT", &export)
-        .env("NANORUST_FRONT", "1");
+        .env("NANORUST_FRONT", "1")
+        .env("NANORUST_EXPORT_EXTERN", "1")
+        .env("NANORUST_FRONT_VERBOSE", "1");
     let canary = nanorust_sim_core::armed_canary();
     if canary != nanorust_sim_core::Canary::None {
         command.env("NANORUST_CANARY", canary.name());
@@ -718,6 +896,17 @@ fn check_spliced(
         ));
     };
     stats.native_calls += ours;
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("nanorust-front: refused ")
+            && let Some((path, reason)) = rest.split_once(": ")
+            && !path.starts_with("crate::out")
+            && !path.starts_with("crate::main")
+        {
+            let snippet = path.split_once(" [").map(|(_, rest)| rest.trim_end_matches(']')).unwrap_or("");
+            let shape: String = snippet.chars().filter(|c| !c.is_ascii_digit()).take(24).collect();
+            *stats.unsupported.entry(format!("front splice: {reason} [{shape}]")).or_default() += 1;
+        }
+    }
     let run = Command::new(dir.join("spliced"))
         .current_dir(dir)
         .output()

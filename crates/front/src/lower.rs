@@ -1361,6 +1361,10 @@ impl<'a> Lower<'a> {
             outer += 1;
         }
         let token = self.src.lo(outer);
+        self.location_token(token)
+    }
+
+    fn location_token(&mut self, token: u32) -> R<Value> {
         let (line, col) = self.src.line_col(token);
         let file = self.t.file;
         let key = (file, line, col);
@@ -1403,7 +1407,11 @@ impl<'a> Lower<'a> {
             return Ok(*id);
         }
         let (symbol, sig) = if self.world.exported {
-            let Some((symbol, sig)) = self.world.panic_symbols.get(name).cloned() else {
+            let found = match self.world.panic_symbols.get(name).cloned() {
+                Some(found) => Some(found),
+                None => self.world.lang_fn_symbol(name),
+            };
+            let Some((symbol, sig)) = found else {
                 return unsupported("panic function missing from the export", NONE);
             };
             if sig.param_types() != params {
@@ -1804,12 +1812,13 @@ impl<'a> Lower<'a> {
                     }
                     values.push((value, arg_ty));
                 }
-                let abi = self
-                    .ctx
-                    .fns
-                    .get(&def)
-                    .cloned()
-                    .ok_or(Error::Unsupported("call of a fn without an ABI", expr))?;
+                let args = self.t.args(callee);
+                let abi = self.abi_for(def, args, expr)?;
+                if abi.args.len() == values.len() + 1 {
+                    let location = self.location(expr)?;
+                    let location_ty = self.world.tys.ptr(Tys::UNIT, false);
+                    values.push((V::Scalar(location), location_ty));
+                }
                 self.call_args(&abi, &values, ty)
             }
             Res::Builtin => {
@@ -1861,13 +1870,43 @@ impl<'a> Lower<'a> {
             }
             values.push((value, arg_ty));
         }
-        let abi = self
-            .ctx
-            .fns
-            .get(&def)
-            .cloned()
-            .ok_or(Error::Unsupported("method without an ABI", expr))?;
+        let args = self.t.args(expr);
+        let abi = self.abi_for(def, args, expr)?;
+        if abi.args.len() == values.len() + 1 {
+            let receiver = children[0];
+            let token = self.src.hi(receiver) + 1;
+            let location = self.location_token(token)?;
+            let location_ty = self.world.tys.ptr(Tys::UNIT, false);
+            values.push((V::Scalar(location), location_ty));
+        }
         self.call_args(&abi, &values, ty)
+    }
+
+    fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {
+        let args = if args.is_none() { Tys::UNIT } else { args };
+        if args == Tys::UNIT
+            && let Some(abi) = self.ctx.fns.get(&def)
+        {
+            return Ok(abi.clone());
+        }
+        let Some(mono) = self.world.ext_mono(def, args) else {
+            return unsupported("callee instance missing from the previous build and its dependencies", node);
+        };
+        let mono = self.world.mono[mono as usize].clone();
+        let func = match self.module.func_by_name(&mono.symbol) {
+            Some(func) => func,
+            None => self
+                .module
+                .declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
+        };
+        Ok(FnAbi {
+            func,
+            args: mono.args,
+            ret: mono.ret,
+            sig: mono.sig,
+            arg_casts: mono.arg_casts,
+            ret_cast: mono.ret_cast,
+        })
     }
 
     fn cond(&mut self, cond: u32, fail: Block) -> R<()> {

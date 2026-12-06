@@ -74,6 +74,87 @@ fn main() -> ExitCode {
             print!("{out}");
             ExitCode::SUCCESS
         }
+        "splice" => {
+            let path = args[2].clone();
+            let dir = std::path::Path::new(&args[3]);
+            let krate = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .to_string();
+            let mut local: Option<&'static [u8]> = None;
+            let mut deps: Vec<&'static [u8]> = Vec::new();
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .expect("record dir")
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .collect();
+            names.sort();
+            for file in names {
+                let bytes: &'static [u8] = Box::leak(std::fs::read(&file).expect("record").into_boxed_slice());
+                let stem = file.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string();
+                if stem.starts_with(&format!("{krate}-")) {
+                    local = Some(bytes);
+                } else {
+                    deps.push(bytes);
+                }
+            }
+            if std::env::var_os("NANORUST_FRONT_PROBE").is_some() {
+                let mut world = nanorust_front::world::World::new();
+                let started = Instant::now();
+                nanorust_front::import::load(&mut world, local.expect("local"), deps.clone()).expect("load");
+                println!("load {:.2} ms", started.elapsed().as_secs_f64() * 1e3);
+                println!(
+                    "recs {} paths {} by_hash {}",
+                    world.ext.recs.len(),
+                    world.ext.paths.len(),
+                    world.ext.by_hash.len()
+                );
+                println!("path {:?}", world.ext.paths.get("core::option::Option"));
+                println!("prelude {:?}", world.prelude_def("Option", true));
+            }
+            let source = std::fs::read_to_string(&path).expect("read");
+            let root = parse_file(&path, source).expect("parse");
+            let started = Instant::now();
+            let mut load = loader(path.clone());
+            let result =
+                nanorust_front::splice::splice_crate(root, &mut load, local.expect("local record"), deps, Default::default(), true);
+            let elapsed = started.elapsed();
+            match result {
+                Ok(splice) => {
+                    println!(
+                        "{} bodies ours, {} refused, {:?}, {:.2} ms",
+                        splice.bodies.len(),
+                        splice.refused.len(),
+                        splice.stats,
+                        elapsed.as_secs_f64() * 1e3
+                    );
+                    let source = std::fs::read_to_string(&args[2]).expect("read");
+                    let mut file = File::default();
+                    file.parse(&source, Edition::E2024);
+                    for (path, error) in &splice.refused {
+                        let node = error.node();
+                        let text = if (node as usize) < file.ast.kind.len() {
+                            let lo = file.ast.lo[node as usize] as usize;
+                            let hi = file.ast.hi[node as usize] as usize;
+                            if lo < hi {
+                                source[file.tokens.start[lo] as usize..file.tokens.end[hi - 1] as usize]
+                                    .chars()
+                                    .take(60)
+                                    .collect::<String>()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        println!("  refused {path}: {} [{text}]", error.what());
+                    }
+                }
+                Err(error) => println!("refused the crate: {error:?}"),
+            }
+            ExitCode::SUCCESS
+        }
         "check" | "run" | "ir" => {
             let path = args[2].clone();
             let source = std::fs::read_to_string(&path).expect("read");

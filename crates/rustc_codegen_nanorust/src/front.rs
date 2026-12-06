@@ -60,7 +60,14 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
         tcx.crate_name(LOCAL_CRATE),
         tcx.stable_crate_id(LOCAL_CRATE).as_u64()
     );
-    let record = std::fs::read(dir.join(name)).ok()?;
+    let record: &'static [u8] = Box::leak(std::fs::read(dir.join(name)).ok()?.into_boxed_slice());
+    let mut deps: Vec<&'static [u8]> = Vec::new();
+    for cnum in tcx.crates(()).iter().copied() {
+        let file = format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64());
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            deps.push(Box::leak(bytes.into_boxed_slice()));
+        }
+    }
     let root_path = tcx.sess.local_crate_source_file()?;
     let root_text = root_path.local_path()?.to_str()?.to_string();
     let source = std::fs::read_to_string(&root_text).ok()?;
@@ -81,7 +88,7 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     }
     let start = std::time::Instant::now();
     let mut loader = load;
-    match splice_crate(root, &mut loader, &record, panics, tcx.sess.overflow_checks()) {
+    match splice_crate(root, &mut loader, record, deps, panics, tcx.sess.overflow_checks()) {
         Ok(splice) => {
             eprintln!(
                 "nanorust-front: {} bodies ours, {} refused, {} defs matched, {} layouts, {} monos, {:.2} ms",

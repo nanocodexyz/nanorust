@@ -17,21 +17,26 @@ pub struct Splice {
 pub fn splice_crate(
     root: SourceFile,
     load: &mut dyn FnMut(&str, &str) -> Option<SourceFile>,
-    record: &[u8],
+    record: &'static [u8],
+    deps: Vec<&'static [u8]>,
     panic_symbols: HashMap<String, (String, Signature)>,
     overflow_checks: bool,
 ) -> R<Splice> {
     let mut world = World::new();
     world.overflow_checks = overflow_checks;
     world.panic_symbols = panic_symbols;
+    crate::import::load(&mut world, record, deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     let mut items = Items::default();
     let root_node = root.file.ast.root();
     items.files.push(root);
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
     lower_signatures(&mut world, &mut items)?;
-    let stats = import_local(&mut world, record).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
+    let stats = import_local(&mut world).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
+    for (def, error) in std::mem::take(&mut items.signature_errors) {
+        refused.push((format!("signature of {}", world.path(def)), error));
+    }
     for def in items.bodies.clone() {
         let mut cx = Cx::new(&mut world, &items, def);
         match cx.check_fn() {
@@ -101,6 +106,24 @@ pub fn splice_crate(
                 verified.insert(name, func);
             }
             Err(_) => refused.push((name, Error::Unsupported("front end produced IR that does not verify", u32::MAX))),
+        }
+    }
+    for (path, error) in refused.iter_mut() {
+        let node = error.node();
+        let Some(def) = items.bodies.iter().copied().find(|def| world.path(*def) == *path) else {
+            continue;
+        };
+        let file = items.def_file[&def];
+        let src = items.files[file as usize].src();
+        if (node as usize) < src.ast.kind.len() && src.lo(node) < src.hi(node) {
+            let start = src.tokens.start[src.lo(node) as usize] as usize;
+            let end = src.tokens.end[src.hi(node) as usize - 1] as usize;
+            let snippet: String = src.source[start..end]
+                .chars()
+                .take(48)
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .collect();
+            path.push_str(&format!(" [{snippet}]"));
         }
     }
     refused.sort_by(|a, b| a.0.cmp(&b.0));
