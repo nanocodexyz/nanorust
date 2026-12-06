@@ -43,6 +43,15 @@ It is a columnar record under `$NANORUST_HOME/journal`, keyed by cwd, arguments,
 environment. When every entry stats the same, the build exits without starting cargo; anything else
 runs cargo and rewrites the journal. `NANORUST_JOURNAL=0` turns it off.
 
+A journaled cargo run also records every rustc invocation the wrapper sees (cwd, argv, the variables
+cargo set for it, outputs) and how cargo uplifted them, merged with the previous record so units cargo
+found fresh keep theirs. When the journal is stale only because sources that units read changed (and
+no manifest, project file, directory listing, build-script input or output), the driver reruns exactly
+those units and everything that depends on them, through the wrapper in dependency order, renders
+rustc's JSON diagnostics itself, places the uplifted outputs and rewrites the journal: an edit never
+starts cargo. Directory entries are stamped by the names they hold, so an editor that saves through a
+temporary file and a rename does not count as a change. Anything else runs cargo.
+
 ## Store
 
 `~/.nanorust/store` (`NANORUST_STORE`), keyed like ccache's direct mode:

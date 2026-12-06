@@ -461,6 +461,20 @@ pub fn cargo(args: &[String]) -> i32 {
         eprintln!("{line}");
         return 0;
     }
+    if let Some(plan) = &journal {
+        match crate::direct::rebuild(plan) {
+            crate::direct::Outcome::Built(line) => {
+                eprintln!("{line}");
+                return 0;
+            }
+            crate::direct::Outcome::Failed(code) => return code,
+            crate::direct::Outcome::Cargo(reason) => {
+                if Config::from_env().debug {
+                    eprintln!("nanorust: debug: cargo runs: {reason}");
+                }
+            }
+        }
+    }
     let mut prepared = match cargo_command(&cargo_args, llvm, no_store) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -473,12 +487,25 @@ pub fn cargo(args: &[String]) -> i32 {
     let started_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX));
+    let driver_env: Vec<(String, String)> = prepared
+        .command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_str()?.to_string(), value?.to_str()?.to_string())))
+        .collect();
+    let units_dir = journal
+        .as_ref()
+        .map(|plan| plan.path.with_extension(format!("units-{}", std::process::id())));
     if let Some(plan) = &journal {
         crate::noop::forget(plan);
         prepared
             .command
             .arg("--message-format=json-render-diagnostics")
             .stdout(std::process::Stdio::piped());
+        if let Some(directory) = &units_dir
+            && fs::create_dir_all(directory).is_ok()
+        {
+            prepared.command.env("NANORUST_UNITS_DIR", directory);
+        }
     }
     let (mut status, mut units) = match run_collecting(&mut prepared.command) {
         Ok(outcome) => outcome,
@@ -514,12 +541,15 @@ pub fn cargo(args: &[String]) -> i32 {
     if let Some(plan) = &journal
         && status.success()
     {
-        match crate::noop::record(plan, &units, started_nanos) {
+        match crate::noop::record(plan, &units, started_nanos, units_dir.as_deref(), driver_env) {
             Ok(count) if Config::from_env().debug => eprintln!("nanorust: debug: journal of {count} inputs and outputs"),
             Ok(_) => {}
             Err(reason) if Config::from_env().debug => eprintln!("nanorust: debug: no journal: {reason}"),
             Err(_) => {}
         }
+    }
+    if let Some(directory) = &units_dir {
+        let _ = fs::remove_dir_all(directory);
     }
     if std::env::var("NANORUST_QUIET").is_err()
         && let Some(line) = summarize(&prepared.log)

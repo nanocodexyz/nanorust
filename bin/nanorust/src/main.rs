@@ -1,5 +1,6 @@
 mod buildscript;
 mod config;
+mod direct;
 mod doctor;
 mod driver;
 mod fnstore;

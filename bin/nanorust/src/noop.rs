@@ -131,10 +131,37 @@ pub fn component(name: &str, wall_us: u128, bound_us: u128) {
     }
 }
 
+pub fn listing(directory: &Path) -> Digest {
+    let mut names: Vec<Vec<u8>> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().into_encoded_bytes())
+                .filter(|name| name.as_slice() != b"target")
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut hasher = Sha256::new();
+    for name in &names {
+        hasher.field("name", name);
+    }
+    hasher.finish()
+}
+
 pub fn stamp(path: &Path) -> Stamp {
     match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            let digest = listing(path);
+            Stamp {
+                size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                mtime: 0,
+                ctime: 0,
+                inode: metadata.ino(),
+            }
+        }
         Ok(metadata) => Stamp {
-            size: if metadata.is_dir() { 0 } else { metadata.size() },
+            size: metadata.size(),
             mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
             ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
             inode: metadata.ino(),
@@ -279,7 +306,16 @@ fn resolve(relative: &str, package: &Path) -> String {
     package.join(relative).to_string_lossy().into_owned()
 }
 
-pub fn record(plan: &Plan, units: &Units, started_nanos: i64) -> Result<usize, String> {
+pub fn record(
+    plan: &Plan,
+    units: &Units,
+    started_nanos: i64,
+    units_dir: Option<&Path>,
+    driver_env: Vec<(String, String)>,
+) -> Result<usize, String> {
+    let units_file = crate::direct::units_path(plan);
+    let previous = fs::read_to_string(&units_file).ok().and_then(|text| crate::direct::decode(&text));
+    let _ = fs::remove_file(&units_file);
     let mut dep_infos: BTreeMap<String, String> = BTreeMap::new();
     for (candidates, manifest) in &units.candidates {
         let found = candidates
@@ -377,11 +413,24 @@ pub fn record(plan: &Plan, units: &Units, started_nanos: i64) -> Result<usize, S
         {
             return Err(format!("{path} changed while the build ran"));
         }
+        let mut stamp = stamp;
+        if produced && stamp != Stamp::ABSENT {
+            stamp.ctime = journal::CTIME_ANY;
+        }
         entries.push((path, stamp));
     }
     let count = entries.len();
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
+    if let Some(directory) = units_dir {
+        match crate::direct::collect(directory, previous, driver_env, &units.outputs) {
+            Ok(recorded) => {
+                let _ = crate::store::write_atomic(&units_file, crate::direct::encode(&recorded).as_bytes(), 0o644);
+            }
+            Err(reason) if config.debug => eprintln!("nanorust: debug: no unit record: {reason}"),
+            Err(_) => {}
+        }
+    }
     if let (Some((ws, key)), Some(target), Some(root)) = (&plan.worktree, &target, &config.store)
         && let Ok(store) = crate::store::Store::open(root)
     {

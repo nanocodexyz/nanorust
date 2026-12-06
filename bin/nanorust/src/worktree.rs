@@ -51,21 +51,7 @@ fn record_path(store: &Store, key: &str) -> PathBuf {
 }
 
 fn listing(directory: &Path) -> Digest {
-    let mut names: Vec<Vec<u8>> = fs::read_dir(directory)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.file_name().into_encoded_bytes())
-                .filter(|name| name.as_slice() != b"target")
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    let mut hasher = Sha256::new();
-    for name in &names {
-        hasher.field("name", name);
-    }
-    hasher.finish()
+    crate::noop::listing(directory)
 }
 
 fn holds(path: &Path, needle: &[u8]) -> Result<bool, String> {

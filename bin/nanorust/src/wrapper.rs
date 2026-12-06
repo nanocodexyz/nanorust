@@ -1270,7 +1270,46 @@ fn fallback_detail(invocation: &Invocation, compiled: &Compiled, backend_active:
     }
 }
 
+pub const UNIT_FIELD: char = '\u{1f}';
+pub const UNIT_RECORD: char = '\u{1e}';
+
+fn note_unit(rustc: &str, args: &[String]) {
+    let Some(directory) = std::env::var_os("NANORUST_UNITS_DIR") else {
+        return;
+    };
+    let Ok(invocation) = invocation::parse(args) else { return };
+    let Some(cwd) = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string)) else {
+        return;
+    };
+    let clean = |text: &str| !text.contains(UNIT_FIELD) && !text.contains(UNIT_RECORD) && !text.contains('\n');
+    if !clean(&cwd) || !clean(rustc) || !args.iter().all(|arg| clean(arg)) {
+        return;
+    }
+    let env: Vec<String> = std::env::vars()
+        .filter(|(name, value)| clean(name) && clean(value))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    let out_dir = absolute(&cwd, &invocation.out_dir);
+    let outputs: Vec<String> = invocation
+        .outputs()
+        .into_iter()
+        .map(|(_, name)| format!("{out_dir}/{name}"))
+        .collect();
+    let mut argv = vec![rustc.to_string()];
+    argv.extend(args.iter().cloned());
+    let sep = UNIT_FIELD.to_string();
+    let text = format!(
+        "{cwd}{UNIT_RECORD}{}{UNIT_RECORD}{}{UNIT_RECORD}{}",
+        argv.join(&sep),
+        env.join(&sep),
+        outputs.join(&sep)
+    );
+    let key = nanorust::sha256::digest(outputs.join(&sep).as_bytes()).hex();
+    let _ = write_atomic(&Path::new(&directory).join(&key[..32]), text.as_bytes(), 0o644);
+}
+
 pub fn run(rustc: &str, args: &[String]) -> i32 {
+    note_unit(rustc, args);
     let host_args = host_speed(args);
     let args = host_args.as_deref().unwrap_or(args);
     let invocation = match invocation::parse(args) {

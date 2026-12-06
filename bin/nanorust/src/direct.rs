@@ -1,0 +1,444 @@
+use crate::noop::{Plan, stamp};
+use crate::wrapper::{UNIT_FIELD, UNIT_RECORD};
+use nanorust::journal::{self, Stamp, View};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+pub const MAGIC: &str = "NRU1";
+pub const DROPPED: [&str; 4] = ["NANORUST_UNITS_DIR", "NANORUST_BUILD_LOG", "CARGO_MAKEFLAGS", "MAKEFLAGS"];
+pub const JOBS_MAX: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+pub struct Unit {
+    pub cwd: String,
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub outputs: Vec<String>,
+    pub uplifts: Vec<(String, String)>,
+}
+
+impl Unit {
+    fn key(&self) -> String {
+        self.outputs.join(&UNIT_FIELD.to_string())
+    }
+
+    fn dep_info(&self) -> Option<&String> {
+        self.outputs.iter().find(|output| output.ends_with(".d"))
+    }
+
+    fn build_script(&self) -> bool {
+        self.argv
+            .windows(2)
+            .any(|pair| pair[0] == "--crate-name" && pair[1].starts_with("build_script_"))
+    }
+
+    fn externs(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        for pair in self.argv.windows(2) {
+            if pair[0] == "--extern"
+                && let Some((_, path)) = pair[1].split_once('=')
+            {
+                out.push(path);
+            }
+        }
+        out
+    }
+}
+
+pub fn units_path(plan: &Plan) -> PathBuf {
+    plan.path.with_extension("units")
+}
+
+fn split(text: &str, separator: char) -> Vec<String> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split(separator).map(str::to_string).collect()
+    }
+}
+
+fn pairs(fields: &[String]) -> Vec<(String, String)> {
+    fields
+        .iter()
+        .filter_map(|field| field.split_once('=').map(|(name, value)| (name.to_string(), value.to_string())))
+        .collect()
+}
+
+fn parse_unit(text: &str) -> Option<Unit> {
+    let parts: Vec<&str> = text.split(UNIT_RECORD).collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let uplift_fields = parts.get(4).map(|text| split(text, UNIT_FIELD)).unwrap_or_default();
+    Some(Unit {
+        cwd: parts[0].to_string(),
+        argv: split(parts[1], UNIT_FIELD),
+        env: pairs(&split(parts[2], UNIT_FIELD)),
+        outputs: split(parts[3], UNIT_FIELD),
+        uplifts: uplift_fields
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect(),
+    })
+}
+
+fn render_unit(unit: &Unit) -> String {
+    let field = UNIT_FIELD.to_string();
+    let env: Vec<String> = unit.env.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let uplifts: Vec<String> = unit.uplifts.iter().flat_map(|(from, to)| [from.clone(), to.clone()]).collect();
+    [
+        unit.cwd.clone(),
+        unit.argv.join(&field),
+        env.join(&field),
+        unit.outputs.join(&field),
+        uplifts.join(&field),
+    ]
+    .join(&UNIT_RECORD.to_string())
+}
+
+pub struct Units {
+    pub driver_env: Vec<(String, String)>,
+    pub units: Vec<Unit>,
+}
+
+pub fn encode(units: &Units) -> String {
+    let field = UNIT_FIELD.to_string();
+    let env: Vec<String> = units.driver_env.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let mut out = format!("{MAGIC}\n{}\n", env.join(&field));
+    for unit in &units.units {
+        out.push_str(&render_unit(unit));
+        out.push('\n');
+    }
+    out
+}
+
+pub fn decode(text: &str) -> Option<Units> {
+    let mut lines = text.split('\n');
+    if lines.next()? != MAGIC {
+        return None;
+    }
+    let driver_env = pairs(&split(lines.next()?, UNIT_FIELD));
+    let units = lines
+        .filter(|line| !line.is_empty())
+        .map(parse_unit)
+        .collect::<Option<Vec<Unit>>>()?;
+    Some(Units { driver_env, units })
+}
+
+fn inode(path: &str) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+pub fn collect(
+    directory: &Path,
+    previous: Option<Units>,
+    driver_env: Vec<(String, String)>,
+    json_outputs: &BTreeSet<String>,
+) -> Result<Units, String> {
+    let mut by_key: BTreeMap<String, Unit> = BTreeMap::new();
+    if let Some(previous) = previous {
+        for unit in previous.units {
+            by_key.insert(unit.key(), unit);
+        }
+    }
+    let process: BTreeMap<String, String> = std::env::vars().collect();
+    let driver: BTreeMap<&str, &str> = driver_env.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+            let Some(mut unit) = parse_unit(&text) else { continue };
+            unit.env.retain(|(name, value)| {
+                !DROPPED.contains(&name.as_str()) && driver.get(name.as_str()) != Some(&value.as_str()) && process.get(name) != Some(value)
+            });
+            by_key.insert(unit.key(), unit);
+        }
+    }
+    let known: BTreeSet<String> = by_key.values().flat_map(|unit| unit.outputs.iter().cloned()).collect();
+    let mut produced: BTreeMap<(u64, u64), String> = BTreeMap::new();
+    for unit in by_key.values() {
+        for output in &unit.outputs {
+            if let Some(id) = inode(output) {
+                produced.insert(id, output.clone());
+            }
+        }
+    }
+    let mut uplifts: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for output in json_outputs {
+        if known.contains(output) {
+            continue;
+        }
+        let from = inode(output)
+            .and_then(|id| produced.get(&id))
+            .ok_or_else(|| format!("no recorded rustc invocation produced {output}"))?;
+        uplifts.entry(from.clone()).or_default().push((from.clone(), output.clone()));
+    }
+    let mut units: Vec<Unit> = by_key
+        .into_values()
+        .filter(|unit| {
+            unit.outputs
+                .iter()
+                .any(|output| json_outputs.contains(output) || uplifts.contains_key(output))
+        })
+        .collect();
+    for unit in &mut units {
+        unit.uplifts = unit
+            .outputs
+            .iter()
+            .flat_map(|output| uplifts.get(output).cloned().unwrap_or_default())
+            .collect();
+    }
+    Ok(Units { driver_env, units })
+}
+
+fn resolve(path: &str, cwd: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{cwd}/{path}")
+    }
+}
+
+fn changed(plan: &Plan) -> Option<Vec<String>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = fs::read(&plan.path).ok()?;
+    let view = View::open(&bytes)?;
+    if view.environment != plan.environment {
+        return None;
+    }
+    let mut out = Vec::new();
+    for index in 0..view.len() {
+        let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
+        if !view.stamp(index).unchanged(stamp(path)) {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Some(out)
+}
+
+fn render_stderr(stderr: &[u8]) {
+    let mut out = std::io::stderr().lock();
+    for line in stderr.split(|byte| *byte == b'\n') {
+        if line.first() == Some(&b'{')
+            && let Ok(text) = std::str::from_utf8(line)
+            && let Ok(message) = nanorust::json::parse(text)
+        {
+            if let Some(rendered) = message.get("rendered").and_then(nanorust::json::Value::text) {
+                let _ = out.write_all(rendered.as_bytes());
+            }
+            continue;
+        }
+        if !line.is_empty() {
+            let _ = out.write_all(line);
+            let _ = out.write_all(b"\n");
+        }
+    }
+}
+
+pub enum Outcome {
+    Cargo(String),
+    Built(String),
+    Failed(i32),
+}
+
+fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)]) -> Option<i32> {
+    let mut command = Command::new(wrapper);
+    command
+        .args(&unit.argv)
+        .current_dir(&unit.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    for (name, value) in driver_env.iter().chain(unit.env.iter()) {
+        if !DROPPED.contains(&name.as_str()) {
+            command.env(name, value);
+        }
+    }
+    command
+        .env("NANORUST_BUILD_LOG", log)
+        .env_remove("NANORUST_UNITS_DIR")
+        .env_remove("CARGO_MAKEFLAGS");
+    match command.output() {
+        Ok(output) => {
+            render_stderr(&output.stderr);
+            if output.status.success() {
+                None
+            } else {
+                Some(output.status.code().unwrap_or(101))
+            }
+        }
+        Err(error) => {
+            eprintln!("nanorust: cannot run {wrapper}: {error}");
+            Some(1)
+        }
+    }
+}
+
+pub fn rebuild(plan: &Plan) -> Outcome {
+    let clock = Instant::now();
+    let Some(text) = fs::read_to_string(units_path(plan)).ok() else {
+        return Outcome::Cargo("no unit record".to_string());
+    };
+    let Some(units) = decode(&text) else {
+        return Outcome::Cargo("unit record unreadable".to_string());
+    };
+    let Some(changes) = changed(plan) else {
+        return Outcome::Cargo("no journal".to_string());
+    };
+    if changes.is_empty() {
+        return Outcome::Cargo("nothing changed".to_string());
+    }
+    let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, unit) in units.units.iter().enumerate() {
+        let Some(dep_info) = unit.dep_info() else {
+            return Outcome::Cargo("a unit has no dep-info".to_string());
+        };
+        let Ok(text) = fs::read_to_string(dep_info) else {
+            return Outcome::Cargo(format!("{dep_info} unreadable"));
+        };
+        let Ok(parsed) = nanorust::depinfo::parse(&text) else {
+            return Outcome::Cargo(format!("{dep_info} unparsable"));
+        };
+        for file in &parsed.files {
+            readers.entry(resolve(file, &unit.cwd)).or_default().push(index);
+        }
+    }
+    let mut dirty: BTreeSet<usize> = BTreeSet::new();
+    for path in &changes {
+        let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so");
+        match readers.get(path) {
+            Some(list) if !artifact => dirty.extend(list.iter().copied()),
+            _ => return Outcome::Cargo(format!("{path} is not a source of any unit")),
+        }
+    }
+    let producer: BTreeMap<&str, usize> = units
+        .units
+        .iter()
+        .enumerate()
+        .flat_map(|(index, unit)| unit.outputs.iter().map(move |output| (output.as_str(), index)))
+        .collect();
+    let deps: Vec<Vec<usize>> = units
+        .units
+        .iter()
+        .map(|unit| unit.externs().iter().filter_map(|path| producer.get(path).copied()).collect())
+        .collect();
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (index, list) in deps.iter().enumerate() {
+            if !dirty.contains(&index) && list.iter().any(|dep| dirty.contains(dep)) {
+                dirty.insert(index);
+                grew = true;
+            }
+        }
+    }
+    if dirty.iter().any(|index| units.units[*index].build_script()) {
+        return Outcome::Cargo("a build script changed".to_string());
+    }
+    let Some(wrapper) = units
+        .driver_env
+        .iter()
+        .find(|(name, _)| name == "RUSTC_WRAPPER")
+        .map(|(_, value)| value.clone())
+    else {
+        return Outcome::Cargo("no wrapper recorded".to_string());
+    };
+    let log = crate::config::nanorust_home()
+        .join("logs")
+        .join(format!("direct-{}.log", std::process::id()));
+    let jobs = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, JOBS_MAX);
+    let mut done: BTreeSet<usize> = BTreeSet::new();
+    while done.len() < dirty.len() {
+        let ready: Vec<usize> = dirty
+            .iter()
+            .copied()
+            .filter(|index| !done.contains(index) && deps[*index].iter().all(|dep| !dirty.contains(dep) || done.contains(dep)))
+            .collect();
+        if ready.is_empty() {
+            return Outcome::Cargo("unit graph has a cycle".to_string());
+        }
+        for wave in ready.chunks(jobs) {
+            let failures: Vec<i32> = std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|index| {
+                        let unit = &units.units[*index];
+                        let (wrapper, log, driver_env) = (&wrapper, &log, &units.driver_env);
+                        scope.spawn(move || run_unit(unit, wrapper, log, driver_env))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap_or(Some(101)))
+                    .collect()
+            });
+            if let Some(code) = failures.first() {
+                let _ = fs::remove_file(&log);
+                return Outcome::Failed(*code);
+            }
+            done.extend(wave.iter().copied());
+        }
+    }
+    let summary = crate::driver::summarize(&log);
+    let _ = fs::remove_file(&log);
+    for index in &dirty {
+        for (from, to) in &units.units[*index].uplifts {
+            let _ = fs::remove_file(to);
+            if fs::hard_link(from, to).is_err() && fs::copy(from, to).is_err() {
+                return Outcome::Cargo(format!("cannot place {to}"));
+            }
+        }
+    }
+    let bytes = fs::read(&plan.path).unwrap_or_default();
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    if let Some(view) = View::open(&bytes) {
+        for index in 0..view.len() {
+            paths.insert(String::from_utf8_lossy(view.path(index)).into_owned());
+        }
+    }
+    for index in &dirty {
+        let unit = &units.units[*index];
+        if let Some(dep_info) = unit.dep_info()
+            && let Ok(text) = fs::read_to_string(dep_info)
+            && let Ok(parsed) = nanorust::depinfo::parse(&text)
+        {
+            paths.extend(parsed.files.iter().map(|file| resolve(file, &unit.cwd)));
+        }
+    }
+    let target = units.units.iter().find_map(|unit| {
+        unit.outputs.first().and_then(|output| {
+            Path::new(output)
+                .ancestors()
+                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
+                .map(Path::to_path_buf)
+        })
+    });
+    let entries: Vec<(String, Stamp)> = paths
+        .into_iter()
+        .map(|path| {
+            let mut current = stamp(Path::new(&path));
+            if current != Stamp::ABSENT && target.as_ref().is_some_and(|target| Path::new(&path).starts_with(target)) {
+                current.ctime = journal::CTIME_ANY;
+            }
+            (path, current)
+        })
+        .collect();
+    let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    let mut line = format!(
+        "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms)",
+        dirty.len(),
+        clock.elapsed().as_secs_f64() * 1000.0
+    );
+    if let Some(summary) = summary {
+        line.push('\n');
+        line.push_str(&summary);
+    }
+    Outcome::Built(line)
+}
