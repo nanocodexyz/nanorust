@@ -152,15 +152,17 @@ pub enum S {
     ChildFlags,
     ImplOrder,
     TraitVtable,
+    MonoShim,
+    LayFlags,
 }
 
-pub const SECTION_COUNT: usize = 151;
+pub const SECTION_COUNT: usize = 153;
 
 pub const WIDTH_BYTES: [u8; SECTION_COUNT] = [
     1, 4, 16, 4, 4, 1, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 16, 1, 4, 4, 4, 16, 16, 4, 1, 4, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4,
     4, 16, 4, 1, 4, 4, 4, 4, 16, 1, 4, 4, 4, 4, 1, 4, 4, 4, 4, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 4, 1, 4, 4, 1, 1, 16, 16, 4, 8, 1, 1, 4, 4,
     1, 4, 8, 4, 1, 4, 4, 4, 4, 4, 16, 4, 4, 4, 8, 4, 4, 4, 1, 4, 4, 4, 1, 1, 4, 1, 4, 4, 4, 8, 1, 4, 4, 4, 4, 4, 1, 4, 4, 1, 4, 1, 4, 4, 4,
-    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4, 4, 4, 4, 4, 1, 1, 4, 4,
+    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4, 4, 4, 4, 4, 1, 1, 4, 4, 1, 1,
 ];
 
 pub const NAMES: [&str; SECTION_COUNT] = [
@@ -315,6 +317,8 @@ pub const NAMES: [&str; SECTION_COUNT] = [
     "ChildFlags",
     "ImplOrder",
     "TraitVtable",
+    "MonoShim",
+    "LayFlags",
 ];
 
 pub const ALL: [S; SECTION_COUNT] = [
@@ -469,4 +473,6 @@ pub const ALL: [S; SECTION_COUNT] = [
     S::ChildFlags,
     S::ImplOrder,
     S::TraitVtable,
+    S::MonoShim,
+    S::LayFlags,
 ];

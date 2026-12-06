@@ -693,6 +693,24 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
                 }
             }
         }
+        let typing_env = TypingEnv::fully_monomorphized();
+        let _ = write!(
+            expected,
+            " drop={} copy={} freeze={} unpin={}",
+            ty.needs_drop(tcx, typing_env),
+            tcx.type_is_copy_modulo_regions(typing_env, ty),
+            ty.is_freeze(tcx, typing_env),
+            ty.is_unpin(tcx, typing_env)
+        );
+        let flags = record.u8(S::LayFlags, row);
+        let _ = write!(
+            actual,
+            " drop={} copy={} freeze={} unpin={}",
+            flags & schema::LAYOUT_NEEDS_DROP != 0,
+            flags & schema::LAYOUT_COPY != 0,
+            flags & schema::LAYOUT_FREEZE != 0,
+            flags & schema::LAYOUT_UNPIN != 0
+        );
         let mut name = String::new();
         printer.ty(&mut name, ty);
         push(format!("layout {name}"), actual, expected);
@@ -734,6 +752,11 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             continue;
         };
         let symbol = record.str(record.u32(S::MonoSymbol, row));
+        push(
+            format!("mono shim {symbol}"),
+            schema::SHIM_NAMES[record.u8(S::MonoShim, row) as usize].to_string(),
+            schema::SHIM_NAMES[crate::export_mir::instance_code(*instance).0 as usize].to_string(),
+        );
         push(
             format!("mono {row}"),
             symbol.to_string(),

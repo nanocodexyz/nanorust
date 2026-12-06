@@ -146,6 +146,7 @@ pub struct Cx<'tcx> {
     layouts: HashMap<Ty<'tcx>, u32>,
     pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
     pub allocs: HashMap<rustc_middle::mir::interpret::AllocId, u32>,
+    layout_flags: u8,
     side: crate::export_check::Side<'tcx>,
 }
 
@@ -161,6 +162,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
         layouts: HashMap::new(),
         mir_consts: HashMap::new(),
         allocs: HashMap::new(),
+        layout_flags: 0,
         side: crate::export_check::Side {
             tys: Vec::new(),
             instances: Vec::new(),
@@ -1105,6 +1107,21 @@ impl<'tcx> Cx<'tcx> {
             }
         }
         let ty_id = self.ty(ty);
+        let typing_env = TypingEnv::fully_monomorphized();
+        let mut flags = 0u8;
+        if ty.needs_drop(tcx, typing_env) {
+            flags |= schema::LAYOUT_NEEDS_DROP;
+        }
+        if tcx.type_is_copy_modulo_regions(typing_env, ty) {
+            flags |= schema::LAYOUT_COPY;
+        }
+        if ty.is_freeze(tcx, typing_env) {
+            flags |= schema::LAYOUT_FREEZE;
+        }
+        if ty.is_unpin(tcx, typing_env) {
+            flags |= schema::LAYOUT_UNPIN;
+        }
+        self.layout_flags = flags;
         let id = self.layout_data(ty_id, layout.layout.0.0);
         self.layouts.insert(ty, id);
         id
@@ -1169,6 +1186,7 @@ impl<'tcx> Cx<'tcx> {
         for (size, repr, a, b, offsets) in variant_rows {
             let id = self.b.rows(S::LayTy);
             self.b.push(S::LayTy, NONE as u128);
+            self.b.push(S::LayFlags, 0);
             self.b.push(S::LaySize, size as u128);
             self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
             self.b.push(S::LayRepr, repr as u128);
@@ -1195,6 +1213,7 @@ impl<'tcx> Cx<'tcx> {
         });
         let id = self.b.rows(S::LayTy);
         self.b.push(S::LayTy, ty as u128);
+        self.b.push(S::LayFlags, self.layout_flags as u128);
         self.b.push(S::LaySize, data.size.bytes() as u128);
         self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
         self.b.push(S::LayRepr, repr as u128);
@@ -1393,6 +1412,7 @@ impl<'tcx> Cx<'tcx> {
                     self.b.push(S::MonoDef, def as u128);
                     self.b.push(S::MonoList, list as u128);
                     self.b.push(S::MonoKind, kind as u128);
+                    self.b.push(S::MonoShim, crate::export_mir::instance_code(instance).0 as u128);
                     self.b.push(S::MonoSymbol, symbol as u128);
                     self.b.push(S::MonoAbi, abi_id as u128);
                     self.b.push(S::MonoSig, sig as u128);
@@ -1403,6 +1423,7 @@ impl<'tcx> Cx<'tcx> {
                     self.b.push(S::MonoDef, def as u128);
                     self.b.push(S::MonoList, 0);
                     self.b.push(S::MonoKind, schema::MONO_STATIC as u128);
+                    self.b.push(S::MonoShim, 0);
                     self.b.push(S::MonoSymbol, symbol as u128);
                     self.b.push(S::MonoAbi, NONE as u128);
                     self.b.push(S::MonoSig, 0);

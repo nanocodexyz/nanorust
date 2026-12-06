@@ -516,3 +516,28 @@ pub const PRIM_TY_FLOAT: u8 = 24;
 
 pub const SIMPLE_BLANKET: u128 = 0;
 pub const SIMPLE_TAG: u128 = 0xff << 120;
+
+pub const LAYOUT_NEEDS_DROP: u8 = 1;
+pub const LAYOUT_COPY: u8 = 2;
+pub const LAYOUT_FREEZE: u8 = 4;
+pub const LAYOUT_UNPIN: u8 = 8;
+
+pub const SHIM_NAMES: [&str; 17] = [
+    "Item",
+    "Intrinsic",
+    "LlvmIntrinsic",
+    "Virtual",
+    "VTable",
+    "Reify",
+    "FnPtr",
+    "ClosureOnce",
+    "ConstructCoroutineInClosure",
+    "ThreadLocal",
+    "FutureDropPoll",
+    "DropGlue",
+    "Clone",
+    "FnAddrAsPtr",
+    "FnPtrFromPtr",
+    "AsyncDropGlueCtor",
+    "AsyncDropGlue",
+];
