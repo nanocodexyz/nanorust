@@ -1,9 +1,9 @@
 use crate::ast::{Ast, N};
-use crate::lex::{INVISIBLE_CLOSE, INVISIBLE_OPEN, Tokens, lex, lex_with};
+use crate::lex::{Tokens, lex, lex_with};
 use crate::parse::{Fragment, fragment_end, parse};
 use crate::token::{Edition, T};
 use nanorust_sim_core::{Canary, armed};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const PASSES_MAX: usize = 128;
 pub const INVISIBLE_OPEN_TEXT: &str = "\u{2e28}";
@@ -36,6 +36,8 @@ struct Tok {
     text: String,
     joint: bool,
     adjacent: bool,
+    origin: u32,
+    ctxt: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +79,7 @@ enum Binding {
 struct Stream<'a> {
     source: &'a str,
     tokens: &'a Tokens,
+    origins: &'a [(u32, u32)],
 }
 
 impl Stream<'_> {
@@ -96,11 +99,14 @@ impl Stream<'_> {
             && self.tokens.kind[next] != T::Dollar
             && self.tokens.kind[next] != T::Eof
             && self.tokens.end[at] == self.tokens.start[next];
+        let (origin, ctxt) = self.origins.get(at).copied().unwrap_or((MACRO_ORIGIN, 0));
         Tok {
             kind,
             text: self.source[self.tokens.start[at] as usize..self.tokens.end[at] as usize].to_string(),
             joint,
             adjacent,
+            origin,
+            ctxt,
         }
     }
 
@@ -282,6 +288,7 @@ struct Input {
     source: String,
     tokens: Tokens,
     edition: Edition,
+    origins: Vec<(u32, u32)>,
 }
 
 impl Input {
@@ -289,6 +296,7 @@ impl Input {
         Stream {
             source: &self.source,
             tokens: &self.tokens,
+            origins: &self.origins,
         }
         .tok(at)
     }
@@ -297,6 +305,7 @@ impl Input {
         Stream {
             source: &self.source,
             tokens: &self.tokens,
+            origins: &self.origins,
         }
         .close(open)
     }
@@ -324,6 +333,8 @@ fn desugar_doc(token: &Tok, out: &mut Vec<Tok>) {
         text: format!("r{hashes}\"{body}\"{hashes}"),
         joint: false,
         adjacent: false,
+        origin: MACRO_ORIGIN,
+        ctxt: 0,
     });
     emit(out, T::CloseBracket, "]", false);
 }
@@ -449,6 +460,8 @@ fn emit(out: &mut Vec<Tok>, kind: T, text: &str, joint: bool) {
         text: text.to_string(),
         joint,
         adjacent: joint,
+        origin: MACRO_ORIGIN,
+        ctxt: 0,
     });
 }
 
@@ -493,6 +506,9 @@ fn transcribe(
                         if at + 1 == end {
                             token.joint = false;
                             token.adjacent = false;
+                        }
+                        if armed(Canary::SyntaxOriginShiftsFragments) && token.origin != MACRO_ORIGIN {
+                            token.origin += 1;
                         }
                         out.push(token);
                     }
@@ -582,6 +598,10 @@ pub struct Expansion {
     pub expanded: usize,
     pub passes: usize,
     pub unsupported: Vec<String>,
+    pub origins: Vec<u32>,
+    pub contexts: Vec<u32>,
+    pub context_info: Vec<Context>,
+    pub origins_exact: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -624,7 +644,11 @@ impl Library {
         if !tokens.errors.is_empty() {
             return 0;
         }
-        let stream = Stream { source, tokens: &tokens };
+        let stream = Stream {
+            source,
+            tokens: &tokens,
+            origins: &[],
+        };
         let count = tokens.kind.len() - 1;
         let mut depth = 0i32;
         let mut stack: Vec<usize> = Vec::new();
@@ -776,29 +800,18 @@ pub struct Options<'a> {
     pub library: Option<&'a Library>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Piece {
-    start: usize,
-    end: usize,
-    origin: usize,
-    expanded: bool,
-    edition: Edition,
-    terminal: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub parent: u32,
+    pub call_site: u32,
+    pub name: String,
+    pub edition: Edition,
+    pub builtin: bool,
 }
 
-fn piece_at(pieces: &[Piece], offset: usize) -> Piece {
-    let index = pieces.partition_point(|piece| piece.end <= offset).min(pieces.len() - 1);
-    pieces[index]
-}
+pub const MACRO_ORIGIN: u32 = u32::MAX;
 
-fn origin_of(pieces: &[Piece], offset: usize) -> (usize, Edition) {
-    let piece = piece_at(pieces, offset);
-    if piece.expanded {
-        (piece.origin, piece.edition)
-    } else {
-        (piece.origin + (offset - piece.start), piece.edition)
-    }
-}
+type Replacement = (usize, usize, String, Vec<(u32, u32)>);
 
 fn cfg_true(input: &Input, mut at: usize, end: usize, cfg: &[(&str, Option<&str>)]) -> Option<(bool, usize)> {
     let name = input.tok(at);
@@ -859,8 +872,8 @@ fn split_commas(input: &Input, end: usize) -> Vec<(usize, usize)> {
     out
 }
 
-fn input_text(input: &Input, start: usize, end: usize) -> String {
-    let mut tokens = Vec::new();
+fn input_toks(input: &Input, start: usize, end: usize) -> Vec<Tok> {
+    let mut tokens = Vec::with_capacity(end - start);
     for at in start..end {
         let mut token = input.tok(at);
         if at + 1 == end {
@@ -869,8 +882,29 @@ fn input_text(input: &Input, start: usize, end: usize) -> String {
         }
         tokens.push(token);
     }
+    tokens
+}
+
+fn input_text(input: &Input, start: usize, end: usize) -> String {
     let mut out = String::new();
-    render(&tokens, &mut out);
+    render(&input_toks(input, start, end), &mut out);
+    out
+}
+
+fn text_toks(text: &str, edition: Edition) -> Vec<Tok> {
+    let mut tokens = Tokens::default();
+    lex_with(text, edition, true, &mut tokens);
+    let stream = Stream {
+        source: text,
+        tokens: &tokens,
+        origins: &[],
+    };
+    let count = tokens.kind.len() - 1;
+    let mut out: Vec<Tok> = (0..count).map(|at| stream.tok(at)).collect();
+    if let Some(last) = out.last_mut() {
+        last.joint = false;
+        last.adjacent = false;
+    }
     out
 }
 
@@ -882,8 +916,10 @@ struct BuiltinContext<'a> {
     options: &'a Options<'a>,
 }
 
-fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut Ast) -> Option<String> {
+fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut Ast) -> Option<Vec<Tok>> {
     let end = input.tokens.kind.len() - 1;
+    let edition = context.edition;
+    let text = |text: &str| Some(text_toks(text, edition));
     match name {
         "format_args" | "format_args_nl" | "const_format_args" => {
             let parts = split_commas(input, end);
@@ -891,11 +927,12 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             if first_end != first_start + 1 || !matches!(input.tokens.kind[first_start], T::Str | T::RawStr) {
                 return None;
             }
-            let template = crate::builtin::unescape(&input.tok(first_start).text)?;
+            let template_token = input.tok(first_start);
+            let template = crate::builtin::unescape(&template_token.text)?;
             let pieces = crate::builtin::parse_template(&template)?;
-            let mut positional = Vec::new();
+            let mut positional: Vec<(usize, usize)> = Vec::new();
             let mut named = Vec::new();
-            let mut named_values = Vec::new();
+            let mut named_values: Vec<(usize, usize)> = Vec::new();
             for &(start, stop) in &parts[1..] {
                 if stop > start + 1
                     && input.tokens.kind[start].is_ident_like()
@@ -903,21 +940,40 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                     && !(stop > start + 2 && input.tokens.kind[start + 2] == T::Eq)
                 {
                     named.push(input.tok(start).text);
-                    named_values.push(input_text(input, start + 2, stop));
+                    named_values.push((start + 2, stop));
                 } else {
                     if !named.is_empty() {
                         return None;
                     }
-                    positional.push(input_text(input, start, stop));
+                    positional.push((start, stop));
                 }
             }
             let call = crate::builtin::normalize_format(&pieces, positional.len(), &named, name == "format_args_nl")?;
-            let mut out = format!("format_args!({}", crate::builtin::string_literal(&call.template));
-            for argument in positional.iter().chain(&named_values).chain(&call.arguments) {
-                out.push_str(", ");
-                out.push_str(argument);
+            let mut out = text_toks(&format!("{FORMAT_ARGS_CALL}("), edition);
+            out.push(Tok {
+                kind: T::Str,
+                text: crate::builtin::string_literal(&call.template),
+                joint: false,
+                adjacent: false,
+                origin: template_token.origin,
+                ctxt: template_token.ctxt,
+            });
+            for &(start, stop) in positional.iter().chain(&named_values) {
+                out.extend(text_toks(",", edition));
+                out.extend(input_toks(input, start, stop));
             }
-            out.push(')');
+            for captured in &call.arguments {
+                out.extend(text_toks(",", edition));
+                out.push(Tok {
+                    kind: T::Ident,
+                    text: captured.clone(),
+                    joint: false,
+                    adjacent: false,
+                    origin: template_token.origin,
+                    ctxt: template_token.ctxt,
+                });
+            }
+            out.extend(text_toks(")", edition));
             Some(out)
         }
         "stringify" => {
@@ -928,7 +984,7 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             let adjacent: Vec<bool> = (0..end)
                 .map(|at| at + 1 < end && input.tokens.end[at] == input.tokens.start[at + 1])
                 .collect();
-            Some(crate::builtin::string_literal(&crate::builtin::print_tokens(
+            text(&crate::builtin::string_literal(&crate::builtin::print_tokens(
                 &kinds, &texts, &adjacent,
             )))
         }
@@ -943,7 +999,7 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 let token = input.tok(at);
                 out.push_str(&crate::builtin::concat_piece(token.kind, &token.text, negative)?);
             }
-            Some(crate::builtin::string_literal(&out))
+            text(&crate::builtin::string_literal(&out))
         }
         "option_env" | "env" => {
             let parts = split_commas(input, end);
@@ -959,19 +1015,23 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 .find(|(candidate, _)| *candidate == key)
                 .map(|(_, value)| *value);
             match (name, value) {
-                ("option_env", Some(value)) => Some(format!("::core::option::Option::Some({})", crate::builtin::string_literal(value))),
-                ("option_env", None) => Some("::core::option::Option::None::<&'static str>".to_string()),
-                (_, Some(value)) => Some(crate::builtin::string_literal(value)),
+                ("option_env", Some(value)) => text(&format!("::core::option::Option::Some({})", crate::builtin::string_literal(value))),
+                ("option_env", None) => text("::core::option::Option::None::<&'static str>"),
+                (_, Some(value)) => text(&crate::builtin::string_literal(value)),
                 _ => None,
             }
         }
-        "line" => Some(format!("{}u32", context.line)),
-        "column" => Some(format!("{}u32", context.column)),
-        "file" => Some(crate::builtin::string_literal(context.options.file_name)),
-        "module_path" => Some(crate::builtin::string_literal(&context.module_path)),
+        "line" => text(&format!("{}u32", context.line)),
+        "column" => text(&format!("{}u32", context.column)),
+        "file" => text(&crate::builtin::string_literal(context.options.file_name)),
+        "module_path" => text(&crate::builtin::string_literal(&context.module_path)),
         "cfg" => {
             let (value, next) = cfg_true(input, 0, end, context.options.cfg)?;
-            (next == end || (next + 1 == end && input.tokens.kind[next] == T::Comma)).then(|| value.to_string())
+            if next == end || (next + 1 == end && input.tokens.kind[next] == T::Comma) {
+                text(&value.to_string())
+            } else {
+                None
+            }
         }
         "assert" => {
             let condition_end = crate::parse::fragment_end(
@@ -988,6 +1048,8 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             } else {
                 condition_end
             };
+            let mut out = text_toks("if !(", edition);
+            out.extend(input_toks(input, 0, condition_end));
             if rest >= end {
                 let mut file = crate::File::default();
                 let wrapped = format!("fn f() {{ {condition}; }}");
@@ -999,21 +1061,18 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 let mut stack = vec![file.ast.root()];
                 let mut target = None;
                 while let Some(node) = stack.pop() {
+                    let mut kids = Vec::new();
+                    file.ast.children(node, &mut kids);
                     if file.ast.kind[node as usize] == N::StmtSemi || file.ast.kind[node as usize] == N::StmtExpr {
-                        let mut kids = Vec::new();
-                        file.ast.children(node, &mut kids);
                         target = kids.first().copied();
                         break;
                     }
-                    let mut kids = Vec::new();
-                    file.ast.children(node, &mut kids);
                     stack.extend(kids);
                 }
-                let source = format!("fn f() {{ {condition}; }}");
                 let mut printer = crate::builtin::Printer {
                     ast: &file.ast,
                     tokens: &file.tokens,
-                    source: &source,
+                    source: &wrapped,
                     children: Vec::new(),
                 };
                 let printed = printer.expr(target?)?;
@@ -1021,17 +1080,18 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                     return None;
                 }
                 let message = crate::builtin::string_literal(&format!("assertion failed: {printed}"));
-                return Some(format!("if !({condition}) {{ ::core::panicking::panic({message}) }}"));
+                out.extend(text_toks(&format!(") {{ ::core::panicking::panic({message}) }}"), edition));
+                return Some(out);
             }
             let panic = if context.edition >= Edition::E2021 {
                 "panic_2021"
             } else {
                 "panic_2015"
             };
-            Some(format!(
-                "if !({condition}) {{ ::core::panic::{panic}!({}) }}",
-                input_text(input, rest, end)
-            ))
+            out.extend(text_toks(&format!(") {{ ::core::panic::{panic}!("), edition));
+            out.extend(input_toks(input, rest, end));
+            out.extend(text_toks(") }", edition));
+            Some(out)
         }
         "std_panic" | "core_panic" => {
             let krate = if name == "std_panic" { "std" } else { "core" };
@@ -1040,7 +1100,10 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             } else {
                 "panic_2015"
             };
-            Some(format!("::{krate}::panic::{panic}!({})", input_text(input, 0, end)))
+            let mut out = text_toks(&format!("::{krate}::panic::{panic}!("), edition);
+            out.extend(input_toks(input, 0, end));
+            out.extend(text_toks(")", edition));
+            Some(out)
         }
         "unreachable" => {
             let macro_name = if context.edition >= Edition::E2021 {
@@ -1048,7 +1111,10 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             } else {
                 "unreachable_2015"
             };
-            Some(format!("::core::panic::{macro_name}!({})", input_text(input, 0, end)))
+            let mut out = text_toks(&format!("::core::panic::{macro_name}!("), edition);
+            out.extend(input_toks(input, 0, end));
+            out.extend(text_toks(")", edition));
+            Some(out)
         }
         _ => None,
     }
@@ -1108,22 +1174,30 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
     let edition = options.edition;
     let original = crate::spans::Positions::new(source);
     let mut text = source.to_string();
-    let mut pieces = vec![Piece {
-        start: 0,
-        end: source.len().max(1),
-        origin: 0,
-        expanded: false,
-        edition,
-        terminal: false,
-    }];
     let mut tokens = Tokens::default();
+    lex_with(&text, edition, true, &mut tokens);
+    let mut origins: Vec<(u32, u32)> = (0..tokens.kind.len() - 1).map(|at| (tokens.start[at], 0)).collect();
+    let mut contexts: Vec<Context> = vec![Context {
+        parent: 0,
+        call_site: 0,
+        name: String::new(),
+        edition,
+        builtin: false,
+    }];
+    let mut origins_exact = true;
     let mut ast = Ast::default();
     let mut scratch = Ast::default();
     let mut parent = Vec::new();
     let mut expanded = 0usize;
     let mut unsupported: Vec<String> = Vec::new();
+    let mut frozen: BTreeSet<(u32, u32, String)> = BTreeSet::new();
     for pass in 0..PASSES_MAX {
         lex_with(&text, edition, true, &mut tokens);
+        let count = tokens.kind.len() - 1;
+        if origins.len() != count {
+            origins_exact = false;
+            origins.resize(count, (0, 0));
+        }
         parse(&tokens, &text, edition, &mut ast);
         if let Some(error) = ast.error {
             let offset = tokens.start.get(error.token as usize).copied().unwrap_or(text.len() as u32);
@@ -1137,393 +1211,377 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
             });
         }
         parents(&ast, &mut parent);
+        let mut chosen: Vec<Replacement> = Vec::new();
         if let Some(stripped) = strip_cfg(&text, &tokens, &ast, &parent, options).filter(|_| !options.cfg.is_empty()) {
-            let mut next_pieces = Vec::new();
-            let mut cursor = 0;
-            let mut built = String::with_capacity(text.len());
-            for (start, stop, replacement) in &stripped {
-                copy_pieces(&pieces, cursor, *start, built.len(), &mut next_pieces);
-                built.push_str(&text[cursor..*start]);
-                if !replacement.is_empty() {
-                    let (root, piece_edition) = origin_of(&pieces, *start);
-                    next_pieces.push(Piece {
-                        start: built.len(),
-                        end: built.len() + replacement.len(),
-                        origin: root,
-                        expanded: true,
-                        edition: piece_edition,
-                        terminal: false,
-                    });
-                    built.push_str(replacement);
-                }
-                cursor = *stop;
+            for (start, stop, replacement) in stripped {
+                let first = tokens.start.partition_point(|&token_start| (token_start as usize) < start);
+                let origin = origins.get(first).copied().unwrap_or((0, 0));
+                let toks = text_toks(&replacement, edition);
+                chosen.push((start, stop, replacement, vec![origin; toks.len()]));
             }
-            copy_pieces(&pieces, cursor, text.len(), built.len(), &mut next_pieces);
-            built.push_str(&text[cursor..]);
-            next_pieces.retain(|piece| piece.end > piece.start);
-            if next_pieces.is_empty() {
-                next_pieces.push(Piece {
-                    start: 0,
-                    end: 1,
-                    origin: 0,
-                    expanded: false,
-                    edition,
-                    terminal: false,
-                });
-            }
-            text = built;
-            pieces = next_pieces;
-            continue;
-        }
-        let stream = Stream {
-            source: &text,
-            tokens: &tokens,
-        };
-        let mut macros: Vec<Macro> = Vec::new();
-        let mut invocations: Vec<Invocation> = Vec::new();
-        for node in 0..ast.kind.len() as u32 {
-            let kind = ast.kind[node as usize];
-            let (lo, hi) = (ast.lo[node as usize], ast.hi[node as usize]);
-            match kind {
-                N::ItemMacroRules => {
-                    let mut at = crate::spans::skip_outer_attrs(&tokens, lo, hi) as usize;
-                    while tokens.kind[at] != T::Bang {
-                        at += 1;
-                    }
-                    let name = stream.tok(at + 1).text;
-                    let open = at + 2;
-                    let close = stream.close(open);
-                    let Some(rules) = parse_rules(&stream, open, close) else { continue };
-                    let mut container = parent[node as usize];
-                    while container != u32::MAX && !matches!(ast.kind[container as usize], N::Block | N::ItemMod | N::File | N::ItemFn) {
-                        container = parent[container as usize];
-                    }
-                    let mut scope_end = if container == u32::MAX {
-                        tokens.kind.len() as u32
-                    } else {
-                        ast.hi[container as usize]
-                    };
-                    if container != u32::MAX && ast.kind[container as usize] == N::ItemMod {
-                        let attrs = &text[tokens.start[ast.lo[container as usize] as usize] as usize
-                            ..tokens.start
-                                [crate::spans::skip_outer_attrs(&tokens, ast.lo[container as usize], ast.hi[container as usize]) as usize]
-                                as usize];
-                        if attrs.contains("macro_use") {
-                            let mut outer = parent[container as usize];
-                            while outer != u32::MAX && !matches!(ast.kind[outer as usize], N::Block | N::ItemMod | N::File | N::ItemFn) {
-                                outer = parent[outer as usize];
+        } else {
+            let stream = Stream {
+                source: &text,
+                tokens: &tokens,
+                origins: &origins,
+            };
+            let mut macros: Vec<Macro> = Vec::new();
+            let mut invocations: Vec<Invocation> = Vec::new();
+            for node in 0..ast.kind.len() as u32 {
+                let kind = ast.kind[node as usize];
+                let (lo, hi) = (ast.lo[node as usize], ast.hi[node as usize]);
+                match kind {
+                    N::ItemMacroRules => {
+                        let mut at = crate::spans::skip_outer_attrs(&tokens, lo, hi) as usize;
+                        while tokens.kind[at] != T::Bang {
+                            at += 1;
+                        }
+                        let name = stream.tok(at + 1).text;
+                        let open = at + 2;
+                        let close = stream.close(open);
+                        let Some(rules) = parse_rules(&stream, open, close) else { continue };
+                        let mut container = parent[node as usize];
+                        while container != u32::MAX && !matches!(ast.kind[container as usize], N::Block | N::ItemMod | N::File | N::ItemFn)
+                        {
+                            container = parent[container as usize];
+                        }
+                        let mut scope_end = if container == u32::MAX {
+                            tokens.kind.len() as u32
+                        } else {
+                            ast.hi[container as usize]
+                        };
+                        if container != u32::MAX && ast.kind[container as usize] == N::ItemMod {
+                            let attrs = &text[tokens.start[ast.lo[container as usize] as usize] as usize
+                                ..tokens.start[crate::spans::skip_outer_attrs(
+                                    &tokens,
+                                    ast.lo[container as usize],
+                                    ast.hi[container as usize],
+                                ) as usize] as usize];
+                            if attrs.contains("macro_use") {
+                                let mut outer = parent[container as usize];
+                                while outer != u32::MAX && !matches!(ast.kind[outer as usize], N::Block | N::ItemMod | N::File | N::ItemFn)
+                                {
+                                    outer = parent[outer as usize];
+                                }
+                                scope_end = if outer == u32::MAX {
+                                    tokens.kind.len() as u32
+                                } else {
+                                    ast.hi[outer as usize]
+                                };
                             }
-                            scope_end = if outer == u32::MAX {
-                                tokens.kind.len() as u32
-                            } else {
-                                ast.hi[outer as usize]
-                            };
                         }
-                    }
-                    macros.push(Macro {
-                        name,
-                        rules,
-                        defined: hi,
-                        scope_end,
-                    });
-                }
-                N::ItemMacCall | N::StmtMac | N::ExprMac | N::PatMac | N::TyMac => {
-                    let path_lo = crate::spans::skip_outer_attrs(&tokens, lo, hi);
-                    let mut bang = path_lo;
-                    while tokens.kind[bang as usize] != T::Bang {
-                        bang += 1;
-                    }
-                    let mut segments = Vec::new();
-                    let mut at = path_lo;
-                    while at < bang {
-                        if tokens.kind[at as usize].is_ident_like() {
-                            segments.push(stream.tok(at as usize).text);
-                        }
-                        at += 1;
-                    }
-                    if segments.is_empty() || (!single_ident_path(&tokens, path_lo, bang) && options.library.is_none()) {
-                        continue;
-                    }
-                    let open = bang + 1;
-                    let close = stream.close(open as usize) as u32;
-                    let replace_hi = if matches!(kind, N::ItemMacCall | N::StmtMac) {
-                        hi
-                    } else {
-                        close + 1
-                    };
-                    invocations.push(Invocation {
-                        node,
-                        name: segments.join("::"),
-                        path_lo: if kind == N::ItemMacCall { lo } else { path_lo },
-                        open,
-                        close,
-                        replace_hi,
-                        statement: kind == N::StmtMac,
-                        expression: kind == N::ExprMac,
-                    });
-                }
-                _ => {}
-            }
-        }
-        let mut chosen: Vec<(usize, usize, String, Edition, usize, bool)> = Vec::new();
-        invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
-        let mut covered_until = 0u32;
-        for invocation in &invocations {
-            if invocation.path_lo < covered_until {
-                continue;
-            }
-            let segments: Vec<&str> = invocation.name.split("::").collect();
-            let name = *segments.last().unwrap_or(&"");
-            let local = if segments.len() == 1 || matches!(segments[0], "crate" | "self" | "super") {
-                macros
-                    .iter()
-                    .filter(|definition| {
-                        definition.name == name
-                            && (segments.len() > 1
-                                || (definition.defined <= invocation.path_lo && invocation.path_lo < definition.scope_end))
-                    })
-                    .max_by_key(|definition| definition.defined)
-            } else {
-                None
-            };
-            let library = if local.is_some() {
-                None
-            } else if segments.len() == 1 {
-                options.library.and_then(|library| library.find(None, "", name))
-            } else if LIBRARY_CRATES.contains(&segments[0]) {
-                options
-                    .library
-                    .and_then(|library| library.find(Some(segments[0]), &segments[1..segments.len() - 1].join("::"), name))
-            } else {
-                None
-            };
-            let (definition, crate_path, definition_edition) = match (local, library) {
-                (Some(local), _) => (Definition::Rules(local.rules.clone()), "crate".to_string(), edition),
-                (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), Edition::E2024),
-                (None, None) => continue,
-            };
-            let start = tokens.start[invocation.path_lo as usize] as usize;
-            let here = piece_at(&pieces, start);
-            if here.terminal && here.start == start {
-                continue;
-            }
-            let mut arguments = Vec::new();
-            for at in invocation.open as usize + 1..invocation.close as usize {
-                let token = stream.tok(at);
-                if token.kind.is_doc() {
-                    desugar_doc(&token, &mut arguments);
-                } else {
-                    arguments.push(token);
-                }
-            }
-            if let Some(last) = arguments.last_mut() {
-                last.joint = false;
-                last.adjacent = false;
-            }
-            let mut rendered_arguments = String::new();
-            render(&arguments, &mut rendered_arguments);
-            let mut input = Input {
-                source: rendered_arguments,
-                tokens: Tokens::default(),
-                edition,
-            };
-            lex_with(&input.source, edition, true, &mut input.tokens);
-            let end = input.tokens.kind.len() - 1;
-            let (root, here_edition) = origin_of(&pieces, start);
-            let mut terminal = false;
-            let mut rendered = String::new();
-            match &definition {
-                Definition::Rules(rules) => {
-                    let mut output = Vec::new();
-                    let mut matched = false;
-                    for rule in rules {
-                        let mut bindings = BTreeMap::new();
-                        if match_seq(&rule.matcher, &input, 0, end, &mut bindings, &mut scratch) == Some(end) {
-                            transcribe(
-                                name,
-                                &rule.transcriber,
-                                &input,
-                                &bindings,
-                                &mut Vec::new(),
-                                &crate_path,
-                                &mut output,
-                            )?;
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if !matched {
-                        return Err(ExpandError::NoRule {
-                            name: invocation.name.clone(),
-                            offset: tokens.start[invocation.path_lo as usize],
+                        macros.push(Macro {
+                            name,
+                            rules,
+                            defined: hi,
+                            scope_end,
                         });
                     }
-                    let wrap = invocation.expression && output.len() > 1;
-                    if wrap {
-                        rendered.push(INVISIBLE_OPEN);
-                    }
-                    render(&output, &mut rendered);
-                    if wrap {
-                        rendered.push(INVISIBLE_CLOSE);
-                    }
-                }
-                Definition::Builtin(builtin_name) => {
-                    let (line, column) = original.line_col(source, root.min(source.len()) as u32);
-                    let mut module_path = vec![options.crate_name.to_string()];
-                    let mut up = parent[invocation.node as usize];
-                    let mut modules = Vec::new();
-                    while up != u32::MAX {
-                        if ast.kind[up as usize] == N::ItemMod {
-                            let body = crate::spans::skip_outer_attrs(&tokens, ast.lo[up as usize], ast.hi[up as usize]);
-                            let mut name_at = body;
-                            while tokens.kind[name_at as usize] != T::KwMod {
-                                name_at += 1;
+                    N::ItemMacCall | N::StmtMac | N::ExprMac | N::PatMac | N::TyMac => {
+                        let path_lo = crate::spans::skip_outer_attrs(&tokens, lo, hi);
+                        let mut bang = path_lo;
+                        while tokens.kind[bang as usize] != T::Bang {
+                            bang += 1;
+                        }
+                        let mut segments = Vec::new();
+                        let mut at = path_lo;
+                        while at < bang {
+                            if tokens.kind[at as usize].is_ident_like() {
+                                segments.push(stream.tok(at as usize).text);
                             }
-                            modules.push(stream.tok(name_at as usize + 1).text);
+                            at += 1;
                         }
-                        up = parent[up as usize];
-                    }
-                    modules.reverse();
-                    module_path.extend(modules);
-                    let context = BuiltinContext {
-                        line: line as usize,
-                        column: column as usize,
-                        edition: here_edition,
-                        module_path: module_path.join("::"),
-                        options,
-                    };
-                    match builtin(builtin_name, &input, &context, &mut scratch) {
-                        Some(text) => {
-                            terminal = text.starts_with("format_args!");
-                            rendered = match text.strip_prefix("format_args!") {
-                                Some(rest) => format!("{FORMAT_ARGS_CALL}{rest}"),
-                                None => text,
-                            };
-                        }
-                        None => {
-                            unsupported.push(format!("{builtin_name}! at byte {start}"));
-                            let stop = tokens.end[invocation.replace_hi as usize - 1] as usize;
-                            chosen.push((start, stop, text[start..stop].to_string(), here_edition, root, true));
-                            covered_until = invocation.replace_hi;
+                        if segments.is_empty() || (!single_ident_path(&tokens, path_lo, bang) && options.library.is_none()) {
                             continue;
                         }
+                        let open = bang + 1;
+                        let close = stream.close(open as usize) as u32;
+                        let replace_hi = if matches!(kind, N::ItemMacCall | N::StmtMac) {
+                            hi
+                        } else {
+                            close + 1
+                        };
+                        invocations.push(Invocation {
+                            node,
+                            name: segments.join("::"),
+                            path_lo: if kind == N::ItemMacCall { lo } else { path_lo },
+                            open,
+                            close,
+                            replace_hi,
+                            statement: kind == N::StmtMac,
+                            expression: kind == N::ExprMac,
+                        });
                     }
-                    if invocation.expression && !terminal && !rendered.starts_with(['(', '"', '{']) && rendered.contains(' ') {
-                        rendered = format!("{INVISIBLE_OPEN}{rendered}{INVISIBLE_CLOSE}");
-                    }
+                    _ => {}
                 }
             }
-            let had_semi = invocation.statement && tokens.kind[invocation.replace_hi as usize - 1] == T::Semi;
-            if had_semi && needs_semicolon(&rendered, edition) {
-                rendered.push(';');
+            invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
+            let mut covered_until = 0u32;
+            for invocation in &invocations {
+                if invocation.path_lo < covered_until {
+                    continue;
+                }
+                let (root, here_context) = origins[invocation.path_lo as usize];
+                let segments: Vec<&str> = invocation.name.split("::").collect();
+                let name = *segments.last().unwrap_or(&"");
+                let local = if segments.len() == 1 || matches!(segments[0], "crate" | "self" | "super") {
+                    macros
+                        .iter()
+                        .filter(|definition| {
+                            definition.name == name
+                                && (segments.len() > 1
+                                    || (definition.defined <= invocation.path_lo && invocation.path_lo < definition.scope_end))
+                        })
+                        .max_by_key(|definition| definition.defined)
+                } else {
+                    None
+                };
+                let library = if local.is_some() {
+                    None
+                } else if segments.len() == 1 {
+                    options.library.and_then(|library| library.find(None, "", name))
+                } else if LIBRARY_CRATES.contains(&segments[0]) {
+                    options
+                        .library
+                        .and_then(|library| library.find(Some(segments[0]), &segments[1..segments.len() - 1].join("::"), name))
+                } else {
+                    None
+                };
+                let (definition, crate_path, definition_edition) = match (local, library) {
+                    (Some(local), _) => (Definition::Rules(local.rules.clone()), "crate".to_string(), edition),
+                    (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), Edition::E2024),
+                    (None, None) => continue,
+                };
+                let start = tokens.start[invocation.path_lo as usize] as usize;
+                if frozen.contains(&(root, here_context, invocation.name.clone())) {
+                    covered_until = invocation.replace_hi;
+                    continue;
+                }
+                let mut arguments = Vec::new();
+                for at in invocation.open as usize + 1..invocation.close as usize {
+                    let token = stream.tok(at);
+                    if token.kind.is_doc() {
+                        let before = arguments.len();
+                        desugar_doc(&token, &mut arguments);
+                        for desugared in &mut arguments[before..] {
+                            desugared.origin = token.origin;
+                            desugared.ctxt = token.ctxt;
+                        }
+                    } else {
+                        arguments.push(token);
+                    }
+                }
+                if let Some(last) = arguments.last_mut() {
+                    last.joint = false;
+                    last.adjacent = false;
+                }
+                let mut rendered_arguments = String::new();
+                render(&arguments, &mut rendered_arguments);
+                let mut input = Input {
+                    source: rendered_arguments,
+                    tokens: Tokens::default(),
+                    edition,
+                    origins: Vec::new(),
+                };
+                lex_with(&input.source, edition, true, &mut input.tokens);
+                let end = input.tokens.kind.len() - 1;
+                input.origins = if end == arguments.len() {
+                    arguments.iter().map(|token| (token.origin, token.ctxt)).collect()
+                } else {
+                    vec![(root, here_context); end]
+                };
+                let here_edition = contexts[here_context as usize].edition;
+                let mut output: Vec<Tok> = Vec::new();
+                let is_builtin = matches!(definition, Definition::Builtin(_));
+                match &definition {
+                    Definition::Rules(rules) => {
+                        let mut matched = false;
+                        for rule in rules {
+                            let mut bindings = BTreeMap::new();
+                            if match_seq(&rule.matcher, &input, 0, end, &mut bindings, &mut scratch) == Some(end) {
+                                transcribe(
+                                    name,
+                                    &rule.transcriber,
+                                    &input,
+                                    &bindings,
+                                    &mut Vec::new(),
+                                    &crate_path,
+                                    &mut output,
+                                )?;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            return Err(ExpandError::NoRule {
+                                name: invocation.name.clone(),
+                                offset: tokens.start[invocation.path_lo as usize],
+                            });
+                        }
+                    }
+                    Definition::Builtin(builtin_name) => {
+                        let (line, column) = original.line_col(source, (root as usize).min(source.len()) as u32);
+                        let mut module_path = vec![options.crate_name.to_string()];
+                        let mut up = parent[invocation.node as usize];
+                        let mut modules = Vec::new();
+                        while up != u32::MAX {
+                            if ast.kind[up as usize] == N::ItemMod {
+                                let body = crate::spans::skip_outer_attrs(&tokens, ast.lo[up as usize], ast.hi[up as usize]);
+                                let mut name_at = body;
+                                while tokens.kind[name_at as usize] != T::KwMod {
+                                    name_at += 1;
+                                }
+                                modules.push(stream.tok(name_at as usize + 1).text);
+                            }
+                            up = parent[up as usize];
+                        }
+                        modules.reverse();
+                        module_path.extend(modules);
+                        let context = BuiltinContext {
+                            line: line as usize,
+                            column: column as usize,
+                            edition: here_edition,
+                            module_path: module_path.join("::"),
+                            options,
+                        };
+                        match builtin(builtin_name, &input, &context, &mut scratch) {
+                            Some(toks) => output = toks,
+                            None => {
+                                unsupported.push(format!("{builtin_name}! @{root}:{here_context}"));
+                                frozen.insert((root, here_context, invocation.name.clone()));
+                                covered_until = invocation.replace_hi;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let terminal = output.first().is_some_and(|token| token.text == FORMAT_ARGS_CALL);
+                let wrap = invocation.expression
+                    && output.len() > 1
+                    && !terminal
+                    && !(is_builtin && matches!(output.first().map(|token| token.kind), Some(T::Str | T::OpenParen | T::OpenBrace)));
+                if wrap {
+                    output.insert(
+                        0,
+                        Tok {
+                            kind: T::OpenParen,
+                            text: INVISIBLE_OPEN_TEXT.to_string(),
+                            joint: false,
+                            adjacent: false,
+                            origin: MACRO_ORIGIN,
+                            ctxt: 0,
+                        },
+                    );
+                    output.push(Tok {
+                        kind: T::CloseParen,
+                        text: INVISIBLE_CLOSE_TEXT.to_string(),
+                        joint: false,
+                        adjacent: false,
+                        origin: MACRO_ORIGIN,
+                        ctxt: 0,
+                    });
+                }
+                let mut rendered = String::new();
+                render(&output, &mut rendered);
+                let had_semi = invocation.statement && tokens.kind[invocation.replace_hi as usize - 1] == T::Semi;
+                if had_semi && needs_semicolon(&rendered, edition) {
+                    rendered.push_str(" ;");
+                    output.push(Tok {
+                        kind: T::Semi,
+                        text: ";".to_string(),
+                        joint: false,
+                        adjacent: false,
+                        origin: MACRO_ORIGIN,
+                        ctxt: 0,
+                    });
+                }
+                let context_id = contexts.len() as u32;
+                contexts.push(Context {
+                    parent: here_context,
+                    call_site: root,
+                    name: invocation.name.clone(),
+                    edition: if is_builtin { here_edition } else { definition_edition },
+                    builtin: is_builtin,
+                });
+                let toks_origins: Vec<(u32, u32)> = output
+                    .iter()
+                    .map(|token| {
+                        if token.origin == MACRO_ORIGIN {
+                            (root, context_id)
+                        } else {
+                            (token.origin, token.ctxt)
+                        }
+                    })
+                    .collect();
+                let stop = tokens.end[invocation.replace_hi as usize - 1] as usize;
+                chosen.push((start, stop, rendered, toks_origins));
+                covered_until = invocation.replace_hi;
             }
-            let stop = tokens.end[invocation.replace_hi as usize - 1] as usize;
-            let next_edition = if matches!(definition, Definition::Builtin(_)) {
-                here_edition
-            } else {
-                definition_edition
-            };
-            chosen.push((start, stop, rendered, next_edition, root, terminal));
-            covered_until = invocation.replace_hi;
         }
         if chosen.is_empty() {
+            let (final_text, final_origins) = finalize(&text, edition, &origins);
             return Ok(Expansion {
-                source: finalize(&text, edition),
+                source: final_text,
                 expanded,
                 passes: pass,
                 unsupported,
+                origins: final_origins.iter().map(|origin| origin.0).collect(),
+                contexts: final_origins.iter().map(|origin| origin.1).collect(),
+                context_info: contexts,
+                origins_exact,
             });
         }
         expanded += chosen.len();
         let mut next = String::with_capacity(text.len());
-        let mut next_pieces: Vec<Piece> = Vec::new();
+        let mut next_origins: Vec<(u32, u32)> = Vec::with_capacity(origins.len());
         let mut at = 0;
-        let push_verbatim = |from: usize, to: usize, next: &mut String, next_pieces: &mut Vec<Piece>| {
-            let mut cursor = from;
-            while cursor < to {
-                let piece = piece_at(&pieces, cursor);
-                let stop = piece.end.min(to);
-                let origin = if piece.expanded {
-                    piece.origin
-                } else {
-                    piece.origin + (cursor - piece.start)
-                };
-                next_pieces.push(Piece {
-                    start: next.len(),
-                    end: next.len() + (stop - cursor),
-                    origin,
-                    expanded: piece.expanded,
-                    edition: piece.edition,
-                    terminal: piece.terminal && cursor == piece.start,
-                });
-                next.push_str(&text[cursor..stop]);
-                cursor = stop;
+        let mut token = 0;
+        for (start, stop, rendered, toks_origins) in &chosen {
+            while token < count && (tokens.start[token] as usize) < *start {
+                next_origins.push(origins[token]);
+                token += 1;
             }
-        };
-        for (start, stop, rendered, piece_edition, root, terminal) in &chosen {
-            push_verbatim(at, *start, &mut next, &mut next_pieces);
-            next_pieces.push(Piece {
-                start: next.len(),
-                end: next.len() + rendered.len(),
-                origin: *root,
-                expanded: true,
-                edition: *piece_edition,
-                terminal: *terminal,
-            });
+            while token < count && (tokens.start[token] as usize) < *stop {
+                token += 1;
+            }
+            next.push_str(&text[at..*start]);
+            next.push(' ');
             next.push_str(rendered);
+            next.push(' ');
+            next_origins.extend_from_slice(toks_origins);
             at = *stop;
         }
-        push_verbatim(at, text.len(), &mut next, &mut next_pieces);
-        next_pieces.retain(|piece| piece.end > piece.start);
-        if next_pieces.is_empty() {
-            next_pieces.push(Piece {
-                start: 0,
-                end: 1,
-                origin: 0,
-                expanded: false,
-                edition,
-                terminal: false,
-            });
+        while token < count {
+            next_origins.push(origins[token]);
+            token += 1;
         }
+        next.push_str(&text[at..]);
         if next.len() > EXPANSION_BYTES_MAX {
             return Err(ExpandError::TooLarge);
         }
         text = next;
-        pieces = next_pieces;
+        origins = next_origins;
     }
+    let (final_text, final_origins) = finalize(&text, edition, &origins);
     Ok(Expansion {
-        source: finalize(&text, edition),
+        source: final_text,
         expanded,
         passes: PASSES_MAX,
         unsupported,
+        origins: final_origins.iter().map(|origin| origin.0).collect(),
+        contexts: final_origins.iter().map(|origin| origin.1).collect(),
+        context_info: contexts,
+        origins_exact,
     })
-}
-
-fn copy_pieces(pieces: &[Piece], from: usize, to: usize, base: usize, out: &mut Vec<Piece>) {
-    let mut cursor = from;
-    while cursor < to {
-        let piece = piece_at(pieces, cursor);
-        let stop = piece.end.min(to);
-        let origin = if piece.expanded {
-            piece.origin
-        } else {
-            piece.origin + (cursor - piece.start)
-        };
-        out.push(Piece {
-            start: base + (cursor - from),
-            end: base + (stop - from),
-            origin,
-            expanded: piece.expanded,
-            edition: piece.edition,
-            terminal: piece.terminal && cursor == piece.start,
-        });
-        cursor = stop;
-    }
 }
 
 fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &Options) -> Option<Vec<(usize, usize, String)>> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let stream = Stream { source: text, tokens };
+    let stream = Stream {
+        source: text,
+        tokens,
+        origins: &[],
+    };
     for node in 0..ast.kind.len() {
         if ast.kind[node] != N::Attr {
             continue;
@@ -1542,6 +1600,7 @@ fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &O
             source: String::new(),
             tokens: Tokens::default(),
             edition: options.edition,
+            origins: Vec::new(),
         };
         let mut arguments = Vec::new();
         for at in open + 1..close {
@@ -1639,15 +1698,19 @@ fn needs_semicolon(rendered: &str, edition: Edition) -> bool {
     }
 }
 
-fn finalize(text: &str, edition: Edition) -> String {
+fn finalize(text: &str, edition: Edition, origins: &[(u32, u32)]) -> (String, Vec<(u32, u32)>) {
     let mut tokens = Tokens::default();
     lex_with(text, edition, true, &mut tokens);
     let mut out = String::with_capacity(text.len());
+    let mut out_origins = Vec::with_capacity(origins.len());
     let mut at = 0;
     for index in 0..tokens.kind.len() - 1 {
         let (start, end) = (tokens.start[index] as usize, tokens.end[index] as usize);
+        let origin = origins.get(index).copied().unwrap_or((0, 0));
+        out_origins.push(origin);
         let token = &text[start..end];
         let replacement = if token == FORMAT_ARGS_CALL {
+            out_origins.push(origin);
             "format_args!"
         } else if token == INVISIBLE_OPEN_TEXT {
             "("
@@ -1661,7 +1724,7 @@ fn finalize(text: &str, edition: Edition) -> String {
         at = end;
     }
     out.push_str(&text[at..]);
-    out
+    (out, out_origins)
 }
 
 pub fn comparable_tokens(source: &str, edition: Edition) -> Vec<(T, String)> {

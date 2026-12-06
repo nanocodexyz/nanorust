@@ -1239,6 +1239,62 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
             source,
         ));
     }
+    let mut final_tokens = nanorust_syntax::Tokens::default();
+    nanorust_syntax::lex(&ours.source, Edition::E2024, &mut final_tokens);
+    if !ours.origins_exact || ours.origins.len() + 1 != final_tokens.kind.len() || ours.contexts.len() != ours.origins.len() {
+        return Err(violation(
+            "SyntaxStdOrigins",
+            seed,
+            format!(
+                "{} origins for {} expanded tokens (exact: {})",
+                ours.origins.len(),
+                final_tokens.kind.len() - 1,
+                ours.origins_exact
+            ),
+            source,
+        ));
+    }
+    for at in 0..ours.origins.len() {
+        let text = &ours.source[final_tokens.start[at] as usize..final_tokens.end[at] as usize];
+        let origin = ours.origins[at] as usize;
+        let context = ours.contexts[at] as usize;
+        if origin > source.len() || context >= ours.context_info.len() {
+            return Err(violation(
+                "SyntaxStdOrigins",
+                seed,
+                format!("token {at} '{text}' has origin {origin} context {context} out of range"),
+                source,
+            ));
+        }
+        let fine = if context == 0 {
+            source[origin..].starts_with(text)
+                || text == "!"
+                || text == "format_args"
+                || matches!(text, "(" | ")")
+                || source[origin..].starts_with('"')
+                || source[origin..].starts_with("r\"")
+                || source[origin..].starts_with("r#")
+        } else {
+            let mut top = context;
+            while ours.context_info[top].parent != 0 {
+                top = ours.context_info[top].parent as usize;
+            }
+            let call = &ours.context_info[top];
+            call.call_site as usize == origin
+                && source[origin..].starts_with(call.name.split("::").find(|segment| !segment.is_empty()).unwrap_or(""))
+        };
+        if !fine {
+            return Err(violation(
+                "SyntaxStdOrigins",
+                seed,
+                format!(
+                    "token {at} '{text}' (context {context}) maps to source offset {origin}: '{}'",
+                    source[origin..].chars().take(24).collect::<String>()
+                ),
+                source,
+            ));
+        }
+    }
     stats.programs += 1;
     Ok(())
 }
