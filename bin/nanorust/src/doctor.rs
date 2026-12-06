@@ -163,6 +163,25 @@ pub fn run(_args: &[String]) -> i32 {
             Err(error) => report.line(Verdict::Fail, "store", &error.to_string()),
         },
     }
+    if let Ok(url) = std::env::var("NANORUST_REMOTE")
+        && !url.is_empty()
+    {
+        let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+        let probe = nanorust::remote::path_of(&nanorust::remote::Object::Manifests(nanorust::sha256::digest(b"nanorust doctor")));
+        match crate::http::Remote::parse(&url, token).map(|remote| remote.request("GET", &probe, &[])) {
+            Err(error) => report.line(Verdict::Fail, "remote", &error),
+            Ok(Err(error)) => report.line(
+                Verdict::Warn,
+                "remote",
+                &format!("{url}: {error} (builds skip it for 60 s after each failed connect)"),
+            ),
+            Ok(Ok(response)) if response.status == 401 => {
+                report.line(Verdict::Warn, "remote", &format!("{url} wants a token: set NANORUST_REMOTE_TOKEN"))
+            }
+            Ok(Ok(response)) if matches!(response.status, 200 | 404) => report.line(Verdict::Pass, "remote", &format!("{url} answers")),
+            Ok(Ok(response)) => report.line(Verdict::Warn, "remote", &format!("{url} answered {}", response.status)),
+        }
+    }
     match std::env::var("RUSTC_WRAPPER") {
         Ok(wrapper) if !wrapper.is_empty() => report.line(
             Verdict::Warn,
