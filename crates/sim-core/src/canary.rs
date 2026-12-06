@@ -80,6 +80,7 @@ pub enum Canary {
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
     FnidIgnoresNames,
+    LtoFastKeepsUpstreamWeak,
     LinkRelativeAddend,
     LinkPatchSkipsTrampolines,
     SyntaxCallSpan,
@@ -198,6 +199,7 @@ impl Canary {
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
         Canary::FnidIgnoresNames,
+        Canary::LtoFastKeepsUpstreamWeak,
         Canary::LinkRelativeAddend,
         Canary::LinkPatchSkipsTrampolines,
         Canary::SyntaxCallSpan,
@@ -283,6 +285,7 @@ impl Canary {
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
             Canary::FnidIgnoresNames => "fnid-ignores-names",
+            Canary::LtoFastKeepsUpstreamWeak => "lto-fast-keeps-upstream-weak",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
@@ -338,7 +341,7 @@ impl Canary {
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::FncacheIgnoresCalleeDecl | Canary::FnidIgnoresNames => Check::FunctionCache,
+            Canary::FncacheIgnoresCalleeDecl | Canary::FnidIgnoresNames | Canary::LtoFastKeepsUpstreamWeak => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset

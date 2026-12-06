@@ -1,0 +1,15 @@
+[package]
+name = "nanorust-lto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_lto"
+
+[dependencies]
+nanorust-backend = { path = "../backend" }
+nanorust-fncache = { path = "../fncache" }
+nanorust-ir = { path = "../ir" }
+nanorust-object = { path = "../object" }
+nanorust-sim-core = { path = "../sim-core" }

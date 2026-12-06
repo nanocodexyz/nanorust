@@ -11,6 +11,7 @@ nanorust-interp = { path = "../../crates/interp" }
 nanorust-aarch64 = { path = "../../crates/aarch64" }
 nanorust-backend = { path = "../../crates/backend" }
 nanorust-fncache = { path = "../../crates/fncache" }
+nanorust-lto = { path = "../../crates/lto" }
 nanorust-opt = { path = "../../crates/opt" }
 nanorust = { path = "../nanorust" }
 nanorust-object = { path = "../../crates/object" }

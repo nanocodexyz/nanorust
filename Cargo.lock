@@ -113,6 +113,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-lto"
+version = "0.1.0"
+dependencies = [
+ "nanorust-backend",
+ "nanorust-fncache",
+ "nanorust-ir",
+ "nanorust-object",
+ "nanorust-sim-core",
+]
+
+[[package]]
 name = "nanorust-object"
 version = "0.1.0"
 dependencies = [
@@ -139,6 +150,7 @@ dependencies = [
  "nanorust-fncache",
  "nanorust-interp",
  "nanorust-ir",
+ "nanorust-lto",
  "nanorust-object",
  "nanorust-opt",
  "nanorust-sim-core",
@@ -193,5 +205,6 @@ dependencies = [
  "nanorust-export",
  "nanorust-fncache",
  "nanorust-ir",
+ "nanorust-lto",
  "nanorust-sim-core",
 ]

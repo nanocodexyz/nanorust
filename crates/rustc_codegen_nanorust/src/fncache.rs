@@ -189,6 +189,14 @@ fn configure() -> Option<Config> {
     })
 }
 
+pub fn root() -> Option<PathBuf> {
+    CONFIG
+        .get_or_init(configure)
+        .as_ref()
+        .filter(|config| !config.null)
+        .map(|config| config.root.clone())
+}
+
 pub fn identities() -> bool {
     CONFIG.get_or_init(configure).as_ref().is_some_and(|config| config.identities)
 }

@@ -1,0 +1,264 @@
+use super::generate::generate;
+use crate::{Stats, Violation};
+use nanorust_backend::{BackendError, OptLevel, Target};
+use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES};
+use nanorust_ir::{
+    Body, Data, DataInit, FuncId, InstData, Linkage, Module, Reloc, SymbolRef, Visibility, link_modules_owned, print_module,
+};
+use nanorust_lto::{
+    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, link_and_generate, reference_link_and_generate, summarize,
+};
+use nanorust_sim_core::{Check, Prng};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+const UNITS_MAX: u64 = 3;
+const THREADS: usize = 3;
+
+#[derive(Default)]
+struct MemoryStore {
+    records: Mutex<BTreeMap<Key, Vec<u8>>>,
+}
+
+impl RecordStore for MemoryStore {
+    fn get(&self, key: Key, out: &mut Vec<u8>) -> bool {
+        match self.records.lock().expect("store lock").get(&key) {
+            Some(bytes) => {
+                out.clear();
+                out.extend_from_slice(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn put(&self, key: Key, bytes: &[u8]) {
+        self.records
+            .lock()
+            .expect("store lock")
+            .entry(key)
+            .or_insert_with(|| bytes.to_vec());
+    }
+}
+
+fn violation(kind: &str, seed: u64, detail: String, module: &Module) -> Violation {
+    Violation {
+        check: Check::FunctionCache,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: Some(print_module(module)),
+    }
+}
+
+fn part(module: &Module, owner_of_func: &[u64], owner_of_data: &[u64], part: u64) -> Module {
+    let mut out = module.clone();
+    for (index, function) in out.funcs.iter_mut().enumerate() {
+        if function.body.is_some() && owner_of_func[index] != part {
+            function.body = None;
+            function.linkage = Linkage::Import;
+            function.visibility = Visibility::Default;
+        }
+    }
+    for (index, data) in out.datas.iter_mut().enumerate() {
+        if data.init.is_some() && owner_of_data[index] != part {
+            data.init = None;
+            data.linkage = Linkage::Import;
+            data.visibility = Visibility::Default;
+            data.section = None;
+        }
+    }
+    out
+}
+
+fn add_anchored_local(module: &mut Module, prng: &mut Prng) {
+    let defined: Vec<usize> = (0..module.funcs.len())
+        .filter(|index| module.funcs[*index].body.is_some())
+        .collect();
+    if defined.is_empty() {
+        return;
+    }
+    let source = *prng.pick(&defined);
+    let mut local = module.funcs[source].clone();
+    local.name = "lto_local".to_string();
+    local.linkage = Linkage::Local;
+    local.visibility = Visibility::Default;
+    module.funcs.push(local);
+    let target = SymbolRef::Func(FuncId::new(module.funcs.len() - 1));
+    module.datas.push(Data {
+        name: "lto_anchor".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: Some(".init_array.65535".to_string()),
+        init: Some(DataInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: vec![Reloc {
+                offset: 0,
+                target,
+                addend: 0,
+            }],
+        }),
+    });
+}
+
+struct Scenario {
+    units: Vec<Module>,
+    own: Module,
+    keep: BTreeSet<String>,
+}
+
+fn scenario(module: &Module, exports: &[FuncId], prng: &mut Prng) -> Scenario {
+    let mut base = module.clone();
+    for function in base.funcs.iter_mut() {
+        if function.body.is_some() && function.linkage == Linkage::Local {
+            function.linkage = Linkage::Export;
+        }
+    }
+    for data in base.datas.iter_mut() {
+        if data.init.is_some() && data.linkage == Linkage::Local {
+            data.linkage = Linkage::Export;
+        }
+    }
+    let units = prng.between(1, UNITS_MAX);
+    let owner_of_func: Vec<u64> = base.funcs.iter().map(|_| prng.below(units + 1)).collect();
+    let owner_of_data: Vec<u64> = base.datas.iter().map(|_| prng.below(units + 1)).collect();
+    let mut parts: Vec<Module> = (0..=units)
+        .map(|index| part(&base, &owner_of_func, &owner_of_data, index))
+        .collect();
+    for module in parts.iter_mut() {
+        if prng.chance(600) {
+            add_anchored_local(module, prng);
+        }
+    }
+    let own_index = units as usize;
+    let defined_upstream: Vec<usize> = (0..base.funcs.len())
+        .filter(|index| base.funcs[*index].body.is_some() && owner_of_func[*index] != units)
+        .collect();
+    if !defined_upstream.is_empty() && prng.chance(500) {
+        let index = *prng.pick(&defined_upstream);
+        let unit = owner_of_func[index] as usize;
+        parts[unit].funcs[index].linkage = Linkage::Weak;
+        let body: Option<Body> = parts[unit].funcs[index].body.clone();
+        let own = &mut parts[own_index].funcs[index];
+        own.body = body;
+        own.linkage = Linkage::Export;
+    }
+    let mut keep: BTreeSet<String> = exports.iter().map(|func| base.funcs[func.index()].name.clone()).collect();
+    if let Some(data) = base.datas.first()
+        && prng.chance(500)
+    {
+        keep.insert(data.name.clone());
+    }
+    let own = parts.pop().expect("own part");
+    Scenario { units: parts, own, keep }
+}
+
+fn edit_constant(module: &mut Module, prng: &mut Prng) {
+    let candidates: Vec<(usize, usize)> = module
+        .funcs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
+        .flat_map(|(index, body)| {
+            body.insts
+                .iter()
+                .enumerate()
+                .filter(|(_, inst)| matches!(inst, InstData::Iconst { .. }))
+                .map(move |(inst, _)| (index, inst))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let (func, inst) = *prng.pick(&candidates);
+    if let Some(InstData::Iconst { imm, .. }) = module.funcs[func].body.as_mut().map(|body| &mut body.insts[inst]) {
+        *imm ^= 1;
+    }
+}
+
+pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let generated = generate(seed);
+    let mut prng = Prng::new(seed ^ 0x6c74_6f66_6173_7431);
+    let scenario = scenario(&generated.module, &generated.exports, &mut prng);
+    let Ok(upstream) = link_modules_owned(scenario.units.clone()) else {
+        return Ok(());
+    };
+    let keep_set = scenario.keep.clone();
+    let keep = move |name: &str| keep_set.contains(name);
+    let none = BTreeMap::new();
+    for target in [Target::X86_64Linux, Target::Aarch64Linux] {
+        let context = KeyContext {
+            target,
+            opt: OptLevel::Speed,
+            salt: [seed as u8 ^ 0x5a; SALT_BYTES],
+        };
+        let image = summarize(&upstream, &context, &none);
+        let decoded = decode_image(&encode_image(&image)).map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
+        if decoded != image {
+            return Err(violation(
+                "LtoImageRoundTrip",
+                seed,
+                "decode(encode(image)) differs".to_string(),
+                &upstream,
+            ));
+        }
+        let store = MemoryStore::default();
+        let mut own = scenario.own.clone();
+        for round in 0..2 {
+            let identities = round == 1;
+            let reference = reference_link_and_generate(ReferenceInput {
+                upstream: upstream.clone(),
+                upstream_precompiled: &none,
+                own: own.clone(),
+                own_precompiled: &none,
+                keep: &keep,
+                context: &context,
+                store: &store,
+                threads: THREADS,
+                identities,
+            });
+            let reference = match reference {
+                Ok((bytes, _)) => bytes,
+                Err(LtoError::Backend(BackendError::Unsupported { what, .. })) => {
+                    *stats.unsupported.entry(format!("lto: {what}")).or_insert(0) += 1;
+                    break;
+                }
+                Err(LtoError::Link(_)) => break,
+                Err(error) => return Err(violation("LtoReference", seed, format!("{target:?}: {error}"), &own)),
+            };
+            let fast = link_and_generate(&LtoInput {
+                image: &decoded,
+                own: &own,
+                own_precompiled: &none,
+                keep: &keep,
+                context: &context,
+                store: &store,
+                threads: THREADS,
+                identities,
+            });
+            match fast {
+                Ok((bytes, fast_stats)) if bytes == reference => {
+                    stats.keys += fast_stats.functions as u64;
+                }
+                Ok((bytes, fast_stats)) => {
+                    return Err(violation(
+                        "LtoFastMismatch",
+                        seed,
+                        format!(
+                            "{target:?} round {round}: incremental LTO object ({} bytes, {fast_stats:?}) differs from the reference ({} bytes)",
+                            bytes.len(),
+                            reference.len()
+                        ),
+                        &own,
+                    ));
+                }
+                Err(error) => return Err(violation("LtoFastError", seed, format!("{target:?} round {round}: {error}"), &own)),
+            }
+            edit_constant(&mut own, &mut prng);
+        }
+    }
+    Ok(())
+}

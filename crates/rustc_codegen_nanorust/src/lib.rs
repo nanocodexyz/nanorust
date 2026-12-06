@@ -32,6 +32,7 @@ mod fncache;
 mod intrinsics;
 mod lower;
 mod lto;
+mod ltocache;
 mod module;
 mod monocache;
 mod neon;

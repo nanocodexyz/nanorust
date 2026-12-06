@@ -407,7 +407,10 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Incremental => incr::check(seed, settings, &mut stats)?,
             Check::Syntax => syntax::check(seed, settings, &mut stats)?,
             Check::Export => export::check(seed, settings, &mut stats)?,
-            Check::FunctionCache => ir::fncache::check(seed, &mut stats)?,
+            Check::FunctionCache => {
+                ir::fncache::check(seed, &mut stats)?;
+                ir::lto::check(seed, &mut stats)?;
+            }
         }
     }
     Ok(stats)

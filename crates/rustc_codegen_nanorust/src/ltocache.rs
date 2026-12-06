@@ -1,0 +1,191 @@
+use crate::driver::{NanoModule, component, lto_threads, merge_for_lto, since_start, timing};
+use nanorust_backend::Precompiled;
+use nanorust_fncache::{KeyContext, digest};
+use nanorust_lto::{
+    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, link_and_generate, reference_link_and_generate, summarize,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const IMAGE_DIRECTORY: &str = "lto";
+pub const IMAGE_SCHEMA: &[u8] = b"nanorust-lto-image-1";
+pub const BOUND_NS_PER_IMAGE_BYTE_DIVISOR: u64 = 10;
+pub const BOUND_NS_PER_FUNCTION_INCREMENTAL: u64 = 50;
+
+pub enum Output {
+    Object(Vec<u8>),
+    Module(NanoModule),
+}
+
+fn enabled() -> bool {
+    std::env::var("NANORUST_LTO_IMAGE").map_or(true, |value| value != "0")
+        && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0")
+}
+
+fn identity(rlibs: &[PathBuf], context: &KeyContext) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::with_capacity(64 + rlibs.len() * 96);
+    bytes.extend_from_slice(IMAGE_SCHEMA);
+    bytes.extend_from_slice(format!("{:?} {:?}", context.target, context.opt).as_bytes());
+    bytes.extend_from_slice(&context.salt);
+    for rlib in rlibs {
+        let metadata = std::fs::metadata(rlib).ok()?;
+        let path = rlib.as_os_str().as_encoded_bytes();
+        bytes.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(path);
+        bytes.extend_from_slice(&metadata.len().to_le_bytes());
+        bytes.extend_from_slice(&metadata.mtime().to_le_bytes());
+        bytes.extend_from_slice(&metadata.mtime_nsec().to_le_bytes());
+        bytes.extend_from_slice(&metadata.ino().to_le_bytes());
+    }
+    Some(digest(&bytes).hex())
+}
+
+fn write_image(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else { return };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let temporary = parent.join(format!(".image.{}.tmp", std::process::id()));
+    if std::fs::write(&temporary, bytes).is_err() || std::fs::rename(&temporary, path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+pub fn fat_lto(
+    parts: Vec<NanoModule>,
+    exported_symbols_for_lto: &[String],
+    each_linked_rlib_for_lto: &[PathBuf],
+) -> Result<Output, String> {
+    let open = if enabled() { crate::fncache::open() } else { None };
+    let Some((store, salt)) = open else {
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(Output::Module);
+    };
+    let Some(first) = parts.first() else {
+        return Err("nanorust: -C lto without modules".to_string());
+    };
+    if first.dump.is_some() || first.lower_only || !first.codegen {
+        return merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).map(Output::Module);
+    }
+    let (target, opt) = (first.target, first.opt);
+    let threads = lto_threads();
+    since_start("crate modules lowered");
+    let context = KeyContext { target, opt, salt };
+    let mut own_precompiled: BTreeMap<String, Precompiled> = BTreeMap::new();
+    let mut own_parts = Vec::with_capacity(parts.len());
+    for part in parts {
+        own_parts.push(part.module);
+        own_precompiled.extend(part.precompiled);
+    }
+    let start = Instant::now();
+    let mut own =
+        nanorust_ir::link_modules_owned(own_parts).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
+    nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+    timing(&format!("optimize own modules ({} functions)", own.funcs.len()), start);
+    component("optimize", start, 0);
+    let exported: BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
+    let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
+    let identities = crate::fncache::identities();
+    let image_path = crate::fncache::root()
+        .zip(identity(each_linked_rlib_for_lto, &context))
+        .map(|(root, id)| root.join(IMAGE_DIRECTORY).join(format!("{id}.img")));
+    if let Some(path) = &image_path
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let start = Instant::now();
+        match decode_image(&bytes) {
+            Ok(image) if image.target == target && image.opt == opt && image.salt == salt => {
+                timing(
+                    &format!("load LTO image ({} functions, {} bytes)", image.funcs.len(), bytes.len()),
+                    start,
+                );
+                component("lto-image", start, bytes.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
+                let start = Instant::now();
+                let input = LtoInput {
+                    image: &image,
+                    own: &own,
+                    own_precompiled: &own_precompiled,
+                    keep: &keep,
+                    context: &context,
+                    store: &store,
+                    threads,
+                    identities,
+                };
+                match link_and_generate(&input) {
+                    Ok((object, stats)) => {
+                        timing(&format!("incremental LTO: {stats:?}"), start);
+                        component("lto-incremental", start, stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL);
+                        return Ok(Output::Object(object));
+                    }
+                    Err(LtoError::Miss { symbol }) => timing(&format!("incremental LTO has no record for {symbol}; full LTO"), start),
+                    Err(error) => return Err(format!("nanorust: incremental LTO: {error}")),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => timing(&format!("LTO image unreadable ({error}); full LTO"), start),
+        }
+    }
+    let start = Instant::now();
+    let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
+    timing(&format!("load {} upstream IR units", upstream.units.len()), start);
+    component("lto-load", start, 0);
+    let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
+    let mut upstream_precompiled: BTreeMap<String, Precompiled> = BTreeMap::new();
+    let mut units = Vec::with_capacity(upstream.units.len());
+    for (module, helpers) in upstream.units {
+        units.push(module);
+        upstream_precompiled.extend(helpers);
+    }
+    if units.is_empty() || foreign {
+        let mut precompiled = own_precompiled;
+        precompiled.extend(upstream_precompiled);
+        let mut ir = Vec::with_capacity(1 + units.len());
+        ir.push(own);
+        ir.extend(units);
+        let linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
+        return Ok(Output::Module(NanoModule {
+            module: linked,
+            target,
+            opt,
+            dump: None,
+            lower_only: false,
+            codegen: true,
+            precompiled,
+            threads,
+            optimized: true,
+        }));
+    }
+    let start = Instant::now();
+    let upstream_module =
+        nanorust_ir::link_modules_owned(units).map_err(|error| format!("nanorust: linking upstream modules for -C lto: {error}"))?;
+    timing(&format!("link {} upstream functions", upstream_module.funcs.len()), start);
+    component("lto-link", start, 0);
+    if let Some(path) = &image_path {
+        let start = Instant::now();
+        let image = summarize(&upstream_module, &context, &upstream_precompiled);
+        write_image(path, &encode_image(&image));
+        timing("write LTO image", start);
+    }
+    let start = Instant::now();
+    let (object, stats) = reference_link_and_generate(ReferenceInput {
+        upstream: upstream_module,
+        upstream_precompiled: &upstream_precompiled,
+        own,
+        own_precompiled: &own_precompiled,
+        keep: &keep,
+        context: &context,
+        store: &store,
+        threads,
+        identities,
+    })
+    .map_err(|error| match error {
+        LtoError::Backend(nanorust_backend::BackendError::Unsupported { symbol, what }) => {
+            format!("{} {what} (in {symbol})", crate::UNSUPPORTED_PREFIX)
+        }
+        other => format!("nanorust: LTO: {other}"),
+    })?;
+    timing(&format!("full LTO: {stats:?}"), start);
+    component("lto-full", start, 0);
+    Ok(Output::Object(object))
+}

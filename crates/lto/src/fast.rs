@@ -1,0 +1,741 @@
+use crate::image::Image;
+use nanorust_backend::{BackendError, CodeGenerator, CodeReloc, CodeTarget, CompiledFunction, Precompiled};
+use nanorust_fncache::{Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id};
+use nanorust_ir::{
+    Body, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, LinkError, Linkage, Module, Signature, SymbolRef,
+    Visibility,
+};
+use nanorust_sim_core::{Canary, armed};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+pub const OWN_MODULE_INDEX: usize = 1;
+pub const CHUNK_FUNCTIONS: usize = 64;
+
+#[derive(Debug)]
+pub enum LtoError {
+    Link(LinkError),
+    Miss { symbol: String },
+    Backend(BackendError),
+}
+
+impl fmt::Display for LtoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LtoError::Link(error) => write!(f, "linking for LTO: {error}"),
+            LtoError::Miss { symbol } => write!(f, "no function record for upstream {symbol}"),
+            LtoError::Backend(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+pub struct LtoInput<'a> {
+    pub image: &'a Image,
+    pub own: &'a Module,
+    pub own_precompiled: &'a BTreeMap<String, Precompiled>,
+    pub keep: &'a (dyn Fn(&str) -> bool + Sync),
+    pub context: &'a KeyContext,
+    pub store: &'a (dyn RecordStore + Sync),
+    pub threads: usize,
+    pub identities: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct FastStats {
+    pub functions: usize,
+    pub datas: usize,
+    pub internalized: usize,
+    pub removed_funcs: usize,
+    pub removed_datas: usize,
+    pub hits: usize,
+    pub own_misses: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Src {
+    None,
+    Image(u32),
+    Own(u32),
+}
+
+struct MFunc<'a> {
+    name: Cow<'a, str>,
+    sig: &'a Signature,
+    linkage: Linkage,
+    visibility: Visibility,
+    target_features: u64,
+    inline: InlineHint,
+    cold: bool,
+    src: Src,
+}
+
+enum DSrc<'a> {
+    Image(&'a Data),
+    Own(Data),
+}
+
+struct MData<'a> {
+    src: DSrc<'a>,
+    linkage: Linkage,
+}
+
+impl MData<'_> {
+    fn data(&self) -> &Data {
+        match &self.src {
+            DSrc::Image(data) => data,
+            DSrc::Own(data) => data,
+        }
+    }
+}
+
+fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
+    match (existing, incoming) {
+        (_, Linkage::Import) => Some(false),
+        (Linkage::Import, _) => Some(true),
+        (Linkage::Weak, Linkage::Export) => Some(true),
+        (Linkage::Weak, Linkage::Weak) | (Linkage::Export, Linkage::Weak) => Some(false),
+        _ => None,
+    }
+}
+
+struct Names<'a> {
+    image: HashMap<&'a str, SymbolRef>,
+    own: HashMap<String, SymbolRef>,
+}
+
+impl Names<'_> {
+    fn get(&self, name: &str) -> Option<SymbolRef> {
+        self.image.get(name).or_else(|| self.own.get(name)).copied()
+    }
+
+    fn unique_local(&self, name: &str) -> String {
+        if self.get(name).is_none() {
+            return name.to_string();
+        }
+        let mut attempt = 0usize;
+        loop {
+            let candidate = format!("{name}.lto{OWN_MODULE_INDEX}.{attempt}");
+            if self.get(&candidate).is_none() {
+                return candidate;
+            }
+            attempt += 1;
+        }
+    }
+}
+
+fn body_refs(body: &Body, mut each: impl FnMut(SymbolRef)) {
+    for inst in &body.insts {
+        match inst {
+            InstData::FuncAddr { func } => each(SymbolRef::Func(*func)),
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => each(SymbolRef::Data(*data)),
+            InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::Invoke {
+                callee: Callee::Direct(func),
+                ..
+            } => each(SymbolRef::Func(*func)),
+            _ => {}
+        }
+    }
+}
+
+fn remap_body(body: &mut Body, map: &dyn Fn(SymbolRef) -> SymbolRef) {
+    let func = |id: FuncId| match map(SymbolRef::Func(id)) {
+        SymbolRef::Func(id) => id,
+        SymbolRef::Data(_) => unreachable!("functions map to functions"),
+    };
+    let data = |id: DataId| match map(SymbolRef::Data(id)) {
+        SymbolRef::Data(id) => id,
+        SymbolRef::Func(_) => unreachable!("data maps to data"),
+    };
+    for inst in body.insts.iter_mut() {
+        match inst {
+            InstData::FuncAddr { func: target } => *target = func(*target),
+            InstData::DataAddr { data: target, .. } | InstData::TlsAddr { data: target } => *target = data(*target),
+            InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => {
+                if let Callee::Direct(target) = callee {
+                    *target = func(*target);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Final<'a> {
+    shell: Module,
+    srcs: Vec<Src>,
+    defined: Vec<bool>,
+    func_of_m: Vec<u32>,
+    data_of_m: Vec<u32>,
+    own_func_map: Vec<FuncId>,
+    own_data_map: Vec<DataId>,
+    image: &'a Image,
+}
+
+const DEAD: u32 = u32::MAX;
+
+impl Final<'_> {
+    fn to_final(&self, target: SymbolRef) -> SymbolRef {
+        match target {
+            SymbolRef::Func(func) => {
+                let id = self.func_of_m[func.index()];
+                assert!(id != DEAD, "live code refers only to live functions");
+                SymbolRef::Func(FuncId(id))
+            }
+            SymbolRef::Data(data) => {
+                let id = self.data_of_m[data.index()];
+                assert!(id != DEAD, "live code refers only to live data");
+                SymbolRef::Data(DataId(id))
+            }
+        }
+    }
+
+    fn own_to_m(&self, target: SymbolRef) -> SymbolRef {
+        match target {
+            SymbolRef::Func(func) => SymbolRef::Func(self.own_func_map[func.index()]),
+            SymbolRef::Data(data) => SymbolRef::Data(self.own_data_map[data.index()]),
+        }
+    }
+
+    fn decl(&self, target: SymbolRef) -> Decl<'_> {
+        match target {
+            SymbolRef::Func(func) => {
+                let function = &self.shell.funcs[func.index()];
+                Decl::Func {
+                    sig: &function.sig,
+                    linkage: function.linkage,
+                    visibility: function.visibility,
+                    defined: self.defined[func.index()],
+                }
+            }
+            SymbolRef::Data(data) => Decl::of(&self.shell, SymbolRef::Data(data)),
+        }
+    }
+}
+
+struct Worker {
+    keyer: Keyer,
+    record: Vec<u8>,
+    refs: Vec<SymbolRef>,
+    generator: Option<Box<dyn CodeGenerator>>,
+    hits: usize,
+    own_misses: usize,
+}
+
+type Done = (usize, Result<(CompiledFunction, Key, Key), LtoError>);
+
+impl Worker {
+    fn generate(
+        &mut self,
+        fin: &Final<'_>,
+        input: &LtoInput<'_>,
+        index: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(CompiledFunction, Key, Key), LtoError> {
+        let body_hash = match fin.srcs[index] {
+            Src::Image(source) => {
+                self.refs.clear();
+                for target in fin.image.refs_of(source as usize) {
+                    self.refs.push(fin.to_final(*target));
+                }
+                fin.image.funcs[source as usize].body_hash
+            }
+            Src::Own(source) => {
+                let hash = self.keyer.body_hash(input.own, FuncId(source), input.context);
+                self.refs.clear();
+                for target in self.keyer.refs() {
+                    self.refs.push(fin.to_final(fin.own_to_m(*target)));
+                }
+                hash
+            }
+            Src::None => unreachable!("only defined functions are generated"),
+        };
+        let refs = std::mem::take(&mut self.refs);
+        let key = self.keyer.finish(body_hash, refs.iter().map(|target| fin.decl(*target)));
+        let link = if input.identities {
+            link_id(&fin.shell, key, &refs, scratch)
+        } else {
+            Key([0, 0])
+        };
+        let result = self.lookup_or_compile(fin, input, index, key, &refs);
+        self.refs = refs;
+        result.map(|code| (code, key, link))
+    }
+
+    fn lookup_or_compile(
+        &mut self,
+        fin: &Final<'_>,
+        input: &LtoInput<'_>,
+        index: usize,
+        key: Key,
+        refs: &[SymbolRef],
+    ) -> Result<CompiledFunction, LtoError> {
+        if input.store.get(key, &mut self.record)
+            && let Ok(code) = decode(key, &self.record, refs)
+        {
+            self.hits += 1;
+            return Ok(code);
+        }
+        let Src::Own(source) = fin.srcs[index] else {
+            return Err(LtoError::Miss {
+                symbol: fin.shell.funcs[index].name.clone(),
+            });
+        };
+        self.own_misses += 1;
+        input.store.missed(key, &fin.shell.funcs[index].name);
+        let own_refs = self.keyer.refs().to_vec();
+        let (mini, mini_refs) = mini_module(fin, input.own, source as usize, index, &own_refs);
+        let generator = self
+            .generator
+            .get_or_insert_with(|| nanorust_backend::code_generator(input.context.target));
+        let code = generator
+            .compile_function(&mini, FuncId(0), input.context.opt)
+            .map_err(LtoError::Backend)?;
+        let position = |target: SymbolRef| mini_refs.iter().position(|candidate| *candidate == target).map(|at| at as u32);
+        if encode(key, &code, position, &mut self.record) {
+            input.store.put(key, &self.record);
+        }
+        let to_final = |target: &CodeTarget| match target {
+            CodeTarget::Symbol(symbol) => CodeTarget::Symbol(refs[position(*symbol).expect("mini code refers to its references") as usize]),
+            CodeTarget::Extern(name) => CodeTarget::Extern(name.clone()),
+        };
+        Ok(CompiledFunction {
+            relocs: code
+                .relocs
+                .iter()
+                .map(|reloc| CodeReloc {
+                    offset: reloc.offset,
+                    kind: reloc.kind,
+                    target: to_final(&reloc.target),
+                    addend: reloc.addend,
+                })
+                .collect(),
+            personality: code.personality.as_ref().map(to_final),
+            code: code.code,
+            align: code.align,
+            cfi: code.cfi,
+            call_sites: code.call_sites,
+        })
+    }
+}
+
+fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_refs: &[SymbolRef]) -> (Module, Vec<SymbolRef>) {
+    let shell = &fin.shell;
+    let function = &shell.funcs[index];
+    let mut mini = Module::new();
+    mini.sigs = own.sigs.clone();
+    mini.funcs.push(Function {
+        body: None,
+        ..function.clone()
+    });
+    let mut mini_refs: Vec<SymbolRef> = Vec::with_capacity(own_refs.len());
+    let mut map: HashMap<SymbolRef, SymbolRef> = HashMap::with_capacity(own_refs.len());
+    for own_ref in own_refs {
+        let target = fin.to_final(fin.own_to_m(*own_ref));
+        let mini_ref = match target {
+            SymbolRef::Func(func) if func.index() == index => SymbolRef::Func(FuncId(0)),
+            SymbolRef::Func(func) => {
+                let callee = &shell.funcs[func.index()];
+                mini.funcs.push(Function {
+                    body: fin.defined[func.index()].then(Body::default),
+                    ..callee.clone()
+                });
+                SymbolRef::Func(FuncId::new(mini.funcs.len() - 1))
+            }
+            SymbolRef::Data(data) => {
+                let data = &shell.datas[data.index()];
+                mini.datas.push(Data {
+                    init: data.init.as_ref().map(|_| DataInit::Zeros(0)),
+                    section: None,
+                    ..data.clone()
+                });
+                SymbolRef::Data(DataId::new(mini.datas.len() - 1))
+            }
+        };
+        mini_refs.push(mini_ref);
+        map.insert(*own_ref, mini_ref);
+    }
+    let mut body = own.funcs[source].body.clone().expect("own functions generated here have bodies");
+    remap_body(&mut body, &|target| map[&target]);
+    mini.funcs[0].body = Some(body);
+    (mini, mini_refs)
+}
+
+pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), LtoError> {
+    let image = input.image;
+    let own = input.own;
+    let mut stats = FastStats::default();
+    let mut names = Names {
+        image: HashMap::with_capacity(image.funcs.len() + image.datas.len()),
+        own: HashMap::new(),
+    };
+    let mut funcs: Vec<MFunc<'_>> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
+    for (index, function) in image.funcs.iter().enumerate() {
+        names.image.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
+        funcs.push(MFunc {
+            name: Cow::Borrowed(function.name.as_str()),
+            sig: &image.sigs[function.sig as usize],
+            linkage: function.linkage,
+            visibility: function.visibility,
+            target_features: function.target_features,
+            inline: function.inline,
+            cold: function.cold,
+            src: if function.has_body { Src::Image(index as u32) } else { Src::None },
+        });
+    }
+    let mut datas: Vec<MData<'_>> = Vec::with_capacity(image.datas.len() + own.datas.len());
+    for (index, data) in image.datas.iter().enumerate() {
+        names.image.insert(data.name.as_str(), SymbolRef::Data(DataId::new(index)));
+        datas.push(MData {
+            src: DSrc::Image(data),
+            linkage: data.linkage,
+        });
+    }
+    let mut own_func_map: Vec<FuncId> = Vec::with_capacity(own.funcs.len());
+    for (index, function) in own.funcs.iter().enumerate() {
+        let own_src = if function.body.is_some() {
+            Src::Own(index as u32)
+        } else {
+            Src::None
+        };
+        if function.linkage == Linkage::Local {
+            let name = names.unique_local(&function.name);
+            let id = FuncId::new(funcs.len());
+            names.own.insert(name.clone(), SymbolRef::Func(id));
+            funcs.push(MFunc {
+                name: Cow::Owned(name),
+                sig: &function.sig,
+                linkage: Linkage::Local,
+                visibility: function.visibility,
+                target_features: function.target_features,
+                inline: function.inline,
+                cold: function.cold,
+                src: own_src,
+            });
+            own_func_map.push(id);
+            continue;
+        }
+        match names.get(&function.name) {
+            Some(SymbolRef::Func(id)) => {
+                let slot = &mut funcs[id.index()];
+                match prefer(slot.linkage, function.linkage) {
+                    Some(true) => {
+                        slot.linkage = function.linkage;
+                        slot.visibility = function.visibility;
+                        slot.sig = &function.sig;
+                        slot.target_features = function.target_features;
+                        slot.inline = function.inline;
+                        slot.cold = function.cold;
+                        if !armed(Canary::LtoFastKeepsUpstreamWeak) {
+                            slot.src = own_src;
+                        }
+                    }
+                    Some(false) => {}
+                    None => {
+                        return Err(LtoError::Link(LinkError::DuplicateDefinition {
+                            name: function.name.clone(),
+                        }));
+                    }
+                }
+                own_func_map.push(id);
+            }
+            Some(SymbolRef::Data(_)) => {
+                return Err(LtoError::Link(LinkError::KindMismatch {
+                    name: function.name.clone(),
+                }));
+            }
+            None => {
+                let id = FuncId::new(funcs.len());
+                names.own.insert(function.name.clone(), SymbolRef::Func(id));
+                funcs.push(MFunc {
+                    name: Cow::Borrowed(function.name.as_str()),
+                    sig: &function.sig,
+                    linkage: function.linkage,
+                    visibility: function.visibility,
+                    target_features: function.target_features,
+                    inline: function.inline,
+                    cold: function.cold,
+                    src: if function.linkage != Linkage::Import { own_src } else { Src::None },
+                });
+                own_func_map.push(id);
+            }
+        }
+    }
+    let mut own_data_map: Vec<DataId> = Vec::with_capacity(own.datas.len());
+    let mut own_data_slots: Vec<(usize, usize)> = Vec::new();
+    for (index, data) in own.datas.iter().enumerate() {
+        let empty = Data {
+            init: None,
+            ..data.clone()
+        };
+        if data.linkage == Linkage::Local {
+            let name = names.unique_local(&data.name);
+            let id = DataId::new(datas.len());
+            names.own.insert(name.clone(), SymbolRef::Data(id));
+            datas.push(MData {
+                src: DSrc::Own(Data { name, ..empty }),
+                linkage: Linkage::Local,
+            });
+            own_data_slots.push((id.index(), index));
+            own_data_map.push(id);
+            continue;
+        }
+        match names.get(&data.name) {
+            Some(SymbolRef::Data(id)) => {
+                match prefer(datas[id.index()].linkage, data.linkage) {
+                    Some(true) => {
+                        datas[id.index()] = MData {
+                            linkage: empty.linkage,
+                            src: DSrc::Own(empty),
+                        };
+                        own_data_slots.push((id.index(), index));
+                    }
+                    Some(false) => {}
+                    None => return Err(LtoError::Link(LinkError::DuplicateDefinition { name: data.name.clone() })),
+                }
+                own_data_map.push(id);
+            }
+            Some(SymbolRef::Func(_)) => return Err(LtoError::Link(LinkError::KindMismatch { name: data.name.clone() })),
+            None => {
+                let id = DataId::new(datas.len());
+                names.own.insert(data.name.clone(), SymbolRef::Data(id));
+                let defined = data.linkage != Linkage::Import;
+                datas.push(MData {
+                    linkage: empty.linkage,
+                    src: DSrc::Own(empty),
+                });
+                if defined {
+                    own_data_slots.push((id.index(), index));
+                }
+                own_data_map.push(id);
+            }
+        }
+    }
+    let own_to_m = |target: SymbolRef| match target {
+        SymbolRef::Func(func) => SymbolRef::Func(own_func_map[func.index()]),
+        SymbolRef::Data(data) => SymbolRef::Data(own_data_map[data.index()]),
+    };
+    for (slot, index) in own_data_slots {
+        let source = &own.datas[index];
+        let mut init = source.init.clone();
+        if let Some(DataInit::Bytes { relocs, .. }) = &mut init {
+            for reloc in relocs.iter_mut() {
+                reloc.target = own_to_m(reloc.target);
+            }
+        }
+        let DSrc::Own(data) = &mut datas[slot].src else {
+            unreachable!("own data slots hold own data");
+        };
+        data.align = source.align;
+        data.mutable = source.mutable;
+        data.tls = source.tls;
+        data.init = init;
+    }
+    let keep = input.keep;
+    for function in funcs.iter_mut() {
+        if function.src != Src::None && function.linkage != Linkage::Local && !keep(&function.name) {
+            function.linkage = Linkage::Local;
+            stats.internalized += 1;
+        }
+    }
+    for item in datas.iter_mut() {
+        let data = item.data();
+        if data.init.is_some() && item.linkage != Linkage::Local && data.section.is_none() && !keep(&data.name) {
+            item.linkage = Linkage::Local;
+            stats.internalized += 1;
+        }
+    }
+    let mut precompiled = image.precompiled.clone();
+    precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
+    let roots: BTreeSet<&str> = precompiled
+        .iter()
+        .filter(|(name, helper)| helper.linkage != Linkage::Local && keep(name))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut live_funcs = vec![false; funcs.len()];
+    let mut live_datas = vec![false; datas.len()];
+    let mut work: Vec<SymbolRef> = Vec::new();
+    for (index, function) in funcs.iter().enumerate() {
+        if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
+            work.push(SymbolRef::Func(FuncId::new(index)));
+        }
+    }
+    for (index, item) in datas.iter().enumerate() {
+        if (item.linkage != Linkage::Local && item.linkage != Linkage::Import) || item.data().section.is_some() {
+            work.push(SymbolRef::Data(DataId::new(index)));
+        }
+    }
+    for name in &roots {
+        if let Some(target) = names.get(name) {
+            work.push(target);
+        }
+    }
+    while let Some(item) = work.pop() {
+        match item {
+            SymbolRef::Func(func) => {
+                if live_funcs[func.index()] {
+                    continue;
+                }
+                live_funcs[func.index()] = true;
+                match funcs[func.index()].src {
+                    Src::Image(source) => work.extend_from_slice(image.refs_of(source as usize)),
+                    Src::Own(source) => {
+                        let body = own.funcs[source as usize].body.as_ref().expect("own source has a body");
+                        body_refs(body, |target| work.push(own_to_m(target)));
+                    }
+                    Src::None => {}
+                }
+            }
+            SymbolRef::Data(data) => {
+                if live_datas[data.index()] {
+                    continue;
+                }
+                live_datas[data.index()] = true;
+                if let Some(DataInit::Bytes { relocs, .. }) = &datas[data.index()].data().init {
+                    work.extend(relocs.iter().map(|reloc| reloc.target));
+                }
+            }
+        }
+    }
+    let mut func_of_m = vec![DEAD; funcs.len()];
+    let mut data_of_m = vec![DEAD; datas.len()];
+    let mut shell = Module::new();
+    let mut srcs: Vec<Src> = Vec::new();
+    let mut defined: Vec<bool> = Vec::new();
+    for (index, function) in funcs.iter().enumerate() {
+        if !live_funcs[index] {
+            stats.removed_funcs += 1;
+            continue;
+        }
+        func_of_m[index] = shell.funcs.len() as u32;
+        shell.funcs.push(Function {
+            name: function.name.to_string(),
+            sig: function.sig.clone(),
+            linkage: function.linkage,
+            visibility: function.visibility,
+            target_features: function.target_features,
+            inline: function.inline,
+            cold: function.cold,
+            body: None,
+        });
+        srcs.push(function.src);
+        defined.push(function.src != Src::None);
+    }
+    let mut live_data_count = 0u32;
+    for index in 0..datas.len() {
+        if !live_datas[index] {
+            stats.removed_datas += 1;
+            continue;
+        }
+        data_of_m[index] = live_data_count;
+        live_data_count += 1;
+    }
+    for (index, item) in datas.iter().enumerate() {
+        if !live_datas[index] {
+            continue;
+        }
+        let mut data = item.data().clone();
+        data.linkage = item.linkage;
+        if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
+            for reloc in relocs.iter_mut() {
+                reloc.target = match reloc.target {
+                    SymbolRef::Func(func) => SymbolRef::Func(FuncId(func_of_m[func.index()])),
+                    SymbolRef::Data(data) => SymbolRef::Data(DataId(data_of_m[data.index()])),
+                };
+            }
+        }
+        shell.datas.push(data);
+    }
+    drop(funcs);
+    stats.functions = shell.funcs.len();
+    stats.datas = shell.datas.len();
+    let fin = Final {
+        shell,
+        srcs,
+        defined,
+        func_of_m,
+        data_of_m,
+        own_func_map,
+        own_data_map,
+        image,
+    };
+    let count = fin.shell.funcs.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<(Vec<Done>, usize, usize)> = Vec::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..input.threads.clamp(1, count.max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut worker = Worker {
+                        keyer: Keyer::new(),
+                        record: Vec::new(),
+                        refs: Vec::new(),
+                        generator: None,
+                        hits: 0,
+                        own_misses: 0,
+                    };
+                    let mut scratch: Vec<u8> = Vec::new();
+                    let mut done: Vec<Done> = Vec::new();
+                    loop {
+                        let start = next.fetch_add(CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
+                        if start >= count {
+                            break;
+                        }
+                        for index in start..(start + CHUNK_FUNCTIONS).min(count) {
+                            if !fin.defined[index] {
+                                continue;
+                            }
+                            done.push((index, worker.generate(&fin, input, index, &mut scratch)));
+                        }
+                    }
+                    (done, worker.hits, worker.own_misses)
+                })
+            })
+            .collect();
+        for worker in workers {
+            parts.push(worker.join().expect("LTO worker panicked"));
+        }
+    });
+    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
+    let mut ids: Vec<FnId> = Vec::new();
+    let mut first_error: Option<(usize, LtoError)> = None;
+    for (done, hits, own_misses) in parts {
+        stats.hits += hits;
+        stats.own_misses += own_misses;
+        for (index, result) in done {
+            match result {
+                Ok((code, key, link)) => {
+                    compiled[index] = Some(code);
+                    if input.identities {
+                        ids.push(FnId {
+                            func: index,
+                            code: key,
+                            link,
+                        });
+                    }
+                }
+                Err(error) => {
+                    if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
+                        first_error = Some((index, error));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    let target = input.context.target;
+    let bytes = if input.identities && target.format() == nanorust_object::Format::Elf {
+        let mut table = Vec::new();
+        encode_fnids(&fin.shell, &mut ids, &mut table);
+        nanorust_backend::write_object_extra(&fin.shell, target, &compiled, &precompiled, true, &[(FNID_SECTION, &table)])
+    } else {
+        nanorust_backend::write_object_sections(&fin.shell, target, &compiled, &precompiled, true)
+    };
+    bytes.map(|bytes| (bytes, stats)).map_err(LtoError::Backend)
+}

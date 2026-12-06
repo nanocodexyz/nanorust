@@ -396,6 +396,10 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             Err(error) => return Err(format!("nanorust backend failed on {name}: {error}")),
         }
     };
+    write_compiled(cgcx, bytes, kind, name)
+}
+
+pub(crate) fn write_compiled(cgcx: &CodegenContext, bytes: Vec<u8>, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
     let path = cgcx.output_filenames.temp_path_for_cgu(OutputType::Object, &name);
     std::fs::write(&path, bytes).map_err(|error| format!("writing {}: {error}", path.display()))?;
     Ok(CompiledModule {
@@ -418,7 +422,7 @@ fn ir_only(cgcx: &CodegenContext, target: Target) -> bool {
         && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
 }
 
-fn merge_for_lto(
+pub(crate) fn merge_for_lto(
     parts: Vec<NanoModule>,
     exported_symbols_for_lto: &[String],
     each_linked_rlib_for_lto: &[PathBuf],
@@ -558,10 +562,13 @@ impl WriteBackendMethods for Driver {
                 )),
             }
         }
-        let module =
-            merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).unwrap_or_else(|error| dcx.handle().fatal(error));
-        let name = name.unwrap_or_else(|| "lto".to_string());
-        emit_module(cgcx, module, ModuleKind::Regular, format!("{name}.lto")).unwrap_or_else(|error| dcx.handle().fatal(error))
+        let name = format!("{}.lto", name.unwrap_or_else(|| "lto".to_string()));
+        let emitted = match crate::ltocache::fat_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto) {
+            Ok(crate::ltocache::Output::Object(bytes)) => write_compiled(cgcx, bytes, ModuleKind::Regular, name),
+            Ok(crate::ltocache::Output::Module(module)) => emit_module(cgcx, module, ModuleKind::Regular, name),
+            Err(error) => Err(error),
+        };
+        emitted.unwrap_or_else(|error| dcx.handle().fatal(error))
     }
 
     fn run_thin_lto(

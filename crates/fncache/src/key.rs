@@ -1,9 +1,9 @@
 use nanorust_backend::{OptLevel, Target};
-use nanorust_ir::{Callee, DataId, FuncId, InstData, Module, SigId, SymbolRef};
+use nanorust_ir::{Callee, DataId, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility};
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 2;
+pub const KEY_SCHEMA: u32 = 3;
 pub const SALT_BYTES: usize = 32;
 const SECRET: [u64; 5] = [
     0xa076_1d64_78bd_642f,
@@ -41,6 +41,84 @@ pub struct KeyContext {
     pub target: Target,
     pub opt: OptLevel,
     pub salt: [u8; SALT_BYTES],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decl<'a> {
+    Func {
+        sig: &'a Signature,
+        linkage: Linkage,
+        visibility: Visibility,
+        defined: bool,
+    },
+    Data {
+        linkage: Linkage,
+        visibility: Visibility,
+        defined: bool,
+        tls: bool,
+        mutable: bool,
+        align: u32,
+    },
+}
+
+impl<'a> Decl<'a> {
+    pub fn of(module: &'a Module, target: SymbolRef) -> Decl<'a> {
+        match target {
+            SymbolRef::Func(func) => {
+                let function = module.func(func);
+                Decl::Func {
+                    sig: &function.sig,
+                    linkage: function.linkage,
+                    visibility: function.visibility,
+                    defined: function.body.is_some(),
+                }
+            }
+            SymbolRef::Data(data) => {
+                let data = module.data(data);
+                Decl::Data {
+                    linkage: data.linkage,
+                    visibility: data.visibility,
+                    defined: data.init.is_some(),
+                    tls: data.tls,
+                    mutable: data.mutable,
+                    align: data.align,
+                }
+            }
+        }
+    }
+
+    fn hash(&self, sink: &mut Sink<'_>) {
+        match *self {
+            Decl::Func {
+                sig,
+                linkage,
+                visibility,
+                defined,
+            } => {
+                0u8.hash(sink);
+                sig.hash(sink);
+                linkage.hash(sink);
+                visibility.hash(sink);
+                defined.hash(sink);
+            }
+            Decl::Data {
+                linkage,
+                visibility,
+                defined,
+                tls,
+                mutable,
+                align,
+            } => {
+                1u8.hash(sink);
+                linkage.hash(sink);
+                visibility.hash(sink);
+                defined.hash(sink);
+                tls.hash(sink);
+                mutable.hash(sink);
+                align.hash(sink);
+            }
+        }
+    }
 }
 
 struct Sink<'a>(&'a mut Vec<u8>);
@@ -130,6 +208,14 @@ impl Keyer {
     }
 
     pub fn key(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
+        let body = self.body_hash(module, func, context);
+        let refs = std::mem::take(&mut self.refs);
+        let key = self.finish(body, refs.iter().map(|target| Decl::of(module, *target)));
+        self.refs = refs;
+        key
+    }
+
+    pub fn body_hash(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
         self.begin(module);
         let function = module.func(func);
         let body = function.body.as_ref().expect("keyed functions have a body");
@@ -168,31 +254,21 @@ impl Keyer {
                 module.sig(sig).hash(&mut sink);
             }
         }
+        let key = digest(&bytes);
+        self.bytes = bytes;
+        key
+    }
+
+    pub fn finish<'a>(&mut self, body: Key, decls: impl ExactSizeIterator<Item = Decl<'a>>) -> Key {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.clear();
         {
             let mut sink = Sink(&mut bytes);
-            self.refs.len().hash(&mut sink);
+            sink.write(&body.to_bytes());
+            decls.len().hash(&mut sink);
             if !armed(Canary::FncacheIgnoresCalleeDecl) {
-                for target in &self.refs {
-                    match *target {
-                        SymbolRef::Func(callee) => {
-                            let callee = module.func(callee);
-                            0u8.hash(&mut sink);
-                            callee.sig.hash(&mut sink);
-                            callee.linkage.hash(&mut sink);
-                            callee.visibility.hash(&mut sink);
-                            callee.body.is_some().hash(&mut sink);
-                        }
-                        SymbolRef::Data(data) => {
-                            let data = module.data(data);
-                            1u8.hash(&mut sink);
-                            data.linkage.hash(&mut sink);
-                            data.visibility.hash(&mut sink);
-                            data.init.is_some().hash(&mut sink);
-                            data.tls.hash(&mut sink);
-                            data.mutable.hash(&mut sink);
-                            data.align.hash(&mut sink);
-                        }
-                    }
+                for decl in decls {
+                    decl.hash(&mut sink);
                 }
             }
         }

@@ -13,6 +13,7 @@ nanorust-ir = { path = "../ir" }
 nanorust-backend = { path = "../backend" }
 nanorust-fncache = { path = "../fncache" }
 nanorust-export = { path = "../export" }
+nanorust-lto = { path = "../lto" }
 nanorust-asm = { path = "../asm" }
 
 [package.metadata.rust-analyzer]
