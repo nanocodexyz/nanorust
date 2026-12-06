@@ -125,36 +125,902 @@ fn un_code(op: UnOp) -> u32 {
     }
 }
 
+struct PrevCopier<'a> {
+    prev: &'a nanorust_export::Record<'a>,
+    strs: Vec<u32>,
+    defs: Vec<u32>,
+    lists: Vec<u32>,
+    regions: Vec<u32>,
+    tys: Vec<u32>,
+    consts: Vec<u32>,
+    preds: Vec<u32>,
+    mcs: Vec<u32>,
+    gas: Vec<u32>,
+    mems: Vec<u32>,
+}
+
+impl<'a> PrevCopier<'a> {
+    fn new(prev: &'a nanorust_export::Record<'a>) -> PrevCopier<'a> {
+        PrevCopier {
+            prev,
+            strs: vec![NONE; prev.rows(S::StrEnd)],
+            defs: vec![NONE; prev.defs()],
+            lists: vec![NONE; prev.rows(S::ListStart)],
+            regions: vec![NONE; prev.rows(S::RegKind)],
+            tys: vec![NONE; prev.rows(S::TyKind)],
+            consts: vec![NONE; prev.rows(S::ConstKind)],
+            preds: vec![NONE; prev.rows(S::PredKind)],
+            mcs: vec![NONE; prev.rows(S::McKind)],
+            gas: vec![NONE; prev.rows(S::GaKind)],
+            mems: vec![NONE; prev.rows(S::AllocAlign)],
+        }
+    }
+
+    fn copy_str(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.strs.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let mapped = cx.b.str(self.prev.str(id));
+        if let Some(slot) = self.strs.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_def(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.defs.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let hash = self.prev.def_hash(id);
+        if let Some(existing) = cx.b.def_of(hash) {
+            if let Some(slot) = self.defs.get_mut(id as usize) {
+                *slot = existing;
+            }
+            return existing;
+        }
+        let krate_str = self.prev.u32(S::DefKrate, id as usize);
+        let krate = self.copy_str(cx, krate_str);
+        let path = self.prev.def_segment(id);
+        let name = self.prev.def_name(id);
+        let kind = schema::DefKind::from_u8(self.prev.def_kind(id)).expect("valid def kind");
+        let flags = self.prev.def_flags(id) & schema::DEF_FOREIGN;
+        let mapped = cx.b.def_with_krate(hash, path, name, kind, krate, flags);
+        if let Some(slot) = self.defs.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        let parent = self.prev.def_parent(id);
+        if parent != NONE {
+            let parent_mapped = self.copy_def(cx, parent);
+            cx.b.set(S::DefParent, mapped, parent_mapped as u128);
+        }
+        mapped
+    }
+
+    fn copy_tagged(&mut self, cx: &mut Cx<'_>, item: u32) -> u32 {
+        let (tag, id) = schema::untag(item);
+        let mapped = match tag {
+            schema::TAG_TY => self.copy_ty(cx, id),
+            schema::TAG_REGION => self.copy_region(cx, id),
+            schema::TAG_CONST => self.copy_const(cx, id),
+            schema::TAG_PRED => self.copy_pred(cx, id),
+            _ => id,
+        };
+        tagged(tag, mapped)
+    }
+
+    fn copy_list(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.lists.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let items: Vec<u32> = self.prev.list(id).map(|item| self.copy_tagged(cx, item)).collect();
+        let mapped = cx.b.list(&items);
+        if let Some(slot) = self.lists.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_region(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.regions.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let kind = schema::Region::from_u8(self.prev.u8(S::RegKind, row)).expect("valid region kind");
+        let a = self.prev.u32(S::RegA, row);
+        let b = self.prev.u32(S::RegB, row);
+        let b = if kind == schema::Region::EarlyParam {
+            self.copy_str(cx, b)
+        } else {
+            b
+        };
+        let mapped = cx.b.region(kind, a, b);
+        if let Some(slot) = self.regions.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_const(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.consts.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let kind = schema::Const::from_u8(self.prev.u8(S::ConstKind, row)).expect("valid const kind");
+        let a = self.prev.u32(S::ConstA, row);
+        let b = self.prev.u32(S::ConstB, row);
+        let list = self.prev.u32(S::ConstList, row);
+        let value = self.prev.u128(S::ConstValue, row);
+        let mapped = match kind {
+            schema::Const::Param => {
+                let name = self.copy_str(cx, b);
+                cx.b.konst(kind, a, name, 0, 0)
+            }
+            schema::Const::Leaf => {
+                let ty = self.copy_ty(cx, a);
+                cx.b.konst(kind, ty, b, 0, value)
+            }
+            schema::Const::Branch => {
+                let ty = self.copy_ty(cx, a);
+                let list = self.copy_list(cx, list);
+                cx.b.konst(kind, ty, 0, list, 0)
+            }
+            schema::Const::Unevaluated => {
+                let def = self.copy_def(cx, a);
+                let list = self.copy_list(cx, list);
+                cx.b.konst(kind, def, 0, list, 0)
+            }
+            _ => cx.b.konst(kind, a, b, 0, 0),
+        };
+        if let Some(slot) = self.consts.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_pred(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.preds.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let kind = schema::Pred::from_u8(self.prev.u8(S::PredKind, row)).expect("valid pred kind");
+        let def = self.prev.u32(S::PredDef, row);
+        let list = self.prev.u32(S::PredList, row);
+        let term = self.prev.u32(S::PredTerm, row);
+        let bound = self.prev.u32(S::PredBound, row);
+        let mapped = match kind {
+            schema::Pred::ExTrait => {
+                let def = self.copy_def(cx, def);
+                let list = self.copy_list(cx, list);
+                cx.b.pred(kind, def, list, 0, bound)
+            }
+            schema::Pred::ExProjection => {
+                let def = self.copy_def(cx, def);
+                let list = self.copy_list(cx, list);
+                let term = self.copy_tagged(cx, term);
+                cx.b.pred(kind, def, list, term, bound)
+            }
+            schema::Pred::ExAuto => {
+                let def = self.copy_def(cx, def);
+                cx.b.pred(kind, def, 0, 0, bound)
+            }
+            schema::Pred::Trait => {
+                let def = self.copy_def(cx, def);
+                let list = self.copy_list(cx, list);
+                cx.b.pred(kind, def, list, term, bound)
+            }
+            schema::Pred::Projection => {
+                let def = self.copy_def(cx, def);
+                let list = self.copy_list(cx, list);
+                let term = self.copy_tagged(cx, term);
+                cx.b.pred(kind, def, list, term, bound)
+            }
+            schema::Pred::TypeOutlives => {
+                let ty = self.copy_ty(cx, def);
+                let region = self.copy_region(cx, term);
+                cx.b.pred(kind, ty, 0, region, bound)
+            }
+            schema::Pred::RegionOutlives => {
+                let a = self.copy_region(cx, def);
+                let b = self.copy_region(cx, term);
+                cx.b.pred(kind, a, 0, b, bound)
+            }
+            schema::Pred::ConstArgHasType => {
+                let c = self.copy_const(cx, def);
+                let ty = self.copy_ty(cx, term);
+                cx.b.pred(kind, c, 0, ty, bound)
+            }
+            _ => cx.b.pred(kind, def, list, term, bound),
+        };
+        if let Some(slot) = self.preds.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_ty(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.tys.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        use schema::Ty as K;
+        let kind = self.prev.ty_kind(id);
+        let [a, b, c] = self.prev.ty_ops(id);
+        let list = self.prev.ty_list(id);
+        let mapped = match kind {
+            K::Bool
+            | K::Char
+            | K::Int
+            | K::Uint
+            | K::Float
+            | K::Str
+            | K::Never
+            | K::UnsafeBinder
+            | K::Placeholder
+            | K::Error
+            | K::Bound => cx.b.ty(kind, a, b, c, 0),
+            K::Adt | K::FnDef | K::Closure | K::CoroutineClosure | K::Coroutine | K::CoroutineWitness => {
+                let def = self.copy_def(cx, a);
+                let list = self.copy_list(cx, list);
+                cx.b.ty(kind, def, 0, 0, list)
+            }
+            K::Foreign => {
+                let def = self.copy_def(cx, a);
+                cx.b.ty(kind, def, 0, 0, 0)
+            }
+            K::Array => {
+                let elem = self.copy_ty(cx, a);
+                let len = self.copy_const(cx, b);
+                cx.b.ty(kind, elem, len, 0, 0)
+            }
+            K::Pat | K::Slice => {
+                let inner = self.copy_ty(cx, a);
+                cx.b.ty(kind, inner, 0, 0, 0)
+            }
+            K::RawPtr => {
+                let pointee = self.copy_ty(cx, a);
+                cx.b.ty(kind, pointee, b, 0, 0)
+            }
+            K::Ref => {
+                let pointee = self.copy_ty(cx, a);
+                let region = self.copy_region(cx, c);
+                cx.b.ty(kind, pointee, b, region, 0)
+            }
+            K::FnPtr => {
+                let abi = self.copy_str(cx, c);
+                let list = self.copy_list(cx, list);
+                cx.b.ty(kind, a, b, abi, list)
+            }
+            K::Dynamic => {
+                let list = self.copy_list(cx, list);
+                let region = self.copy_region(cx, a);
+                cx.b.ty(kind, region, 0, 0, list)
+            }
+            K::Tuple => {
+                let list = self.copy_list(cx, list);
+                cx.b.ty(kind, 0, 0, 0, list)
+            }
+            K::Alias => {
+                let def = self.copy_def(cx, b);
+                let list = self.copy_list(cx, list);
+                cx.b.ty(kind, a, def, 0, list)
+            }
+            K::Param => {
+                let name = self.copy_str(cx, b);
+                cx.b.ty(kind, a, name, 0, 0)
+            }
+        };
+        if let Some(slot) = self.tys.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_mem(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.mems.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let align = self.prev.u8(S::AllocAlign, row);
+        let flags = self.prev.u8(S::AllocFlags, row);
+        let byte_range = self.prev.csr(S::AllocByteStart, row);
+        let bytes = self.prev.section_bytes(S::AllocBytes)[byte_range].to_vec();
+        let prov_range = self.prev.csr(S::AllocProvStart, row);
+        let mut refs = Vec::with_capacity(prov_range.len());
+        for at in prov_range {
+            let offset = self.prev.u64(S::ProvOffset, at);
+            let alloc = self.copy_ga(cx, self.prev.u32(S::ProvRef, at));
+            refs.push((offset, alloc));
+        }
+        let key = (align, flags, bytes.into_boxed_slice(), refs.into_boxed_slice());
+        let mapped = if let Some(&existing) = cx.mem_dedup.get(&key) {
+            existing
+        } else {
+            let new_id = cx.b.rows(S::AllocAlign);
+            cx.b.push_u8(S::AllocAlign, align);
+            cx.b.push_u8(S::AllocFlags, flags);
+            cx.b.open(S::AllocByteStart);
+            cx.b.push_bytes(S::AllocBytes, &key.2);
+            cx.b.open(S::AllocProvStart);
+            for &(offset, alloc) in key.3.iter() {
+                cx.b.push(S::ProvOffset, offset as u128);
+                cx.b.push_u32(S::ProvRef, alloc);
+            }
+            cx.mem_dedup.insert(key, new_id);
+            new_id
+        };
+        if let Some(slot) = self.mems.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_ga(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.gas.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let kind = self.prev.u8(S::GaKind, row);
+        let a = self.prev.u32(S::GaA, row);
+        let b = self.prev.u32(S::GaB, row);
+        let c = self.prev.u32(S::GaC, row);
+        let (a, b) = match kind & 0x7 {
+            schema::GA_FUNCTION => (self.copy_def(cx, a), self.copy_list(cx, b)),
+            schema::GA_VTABLE => (self.copy_ty(cx, a), self.copy_list(cx, b)),
+            schema::GA_STATIC => (self.copy_def(cx, a), 0),
+            schema::GA_MEMORY => (self.copy_mem(cx, a), 0),
+            schema::GA_TYPE_ID => (self.copy_ty(cx, a), 0),
+            _ => (a, b),
+        };
+        let key = (kind, a, b, c);
+        let mapped = if let Some(&existing) = cx.ga_dedup.get(&key) {
+            existing
+        } else {
+            let new_id = cx.b.rows(S::GaKind);
+            cx.b.push_u8(S::GaKind, kind);
+            cx.b.push_u32(S::GaA, a);
+            cx.b.push_u32(S::GaB, b);
+            cx.b.push_u32(S::GaC, c);
+            cx.ga_dedup.insert(key, new_id);
+            new_id
+        };
+        if let Some(slot) = self.gas.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_mc(&mut self, cx: &mut Cx<'_>, id: u32) -> u32 {
+        if let Some(&mapped) = self.mcs.get(id as usize)
+            && mapped != NONE
+        {
+            return mapped;
+        }
+        let row = id as usize;
+        let kind = self.prev.u8(S::McKind, row);
+        let ty = self.copy_ty(cx, self.prev.u32(S::McTy, row));
+        let a = self.prev.u32(S::McA, row);
+        let b = self.prev.u32(S::McB, row);
+        let value = self.prev.u128(S::McValue, row);
+        let (a, b) = match kind {
+            schema::MC_TY => (self.copy_const(cx, a), 0),
+            schema::MC_UNEVALUATED => (self.copy_def(cx, a), self.copy_list(cx, b)),
+            schema::MC_PTR | schema::MC_SLICE | schema::MC_INDIRECT => (self.copy_ga(cx, a), b),
+            _ => (a, b),
+        };
+        let key = (kind, ty, a, b, value);
+        let mapped = if let Some(&existing) = cx.mir_consts.get(&key) {
+            existing
+        } else {
+            let new_id = cx.b.rows(S::McKind);
+            cx.b.push(S::McKind, kind as u128);
+            cx.b.push(S::McTy, ty as u128);
+            cx.b.push(S::McA, a as u128);
+            cx.b.push(S::McB, b as u128);
+            cx.b.push(S::McValue, value);
+            cx.mir_consts.insert(key, new_id);
+            new_id
+        };
+        if let Some(slot) = self.mcs.get_mut(id as usize) {
+            *slot = mapped;
+        }
+        mapped
+    }
+
+    fn copy_place(&mut self, cx: &mut Cx<'_>, src: &[u32], at: &mut usize, dst: &mut Vec<u32>) {
+        let local = src[*at];
+        let count = src[*at + 1];
+        *at += 2;
+        dst.extend([local, count]);
+        for _ in 0..count {
+            let tag = src[*at];
+            *at += 1;
+            match tag {
+                schema::PROJ_DEREF | schema::PROJ_PHANTOM_DEREF => dst.push(tag),
+                schema::PROJ_FIELD => {
+                    let field = src[*at];
+                    let ty = self.copy_ty(cx, src[*at + 1]);
+                    *at += 2;
+                    dst.extend([tag, field, ty]);
+                }
+                schema::PROJ_INDEX | schema::PROJ_DOWNCAST => {
+                    let v = src[*at];
+                    *at += 1;
+                    dst.extend([tag, v]);
+                }
+                schema::PROJ_CONSTANT_INDEX | schema::PROJ_SUBSLICE => {
+                    dst.extend([tag, src[*at], src[*at + 1], src[*at + 2]]);
+                    *at += 3;
+                }
+                schema::PROJ_OPAQUE_CAST | schema::PROJ_UNWRAP_BINDER => {
+                    let ty = self.copy_ty(cx, src[*at]);
+                    *at += 1;
+                    dst.extend([tag, ty]);
+                }
+                _ => unreachable!("unknown MIR projection tag {tag}"),
+            }
+        }
+    }
+
+    fn copy_operand(&mut self, cx: &mut Cx<'_>, src: &[u32], at: &mut usize, dst: &mut Vec<u32>) {
+        let tag = src[*at];
+        *at += 1;
+        match tag {
+            schema::OPERAND_COPY | schema::OPERAND_MOVE => {
+                dst.push(tag);
+                self.copy_place(cx, src, at, dst);
+            }
+            schema::OPERAND_CONST => {
+                let id = self.copy_mc(cx, src[*at]);
+                *at += 1;
+                dst.extend([tag, id]);
+            }
+            schema::OPERAND_RUNTIME_CHECKS => {
+                let which = src[*at];
+                *at += 1;
+                dst.extend([tag, which]);
+            }
+            _ => unreachable!("unknown MIR operand tag {tag}"),
+        }
+    }
+
+    fn copy_rvalue(&mut self, cx: &mut Cx<'_>, src: &[u32], at: &mut usize, dst: &mut Vec<u32>) {
+        let tag = src[*at];
+        *at += 1;
+        match tag {
+            schema::RV_USE => {
+                dst.push(tag);
+                self.copy_operand(cx, src, at, dst);
+                dst.push(src[*at]);
+                *at += 1;
+            }
+            schema::RV_REPEAT => {
+                dst.push(tag);
+                self.copy_operand(cx, src, at, dst);
+                let count = self.copy_const(cx, src[*at]);
+                *at += 1;
+                dst.push(count);
+            }
+            schema::RV_REF => {
+                let region = self.copy_region(cx, src[*at]);
+                let kind = src[*at + 1];
+                *at += 2;
+                dst.extend([tag, region, kind]);
+                self.copy_place(cx, src, at, dst);
+            }
+            schema::RV_THREAD_LOCAL_REF => {
+                let def = self.copy_def(cx, src[*at]);
+                *at += 1;
+                dst.extend([tag, def]);
+            }
+            schema::RV_RAW_PTR => {
+                let kind = src[*at];
+                *at += 1;
+                dst.extend([tag, kind]);
+                self.copy_place(cx, src, at, dst);
+            }
+            schema::RV_CAST => {
+                let kind = src[*at];
+                let ty = self.copy_ty(cx, src[*at + 1]);
+                *at += 2;
+                dst.extend([tag, kind, ty]);
+                self.copy_operand(cx, src, at, dst);
+            }
+            schema::RV_BINARY => {
+                let op = src[*at];
+                *at += 1;
+                dst.extend([tag, op]);
+                self.copy_operand(cx, src, at, dst);
+                self.copy_operand(cx, src, at, dst);
+            }
+            schema::RV_UNARY => {
+                let op = src[*at];
+                *at += 1;
+                dst.extend([tag, op]);
+                self.copy_operand(cx, src, at, dst);
+            }
+            schema::RV_DISCRIMINANT | schema::RV_COPY_FOR_DEREF => {
+                dst.push(tag);
+                self.copy_place(cx, src, at, dst);
+            }
+            schema::RV_AGGREGATE => {
+                let kind = src[*at];
+                let a = src[*at + 1];
+                let b = src[*at + 2];
+                let list = src[*at + 3];
+                let field = src[*at + 4];
+                let count = src[*at + 5];
+                *at += 6;
+                let (a, list) = match kind {
+                    schema::AGG_ARRAY | schema::AGG_RAW_PTR => (self.copy_ty(cx, a), 0),
+                    schema::AGG_TUPLE => (0, 0),
+                    schema::AGG_ADT | schema::AGG_CLOSURE | schema::AGG_COROUTINE | schema::AGG_COROUTINE_CLOSURE => {
+                        (self.copy_def(cx, a), self.copy_list(cx, list))
+                    }
+                    _ => unreachable!("unknown MIR aggregate kind {kind}"),
+                };
+                dst.extend([tag, kind, a, b, list, field, count]);
+                for _ in 0..count {
+                    self.copy_operand(cx, src, at, dst);
+                }
+            }
+            schema::RV_WRAP_BINDER => {
+                let ty = self.copy_ty(cx, src[*at]);
+                *at += 1;
+                dst.extend([tag, ty]);
+                self.copy_operand(cx, src, at, dst);
+            }
+            schema::RV_REBORROW => {
+                let ty = self.copy_ty(cx, src[*at]);
+                let mutability = src[*at + 1];
+                *at += 2;
+                dst.extend([tag, ty, mutability]);
+                self.copy_place(cx, src, at, dst);
+            }
+            _ => unreachable!("unknown MIR rvalue tag {tag}"),
+        }
+    }
+
+    fn copy_location(&mut self, cx: &mut Cx<'_>, loc: u32) -> u32 {
+        if loc == schema::LOCATION_INCOMING {
+            loc
+        } else {
+            self.copy_mc(cx, loc)
+        }
+    }
+
+    fn copy_block(&mut self, cx: &mut Cx<'_>, src: &[u32], mut at: usize, end: usize, dst: &mut Vec<u32>) {
+        while at < end {
+            let tag = src[at];
+            at += 1;
+            match tag {
+                schema::ST_ASSIGN => {
+                    dst.push(tag);
+                    self.copy_place(cx, src, &mut at, dst);
+                    self.copy_rvalue(cx, src, &mut at, dst);
+                }
+                schema::ST_SET_DISCRIMINANT => {
+                    dst.push(tag);
+                    self.copy_place(cx, src, &mut at, dst);
+                    dst.push(src[at]);
+                    at += 1;
+                }
+                schema::ST_STORAGE_LIVE | schema::ST_STORAGE_DEAD => {
+                    dst.extend([tag, src[at]]);
+                    at += 1;
+                }
+                schema::ST_ASSUME => {
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                }
+                schema::ST_COPY_NONOVERLAPPING => {
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    self.copy_operand(cx, src, &mut at, dst);
+                }
+                schema::TM_GOTO | schema::TM_TERMINATE => {
+                    dst.extend([tag, src[at]]);
+                    at += 1;
+                }
+                schema::TM_SWITCH => {
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    let count = src[at];
+                    at += 1;
+                    dst.push(count);
+                    let words = count as usize * 5 + 1;
+                    dst.extend_from_slice(&src[at..at + words]);
+                    at += words;
+                }
+                schema::TM_RESUME | schema::TM_RETURN | schema::TM_UNREACHABLE | schema::TM_UNSUPPORTED => {
+                    dst.push(tag);
+                }
+                schema::TM_DROP => {
+                    let mut scan = at;
+                    skip_place(src, &mut scan);
+                    let loc = self.copy_location(cx, src[scan + 5]);
+                    dst.push(tag);
+                    self.copy_place(cx, src, &mut at, dst);
+                    dst.extend([src[at], src[at + 1], src[at + 2], src[at + 3], src[at + 4], loc]);
+                    at += 6;
+                }
+                schema::TM_CALL => {
+                    let mut scan = at;
+                    skip_operand(src, &mut scan);
+                    let argc = src[scan];
+                    scan += 1;
+                    for _ in 0..argc {
+                        skip_operand(src, &mut scan);
+                    }
+                    skip_place(src, &mut scan);
+                    let loc = self.copy_location(cx, src[scan + 3]);
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    let argc = src[at];
+                    at += 1;
+                    dst.push(argc);
+                    for _ in 0..argc {
+                        self.copy_operand(cx, src, &mut at, dst);
+                    }
+                    self.copy_place(cx, src, &mut at, dst);
+                    dst.extend([src[at], src[at + 1], src[at + 2], loc]);
+                    at += 4;
+                }
+                schema::TM_TAIL_CALL => {
+                    let mut scan = at;
+                    skip_operand(src, &mut scan);
+                    let argc = src[scan];
+                    scan += 1;
+                    for _ in 0..argc {
+                        skip_operand(src, &mut scan);
+                    }
+                    let loc = self.copy_location(cx, src[scan]);
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    let argc = src[at];
+                    at += 1;
+                    dst.push(argc);
+                    for _ in 0..argc {
+                        self.copy_operand(cx, src, &mut at, dst);
+                    }
+                    dst.push(loc);
+                    at += 1;
+                }
+                schema::TM_ASSERT => {
+                    let mut scan = at;
+                    skip_operand(src, &mut scan);
+                    let msg = src[scan + 1];
+                    scan += 2;
+                    match msg {
+                        schema::ASSERT_BOUNDS_CHECK | schema::ASSERT_MISALIGNED => {
+                            skip_operand(src, &mut scan);
+                            skip_operand(src, &mut scan);
+                        }
+                        schema::ASSERT_OVERFLOW => {
+                            scan += 1;
+                            skip_operand(src, &mut scan);
+                            skip_operand(src, &mut scan);
+                        }
+                        schema::ASSERT_OVERFLOW_NEG
+                        | schema::ASSERT_DIVISION_BY_ZERO
+                        | schema::ASSERT_REMAINDER_BY_ZERO
+                        | schema::ASSERT_INVALID_ENUM => {
+                            skip_operand(src, &mut scan);
+                        }
+                        _ => {}
+                    }
+                    let loc = self.copy_location(cx, src[scan + 3]);
+                    dst.push(tag);
+                    self.copy_operand(cx, src, &mut at, dst);
+                    let expected = src[at];
+                    let msg = src[at + 1];
+                    at += 2;
+                    dst.extend([expected, msg]);
+                    match msg {
+                        schema::ASSERT_BOUNDS_CHECK | schema::ASSERT_MISALIGNED => {
+                            self.copy_operand(cx, src, &mut at, dst);
+                            self.copy_operand(cx, src, &mut at, dst);
+                        }
+                        schema::ASSERT_OVERFLOW => {
+                            dst.push(src[at]);
+                            at += 1;
+                            self.copy_operand(cx, src, &mut at, dst);
+                            self.copy_operand(cx, src, &mut at, dst);
+                        }
+                        schema::ASSERT_OVERFLOW_NEG
+                        | schema::ASSERT_DIVISION_BY_ZERO
+                        | schema::ASSERT_REMAINDER_BY_ZERO
+                        | schema::ASSERT_INVALID_ENUM => {
+                            self.copy_operand(cx, src, &mut at, dst);
+                        }
+                        _ => {}
+                    }
+                    dst.extend([src[at], src[at + 1], src[at + 2], loc]);
+                    at += 4;
+                }
+                _ => unreachable!("unknown MIR opcode {tag}"),
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_body_row(
+        &mut self,
+        cx: &mut Cx<'_>,
+        def: u32,
+        row: usize,
+        mir_code: &[u32],
+        locals: &mut Vec<(u32, u8)>,
+        code: &mut Vec<u32>,
+        blocks: &mut Vec<(u32, u8)>,
+    ) {
+        let flags = self.prev.u32(S::MirFlags, row);
+        let arg_count = self.prev.u32(S::MirArgCount, row);
+        let local_range = self.prev.csr(S::MirLocalStart, row);
+        locals.clear();
+        locals.reserve(local_range.len());
+        for at in local_range {
+            let ty = self.copy_ty(cx, self.prev.u32(S::LocalTy, at));
+            let local_flags = self.prev.u8(S::LocalFlags, at);
+            locals.push((ty, local_flags));
+        }
+        let block_range = self.prev.csr(S::MirBlockStart, row);
+        let next_code_end = if row + 1 < self.prev.rows(S::MirDef) {
+            let next_blocks = self.prev.csr(S::MirBlockStart, row + 1);
+            if next_blocks.is_empty() {
+                mir_code.len()
+            } else {
+                self.prev.u32(S::BlockCode, next_blocks.start) as usize
+            }
+        } else {
+            mir_code.len()
+        };
+        code.clear();
+        blocks.clear();
+        blocks.reserve(block_range.len());
+        for at in block_range.clone() {
+            let start = self.prev.u32(S::BlockCode, at) as usize;
+            let end = if at + 1 < block_range.end {
+                self.prev.u32(S::BlockCode, at + 1) as usize
+            } else {
+                next_code_end
+            };
+            let block_flags = self.prev.u8(S::BlockFlags, at);
+            blocks.push((code.len() as u32, block_flags));
+            self.copy_block(cx, mir_code, start, end, code);
+        }
+        let base = cx.b.rows(S::MirCode);
+        cx.b.push_u32_slice(S::MirCode, code);
+        cx.b.push_u32(S::MirDef, def);
+        cx.b.push_u32(S::MirFlags, flags);
+        cx.b.push_u32(S::MirArgCount, arg_count);
+        cx.b.open(S::MirLocalStart);
+        for &(ty, local_flags) in locals.iter() {
+            cx.b.push_u32(S::LocalTy, ty);
+            cx.b.push_u8(S::LocalFlags, local_flags);
+        }
+        cx.b.open(S::MirBlockStart);
+        for &(offset, block_flags) in blocks.iter() {
+            cx.b.push_u32(S::BlockCode, base + offset);
+            cx.b.push_u8(S::BlockFlags, block_flags);
+        }
+    }
+}
+
+fn skip_place(src: &[u32], at: &mut usize) {
+    let count = src[*at + 1];
+    *at += 2;
+    for _ in 0..count {
+        let tag = src[*at];
+        *at += 1;
+        *at += match tag {
+            schema::PROJ_DEREF | schema::PROJ_PHANTOM_DEREF => 0,
+            schema::PROJ_FIELD => 2,
+            schema::PROJ_INDEX | schema::PROJ_DOWNCAST | schema::PROJ_OPAQUE_CAST | schema::PROJ_UNWRAP_BINDER => 1,
+            schema::PROJ_CONSTANT_INDEX | schema::PROJ_SUBSLICE => 3,
+            _ => unreachable!("unknown MIR projection tag {tag}"),
+        };
+    }
+}
+
+fn skip_operand(src: &[u32], at: &mut usize) {
+    let tag = src[*at];
+    *at += 1;
+    match tag {
+        schema::OPERAND_COPY | schema::OPERAND_MOVE => skip_place(src, at),
+        schema::OPERAND_CONST | schema::OPERAND_RUNTIME_CHECKS => *at += 1,
+        _ => unreachable!("unknown MIR operand tag {tag}"),
+    }
+}
+
+fn mir_is_green(tcx: ty::TyCtxt<'_>, def: DefId) -> bool {
+    let hash = tcx.def_path_hash(def);
+    let opt = rustc_middle::dep_graph::DepNode::from_def_path_hash(tcx, hash, rustc_middle::dep_graph::DepKind::optimized_mir);
+    let prom = rustc_middle::dep_graph::DepNode::from_def_path_hash(tcx, hash, rustc_middle::dep_graph::DepKind::promoted_mir);
+    tcx.dep_graph.try_mark_green(tcx, &opt).is_some() && tcx.dep_graph.try_mark_green(tcx, &prom).is_some()
+}
+
 impl<'tcx> Cx<'tcx> {
-    pub fn bodies(&mut self, defs: &[DefId]) {
+    pub fn bodies(&mut self, defs: &[DefId], prev: Option<&nanorust_export::Record<'_>>) {
         let tcx = self.tcx;
         let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
         let start = std::time::Instant::now();
         let wanted: Vec<DefId> = defs.iter().copied().filter(|&def| wants_mir(tcx, def)).collect();
         let filtered = start.elapsed();
-        rustc_data_structures::sync::par_for_each_in(wanted.as_slice(), |&def| {
-            let _ = tcx.optimized_mir(def);
-            let _ = tcx.promoted_mir(def);
-        });
-        if timing {
-            eprintln!(
-                "nanorust-export: timing mir queries filter={:.1}ms optimized_mir={:.1}ms bodies={}",
-                filtered.as_secs_f64() * 1000.0,
-                (start.elapsed() - filtered).as_secs_f64() * 1000.0,
-                wanted.len()
-            );
+        let incremental = tcx.dep_graph.is_fully_enabled();
+        if !incremental {
+            rustc_data_structures::sync::par_for_each_in(wanted.as_slice(), |&def| {
+                let _ = tcx.optimized_mir(def);
+                let _ = tcx.promoted_mir(def);
+            });
         }
+        let mut prev_rows: rustc_data_structures::fx::FxHashMap<u128, Vec<usize>> = Default::default();
+        let mut copier = prev.filter(|_| incremental).map(|rec| {
+            for row in 0..rec.rows(S::MirDef) {
+                let hash = rec.def_hash(rec.u32(S::MirDef, row));
+                prev_rows.entry(hash).or_default().push(row);
+            }
+            PrevCopier::new(rec)
+        });
+        let mir_code_words: Vec<u32> = prev
+            .filter(|_| copier.is_some())
+            .map(|rec| {
+                let bytes = rec.section_bytes(S::MirCode);
+                bytes.as_chunks::<4>().0.iter().map(|chunk| u32::from_le_bytes(*chunk)).collect()
+            })
+            .unwrap_or_default();
+        let mut copied = 0usize;
+        let mut fresh = 0usize;
         let mut locals = Vec::new();
         let mut code = Vec::new();
         let mut blocks = Vec::new();
         for &def in &wanted {
             let id = self.def(def);
             self.flag(id, schema::DEF_MIR);
+            if let Some(copier) = copier.as_mut() {
+                let (hi, lo) = tcx.def_path_hash(def).0.split();
+                let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
+                if let Some(rows) = prev_rows.get(&hash)
+                    && mir_is_green(tcx, def)
+                {
+                    for &row in rows {
+                        copier.copy_body_row(self, id, row, &mir_code_words, &mut locals, &mut code, &mut blocks);
+                    }
+                    copied += 1;
+                    continue;
+                }
+            }
+            fresh += 1;
             let body = tcx.optimized_mir(def);
             self.body(id, body, schema::MIR_NOT_PROMOTED, &mut locals, &mut code, &mut blocks);
             for (index, promoted) in tcx.promoted_mir(def).iter_enumerated() {
                 self.body(id, promoted, index.as_u32() + 1, &mut locals, &mut code, &mut blocks);
             }
+        }
+        if timing {
+            eprintln!(
+                "nanorust-export: timing mir queries filter={:.1}ms total={:.1}ms bodies={} copied={copied} fresh={fresh}",
+                filtered.as_secs_f64() * 1000.0,
+                (start.elapsed() - filtered).as_secs_f64() * 1000.0,
+                wanted.len()
+            );
         }
     }
 

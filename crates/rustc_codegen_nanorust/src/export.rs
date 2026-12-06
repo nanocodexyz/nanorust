@@ -20,8 +20,25 @@ pub fn requested() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub fn skip_fastpath_crate(tcx: TyCtxt<'_>) -> bool {
+    tcx.crate_name(LOCAL_CRATE).as_str() == "build_script_build"
+        || tcx
+            .crate_types()
+            .iter()
+            .any(|ct| ct.to_string() == "proc-macro" || format!("{ct:?}") == "ProcMacro")
+}
+
+fn fastpath_active() -> bool {
+    let off = std::env::var("NANORUST_FASTPATH").is_ok_and(|value| value == "0");
+    !off && (crate::env_flag("NANORUST_FASTPATH") || requested().is_some())
+}
+
 pub fn session(tcx: TyCtxt<'_>) {
-    if !crate::env_flag("NANORUST_EXPORT_SESSION") && !crate::env_flag("NANORUST_FASTPATH") {
+    let explicit = crate::env_flag("NANORUST_EXPORT_SESSION");
+    if !explicit && !fastpath_active() {
+        return;
+    }
+    if !explicit && skip_fastpath_crate(tcx) {
         return;
     }
     arm_canary();
@@ -53,12 +70,14 @@ pub fn session(tcx: TyCtxt<'_>) {
     if let Err(error) = std::fs::write(&temporary, out).and_then(|()| std::fs::rename(&temporary, &path)) {
         tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
     }
-    eprintln!(
-        "nanorust-export: session {} bytes={} ms={:.1}",
-        tcx.crate_name(LOCAL_CRATE),
-        out.len(),
-        start.elapsed().as_secs_f64() * 1000.0
-    );
+    if crate::env_flag("NANORUST_EXPORT_TIMING") {
+        eprintln!(
+            "nanorust-export: session {} bytes={} ms={:.1}",
+            tcx.crate_name(LOCAL_CRATE),
+            out.len(),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 }
 
 const SESSION_RECORD: &str = "nanorust-export.bin";
@@ -79,8 +98,17 @@ fn arm_canary() {
     }
 }
 
-fn shard_mode() -> bool {
-    crate::env_flag("NANORUST_EXPORT_SHARDS")
+fn shard_mode(tcx: TyCtxt<'_>) -> bool {
+    if crate::env_flag("NANORUST_EXPORT_SHARDS") {
+        return true;
+    }
+    if std::env::var("NANORUST_EXPORT_SHARDS").is_ok_and(|value| value == "0") {
+        return false;
+    }
+    if crate::env_flag("NANORUST_EXPORT_CHECK") || std::env::var("NANORUST_EXPORT_MONOS").as_deref() == Ok("all") {
+        return false;
+    }
+    tcx.incr_comp_session.is_some() && fastpath_active() && !skip_fastpath_crate(tcx)
 }
 
 fn shard_name(tcx: TyCtxt<'_>, cgu: &str) -> String {
@@ -92,7 +120,7 @@ fn shard_name(tcx: TyCtxt<'_>, cgu: &str) -> String {
 }
 
 pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
-    if !shard_mode() {
+    if !shard_mode(tcx) {
         return;
     }
     let Some(incremental) = tcx.incr_comp_session else {
@@ -104,7 +132,6 @@ pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
     let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportStaleShard);
     let marked = tcx.dep_graph.is_fully_enabled()
-        && tcx.sess.opts.jobs.frontend.is_parallel()
         && !tcx.sess.opts.unstable_opts.disable_incr_comp_backend_caching
         && std::env::var("NANORUST_PARALLEL_REUSE").map_or(true, |value| value != "0");
     let mut reused = 0usize;
@@ -117,7 +144,7 @@ pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
         let green = planted
             || (marked
                 && tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some()
-                && tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)));
+                && tcx.dep_graph.try_mark_green(tcx, &cgu.codegen_dep_node(tcx)).is_some());
         if shard_debug {
             eprintln!(
                 "nanorust-export: shard {} previous={} green={} items={}",
@@ -290,17 +317,58 @@ pub fn beside(tcx: TyCtxt<'_>) {
     }
 }
 
+struct ClaimGuard(PathBuf);
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn try_claim(path: &Path) -> Option<ClaimGuard> {
+    if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
+        return Some(ClaimGuard(path.to_path_buf()));
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(age) = modified.elapsed()
+        && age.as_secs() > 60
+    {
+        let _ = std::fs::remove_file(path);
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
+            return Some(ClaimGuard(path.to_path_buf()));
+        }
+    }
+    None
+}
+
+fn sysroot_cache_dir(tcx: TyCtxt<'_>, exporter: u128) -> Option<PathBuf> {
+    let base = std::env::var_os("NANORUST_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".nanorust")))?;
+    Some(
+        base.join("sysroot-export")
+            .join(format!("{:032x}-{:032x}", backend_key(tcx), exporter)),
+    )
+}
+
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
+    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let extern_mode = std::env::var("NANORUST_EXPORT_EXTERN").unwrap_or_default();
+    let missing_mode = extern_mode == "missing";
+    if missing_mode && !check && skip_fastpath_crate(tcx) {
+        return;
+    }
     let mut crates = vec![LOCAL_CRATE];
-    match std::env::var("NANORUST_EXPORT_EXTERN") {
-        Ok(value) if value == "1" => crates.extend(tcx.crates(()).iter().copied()),
-        Ok(value) if value == "missing" => crates.extend(
-            tcx.crates(())
-                .iter()
-                .copied()
-                .filter(|&cnum| !dir.join(record_name(tcx, cnum)).exists()),
-        ),
-        Ok(value) if !value.is_empty() && value != "0" => {
+    match extern_mode.as_str() {
+        "1" => crates.extend(tcx.crates(()).iter().copied()),
+        "missing" => crates.extend(tcx.crates(()).iter().copied().filter(|&cnum| {
+            tcx.crate_name(cnum).as_str() != "compiler_builtins"
+                && !tcx.crate_dep_kind(cnum).macros_only()
+                && !dir.join(record_name(tcx, cnum)).exists()
+        })),
+        value if !value.is_empty() && value != "0" => {
             let names: Vec<&str> = value.split(',').collect();
             crates.extend(
                 tcx.crates(())
@@ -315,9 +383,14 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         tcx.dcx().fatal(format!("nanorust-export: create {}: {error}", dir.display()));
     }
     arm_canary();
-    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let mut out = Vec::new();
     let exporter = exporter_key(tcx);
+    let sysroot_cache = if missing_mode && !check {
+        sysroot_cache_dir(tcx, exporter)
+    } else {
+        None
+    };
     for cnum in crates {
         let start = Instant::now();
         let name = record_name(tcx, cnum);
@@ -328,12 +401,34 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             0
         };
         if !check && crate_hash != 0 && unchanged(&path, crate_hash, exporter) {
-            eprintln!(
-                "nanorust-export: {} unchanged ms={:.1}",
-                tcx.crate_name(cnum),
-                start.elapsed().as_secs_f64() * 1000.0
-            );
+            if !missing_mode || timing {
+                eprintln!(
+                    "nanorust-export: {} unchanged ms={:.1}",
+                    tcx.crate_name(cnum),
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             continue;
+        }
+        let mut _claim = None;
+        let is_sysroot = cnum != LOCAL_CRATE && sysroot_crate(tcx, cnum);
+        if missing_mode && !check && cnum != LOCAL_CRATE {
+            if is_sysroot && let Some(cache_dir) = sysroot_cache.as_deref() {
+                let cached = cache_dir.join(&name);
+                if unchanged(&cached, crate_hash, exporter)
+                    && (std::fs::hard_link(&cached, &path).is_ok() || std::fs::copy(&cached, &path).is_ok())
+                {
+                    continue;
+                }
+            }
+            let claim_path = dir.join(format!(".{name}.claim"));
+            let Some(guard) = try_claim(&claim_path) else {
+                continue;
+            };
+            if path.exists() && unchanged(&path, crate_hash, exporter) {
+                continue;
+            }
+            _claim = Some(guard);
         }
         let (defs, side) = if cnum == LOCAL_CRATE && !check {
             out.clear();
@@ -368,16 +463,40 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
             }
         }
+        if is_sysroot
+            && let Some(cache_dir) = sysroot_cache.as_deref()
+            && std::fs::create_dir_all(cache_dir).is_ok()
+        {
+            let cached = cache_dir.join(&name);
+            let tmp_cached = cache_dir.join(format!(".{name}.{}", std::process::id()));
+            if std::fs::write(&tmp_cached, &out)
+                .and_then(|()| std::fs::rename(&tmp_cached, &cached))
+                .is_ok()
+                && std::fs::hard_link(&cached, &path).is_ok()
+            {
+                if timing {
+                    eprintln!(
+                        "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+                        tcx.crate_name(cnum),
+                        out.len(),
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+                continue;
+            }
+        }
         let temporary = dir.join(format!(".{name}.{}", std::process::id()));
         if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
             tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
         }
-        eprintln!(
-            "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
-            tcx.crate_name(cnum),
-            out.len(),
-            elapsed.as_secs_f64() * 1000.0
-        );
+        if check || timing || !missing_mode {
+            eprintln!(
+                "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+                tcx.crate_name(cnum),
+                out.len(),
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
     }
 }
 
@@ -465,7 +584,8 @@ pub struct Cx<'tcx> {
 }
 
 fn exporter_key(tcx: TyCtxt<'_>) -> u128 {
-    mix(backend_key(tcx), all_monos() as u128)
+    let flags = (all_monos() as u128) | ((shard_mode(tcx) as u128) << 1);
+    mix(backend_key(tcx), flags)
 }
 
 fn mix(hash: u128, value: u128) -> u128 {
@@ -527,6 +647,26 @@ fn unchanged(path: &Path, crate_hash: u128, exporter: u128) -> bool {
     (planted || previous_hash == crate_hash) && previous_exporter == exporter
 }
 
+fn previous_local_record(tcx: TyCtxt<'_>, exporter: u128) -> Option<Vec<u8>> {
+    let mut candidates = Vec::new();
+    if let Some(incremental) = tcx.incr_comp_session
+        && let Some(old) = incremental.old_session_directory.as_deref()
+    {
+        candidates.push(old.join(SESSION_RECORD));
+    }
+    if let Some(dir) = requested() {
+        candidates.push(dir.join(record_name(tcx, LOCAL_CRATE)));
+    }
+    for path in candidates {
+        if read_meta(&path).is_some_and(|[_, key]| key == exporter)
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 fn export_crate<'tcx>(
     tcx: TyCtxt<'tcx>,
     cnum: CrateNum,
@@ -556,28 +696,43 @@ fn export_crate<'tcx>(
     assert!(root == 0, "the crate root is def 0");
     let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let start = Instant::now();
-    rustc_data_structures::sync::par_for_each_in(defs.as_slice(), |&def| {
-        let kind = tcx.def_kind(def);
-        match kind {
-            DefKind::Struct | DefKind::Union | DefKind::Enum => {
-                let _ = tcx.generics_of(def);
-                let _ = tcx.clauses_of(def);
-                let _ = tcx.type_of(def);
-                let _ = tcx.adt_def(def);
+    let incremental = tcx.dep_graph.is_fully_enabled();
+    let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let prev_bytes = if cnum == LOCAL_CRATE
+        && incremental
+        && !check
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportMirMove)
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportFieldOffset)
+    {
+        previous_local_record(tcx, exporter)
+    } else {
+        None
+    };
+    let prev_record = prev_bytes.as_deref().and_then(|bytes| nanorust_export::Record::parse(bytes).ok());
+    if !incremental {
+        rustc_data_structures::sync::par_for_each_in(defs.as_slice(), |&def| {
+            let kind = tcx.def_kind(def);
+            match kind {
+                DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                    let _ = tcx.generics_of(def);
+                    let _ = tcx.clauses_of(def);
+                    let _ = tcx.type_of(def);
+                    let _ = tcx.adt_def(def);
+                }
+                DefKind::Fn | DefKind::AssocFn => {
+                    let _ = tcx.generics_of(def);
+                    let _ = tcx.clauses_of(def);
+                    let _ = tcx.fn_sig(def);
+                    let _ = tcx.codegen_fn_attrs(def);
+                }
+                DefKind::Impl { .. } | DefKind::Trait => {
+                    let _ = tcx.generics_of(def);
+                    let _ = tcx.clauses_of(def);
+                }
+                _ => {}
             }
-            DefKind::Fn | DefKind::AssocFn => {
-                let _ = tcx.generics_of(def);
-                let _ = tcx.clauses_of(def);
-                let _ = tcx.fn_sig(def);
-                let _ = tcx.codegen_fn_attrs(def);
-            }
-            DefKind::Impl { .. } | DefKind::Trait => {
-                let _ = tcx.generics_of(def);
-                let _ = tcx.clauses_of(def);
-            }
-            _ => {}
-        }
-    });
+        });
+    }
     let mut exported = 0;
     for &def in &defs {
         if cx.item(def) {
@@ -591,7 +746,10 @@ fn export_crate<'tcx>(
         .collect();
     cx.children(&modules);
     let items_done = start.elapsed();
-    cx.bodies(&defs);
+    let skip_extern_bodies = cnum != LOCAL_CRATE && !check && std::env::var("NANORUST_EXPORT_EXTERN").as_deref() == Ok("missing");
+    if !skip_extern_bodies {
+        cx.bodies(&defs, prev_record.as_ref());
+    }
     let bodies_done = start.elapsed();
     let lang: Vec<(DefId, rustc_attr_ir::LangItem)> = if cnum == LOCAL_CRATE {
         tcx.lang_items()
@@ -608,7 +766,10 @@ fn export_crate<'tcx>(
         cx.b.push(S::LangName, name as u128);
         cx.b.push(S::LangDef, def as u128);
     }
-    if cnum == LOCAL_CRATE && shard_mode() {
+    if cnum == LOCAL_CRATE && shard_mode(tcx) {
+        if !crate::env_flag("NANORUST_EXPORT_SHARDS") && tcx.crate_types().iter().any(|ct| ct.to_string() != "bin") {
+            cx.extern_monos(LOCAL_CRATE);
+        }
     } else if cnum == LOCAL_CRATE && all_monos() {
         cx.monos();
     } else {
@@ -762,7 +923,7 @@ impl<'tcx> Cx<'tcx> {
                 | DefKind::AssocTy
                 | DefKind::Fn
                 | DefKind::Const
-                | DefKind::Static { .. }
+                | DefKind::Static { nested: false, .. }
                 | DefKind::Ctor(..)
                 | DefKind::AssocFn
                 | DefKind::AssocConst
@@ -779,7 +940,11 @@ impl<'tcx> Cx<'tcx> {
             self.b.set(S::DefSpanLo, id, lo as u128);
             self.b.set(S::DefSpanHi, id, hi as u128);
         }
-        if !matches!(kind, DefKind::Impl { .. } | DefKind::Ctor(..) | DefKind::OpaqueTy) && tcx.visibility(def).is_public() {
+        if !matches!(
+            kind,
+            DefKind::Impl { .. } | DefKind::Ctor(..) | DefKind::OpaqueTy | DefKind::Static { nested: true, .. }
+        ) && tcx.visibility(def).is_public()
+        {
             self.flag(id, schema::DEF_PUBLIC);
         }
         match kind {

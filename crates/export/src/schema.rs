@@ -146,6 +146,20 @@ pub enum Region {
 }
 
 impl Region {
+    pub fn from_u8(value: u8) -> Option<Region> {
+        Some(match value {
+            0 => Region::Static,
+            1 => Region::Erased,
+            2 => Region::EarlyParam,
+            3 => Region::Bound,
+            4 => Region::LateParam,
+            5 => Region::Placeholder,
+            6 => Region::Var,
+            7 => Region::Error,
+            _ => return None,
+        })
+    }
+
     pub fn ops(self) -> [Op; 2] {
         match self {
             Region::EarlyParam => [Op::Int, Op::Str],
@@ -169,6 +183,21 @@ pub enum Const {
 }
 
 impl Const {
+    pub fn from_u8(value: u8) -> Option<Const> {
+        Some(match value {
+            0 => Const::Param,
+            1 => Const::Leaf,
+            2 => Const::Branch,
+            3 => Const::Unevaluated,
+            4 => Const::Bound,
+            5 => Const::Expr,
+            6 => Const::Error,
+            7 => Const::Placeholder,
+            8 => Const::Infer,
+            _ => return None,
+        })
+    }
+
     pub fn ops(self) -> [Op; 2] {
         match self {
             Const::Param => [Op::Int, Op::Str],
@@ -196,6 +225,23 @@ pub enum Pred {
 }
 
 impl Pred {
+    pub fn from_u8(value: u8) -> Option<Pred> {
+        Some(match value {
+            0 => Pred::Trait,
+            1 => Pred::Projection,
+            2 => Pred::TypeOutlives,
+            3 => Pred::RegionOutlives,
+            4 => Pred::ConstArgHasType,
+            5 => Pred::ExTrait,
+            6 => Pred::ExProjection,
+            7 => Pred::ExAuto,
+            8 => Pred::WellFormed,
+            9 => Pred::HostEffect,
+            10 => Pred::Other,
+            _ => return None,
+        })
+    }
+
     pub fn term_op(self) -> Op {
         match self {
             Pred::Projection | Pred::ExProjection => Op::Arg,
@@ -243,6 +289,46 @@ pub enum DefKind {
     Impl,
     Closure,
     SyntheticCoroutineBody,
+}
+
+impl DefKind {
+    pub fn from_u8(value: u8) -> Option<DefKind> {
+        Some(match value {
+            0 => DefKind::Other,
+            1 => DefKind::Mod,
+            2 => DefKind::Struct,
+            3 => DefKind::Union,
+            4 => DefKind::Enum,
+            5 => DefKind::Variant,
+            6 => DefKind::Trait,
+            7 => DefKind::TyAlias,
+            8 => DefKind::ForeignTy,
+            9 => DefKind::TraitAlias,
+            10 => DefKind::AssocTy,
+            11 => DefKind::TyParam,
+            12 => DefKind::Fn,
+            13 => DefKind::Const,
+            14 => DefKind::ConstParam,
+            15 => DefKind::Static,
+            16 => DefKind::Ctor,
+            17 => DefKind::AssocFn,
+            18 => DefKind::AssocConst,
+            19 => DefKind::Macro,
+            20 => DefKind::ExternCrate,
+            21 => DefKind::Use,
+            22 => DefKind::ForeignMod,
+            23 => DefKind::AnonConst,
+            24 => DefKind::InlineConst,
+            25 => DefKind::OpaqueTy,
+            26 => DefKind::Field,
+            27 => DefKind::LifetimeParam,
+            28 => DefKind::GlobalAsm,
+            29 => DefKind::Impl,
+            30 => DefKind::Closure,
+            31 => DefKind::SyntheticCoroutineBody,
+            _ => return None,
+        })
+    }
 }
 
 pub const DEF_FOREIGN: u8 = 1;

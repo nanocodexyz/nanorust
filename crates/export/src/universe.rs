@@ -36,6 +36,9 @@ impl<'a> Universe<'a> {
         let mut by_crate: Vec<(u64, u32)> = records
             .iter()
             .enumerate()
+            .filter(|(_, record)| {
+                record.rows(S::ChildName) > 0 || record.rows(S::LangName) > 0 || record.rows(S::ImplDef) > 0 || record.rows(S::MirDef) > 0
+            })
             .map(|(at, record)| (record.stable_crate_id(), at as u32))
             .collect();
         by_crate.sort();

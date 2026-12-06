@@ -142,11 +142,39 @@ fn panic_symbols(tcx: TyCtxt<'_>) -> HashMap<String, (String, Signature)> {
 
 pub const PANICS_FILE: &str = "nanorust-panics.txt";
 
+pub const SYNTAX_TABLE: &str = "nanorust-syntax.bin";
+
+fn write_syntax_table(tcx: TyCtxt<'_>, session_dir: &Path) {
+    let Some(root_path) = tcx.sess.local_crate_source_file() else {
+        return;
+    };
+    let Some(root_text) = root_path.local_path().and_then(|p| p.to_str()) else {
+        return;
+    };
+    if root_text.contains("/.cargo/registry/") || root_text.contains("/.rustup/") {
+        return;
+    }
+    let edition = Edition::parse(&tcx.sess.edition().to_string()).unwrap_or(Edition::E2024);
+    let Ok(table) = crate_table::build(root_text, edition, "", &mut DiskSources) else {
+        return;
+    };
+    let mut out = Vec::new();
+    crate_table::encode(&table, &mut out);
+    let path = session_dir.join(SYNTAX_TABLE);
+    let temporary = session_dir.join(format!(".{SYNTAX_TABLE}.{}", std::process::id()));
+    let _ = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path));
+}
+
 pub fn write_panics(tcx: TyCtxt<'_>) {
-    if !crate::env_flag("NANORUST_FASTPATH") {
+    let off = std::env::var("NANORUST_FASTPATH").is_ok_and(|value| value == "0");
+    if off || (!crate::env_flag("NANORUST_FASTPATH") && crate::export::requested().is_none()) {
+        return;
+    }
+    if crate::export::skip_fastpath_crate(tcx) {
         return;
     }
     let Some(session) = tcx.incr_comp_session else { return };
+    write_syntax_table(tcx, &session.new_session_directory);
     let mut entries: Vec<(String, (String, Signature))> = panic_symbols(tcx).into_iter().collect();
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     let mut text = String::new();
