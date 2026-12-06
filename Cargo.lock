@@ -162,6 +162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-resolve"
+version = "0.1.0"
+dependencies = [
+ "nanorust-export",
+ "nanorust-sim-core",
+ "nanorust-syntax",
+]
+
+[[package]]
 name = "nanorust-sim"
 version = "0.1.0"
 dependencies = [
@@ -177,6 +186,7 @@ dependencies = [
  "nanorust-lto",
  "nanorust-object",
  "nanorust-opt",
+ "nanorust-resolve",
  "nanorust-sim-core",
  "nanorust-syntax",
  "nanorust-x86-64",

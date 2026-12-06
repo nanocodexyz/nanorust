@@ -83,11 +83,12 @@ struct Function {
     by_result: bool,
     ret_o: bool,
     ret_r: bool,
+    by_vec: bool,
 }
 
 impl Function {
     fn plain(&self) -> bool {
-        !self.ret_s && !self.by_struct && !self.by_enum && !self.by_option && !self.by_result && !self.ret_o && !self.ret_r
+        !self.ret_s && !self.by_struct && !self.by_enum && !self.by_option && !self.by_result && !self.ret_o && !self.ret_r && !self.by_vec
     }
 }
 
@@ -109,6 +110,7 @@ struct Gen {
     s_value: bool,
     try_o: bool,
     try_r: bool,
+    has_v: bool,
     arrays: Vec<(String, Ty, u64)>,
 }
 
@@ -195,6 +197,27 @@ impl Gen {
                 });
             }
         }
+        if self.has_v && self.rng.chance(250) {
+            let vt = self.variant_ty;
+            if ty == Ty::Usize {
+                return Some("v.len()".to_string());
+            }
+            if ty == Ty::Bool {
+                return Some(if self.rng.chance(500) {
+                    "v.is_empty()".to_string()
+                } else {
+                    "(v.len() > 2)".to_string()
+                });
+            }
+            if ty == vt {
+                let fallback = self.literal(vt);
+                return Some(if self.rng.chance(500) {
+                    format!("v.first().copied().unwrap_or({fallback})")
+                } else {
+                    format!("v.last().copied().unwrap_or({fallback})")
+                });
+            }
+        }
         if self.has_o && self.rng.chance(250) {
             if ty == vt {
                 let fallback = self.literal(vt);
@@ -229,7 +252,15 @@ impl Gen {
             let callable: Vec<usize> = (0..self.functions.len())
                 .filter(|index| {
                     let f = &self.functions[*index];
-                    f.ret_o && f.ret == ty && !f.ret_s && !f.by_struct && !f.by_enum && !f.by_option && !f.by_result && !f.ret_r
+                    f.ret_o
+                        && f.ret == ty
+                        && !f.ret_s
+                        && !f.by_struct
+                        && !f.by_enum
+                        && !f.by_option
+                        && !f.by_result
+                        && !f.ret_r
+                        && !f.by_vec
                 })
                 .collect();
             if !callable.is_empty() {
@@ -278,6 +309,7 @@ impl Gen {
                         && !self.functions[*index].by_enum
                         && !self.functions[*index].by_option
                         && !self.functions[*index].by_result
+                        && !self.functions[*index].by_vec
                 })
                 .collect();
             let fields: Vec<String> = self
@@ -632,6 +664,7 @@ pub fn generate(seed: u64) -> String {
         s_value: false,
         try_o: false,
         try_r: false,
+        has_v: false,
         arrays: Vec::new(),
     };
     g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
@@ -681,6 +714,7 @@ pub fn generate(seed: u64) -> String {
         let by_result = g.rng.chance(250);
         let ret_o = !ret_s && g.rng.chance(250);
         let ret_r = !ret_s && !ret_o && g.rng.chance(250);
+        let by_vec = g.rng.chance(300);
         let ret = if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) };
         g.vars = params
             .iter()
@@ -711,6 +745,9 @@ pub fn generate(seed: u64) -> String {
         if by_result {
             list.push(format!("r: Result<{vt}, u8>"));
         }
+        if by_vec {
+            list.push(format!("v: &Vec<{vt}>"));
+        }
         let name = format!("f{index}");
         let ret_text = format!("Option<{}>", ret.name());
         let ret_result = format!("Result<{}, u8>", ret.name());
@@ -723,6 +760,7 @@ pub fn generate(seed: u64) -> String {
         } else {
             ret.name()
         };
+        g.has_v = by_vec;
         g.try_o = ret_o && by_option;
         g.try_r = ret_r && by_result;
         let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));
@@ -754,6 +792,7 @@ pub fn generate(seed: u64) -> String {
         g.has_r = false;
         g.try_o = false;
         g.try_r = false;
+        g.has_v = false;
         g.s_mut = false;
         g.s_value = false;
         g.has_s = false;
@@ -771,6 +810,7 @@ pub fn generate(seed: u64) -> String {
             by_result,
             ret_o,
             ret_r,
+            by_vec,
         });
     }
     g.out.push_str("fn run() {\n");
@@ -818,6 +858,11 @@ pub fn generate(seed: u64) -> String {
                     format!("Err({})", g.literal(Ty::U8))
                 };
                 args.push(value);
+            }
+            if g.functions[index].by_vec {
+                let count = g.rng.below(4);
+                let elems: Vec<String> = (0..count).map(|_| g.literal(vt)).collect();
+                args.push(format!("&vec![{}]", elems.join(", ")));
             }
             if g.functions[index].ret_r {
                 let _ = writeln!(

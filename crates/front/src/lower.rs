@@ -768,12 +768,34 @@ impl<'a> Lower<'a> {
         let adj = self.t.adj(expr);
         let mut ty = self.node_ty(expr);
         let mut place = self.place(expr)?;
-        for _ in 0..adj.derefs {
+        for step in 0..adj.derefs {
             if self.dead() {
                 return Ok((Place::Zst, ty));
             }
-            let value = self.read(place, ty)?;
-            let pointee = self.world.tys.inner(ty);
+            let Some((pointee, overloaded)) = self.world.deref_target(ty) else {
+                return unsupported("deref of a type without Deref", expr);
+            };
+            if overloaded != (adj.overloaded & (1 << step) != 0) {
+                return unsupported("deref kind changed after substitution", expr);
+            }
+            let value = if overloaded {
+                let mutable = adj.autoref == 2;
+                let Some(method) = self.world.lang_def(if mutable { "deref_mut" } else { "deref" }) else {
+                    return unsupported("Deref lang item", expr);
+                };
+                let method = match self.world.trait_method(method, if mutable { "deref_mut" } else { "deref" }) {
+                    Some(item) => item,
+                    None => method,
+                };
+                let addr = self.place_addr(place, ty, expr)?;
+                let self_ref = self.world.tys.reference(ty, mutable);
+                let target_ref = self.world.tys.reference(pointee, mutable);
+                let args = self.world.tys.tuple(&[ty]);
+                let abi = self.abi_for(method, args, expr)?;
+                self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+            } else {
+                self.read(place, ty)?
+            };
             place = match value {
                 V::Scalar(ptr) => Place::Mem(ptr, None),
                 V::Pair(ptr, meta) => Place::Mem(ptr, Some(meta)),
@@ -892,7 +914,10 @@ impl<'a> Lower<'a> {
         let adj = self.t.adj(expr);
         let mut ty = self.node_ty(expr);
         for _ in 0..adj.derefs {
-            ty = self.world.tys.inner(ty);
+            ty = match self.world.deref_target(ty) {
+                Some((target, _)) => target,
+                None => self.world.tys.inner(ty),
+            };
         }
         if adj.autoref > 0 {
             ty = self.world.tys.reference(ty, adj.autoref == 2);
@@ -1971,6 +1996,12 @@ impl<'a> Lower<'a> {
             values.push((value, arg_ty));
         }
         let args = self.node_args(expr);
+        if self.is_slice_len(def) && values.len() == 1 {
+            return match values[0].0 {
+                V::Pair(_, len) => Ok(V::Scalar(len)),
+                _ => unsupported("slice len receiver", expr),
+            };
+        }
         let abi = self.abi_for(def, args, expr)?;
         if abi.args.len() == values.len() + 1 {
             let receiver = children[0];
@@ -2039,6 +2070,29 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(continue_block);
         let output_place = self.project_field_any(place, flow_ty, continue_variant, 0, expr)?;
         self.read(output_place, output)
+    }
+
+    fn is_slice_len(&mut self, def: u32) -> bool {
+        if self.world.name(def) != "len" || !self.world.ext.def_src.contains_key(&def) {
+            return false;
+        }
+        let parent = self.world.def_parent[def as usize];
+        if parent == NONE || self.world.kind(parent) != DefKind::Impl {
+            return false;
+        }
+        let Some(&(rec_id, row)) = self.world.ext.def_src.get(&parent) else {
+            return false;
+        };
+        let rec = self.world.ext.recs[rec_id as usize];
+        if rec.krate() != "core" {
+            return false;
+        }
+        let extra = rec.def_extra(row);
+        if extra == NONE || extra as usize >= rec.rows(nanorust_export::S::ImplDef) {
+            return false;
+        }
+        let self_ty = rec.u32(nanorust_export::S::ImplSelf, extra as usize);
+        rec.ty_kind(self_ty) == nanorust_export::schema::Ty::Slice && rec.u32(nanorust_export::S::ImplTrait, extra as usize) == NONE
     }
 
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {

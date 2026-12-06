@@ -29,6 +29,7 @@ pub struct Adj {
     pub derefs: u8,
     pub autoref: u8,
     pub coerce: Coerce,
+    pub overloaded: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -510,11 +511,42 @@ impl<'a> Cx<'a> {
                 return Ok(());
             }
             if ka == K::RefMut && ke == K::Ref {
-                if !self.unify(inner_a, inner_e) {
-                    return self.mismatch(node, expected, actual);
+                let snapshot = self.snapshot();
+                if self.unify(inner_a, inner_e) {
+                    self.adj_mut(node).coerce = Coerce::MutToConst;
+                    return Ok(());
                 }
-                self.adj_mut(node).coerce = Coerce::MutToConst;
-                return Ok(());
+                self.rollback(snapshot);
+            }
+            if ke.is_ref() && !matches!(ia, K::Var | K::IntVar | K::FloatVar) {
+                let snapshot = self.snapshot();
+                if self.unify(inner_a, inner_e) {
+                    return Ok(());
+                }
+                self.rollback(snapshot);
+                let mut current = self.zonk(inner_a);
+                let mut overloaded = 0u8;
+                for step in 1..6u8 {
+                    let Some((target, is_overloaded)) = self.world.deref_target(current) else {
+                        break;
+                    };
+                    if is_overloaded {
+                        overloaded |= 1 << step;
+                    }
+                    let snapshot = self.snapshot();
+                    if self.unify(target, inner_e) {
+                        if ke == K::RefMut && overloaded != 0 {
+                            return unsupported("deref coercion through DerefMut", node);
+                        }
+                        let adj = self.adj_mut(node);
+                        adj.derefs = step + 1;
+                        adj.overloaded = overloaded;
+                        adj.autoref = if ke == K::RefMut { 2 } else { 1 };
+                        return Ok(());
+                    }
+                    self.rollback(snapshot);
+                    current = target;
+                }
             }
         }
         if ka == K::PtrMut && ke == K::Ptr {
@@ -2070,6 +2102,26 @@ impl<'a> Cx<'a> {
         Ok(out)
     }
 
+    fn self_param_fits(&mut self, method: u32, generic: &[Ty], s: Ty) -> bool {
+        let sig = self.world.ext_def_ty(method);
+        if sig.is_none() {
+            return false;
+        }
+        let sig = self.world.tys.subst(sig, generic);
+        let inputs = self.world.tys.args_of(sig).to_vec();
+        if inputs.len() < 2 {
+            return false;
+        }
+        let self_param = self.shallow(inputs[0]);
+        let kind = self.world.tys.kind(self_param);
+        if kind.is_ref() {
+            let inner = self.world.tys.inner(self_param);
+            self.unify(inner, s)
+        } else {
+            self.unify(self_param, s)
+        }
+    }
+
     fn snapshot(&self) -> (Vec<u32>, Vec<Ty>, Vec<K>) {
         (self.var_parent.clone(), self.var_value.clone(), self.var_kind.clone())
     }
@@ -2115,7 +2167,10 @@ impl<'a> Cx<'a> {
             let mut applicable = Vec::new();
             for (method, impl_self, prefix) in &candidates {
                 let snapshot = self.snapshot();
-                let fits = self.method_args(*method, *impl_self, prefix, s)?.is_some();
+                let fits = match self.method_args(*method, *impl_self, prefix, s)? {
+                    Some(generic) => self.self_param_fits(*method, &generic, s),
+                    None => false,
+                };
                 self.rollback(snapshot);
                 if fits {
                     applicable.push((*method, *impl_self, prefix.clone()));
@@ -2157,9 +2212,15 @@ impl<'a> Cx<'a> {
                 self.set_args(expr, tuple);
                 return Ok(*output);
             }
-            if k.is_ref() {
+            let zonked = self.zonk(s);
+            if let Some((target, overloaded)) = self.world.deref_target(zonked)
+                && derefs < 7
+            {
+                if overloaded {
+                    self.adj_mut(receiver).overloaded |= 1 << derefs;
+                }
                 derefs += 1;
-                current = self.world.tys.inner(s);
+                current = target;
                 continue;
             }
             return unsupported("method not found (trait methods need the exports)", expr);
@@ -2198,13 +2259,24 @@ impl<'a> Cx<'a> {
                     if self.world.def_ty[adt as usize] == Tys::ERROR {
                         return unsupported("field of a type whose fields did not lower", expr);
                     }
-                    if self.world.kind(adt) != DefKind::Struct {
+                    if self.world.kind(adt) != DefKind::Struct && self.world.deref_target(s).is_none() {
                         return unsupported("field of a non-struct", expr);
                     }
                     let sym = self.sym(&name_text);
                     let fields = &self.world.def_fields[adt as usize];
                     let Some(index) = fields.iter().position(|field| field.name == sym) else {
-                        return type_error(format!("no field {name_text}"), expr);
+                        let zonked = self.zonk(s);
+                        if let Some((target, overloaded)) = self.world.deref_target(zonked)
+                            && derefs < 7
+                        {
+                            if overloaded {
+                                self.adj_mut(base).overloaded |= 1 << derefs;
+                            }
+                            derefs += 1;
+                            current = target;
+                            continue;
+                        }
+                        return unsupported("field not found on the type or through Deref", expr);
                     };
                     let field_ty = fields[index].ty;
                     let args = self.world.tys.args_of(s).to_vec();

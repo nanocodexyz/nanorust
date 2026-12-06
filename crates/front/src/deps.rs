@@ -24,6 +24,7 @@ pub struct Ext {
 
 #[derive(Clone, Debug)]
 pub struct TraitCandidate {
+    pub impl_rec: (u16, u32),
     pub impl_def: u32,
     pub trait_def: u32,
     pub method: u32,
@@ -98,6 +99,17 @@ fn map_kind(kind: u8) -> Option<DefKind> {
         D::Ctor,
         D::AssocFn,
         D::AssocConst,
+        D::Macro,
+        D::ExternCrate,
+        D::Use,
+        D::ForeignMod,
+        D::AnonConst,
+        D::InlineConst,
+        D::OpaqueTy,
+        D::Field,
+        D::LifetimeParam,
+        D::GlobalAsm,
+        D::Impl,
     ];
     let kind = *kinds.get(kind as usize).unwrap_or(&D::Other);
     Some(match kind {
@@ -114,6 +126,7 @@ fn map_kind(kind: u8) -> Option<DefKind> {
         D::Static => DefKind::Static,
         D::AssocFn => DefKind::AssocFn,
         D::AssocConst => DefKind::AssocConst,
+        D::Impl => DefKind::Impl,
         _ => DefKind::Foreign,
     })
 }
@@ -578,6 +591,7 @@ impl World {
             };
             self.def_has_self[method as usize] = has_self;
             out.push(TraitCandidate {
+                impl_rec: (rec_id, row as u32),
                 impl_def,
                 trait_def,
                 method,
@@ -610,6 +624,52 @@ impl World {
             }
         }
         None
+    }
+
+    pub fn deref_target(&mut self, ty: Ty) -> Option<(Ty, bool)> {
+        let kind = self.tys.kind(ty);
+        if kind.is_ref() {
+            return Some((self.tys.inner(ty), false));
+        }
+        if kind != K::Adt || self.ext.recs.is_empty() {
+            return None;
+        }
+        let def = self.tys.a(ty);
+        if self.def_hash.get(&def).copied() == self.ext.lang.get("owned_box").copied() && self.def_hash.contains_key(&def) {
+            return Some((self.tys.arg(ty, 0), false));
+        }
+        let deref_trait = *self.ext.lang.get("deref")?;
+        let candidates = self.trait_candidates(ty, "deref", Some(deref_trait));
+        let mut found = None;
+        for candidate in candidates {
+            let mut binds = Vec::new();
+            if !self.match_ty(candidate.self_ty, ty, &mut binds) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let (rec_id, row) = candidate.impl_rec;
+            let rec = self.ext.recs[rec_id as usize];
+            let mut target = None;
+            for assoc in rec.list(rec.u32(S::ImplAssoc, row as usize)).collect::<Vec<_>>() {
+                let assoc = assoc as usize;
+                if rec.u8(S::AssocKind, assoc) == schema::ASSOC_TYPE && rec.str(rec.u32(S::AssocName, assoc)) == "Target" {
+                    let ty_id = rec.def_type(rec.u32(S::AssocDef, assoc));
+                    if ty_id != NONE {
+                        target = self.rec_ty(rec_id, ty_id);
+                    }
+                }
+            }
+            let target = target?;
+            let count = self.def_params[candidate.impl_def as usize] as usize;
+            binds.resize(count.max(binds.len()), Tys::REGION);
+            if binds.iter().any(|bind| bind.is_none()) {
+                return None;
+            }
+            found = Some(self.tys.subst(target, &binds));
+        }
+        found.map(|target| (target, true))
     }
 
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
