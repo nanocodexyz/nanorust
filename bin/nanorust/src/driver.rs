@@ -237,7 +237,7 @@ pub struct Prepared {
     pub cargo: PathBuf,
 }
 
-fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
+fn choice_wrapper(config: &Config, exe: &Path, llvm: bool, ir_libraries: bool) -> Option<PathBuf> {
     let mut hasher = nanorust::sha256::Sha256::new();
     hasher.field("exe", exe.as_os_str().as_encoded_bytes());
     hasher.field(
@@ -270,6 +270,7 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
     ] {
         hasher.field(name, std::env::var(name).unwrap_or_default().as_bytes());
     }
+    hasher.field("ir-libraries", &[u8::from(ir_libraries)]);
     let stamp = hasher.finish().hex();
     let directory = config.home.join("wrappers").join(&stamp[..16]);
     let link = directory.join("nanorust");
@@ -284,10 +285,16 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
 }
 
 pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Result<Prepared, String> {
-    cargo_command_with(cargo_args, llvm, no_store, None)
+    cargo_command_with(cargo_args, llvm, no_store, None, true)
 }
 
-pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llvm_crates: Option<&[String]>) -> Result<Prepared, String> {
+pub fn cargo_command_with(
+    cargo_args: &[String],
+    llvm: bool,
+    no_store: bool,
+    llvm_crates: Option<&[String]>,
+    ir_wanted: bool,
+) -> Result<Prepared, String> {
     let environment = locate_toolchain(&chosen_toolchain())?;
     let cargo = environment.sysroot.join("bin").join("cargo");
     let rustc = environment.sysroot.join("bin").join("rustc");
@@ -302,7 +309,9 @@ pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llv
     if let Some(crates) = llvm_crates {
         config.llvm_crates = crates.to_vec();
     }
-    let exe = choice_wrapper(&config, &real_exe, llvm).unwrap_or(real_exe.clone());
+    let ir_libraries =
+        ir_wanted && config.llvm_crates.is_empty() && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0");
+    let exe = choice_wrapper(&config, &real_exe, llvm, ir_libraries).unwrap_or(real_exe.clone());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let manifest_path = cargo_args
         .iter()
@@ -364,6 +373,9 @@ pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llv
     if llvm_crates.is_some() {
         command.env("NANORUST_LLVM_CRATES", config.llvm_crates.join(","));
     }
+    if !ir_libraries {
+        command.env("NANORUST_IR_LIBRARIES", "0");
+    }
     if std::env::var_os("NANORUST_PIPELINE").is_none()
         && let Some(backend) = &config.backend
         && !llvm
@@ -406,6 +418,23 @@ fn note_backend_change(config: &Config, llvm: bool) {
         );
     }
     let _ = crate::store::write_atomic(&record, format!("{current}\n").as_bytes(), 0o644);
+}
+
+fn run_collecting(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, crate::noop::Units)> {
+    let mut child = command.spawn()?;
+    let mut units = crate::noop::Units::default();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::{BufRead, Write};
+        let mut out = std::io::stdout().lock();
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.starts_with("{\"reason\"") {
+                units.take(&line);
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    Ok((child.wait()?, units))
 }
 
 pub fn cargo(args: &[String]) -> i32 {
@@ -451,32 +480,37 @@ pub fn cargo(args: &[String]) -> i32 {
             .arg("--message-format=json-render-diagnostics")
             .stdout(std::process::Stdio::piped());
     }
-    let mut child = match prepared.command.spawn() {
-        Ok(child) => child,
+    let (mut status, mut units) = match run_collecting(&mut prepared.command) {
+        Ok(outcome) => outcome,
         Err(error) => {
             eprintln!("nanorust: cannot run {}: {error}", prepared.cargo.display());
             return 1;
         }
     };
-    let mut units = crate::noop::Units::default();
-    if let Some(stdout) = child.stdout.take() {
-        use std::io::{BufRead, Write};
-        let mut out = std::io::stdout().lock();
-        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.starts_with("{\"reason\"") {
-                units.take(&line);
-            } else {
-                let _ = writeln!(out, "{line}");
+    let lto_fallback = fs::read_to_string(&prepared.log).is_ok_and(|text| text.contains(" lto fallback: "));
+    if !status.success() && lto_fallback && std::env::var_os("NANORUST_IR_LIBRARIES").is_none() {
+        let _ = fs::remove_file(&prepared.log);
+        prepared = match cargo_command_with(&cargo_args, llvm, no_store, None, false) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("nanorust: {error}");
+                return 1;
             }
+        };
+        if journal.is_some() {
+            prepared
+                .command
+                .arg("--message-format=json-render-diagnostics")
+                .stdout(std::process::Stdio::piped());
         }
+        (status, units) = match run_collecting(&mut prepared.command) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("nanorust: cannot run {}: {error}", prepared.cargo.display());
+                return 1;
+            }
+        };
     }
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("nanorust: cannot wait for {}: {error}", prepared.cargo.display());
-            return 1;
-        }
-    };
     if let Some(plan) = &journal
         && status.success()
     {

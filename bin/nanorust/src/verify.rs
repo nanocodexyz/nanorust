@@ -145,7 +145,7 @@ fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Pa
         let _ = fs::remove_dir_all(&directory);
     }
     if let Some(build) = build_args(args) {
-        let mut prepared = match cargo_command_with(&build, llvm, false, llvm_crates) {
+        let mut prepared = match cargo_command_with(&build, llvm, false, llvm_crates, true) {
             Ok(prepared) => prepared,
             Err(error) => {
                 side.build_failed = Some(error);
@@ -178,7 +178,7 @@ fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Pa
             }
         }
     }
-    let mut prepared = match cargo_command_with(args, llvm, false, llvm_crates) {
+    let mut prepared = match cargo_command_with(args, llvm, false, llvm_crates, true) {
         Ok(prepared) => prepared,
         Err(error) => {
             side.build_failed = Some(error);

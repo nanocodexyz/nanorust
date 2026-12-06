@@ -93,7 +93,11 @@ fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
         let frontend = empty.map(|probe| frontend_flags(&probe)).unwrap_or_default().join(" ");
         let attempt = attempt_limit().as_secs();
         stdout.extend_from_slice(
-            format!("nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\n", llvm_crates.join(","))
+            format!(
+                "nanorust-backend: {backend}\nnanorust-llvm-crates: {}\nnanorust-frontend: {frontend}\nnanorust-attempt-seconds: {attempt}\nnanorust-ir-libraries: {}\n",
+                llvm_crates.join(","),
+                std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
+            )
                 .as_bytes(),
         );
     }
@@ -1211,6 +1215,31 @@ fn host_speed(args: &[String]) -> Option<Vec<String>> {
     Some(rewritten)
 }
 
+pub const IR_ONLY_EXIT: i32 = 101;
+
+fn ir_only_dependencies(invocation: &Invocation, compiled: &Compiled, backend_active: bool) -> bool {
+    let ir_libraries = std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0");
+    let lto_llvm = invocation.lto && invocation.links() && backend_active && compiled.backend == Backend::Llvm;
+    if lto_llvm && ir_libraries && compiled.code == 0 {
+        eprintln!(
+            "nanorust: warning: {} links with LTO through LLVM, but its libraries hold nanorust IR only; the driver builds again with NANORUST_IR_LIBRARIES=0",
+            invocation.crate_name
+        );
+        return true;
+    }
+    false
+}
+
+fn fallback_detail(invocation: &Invocation, compiled: &Compiled, backend_active: bool) -> String {
+    let lto = invocation.lto && backend_active && compiled.backend == Backend::Llvm;
+    match (&compiled.fallback, lto) {
+        (Some(reason), true) => format!("lto fallback: {reason}"),
+        (Some(reason), false) => format!("fallback: {reason}"),
+        (None, true) => "lto fallback: built with LLVM".to_string(),
+        (None, false) => String::new(),
+    }
+}
+
 pub fn run(rustc: &str, args: &[String]) -> i32 {
     let host_args = host_speed(args);
     let args = host_args.as_deref().unwrap_or(args);
@@ -1361,7 +1390,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         let mut detail = action
                             .fallback
                             .as_deref()
-                            .map(|reason| format!("fallback: {reason}"))
+                            .map(|reason| format!("{}fallback: {reason}", if invocation.lto { "lto " } else { "" }))
                             .unwrap_or_default();
                         if remote_hit {
                             detail = format!("remote {detail}");
@@ -1412,11 +1441,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             {
                 crate::incremental::finish(lineage, elapsed);
             }
-            let fallback = compiled
-                .fallback
-                .as_deref()
-                .map(|reason| format!("fallback: {reason}"))
-                .unwrap_or_default();
+            let fallback = fallback_detail(&invocation, &compiled, backend_active);
+            if ir_only_dependencies(&invocation, &compiled, backend_active) {
+                log_event(&config, Some(store), "failed", &invocation, compiled.backend, elapsed, &fallback);
+                return IR_ONLY_EXIT;
+            }
             if compiled.code != 0 {
                 log_event(&config, Some(store), "failed", &invocation, compiled.backend, elapsed, &fallback);
                 return compiled.code;
@@ -1475,11 +1504,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             let event = if compiled.code == 0 { "uncacheable" } else { "failed" };
-            let fallback = compiled
-                .fallback
-                .as_deref()
-                .map(|reason| format!(" fallback: {reason}"))
-                .unwrap_or_default();
+            let fallback = format!(" {}", fallback_detail(&invocation, &compiled, backend_active));
+            if ir_only_dependencies(&invocation, &compiled, backend_active) {
+                log_event(&config, store_ref, "failed", &invocation, compiled.backend, elapsed, &fallback);
+                return IR_ONLY_EXIT;
+            }
             log_event(
                 &config,
                 store_ref,
