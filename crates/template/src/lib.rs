@@ -26,6 +26,8 @@ pub const JCC_BYTES: u32 = 6;
 pub const COND_NE: u8 = 5;
 pub const COND_E: u8 = 4;
 pub const COND_RAW_E: u8 = 4;
+pub const RED_ZONE_BYTES: u64 = 128;
+pub const RET: u8 = 0xc3;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsupported {
@@ -203,6 +205,8 @@ fn layout(body: &Body, values: u64) -> Result<Frame> {
 
 struct Emitter {
     table: Table,
+    leaf: Table,
+    frameless: bool,
     code: Vec<u8>,
     relocs: Vec<CodeReloc>,
     block_offsets: Vec<u32>,
@@ -256,6 +260,8 @@ impl Emitter {
     fn new() -> Emitter {
         Emitter {
             table: Table::new(),
+            leaf: Table::leaf(),
+            frameless: false,
             code: Vec::new(),
             relocs: Vec::new(),
             block_offsets: Vec::new(),
@@ -311,12 +317,13 @@ impl Emitter {
         let narrow = disps.iter().all(|disp| (-128..128).contains(disp));
         let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP + usize::from(narrow) * stencil::DISP8;
         self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
-        let stencil: Stencil = self.table.get(shape, a, b, variant);
+        let table = if self.frameless { &mut self.leaf } else { &mut self.table };
+        let stencil: Stencil = table.get(shape, a, b, variant);
         let base = self.code.len();
         let start = stencil.start as usize;
-        self.code.extend_from_slice(&self.table.bytes[start..start + stencil.len as usize]);
+        self.code.extend_from_slice(&table.bytes[start..start + stencil.len as usize]);
         let holes = stencil.holes_start as usize..stencil.holes_start as usize + stencil.holes_len as usize;
-        for hole in &self.table.holes[holes] {
+        for hole in &table.holes[holes] {
             let at = base + hole.at as usize;
             match hole.kind {
                 HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
@@ -931,8 +938,7 @@ impl Function<'_> {
             InstData::Memmove { args } => self.libcall(e, "memmove", args, false),
             InstData::Memset { args } => self.libcall(e, "memset", args, true),
             InstData::Call { callee, args } => {
-                let args = self.body.list(args).to_vec();
-                self.call(e, inst, callee, &args, u32::MAX)?;
+                self.call(e, inst, callee, self.body.list(args), u32::MAX)?;
             }
             InstData::Invoke {
                 callee,
@@ -940,10 +946,9 @@ impl Function<'_> {
                 normal,
                 cleanup,
             } => {
-                let args = self.body.list(args).to_vec();
                 let pad = e.pads.len() as u32;
                 e.pads.push((0, cleanup));
-                self.call(e, inst, callee, &args, pad)?;
+                self.call(e, inst, callee, self.body.list(args), pad)?;
                 self.edge(e, normal, 0, true);
             }
             InstData::Jump { dest } => self.edge(e, dest, 0, true),
@@ -1019,7 +1024,13 @@ impl Function<'_> {
                 if let Some(sret) = self.sret {
                     e.put(Shape::ArgLoad, REG_RAX, 3, [self.slot(sret), 0, 0, 0], 0, None);
                 }
-                e.put(Shape::Epilogue, 0, 0, [0; 4], 0, None);
+                if e.frameless {
+                    e.settle();
+                    e.code.push(RET);
+                    e.rax = None;
+                } else {
+                    e.put(Shape::Epilogue, 0, 0, [0; 4], 0, None);
+                }
             }
             InstData::Trap | InstData::Unreachable => e.put(Shape::Trap, 0, 0, [0; 4], 0, None),
             InstData::AtomicLoad { ty, addr, .. } => {
@@ -1119,6 +1130,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.stacks.clear();
     let serial = e.serial;
     let mut pos = 0u32;
+    let mut calls = false;
     for block in &body.layout {
         e.block_serial = e.block_serial.wrapping_add(1).max(1);
         e.starts.push((e.order.len() as u32, pos + 1));
@@ -1129,6 +1141,15 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         }
         for inst in &body.blocks[block.index()].insts {
             pos += 1;
+            calls |= matches!(
+                body.insts[inst.index()],
+                InstData::Call { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::Memcpy { .. }
+                    | InstData::Memmove { .. }
+                    | InstData::Memset { .. }
+                    | InstData::TlsAddr { .. }
+            );
             body.for_each_arg(*inst, |value| {
                 let value = body.resolve(value);
                 if e.home[value.index()] != here {
@@ -1232,6 +1253,8 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     }
     let count = locals_max + globals;
     let frame = layout(body, 8 * count as u64)?;
+    let calls = calls && !nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateRedZoneCalls);
+    e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
         e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
     }
@@ -1260,15 +1283,18 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.rax = None;
     e.pending = None;
     e.keep = None;
-    e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
-    let frame_hole = e.code.len() - 4;
+    let frame_hole = (!e.frameless).then(|| {
+        e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
+        e.code.len() - 4
+    });
+    let incoming = if e.frameless { 8 } else { 16 };
     let mut locs = std::mem::take(&mut e.locs);
     classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
     for (param, loc) in params.iter().zip(&locs) {
         match *loc {
             Loc::Int(r) => e.put(Shape::RegStore, r, 0, [0, 0, f.slot(*param), 0], 0, None),
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, f.slot(*param), 0], 0, None),
-            Loc::Stack(k) => e.copy(16 + 8 * k as i32, f.slot(*param)),
+            Loc::Stack(k) => e.copy(incoming + 8 * k as i32, f.slot(*param)),
         }
     }
     e.locs = locs;
@@ -1328,24 +1354,30 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     if bytes > FRAME_BYTES_MAX {
         return unsupported("frame too large");
     }
-    e.code[frame_hole..frame_hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    if let Some(hole) = frame_hole {
+        e.code[hole..hole + 4].copy_from_slice(&(bytes as u32).to_le_bytes());
+    }
     for index in 0..e.fixups.len() {
         let (at, block) = e.fixups[index];
         let target = e.block_offsets[block.index()];
         assert!(target != u32::MAX, "branch to a block outside the layout");
         e.patch(at, target);
     }
-    let cfi = vec![
-        (1, Cfi::DefCfaOffset(16)),
-        (
-            1,
-            Cfi::Offset {
-                register: DWARF_RBP,
-                cfa_offset: -16,
-            },
-        ),
-        (4, Cfi::DefCfaRegister(DWARF_RBP)),
-    ];
+    let cfi = if e.frameless {
+        Vec::new()
+    } else {
+        vec![
+            (1, Cfi::DefCfaOffset(16)),
+            (
+                1,
+                Cfi::Offset {
+                    register: DWARF_RBP,
+                    cfa_offset: -16,
+                },
+            ),
+            (4, Cfi::DefCfaRegister(DWARF_RBP)),
+        ]
+    };
     let landing = !e.pads.is_empty();
     let call_sites = if landing {
         e.calls

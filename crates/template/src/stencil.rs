@@ -13,6 +13,11 @@ pub const DISP8: usize = 4;
 
 thread_local! {
     static DISPS: std::cell::Cell<[i32; 4]> = const { std::cell::Cell::new(DISP_SENTINELS) };
+    static BASE: std::cell::Cell<Gpr> = const { std::cell::Cell::new(Gpr::Rbp) };
+}
+
+fn base() -> Gpr {
+    BASE.with(|base| base.get())
 }
 
 fn disp(k: usize) -> i32 {
@@ -199,7 +204,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
 }
 
 fn slot(index: usize) -> Mem {
-    Mem::base(Gpr::Rbp, disp(index))
+    Mem::base(base(), disp(index))
 }
 
 fn reg_width(width: usize) -> Width {
@@ -883,7 +888,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
             Inst::Store {
                 width: Width::W64,
-                dst: Mem::base(Gpr::Rbp, IMM32_SENTINEL),
+                dst: Mem::base(base(), IMM32_SENTINEL),
                 src: Gpr::Rax,
             },
         ],
@@ -1137,6 +1142,7 @@ pub struct Table {
     pub stencils: Vec<Stencil>,
     index: Vec<u32>,
     encoder: Encoder,
+    frame: Gpr,
 }
 
 impl Default for Table {
@@ -1153,6 +1159,7 @@ impl Table {
             stencils: Vec::new(),
             index: vec![NONE; KEYS_MAX],
             encoder: Encoder::new(),
+            frame: Gpr::Rbp,
         }
     }
 
@@ -1236,7 +1243,21 @@ impl Table {
         }
     }
 
+    pub fn leaf() -> Table {
+        Table {
+            frame: Gpr::Rsp,
+            ..Table::new()
+        }
+    }
+
     fn build(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
+        BASE.with(|base| base.set(self.frame));
+        let stencil = self.encode(shape, a, b, variant);
+        BASE.with(|base| base.set(Gpr::Rbp));
+        stencil
+    }
+
+    fn encode(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
         self.encoder.clear();
         let (mut insts, loop_start) = shape_insts(shape, a, b);
         if variant & KEEP != 0 {
