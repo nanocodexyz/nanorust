@@ -298,7 +298,9 @@ pub fn sample_lines(seed: u64, count: u32) -> Vec<String> {
     let forms = sample_forms();
     let mut lines = Vec::with_capacity(count as usize);
     while lines.len() < count as usize {
-        let line = if rng.below(3) == 0 {
+        let line = if rng.below(8) == 0 {
+            gpr_vector_line(&mut rng)
+        } else if rng.below(3) == 0 {
             match vector_line(&mut rng, &forms) {
                 Some(line) => line,
                 None => continue,
@@ -676,6 +678,82 @@ fn fill_a64(rng: &mut Rng, template: &str) -> String {
         out.push_str(prefix);
         out.push_str(&replacement);
         out.push_str(tail);
+    }
+    out
+}
+
+const GPR_VECTOR_TEMPLATES: &[&str] = &[
+    "movd X, R32",
+    "movd R32, X",
+    "movd X, M",
+    "movd M, X",
+    "movq X, R64",
+    "movq R64, X",
+    "vmovd X, R32",
+    "vmovd R32, X",
+    "vmovq X, R64",
+    "vmovq R64, X",
+    "pinsrb X, R32, I",
+    "pinsrw X, R32, I",
+    "pinsrd X, R32, I",
+    "pinsrq X, R64, I",
+    "pinsrd X, M, I",
+    "pinsrb X, M, I",
+    "vpinsrd X, X, R32, I",
+    "vpinsrq X, X, R64, I",
+    "vpinsrw X, X, R32, I",
+    "pextrb R32, X, I",
+    "pextrd R32, X, I",
+    "pextrq R64, X, I",
+    "pextrw R32, X, I",
+    "pextrd M, X, I",
+    "pextrb M, X, I",
+    "vpextrd R32, X, I",
+    "vpextrq R64, X, I",
+    "cvtsi2sd X, R32",
+    "cvtsi2sd X, R64",
+    "cvtsi2ss X, R32",
+    "cvtsi2ss X, R64",
+    "cvtsi2sd X, dword ptr M",
+    "cvtsi2ss X, qword ptr M",
+    "vcvtsi2sd X, X, R64",
+    "vcvtsi2ss X, X, R32",
+    "cvttsd2si R32, X",
+    "cvttsd2si R64, X",
+    "cvttss2si R64, X",
+    "cvttss2si R32, X",
+    "cvtsd2si R64, X",
+    "cvtss2si R32, X",
+    "cvttsd2si R64, M",
+    "vcvttsd2si R32, X",
+    "pmovmskb R32, X",
+    "pmovmskb R64, X",
+    "movmskps R32, X",
+    "movmskpd R64, X",
+    "vpmovmskb R32, X",
+];
+
+fn gpr_vector_line(rng: &mut Rng) -> String {
+    let template = rng.pick(GPR_VECTOR_TEMPLATES);
+    let mut out = String::new();
+    for (index, part) in template.split(", ").enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        let (head, operand) = match part.rsplit_once(' ') {
+            Some((head, operand)) if index == 0 => (format!("{head} "), operand),
+            Some((head, operand)) => (format!("{head} "), operand),
+            None => (String::new(), part),
+        };
+        out.push_str(&head);
+        match operand {
+            "X" => out.push_str(&vreg(rng, false, false)),
+            "R32" => out.push_str(NAMES32[rng.below(16) as usize]),
+            "R64" => out.push_str(NAMES64[rng.below(16) as usize]),
+            "M" => out.push_str(&mem(rng, None)),
+            "I" => out.push_str(&rng.below(256).to_string()),
+            other => out.push_str(other),
+        }
     }
     out
 }
