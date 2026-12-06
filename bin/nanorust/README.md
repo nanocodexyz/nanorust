@@ -18,8 +18,12 @@ A listed crate compiled without optimization and without debuginfo gets `-C opt-
 `-C debug-assertions=on` unless the profile set it, so `cfg(debug_assertions)` and overflow checks
 stay as they were). `NANORUST_HOST_OPT=0` turns this off.
 
-`-Zcodegen-backend` is a tracked option: it changes the crate's SVH. A nanorust attempt is therefore
-buffered (cargo sees neither diagnostics nor the rmeta notification until it succeeded). On a
+`-Zcodegen-backend` is a tracked option: it changes the crate's SVH. A nanorust attempt streams its
+JSON diagnostics and artifact notifications to cargo as they come, so dependents start on its rmeta
+(error-level diagnostics and non-JSON text are held until the outcome is known). A failed attempt is
+rerun with the same arguments and `NANORUST_DELEGATE_LLVM=1`, which makes the plugin hand the crate to
+rustc's own LLVM backend: same command line, same SVH, so the dependents stay valid.
+`NANORUST_PIPELINE=0` buffers each attempt instead (cargo sees nothing until it succeeded). On a
 refusal (`nanorust: unsupported: <construct>` in rustc's stderr), a panic, a signal or a failed link the
 crate is rebuilt with LLVM, streaming, and exactly one line is printed:
 

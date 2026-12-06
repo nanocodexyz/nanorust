@@ -197,6 +197,27 @@ fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, ws:
     Some(names)
 }
 
+fn backend_delegates(config: &Config, backend: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = fs::metadata(backend) else { return false };
+    let mut hasher = nanorust::sha256::Sha256::new();
+    hasher.field("path", backend.as_os_str().as_encoded_bytes());
+    hasher.field("size", &metadata.size().to_le_bytes());
+    hasher.field("mtime", &metadata.mtime_nsec().to_le_bytes());
+    hasher.field("mtime-seconds", &metadata.mtime().to_le_bytes());
+    let cached = config
+        .home
+        .join("backend")
+        .join(format!("delegate-{}", &hasher.finish().hex()[..16]));
+    if let Ok(text) = fs::read_to_string(&cached) {
+        return text.trim() == "1";
+    }
+    let marker = b"NANORUST_DELEGATE_LLVM";
+    let found = fs::read(backend).is_ok_and(|bytes| bytes.windows(marker.len()).any(|window| window == marker));
+    let _ = crate::store::write_atomic(&cached, if found { b"1\n" } else { b"0\n" }, 0o644);
+    found
+}
+
 pub struct Prepared {
     pub command: Command,
     pub log: PathBuf,
@@ -319,6 +340,13 @@ pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llv
     }
     if llvm_crates.is_some() {
         command.env("NANORUST_LLVM_CRATES", config.llvm_crates.join(","));
+    }
+    if std::env::var_os("NANORUST_PIPELINE").is_none()
+        && let Some(backend) = &config.backend
+        && !llvm
+        && !backend_delegates(&config, backend)
+    {
+        command.env("NANORUST_PIPELINE", "0");
     }
     if no_store {
         command.env("NANORUST_NO_STORE", "1");

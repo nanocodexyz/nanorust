@@ -932,7 +932,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let backend_active =
         !user_backend && config.mode == policy::Mode::Auto && config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches;
     let strip_lto = backend_active && (invocation.lto || invocation.bitcode_only);
-    let pipelined = std::env::var("NANORUST_PIPELINE").is_ok_and(|value| value == "1");
+    let pipelined = std::env::var("NANORUST_PIPELINE").map_or(true, |value| value != "0");
     let frontend = if choice == Choice::Nanorust {
         frontend_flags(&invocation)
     } else {
