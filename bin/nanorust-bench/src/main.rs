@@ -1,3 +1,4 @@
+mod backend;
 mod census;
 mod checkout;
 mod compiler;
@@ -20,7 +21,8 @@ pub const RUNS_MAX: u64 = 100;
 pub const TIMEOUT_SECONDS_DEFAULT: u64 = 3600;
 pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 
-const USAGE: &str = "usage: nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
+const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--rounds 3]
+       nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
   [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--runs 3]
   [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--markdown]";
 
@@ -155,6 +157,13 @@ fn bench(args: &[String]) -> Fallible<()> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("backend") {
+        if let Err(error) = backend::run(&args[1..]) {
+            eprintln!("nanorust-bench: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if let Some(dir) = std::env::var_os(CENSUS_DIR_ENV) {
         std::process::exit(census::wrapper(&PathBuf::from(dir), &args));
     }

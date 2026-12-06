@@ -63,6 +63,12 @@ pub fn machine_env() -> MachineEnv {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Lowered,
+    Allocated,
+}
+
 pub struct Compiler {
     env: MachineEnv,
     env_frameless: MachineEnv,
@@ -95,7 +101,12 @@ impl Compiler {
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
+        self.compile_function_observed(module, func, &mut |_| {})
+    }
+
+    pub fn compile_function_observed(&mut self, module: &Module, func: FuncId, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
         let lowered = self.lower(module, func)?;
+        observe(Phase::Lowered);
         let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
         let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
             &self.env
@@ -103,6 +114,7 @@ impl Compiler {
             &self.env_frameless
         };
         self.allocator.allocate(&lowered.func, env, &mut self.allocation);
+        observe(Phase::Allocated);
         let Some(frame) = Frame::layout(
             &lowered.slots,
             self.allocation.spill_slots,

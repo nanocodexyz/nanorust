@@ -40,6 +40,11 @@ dependencies = [
 [[package]]
 name = "nanorust-bench"
 version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-opt",
+ "nanorust-x86-64",
+]
 
 [[package]]
 name = "nanorust-codegen"

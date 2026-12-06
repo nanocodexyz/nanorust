@@ -3,3 +3,8 @@ name = "nanorust-bench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+nanorust-ir = { path = "../../crates/ir" }
+nanorust-opt = { path = "../../crates/opt" }
+nanorust-x86-64 = { path = "../../crates/x86_64" }
