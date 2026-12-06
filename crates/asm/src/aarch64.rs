@@ -1501,6 +1501,41 @@ fn vector(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<boo
     Ok(true)
 }
 
+fn fp_type(bytes: u8) -> u32 {
+    if bytes == 8 { 1 } else { 0 }
+}
+
+fn fp_two_source(mnemonic: &str) -> Option<u32> {
+    Some(match mnemonic {
+        "fmul" => 0,
+        "fdiv" => 1,
+        "fadd" => 2,
+        "fsub" => 3,
+        "fmax" => 4,
+        "fmin" => 5,
+        "fmaxnm" => 6,
+        "fminnm" => 7,
+        "fnmul" => 8,
+        _ => return None,
+    })
+}
+
+fn fp_one_source(mnemonic: &str) -> Option<u32> {
+    Some(match mnemonic {
+        "fabs" => 1,
+        "fneg" => 2,
+        "fsqrt" => 3,
+        "frintn" => 8,
+        "frintp" => 9,
+        "frintm" => 10,
+        "frintz" => 11,
+        "frinta" => 12,
+        "frintx" => 14,
+        "frinti" => 15,
+        _ => return None,
+    })
+}
+
 fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<bool, AsmError> {
     let reg = |num: &u8| u32::from(*num);
     match (mnemonic, args) {
@@ -1510,6 +1545,40 @@ fn scalar_fp(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<
         ("fmov", [Arg::Fp { num: d, bytes: 8 }, Arg::Gpr { num: n, wide: true }]) => asm.word(0x9e67_0000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 8 }, Arg::Fp { num: n, bytes: 8 }]) => asm.word(0x1e60_4000 | reg(n) << 5 | reg(d)),
         ("fmov", [Arg::Fp { num: d, bytes: 4 }, Arg::Fp { num: n, bytes: 4 }]) => asm.word(0x1e20_4000 | reg(n) << 5 | reg(d)),
+        (
+            _,
+            [
+                Arg::Fp { num: d, bytes },
+                Arg::Fp { num: n, bytes: bn },
+                Arg::Fp { num: m, bytes: bm },
+            ],
+        ) if matches!(bytes, 4 | 8) && bytes == bn && bytes == bm && fp_two_source(mnemonic).is_some() => {
+            let opcode = fp_two_source(mnemonic).expect("checked above");
+            asm.word(0x1e20_0800 | fp_type(*bytes) << 22 | reg(m) << 16 | opcode << 12 | reg(n) << 5 | reg(d));
+        }
+        (_, [Arg::Fp { num: d, bytes }, Arg::Fp { num: n, bytes: bn }])
+            if matches!(bytes, 4 | 8) && bytes == bn && fp_one_source(mnemonic).is_some() =>
+        {
+            let opcode = fp_one_source(mnemonic).expect("checked above");
+            asm.word(0x1e20_4000 | fp_type(*bytes) << 22 | opcode << 15 | reg(n) << 5 | reg(d));
+        }
+        (
+            "fmadd" | "fmsub" | "fnmadd" | "fnmsub",
+            [
+                Arg::Fp { num: d, bytes },
+                Arg::Fp { num: n, bytes: bn },
+                Arg::Fp { num: m, bytes: bm },
+                Arg::Fp { num: a, bytes: ba },
+            ],
+        ) if matches!(bytes, 4 | 8) && bytes == bn && bytes == bm && bytes == ba => {
+            let (o1, o0) = match mnemonic {
+                "fmadd" => (0, 0),
+                "fmsub" => (0, 1),
+                "fnmadd" => (1, 0),
+                _ => (1, 1),
+            };
+            asm.word(0x1f00_0000 | fp_type(*bytes) << 22 | o1 << 21 | reg(m) << 16 | o0 << 15 | reg(a) << 10 | reg(n) << 5 | reg(d));
+        }
         ("movi", [Arg::Fp { num: d, bytes: 8 }, Arg::Imm(value)]) => {
             let (_, _, abcdefgh) = modified_immediate(Arr { lanes: 1, bits: 64 }, *value, None, false).ok_or_else(|| unsupported(line))?;
             asm.word(0x2f00_e400 | (abcdefgh >> 5) << 16 | (abcdefgh & 0x1f) << 5 | reg(d));

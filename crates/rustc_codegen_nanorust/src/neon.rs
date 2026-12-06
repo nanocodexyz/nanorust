@@ -223,6 +223,61 @@ fn out_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>) -> R<(Value,
     Ok((ptr, None))
 }
 
+fn float_shape(text: &str) -> Option<(u64, Type)> {
+    let body = text.strip_prefix('v')?;
+    let split = body.find('f')?;
+    let count: u64 = body[..split].parse().ok()?;
+    let ty = match &body[split..] {
+        "f32" => Type::F32,
+        "f64" => Type::F64,
+        _ => return None,
+    };
+    (count > 0 && count * u64::from(ty.bytes()) <= 32).then_some((count, ty))
+}
+
+pub fn lower_vector_float_to_int<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    let (signed, rest) = if let Some(rest) = name.strip_prefix("llvm.fptosi.sat.") {
+        (true, rest)
+    } else if let Some(rest) = name.strip_prefix("llvm.fptoui.sat.") {
+        (false, rest)
+    } else {
+        return Ok(false);
+    };
+    let Some((result, source)) = rest.split_once('.') else {
+        return Ok(false);
+    };
+    let (Some(result_shape), Some((count, float_ty))) = (shape_any(result), float_shape(source)) else {
+        return Ok(false);
+    };
+    if values.len() != 1 || result_shape.count != count {
+        return Ok(false);
+    }
+    let op = if signed { CastOp::FtoSSat } else { CastOp::FtoUSat };
+    let ptr = ptr_of(fx, values[0])?;
+    let (out, temp) = out_ptr(fx, dest)?;
+    for index in 0..count {
+        let lane = ld(fx, ptr, float_ty, index);
+        let converted = fx.b.cast(op, result_shape.ty, lane);
+        st(fx, out, index, converted);
+    }
+    finish(fx, dest, temp)?;
+    Ok(true)
+}
+
+fn shape_any(text: &str) -> Option<Shape> {
+    let body = text.strip_prefix('v')?;
+    let split = body.find('i')?;
+    let count: u64 = body[..split].parse().ok()?;
+    let ty = match &body[split..] {
+        "i8" => Type::I8,
+        "i16" => Type::I16,
+        "i32" => Type::I32,
+        "i64" => Type::I64,
+        _ => return None,
+    };
+    (count > 0 && count * u64::from(ty.bytes()) <= 32).then_some(Shape { count, ty })
+}
+
 pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
     let Some(rest) = name.strip_prefix(NEON_PREFIX) else {
         return Ok(false);

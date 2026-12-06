@@ -700,6 +700,9 @@ pub fn lower_llvm_intrinsic<'tcx>(
     if name.starts_with(crate::neon::NEON_PREFIX) {
         return crate::neon::lower_neon(fx, name, &values, dest);
     }
+    if crate::neon::lower_vector_float_to_int(fx, name, &values, dest)? {
+        return Ok(true);
+    }
     if dest.is_vars() && crate::place::is_simd128(fx.tcx, dest.layout) {
         let temp = CPlace::new_stack_slot(fx, dest.layout)?;
         if !lower_llvm_intrinsic_values(fx, name, values, temp)? {
