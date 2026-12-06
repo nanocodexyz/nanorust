@@ -78,6 +78,7 @@ pub struct Lower<'a> {
     flags: HashMap<u32, Variable>,
     no_temps: u32,
     moves: HashMap<u32, u8>,
+    want_mut: bool,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -280,7 +281,24 @@ impl<'a> Lower<'a> {
             flags: HashMap::new(),
             no_temps: 0,
             moves: HashMap::new(),
+            want_mut: false,
         })
+    }
+
+    fn place_mut(&mut self, expr: u32) -> R<Place> {
+        let saved = self.want_mut;
+        self.want_mut = true;
+        let place = self.place(expr);
+        self.want_mut = saved;
+        place
+    }
+
+    fn adjusted_place_mut(&mut self, expr: u32, mutable: bool) -> R<(Place, Ty)> {
+        let saved = self.want_mut;
+        self.want_mut = mutable;
+        let place = self.adjusted_place(expr);
+        self.want_mut = saved;
+        place
     }
 
     fn needs_drop(&mut self, ty: Ty) -> R<bool> {
@@ -933,8 +951,14 @@ impl<'a> Lower<'a> {
                     if extended {
                         self.no_temps += 1;
                     }
-                    let result = match init {
-                        Some(init) => {
+                    let else_block = children
+                        .iter()
+                        .copied()
+                        .find(|child| self.src.kind(*child) == N::LetElse)
+                        .and_then(|node| self.src.children(node).into_iter().find(|inner| self.src.kind(*inner) == N::Block));
+                    let result = match (init, else_block) {
+                        (Some(init), Some(else_block)) => self.lower_let_else(pat, init, else_block, ty),
+                        (Some(init), None) => {
                             let value = self.operand(init);
                             match value {
                                 Ok(value) if !self.dead() => self.bind_irrefutable(pat, value, ty),
@@ -942,7 +966,7 @@ impl<'a> Lower<'a> {
                                 Err(error) => Err(error),
                             }
                         }
-                        None => self.declare_uninit(pat, ty),
+                        (None, _) => self.declare_uninit(pat, ty),
                     };
                     if extended {
                         self.no_temps -= 1;
@@ -972,6 +996,31 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(tail)
+    }
+
+    fn lower_let_else(&mut self, pat: u32, init: u32, else_block: u32, ty: Ty) -> R<()> {
+        if self.needs_drop(ty)? {
+            return unsupported("let-else on a value that needs drop", init);
+        }
+        let value = self.operand(init)?;
+        if self.dead() {
+            return Ok(());
+        }
+        let place = self.spill(value, ty)?;
+        let fail = self.b.create_block();
+        self.test_pat(pat, place, ty, fail)?;
+        let cont = self.b.current_block();
+        let state = self.moves.clone();
+        self.b.switch_to_block(fail);
+        self.lower_block(else_block)?;
+        if !self.dead() {
+            self.b.unreachable();
+        }
+        self.moves = state;
+        if let Some(cont) = cont {
+            self.b.switch_to_block(cont);
+        }
+        Ok(())
     }
 
     fn declare_uninit(&mut self, pat: u32, ty: Ty) -> R<()> {
@@ -1008,7 +1057,7 @@ impl<'a> Lower<'a> {
         let adj = self.t.adj(expr);
         let ty = self.node_ty(expr);
         if adj.derefs > 0 || adj.autoref > 0 {
-            let (place, place_ty) = self.adjusted_place(expr)?;
+            let (place, place_ty) = self.adjusted_place_mut(expr, adj.autoref == 2)?;
             if self.dead() {
                 return Ok(V::Zst);
             }
@@ -1115,6 +1164,60 @@ impl<'a> Lower<'a> {
                     return unsupported("field resolution", expr);
                 };
                 self.project_field(place, base_ty, NONE, index, expr)
+            }
+            N::ExprIndex if matches!(self.t.res(expr), Res::Def(_)) => {
+                let Res::Def(index_def) = self.t.res(expr) else {
+                    return unsupported("index resolution", expr);
+                };
+                let children = self.src.children(expr);
+                let mutable = self.want_mut;
+                let (place, base_ty) = self.adjusted_place(children[0])?;
+                self.want_mut = false;
+                let index_ty = self.node_ty(children[1]);
+                let index = self.operand(children[1]);
+                self.want_mut = mutable;
+                let index = index?;
+                if self.dead() {
+                    return Ok(Place::Zst);
+                }
+                let method = if mutable {
+                    match self
+                        .world
+                        .lang_def("index_mut")
+                        .and_then(|trait_def| self.world.trait_method(trait_def, "index_mut"))
+                    {
+                        Some(method) => method,
+                        None => return unsupported("IndexMut lang item", expr),
+                    }
+                } else {
+                    index_def
+                };
+                let output = self.node_ty(expr);
+                let addr = self.place_addr(place, base_ty, expr)?;
+                let base_ref = self.world.tys.reference(base_ty, mutable);
+                let output_ref = self.world.tys.reference(output, mutable);
+                let args = self.world.tys.tuple(&[base_ty, index_ty]);
+                let abi = self.abi_for(method, args, expr)?;
+                let base_value = match place {
+                    Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
+                    _ => V::Scalar(addr),
+                };
+                let mut values = vec![(base_value, base_ref), (index, index_ty)];
+                if abi.args.len() == 3 {
+                    let token = self.src.hi(children[0]);
+                    let location = self.location_token(token)?;
+                    let location_ty = self.world.tys.ptr(Tys::UNIT, false);
+                    values.push((V::Scalar(location), location_ty));
+                }
+                let result = self.call_args(&abi, &values, output_ref)?;
+                if self.dead() {
+                    return Ok(Place::Zst);
+                }
+                Ok(match result {
+                    V::Scalar(ptr) => Place::Mem(ptr, None),
+                    V::Pair(ptr, meta) => Place::Mem(ptr, Some(meta)),
+                    _ => return unsupported("index result", expr),
+                })
             }
             N::ExprIndex => {
                 let children = self.src.children(expr);
@@ -1312,7 +1415,7 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(V::Zst);
                 }
-                let place = self.place(children[0])?;
+                let place = self.place_mut(children[0])?;
                 if self.dead() {
                     return Ok(V::Zst);
                 }
@@ -1348,7 +1451,7 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(V::Zst);
                 }
-                let place = self.place(children[0])?;
+                let place = self.place_mut(children[0])?;
                 if self.dead() {
                     return Ok(V::Zst);
                 }
@@ -1393,7 +1496,8 @@ impl<'a> Lower<'a> {
             }
             N::ExprRef => {
                 let inner = self.src.children(expr)[0];
-                let (place, inner_ty) = self.adjusted_place(inner)?;
+                let mutable = self.src.tok(self.src.lo(expr) + 1) == T::KwMut;
+                let (place, inner_ty) = self.adjusted_place_mut(inner, mutable)?;
                 if self.dead() {
                     return Ok(V::Zst);
                 }

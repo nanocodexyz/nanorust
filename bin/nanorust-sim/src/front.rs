@@ -111,6 +111,7 @@ struct Gen {
     try_o: bool,
     try_r: bool,
     has_v: bool,
+    else_return: String,
     guards: Vec<(String, u32)>,
     next_guard: u64,
     arrays: Vec<(String, Ty, u64)>,
@@ -218,6 +219,12 @@ impl Gen {
             if ty == vt && self.rng.chance(400) {
                 let fallback = self.literal(vt);
                 return Some(format!("v.iter().copied().max().unwrap_or({fallback})"));
+            }
+            if ty == vt && self.rng.chance(300) && self.depth < DEPTH_MAX {
+                self.depth += 1;
+                let index = self.expr(Ty::Usize);
+                self.depth -= 1;
+                return Some(format!("v[{index} % 3]"));
             }
             if ty == Ty::Bool {
                 return Some(if self.rng.chance(500) {
@@ -598,6 +605,16 @@ impl Gen {
                     let _ = writeln!(out, "{pad}let {name}: {} = {source}?;", ty.name());
                     self.vars.push(Var { name, ty, mutable: false });
                 }
+                7 if self.has_o && !self.else_return.is_empty() && self.rng.chance(300) => {
+                    let ty = self.variant_ty;
+                    let name = self.fresh();
+                    let _ = writeln!(
+                        out,
+                        "{pad}let Some({name}) = o else {{\n{pad}    return {};\n{pad}}};",
+                        self.else_return
+                    );
+                    self.vars.push(Var { name, ty, mutable: false });
+                }
                 7 if self.has_o && self.rng.chance(500) => {
                     let ty = self.variant_ty;
                     let name = self.fresh();
@@ -710,6 +727,7 @@ pub fn generate(seed: u64) -> String {
         try_o: false,
         try_r: false,
         has_v: false,
+        else_return: String::new(),
         guards: Vec::new(),
         next_guard: 0,
         arrays: Vec::new(),
@@ -809,6 +827,15 @@ pub fn generate(seed: u64) -> String {
             ret.name()
         };
         g.has_v = by_vec;
+        g.else_return = if ret_s {
+            String::new()
+        } else if ret_o {
+            "None".to_string()
+        } else if ret_r {
+            "Err(3)".to_string()
+        } else {
+            g.literal(ret)
+        };
         g.try_o = ret_o && by_option;
         g.try_r = ret_r && by_result;
         let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));

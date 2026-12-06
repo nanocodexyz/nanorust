@@ -640,13 +640,21 @@ impl<'a> Cx<'a> {
         let pat = children[0];
         let mut annotated = Ty::NONE;
         let mut init = None;
+        let mut else_block = None;
         for child in &children[1..] {
             match self.src.kind(*child).category() {
                 Category::Ty => annotated = self.lower_body_ty(*child)?,
                 Category::Expr => init = Some(*child),
                 _ => {
                     if self.src.kind(*child) == N::LetElse {
-                        return unsupported("let else", *child);
+                        else_block = self
+                            .src
+                            .children(*child)
+                            .into_iter()
+                            .find(|inner| self.src.kind(*inner) == N::Block);
+                        if else_block.is_none() {
+                            return unsupported("let else shape", *child);
+                        }
                     }
                 }
             }
@@ -669,6 +677,14 @@ impl<'a> Cx<'a> {
             } else {
                 self.coerce(init, actual, ty)?;
             }
+        }
+        if let Some(else_block) = else_block {
+            let saved = self.diverges;
+            let else_ty = self.check_block(else_block, Expect::Has(Tys::NEVER))?;
+            if self.kind_of(else_ty) != K::Never {
+                return type_error("let-else block must diverge", else_block);
+            }
+            self.diverges = saved;
         }
         self.check_pat(pat, ty, 0)?;
         self.set_ty(stmt, ty);
@@ -1489,7 +1505,6 @@ impl<'a> Cx<'a> {
             N::ExprIndex => {
                 let children = self.src.children(expr);
                 let base = self.check_expr(children[0], Expect::None)?;
-                let index = self.check_expr(children[1], Expect::Has(Tys::USIZE))?;
                 let mut derefs = 0u8;
                 let mut current = base;
                 loop {
@@ -1497,8 +1512,9 @@ impl<'a> Cx<'a> {
                     let k = self.world.tys.kind(s);
                     match k {
                         K::Array | K::Slice => {
+                            let index = self.check_expr(children[1], Expect::Has(Tys::USIZE))?;
                             if !self.unify(index, Tys::USIZE) {
-                                return unsupported("index by a non-usize (needs Index from the exports)", expr);
+                                return unsupported("builtin index by a range or a non-usize", expr);
                             }
                             self.adj_mut(children[0]).derefs = derefs;
                             self.set_res(expr, Res::Builtin);
@@ -1508,7 +1524,34 @@ impl<'a> Cx<'a> {
                             derefs += 1;
                             current = self.world.tys.inner(s);
                         }
-                        _ => return unsupported("overloaded index", expr),
+                        K::Adt | K::Str => {
+                            let index = self.check_expr(children[1], Expect::None)?;
+                            let index_kind = self.kind_of(index);
+                            if index_kind == K::IntVar {
+                                self.unify(index, Tys::USIZE);
+                            }
+                            let base_ty = self.zonk(s);
+                            let index_ty = self.zonk(index);
+                            if self.has_unresolved(base_ty) || self.has_unresolved(index_ty) || self.world.tys.has_param(base_ty) {
+                                return unsupported("overloaded index on an uninferred or generic type", expr);
+                            }
+                            let Some(output) = self.world.index_output(base_ty, index_ty) else {
+                                return unsupported("overloaded index without a unique Index impl", expr);
+                            };
+                            let Some(method) = self
+                                .world
+                                .lang_def("index")
+                                .and_then(|trait_def| self.world.trait_method(trait_def, "index"))
+                            else {
+                                return unsupported("Index lang item", expr);
+                            };
+                            self.adj_mut(children[0]).derefs = derefs;
+                            self.set_res(expr, Res::Def(method));
+                            let args = self.world.tys.tuple(&[base_ty, index_ty]);
+                            self.set_args(expr, args);
+                            return Ok(output);
+                        }
+                        _ => return unsupported("index of this type", expr),
                     }
                 }
             }

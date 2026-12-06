@@ -731,7 +731,8 @@ impl World {
         let trait_hash = *self.def_hash.get(&trait_def)?;
         let name = self.name(assoc).to_string();
         let self_ty = *args.first()?;
-        let value = self.normalize(trait_hash, self_ty, &name)?;
+        let value = self.normalize_with(trait_hash, self_ty, &args[1..], &name)?;
+        let value = self.normalize_deep(value);
         if self.tys.kind(value) == K::Alias {
             return None;
         }
@@ -760,6 +761,16 @@ impl World {
         }
     }
 
+    pub fn index_output(&mut self, base: Ty, index: Ty) -> Option<Ty> {
+        let trait_hash = *self.ext.lang.get("index")?;
+        let output = self.normalize_with(trait_hash, base, &[index], "Output")?;
+        let output = self.normalize_deep(output);
+        if self.tys.kind(output) == K::Alias || self.tys.has_param(output) {
+            return None;
+        }
+        Some(output)
+    }
+
     pub fn trait_hash_of(&mut self, path: &str) -> Option<u128> {
         let def = self.path_def(path)?;
         self.def_hash.get(&def).copied()
@@ -774,6 +785,10 @@ impl World {
     }
 
     pub fn normalize(&mut self, trait_hash: u128, ty: Ty, assoc: &str) -> Option<Ty> {
+        self.normalize_with(trait_hash, ty, &[], assoc)
+    }
+
+    pub fn normalize_with(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
         let mut found = None;
         for blanket in [false, true] {
             let rows = if blanket {
@@ -797,6 +812,19 @@ impl World {
                 let mut binds = Vec::new();
                 if !self.match_ty(self_ty, ty, &mut binds) {
                     continue;
+                }
+                if !trait_args.is_empty() {
+                    let Some(impl_args) = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize)) else {
+                        continue;
+                    };
+                    if impl_args.len() != trait_args.len() + 1
+                        || !impl_args[1..]
+                            .iter()
+                            .zip(trait_args)
+                            .all(|(pattern, concrete)| self.match_ty(*pattern, *concrete, &mut binds))
+                    {
+                        continue;
+                    }
                 }
                 let Some(impl_def) = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize))) else {
                     continue;
