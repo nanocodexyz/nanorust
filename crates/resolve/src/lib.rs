@@ -2,6 +2,7 @@ use nanorust_export::schema::{self, DefKind, NONE};
 use nanorust_export::{Def, Record, S, Universe, UniverseError};
 use nanorust_sim_core::{Canary, armed};
 use nanorust_syntax::Edition;
+use nanorust_syntax::expand::{Library, STANDARD_CRATES};
 use nanorust_syntax::resolve::{Externs, Ns, Res};
 
 pub const IMPLICIT_EXTERNS: [&str; 2] = ["std", "core"];
@@ -166,4 +167,49 @@ impl Externs for World<'_> {
     fn prelude(&self, name: &str, ns: Ns) -> Option<Res> {
         self.public_child(self.prelude?, name, namespace(ns)).map(|def| self.res(def))
     }
+}
+
+pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&str) -> Option<String>) -> usize {
+    let mut files: Vec<(String, Option<String>)> = Vec::new();
+    let mut loaded = 0;
+    for record in &world.universe.records {
+        if STANDARD_CRATES.contains(&record.krate()) {
+            continue;
+        }
+        for row in 0..record.rows(S::ChildModule) {
+            let flags = record.u8(S::ChildFlags, row);
+            if flags & schema::CHILD_NS_MACRO == 0 || flags & schema::CHILD_PUBLIC == 0 {
+                continue;
+            }
+            let def = record.u32(S::ChildRes, row);
+            if def == NONE || record.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                continue;
+            }
+            let Some((file, lo, hi)) = record.def_span(def) else { continue };
+            let lo = if armed(Canary::SyntaxDependencyMacroSpanShifted) {
+                lo + 1
+            } else {
+                lo
+            };
+            let at = match files.iter().position(|(name, _)| name == file) {
+                Some(at) => at,
+                None => {
+                    files.push((file.to_string(), read(file)));
+                    files.len() - 1
+                }
+            };
+            let Some(text) = files[at].1.as_deref().and_then(|text| text.get(lo as usize..hi as usize)) else {
+                continue;
+            };
+            let module_path = record.def_path_string(record.u32(S::ChildModule, row));
+            let module = module_path.split_once("::").map(|(_, rest)| rest).unwrap_or("");
+            let definition = if text.starts_with("macro_rules") && !text.contains("macro_export") {
+                format!("#[macro_export]\n{text}")
+            } else {
+                text.to_string()
+            };
+            loaded += library.add_source_edition(record.krate(), module, &definition, Edition::E2021);
+        }
+    }
+    loaded
 }

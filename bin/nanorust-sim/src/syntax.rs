@@ -163,7 +163,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         .and_then(|()| check_macros(seed, &rustc, &dir, stats))
         .and_then(|()| check_resolution(seed, &rustc, settings.toolchain.nanorust.as_deref(), &settings.work, &dir, stats))
         .and_then(|()| check_std_expansion(seed, &rustc, &dir, &format!("{source}\n{}", assert_program(seed)), stats))
-        .and_then(|()| check_cross_crate(seed, &rustc, &dir, stats));
+        .and_then(|()| check_cross_crate(seed, &rustc, settings.toolchain.nanorust.as_deref(), &settings.work, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -1615,7 +1615,7 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
     Ok(())
 }
 
-fn check_cross_crate(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+fn check_cross_crate(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
     let standard = standard_library(rustc);
     if standard.is_empty() {
         return Ok(());
@@ -1647,19 +1647,28 @@ fn check_cross_crate(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> 
     std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
     std::fs::write(dir.join("genlib.rs"), &lib).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
     std::fs::write(dir.join("crossbin.rs"), &bin).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
-    let built = Command::new(rustc)
-        .current_dir(dir)
-        .args([
-            "--crate-type",
-            "rlib",
-            "--crate-name",
-            "genlib",
-            "--edition",
-            "2024",
-            "genlib.rs",
-            "--out-dir",
-            ".",
-        ])
+    let records = dir.join("genlib-records");
+    let _ = std::fs::remove_dir_all(&records);
+    let mut build = Command::new(rustc);
+    build.current_dir(dir).args([
+        "--crate-type",
+        "rlib",
+        "--crate-name",
+        "genlib",
+        "--edition",
+        "2024",
+        "genlib.rs",
+        "--out-dir",
+        ".",
+    ]);
+    if let Some(plugin) = plugin {
+        build
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .env("NANORUST_EXPORT", &records)
+            .env_remove("NANORUST_EXPORT_EXTERN")
+            .env_remove("NANORUST_CANARY");
+    }
+    let built = build
         .output()
         .map_err(|error| violation("SyntaxCrossRustc", seed, error.to_string(), &lib))?;
     if !built.status.success() {
@@ -1697,7 +1706,38 @@ fn check_cross_crate(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> 
         ));
     }
     let mut library = standard.clone();
-    library.add_source("genlib", "", &lib);
+    let exported = lib.matches("#[macro_export]").count();
+    match plugin {
+        Some(plugin) => {
+            let standard_records = standard_records(rustc, plugin, work)
+                .as_ref()
+                .map_err(|error| violation("SyntaxResolveRecords", seed, error.clone(), ""))?;
+            let mut blobs: Vec<Vec<u8>> = standard_records.clone();
+            for entry in std::fs::read_dir(&records).map_err(|error| violation("SyntaxCrossRecords", seed, error.to_string(), &lib))? {
+                let path = entry
+                    .map_err(|error| violation("SyntaxCrossRecords", seed, error.to_string(), &lib))?
+                    .path();
+                if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("genlib-")) {
+                    blobs.push(std::fs::read(&path).map_err(|error| violation("SyntaxCrossRecords", seed, error.to_string(), &lib))?);
+                }
+            }
+            let slices: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+            let world = nanorust_resolve::World::new(&slices, &["genlib"], Edition::E2024)
+                .map_err(|error| violation("SyntaxCrossRecords", seed, format!("{error:?}"), &lib))?;
+            let loaded = nanorust_resolve::load_macros(&world, &mut library, &mut |file| std::fs::read_to_string(dir.join(file)).ok());
+            if loaded != exported {
+                return Err(violation(
+                    "SyntaxCrossRecords",
+                    seed,
+                    format!("loaded {loaded} macros from genlib's record, the library exports {exported}"),
+                    &lib,
+                ));
+            }
+        }
+        None => {
+            library.add_source("genlib", "", &lib);
+        }
+    }
     let options = nanorust_syntax::expand::Options {
         edition: Edition::E2024,
         file_name: "crossbin.rs",

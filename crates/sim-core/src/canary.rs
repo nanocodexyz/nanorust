@@ -111,6 +111,7 @@ pub enum Canary {
     SyntaxResolveIgnoresHygiene,
     SyntaxMacroImportBlocksPrelude,
     SyntaxAssertMessageUnbroken,
+    SyntaxDependencyMacroSpanShifted,
     ExportMirMove,
     ExportStaleRecord,
     ExportRecordNotRestored,
@@ -262,6 +263,7 @@ impl Canary {
         Canary::SyntaxResolveIgnoresHygiene,
         Canary::SyntaxMacroImportBlocksPrelude,
         Canary::SyntaxAssertMessageUnbroken,
+        Canary::SyntaxDependencyMacroSpanShifted,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
         Canary::ExportRecordNotRestored,
@@ -297,6 +299,7 @@ impl Canary {
             Canary::SyntaxResolveIgnoresHygiene => "syntax-resolve-ignores-hygiene",
             Canary::SyntaxMacroImportBlocksPrelude => "syntax-macro-import-blocks-prelude",
             Canary::SyntaxAssertMessageUnbroken => "syntax-assert-message-unbroken",
+            Canary::SyntaxDependencyMacroSpanShifted => "syntax-dependency-macro-span-shifted",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
             Canary::ExportRecordNotRestored => "export-record-not-restored",
@@ -414,7 +417,8 @@ impl Canary {
             | Canary::SyntaxResolveCtorKindIgnored
             | Canary::SyntaxResolveIgnoresHygiene
             | Canary::SyntaxMacroImportBlocksPrelude
-            | Canary::SyntaxAssertMessageUnbroken => Check::Syntax,
+            | Canary::SyntaxAssertMessageUnbroken
+            | Canary::SyntaxDependencyMacroSpanShifted => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord | Canary::ExportRecordNotRestored => {
                 Check::Export
             }
