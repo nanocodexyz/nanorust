@@ -416,7 +416,7 @@ impl Folder<'_> {
         match data {
             InstData::Unary { op, arg } => self.unary(body, inst, out, op, arg),
             InstData::Binary { op, args } => self.binary(body, inst, out, op, args),
-            InstData::Icmp { cond, args } => self.icmp(body, inst, cond, args),
+            InstData::Icmp { cond, args } => self.icmp(body, inst, out, cond, args),
             InstData::Fcmp { cond, args } => {
                 let ty = body.value_type(args[0]);
                 match (fconst_of(body, args[0]), fconst_of(body, args[1])) {
@@ -430,6 +430,46 @@ impl Folder<'_> {
             InstData::Select { args } => {
                 if args[1] == args[2] {
                     return self.replace(body, inst, args[1]);
+                }
+                if let Some(InstData::Icmp { cond, args: cmp }) = def_data(body, args[0])
+                    && iconst_of(body, cmp[1]).is_some()
+                {
+                    if cond == IntCC::Eq && args[1] == cmp[0] {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Select {
+                                args: [args[0], cmp[1], args[2]],
+                            },
+                        );
+                    }
+                    if cond == IntCC::Ne && args[2] == cmp[0] {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Select {
+                                args: [args[0], args[1], cmp[1]],
+                            },
+                        );
+                    }
+                }
+                let ty = body.value_type(args[1]);
+                let is_flag = matches!(def_data(body, args[0]), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }));
+                if is_flag && ty.is_int() && iconst_of(body, args[1]) == Some(1) && iconst_of(body, args[2]) == Some(0) {
+                    if ty == Type::I8 {
+                        return self.replace(body, inst, args[0]);
+                    }
+                    if ty != Type::Ptr {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: ty,
+                                arg: args[0],
+                            },
+                        );
+                    }
                 }
                 match iconst_of(body, args[0]) {
                     Some(imm) => {
@@ -522,6 +562,52 @@ impl Folder<'_> {
                 else_dest,
             } => self.brif(body, inst, cond, then_dest, else_dest),
             InstData::Switch { arg, table } => {
+                if let Some(InstData::Select { args: picks }) = def_data(body, arg)
+                    && let (Some(a), Some(b)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
+                {
+                    let data = &body.jump_tables[table.index()];
+                    let target = |key: u128| match data.cases.binary_search_by_key(&key, |case| case.0) {
+                        Ok(index) => data.cases[index].1,
+                        Err(_) => data.default,
+                    };
+                    let (ta, tb) = (body.block_call(target(a)), body.block_call(target(b)));
+                    let (ta_args, tb_args) = (body.list(ta.args).to_vec(), body.list(tb.args).to_vec());
+                    let then_dest = body.make_block_call(ta.block, &ta_args);
+                    let else_dest = body.make_block_call(tb.block, &tb_args);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Brif {
+                            cond: picks[0],
+                            then_dest,
+                            else_dest,
+                        },
+                    );
+                }
+                let default_block = body.block_call(body.jump_tables[table.index()].default).block;
+                let default_dead = {
+                    let insts = &body.blocks[default_block.index()].insts;
+                    insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Unreachable)
+                };
+                if default_dead && !body.jump_tables[table.index()].cases.is_empty() {
+                    let data = &mut body.jump_tables[table.index()];
+                    let (last_key, last_call) = data.cases.pop().expect("non-empty");
+                    data.default = last_call;
+                    let _ = last_key;
+                    self.changed = true;
+                    if data.cases.len() == 1 && data.cases[0].0 == 0 {
+                        let (case_call, default_call) = (data.cases[0].1, data.default);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Brif {
+                                cond: arg,
+                                then_dest: default_call,
+                                else_dest: case_call,
+                            },
+                        );
+                    }
+                }
                 let data = &body.jump_tables[table.index()];
                 let dest = match iconst_of(body, arg) {
                     Some(key) => match data.cases.binary_search_by_key(&key, |case| case.0) {
@@ -831,7 +917,7 @@ impl Folder<'_> {
         }
     }
 
-    fn icmp(&mut self, body: &mut Body, inst: Inst, cond: IntCC, args: [Value; 2]) -> Action {
+    fn icmp(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>, cond: IntCC, args: [Value; 2]) -> Action {
         let ty = body.value_type(args[0]);
         let (ca, cb) = (iconst_of(body, args[0]), iconst_of(body, args[1]));
         if let (Some(a), Some(b)) = (ca, cb) {
@@ -856,8 +942,22 @@ impl Folder<'_> {
             match cond {
                 IntCC::Ult => return self.const_result(body, inst, Type::I8, 0),
                 IntCC::Uge => return self.const_result(body, inst, Type::I8, 1),
+                IntCC::Ule => return self.mutate(body, inst, InstData::Icmp { cond: IntCC::Eq, args }),
+                IntCC::Ugt => return self.mutate(body, inst, InstData::Icmp { cond: IntCC::Ne, args }),
                 _ => {}
             }
+        }
+        if cb == Some(1) && matches!(cond, IntCC::Ult | IntCC::Uge) {
+            let zero = iconst(body, out, ty, 0);
+            let cond = if cond == IntCC::Ult { IntCC::Eq } else { IntCC::Ne };
+            return self.mutate(
+                body,
+                inst,
+                InstData::Icmp {
+                    cond,
+                    args: [args[0], zero],
+                },
+            );
         }
         if cb == Some(ty.mask()) {
             match cond {
@@ -970,6 +1070,64 @@ impl Folder<'_> {
         if let Some(imm) = iconst_of(body, cond) {
             let dest = if imm != 0 { then_dest } else { else_dest };
             return self.mutate(body, inst, InstData::Jump { dest });
+        }
+        if let Some(InstData::Select { args: picks }) = def_data(body, cond)
+            && let (Some(a), Some(b)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
+        {
+            return match (a != 0, b != 0) {
+                (true, true) => self.mutate(body, inst, InstData::Jump { dest: then_dest }),
+                (false, false) => self.mutate(body, inst, InstData::Jump { dest: else_dest }),
+                (true, false) => self.mutate(
+                    body,
+                    inst,
+                    InstData::Brif {
+                        cond: picks[0],
+                        then_dest,
+                        else_dest,
+                    },
+                ),
+                (false, true) => self.mutate(
+                    body,
+                    inst,
+                    InstData::Brif {
+                        cond: picks[0],
+                        then_dest: else_dest,
+                        else_dest: then_dest,
+                    },
+                ),
+            };
+        }
+        if let Some(InstData::Cast {
+            op: CastOp::Bitcast, arg, ..
+        }) = def_data(body, cond)
+            && body.value_type(arg).is_int()
+        {
+            return self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: arg,
+                    then_dest,
+                    else_dest,
+                },
+            );
+        }
+        if let Some(InstData::Binary {
+            op: BinaryOp::Bxor,
+            args: xs,
+        }) = def_data(body, cond)
+            && iconst_of(body, xs[1]) == Some(1)
+            && matches!(def_data(body, xs[0]), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }))
+        {
+            return self.mutate(
+                body,
+                inst,
+                InstData::Brif {
+                    cond: xs[0],
+                    then_dest: else_dest,
+                    else_dest: then_dest,
+                },
+            );
         }
         let (then_data, else_data) = (body.block_call(then_dest), body.block_call(else_dest));
         if then_data.block == else_data.block && body.list(then_data.args) == body.list(else_data.args) {

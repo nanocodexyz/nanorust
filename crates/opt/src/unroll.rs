@@ -305,5 +305,11 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, inserted: &mut V
         body.insts[new.index()] = data;
     }
     let copy_header = block_map[header.index()].expect("header mapped");
+    let term = body.terminator(copy_header).expect("copied header terminator");
+    if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+        let inside = |call: BlockCall| inserted.contains(&body.block_call(call).block);
+        let stay = if inside(then_dest) { then_dest } else { else_dest };
+        body.insts[term.index()] = InstData::Jump { dest: stay };
+    }
     (copy_header, back)
 }

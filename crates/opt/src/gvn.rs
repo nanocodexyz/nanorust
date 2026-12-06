@@ -24,17 +24,25 @@ fn commutative(op: BinaryOp) -> bool {
     )
 }
 
-fn canonical(data: InstData) -> InstData {
+fn swap_operands(body: &Body, args: [Value; 2]) -> bool {
+    match (iconst_of(body, args[0]).is_some(), iconst_of(body, args[1]).is_some()) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => args[1] < args[0],
+    }
+}
+
+fn canonical(body: &Body, data: InstData) -> InstData {
     match data {
         InstData::Binary { op, args } if armed(Canary::OptGvn) && op == BinaryOp::Isub && args[1] < args[0] => InstData::Binary {
             op,
             args: [args[1], args[0]],
         },
-        InstData::Binary { op, args } if commutative(op) && args[1] < args[0] => InstData::Binary {
+        InstData::Binary { op, args } if commutative(op) && swap_operands(body, args) => InstData::Binary {
             op,
             args: [args[1], args[0]],
         },
-        InstData::Icmp { cond, args } if args[1] < args[0] => InstData::Icmp {
+        InstData::Icmp { cond, args } if swap_operands(body, args) => InstData::Icmp {
             cond: crate::fold::swap_cond(cond),
             args: [args[1], args[0]],
         },
@@ -44,6 +52,7 @@ fn canonical(data: InstData) -> InstData {
 
 pub fn run(_module: &Module, body: &mut Body) -> bool {
     remove_unreachable(body);
+    hoist_constants(body);
     let cfg = Cfg::new(body);
     let memory = Memory {
         escaped: escaped_slots(body, &cfg),
@@ -84,7 +93,7 @@ pub fn run(_module: &Module, body: &mut Body) -> bool {
         let mut dead_stores: Vec<Inst> = Vec::new();
         for inst in scratch.iter().copied() {
             repl.rewrite_inst(body, inst);
-            let data = canonical(body.insts[inst.index()]);
+            let data = canonical(body, body.insts[inst.index()]);
             body.insts[inst.index()] = data;
             if is_pure(&data) {
                 if let Some(existing) = table.get(&data).copied() {
@@ -253,4 +262,31 @@ fn push_avail(avail: &mut Vec<Avail>, entry: Avail) {
         avail.remove(0);
     }
     avail.push(entry);
+}
+
+fn hoist_constants(body: &mut Body) {
+    let entry = body.entry();
+    let mut constants: Vec<Inst> = Vec::new();
+    for block in body.layout.clone() {
+        if block == entry {
+            continue;
+        }
+        let insts = &mut body.blocks[block.index()].insts;
+        let before = constants.len();
+        for inst in insts.iter() {
+            if matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }) {
+                constants.push(*inst);
+            }
+        }
+        if constants.len() != before {
+            let moved = &constants[before..];
+            insts.retain(|inst| !moved.contains(inst));
+        }
+    }
+    if constants.is_empty() {
+        return;
+    }
+    let insts = &mut body.blocks[entry.index()].insts;
+    constants.extend(insts.iter().copied());
+    *insts = constants;
 }
