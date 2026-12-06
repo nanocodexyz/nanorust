@@ -48,6 +48,12 @@ pub fn machine_env() -> MachineEnv {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Lowered,
+    Allocated,
+}
+
 pub struct Compiler {
     abi: Abi,
     env: MachineEnv,
@@ -78,13 +84,18 @@ impl Compiler {
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
+        self.compile_function_observed(module, func, &mut |_| {})
+    }
+
+    pub fn compile_function_observed(&mut self, module: &Module, func: FuncId, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
         let lowered = self.lower(module, func)?;
-        let result = self.generate(&lowered);
+        observe(Phase::Lowered);
+        let result = self.generate(&lowered, observe);
         self.recycle(lowered);
         result
     }
 
-    fn generate(&mut self, lowered: &LoweredFunction) -> Lowered<CompiledCode> {
+    fn generate(&mut self, lowered: &LoweredFunction, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
         lowered.scratch.func.verify_edges();
         self.allocator.allocate(&lowered.scratch.func, &self.env, &mut self.allocation);
         let mut frame = Frame::layout(
@@ -110,6 +121,7 @@ impl Compiler {
                 lowered.vector,
             );
         }
+        observe(Phase::Allocated);
         let Some(frame) = frame else {
             return unsupported("stack frame larger than the AArch64 frame limits");
         };

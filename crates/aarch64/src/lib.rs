@@ -14,5 +14,5 @@ pub mod regs;
 pub mod sample;
 
 pub use abi::Abi;
-pub use compile::{CodeReloc, CompiledCode, Compiler, compile_function, machine_env};
+pub use compile::{CodeReloc, CompiledCode, Compiler, Phase, compile_function, machine_env};
 pub use lower::{RelocTarget, Unsupported};

@@ -1,6 +1,5 @@
 use crate::Fallible;
 use nanorust_ir::{FuncId, Module, parse_module};
-use nanorust_x86_64::{Compiler, Phase};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,8 +96,66 @@ fn load(dir: &Path, opt: Opt) -> Fallible<Corpus> {
     Ok(Corpus { modules, rejected })
 }
 
-fn measure(corpus: &Corpus, rounds: u64) -> (Round, u64, u64, u64, u64, u64) {
-    let mut compiler = Compiler::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    X86_64,
+    Aarch64,
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Target::X86_64 => "x86_64",
+            Target::Aarch64 => "aarch64",
+        }
+    }
+}
+
+enum Backend {
+    X86_64(Box<nanorust_x86_64::Compiler>),
+    Aarch64(Box<nanorust_aarch64::Compiler>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Lowered,
+    Allocated,
+}
+
+impl Backend {
+    fn new(target: Target) -> Backend {
+        match target {
+            Target::X86_64 => Backend::X86_64(Box::new(nanorust_x86_64::Compiler::new())),
+            Target::Aarch64 => Backend::Aarch64(Box::new(nanorust_aarch64::Compiler::new(nanorust_aarch64::Abi::Aapcs64))),
+        }
+    }
+
+    fn compile(&mut self, module: &Module, func: FuncId, observe: &mut dyn FnMut(Phase)) -> Option<usize> {
+        match self {
+            Backend::X86_64(compiler) => compiler
+                .compile_function_observed(module, func, &mut |phase| {
+                    observe(match phase {
+                        nanorust_x86_64::Phase::Lowered => Phase::Lowered,
+                        nanorust_x86_64::Phase::Allocated => Phase::Allocated,
+                    })
+                })
+                .ok()
+                .map(|code| code.code.len()),
+            Backend::Aarch64(compiler) => compiler
+                .compile_function_observed(module, func, &mut |phase| {
+                    observe(match phase {
+                        nanorust_aarch64::Phase::Lowered => Phase::Lowered,
+                        nanorust_aarch64::Phase::Allocated => Phase::Allocated,
+                    })
+                })
+                .ok()
+                .map(|code| code.code.len()),
+        }
+    }
+}
+
+fn measure(corpus: &Corpus, rounds: u64, target: Target) -> (Round, u64, u64, u64, u64, u64) {
+    let mut compiler = Backend::new(target);
     let mut best: Option<Round> = None;
     let mut functions = 0u64;
     let mut ir_insts = 0u64;
@@ -129,7 +186,7 @@ fn measure(corpus: &Corpus, rounds: u64) -> (Round, u64, u64, u64, u64, u64) {
                 let start = Instant::now();
                 let mut lowered = start;
                 let mut allocated = start;
-                let result = compiler.compile_function_observed(module, FuncId::new(index), &mut |phase| match phase {
+                let result = compiler.compile(module, FuncId::new(index), &mut |phase| match phase {
                     Phase::Lowered => {
                         lowered = Instant::now();
                         allocations_lowered = ALLOCATIONS.load(Ordering::Relaxed);
@@ -145,13 +202,13 @@ fn measure(corpus: &Corpus, rounds: u64) -> (Round, u64, u64, u64, u64, u64) {
                 times.regalloc_allocations += allocations_allocated - allocations_lowered;
                 times.emit_allocations += allocations_end - allocations_allocated;
                 match result {
-                    Ok(code) => {
-                        code_bytes += code.code.len() as u64;
+                    Some(bytes) => {
+                        code_bytes += bytes as u64;
                         times.lower_ns += (lowered - start).as_nanos();
                         times.regalloc_ns += (allocated - lowered).as_nanos();
                         times.emit_ns += (end - allocated).as_nanos();
                     }
-                    Err(_) => unsupported += 1,
+                    None => unsupported += 1,
                 }
             }
         }
@@ -173,6 +230,7 @@ pub fn run(args: &[String]) -> Fallible<()> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut opts = vec![Opt::None, Opt::Speed];
     let mut rounds = ROUNDS_DEFAULT;
+    let mut targets = vec![Target::X86_64];
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -186,6 +244,16 @@ pub fn run(args: &[String]) -> Fallible<()> {
                         "none" => Ok(Opt::None),
                         "speed" => Ok(Opt::Speed),
                         other => Err(format!("--opt takes none or speed, not {other:?}")),
+                    })
+                    .collect::<Fallible<_>>()?
+            }
+            "--target" => {
+                targets = value
+                    .split(',')
+                    .map(|name| match name {
+                        "x86_64" => Ok(Target::X86_64),
+                        "aarch64" => Ok(Target::Aarch64),
+                        other => Err(format!("--target takes x86_64 or aarch64, not {other:?}")),
                     })
                     .collect::<Fallible<_>>()?
             }
@@ -203,30 +271,33 @@ pub fn run(args: &[String]) -> Fallible<()> {
     for dir in &dirs {
         for &opt in &opts {
             let corpus = load(dir, opt)?;
-            let (best, functions, ir_insts, code_bytes, unsupported, allocations) = measure(&corpus, rounds);
-            let total = best.total();
-            let name = dir
-                .file_name()
-                .map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned());
-            let per_function = |count: u64| count as f64 / functions.max(1) as f64;
-            println!(
-                "bound component=x86_64 ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2}",
-                opt.name(),
-                corpus.modules.len(),
-                corpus.rejected,
-                total as f64 / 1e6,
-                best.lower_ns as f64 / 1e6,
-                best.regalloc_ns as f64 / 1e6,
-                best.emit_ns as f64 / 1e6,
-                total as f64 / ir_insts.max(1) as f64,
-                per_second(ir_insts, total),
-                per_second(code_bytes, total),
-                per_second(functions, total),
-                allocations as f64 / functions.max(1) as f64,
-                per_function(best.lower_allocations),
-                per_function(best.regalloc_allocations),
-                per_function(best.emit_allocations),
-            );
+            for &target in &targets {
+                let (best, functions, ir_insts, code_bytes, unsupported, allocations) = measure(&corpus, rounds, target);
+                let total = best.total();
+                let name = dir
+                    .file_name()
+                    .map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned());
+                let per_function = |count: u64| count as f64 / functions.max(1) as f64;
+                println!(
+                    "bound component={} ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2}",
+                    target.name(),
+                    opt.name(),
+                    corpus.modules.len(),
+                    corpus.rejected,
+                    total as f64 / 1e6,
+                    best.lower_ns as f64 / 1e6,
+                    best.regalloc_ns as f64 / 1e6,
+                    best.emit_ns as f64 / 1e6,
+                    total as f64 / ir_insts.max(1) as f64,
+                    per_second(ir_insts, total),
+                    per_second(code_bytes, total),
+                    per_second(functions, total),
+                    allocations as f64 / functions.max(1) as f64,
+                    per_function(best.lower_allocations),
+                    per_function(best.regalloc_allocations),
+                    per_function(best.emit_allocations),
+                );
+            }
         }
     }
     Ok(())
