@@ -84,6 +84,7 @@ pub enum Canary {
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
+    FncacheIgnoresImmediates,
 }
 
 impl Check {
@@ -191,6 +192,7 @@ impl Canary {
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
+        Canary::FncacheIgnoresImmediates,
     ];
 
     pub fn name(self) -> &'static str {
@@ -251,6 +253,7 @@ impl Canary {
             Canary::StoreKeyIgnoresExterns => "store-key-ignores-externs",
             Canary::ManifestIgnoresEnv => "manifest-ignores-env",
             Canary::NoopIgnoresTimes => "noop-ignores-times",
+            Canary::FncacheIgnoresImmediates => "fncache-ignores-immediates",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -328,7 +331,8 @@ impl Canary {
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
             | Canary::DetachedRecordDropsInputs
-            | Canary::NoopIgnoresTimes => Check::Incremental,
+            | Canary::NoopIgnoresTimes
+            | Canary::FncacheIgnoresImmediates => Check::Incremental,
         }
     }
 

@@ -155,8 +155,13 @@ impl Keyer {
             body.shuffles.hash(&mut sink);
             body.insts.len().hash(&mut sink);
         }
+        let ignore_immediates = armed(Canary::FncacheIgnoresImmediates);
         for inst in &body.insts {
             let (canonical, indirect) = self.canonical(*inst);
+            let canonical = match canonical {
+                InstData::Iconst { ty, .. } if ignore_immediates => InstData::Iconst { ty, imm: 0 },
+                other => other,
+            };
             let mut sink = Sink(&mut bytes);
             canonical.hash(&mut sink);
             if let Some(sig) = indirect {

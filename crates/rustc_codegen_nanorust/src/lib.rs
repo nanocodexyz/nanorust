@@ -175,6 +175,12 @@ impl CodegenBackend for NanorustBackend {
 
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    if let Ok(name) = std::env::var("NANORUST_CANARY")
+        && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+        && canary != nanorust_sim_core::Canary::None
+    {
+        nanorust_sim_core::arm(canary);
+    }
     if env_flag("NANORUST_DELEGATE_LLVM") {
         return rustc_codegen_llvm::LlvmCodegenBackend::new();
     }

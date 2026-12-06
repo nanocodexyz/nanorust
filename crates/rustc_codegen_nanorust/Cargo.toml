@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["dylib"]
 
 [dependencies]
+nanorust-sim-core = { path = "../sim-core" }
 nanorust-ir = { path = "../ir" }
 nanorust-backend = { path = "../backend" }
 nanorust-fncache = { path = "../fncache" }

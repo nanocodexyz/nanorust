@@ -566,6 +566,14 @@ impl Runner<'_> {
                 if store {
                     command.env("NANORUST_DETACHED_RECORD", "all");
                     command.env("NANORUST_FNCACHE", self.work.join("fncache"));
+                    if let Some(shim) = &self.settings.toolchain.linker {
+                        let path = std::env::var_os("PATH").unwrap_or_default();
+                        let mut paths = vec![shim.clone()];
+                        paths.extend(std::env::split_paths(&path));
+                        command
+                            .env("PATH", std::env::join_paths(paths).unwrap_or(path))
+                            .env("NANORUST_LD_STRICT", "1");
+                    }
                 } else {
                     command.arg("--no-store");
                 }
