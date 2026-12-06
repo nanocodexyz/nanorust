@@ -5,6 +5,7 @@ mod driver;
 mod http;
 mod incremental;
 mod mirror;
+mod noop;
 mod setup;
 mod store;
 mod storecmd;

@@ -56,6 +56,7 @@ pub enum Canary {
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
     JsonSplitsSurrogates,
+    JournalIgnoresCtime,
     AsmSibScale,
     X86FrameRealign,
     X86MagicDivide,
@@ -138,6 +139,7 @@ impl Canary {
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
         Canary::JsonSplitsSurrogates,
+        Canary::JournalIgnoresCtime,
         Canary::AsmSibScale,
         Canary::X86FrameRealign,
         Canary::X86MagicDivide,
@@ -189,6 +191,7 @@ impl Canary {
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
             Canary::JsonSplitsSurrogates => "json-splits-surrogates",
+            Canary::JournalIgnoresCtime => "journal-ignores-ctime",
             Canary::AsmSibScale => "asm-sib-scale",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
@@ -225,7 +228,8 @@ impl Canary {
             | Canary::GcIgnoresIncremental
             | Canary::StoreForgetsScriptRuns
             | Canary::HostsetFollowsDevDeps
-            | Canary::JsonSplitsSurrogates => Check::StoreKeys,
+            | Canary::JsonSplitsSurrogates
+            | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase

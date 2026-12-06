@@ -33,6 +33,16 @@ crate is rebuilt with LLVM, streaming, and exactly one line is printed:
 The refusal is remembered under the backend's sha256, so the next miss of that crate goes straight
 to LLVM until a new backend is installed. A plain compile error (exit 1, no marker) is reported as is.
 
+## No-op builds
+
+`nanorust build` (without `--message-format` or `--`) keeps a journal of the last successful build:
+every input each unit read (rustc dep-info), every output, each package manifest, the rerun-if-changed
+paths of build-script runs (the package tree when there are none), the project files of the cwd and
+package ancestors and the directories cargo discovers targets in, each with (size, mtime, ctime, inode).
+It is a columnar record under `$NANORUST_HOME/journal`, keyed by cwd, arguments, toolchain and the
+environment. When every entry stats the same, the build exits without starting cargo; anything else
+runs cargo and rewrites the journal. `NANORUST_JOURNAL=0` turns it off.
+
 ## Store
 
 `~/.nanorust/store` (`NANORUST_STORE`), keyed like ccache's direct mode:

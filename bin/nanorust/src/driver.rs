@@ -417,6 +417,13 @@ pub fn cargo(args: &[String]) -> i32 {
             cargo_args.push(arg.clone());
         }
     }
+    let journal = crate::noop::plan(&cargo_args, llvm, no_store);
+    if let Some(plan) = &journal
+        && let Some(line) = crate::noop::fresh(plan)
+    {
+        eprintln!("{line}");
+        return 0;
+    }
     let mut prepared = match cargo_command(&cargo_args, llvm, no_store) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -426,13 +433,52 @@ pub fn cargo(args: &[String]) -> i32 {
     };
     note_backend_change(&Config::from_env(), llvm);
     let clock = Instant::now();
-    let status = match prepared.command.status() {
-        Ok(status) => status,
+    let started_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX));
+    if let Some(plan) = &journal {
+        crate::noop::forget(plan);
+        prepared
+            .command
+            .arg("--message-format=json-render-diagnostics")
+            .stdout(std::process::Stdio::piped());
+    }
+    let mut child = match prepared.command.spawn() {
+        Ok(child) => child,
         Err(error) => {
             eprintln!("nanorust: cannot run {}: {error}", prepared.cargo.display());
             return 1;
         }
     };
+    let mut units = crate::noop::Units::default();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::{BufRead, Write};
+        let mut out = std::io::stdout().lock();
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.starts_with("{\"reason\"") {
+                units.take(&line);
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("nanorust: cannot wait for {}: {error}", prepared.cargo.display());
+            return 1;
+        }
+    };
+    if let Some(plan) = &journal
+        && status.success()
+    {
+        match crate::noop::record(plan, &units, started_nanos) {
+            Ok(count) if Config::from_env().debug => eprintln!("nanorust: debug: journal of {count} inputs and outputs"),
+            Ok(_) => {}
+            Err(reason) if Config::from_env().debug => eprintln!("nanorust: debug: no journal: {reason}"),
+            Err(_) => {}
+        }
+    }
     if std::env::var("NANORUST_QUIET").is_err()
         && let Some(line) = summarize(&prepared.log)
     {

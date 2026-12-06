@@ -3,6 +3,7 @@ pub mod depinfo;
 pub mod derive;
 pub mod hostset;
 pub mod invocation;
+pub mod journal;
 pub mod json;
 pub mod key;
 pub mod layout;
