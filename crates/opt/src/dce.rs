@@ -1,5 +1,5 @@
 use crate::util::{Edge, incoming_edges, remove_params};
-use nanorust_ir::{Body, InstData, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Body, InstData, OverflowOp, Value, ValueDef, ValueList};
 use nanorust_sim_core::{Canary, armed};
 
 pub fn run(body: &mut Body) -> bool {
@@ -60,6 +60,29 @@ pub fn run(body: &mut Body) -> bool {
     let mut changed = false;
     let layout = body.layout.clone();
     for block in &layout {
+        for index in 0..body.blocks[block.index()].insts.len() {
+            let inst = body.blocks[block.index()].insts[index];
+            let InstData::Overflow { op, args } = body.insts[inst.index()] else {
+                continue;
+            };
+            let results = body.results[inst.index()];
+            if !live_inst[inst.index()] || results.len() != 2 || live_value[body.pool[results.range()][1].index()] {
+                continue;
+            }
+            let op = match op {
+                OverflowOp::Uadd | OverflowOp::Sadd => BinaryOp::Iadd,
+                OverflowOp::Usub | OverflowOp::Ssub => BinaryOp::Isub,
+                OverflowOp::Umul | OverflowOp::Smul => BinaryOp::Imul,
+            };
+            let flag = body.pool[results.range()][1];
+            body.values[flag.index()].def = ValueDef::Unused;
+            body.results[inst.index()] = ValueList {
+                start: results.start,
+                len: 1,
+            };
+            body.insts[inst.index()] = InstData::Binary { op, args };
+            changed = true;
+        }
         let before = body.blocks[block.index()].insts.len();
         body.blocks[block.index()].insts.retain(|inst| live_inst[inst.index()]);
         changed |= body.blocks[block.index()].insts.len() != before;
