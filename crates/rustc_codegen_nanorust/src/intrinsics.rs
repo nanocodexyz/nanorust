@@ -51,7 +51,7 @@ pub fn lower_intrinsic<'tcx>(
     source_info: mir::SourceInfo,
 ) -> R<Option<Instance<'tcx>>> {
     let tcx = fx.tcx;
-    let name = tcx.item_name(instance.def_id());
+    let name = fx.mcx.item_name(instance.def_id());
     let generic = instance.args;
     let layout = dest.layout;
     let ptr_size = |fx: &mut FunctionCx<'_, 'tcx>, index: usize| fx.layout_of(generic.type_at(index)).size.bytes();

@@ -197,7 +197,7 @@ fn lower_shard<'tcx>(
     let start = std::time::Instant::now();
     let queries_before = crate::module::query_nanos();
     let mut mcx = match pool {
-        Some(pool) => ModuleCx::new_with_cache(tcx, pool.take()),
+        Some(pool) => ModuleCx::new_with_cache(tcx, pool.take(), Some(pool.shared())),
         None => ModuleCx::new(tcx),
     };
     if shard > 0 {

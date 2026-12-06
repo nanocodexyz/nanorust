@@ -471,8 +471,16 @@ pub fn lower_call<'tcx>(
     destination: Place<'tcx>,
     target: Option<Block>,
 ) -> R<()> {
-    let callee_value = fx.lower_operand(func)?;
-    let fn_ty = callee_value.layout.ty;
+    let (callee_value, fn_ty) = match func {
+        Operand::Constant(constant) if matches!(constant.const_.ty().kind(), ty::FnDef(..)) => {
+            (None, fx.monomorphize_ty(constant.const_.ty()))
+        }
+        _ => {
+            let value = fx.lower_operand(func)?;
+            let ty = value.layout.ty;
+            (Some(value), ty)
+        }
+    };
     let dest = fx.lower_place(destination)?;
     let (instance, is_rust_call, extra, fn_ptr_sig) = if let ty::FnDef(def_id, fn_args) = *fn_ty.kind() {
         let Some(fn_args) = fn_args.no_bound_vars() else {
@@ -483,9 +491,9 @@ pub fn lower_call<'tcx>(
             InstanceKind::Intrinsic(_) => match crate::intrinsics::lower_intrinsic(fx, instance, args, dest, target, source_info)? {
                 None => return Ok(()),
                 Some(fallback) => {
-                    let raw_sig = fx.tcx.fn_sig(def_id).skip_binder().skip_binder();
-                    let extra = if raw_sig.c_variadic() && args.len() > raw_sig.inputs().len() {
-                        let extra: Vec<Ty<'tcx>> = args[raw_sig.inputs().len()..]
+                    let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
+                    let extra = if c_variadic && args.len() > fixed {
+                        let extra: Vec<Ty<'tcx>> = args[fixed..]
                             .iter()
                             .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
                             .collect();
@@ -493,7 +501,7 @@ pub fn lower_call<'tcx>(
                     } else {
                         ty::List::empty()
                     };
-                    (Some(fallback), raw_sig.abi() == ExternAbi::RustCall, extra, None)
+                    (Some(fallback), is_rust_call, extra, None)
                 }
             },
             InstanceKind::LlvmIntrinsic(_) => {
@@ -509,9 +517,9 @@ pub fn lower_call<'tcx>(
                 return Ok(());
             }
             _ => {
-                let raw_sig = fx.tcx.fn_sig(def_id).skip_binder().skip_binder();
-                let extra = if raw_sig.c_variadic() && args.len() > raw_sig.inputs().len() {
-                    let extra: Vec<Ty<'tcx>> = args[raw_sig.inputs().len()..]
+                let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
+                let extra = if c_variadic && args.len() > fixed {
+                    let extra: Vec<Ty<'tcx>> = args[fixed..]
                         .iter()
                         .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
                         .collect();
@@ -519,7 +527,7 @@ pub fn lower_call<'tcx>(
                 } else {
                     ty::List::empty()
                 };
-                (Some(instance), raw_sig.abi() == ExternAbi::RustCall, extra, None)
+                (Some(instance), is_rust_call, extra, None)
             }
         }
     } else {
@@ -664,7 +672,7 @@ pub fn lower_call<'tcx>(
             (Callee::Direct(func), None, None, buf, len, heap)
         }
         None => {
-            let pointer = match callee_value.load_scalar(fx) {
+            let pointer = match callee_value.expect("indirect call callee").load_scalar(fx) {
                 Ok(p) => p,
                 Err(e) => {
                     fx.call_values = values;

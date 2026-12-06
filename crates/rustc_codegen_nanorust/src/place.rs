@@ -462,7 +462,7 @@ impl<'tcx> CPlace<'tcx> {
     pub fn downcast_variant(self, fx: &FunctionCx<'_, 'tcx>, variant: VariantIdx) -> CPlace<'tcx> {
         CPlace {
             inner: self.inner,
-            layout: self.layout.for_variant(&fx.lcx, variant),
+            layout: fx.mcx.variant_layout(self.layout, variant),
         }
     }
 
@@ -523,9 +523,7 @@ impl<'tcx> FunctionCx<'_, 'tcx> {
         field_layout: TyAndLayout<'tcx>,
         offset: u64,
     ) -> R<Value> {
-        let tail = self
-            .tcx
-            .struct_tail_for_codegen(field_layout.ty, ty::TypingEnv::fully_monomorphized());
+        let tail = self.mcx.struct_tail(field_layout.ty);
         if matches!(tail.kind(), ty::Slice(..) | ty::Str) || offset == 0 {
             return Ok(self.ptr_offset(base, offset as i64));
         }

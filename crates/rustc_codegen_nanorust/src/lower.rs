@@ -190,7 +190,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     if let Some(body) = crate::front::body(mcx, instance) {
         return mcx_define(mcx, func, body);
     }
-    let mir = crate::module::query(|| tcx.instance_mir(instance.def));
+    let mir = mcx.instance_mir(instance.def);
     let fn_abi = mcx.fn_abi(instance);
     if fn_abi.c_variadic {
         return unsupported("definition of a C-variadic function");
@@ -205,6 +205,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     scratch.locals.clear();
     scratch.locals.reserve(mir.local_decls.len());
     scratch.pads.clear();
+    scratch.const_locals.clear();
     scratch.mono_tys.clear();
     scratch.call_args.clear();
     scratch.call_values.clear();
@@ -225,7 +226,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         exception: None,
         pads: scratch.pads,
         unwind_to: None,
-        const_locals: FxHashMap::default(),
+        const_locals: scratch.const_locals,
         mono_tys: scratch.mono_tys,
         call_args: scratch.call_args,
         call_values: scratch.call_values,
@@ -238,6 +239,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         blocks,
         locals,
         pads,
+        const_locals,
         mono_tys,
         call_args,
         call_values,
@@ -248,6 +250,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         blocks: blocks.raw,
         locals: locals.raw,
         pads,
+        const_locals,
         mono_tys,
         call_args,
         call_values,
@@ -258,9 +261,16 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     mcx_define(mcx, func, body)
 }
 
+pub(crate) fn verify_ir_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NANORUST_VERIFY_IR").is_ok_and(|value| value == "1"))
+}
+
 fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_ir::Body) -> R<()> {
     mcx.module.funcs[func.index()].body = Some(body);
-    if let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify) {
+    if verify_ir_enabled()
+        && let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify)
+    {
         let text = nanorust_ir::print_function(&mcx.module, func);
         mcx.tcx
             .dcx()
@@ -294,6 +304,23 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         })
     }
 
+    pub fn monomorphize_const(&self, value: mir::Const<'tcx>) -> mir::Const<'tcx> {
+        if !value.has_type_flags(MONO_FLAGS) {
+            return value;
+        }
+        if self.instance.args.is_empty() && !value.has_type_flags(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+            self.mcx.erase_const(value)
+        } else {
+            crate::module::query(|| {
+                self.instance.instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(self.tcx, value),
+                )
+            })
+        }
+    }
+
     pub fn monomorphize_ty(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
         if !ty.flags().intersects(MONO_FLAGS) {
             return ty;
@@ -301,17 +328,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if let Some(&cached) = self.mono_tys.get(&ty) {
             return cached;
         }
-        let mono = crate::module::query(|| {
-            if self.instance.args.is_empty() && !ty.flags().intersects(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
-                self.tcx.erase_and_anonymize_regions(ty)
-            } else {
-                self.instance.instantiate_mir_and_normalize_erasing_regions(
-                    self.tcx,
-                    ty::TypingEnv::fully_monomorphized(),
-                    ty::EarlyBinder::bind(self.tcx, ty),
-                )
-            }
-        });
+        let mono = if self.instance.args.is_empty() && !ty.flags().intersects(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+            self.mcx.erase_ty(ty)
+        } else {
+            self.mcx.instantiate_ty(self.instance, ty)
+        };
         self.mono_tys.insert(ty, mono);
         mono
     }
@@ -386,8 +407,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     && !scan.disqualified[local]
                     && matches!(layout.backend_repr, BackendRepr::Memory { .. })
                     && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
-                    && ty.is_freeze(self.tcx, ty::TypingEnv::fully_monomorphized())
-                    && !ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized())
+                    && self.mcx.type_const_flags(ty) == 1
                     && let Some(constant) = scan.constants[local]
                 {
                     self.const_locals.insert(local, constant);
@@ -537,7 +557,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 },
                 PlaceElem::Downcast(_, variant) => current.downcast_variant(self, variant),
                 PlaceElem::UnwrapUnsafeBinder(ty) => {
-                    let ty = self.monomorphize(ty);
+                    let ty = self.monomorphize_ty(ty);
                     current.transmute_type(self, ty)
                 }
                 PlaceElem::OpaqueCast(_) | PlaceElem::PhantomDeref => return unsupported(format!("place projection {elem:?}")),
@@ -609,7 +629,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 dest.write_cvalue(self, result)
             }
             Rvalue::Cast(CastKind::PointerCoercion(PointerCoercion::ReifyFnPointer(_), _), ref operand, _) => {
-                let from_ty = self.monomorphize(operand.ty(&self.mir.local_decls, self.tcx));
+                let from_ty = self.monomorphize_ty(operand.ty(&self.mir.local_decls, self.tcx));
                 let ty::FnDef(def_id, args) = *from_ty.kind() else {
                     return unsupported(format!("reify of {from_ty}"));
                 };
@@ -824,10 +844,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 ..
             } => {
                 let tag = place.place_field(self, tag_field)?;
-                let Some(discr) = layout.ty.discriminant_for_variant(self.tcx, variant) else {
+                let Some(discr) = self.mcx.discriminant_for_variant(layout.ty, variant) else {
                     return unsupported("discriminant of a type without discriminants");
                 };
-                let bits = tag.layout.size.truncate(discr.val);
+                let bits = tag.layout.size.truncate(discr);
                 let value = CValue::const_val(self, tag.layout, bits)?;
                 tag.write_cvalue(self, value)
             }
@@ -866,10 +886,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let (tag_scalar, tag_field, tag_encoding) = match &layout.variants {
             Variants::Empty => return unsupported("discriminant of an empty enum"),
             Variants::Single { index } => {
-                let bits = layout
-                    .ty
-                    .discriminant_for_variant(self.tcx, *index)
-                    .map_or(u128::from(index.as_u32()), |discr| discr.val);
+                let bits = self
+                    .mcx
+                    .discriminant_for_variant(layout.ty, *index)
+                    .unwrap_or_else(|| u128::from(index.as_u32()));
                 let constant = self.b.iconst(cast_to, dest_layout.size.truncate(bits));
                 return Ok(CValue::by_val(constant, dest_layout));
             }
@@ -977,9 +997,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     }
 
     fn unsized_info(&mut self, source: Ty<'tcx>, target: Ty<'tcx>, old_info: Option<Value>) -> R<Value> {
-        let (source, target) = self
-            .tcx
-            .struct_lockstep_tails_for_codegen(source, target, ty::TypingEnv::fully_monomorphized());
+        let (source, target) = self.mcx.struct_lockstep_tails(source, target);
         match (source.kind(), target.kind()) {
             (ty::Array(_, len), ty::Slice(_)) => {
                 let Some(len) = len.try_to_target_usize(self.tcx) else {
@@ -1095,7 +1113,8 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let incoming = self.caller_location.map(Ok);
         mir.caller_location_span(source_info, incoming, tcx, |span| {
             let location = tcx.span_as_caller_location(span);
-            crate::constant::lower_const_value(self, location, tcx.caller_location_ty())
+            let loc_ty = self.mcx.caller_location_ty();
+            crate::constant::lower_const_value(self, location, loc_ty)
         })
     }
 
@@ -1106,7 +1125,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     pub fn panic_lang_item_unwind(&mut self, item: LangItem, args: &[Value], span: Span, pad: Option<Block>) -> R<()> {
         let current = self.b.current_block().expect("panic inside a block");
         self.b.set_cold(current);
-        let def_id = self.tcx.require_lang_item(item, span);
+        let def_id = self.mcx.require_lang_item(item, span);
         let instance = Instance::mono(self.tcx, def_id);
         let func = self.mcx.get_func(instance)?;
         let param_len = self.mcx.module.func(func).sig.params.len();

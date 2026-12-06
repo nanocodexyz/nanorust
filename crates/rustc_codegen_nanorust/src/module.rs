@@ -3,8 +3,9 @@ use nanorust_ir::{
     AbiParam, Block, CallConv, Data, DataId, FuncId, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, Visibility,
 };
 use rustc_abi::{HasDataLayout, TargetDataLayout, VariantIdx};
+use rustc_attr_ir::LangItem;
 use rustc_attr_ir::Linkage as RLinkage;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxHasher};
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
 use rustc_middle::mir::BasicBlock;
@@ -83,6 +84,72 @@ pub enum TodoItem {
 pub type FieldLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 pub type VariantLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, VariantIdx), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 
+const CACHE_SHARDS: usize = 16;
+
+pub struct ShardedMap<K, V> {
+    shards: [std::sync::Mutex<FxHashMap<K, V>>; CACHE_SHARDS],
+}
+
+impl<K: Eq + std::hash::Hash, V> Default for ShardedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| std::sync::Mutex::new(FxHashMap::default())),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
+    fn shard(&self, key: &K) -> usize {
+        use std::hash::Hasher;
+        let mut h = FxHasher::default();
+        key.hash(&mut h);
+        ((h.finish() >> 48) as usize) & (CACHE_SHARDS - 1)
+    }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        let map = self.shards[self.shard(key)]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(key).cloned()
+    }
+
+    pub fn insert(&self, key: K, value: V) {
+        let idx = self.shard(&key);
+        let mut map = self.shards[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(key, value);
+    }
+}
+
+#[derive(Default)]
+pub struct SharedQueryCache<'tcx> {
+    pub layouts: ShardedMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub fn_abis: ShardedMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fn_abi_extra: ShardedMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fn_ptr_abis: ShardedMap<(ty::PolyFnSig<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fields: ShardedMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub variants: ShardedMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, VariantIdx), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub symbols: ShardedMap<Instance<'tcx>, &'tcx str>,
+    pub resolved: ShardedMap<(DefId, ty::GenericArgs<'tcx>), Instance<'tcx>>,
+    pub drop_glues: ShardedMap<Ty<'tcx>, Instance<'tcx>>,
+    pub has_meta: ShardedMap<Ty<'tcx>, bool>,
+    pub vtables: ShardedMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
+    pub attrs: ShardedMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
+    pub fn_attrs: ShardedMap<DefId, &'tcx CodegenFnAttrs>,
+    pub fn_sig_info: ShardedMap<DefId, (bool, bool, usize)>,
+    pub instance_mirs: ShardedMap<InstanceKind<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>>,
+    pub erased_tys: ShardedMap<Ty<'tcx>, Ty<'tcx>>,
+    pub instantiated_tys: ShardedMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
+    pub erased_consts: ShardedMap<rustc_middle::mir::Const<'tcx>, rustc_middle::mir::Const<'tcx>>,
+    pub lang_items: ShardedMap<LangItem, DefId>,
+    pub item_names: ShardedMap<DefId, rustc_span::Symbol>,
+    pub type_flags: ShardedMap<Ty<'tcx>, u8>,
+    pub alloc_names: ShardedMap<AllocId, Option<String>>,
+    pub discriminants: ShardedMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
+    pub struct_tails: ShardedMap<Ty<'tcx>, Ty<'tcx>>,
+    pub lockstep_tails: ShardedMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
+    pub caller_location_ty: std::sync::Mutex<Option<Ty<'tcx>>>,
+}
+
 #[derive(Default)]
 pub struct QueryCache<'tcx> {
     pub layouts: FxHashMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
@@ -98,17 +165,37 @@ pub struct QueryCache<'tcx> {
     pub vtables: FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
     pub signatures: FxHashMap<usize, Signature>,
     pub attrs: FxHashMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
+    pub fn_attrs: FxHashMap<DefId, &'tcx CodegenFnAttrs>,
+    pub fn_sig_info: FxHashMap<DefId, (bool, bool, usize)>,
+    pub instance_mirs: FxHashMap<InstanceKind<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>>,
+    pub erased_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
+    pub instantiated_tys: FxHashMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
+    pub erased_consts: FxHashMap<rustc_middle::mir::Const<'tcx>, rustc_middle::mir::Const<'tcx>>,
+    pub lang_items: FxHashMap<LangItem, DefId>,
+    pub item_names: FxHashMap<DefId, rustc_span::Symbol>,
+    pub type_flags: FxHashMap<Ty<'tcx>, u8>,
+    pub alloc_names: FxHashMap<AllocId, Option<String>>,
+    pub discriminants: FxHashMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
+    pub struct_tails: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
+    pub lockstep_tails: FxHashMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
+    pub caller_location_ty: Option<Ty<'tcx>>,
 }
 
 pub struct CachePool<'tcx> {
     caches: std::sync::Mutex<Vec<QueryCache<'tcx>>>,
+    shared: std::sync::Arc<SharedQueryCache<'tcx>>,
 }
 
 impl<'tcx> CachePool<'tcx> {
     pub fn new() -> Self {
         Self {
             caches: std::sync::Mutex::new(Vec::new()),
+            shared: std::sync::Arc::new(SharedQueryCache::default()),
         }
+    }
+
+    pub fn shared(&self) -> std::sync::Arc<SharedQueryCache<'tcx>> {
+        std::sync::Arc::clone(&self.shared)
     }
 
     pub fn take(&self) -> QueryCache<'tcx> {
@@ -129,6 +216,7 @@ pub struct LowerScratch<'tcx> {
     pub blocks: Vec<Block>,
     pub locals: Vec<crate::place::CPlace<'tcx>>,
     pub pads: FxHashMap<BasicBlock, Block>,
+    pub const_locals: FxHashMap<rustc_middle::mir::Local, &'tcx rustc_middle::mir::ConstOperand<'tcx>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
     pub call_values: Vec<(crate::place::CValue<'tcx>, bool)>,
@@ -152,6 +240,7 @@ pub struct ModuleCx<'tcx> {
     pub verify: nanorust_ir::VerifyScratch,
     pub lower_scratch: LowerScratch<'tcx>,
     pub cache: std::cell::RefCell<QueryCache<'tcx>>,
+    pub shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
 }
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
@@ -192,10 +281,14 @@ pub fn scalar_type(tcx: TyCtxt<'_>, scalar: rustc_abi::Scalar) -> R<Type> {
 
 impl<'tcx> ModuleCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> ModuleCx<'tcx> {
-        Self::new_with_cache(tcx, QueryCache::default())
+        Self::new_with_cache(tcx, QueryCache::default(), None)
     }
 
-    pub fn new_with_cache(tcx: TyCtxt<'tcx>, cache: QueryCache<'tcx>) -> ModuleCx<'tcx> {
+    pub fn new_with_cache(
+        tcx: TyCtxt<'tcx>,
+        cache: QueryCache<'tcx>,
+        shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
+    ) -> ModuleCx<'tcx> {
         let mut base_features = 0u64;
         for feature in tcx.sess.internal_target_features.iter() {
             base_features |= feature_bit(feature.as_str());
@@ -217,6 +310,7 @@ impl<'tcx> ModuleCx<'tcx> {
             verify: nanorust_ir::VerifyScratch::default(),
             lower_scratch: LowerScratch::default(),
             cache: std::cell::RefCell::new(cache),
+            shared,
         }
     }
 
@@ -228,7 +322,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&fn_abi) = self.cache.borrow().fn_abis.get(&instance) {
             return fn_abi;
         }
+        if let Some(shared) = &self.shared
+            && let Some(fn_abi) = shared.fn_abis.get(&instance)
+        {
+            self.cache.borrow_mut().fn_abis.insert(instance, fn_abi);
+            return fn_abi;
+        }
         let fn_abi = query(|| self.lcx.fn_abi_of_instance(instance, ty::List::empty()));
+        if let Some(shared) = &self.shared {
+            shared.fn_abis.insert(instance, fn_abi);
+        }
         self.cache.borrow_mut().fn_abis.insert(instance, fn_abi);
         fn_abi
     }
@@ -241,7 +344,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&fn_abi) = self.cache.borrow().fn_abi_extra.get(&key) {
             return fn_abi;
         }
+        if let Some(shared) = &self.shared
+            && let Some(fn_abi) = shared.fn_abi_extra.get(&key)
+        {
+            self.cache.borrow_mut().fn_abi_extra.insert(key, fn_abi);
+            return fn_abi;
+        }
         let fn_abi = query(|| self.lcx.fn_abi_of_instance(instance, extra));
+        if let Some(shared) = &self.shared {
+            shared.fn_abi_extra.insert(key, fn_abi);
+        }
         self.cache.borrow_mut().fn_abi_extra.insert(key, fn_abi);
         fn_abi
     }
@@ -251,7 +363,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&fn_abi) = self.cache.borrow().fn_ptr_abis.get(&key) {
             return fn_abi;
         }
+        if let Some(shared) = &self.shared
+            && let Some(fn_abi) = shared.fn_ptr_abis.get(&key)
+        {
+            self.cache.borrow_mut().fn_ptr_abis.insert(key, fn_abi);
+            return fn_abi;
+        }
         let fn_abi = query(|| self.lcx.fn_abi_of_fn_ptr(sig, extra));
+        if let Some(shared) = &self.shared {
+            shared.fn_ptr_abis.insert(key, fn_abi);
+        }
         self.cache.borrow_mut().fn_ptr_abis.insert(key, fn_abi);
         fn_abi
     }
@@ -261,7 +382,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&field) = self.cache.borrow().fields.get(&key) {
             return field;
         }
+        if let Some(shared) = &self.shared
+            && let Some(field) = shared.fields.get(&key)
+        {
+            self.cache.borrow_mut().fields.insert(key, field);
+            return field;
+        }
         let field = query(|| layout.field(&self.lcx, index));
+        if let Some(shared) = &self.shared {
+            shared.fields.insert(key, field);
+        }
         self.cache.borrow_mut().fields.insert(key, field);
         field
     }
@@ -275,7 +405,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&found) = self.cache.borrow().variants.get(&key) {
             return found;
         }
+        if let Some(shared) = &self.shared
+            && let Some(found) = shared.variants.get(&key)
+        {
+            self.cache.borrow_mut().variants.insert(key, found);
+            return found;
+        }
         let found = query(|| layout.for_variant(&self.lcx, variant));
+        if let Some(shared) = &self.shared {
+            shared.variants.insert(key, found);
+        }
         self.cache.borrow_mut().variants.insert(key, found);
         found
     }
@@ -284,7 +423,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&layout) = self.cache.borrow().layouts.get(&ty) {
             return layout;
         }
+        if let Some(shared) = &self.shared
+            && let Some(layout) = shared.layouts.get(&ty)
+        {
+            self.cache.borrow_mut().layouts.insert(ty, layout);
+            return layout;
+        }
         let layout = query(|| rustc_middle::ty::layout::LayoutOf::layout_of(&self.lcx, ty));
+        if let Some(shared) = &self.shared {
+            shared.layouts.insert(ty, layout);
+        }
         self.cache.borrow_mut().layouts.insert(ty, layout);
         layout
     }
@@ -294,7 +442,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&instance) = self.cache.borrow().resolved.get(&key) {
             return instance;
         }
+        if let Some(shared) = &self.shared
+            && let Some(instance) = shared.resolved.get(&key)
+        {
+            self.cache.borrow_mut().resolved.insert(key, instance);
+            return instance;
+        }
         let instance = query(|| Instance::expect_resolve(self.tcx, ty::TypingEnv::fully_monomorphized(), def_id, args, span));
+        if let Some(shared) = &self.shared {
+            shared.resolved.insert(key, instance);
+        }
         self.cache.borrow_mut().resolved.insert(key, instance);
         instance
     }
@@ -303,7 +460,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&instance) = self.cache.borrow().drop_glues.get(&ty) {
             return instance;
         }
+        if let Some(shared) = &self.shared
+            && let Some(instance) = shared.drop_glues.get(&ty)
+        {
+            self.cache.borrow_mut().drop_glues.insert(ty, instance);
+            return instance;
+        }
         let instance = query(|| Instance::resolve_drop_glue(self.tcx, ty));
+        if let Some(shared) = &self.shared {
+            shared.drop_glues.insert(ty, instance);
+        }
         self.cache.borrow_mut().drop_glues.insert(ty, instance);
         instance
     }
@@ -332,6 +498,12 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&meta) = self.cache.borrow().has_meta.get(&ty) {
             return meta;
         }
+        if let Some(shared) = &self.shared
+            && let Some(meta) = shared.has_meta.get(&ty)
+        {
+            self.cache.borrow_mut().has_meta.insert(ty, meta);
+            return meta;
+        }
         let meta = query(|| {
             let env = ty::TypingEnv::fully_monomorphized();
             if ty.is_sized(self.tcx, env) {
@@ -340,6 +512,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 !matches!(self.tcx.struct_tail_for_codegen(ty, env).kind(), ty::Foreign(_))
             }
         });
+        if let Some(shared) = &self.shared {
+            shared.has_meta.insert(ty, meta);
+        }
         self.cache.borrow_mut().has_meta.insert(ty, meta);
         meta
     }
@@ -349,7 +524,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&alloc) = self.cache.borrow().vtables.get(&key) {
             return alloc;
         }
+        if let Some(shared) = &self.shared
+            && let Some(alloc) = shared.vtables.get(&key)
+        {
+            self.cache.borrow_mut().vtables.insert(key, alloc);
+            return alloc;
+        }
         let alloc = query(|| self.tcx.vtable_allocation(key));
+        if let Some(shared) = &self.shared {
+            shared.vtables.insert(key, alloc);
+        }
         self.cache.borrow_mut().vtables.insert(key, alloc);
         alloc
     }
@@ -358,9 +542,289 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(attrs) = self.cache.borrow().attrs.get(&def) {
             return attrs.clone();
         }
+        if let Some(shared) = &self.shared
+            && let Some(attrs) = shared.attrs.get(&def)
+        {
+            self.cache.borrow_mut().attrs.insert(def, attrs.clone());
+            return attrs;
+        }
         let attrs = query(|| self.tcx.codegen_instance_attrs(def));
+        if let Some(shared) = &self.shared {
+            shared.attrs.insert(def, attrs.clone());
+        }
         self.cache.borrow_mut().attrs.insert(def, attrs.clone());
         attrs
+    }
+
+    pub fn codegen_fn_attrs(&self, def_id: DefId) -> &'tcx CodegenFnAttrs {
+        if let Some(&attrs) = self.cache.borrow().fn_attrs.get(&def_id) {
+            return attrs;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(attrs) = shared.fn_attrs.get(&def_id)
+        {
+            self.cache.borrow_mut().fn_attrs.insert(def_id, attrs);
+            return attrs;
+        }
+        let attrs = self.tcx.codegen_fn_attrs(def_id);
+        if let Some(shared) = &self.shared {
+            shared.fn_attrs.insert(def_id, attrs);
+        }
+        self.cache.borrow_mut().fn_attrs.insert(def_id, attrs);
+        attrs
+    }
+
+    pub fn fn_sig_info(&self, def_id: DefId) -> (bool, bool, usize) {
+        if let Some(&info) = self.cache.borrow().fn_sig_info.get(&def_id) {
+            return info;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(info) = shared.fn_sig_info.get(&def_id)
+        {
+            self.cache.borrow_mut().fn_sig_info.insert(def_id, info);
+            return info;
+        }
+        let raw_sig = self.tcx.fn_sig(def_id).skip_binder().skip_binder();
+        let info = (
+            raw_sig.c_variadic(),
+            raw_sig.abi() == rustc_abi::ExternAbi::RustCall,
+            raw_sig.inputs().len(),
+        );
+        if let Some(shared) = &self.shared {
+            shared.fn_sig_info.insert(def_id, info);
+        }
+        self.cache.borrow_mut().fn_sig_info.insert(def_id, info);
+        info
+    }
+
+    pub fn instance_mir(&self, def: InstanceKind<'tcx>) -> &'tcx rustc_middle::mir::Body<'tcx> {
+        if let Some(&mir) = self.cache.borrow().instance_mirs.get(&def) {
+            return mir;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(mir) = shared.instance_mirs.get(&def)
+        {
+            self.cache.borrow_mut().instance_mirs.insert(def, mir);
+            return mir;
+        }
+        let mir = query(|| self.tcx.instance_mir(def));
+        if let Some(shared) = &self.shared {
+            shared.instance_mirs.insert(def, mir);
+        }
+        self.cache.borrow_mut().instance_mirs.insert(def, mir);
+        mir
+    }
+
+    pub fn erase_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if let Some(&mono) = self.cache.borrow().erased_tys.get(&ty) {
+            return mono;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(mono) = shared.erased_tys.get(&ty)
+        {
+            self.cache.borrow_mut().erased_tys.insert(ty, mono);
+            return mono;
+        }
+        let mono = query(|| self.tcx.erase_and_anonymize_regions(ty));
+        if let Some(shared) = &self.shared {
+            shared.erased_tys.insert(ty, mono);
+        }
+        self.cache.borrow_mut().erased_tys.insert(ty, mono);
+        mono
+    }
+
+    pub fn instantiate_ty(&self, instance: Instance<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+        let key = (instance.args, ty);
+        if let Some(&mono) = self.cache.borrow().instantiated_tys.get(&key) {
+            return mono;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(mono) = shared.instantiated_tys.get(&key)
+        {
+            self.cache.borrow_mut().instantiated_tys.insert(key, mono);
+            return mono;
+        }
+        let mono = query(|| {
+            instance.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                ty::EarlyBinder::bind(self.tcx, ty),
+            )
+        });
+        if let Some(shared) = &self.shared {
+            shared.instantiated_tys.insert(key, mono);
+        }
+        self.cache.borrow_mut().instantiated_tys.insert(key, mono);
+        mono
+    }
+
+    pub fn erase_const(&self, value: rustc_middle::mir::Const<'tcx>) -> rustc_middle::mir::Const<'tcx> {
+        if let Some(&mono) = self.cache.borrow().erased_consts.get(&value) {
+            return mono;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(mono) = shared.erased_consts.get(&value)
+        {
+            self.cache.borrow_mut().erased_consts.insert(value, mono);
+            return mono;
+        }
+        let mono = query(|| self.tcx.erase_and_anonymize_regions(value));
+        if let Some(shared) = &self.shared {
+            shared.erased_consts.insert(value, mono);
+        }
+        self.cache.borrow_mut().erased_consts.insert(value, mono);
+        mono
+    }
+
+    pub fn require_lang_item(&self, item: LangItem, span: Span) -> DefId {
+        if let Some(&def_id) = self.cache.borrow().lang_items.get(&item) {
+            return def_id;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(def_id) = shared.lang_items.get(&item)
+        {
+            self.cache.borrow_mut().lang_items.insert(item, def_id);
+            return def_id;
+        }
+        let def_id = self.tcx.require_lang_item(item, span);
+        if let Some(shared) = &self.shared {
+            shared.lang_items.insert(item, def_id);
+        }
+        self.cache.borrow_mut().lang_items.insert(item, def_id);
+        def_id
+    }
+
+    pub fn caller_location_ty(&self) -> Ty<'tcx> {
+        if let Some(ty) = self.cache.borrow().caller_location_ty {
+            return ty;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(ty) = *shared.caller_location_ty.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            self.cache.borrow_mut().caller_location_ty = Some(ty);
+            return ty;
+        }
+        let ty = self.tcx.caller_location_ty();
+        if let Some(shared) = &self.shared {
+            *shared.caller_location_ty.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ty);
+        }
+        self.cache.borrow_mut().caller_location_ty = Some(ty);
+        ty
+    }
+
+    pub fn item_name(&self, def_id: DefId) -> rustc_span::Symbol {
+        if let Some(&name) = self.cache.borrow().item_names.get(&def_id) {
+            return name;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(name) = shared.item_names.get(&def_id)
+        {
+            self.cache.borrow_mut().item_names.insert(def_id, name);
+            return name;
+        }
+        let name = self.tcx.item_name(def_id);
+        if let Some(shared) = &self.shared {
+            shared.item_names.insert(def_id, name);
+        }
+        self.cache.borrow_mut().item_names.insert(def_id, name);
+        name
+    }
+
+    pub fn type_const_flags(&self, ty: Ty<'tcx>) -> u8 {
+        if let Some(&flags) = self.cache.borrow().type_flags.get(&ty) {
+            return flags;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(flags) = shared.type_flags.get(&ty)
+        {
+            self.cache.borrow_mut().type_flags.insert(ty, flags);
+            return flags;
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let flags = u8::from(ty.is_freeze(self.tcx, env)) | (u8::from(ty.needs_drop(self.tcx, env)) << 1);
+        if let Some(shared) = &self.shared {
+            shared.type_flags.insert(ty, flags);
+        }
+        self.cache.borrow_mut().type_flags.insert(ty, flags);
+        flags
+    }
+
+    pub fn discriminant_for_variant(&self, ty: Ty<'tcx>, variant: VariantIdx) -> Option<u128> {
+        let key = (ty, variant);
+        if let Some(&val) = self.cache.borrow().discriminants.get(&key) {
+            return val;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(val) = shared.discriminants.get(&key)
+        {
+            self.cache.borrow_mut().discriminants.insert(key, val);
+            return val;
+        }
+        let val = ty.discriminant_for_variant(self.tcx, variant).map(|discr| discr.val);
+        if let Some(shared) = &self.shared {
+            shared.discriminants.insert(key, val);
+        }
+        self.cache.borrow_mut().discriminants.insert(key, val);
+        val
+    }
+
+    pub fn struct_tail(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if let Some(&tail) = self.cache.borrow().struct_tails.get(&ty) {
+            return tail;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(tail) = shared.struct_tails.get(&ty)
+        {
+            self.cache.borrow_mut().struct_tails.insert(ty, tail);
+            return tail;
+        }
+        let tail = self.tcx.struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
+        if let Some(shared) = &self.shared {
+            shared.struct_tails.insert(ty, tail);
+        }
+        self.cache.borrow_mut().struct_tails.insert(ty, tail);
+        tail
+    }
+
+    pub fn struct_lockstep_tails(&self, source: Ty<'tcx>, target: Ty<'tcx>) -> (Ty<'tcx>, Ty<'tcx>) {
+        let key = (source, target);
+        if let Some(&tails) = self.cache.borrow().lockstep_tails.get(&key) {
+            return tails;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(tails) = shared.lockstep_tails.get(&key)
+        {
+            self.cache.borrow_mut().lockstep_tails.insert(key, tails);
+            return tails;
+        }
+        let tails = self
+            .tcx
+            .struct_lockstep_tails_for_codegen(source, target, ty::TypingEnv::fully_monomorphized());
+        if let Some(shared) = &self.shared {
+            shared.lockstep_tails.insert(key, tails);
+        }
+        self.cache.borrow_mut().lockstep_tails.insert(key, tails);
+        tails
+    }
+
+    pub fn cached_alloc_name(&self, alloc_id: AllocId) -> Option<Option<String>> {
+        if let Some(found) = self.cache.borrow().alloc_names.get(&alloc_id) {
+            return Some(found.clone());
+        }
+        if let Some(shared) = &self.shared
+            && let Some(found) = shared.alloc_names.get(&alloc_id)
+        {
+            self.cache.borrow_mut().alloc_names.insert(alloc_id, found.clone());
+            return Some(found);
+        }
+        None
+    }
+
+    pub fn store_alloc_name(&self, alloc_id: AllocId, name: Option<String>) {
+        if let Some(shared) = &self.shared {
+            shared.alloc_names.insert(alloc_id, name.clone());
+        }
+        self.cache.borrow_mut().alloc_names.insert(alloc_id, name);
     }
 
     pub fn requires_caller_location(&self, def: InstanceKind<'tcx>) -> bool {
@@ -417,7 +881,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&name) = self.cache.borrow().symbols.get(&instance) {
             return name;
         }
+        if let Some(shared) = &self.shared
+            && let Some(name) = shared.symbols.get(&instance)
+        {
+            self.cache.borrow_mut().symbols.insert(instance, name);
+            return name;
+        }
         let name = query(|| self.tcx.symbol_name(instance).name);
+        if let Some(shared) = &self.shared {
+            shared.symbols.insert(instance, name);
+        }
         self.cache.borrow_mut().symbols.insert(instance, name);
         name
     }
@@ -479,11 +952,10 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
-        let tcx = self.tcx;
         let mut naked = std::collections::BTreeSet::new();
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
-                let attrs = tcx.codegen_instance_attrs(instance.def);
+                let attrs = self.codegen_instance_attrs(instance.def);
                 let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                 if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
                     self.declare_instance(*instance, Linkage::Import, Visibility::Default)?;
@@ -529,7 +1001,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn is_thread_local(&self, def_id: DefId) -> bool {
-        self.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
+        self.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
     }
 }
 
