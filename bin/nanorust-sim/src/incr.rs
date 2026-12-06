@@ -12,6 +12,8 @@ pub const STEPS_MIN: u64 = 3;
 pub const STEPS_MAX: u64 = 7;
 pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
 pub const ENV_KNOB: &str = "SIM_KNOB";
+pub const BUILD_ENV_KNOB: &str = "SIM_BUILD_KNOB";
+pub const BUILD_SCRIPT: &str = "fn main() {\n    println!(\"cargo:rerun-if-changed=data.txt\");\n    println!(\"cargo:rerun-if-env-changed=SIM_BUILD_KNOB\");\n    let data = std::fs::read_to_string(\"data.txt\").unwrap_or_default();\n    let env = std::env::var(\"SIM_BUILD_KNOB\").unwrap_or_default();\n    let value = data.trim().len() as u64 * 31 + env.len() as u64;\n    let out = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"gen.rs\");\n    std::fs::write(out, format!(\"pub const BUILT: u64 = {value};\\n\")).unwrap();\n}\n";
 pub const TYPES: [&str; 4] = ["u8", "u16", "u32", "u64"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,10 +34,12 @@ enum Edit {
     AddItem,
     RemoveItem,
     Worktree,
+    BuildData,
+    BuildEnv,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 16] = [
+    const RANDOM: [Edit; 18] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -52,6 +56,8 @@ impl Edit {
         Edit::AddItem,
         Edit::RemoveItem,
         Edit::Worktree,
+        Edit::BuildData,
+        Edit::BuildEnv,
     ];
 
     fn neutral(self) -> bool {
@@ -65,6 +71,7 @@ impl Edit {
             Edit::KnobBody | Edit::Env | Edit::AddItem | Edit::RemoveItem => 1,
             Edit::KnobInline | Edit::KnobGeneric | Edit::Signature | Edit::Feature => 2,
             Edit::Instantiation => 1,
+            Edit::BuildData | Edit::BuildEnv => 2,
         }
     }
 }
@@ -79,6 +86,8 @@ struct Knobs {
     flip: bool,
     env: Option<String>,
     extras: Vec<u64>,
+    data: String,
+    build_env: Option<String>,
 }
 
 #[derive(Clone)]
@@ -91,7 +100,7 @@ struct Workspace {
 
 impl Knobs {
     fn source(&self, extra: &str) -> String {
-        let mut out = String::new();
+        let mut out = String::from("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n");
         let _ = writeln!(out, "pub fn knob() -> u64 {{ {} }}", self.plain);
         let _ = writeln!(out, "#[inline]\npub fn knob_inline() -> u64 {{ {} }}", self.inline);
         let _ = writeln!(
@@ -129,7 +138,7 @@ const SIM_BLOCK_END: &str = "// sim knobs end\n";
 
 fn sim_block(knobs: &Knobs) -> String {
     format!(
-        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
+        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
         knobs.sig_call()
     )
 }
@@ -152,6 +161,8 @@ impl Workspace {
             flip: false,
             env: None,
             extras: Vec::new(),
+            data: "seed".to_string(),
+            build_env: None,
         };
         let library = format!("{library}\n{}", sim_block(&knobs));
         let binary = binary.replacen("fn main() {\n", &format!("fn main() {{\n{}", knob_line(&knobs)), 1);
@@ -184,7 +195,12 @@ impl Workspace {
             ),
             (
                 "knobs/Cargo.toml".to_string(),
-                "[package]\nname = \"knobs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_string(),
+                "[package]\nname = \"knobs\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n".to_string(),
+            ),
+            ("knobs/build.rs".to_string(), BUILD_SCRIPT.to_string()),
+            (
+                "knobs/data.txt".to_string(),
+                format!("{}\n", self.knobs.data),
             ),
             ("knobs/src/lib.rs".to_string(), self.knobs.source(&self.knobs_extra)),
             (
@@ -310,6 +326,23 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
         Edit::Touch | Edit::Worktree => true,
+        Edit::BuildData => {
+            let extra = "xyz".repeat(1 + prng.index(3));
+            workspace.knobs.data = if workspace.knobs.data.len() > 12 {
+                "s".to_string()
+            } else {
+                format!("{}{extra}", workspace.knobs.data)
+            };
+            true
+        }
+        Edit::BuildEnv => {
+            workspace.knobs.build_env = match workspace.knobs.build_env {
+                None => Some("k".to_string()),
+                Some(ref value) if value.len() < 4 => Some(format!("{value}kk")),
+                Some(_) => None,
+            };
+            true
+        }
         Edit::Comment | Edit::Blank => {
             let in_binary = prng.chance(300);
             let text = if in_binary { &mut workspace.binary } else { &mut workspace.library };
@@ -458,7 +491,7 @@ struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    fn build(&self, ws: &Path, nanorust: Option<bool>, target: &Path, env: &Option<String>) -> Result<Built, BuildError> {
+    fn build(&self, ws: &Path, nanorust: Option<bool>, target: &Path, knobs: &Knobs) -> Result<Built, BuildError> {
         let mut command = match nanorust {
             None => {
                 let mut command = Command::new(&self.cargo);
@@ -492,10 +525,12 @@ impl Runner<'_> {
         if self.optimize {
             command.arg("--release");
         }
-        match env {
-            Some(value) => command.env(ENV_KNOB, value),
-            None => command.env_remove(ENV_KNOB),
-        };
+        for (name, value) in [(ENV_KNOB, &knobs.env), (BUILD_ENV_KNOB, &knobs.build_env)] {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         command.env_remove("RUSTC_WRAPPER").env_remove("CARGO_BUILD_RUSTC_WRAPPER");
         let built = run_command(&mut command, Duration::from_secs(BUILD_TIMEOUT_SECONDS)).map_err(BuildError::Failed)?;
         if built.status == "timeout" {
@@ -566,8 +601,8 @@ fn run_steps(
 ) -> Result<(), Violation> {
     let mut workspace = Workspace::new(library, binary);
     let steps = prng.between(STEPS_MIN, STEPS_MAX);
-    let mut edits: Vec<Edit> = vec![Edit::KnobInline];
-    edits.extend((1..steps).map(|_| *prng.pick(&Edit::RANDOM)));
+    let mut edits: Vec<Edit> = vec![Edit::KnobInline, *prng.pick(&[Edit::Env, Edit::BuildEnv])];
+    edits.extend((2..steps).map(|_| *prng.pick(&Edit::RANDOM)));
     for index in 0..edits.len() {
         let other = index + prng.index(edits.len() - index);
         edits.swap(index, other);
@@ -593,7 +628,7 @@ fn run_steps(
     loop {
         let reference_target = runner.work.join("llvm");
         let _ = std::fs::remove_dir_all(&reference_target);
-        let reference = match runner.build(&ws, None, &reference_target, &workspace.knobs.env) {
+        let reference = match runner.build(&ws, None, &reference_target, &workspace.knobs) {
             Ok(built) => built.outcome,
             Err(BuildError::Timeout) => return Ok(()),
             Err(BuildError::Failed(detail)) => {
@@ -624,7 +659,7 @@ fn run_steps(
         }
         let _ = std::fs::remove_dir_all(&reference_target);
         stats.runs += 1;
-        let incremental_build = match runner.build(&ws, Some(true), &incremental_target, &workspace.knobs.env) {
+        let incremental_build = match runner.build(&ws, Some(true), &incremental_target, &workspace.knobs) {
             Ok(built) => built,
             Err(BuildError::Timeout) => {
                 return Err(incremental(
@@ -674,7 +709,7 @@ fn run_steps(
         }
         let clean_target = runner.work.join("clean");
         let _ = std::fs::remove_dir_all(&clean_target);
-        match runner.build(&ws, Some(false), &clean_target, &workspace.knobs.env) {
+        match runner.build(&ws, Some(false), &clean_target, &workspace.knobs) {
             Ok(clean) => {
                 stats.runs += 1;
                 if clean.outcome != reference {

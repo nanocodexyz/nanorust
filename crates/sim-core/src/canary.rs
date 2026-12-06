@@ -66,6 +66,7 @@ pub enum Canary {
     CguSplitKeepsInternal,
     GcIgnoresIncremental,
     StoreKeyIgnoresExterns,
+    ManifestIgnoresEnv,
 }
 
 impl Check {
@@ -153,6 +154,7 @@ impl Canary {
         Canary::CguSplitKeepsInternal,
         Canary::GcIgnoresIncremental,
         Canary::StoreKeyIgnoresExterns,
+        Canary::ManifestIgnoresEnv,
     ];
 
     pub fn name(self) -> &'static str {
@@ -204,6 +206,7 @@ impl Canary {
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
             Canary::StoreKeyIgnoresExterns => "store-key-ignores-externs",
+            Canary::ManifestIgnoresEnv => "manifest-ignores-env",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -259,7 +262,7 @@ impl Canary {
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
-            Canary::StoreKeyIgnoresExterns => Check::Incremental,
+            Canary::StoreKeyIgnoresExterns | Canary::ManifestIgnoresEnv => Check::Incremental,
         }
     }
 

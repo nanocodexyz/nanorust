@@ -280,9 +280,10 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
             return false;
         }
     }
+    let ignore_env = nanorust_sim_core::armed(nanorust_sim_core::Canary::ManifestIgnoresEnv);
     for (name, value) in &manifest.env {
         let current = facts.variable(name).map(|value| roots.normalize(&depinfo::escape_env(&value)));
-        if current != *value {
+        if current != *value && !ignore_env {
             return false;
         }
     }
