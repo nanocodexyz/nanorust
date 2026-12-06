@@ -275,12 +275,13 @@ impl<'tcx> Cx<'tcx> {
                 | DefKind::AssocFn
                 | DefKind::AssocConst
                 | DefKind::Impl { .. }
+                | DefKind::OpaqueTy
         );
         if !exported {
             return false;
         }
         let id = self.def(def);
-        if !matches!(kind, DefKind::Impl { .. } | DefKind::Ctor(..)) && tcx.visibility(def).is_public() {
+        if !matches!(kind, DefKind::Impl { .. } | DefKind::Ctor(..) | DefKind::OpaqueTy) && tcx.visibility(def).is_public() {
             self.flag(id, schema::DEF_PUBLIC);
         }
         match kind {
@@ -329,15 +330,50 @@ impl<'tcx> Cx<'tcx> {
                     let generics = self.generics(def);
                     self.b.set(S::DefGenerics, id, generics as u128);
                 }
-                let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
-                self.b.set(S::DefType, id, ty as u128);
+                let ty = tcx.type_of(def).instantiate_identity().skip_normalization();
+                let ty_id = self.ty(ty);
+                self.b.set(S::DefType, id, ty_id as u128);
+                let has_value = kind != DefKind::AssocConst || tcx.defaultness(def).has_value();
+                if matches!(kind, DefKind::Const | DefKind::AssocConst)
+                    && has_value
+                    && tcx.generics_of(def).count() == 0
+                    && let Ok(value) = tcx.const_eval_poly(def)
+                {
+                    let value = self.mir_const(rustc_middle::mir::Const::Val(value, ty));
+                    self.b.set(S::DefExtra, id, value as u128);
+                }
             }
-            DefKind::AssocTy => {
+            DefKind::AssocTy | DefKind::OpaqueTy => {
                 let generics = self.generics(def);
                 self.b.set(S::DefGenerics, id, generics as u128);
-                if tcx.defaultness(def).has_value() {
+                let has_type = if kind == DefKind::OpaqueTy {
+                    match tcx.opaque_ty_origin(def) {
+                        rustc_hir::OpaqueTyOrigin::FnReturn {
+                            parent,
+                            in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+                        }
+                        | rustc_hir::OpaqueTyOrigin::AsyncFn {
+                            parent,
+                            in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+                        } => tcx.defaultness(parent).has_value(),
+                        _ => true,
+                    }
+                } else {
+                    tcx.defaultness(def).has_value()
+                };
+                if has_type {
                     let ty = self.ty(tcx.type_of(def).instantiate_identity().skip_normalization());
                     self.b.set(S::DefType, id, ty as u128);
+                }
+                if kind == DefKind::OpaqueTy || matches!(tcx.associated_item(def).container, ty::AssocContainer::Trait) {
+                    let bounds: Vec<u32> = tcx
+                        .explicit_item_bounds(def)
+                        .skip_binder()
+                        .iter()
+                        .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
+                        .collect();
+                    let bounds = self.b.list(&bounds);
+                    self.b.set(S::DefExtra, id, bounds as u128);
                 }
             }
             _ => {}
@@ -661,19 +697,30 @@ impl<'tcx> Cx<'tcx> {
             };
             let name = self.b.str(param.name.as_str());
             let param_def = self.def(param.def_id);
-            params.push((name, kind, param.index, param_def));
+            let default = match param.kind {
+                ty::GenericParamDefKind::Type { has_default: true, .. } => tagged(
+                    TAG_TY,
+                    self.ty(tcx.type_of(param.def_id).instantiate_identity().skip_normalization()),
+                ),
+                ty::GenericParamDefKind::Const { has_default: true, .. } => tagged(
+                    TAG_CONST,
+                    self.konst(tcx.const_param_default(param.def_id).instantiate_identity().skip_normalization()),
+                ),
+                _ => NONE,
+            };
+            params.push((name, kind, param.index, param_def, default));
         }
         let id = self.b.rows(S::GenParent);
         self.b.push(S::GenParent, parent as u128);
         self.b.push(S::GenFlags, generics.has_self as u128);
         self.b.push(S::GenPreds, preds as u128);
         self.b.open(S::GenParamStart);
-        for (name, kind, index, param_def) in params {
+        for (name, kind, index, param_def, default) in params {
             self.b.push(S::ParamName, name as u128);
             self.b.push(S::ParamKind, kind as u128);
             self.b.push(S::ParamIndex, index as u128);
             self.b.push(S::ParamDef, param_def as u128);
-            self.b.push(S::ParamDefault, NONE as u128);
+            self.b.push(S::ParamDefault, default as u128);
         }
         self.generics.insert(def, id);
         id

@@ -292,6 +292,112 @@ impl<'tcx> Printer<'tcx> {
         }
     }
 
+    pub fn clause(&self, out: &mut String, clause: ty::Clause<'tcx>) {
+        let kind = clause.kind();
+        let bound = kind.bound_vars().len();
+        if bound > 0 {
+            let _ = write!(out, "for<{bound}> ");
+        }
+        let other = |out: &mut String, code: schema::Pred, args: &[ty::GenericArg<'tcx>]| {
+            let _ = write!(out, "pred?{} <none>", code as u8);
+            self.args(out, args, "<", ">");
+        };
+        match kind.skip_binder() {
+            ty::ClauseKind::Trait(predicate) => {
+                let args: Vec<_> = predicate.trait_ref.args.iter().collect();
+                self.arg(out, args[0]);
+                out.push_str(": ");
+                if matches!(predicate.polarity, ty::ClausePolarity::Negative) {
+                    out.push('!');
+                }
+                self.path(out, predicate.trait_ref.def_id);
+                self.args(out, &args[1..], "<", ">");
+            }
+            ty::ClauseKind::HostEffect(effect) => {
+                let args: Vec<_> = effect.trait_ref.args.iter().collect();
+                self.arg(out, args[0]);
+                out.push_str(": ");
+                self.path(out, effect.trait_ref.def_id);
+                self.args(out, &args[1..], "<", ">");
+            }
+            ty::ClauseKind::Projection(projection) => {
+                let args: Vec<_> = projection.projection_term.args.iter().collect();
+                out.push('<');
+                if let Some(&first) = args.first() {
+                    self.arg(out, first);
+                    out.push_str(" as ");
+                }
+                self.path(out, projection.projection_term.expect_projection_def_id());
+                out.push_str("> == ");
+                self.term(out, projection.term);
+                if args.len() > 1 {
+                    self.args(out, &args[1..], "<", ">");
+                }
+            }
+            ty::ClauseKind::TypeOutlives(ty::OutlivesClause(ty, region)) => {
+                self.ty(out, ty);
+                out.push_str(": ");
+                self.region(out, region);
+            }
+            ty::ClauseKind::RegionOutlives(ty::OutlivesClause(a, b)) => {
+                self.region(out, a);
+                out.push_str(": ");
+                self.region(out, b);
+            }
+            ty::ClauseKind::ConstArgHasType(konst, ty) => other(out, schema::Pred::ConstArgHasType, &[konst.into(), ty.into()]),
+            ty::ClauseKind::WellFormed(term) => {
+                let arg: ty::GenericArg<'tcx> = match term.kind() {
+                    ty::TermKind::Ty(ty) => ty.into(),
+                    ty::TermKind::Const(konst) => konst.into(),
+                };
+                other(out, schema::Pred::WellFormed, &[arg])
+            }
+            ty::ClauseKind::ConstEvaluatable(konst) => other(out, schema::Pred::Other, &[konst.into()]),
+            _ => other(out, schema::Pred::Other, &[]),
+        }
+    }
+
+    pub fn generics(&self, out: &mut String, def: DefId) {
+        let tcx = self.tcx;
+        let generics = tcx.generics_of(def);
+        if generics.parent.is_some() {
+            out.push_str("^ ");
+        }
+        for param in &generics.own_params {
+            let kind = match param.kind {
+                ty::GenericParamDefKind::Lifetime => schema::PARAM_LIFETIME,
+                ty::GenericParamDefKind::Type { .. } => schema::PARAM_TYPE,
+                ty::GenericParamDefKind::Const { .. } => schema::PARAM_CONST,
+            };
+            let _ = write!(out, "{kind}:{}", param.name);
+            match param.kind {
+                ty::GenericParamDefKind::Type { has_default: true, .. } => {
+                    out.push('=');
+                    self.ty(out, tcx.type_of(param.def_id).instantiate_identity().skip_normalization());
+                }
+                ty::GenericParamDefKind::Const { has_default: true, .. } => {
+                    out.push('=');
+                    self.konst(
+                        out,
+                        tcx.const_param_default(param.def_id).instantiate_identity().skip_normalization(),
+                    );
+                }
+                _ => {}
+            }
+            out.push(' ');
+        }
+        let clauses = tcx.clauses_of(def).clauses;
+        if !clauses.is_empty() {
+            out.push_str("where ");
+            for (at, &(clause, _)) in clauses.iter().enumerate() {
+                if at > 0 {
+                    out.push_str(", ");
+                }
+                self.clause(out, clause);
+            }
+        }
+    }
+
     fn opaque(&self, out: &mut String, kind: &str, def: DefId, args: ty::GenericArgs<'tcx>) {
         let _ = write!(out, "{{{kind} ");
         self.path(out, def);
@@ -346,6 +452,48 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             format!("{:?}", record.find_def(hash)),
             format!("{:?}", Some(def)),
         );
+        if record.def_flags(def) & schema::DEF_FOREIGN == 0 {
+            let generics = record.def_generics(def);
+            if generics != NONE {
+                let mut from_record = String::new();
+                text.generics(&mut from_record, generics);
+                let mut from_rustc = String::new();
+                printer.generics(&mut from_rustc, def_id);
+                push(format!("generics {}", record.def_path_string(def)), from_record, from_rustc);
+                compared += 1;
+            }
+            let extra = record.def_extra(def);
+            let kind = tcx.def_kind(def_id);
+            if extra != NONE && matches!(kind, rustc_hir::def::DefKind::Const | rustc_hir::def::DefKind::AssocConst) {
+                let mut from_record = String::new();
+                text.mir_const(&mut from_record, extra);
+                let mut from_rustc = String::new();
+                if let Ok(value) = tcx.const_eval_poly(def_id) {
+                    let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                    printer.mir_const(&mut from_rustc, rustc_middle::mir::Const::Val(value, ty));
+                }
+                push(format!("const {}", record.def_path_string(def)), from_record, from_rustc);
+                compared += 1;
+            }
+            if extra != NONE && matches!(kind, rustc_hir::def::DefKind::AssocTy | rustc_hir::def::DefKind::OpaqueTy) {
+                let mut from_record = String::new();
+                for (at, pred) in record.list(extra).enumerate() {
+                    if at > 0 {
+                        from_record.push_str(", ");
+                    }
+                    text.arg(&mut from_record, pred);
+                }
+                let mut from_rustc = String::new();
+                for (at, &(clause, _)) in tcx.explicit_item_bounds(def_id).skip_binder().iter().enumerate() {
+                    if at > 0 {
+                        from_rustc.push_str(", ");
+                    }
+                    printer.clause(&mut from_rustc, clause);
+                }
+                push(format!("bounds {}", record.def_path_string(def)), from_record, from_rustc);
+                compared += 1;
+            }
+        }
         compared += 1;
     }
     let mut modules: Vec<u32> = (0..record.rows(S::ChildModule))

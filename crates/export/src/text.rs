@@ -421,7 +421,13 @@ impl Text<'_, '_> {
             out.push_str("^ ");
         }
         for param in r.csr(S::GenParamStart, row) {
-            let _ = write!(out, "{}:{} ", r.u8(S::ParamKind, param), r.str(r.u32(S::ParamName, param)));
+            let _ = write!(out, "{}:{}", r.u8(S::ParamKind, param), r.str(r.u32(S::ParamName, param)));
+            let default = r.u32(S::ParamDefault, param);
+            if default != NONE {
+                out.push('=');
+                self.arg(out, default);
+            }
+            out.push(' ');
         }
         let preds = r.u32(S::GenPreds, row);
         if r.list_len(preds) > 0 {
