@@ -109,6 +109,7 @@ each trial to the crates whose backend changed.
     nanorust doctor                   pass/warn/FAIL per check, including a probe program per backend
     nanorust store stats|gc|verify    contents and hit rate; LRU eviction to --max-size; rehash everything
     nanorust store serve              serve the store to other machines (see Remote store)
+    nanorust store push               upload what the NANORUST_REMOTE server lacks from the local store
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),

@@ -29,6 +29,7 @@ const USAGE: &str = "usage: nanorust <command> [args]
                          rehash every blob and check every record
   store serve [--listen ADDR] [--read-only]
                          serve this store over HTTP to other machines' NANORUST_REMOTE
+  store push             upload the local store's entries the NANORUST_REMOTE server lacks
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
