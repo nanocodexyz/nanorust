@@ -46,6 +46,7 @@ enum Edit {
     LockRewrite,
     ScriptRerun,
     BodyMix,
+    BodySameLine,
     PmBody,
     CrossMove,
     CfgFlag,
@@ -53,7 +54,7 @@ enum Edit {
 }
 
 impl Edit {
-    const RANDOM: [Edit; 31] = [
+    const RANDOM: [Edit; 32] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -82,6 +83,7 @@ impl Edit {
         Edit::LockRewrite,
         Edit::ScriptRerun,
         Edit::BodyMix,
+        Edit::BodySameLine,
         Edit::PmBody,
         Edit::CrossMove,
         Edit::CfgFlag,
@@ -99,7 +101,7 @@ impl Edit {
             Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment | Edit::LockRewrite => 0,
             Edit::Version => 3,
             Edit::ScriptRerun => 1,
-            Edit::BodyMix => 2,
+            Edit::BodyMix | Edit::BodySameLine => 2,
             Edit::PmBody | Edit::CrossMove => 3,
             Edit::CfgFlag => 4,
             Edit::Revert => 4,
@@ -426,7 +428,7 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
         Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack | Edit::LockRewrite | Edit::Revert => true,
-        Edit::BodyMix => {
+        Edit::BodyMix | Edit::BodySameLine => {
             let starts: Vec<usize> = item_starts(&workspace.library)
                 .into_iter()
                 .filter(|start| {
@@ -441,8 +443,14 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
                 return false;
             }
             let start = starts[prng.index(starts.len())];
-            let at = start + workspace.library[start..].find('\n').expect("header line") + 1;
-            workspace.library.insert_str(at, &format!("    *h = mix(*h, {});\n", 1000 + step));
+            let at = start + workspace.library[start..].find('\n').expect("header line");
+            if edit == Edit::BodySameLine {
+                workspace.library.insert_str(at, &format!(" *h = mix(*h, {});", 1000 + step));
+            } else {
+                workspace
+                    .library
+                    .insert_str(at + 1, &format!("    *h = mix(*h, {});\n", 1000 + step));
+            }
             true
         }
         Edit::PmBody => {
