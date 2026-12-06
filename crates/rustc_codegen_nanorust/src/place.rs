@@ -153,7 +153,7 @@ impl<'tcx> CValue<'tcx> {
 
     pub fn value_field(self, fx: &mut FunctionCx<'_, 'tcx>, field: FieldIdx) -> R<CValue<'tcx>> {
         let layout = self.layout;
-        let field_layout = layout.field(&fx.lcx, field.index());
+        let field_layout = fx.mcx.field_layout(layout, field.index());
         let offset = layout.fields.offset(field.index());
         match self.inner {
             CValueInner::Ref(ptr, None) => {
@@ -406,7 +406,7 @@ impl<'tcx> CPlace<'tcx> {
 
     pub fn place_field(self, fx: &mut FunctionCx<'_, 'tcx>, field: FieldIdx) -> R<CPlace<'tcx>> {
         let layout = self.layout;
-        let field_layout = layout.field(&fx.lcx, field.index());
+        let field_layout = fx.mcx.field_layout(layout, field.index());
         let offset = layout.fields.offset(field.index()).bytes();
         match self.inner {
             CPlaceInner::Addr(ptr, meta) => {

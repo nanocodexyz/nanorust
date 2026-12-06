@@ -8,7 +8,7 @@ use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{self, *};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::layout::{FnAbiOf, LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{FnAbiOf, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
@@ -190,7 +190,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
 
 fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_ir::Body) -> R<()> {
     mcx.module.funcs[func.index()].body = Some(body);
-    if let Err(error) = nanorust_ir::verify_function(&mcx.module, func) {
+    if let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify) {
         let text = nanorust_ir::print_function(&mcx.module, func);
         mcx.tcx
             .dcx()
@@ -201,7 +201,7 @@ fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_
 
 impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
-        crate::module::query(|| self.lcx.layout_of(ty))
+        self.mcx.layout_of(ty)
     }
 
     pub fn monomorphize<T>(&self, value: T) -> T
@@ -841,7 +841,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 Ok((size, align))
             }
             ty::Slice(_) | ty::Str => {
-                let unit = layout.field(&self.lcx, 0);
+                let unit = self.mcx.field_layout(layout, 0);
                 let unit_size = self.b.iconst(Type::I64, u128::from(unit.size.bytes()));
                 let size = self.b.binary(BinaryOp::Imul, meta, unit_size);
                 let align = self.b.iconst(Type::I64, u128::from(unit.align.bytes()));
@@ -851,7 +851,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 let last = layout.fields.count() - 1;
                 let offset = self.b.iconst(Type::I64, u128::from(layout.fields.offset(last).bytes()));
                 let sized_align = self.b.iconst(Type::I64, u128::from(layout.align.bytes()));
-                let field = layout.field(&self.lcx, last);
+                let field = self.mcx.field_layout(layout, last);
                 let (unsized_size, mut unsized_align) = self.size_and_align_of(field, Some(meta))?;
                 if let ty::Adt(def, _) = layout.ty.kind()
                     && let Some(packed) = def.repr().pack
@@ -929,11 +929,11 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 }
                 let mut result = None;
                 for index in 0..src_layout.fields.count() {
-                    let src_field = src_layout.field(&self.lcx, index);
+                    let src_field = self.mcx.field_layout(src_layout, index);
                     if src_field.is_1zst() {
                         continue;
                     }
-                    let dst_field = dst_layout.field(&self.lcx, index);
+                    let dst_field = self.mcx.field_layout(dst_layout, index);
                     result = Some(self.unsize_ptr(src, src_field, dst_field, old_info)?);
                 }
                 match result {

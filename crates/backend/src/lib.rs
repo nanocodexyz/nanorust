@@ -249,10 +249,10 @@ pub fn optimize_module_marked(
     threads: usize,
     after_inline: &mut dyn FnMut(),
 ) -> Result<(), BackendError> {
-    verify_module(module).map_err(BackendError::Verify)?;
+    nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     if opt == OptLevel::Speed {
         nanorust_opt::optimize_threads_marked(module, threads, after_inline);
-        verify_module(module).map_err(BackendError::Verify)?;
+        nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
     Ok(())
 }

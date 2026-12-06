@@ -1,9 +1,9 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, SigId, StackSlot, Value};
 use crate::function::{Body, ValueDef};
+use crate::hash::FastMap;
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 use crate::module::Signature;
 use crate::types::Type;
-use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Variable(pub u32);
@@ -12,7 +12,7 @@ pub struct FunctionBuilder {
     pub body: Body,
     current: Option<Block>,
     variables: Vec<Type>,
-    defs: HashMap<(Block, Variable), Value>,
+    defs: FastMap<(Block, Variable), Value>,
     sealed: Vec<bool>,
     preds: Vec<Vec<(Block, BlockCall, u32)>>,
     incomplete: Vec<Vec<(Variable, Value)>>,
@@ -25,7 +25,7 @@ impl FunctionBuilder {
             body: Body::default(),
             current: None,
             variables: Vec::new(),
-            defs: HashMap::new(),
+            defs: FastMap::default(),
             sealed: Vec::new(),
             preds: Vec::new(),
             incomplete: Vec::new(),

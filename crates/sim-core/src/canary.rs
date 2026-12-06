@@ -99,6 +99,7 @@ pub enum Canary {
     DirectSkipsDependents,
     LowerShardKeepsLocal,
     FrontOverflowUnchecked,
+    VerifyParallelLastError,
 }
 
 impl Check {
@@ -223,6 +224,7 @@ impl Canary {
         Canary::DirectSkipsDependents,
         Canary::LowerShardKeepsLocal,
         Canary::FrontOverflowUnchecked,
+        Canary::VerifyParallelLastError,
     ];
 
     pub fn name(self) -> &'static str {
@@ -306,6 +308,7 @@ impl Canary {
             Canary::DetachedRecordDropsInputs => "detached-record-drops-inputs",
             Canary::LowerShardKeepsLocal => "lower-shard-keeps-local",
             Canary::NeutralDigestIgnoresText => "neutral-digest-ignores-text",
+            Canary::VerifyParallelLastError => "verify-parallel-last-error",
         }
     }
 
@@ -354,6 +357,7 @@ impl Canary {
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
+            Canary::VerifyParallelLastError => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl | Canary::FnidIgnoresNames | Canary::LtoFastKeepsUpstreamWeak => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase

@@ -1,6 +1,7 @@
 mod builder;
 mod entity;
 mod function;
+mod hash;
 mod inst;
 mod link;
 mod module;
@@ -14,6 +15,7 @@ mod verify;
 pub use builder::{FunctionBuilder, Variable};
 pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
+pub use hash::{FastHasher, FastMap, FastSet};
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 pub use link::{LinkError, link_modules, link_modules_owned, link_modules_owned_threads};
 pub use module::{
@@ -24,7 +26,10 @@ pub use print::{print_function, print_module};
 pub use prune::{PruneStats, internalize_and_prune};
 pub use types::Type;
 pub use vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
-pub use verify::{Location, VerifyError, VerifyReason, verify_decls, verify_function, verify_module};
+pub use verify::{
+    Location, VerifyError, VerifyReason, VerifyScratch, verify_decls, verify_function, verify_function_scratch, verify_module,
+    verify_module_threads,
+};
 
 pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;
 pub const BLOCK_PARAMS_MAX: usize = 1 << 16;

@@ -1,10 +1,10 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, Value};
 use crate::function::{Body, ValueDef};
+use crate::hash::FastSet;
 use crate::inst::{AtomicOrdering, Callee, CastOp, InstData};
 use crate::module::{DataInit, Linkage, Module, ParamKind, Signature, SymbolRef};
 use crate::types::Type;
 use crate::{ALIGN_BYTES_MAX, BLOCK_PARAMS_MAX, CALL_ARGS_MAX, STACK_SLOT_BYTES_MAX, SYMBOL_NAME_BYTES_MAX};
-use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,14 +89,14 @@ fn fail<T>(location: Location, reason: VerifyReason) -> Result<T, VerifyError> {
     Err(VerifyError { location, reason })
 }
 
-fn check_name(location: Location, name: &str, seen: &mut BTreeSet<String>) -> Result<(), VerifyError> {
+fn check_name<'a>(location: Location, name: &'a str, seen: &mut FastSet<&'a str>) -> Result<(), VerifyError> {
     if name.is_empty() {
         return fail(location, VerifyReason::NameEmpty);
     }
     if name.len() > SYMBOL_NAME_BYTES_MAX {
         return fail(location, VerifyReason::NameTooLong { bytes: name.len() });
     }
-    if !seen.insert(name.to_string()) {
+    if !seen.insert(name) {
         return fail(location, VerifyReason::NameDuplicate { name: name.to_string() });
     }
     Ok(())
@@ -150,18 +150,59 @@ fn check_sig(location: Location, sig: &Signature) -> Result<(), VerifyError> {
 }
 
 pub fn verify_module(module: &Module) -> Result<(), VerifyError> {
+    verify_module_threads(module, 1)
+}
+
+pub const VERIFY_CHUNK_FUNCTIONS_MAX: usize = 64;
+
+pub fn verify_module_threads(module: &Module, threads: usize) -> Result<(), VerifyError> {
+    assert!(threads >= 1);
     verify_decls(module)?;
-    for index in 0..module.funcs.len() {
-        verify_function(module, FuncId::new(index))?;
+    let count = module.funcs.len();
+    if threads == 1 || count < 2 {
+        let mut scratch = VerifyScratch::default();
+        for index in 0..count {
+            verify_function_scratch(module, FuncId::new(index), &mut scratch)?;
+        }
+        return Ok(());
     }
-    Ok(())
+    let chunk = (count / (threads * 8)).clamp(1, VERIFY_CHUNK_FUNCTIONS_MAX);
+    let last_error = nanorust_sim_core::armed(nanorust_sim_core::Canary::VerifyParallelLastError);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let first: std::sync::Mutex<Option<(usize, VerifyError)>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(count.div_ceil(chunk)) {
+            scope.spawn(|| {
+                let mut scratch = VerifyScratch::default();
+                loop {
+                    let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= count {
+                        break;
+                    }
+                    for index in start..(start + chunk).min(count) {
+                        if let Err(error) = verify_function_scratch(module, FuncId::new(index), &mut scratch) {
+                            let mut slot = first.lock().expect("verify error slot");
+                            if slot.as_ref().is_none_or(|(at, _)| (index < *at) != last_error) {
+                                *slot = Some((index, error));
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    match first.into_inner().expect("verify error slot") {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
 }
 
 pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
     for (index, sig) in module.sigs.iter().enumerate() {
         check_sig(Location::Sig(index), sig)?;
     }
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut names: FastSet<&str> = FastSet::with_capacity_and_hasher(module.funcs.len() + module.datas.len(), Default::default());
     for (index, func) in module.funcs.iter().enumerate() {
         let location = Location::Func(FuncId::new(index));
         check_name(location, &func.name, &mut names)?;
@@ -231,25 +272,60 @@ struct Checker<'a> {
     preds: Vec<Vec<Block>>,
 }
 
+#[derive(Default)]
+pub struct VerifyScratch {
+    position: Vec<Option<(Block, u32)>>,
+    block_order: Vec<Option<u32>>,
+    idom: Vec<Option<Block>>,
+    rpo_index: Vec<Option<u32>>,
+    preds: Vec<Vec<Block>>,
+}
+
 pub fn verify_function(module: &Module, func: FuncId) -> Result<(), VerifyError> {
+    verify_function_scratch(module, func, &mut VerifyScratch::default())
+}
+
+fn reset<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
+    vector.clear();
+    vector.resize(len, value);
+}
+
+pub fn verify_function_scratch(module: &Module, func: FuncId, scratch: &mut VerifyScratch) -> Result<(), VerifyError> {
     let function = module.func(func);
     let Some(body) = &function.body else {
         return Ok(());
     };
+    let blocks = body.blocks.len();
+    reset(&mut scratch.position, body.insts.len(), None);
+    reset(&mut scratch.block_order, blocks, None);
+    reset(&mut scratch.idom, blocks, None);
+    reset(&mut scratch.rpo_index, blocks, None);
+    scratch.preds.truncate(blocks);
+    for preds in scratch.preds.iter_mut() {
+        preds.clear();
+    }
+    scratch.preds.resize_with(blocks, Vec::new);
     let mut checker = Checker {
         module,
         func,
         body,
         sig: &function.sig,
-        position: vec![None; body.insts.len()],
-        block_order: vec![None; body.blocks.len()],
-        idom: vec![None; body.blocks.len()],
-        rpo_index: vec![None; body.blocks.len()],
-        preds: vec![Vec::new(); body.blocks.len()],
+        position: std::mem::take(&mut scratch.position),
+        block_order: std::mem::take(&mut scratch.block_order),
+        idom: std::mem::take(&mut scratch.idom),
+        rpo_index: std::mem::take(&mut scratch.rpo_index),
+        preds: std::mem::take(&mut scratch.preds),
     };
-    checker.check_layout()?;
-    checker.compute_dominators();
-    checker.check_insts()
+    let result = checker.check_layout().and_then(|()| {
+        checker.compute_dominators();
+        checker.check_insts()
+    });
+    scratch.position = checker.position;
+    scratch.block_order = checker.block_order;
+    scratch.idom = checker.idom;
+    scratch.rpo_index = checker.rpo_index;
+    scratch.preds = checker.preds;
+    result
 }
 
 impl<'a> Checker<'a> {

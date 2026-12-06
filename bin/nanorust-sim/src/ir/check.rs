@@ -2,7 +2,7 @@ use super::generate::{arguments, generate};
 use super::native;
 use crate::{Stats, Violation};
 use nanorust_interp::{BasicHost, Interp, Trap};
-use nanorust_ir::{Module, Type, parse_module, print_module, verify_module};
+use nanorust_ir::{Module, Type, parse_module, print_module, verify_module, verify_module_threads};
 use nanorust_sim_core::{Check, Prng};
 
 pub const FUEL: u64 = 2_000_000;
@@ -87,6 +87,22 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             "VerifierRejects",
             seed,
             format!("generated module fails verification: {error:?}"),
+            module,
+        ));
+    }
+    let mut broken = module.clone();
+    for function in broken.funcs.iter_mut() {
+        if let Some(body) = &mut function.body {
+            body.layout.clear();
+        }
+    }
+    let one = verify_module(&broken);
+    let three = verify_module_threads(&broken, 3);
+    if one != three {
+        return Err(violation(
+            "VerifyThreadsDiffer",
+            seed,
+            format!("verifying on 3 threads gives {three:?}, one thread {one:?}"),
             module,
         ));
     }

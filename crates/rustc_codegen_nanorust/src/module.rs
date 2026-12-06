@@ -90,7 +90,13 @@ pub struct ModuleCx<'tcx> {
     pub unwind: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub local_prefix: String,
+    pub verify: nanorust_ir::VerifyScratch,
+    pub layouts: std::cell::RefCell<FxHashMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>>,
+    pub fn_abis: std::cell::RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
+    pub fields: std::cell::RefCell<FieldLayouts<'tcx>>,
 }
+
+pub type FieldLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
     let visibility = match visibility {
@@ -143,11 +149,39 @@ impl<'tcx> ModuleCx<'tcx> {
             unwind: tcx.sess.panic_strategy().unwinds(),
             precompiled: std::collections::BTreeMap::new(),
             local_prefix: String::new(),
+            verify: nanorust_ir::VerifyScratch::default(),
+            layouts: std::cell::RefCell::new(FxHashMap::default()),
+            fn_abis: std::cell::RefCell::new(FxHashMap::default()),
+            fields: std::cell::RefCell::new(FxHashMap::default()),
         }
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        query(|| self.lcx.fn_abi_of_instance(instance, ty::List::empty()))
+        if let Some(fn_abi) = self.fn_abis.borrow().get(&instance) {
+            return fn_abi;
+        }
+        let fn_abi = query(|| self.lcx.fn_abi_of_instance(instance, ty::List::empty()));
+        self.fn_abis.borrow_mut().insert(instance, fn_abi);
+        fn_abi
+    }
+
+    pub fn field_layout(&self, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>, index: usize) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
+        let key = (layout.ty, layout.layout, index);
+        if let Some(field) = self.fields.borrow().get(&key) {
+            return *field;
+        }
+        let field = query(|| layout.field(&self.lcx, index));
+        self.fields.borrow_mut().insert(key, field);
+        field
+    }
+
+    pub fn layout_of(&self, ty: Ty<'tcx>) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
+        if let Some(layout) = self.layouts.borrow().get(&ty) {
+            return *layout;
+        }
+        let layout = query(|| rustc_middle::ty::layout::LayoutOf::layout_of(&self.lcx, ty));
+        self.layouts.borrow_mut().insert(ty, layout);
+        layout
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
