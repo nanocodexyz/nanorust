@@ -12,7 +12,28 @@ pub struct Environment {
     pub sysroot: PathBuf,
 }
 
+fn rustup_toolchain_dir(toolchain: &str) -> Option<PathBuf> {
+    let rustup_home = match std::env::var_os("RUSTUP_HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home),
+        _ => crate::config::home_dir().join(".rustup"),
+    };
+    let host = nanorust::invocation::host_triple();
+    for name in [format!("{toolchain}-{host}"), toolchain.to_string()] {
+        let directory = rustup_home.join("toolchains").join(&name);
+        if directory.join("bin").join("rustc").is_file() && directory.join("bin").join("cargo").is_file() {
+            return Some(directory);
+        }
+    }
+    None
+}
+
 pub fn locate_toolchain(toolchain: &str) -> Result<Environment, String> {
+    if let Some(sysroot) = rustup_toolchain_dir(toolchain) {
+        return Ok(Environment {
+            toolchain: toolchain.to_string(),
+            sysroot,
+        });
+    }
     let output = Command::new("rustup")
         .args(["run", toolchain, "rustc", "--print", "sysroot"])
         .env_remove("RUSTC_WRAPPER")
@@ -151,7 +172,13 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
         },
     );
     if let Some(backend) = &config.backend {
-        hasher.field("backend", &nanorust::sha256::digest(&fs::read(backend).unwrap_or_default()).0);
+        let installed = backend
+            .parent()
+            .filter(|parent| parent.parent() == Some(config.home.join("backend").as_path()))
+            .and_then(|parent| parent.file_name()?.to_str())
+            .and_then(nanorust::sha256::Digest::from_hex);
+        let digest = installed.unwrap_or_else(|| nanorust::sha256::digest(&fs::read(backend).unwrap_or_default()));
+        hasher.field("backend", &digest.0);
     }
     let mut crates = config.llvm_crates.clone();
     crates.sort();
