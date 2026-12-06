@@ -556,6 +556,19 @@ pub enum Inst {
         rt: Reg,
         rn: Reg,
     },
+    LoadExclusivePair {
+        acquire: bool,
+        rt: Reg,
+        rt2: Reg,
+        rn: Reg,
+    },
+    StoreExclusivePair {
+        release: bool,
+        rs: Reg,
+        rt: Reg,
+        rt2: Reg,
+        rn: Reg,
+    },
     LoadAcquire {
         size: MemSize,
         rt: Reg,

@@ -4,7 +4,7 @@ use crate::inst::{
     MulOp, Op1, Op2, Shift,
 };
 use crate::lower::{Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, size_of, store_op, unsupported};
-use crate::minst::{CallTarget, MInst, RmwKind, def, use_, v, x};
+use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
@@ -84,6 +84,22 @@ fn mem_size(ty: Type) -> MemSize {
         2 => MemSize::H,
         4 => MemSize::W,
         _ => MemSize::X,
+    }
+}
+
+fn rmw_kind(op: RmwOp) -> RmwKind {
+    match op {
+        RmwOp::Xchg => RmwKind::Xchg,
+        RmwOp::Add => RmwKind::Add,
+        RmwOp::Sub => RmwKind::Sub,
+        RmwOp::And => RmwKind::And,
+        RmwOp::Nand => RmwKind::Nand,
+        RmwOp::Or => RmwKind::Or,
+        RmwOp::Xor => RmwKind::Xor,
+        RmwOp::Smax => RmwKind::Smax,
+        RmwOp::Smin => RmwKind::Smin,
+        RmwOp::Umax => RmwKind::Umax,
+        RmwOp::Umin => RmwKind::Umin,
     }
 }
 
@@ -615,6 +631,16 @@ impl Lower<'_> {
                 let ty = self.value_type(args[1]);
                 self.libcall("memset", &[Type::Ptr, ty, Type::I64], &[], &args, None)
             }
+            InstData::AtomicLoad {
+                ty: Type::I128,
+                order,
+                addr,
+            } => {
+                let addr = self.get_one(addr)?;
+                let acquire = ordering_acquires(order);
+                let release = order == AtomicOrdering::SeqCst;
+                self.pair_loop(inst, PairLoopOp::Load, acquire, release, addr, None, None)
+            }
             InstData::AtomicLoad { ty, order, addr } => {
                 if !ty.is_int() || ty == Type::I128 {
                     return unsupported(format!("atomic load of {ty}"));
@@ -634,6 +660,11 @@ impl Lower<'_> {
                     self.mem(load_op(ty), dst, MemAddr::Base { base, offset: 0 });
                 }
                 Ok(())
+            }
+            InstData::AtomicStore { order, args } if self.value_type(args[0]) == Type::I128 => {
+                let value = self.get_two(args[0])?;
+                let addr = self.get_one(args[1])?;
+                self.pair_loop_store(order, addr, value)
             }
             InstData::AtomicStore { order, args } => {
                 let ty = self.value_type(args[0]);
@@ -2068,10 +2099,16 @@ impl Lower<'_> {
     }
 
     fn lower_rmw(&mut self, inst: IrInst, ty: Type, op: RmwOp, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
-        if !ty.is_int() || ty == Type::I128 {
+        if !ty.is_int() {
             return unsupported(format!("atomic rmw of {ty}"));
         }
+        let kind = rmw_kind(op);
         let addr = self.get_one(args[0])?;
+        if ty == Type::I128 {
+            let value = self.get_two(args[1])?;
+            let (acquire, release) = (ordering_acquires(order), ordering_releases(order));
+            return self.pair_loop(inst, PairLoopOp::Rmw(kind), acquire, release, addr, Some(value), None);
+        }
         let value = self.get_one(args[1])?;
         let old = self.result(inst, 0).one();
         let temp = self.int();
@@ -2079,19 +2116,6 @@ impl Lower<'_> {
         for reg in [old, temp, status] {
             self.mov_imm(reg, 0, Size::W);
         }
-        let kind = match op {
-            RmwOp::Xchg => RmwKind::Xchg,
-            RmwOp::Add => RmwKind::Add,
-            RmwOp::Sub => RmwKind::Sub,
-            RmwOp::And => RmwKind::And,
-            RmwOp::Nand => RmwKind::Nand,
-            RmwOp::Or => RmwKind::Or,
-            RmwOp::Xor => RmwKind::Xor,
-            RmwOp::Smax => RmwKind::Smax,
-            RmwOp::Smin => RmwKind::Smin,
-            RmwOp::Umax => RmwKind::Umax,
-            RmwOp::Umin => RmwKind::Umin,
-        };
         self.push(MInst::RmwLoop {
             op: kind,
             size: mem_size(ty),
@@ -2106,9 +2130,82 @@ impl Lower<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pair_loop(
+        &mut self,
+        inst: IrInst,
+        op: PairLoopOp,
+        acquire: bool,
+        release: bool,
+        addr: VReg,
+        a: Option<(VReg, VReg)>,
+        b: Option<(VReg, VReg)>,
+    ) -> Lowered<()> {
+        let (old_lo, old_hi) = self.result(inst, 0).two();
+        let written = [old_lo, old_hi, self.int(), self.int(), self.int()];
+        for reg in written {
+            self.mov_imm(reg, 0, Size::W);
+        }
+        let (a_lo, a_hi) = a.unwrap_or((addr, addr));
+        let (b_lo, b_hi) = b.unwrap_or((addr, addr));
+        let regs = [
+            written[0], written[1], written[2], written[3], written[4], addr, a_lo, a_hi, b_lo, b_hi,
+        ];
+        self.push(MInst::PairLoop {
+            op,
+            acquire,
+            release,
+            regs: regs.map(Reg::Virtual),
+        });
+        Ok(())
+    }
+
+    fn pair_loop_store(&mut self, order: AtomicOrdering, addr: VReg, value: (VReg, VReg)) -> Lowered<()> {
+        let written = [self.int(), self.int(), self.int(), self.int(), self.int()];
+        for reg in written {
+            self.mov_imm(reg, 0, Size::W);
+        }
+        let regs = [
+            written[0], written[1], written[2], written[3], written[4], addr, value.0, value.1, addr, addr,
+        ];
+        self.push(MInst::PairLoop {
+            op: PairLoopOp::Store,
+            acquire: false,
+            release: ordering_releases(order),
+            regs: regs.map(Reg::Virtual),
+        });
+        Ok(())
+    }
+
     fn lower_cas(&mut self, inst: IrInst, ty: Type, success: AtomicOrdering, failure: AtomicOrdering, args: [Value; 3]) -> Lowered<()> {
-        if !ty.is_int() || ty == Type::I128 {
+        if !ty.is_int() {
             return unsupported(format!("atomic compare-and-swap of {ty}"));
+        }
+        if ty == Type::I128 {
+            let addr = self.get_one(args[0])?;
+            let expected = self.get_two(args[1])?;
+            let new = self.get_two(args[2])?;
+            let acquire = ordering_acquires(success) || ordering_acquires(failure);
+            let release = ordering_releases(success);
+            self.pair_loop(inst, PairLoopOp::Cas, acquire, release, addr, Some(expected), Some(new))?;
+            if self.body.inst_results(inst).len() > 1 {
+                let (old_lo, old_hi) = self.result(inst, 0).two();
+                let flag = self.result(inst, 1).one();
+                self.cmp_rr(Size::X, old_lo, expected.0);
+                self.op(
+                    Inst::CondCmp {
+                        negate: false,
+                        size: Size::X,
+                        rn: x(0),
+                        operand: crate::inst::CcmpOperand::Reg(x(1)),
+                        nzcv: 0,
+                        cond: Cond::Eq,
+                    },
+                    &[use_(old_hi), use_(expected.1)],
+                );
+                self.cset(flag, Cond::Eq);
+            }
+            return Ok(());
         }
         let addr = self.get_one(args[0])?;
         let expected = self.get_one(args[1])?;

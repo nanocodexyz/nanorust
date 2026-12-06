@@ -86,6 +86,17 @@ pub enum RmwKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairLoopOp {
+    Load,
+    Store,
+    Rmw(RmwKind),
+    Cas,
+}
+
+pub const PAIR_LOOP_REGS: usize = 10;
+pub const PAIR_LOOP_WRITTEN: usize = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MInst {
     Op {
         inst: Inst,
@@ -139,6 +150,12 @@ pub enum MInst {
         addr: Reg,
         expected: Reg,
         new: Reg,
+    },
+    PairLoop {
+        op: PairLoopOp,
+        acquire: bool,
+        release: bool,
+        regs: [Reg; PAIR_LOOP_REGS],
     },
     Call {
         target: CallTarget,
@@ -223,6 +240,11 @@ impl MInst {
                 f(addr, Use);
                 f(expected, Use);
                 f(new, Use);
+            }
+            MInst::PairLoop { regs, .. } => {
+                for (index, reg) in regs.iter_mut().enumerate() {
+                    f(reg, if index < PAIR_LOOP_WRITTEN { Mod } else { Use });
+                }
             }
             MInst::Call { target, uses, defs, .. } => {
                 if let CallTarget::Reg(reg) = target {

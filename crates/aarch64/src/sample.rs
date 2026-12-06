@@ -444,6 +444,28 @@ pub fn random_instruction(rng: &mut Rng) -> Inst {
                 mode,
             }
         }
+        36 if rng.chance(1, 2) => {
+            let rn = gs(rng);
+            let rt = gz(rng);
+            let rt2 = distinct_gpr(rng, &[rt]);
+            if rng.chance(1, 2) {
+                Inst::LoadExclusivePair {
+                    acquire: rng.chance(1, 2),
+                    rt,
+                    rt2,
+                    rn,
+                }
+            } else {
+                let rs = distinct_gpr(rng, &[rt, rt2, rn]);
+                Inst::StoreExclusivePair {
+                    release: rng.chance(1, 2),
+                    rs,
+                    rt,
+                    rt2,
+                    rn,
+                }
+            }
+        }
         36 => Inst::LoadExclusive {
             acquire: rng.chance(1, 2),
             size: mem_size(rng),

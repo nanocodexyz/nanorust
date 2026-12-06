@@ -651,6 +651,33 @@ pub fn encode(inst: &Inst) -> Encoded {
             offset,
             mode,
         } => encode_pair(op, class, rt, rt2, base, offset, mode),
+        Inst::LoadExclusivePair { acquire, rt, rt2, rn } => {
+            if rt == rt2 {
+                return Err(EncodeError::BadOperands {
+                    what: "load exclusive pair into one register",
+                });
+            }
+            let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64PairRegisters);
+            let (rt, rt2) = if planted { (rt2, rt) } else { (rt, rt2) };
+            Ok(0xc87f_0000
+                | (u32::from(acquire) << 15)
+                | (gz(rt2, "second register")? << 10)
+                | (gs(rn, "base")? << 5)
+                | gz(rt, "first register")?)
+        }
+        Inst::StoreExclusivePair { release, rs, rt, rt2, rn } => {
+            if rs == rt || rs == rt2 || (rs == rn && !rn.is_sp()) {
+                return Err(EncodeError::BadOperands {
+                    what: "store exclusive pair status register overlaps",
+                });
+            }
+            Ok(0xc820_0000
+                | (gz(rs, "status register")? << 16)
+                | (u32::from(release) << 15)
+                | (gz(rt2, "second register")? << 10)
+                | (gs(rn, "base")? << 5)
+                | gz(rt, "first register")?)
+        }
         Inst::LoadExclusive { acquire, size, rt, rn } => {
             Ok(0x085f_7c00 | (size.field() << 30) | (u32::from(acquire) << 15) | (gs(rn, "base")? << 5) | gz(rt, "transfer register")?)
         }

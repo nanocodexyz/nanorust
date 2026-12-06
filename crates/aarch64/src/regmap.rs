@@ -253,6 +253,19 @@ pub fn map_regs(inst: &Inst, f: &mut dyn FnMut(Reg) -> Reg) -> Inst {
             offset,
             mode,
         },
+        Inst::LoadExclusivePair { acquire, rt, rt2, rn } => Inst::LoadExclusivePair {
+            acquire,
+            rt: g(f, rt),
+            rt2: g(f, rt2),
+            rn: g(f, rn),
+        },
+        Inst::StoreExclusivePair { release, rs, rt, rt2, rn } => Inst::StoreExclusivePair {
+            release,
+            rs: g(f, rs),
+            rt: g(f, rt),
+            rt2: g(f, rt2),
+            rn: g(f, rn),
+        },
         Inst::LoadExclusive { acquire, size, rt, rn } => Inst::LoadExclusive {
             acquire,
             size,

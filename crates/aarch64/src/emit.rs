@@ -1,9 +1,10 @@
 use crate::encode::Sym;
 use crate::encode::{EncodeError, Encoder, Label};
 use crate::inst::{
-    AddOp, Addr, BitfieldOp, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicOp, MemOp, MemSize, MovOp, PairClass, PairMode, PairOp, Shift,
+    AddOp, Addr, BitfieldOp, CcmpOperand, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicOp, MemOp, MemSize, MovOp, PairClass, PairMode,
+    PairOp, Shift,
 };
-use crate::minst::{CallTarget, MInst, RmwKind};
+use crate::minst::{CallTarget, MInst, PAIR_LOOP_REGS, PairLoopOp, RmwKind};
 use crate::regmap::map_regs;
 use crate::regs::{Cond, Fp, Reg as Hw, Size};
 use nanorust_codegen::{Allocation, Location, MachFunction, PReg, PRegSet, Reg, RegClass};
@@ -646,6 +647,152 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    fn pair_loop(&mut self, op: PairLoopOp, acquire: bool, release: bool, regs: [Hw; PAIR_LOOP_REGS]) -> Result<(), EncodeError> {
+        let [old_lo, old_hi, new_lo, new_hi, status, addr, a_lo, a_hi, b_lo, b_hi] = regs;
+        let retry = self.encoder.label();
+        let fail = self.encoder.label();
+        let done = self.encoder.label();
+        self.encoder.bind(retry);
+        self.put(Inst::LoadExclusivePair {
+            acquire,
+            rt: old_lo,
+            rt2: old_hi,
+            rn: addr,
+        })?;
+        let compare = |rn: Hw, rm: Hw, carry: bool| {
+            if carry {
+                Inst::AddCarry {
+                    op: AddOp::Sub,
+                    flags: true,
+                    size: Size::X,
+                    rd: Hw::ZR,
+                    rn,
+                    rm,
+                }
+            } else {
+                Inst::AddShifted {
+                    op: AddOp::Sub,
+                    flags: true,
+                    size: Size::X,
+                    rd: Hw::ZR,
+                    rn,
+                    rm,
+                    shift: Shift::Lsl,
+                    amount: 0,
+                }
+            }
+        };
+        let logical = |op: LogicOp, rd: Hw, rn: Hw, rm: Hw| Inst::Logical {
+            op,
+            size: Size::X,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        let (store_lo, store_hi) = match op {
+            PairLoopOp::Load => (old_lo, old_hi),
+            PairLoopOp::Store | PairLoopOp::Rmw(RmwKind::Xchg) => (a_lo, a_hi),
+            PairLoopOp::Cas => {
+                self.put(compare(old_lo, a_lo, false))?;
+                self.put(Inst::CondCmp {
+                    negate: false,
+                    size: Size::X,
+                    rn: old_hi,
+                    operand: CcmpOperand::Reg(a_hi),
+                    nzcv: 0,
+                    cond: Cond::Eq,
+                })?;
+                self.encoder.emit_to_label(&Inst::BCond { cond: Cond::Ne, offset: 0 }, fail)?;
+                (b_lo, b_hi)
+            }
+            PairLoopOp::Rmw(kind) => {
+                match kind {
+                    RmwKind::Add | RmwKind::Sub => {
+                        let add = if kind == RmwKind::Add { AddOp::Add } else { AddOp::Sub };
+                        self.put(Inst::AddShifted {
+                            op: add,
+                            flags: true,
+                            size: Size::X,
+                            rd: new_lo,
+                            rn: old_lo,
+                            rm: a_lo,
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        })?;
+                        self.put(Inst::AddCarry {
+                            op: add,
+                            flags: false,
+                            size: Size::X,
+                            rd: new_hi,
+                            rn: old_hi,
+                            rm: a_hi,
+                        })?;
+                    }
+                    RmwKind::And | RmwKind::Or | RmwKind::Xor | RmwKind::Nand => {
+                        let op = match kind {
+                            RmwKind::Or => LogicOp::Orr,
+                            RmwKind::Xor => LogicOp::Eor,
+                            _ => LogicOp::And,
+                        };
+                        self.put(logical(op, new_lo, old_lo, a_lo))?;
+                        self.put(logical(op, new_hi, old_hi, a_hi))?;
+                        if kind == RmwKind::Nand {
+                            self.put(logical(LogicOp::Orn, new_lo, Hw::ZR, new_lo))?;
+                            self.put(logical(LogicOp::Orn, new_hi, Hw::ZR, new_hi))?;
+                        }
+                    }
+                    RmwKind::Smax | RmwKind::Smin | RmwKind::Umax | RmwKind::Umin => {
+                        let keep = match kind {
+                            RmwKind::Smax => Cond::Ge,
+                            RmwKind::Smin => Cond::Lt,
+                            RmwKind::Umax => Cond::Hs,
+                            _ => Cond::Lo,
+                        };
+                        self.put(compare(old_lo, a_lo, false))?;
+                        self.put(compare(old_hi, a_hi, true))?;
+                        for (rd, rn, rm) in [(new_lo, old_lo, a_lo), (new_hi, old_hi, a_hi)] {
+                            self.put(Inst::CondSel {
+                                op: CselOp::Csel,
+                                size: Size::X,
+                                rd,
+                                rn,
+                                rm,
+                                cond: keep,
+                            })?;
+                        }
+                    }
+                    RmwKind::Xchg => unreachable!("exchange stores its operand"),
+                }
+                (new_lo, new_hi)
+            }
+        };
+        let store = |rt: Hw, rt2: Hw| Inst::StoreExclusivePair {
+            release,
+            rs: status,
+            rt,
+            rt2,
+            rn: addr,
+        };
+        let again = Inst::Cbz {
+            nonzero: true,
+            size: Size::W,
+            rt: status,
+            offset: 0,
+        };
+        self.put(store(store_lo, store_hi))?;
+        self.encoder.emit_to_label(&again, retry)?;
+        if op == PairLoopOp::Cas {
+            self.encoder.emit_to_label(&Inst::B { offset: 0 }, done)?;
+            self.encoder.bind(fail);
+            self.put(store(old_lo, old_hi))?;
+            self.encoder.emit_to_label(&again, retry)?;
+        }
+        self.encoder.bind(done);
+        Ok(())
+    }
+
     fn tls_address(&mut self, symbol: Sym, darwin: bool) -> Result<(), EncodeError> {
         let x0 = Hw::x(0);
         let x1 = Hw::x(1);
@@ -780,6 +927,12 @@ impl Emitter<'_> {
                 release,
                 [phys(old), phys(status), phys(addr), phys(expected), phys(new)],
             ),
+            MInst::PairLoop {
+                op,
+                acquire,
+                release,
+                regs,
+            } => self.pair_loop(op, acquire, release, regs.map(phys)),
             MInst::Call { target, landing_pad, .. } => {
                 let start = self.encoder.offset();
                 match target {

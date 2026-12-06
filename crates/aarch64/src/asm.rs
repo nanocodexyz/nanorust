@@ -390,6 +390,17 @@ pub fn text(inst: &Inst) -> String {
                 PairMode::PostIndex => format!("{name} {a}, {b}, [{}], #{offset}", x(base)),
             }
         }
+        Inst::LoadExclusivePair { acquire, rt, rt2, rn } => {
+            format!("ld{}xp {}, {}, [{}]", if acquire { "a" } else { "" }, x(rt), x(rt2), x(rn))
+        }
+        Inst::StoreExclusivePair { release, rs, rt, rt2, rn } => format!(
+            "st{}xp {}, {}, {}, [{}]",
+            if release { "l" } else { "" },
+            r(rs, Size::W),
+            x(rt),
+            x(rt2),
+            x(rn)
+        ),
         Inst::LoadExclusive { acquire, size, rt, rn } => {
             format!(
                 "ld{}xr{} {}, [{}]",
