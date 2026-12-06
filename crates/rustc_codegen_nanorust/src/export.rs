@@ -2,13 +2,13 @@ use crate::abi;
 use nanorust_export::schema::{self, NONE, TAG_CONST, TAG_PRED, TAG_REGION, TAG_TY, tagged};
 use nanorust_export::{Builder, S};
 use rustc_abi::{BackendRepr, FieldIdx, FieldsShape, Float, Integer, Primitive, Scalar, TagEncoding, Variants};
+use rustc_data_structures::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 use rustc_hir::def::{CtorKind, DefKind};
 use rustc_hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
 use rustc_middle::ty::{self, GenericArgKind, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_target::callconv::PassMode;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -250,15 +250,15 @@ fn export_crate<'tcx>(
         tcx,
         b: Builder::new(),
         cnum,
-        tys: HashMap::new(),
-        regions: HashMap::new(),
-        consts: HashMap::new(),
-        generics: HashMap::new(),
-        layouts: HashMap::new(),
-        mir_consts: HashMap::new(),
-        allocs: HashMap::new(),
+        tys: HashMap::default(),
+        regions: HashMap::default(),
+        consts: HashMap::default(),
+        generics: HashMap::default(),
+        layouts: HashMap::default(),
+        mir_consts: HashMap::default(),
+        allocs: HashMap::default(),
         layout_flags: 0,
-        layout_infos: HashMap::new(),
+        layout_infos: HashMap::default(),
         side: crate::export_check::Side {
             tys: Vec::new(),
             instances: Vec::new(),
@@ -1215,7 +1215,7 @@ impl<'tcx> Cx<'tcx> {
 
     fn prefetch_layouts(&mut self, roots: Vec<Ty<'tcx>>) {
         let tcx = self.tcx;
-        let mut queued: HashSet<Ty<'tcx>> = HashSet::new();
+        let mut queued: HashSet<Ty<'tcx>> = HashSet::default();
         let mut frontier: Vec<Ty<'tcx>> = roots
             .into_iter()
             .filter(|ty| !self.layout_infos.contains_key(ty) && queued.insert(*ty))
@@ -1405,7 +1405,7 @@ impl<'tcx> Cx<'tcx> {
     fn monos(&mut self) {
         let tcx = self.tcx;
         let mut items: Vec<MonoItem<'tcx>> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
             for (&item, _) in cgu.items() {
                 if seen.insert(item) {

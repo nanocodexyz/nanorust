@@ -3,6 +3,60 @@ use crate::section::{S, SECTION_COUNT, WIDTH_BYTES};
 use crate::{HEADER_BYTES, MAGIC, SECTION_ALIGN_BYTES, SECTION_ENTRY_BYTES, VERSION};
 use nanorust_syntax::hash::Hasher;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher as StdHasher};
+
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher {
+    state: u64,
+}
+
+const FAST_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl StdHasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_le_bytes(*chunk));
+        }
+        for &byte in rest {
+            self.write_u64(byte as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.state = (self.state.rotate_left(5) ^ value).wrapping_mul(FAST_SEED);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, value: u128) {
+        self.write_u64(value as u64);
+        self.write_u64((value >> 64) as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 const CSR: [(S, S); 11] = [
     (S::MirLocalStart, S::LocalTy),
@@ -22,19 +76,19 @@ const CAST_CSR: (S, S) = (S::ArgCastStart, S::CastOffset);
 
 pub struct Builder {
     cols: Vec<Vec<u8>>,
-    strings: HashMap<Box<str>, u32>,
-    lists: HashMap<Box<[u32]>, u32>,
-    defs: HashMap<u128, u32>,
+    strings: FastMap<Box<str>, u32>,
+    lists: FastMap<Box<[u32]>, u32>,
+    defs: FastMap<u128, u32>,
     def_hashes: Vec<u128>,
-    tys: HashMap<(u8, u32, u32, u32, u32), u32>,
+    tys: FastMap<(u8, u32, u32, u32, u32), u32>,
     ty_hashes: Vec<u128>,
-    regions: HashMap<(u8, u32, u32), u32>,
+    regions: FastMap<(u8, u32, u32), u32>,
     region_hashes: Vec<u128>,
-    consts: HashMap<(u8, u32, u32, u32, u128), u32>,
+    consts: FastMap<(u8, u32, u32, u32, u128), u32>,
     const_hashes: Vec<u128>,
-    preds: HashMap<(u8, u32, u32, u32, u32), u32>,
+    preds: FastMap<(u8, u32, u32, u32, u32), u32>,
     pred_hashes: Vec<u128>,
-    scalars: HashMap<(u8, u8, u128, u128), u32>,
+    scalars: FastMap<(u8, u8, u128, u128), u32>,
     string_bytes: Vec<String>,
 }
 
@@ -48,19 +102,19 @@ impl Builder {
     pub fn new() -> Builder {
         let mut builder = Builder {
             cols: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
-            strings: HashMap::new(),
-            lists: HashMap::new(),
-            defs: HashMap::new(),
+            strings: FastMap::default(),
+            lists: FastMap::default(),
+            defs: FastMap::default(),
             def_hashes: Vec::new(),
-            tys: HashMap::new(),
+            tys: FastMap::default(),
             ty_hashes: Vec::new(),
-            regions: HashMap::new(),
+            regions: FastMap::default(),
             region_hashes: Vec::new(),
-            consts: HashMap::new(),
+            consts: FastMap::default(),
             const_hashes: Vec::new(),
-            preds: HashMap::new(),
+            preds: FastMap::default(),
             pred_hashes: Vec::new(),
-            scalars: HashMap::new(),
+            scalars: FastMap::default(),
             string_bytes: Vec::new(),
         };
         builder.str("");
