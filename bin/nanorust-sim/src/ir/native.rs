@@ -135,7 +135,7 @@ pub fn run_on(
         NATIVE_RUN_TIMEOUT_SECONDS
     };
     let mut outcome = run_command(&mut run, Duration::from_secs(seconds)).map_err(NativeError::Failed)?;
-    if outcome.status == "timeout" {
+    if outcome.status == "timeout" && nanorust_sim_core::armed_canary() == nanorust_sim_core::Canary::None {
         outcome = run_command(&mut run, Duration::from_secs(seconds * NATIVE_RETRY_TIMEOUT_FACTOR)).map_err(NativeError::Failed)?;
     }
     let values = outcome
