@@ -103,9 +103,25 @@ pub struct Toolchain {
 const MAIN_OPENING: &str = "fn main() {";
 const EARLIER_STATEMENT: &str = r#"println!("nanorust-ld earlier version");"#;
 
-fn earlier_version(source: &str) -> Option<String> {
+const SLOT_READ: &str = r#"if let Some(text) = std::hint::black_box(&NANORUST_LD_SLOT).0 { println!("{text}"); }"#;
+const SLOT_EARLIER: &str = r#"static NANORUST_LD_SLOT: (Option<&str>, Option<&str>) = (Some("nanorust-ld earlier slot"), None);"#;
+const SLOT_LATER: &str = r#"static NANORUST_LD_SLOT: (Option<&str>, Option<&str>) = (None, Some("nanorust-ld later slot"));"#;
+
+fn linked_versions(source: &str) -> Option<(String, String)> {
     let at = source.find(MAIN_OPENING)? + MAIN_OPENING.len();
-    Some(format!("{}{EARLIER_STATEMENT}{}", &source[..at], &source[at..]))
+    let (head, tail) = source.split_at(at);
+    Some((
+        format!(
+            "{head}{EARLIER_STATEMENT}{SLOT_READ}{tail}
+{SLOT_EARLIER}
+"
+        ),
+        format!(
+            "{head}{SLOT_READ}{tail}
+{SLOT_LATER}
+"
+        ),
+    ))
 }
 
 fn linker_directory() -> Option<PathBuf> {
@@ -316,12 +332,13 @@ impl Toolchain {
     }
 
     pub fn compile(&self, config: Config, dir: &Path, source: &str, build: &Build) -> Result<PathBuf, CompileError> {
-        let source = self.mutated(config.backend, config.optimize, source);
+        let mut source = self.mutated(config.backend, config.optimize, source);
         let dir = dir.join(config.name());
         std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
         if config.backend == Backend::NanorustLinked
-            && let Some(earlier) = earlier_version(&source)
+            && let Some((earlier, later)) = linked_versions(&source)
         {
+            source = later;
             std::fs::write(dir.join("main.rs"), earlier).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
             self.invoke(
                 config.backend,
