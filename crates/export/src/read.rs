@@ -36,7 +36,11 @@ pub struct Record<'a> {
     rows: [usize; SECTION_COUNT],
 }
 
-const CSR_CHECKED: [(S, S); 8] = [
+const CSR_CHECKED: [(S, S); 12] = [
+    (S::MirLocalStart, S::LocalTy),
+    (S::MirBlockStart, S::BlockCode),
+    (S::AllocByteStart, S::AllocBytes),
+    (S::AllocProvStart, S::ProvOffset),
     (S::ListStart, S::ListItem),
     (S::GenParamStart, S::ParamName),
     (S::AdtVariantStart, S::VarDef),

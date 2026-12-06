@@ -334,3 +334,167 @@ pub const PASS_INDIRECT_UNSIZED: u8 = 6;
 
 pub const ABI_VARIADIC: u8 = 1;
 pub const ABI_CAN_UNWIND: u8 = 2;
+
+pub const MIR_PROMOTED_SHIFT: u32 = 0;
+pub const MIR_NOT_PROMOTED: u32 = 0;
+pub const MIR_UNSUPPORTED: u32 = 1 << 31;
+
+pub const LOCAL_MUT: u8 = 1;
+pub const BLOCK_CLEANUP: u8 = 1;
+
+pub const ST_ASSIGN: u32 = 1;
+pub const ST_SET_DISCRIMINANT: u32 = 2;
+pub const ST_STORAGE_LIVE: u32 = 3;
+pub const ST_STORAGE_DEAD: u32 = 4;
+pub const ST_ASSUME: u32 = 5;
+pub const ST_COPY_NONOVERLAPPING: u32 = 6;
+
+pub const TM_GOTO: u32 = 16;
+pub const TM_SWITCH: u32 = 17;
+pub const TM_RESUME: u32 = 18;
+pub const TM_TERMINATE: u32 = 19;
+pub const TM_RETURN: u32 = 20;
+pub const TM_UNREACHABLE: u32 = 21;
+pub const TM_DROP: u32 = 22;
+pub const TM_CALL: u32 = 23;
+pub const TM_TAIL_CALL: u32 = 24;
+pub const TM_ASSERT: u32 = 25;
+pub const TM_UNSUPPORTED: u32 = 31;
+
+pub const LOCATION_INCOMING: u32 = u32::MAX - 1;
+
+pub const UNWIND_CONTINUE: u32 = 0;
+pub const UNWIND_UNREACHABLE: u32 = 1;
+pub const UNWIND_TERMINATE_ABI: u32 = 2;
+pub const UNWIND_TERMINATE_CLEANUP: u32 = 3;
+pub const UNWIND_CLEANUP: u32 = 4;
+
+pub const PROJ_DEREF: u32 = 0;
+pub const PROJ_FIELD: u32 = 1;
+pub const PROJ_INDEX: u32 = 2;
+pub const PROJ_CONSTANT_INDEX: u32 = 3;
+pub const PROJ_SUBSLICE: u32 = 4;
+pub const PROJ_DOWNCAST: u32 = 5;
+pub const PROJ_OPAQUE_CAST: u32 = 6;
+pub const PROJ_UNWRAP_BINDER: u32 = 7;
+pub const PROJ_PHANTOM_DEREF: u32 = 8;
+
+pub const OPERAND_COPY: u32 = 0;
+pub const OPERAND_MOVE: u32 = 1;
+pub const OPERAND_CONST: u32 = 2;
+pub const OPERAND_RUNTIME_CHECKS: u32 = 3;
+
+pub const RV_USE: u32 = 0;
+pub const RV_REPEAT: u32 = 1;
+pub const RV_REF: u32 = 2;
+pub const RV_THREAD_LOCAL_REF: u32 = 3;
+pub const RV_RAW_PTR: u32 = 4;
+pub const RV_CAST: u32 = 5;
+pub const RV_BINARY: u32 = 6;
+pub const RV_UNARY: u32 = 7;
+pub const RV_DISCRIMINANT: u32 = 8;
+pub const RV_AGGREGATE: u32 = 9;
+pub const RV_COPY_FOR_DEREF: u32 = 10;
+pub const RV_WRAP_BINDER: u32 = 11;
+pub const RV_REBORROW: u32 = 12;
+
+pub const AGG_ARRAY: u32 = 0;
+pub const AGG_TUPLE: u32 = 1;
+pub const AGG_ADT: u32 = 2;
+pub const AGG_CLOSURE: u32 = 3;
+pub const AGG_COROUTINE: u32 = 4;
+pub const AGG_COROUTINE_CLOSURE: u32 = 5;
+pub const AGG_RAW_PTR: u32 = 6;
+
+pub const CAST_NAMES: [&str; 18] = [
+    "PointerExposeProvenance",
+    "PointerWithExposedProvenance",
+    "ReifyFnPointer",
+    "ReifyUnsafeFnPointer",
+    "UnsafeFnPointer",
+    "ClosureFnPointer",
+    "ClosureUnsafeFnPointer",
+    "MutToConstPointer",
+    "ArrayToPointer",
+    "Unsize",
+    "IntToInt",
+    "FloatToInt",
+    "FloatToFloat",
+    "IntToFloat",
+    "PtrToPtr",
+    "FnPtrToPtr",
+    "Transmute",
+    "BoxDerefTransmute",
+];
+pub const CAST_SUBTYPE: u32 = 18;
+pub const CAST_IMPLICIT: u32 = 1 << 8;
+
+pub const BIN_NAMES: [&str; 26] = [
+    "Add",
+    "AddUnchecked",
+    "AddWithOverflow",
+    "Sub",
+    "SubUnchecked",
+    "SubWithOverflow",
+    "Mul",
+    "MulUnchecked",
+    "MulWithOverflow",
+    "Div",
+    "Rem",
+    "BitXor",
+    "BitAnd",
+    "BitOr",
+    "Shl",
+    "ShlUnchecked",
+    "Shr",
+    "ShrUnchecked",
+    "Eq",
+    "Lt",
+    "Le",
+    "Ne",
+    "Ge",
+    "Gt",
+    "Cmp",
+    "Offset",
+];
+pub const UN_NAMES: [&str; 3] = ["Not", "Neg", "PtrMetadata"];
+
+pub const BORROW_SHARED: u32 = 0;
+pub const BORROW_FAKE_SHALLOW: u32 = 1;
+pub const BORROW_FAKE_DEEP: u32 = 2;
+pub const BORROW_MUT: u32 = 3;
+pub const BORROW_TWO_PHASE: u32 = 4;
+pub const BORROW_CLOSURE_CAPTURE: u32 = 5;
+
+pub const RAW_MUT: u32 = 0;
+pub const RAW_CONST: u32 = 1;
+pub const RAW_FAKE_FOR_PTR_METADATA: u32 = 2;
+
+pub const ASSERT_BOUNDS_CHECK: u32 = 0;
+pub const ASSERT_OVERFLOW: u32 = 1;
+pub const ASSERT_OVERFLOW_NEG: u32 = 2;
+pub const ASSERT_DIVISION_BY_ZERO: u32 = 3;
+pub const ASSERT_REMAINDER_BY_ZERO: u32 = 4;
+pub const ASSERT_RESUMED_AFTER_RETURN: u32 = 5;
+pub const ASSERT_RESUMED_AFTER_PANIC: u32 = 6;
+pub const ASSERT_RESUMED_AFTER_DROP: u32 = 7;
+pub const ASSERT_MISALIGNED: u32 = 8;
+pub const ASSERT_NULL_DEREF: u32 = 9;
+pub const ASSERT_NULL_REFERENCE: u32 = 10;
+pub const ASSERT_INVALID_ENUM: u32 = 11;
+
+pub const MC_TY: u8 = 0;
+pub const MC_UNEVALUATED: u8 = 1;
+pub const MC_INT: u8 = 2;
+pub const MC_PTR: u8 = 3;
+pub const MC_ZERO_SIZED: u8 = 4;
+pub const MC_SLICE: u8 = 5;
+pub const MC_INDIRECT: u8 = 6;
+
+pub const GA_FUNCTION: u8 = 0;
+pub const GA_VTABLE: u8 = 1;
+pub const GA_STATIC: u8 = 2;
+pub const GA_MEMORY: u8 = 3;
+pub const GA_TYPE_ID: u8 = 4;
+
+pub const ALLOC_MUTABLE: u8 = 1;

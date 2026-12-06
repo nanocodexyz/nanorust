@@ -18,20 +18,20 @@ pub struct Side<'tcx> {
     pub instances: Vec<Option<Instance<'tcx>>>,
 }
 
-struct Printer<'tcx> {
-    tcx: TyCtxt<'tcx>,
+pub struct Printer<'tcx> {
+    pub tcx: TyCtxt<'tcx>,
 }
 
 const INTS: [&str; 6] = ["isize", "i8", "i16", "i32", "i64", "i128"];
 const UINTS: [&str; 6] = ["usize", "u8", "u16", "u32", "u64", "u128"];
 
 impl<'tcx> Printer<'tcx> {
-    fn path(&self, out: &mut String, def: DefId) {
+    pub fn path(&self, out: &mut String, def: DefId) {
         out.push_str(self.tcx.crate_name(def.krate).as_str());
         out.push_str(&self.tcx.def_path(def).to_string_no_crate_verbose());
     }
 
-    fn arg(&self, out: &mut String, arg: ty::GenericArg<'tcx>) {
+    pub fn arg(&self, out: &mut String, arg: ty::GenericArg<'tcx>) {
         match arg.kind() {
             GenericArgKind::Type(ty) => self.ty(out, ty),
             GenericArgKind::Lifetime(region) => self.region(out, region),
@@ -39,7 +39,7 @@ impl<'tcx> Printer<'tcx> {
         }
     }
 
-    fn args(&self, out: &mut String, args: &[ty::GenericArg<'tcx>], open: &str, close: &str) {
+    pub fn args(&self, out: &mut String, args: &[ty::GenericArg<'tcx>], open: &str, close: &str) {
         if args.is_empty() {
             return;
         }
@@ -53,7 +53,7 @@ impl<'tcx> Printer<'tcx> {
         out.push_str(close);
     }
 
-    fn region(&self, out: &mut String, region: ty::Region<'tcx>) {
+    pub fn region(&self, out: &mut String, region: ty::Region<'tcx>) {
         match region.kind() {
             ty::ReStatic => out.push_str("'static"),
             ty::ReErased => out.push_str("'{erased}"),
@@ -70,7 +70,7 @@ impl<'tcx> Printer<'tcx> {
         }
     }
 
-    fn konst(&self, out: &mut String, konst: ty::Const<'tcx>) {
+    pub fn konst(&self, out: &mut String, konst: ty::Const<'tcx>) {
         match konst.kind() {
             ty::ConstKind::Param(param) => out.push_str(param.name.as_str()),
             ty::ConstKind::Value(value) => match value.valtree.try_to_leaf() {
@@ -92,10 +92,10 @@ impl<'tcx> Printer<'tcx> {
             },
             ty::ConstKind::Alias(_, alias) => {
                 let def: DefId = match alias.kind {
-                    ty::AliasConstKind::Projection { def_id } => def_id.into(),
-                    ty::AliasConstKind::InherentSelf { def_id } | ty::AliasConstKind::InherentImpl { def_id } => def_id.into(),
-                    ty::AliasConstKind::Free { def_id } => def_id.into(),
-                    ty::AliasConstKind::Anon { def_id } => def_id.into(),
+                    ty::AliasConstKind::Projection { def_id } => def_id,
+                    ty::AliasConstKind::InherentSelf { def_id } | ty::AliasConstKind::InherentImpl { def_id } => def_id,
+                    ty::AliasConstKind::Free { def_id } => def_id,
+                    ty::AliasConstKind::Anon { def_id } => def_id,
                 };
                 out.push_str("const ");
                 self.path(out, def);
@@ -133,29 +133,29 @@ impl<'tcx> Printer<'tcx> {
         }
     }
 
-    fn existential(&self, out: &mut String, pred: ty::PolyExistentialPredicate<'tcx>) {
+    pub fn existential(&self, out: &mut String, pred: ty::PolyExistentialPredicate<'tcx>) {
         let bound = pred.bound_vars().len();
         if bound > 0 {
             let _ = write!(out, "for<{bound}> ");
         }
         match pred.skip_binder() {
             ty::ExistentialPredicate::Trait(trait_ref) => {
-                self.path(out, trait_ref.def_id.into());
+                self.path(out, trait_ref.def_id);
                 let args: Vec<_> = trait_ref.args.iter().collect();
                 self.args(out, &args, "<", ">");
             }
             ty::ExistentialPredicate::Projection(projection) => {
-                self.path(out, projection.def_id.into());
+                self.path(out, projection.def_id);
                 let args: Vec<_> = projection.args.iter().collect();
                 self.args(out, &args, "<", ">");
                 out.push_str(" = ");
                 self.term(out, projection.term);
             }
-            ty::ExistentialPredicate::AutoTrait(def) => self.path(out, def.into()),
+            ty::ExistentialPredicate::AutoTrait(def) => self.path(out, def),
         }
     }
 
-    fn ty(&self, out: &mut String, ty: Ty<'tcx>) {
+    pub fn ty(&self, out: &mut String, ty: Ty<'tcx>) {
         match *ty.kind() {
             ty::Bool => out.push_str("bool"),
             ty::Char => out.push_str("char"),
@@ -169,7 +169,7 @@ impl<'tcx> Printer<'tcx> {
                 let args: Vec<_> = args.iter().collect();
                 self.args(out, &args, "<", ">");
             }
-            ty::Foreign(def) => self.path(out, def.into()),
+            ty::Foreign(def) => self.path(out, def),
             ty::Array(element, len) => {
                 out.push('[');
                 self.ty(out, element);
@@ -197,7 +197,7 @@ impl<'tcx> Printer<'tcx> {
             }
             ty::FnDef(def, args) => {
                 out.push_str("fn-item ");
-                self.path(out, def.into());
+                self.path(out, def);
                 let args: Vec<_> = args.skip_binder().iter().collect();
                 self.args(out, &args, "::<", ">");
             }
@@ -240,10 +240,10 @@ impl<'tcx> Printer<'tcx> {
                 out.push_str(" + ");
                 self.region(out, region);
             }
-            ty::Closure(def, args) => self.opaque(out, "Closure", def.into(), args),
-            ty::CoroutineClosure(def, args) => self.opaque(out, "CoroutineClosure", def.into(), args),
-            ty::Coroutine(def, args) => self.opaque(out, "Coroutine", def.into(), args),
-            ty::CoroutineWitness(def, args) => self.opaque(out, "CoroutineWitness", def.into(), args),
+            ty::Closure(def, args) => self.opaque(out, "Closure", def, args),
+            ty::CoroutineClosure(def, args) => self.opaque(out, "CoroutineClosure", def, args),
+            ty::Coroutine(def, args) => self.opaque(out, "Coroutine", def, args),
+            ty::CoroutineWitness(def, args) => self.opaque(out, "CoroutineWitness", def, args),
             ty::Tuple(tys) => {
                 out.push('(');
                 for (at, item) in tys.iter().enumerate() {
@@ -260,10 +260,10 @@ impl<'tcx> Printer<'tcx> {
             ty::Alias(_, alias) => {
                 let args: Vec<_> = alias.args.iter().collect();
                 let (code, def): (u32, DefId) = match alias.kind {
-                    ty::AliasTyKind::Projection { def_id } => (schema::ALIAS_PROJECTION, def_id.into()),
-                    ty::AliasTyKind::Inherent { def_id } => (schema::ALIAS_INHERENT, def_id.into()),
-                    ty::AliasTyKind::Opaque { def_id } => (schema::ALIAS_OPAQUE, def_id.into()),
-                    ty::AliasTyKind::Free { def_id } => (schema::ALIAS_FREE, def_id.into()),
+                    ty::AliasTyKind::Projection { def_id } => (schema::ALIAS_PROJECTION, def_id),
+                    ty::AliasTyKind::Inherent { def_id } => (schema::ALIAS_INHERENT, def_id),
+                    ty::AliasTyKind::Opaque { def_id } => (schema::ALIAS_OPAQUE, def_id),
+                    ty::AliasTyKind::Free { def_id } => (schema::ALIAS_FREE, def_id),
                 };
                 if code == schema::ALIAS_PROJECTION && !args.is_empty() {
                     out.push('<');
@@ -407,6 +407,37 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
         let mut name = String::new();
         printer.ty(&mut name, ty);
         push(format!("layout {name}"), actual, expected);
+        compared += 1;
+    }
+    for row in 0..record.rows(S::MirDef) {
+        let def = record.u32(S::MirDef, row);
+        let hash = record.def_hash(def);
+        let path_hash = DefPathHash(rustc_data_structures::fingerprint::Fingerprint::new(
+            (hash >> 64) as u64,
+            hash as u64,
+        ));
+        let Some(def_id) = tcx.def_path_hash_to_def_id(path_hash) else {
+            continue;
+        };
+        let flags = record.u32(S::MirFlags, row);
+        let promoted = flags & !schema::MIR_UNSUPPORTED;
+        let body = if promoted == schema::MIR_NOT_PROMOTED {
+            tcx.optimized_mir(def_id)
+        } else {
+            &tcx.promoted_mir(def_id)[rustc_middle::mir::Promoted::from_u32(promoted - 1)]
+        };
+        let mut from_record = String::new();
+        text.body(&mut from_record, row);
+        let mut from_rustc = String::new();
+        printer.body(&mut from_rustc, def_id, body, flags);
+        if from_record != from_rustc {
+            let line = from_record.lines().zip(from_rustc.lines()).position(|(a, b)| a != b).unwrap_or(0);
+            push(
+                format!("mir {} line {line}", record.def_path_string(def)),
+                from_record.lines().nth(line).unwrap_or("").to_string(),
+                from_rustc.lines().nth(line).unwrap_or("").to_string(),
+            );
+        }
         compared += 1;
     }
     for (row, instance) in side.instances.iter().enumerate() {

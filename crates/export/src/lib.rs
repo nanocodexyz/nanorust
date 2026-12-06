@@ -1,3 +1,4 @@
+mod mir_text;
 mod read;
 pub mod schema;
 pub mod section;

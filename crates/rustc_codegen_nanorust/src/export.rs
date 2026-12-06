@@ -31,7 +31,10 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     }
     if let Ok(name) = std::env::var("NANORUST_CANARY")
         && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
-        && canary == nanorust_sim_core::Canary::ExportFieldOffset
+        && matches!(
+            canary,
+            nanorust_sim_core::Canary::ExportFieldOffset | nanorust_sim_core::Canary::ExportMirMove
+        )
     {
         nanorust_sim_core::arm(canary);
     }
@@ -122,15 +125,17 @@ fn int_code(int: Integer) -> u32 {
     }
 }
 
-struct Cx<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    b: Builder,
+pub struct Cx<'tcx> {
+    pub tcx: TyCtxt<'tcx>,
+    pub b: Builder,
     cnum: CrateNum,
     tys: HashMap<Ty<'tcx>, u32>,
     regions: HashMap<ty::Region<'tcx>, u32>,
     consts: HashMap<ty::Const<'tcx>, u32>,
     generics: HashMap<DefId, u32>,
     layouts: HashMap<Ty<'tcx>, u32>,
+    pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
+    pub allocs: HashMap<rustc_middle::mir::interpret::AllocId, u32>,
     side: crate::export_check::Side<'tcx>,
 }
 
@@ -144,6 +149,8 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
         consts: HashMap::new(),
         generics: HashMap::new(),
         layouts: HashMap::new(),
+        mir_consts: HashMap::new(),
+        allocs: HashMap::new(),
         side: crate::export_check::Side {
             tys: Vec::new(),
             instances: Vec::new(),
@@ -165,6 +172,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             exported += 1;
         }
     }
+    cx.bodies(&defs);
     let lang: Vec<(DefId, rustc_attr_ir::LangItem)> = if cnum == LOCAL_CRATE {
         tcx.lang_items()
             .iter()
@@ -190,7 +198,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
 }
 
 impl<'tcx> Cx<'tcx> {
-    fn def(&mut self, def: DefId) -> u32 {
+    pub fn def(&mut self, def: DefId) -> u32 {
         let tcx = self.tcx;
         let (hi, lo) = tcx.def_path_hash(def).0.split();
         let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
@@ -219,7 +227,7 @@ impl<'tcx> Cx<'tcx> {
         id
     }
 
-    fn flag(&mut self, id: u32, flag: u8) {
+    pub fn flag(&mut self, id: u32, flag: u8) {
         let flags = self.b.get(S::DefFlags, id) as u8 | flag;
         self.b.set(S::DefFlags, id, flags as u128);
     }
@@ -316,12 +324,12 @@ impl<'tcx> Cx<'tcx> {
         true
     }
 
-    fn args(&mut self, args: ty::GenericArgs<'tcx>) -> u32 {
+    pub fn args(&mut self, args: ty::GenericArgs<'tcx>) -> u32 {
         let items: Vec<u32> = args.iter().map(|arg| self.arg(arg)).collect();
         self.b.list(&items)
     }
 
-    fn arg(&mut self, arg: ty::GenericArg<'tcx>) -> u32 {
+    pub fn arg(&mut self, arg: ty::GenericArg<'tcx>) -> u32 {
         match arg.kind() {
             GenericArgKind::Type(ty) => tagged(TAG_TY, self.ty(ty)),
             GenericArgKind::Lifetime(region) => tagged(TAG_REGION, self.region(region)),
@@ -356,7 +364,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.ty(schema::Ty::FnPtr, flags, bound, abi, list)
     }
 
-    fn region(&mut self, region: ty::Region<'tcx>) -> u32 {
+    pub fn region(&mut self, region: ty::Region<'tcx>) -> u32 {
         if let Some(&id) = self.regions.get(&region) {
             return id;
         }
@@ -378,7 +386,7 @@ impl<'tcx> Cx<'tcx> {
         id
     }
 
-    fn konst(&mut self, konst: ty::Const<'tcx>) -> u32 {
+    pub fn konst(&mut self, konst: ty::Const<'tcx>) -> u32 {
         if let Some(&id) = self.consts.get(&konst) {
             return id;
         }
@@ -421,7 +429,7 @@ impl<'tcx> Cx<'tcx> {
         id
     }
 
-    fn ty(&mut self, ty: Ty<'tcx>) -> u32 {
+    pub fn ty(&mut self, ty: Ty<'tcx>) -> u32 {
         if let Some(&id) = self.tys.get(&ty) {
             return id;
         }
@@ -533,7 +541,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.ty(kind, def, 0, 0, list)
     }
 
-    fn existential(&mut self, pred: ty::PolyExistentialPredicate<'tcx>) -> u32 {
+    pub fn existential(&mut self, pred: ty::PolyExistentialPredicate<'tcx>) -> u32 {
         use schema::Pred as K;
         let bound = pred.bound_vars().len() as u32;
         match pred.skip_binder() {

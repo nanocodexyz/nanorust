@@ -4,7 +4,11 @@ use crate::{HEADER_BYTES, MAGIC, SECTION_ALIGN_BYTES, SECTION_ENTRY_BYTES, VERSI
 use nanorust_syntax::hash::Hasher;
 use std::collections::HashMap;
 
-const CSR: [(S, S); 7] = [
+const CSR: [(S, S); 11] = [
+    (S::MirLocalStart, S::LocalTy),
+    (S::MirBlockStart, S::BlockCode),
+    (S::AllocByteStart, S::AllocBytes),
+    (S::AllocProvStart, S::ProvOffset),
     (S::ListStart, S::ListItem),
     (S::GenParamStart, S::ParamName),
     (S::AdtVariantStart, S::VarDef),
@@ -76,6 +80,11 @@ impl Builder {
             "{section:?} value {value} past width {width}"
         );
         self.cols[section as usize].extend_from_slice(&value.to_le_bytes()[..width]);
+    }
+
+    pub fn push_bytes(&mut self, section: S, bytes: &[u8]) {
+        assert!(WIDTH_BYTES[section as usize] == 1);
+        self.cols[section as usize].extend_from_slice(bytes);
     }
 
     pub fn set(&mut self, section: S, row: u32, value: u128) {

@@ -34,7 +34,7 @@ fn main() -> ExitCode {
             }
             "stats" => {
                 println!(
-                    "{} bytes={} defs={} types={} lists={} impls={} adts={} layouts={} monos={}",
+                    "{} bytes={} defs={} types={} lists={} impls={} adts={} layouts={} monos={} bodies={} mir_words={}",
                     record.krate(),
                     record.bytes(),
                     record.defs(),
@@ -43,7 +43,9 @@ fn main() -> ExitCode {
                     record.rows(S::ImplDef),
                     record.rows(S::AdtDef),
                     record.rows(S::LayTy),
-                    record.rows(S::MonoDef)
+                    record.rows(S::MonoDef),
+                    record.rows(S::MirDef),
+                    record.rows(S::MirCode)
                 );
                 let mut sections: Vec<(usize, &str)> = section::ALL
                     .iter()

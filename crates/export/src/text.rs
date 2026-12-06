@@ -391,6 +391,9 @@ pub fn render(record: &Record, out: &mut String) {
             r.def_path_string(r.u32(S::LangDef, lang))
         );
     }
+    for body in 0..r.rows(S::MirDef) {
+        text.body(out, body);
+    }
 }
 
 impl Text<'_, '_> {
