@@ -125,6 +125,7 @@ impl Builder {
         (self.cols[section as usize].len() / width) as u32
     }
 
+    #[inline]
     pub fn push(&mut self, section: S, value: u128) {
         let width = WIDTH_BYTES[section as usize] as usize;
         assert!(
@@ -134,9 +135,46 @@ impl Builder {
         self.cols[section as usize].extend_from_slice(&value.to_le_bytes()[..width]);
     }
 
+    #[inline]
+    pub fn push_u8(&mut self, section: S, value: u8) {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 1);
+        self.cols[section as usize].push(value);
+    }
+
+    #[inline]
+    pub fn push_u32(&mut self, section: S, value: u32) {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 4);
+        self.cols[section as usize].extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn push_u32_slice(&mut self, section: S, values: &[u32]) {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 4);
+        let col = &mut self.cols[section as usize];
+        col.reserve(values.len() * 4);
+        for &value in values {
+            col.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[inline]
+    pub fn push_u128(&mut self, section: S, value: u128) {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 16);
+        self.cols[section as usize].extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[inline]
     pub fn push_bytes(&mut self, section: S, bytes: &[u8]) {
         assert!(WIDTH_BYTES[section as usize] == 1);
         self.cols[section as usize].extend_from_slice(bytes);
+    }
+
+    #[inline]
+    pub fn get_u32(&self, section: S, row: u32) -> u32 {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 4);
+        let at = row as usize * 4;
+        let bytes = &self.cols[section as usize][at..at + 4];
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
     }
 
     pub fn set(&mut self, section: S, row: u32, value: u128) {
@@ -154,15 +192,25 @@ impl Builder {
         u128::from_le_bytes(bytes)
     }
 
+    #[inline]
     pub fn open(&mut self, start: S) {
-        let target = CSR
-            .iter()
-            .chain(std::iter::once(&CAST_CSR))
-            .find(|(candidate, _)| *candidate == start)
-            .map(|(_, target)| *target)
-            .expect("a CSR start section");
+        let target = match start {
+            S::MirLocalStart => S::LocalTy,
+            S::MirBlockStart => S::BlockCode,
+            S::AllocByteStart => S::AllocBytes,
+            S::AllocProvStart => S::ProvOffset,
+            S::ListStart => S::ListItem,
+            S::GenParamStart => S::ParamName,
+            S::AdtVariantStart => S::VarDef,
+            S::VarFieldStart => S::FieldDef,
+            S::LayFieldStart => S::FieldOffset,
+            S::LayVariantStart => S::VariantLayout,
+            S::AbiArgStart => S::ArgMode,
+            S::ArgCastStart => S::CastOffset,
+            _ => panic!("not a CSR start section: {start:?}"),
+        };
         let rows = self.rows(target);
-        self.push(start, rows as u128);
+        self.push_u32(start, rows);
     }
 
     pub fn str(&mut self, text: &str) -> u32 {
@@ -190,9 +238,7 @@ impl Builder {
         }
         let id = self.rows(S::ListStart);
         self.open(S::ListStart);
-        for &item in items {
-            self.push(S::ListItem, item as u128);
-        }
+        self.push_u32_slice(S::ListItem, items);
         self.lists.insert(items.into(), id);
         id
     }
@@ -215,23 +261,30 @@ impl Builder {
         if let Some(&id) = self.defs.get(&hash) {
             return id;
         }
+        let krate = self.str(krate);
+        self.def_with_krate(hash, path, name, kind, krate, flags)
+    }
+
+    pub fn def_with_krate(&mut self, hash: u128, path: &str, name: &str, kind: schema::DefKind, krate: u32, flags: u8) -> u32 {
+        if let Some(&id) = self.defs.get(&hash) {
+            return id;
+        }
         let id = self.rows(S::DefHash);
         let path = self.str(path);
         let name = self.str(name);
-        let krate = self.str(krate);
-        self.push(S::DefHash, hash);
-        self.push(S::DefPath, path as u128);
-        self.push(S::DefName, name as u128);
-        self.push(S::DefKind, kind as u128);
-        self.push(S::DefParent, NONE as u128);
-        self.push(S::DefKrate, krate as u128);
-        self.push(S::DefFlags, flags as u128);
-        self.push(S::DefGenerics, NONE as u128);
-        self.push(S::DefType, NONE as u128);
-        self.push(S::DefExtra, NONE as u128);
-        self.push(S::DefSpanFile, NONE as u128);
-        self.push(S::DefSpanLo, 0);
-        self.push(S::DefSpanHi, 0);
+        self.push_u128(S::DefHash, hash);
+        self.push_u32(S::DefPath, path);
+        self.push_u32(S::DefName, name);
+        self.push_u8(S::DefKind, kind as u8);
+        self.push_u32(S::DefParent, NONE);
+        self.push_u32(S::DefKrate, krate);
+        self.push_u8(S::DefFlags, flags);
+        self.push_u32(S::DefGenerics, NONE);
+        self.push_u32(S::DefType, NONE);
+        self.push_u32(S::DefExtra, NONE);
+        self.push_u32(S::DefSpanFile, NONE);
+        self.push_u32(S::DefSpanLo, 0);
+        self.push_u32(S::DefSpanHi, 0);
         self.defs.insert(hash, id);
         self.def_hashes.push(hash);
         id
@@ -268,9 +321,17 @@ impl Builder {
     }
 
     fn list_hash(&self, hasher: &mut Hasher, list: u32) {
-        let items = self.list_items(list);
-        hasher.word(items.len() as u64);
-        for item in items {
+        let start = self.get_u32(S::ListStart, list);
+        let end = if list + 1 < self.rows(S::ListStart) {
+            self.get_u32(S::ListStart, list + 1)
+        } else {
+            self.rows(S::ListItem)
+        };
+        hasher.word((end - start) as u64);
+        let bytes = &self.cols[S::ListItem as usize];
+        for at in start as usize..end as usize {
+            let off = at * 4;
+            let item = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
             word128(hasher, self.arg_hash(item));
         }
     }
@@ -413,7 +474,9 @@ impl Builder {
             let rows = self.rows(*target);
             self.push(*start, rows as u128);
         }
+        let payload: usize = self.cols.iter().map(|col| col.len() + SECTION_ALIGN_BYTES).sum();
         out.clear();
+        out.reserve(HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT + payload);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());

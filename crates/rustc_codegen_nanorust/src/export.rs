@@ -91,7 +91,7 @@ fn shard_name(tcx: TyCtxt<'_>, cgu: &str) -> String {
     )
 }
 
-pub fn shards(tcx: TyCtxt<'_>) {
+pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
     if !shard_mode() {
         return;
     }
@@ -108,8 +108,8 @@ pub fn shards(tcx: TyCtxt<'_>) {
         && !tcx.sess.opts.unstable_opts.disable_incr_comp_backend_caching
         && std::env::var("NANORUST_PARALLEL_REUSE").map_or(true, |value| value != "0");
     let mut reused = 0usize;
-    let mut written = 0usize;
-    let mut out = Vec::new();
+    let mut dirty = Vec::new();
+    let shard_debug = crate::env_flag("NANORUST_EXPORT_SHARD_DEBUG");
     for cgu in units {
         let name = shard_name(tcx, cgu.name().as_str());
         let path = incremental.new_session_directory.join(&name);
@@ -118,7 +118,7 @@ pub fn shards(tcx: TyCtxt<'_>) {
             || (marked
                 && tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some()
                 && tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)));
-        if crate::env_flag("NANORUST_EXPORT_SHARD_DEBUG") {
+        if shard_debug {
             eprintln!(
                 "nanorust-export: shard {} previous={} green={} items={}",
                 cgu.name(),
@@ -135,11 +135,15 @@ pub fn shards(tcx: TyCtxt<'_>) {
             reused += 1;
             continue;
         }
-        let mut items: Vec<MonoItem<'_>> = cgu.items().iter().map(|(&item, _)| item).collect();
+        dirty.push((cgu, path));
+    }
+    let written = dirty.len();
+    let emit_cgu = |cgu: &rustc_middle::mono::CodegenUnit<'tcx>, path: &Path| {
+        let mut items: Vec<MonoItem<'tcx>> = cgu.items().iter().map(|(&item, _)| item).collect();
         items.sort_by_cached_key(|item| match *item {
-            MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
-            MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
-            MonoItem::GlobalAsm(_) => String::new(),
+            MonoItem::Fn(instance) => tcx.symbol_name(instance).name,
+            MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name,
+            MonoItem::GlobalAsm(_) => "",
         });
         let mut cx = Cx::new(tcx, LOCAL_CRATE);
         let root = cx.def(DefId {
@@ -154,10 +158,18 @@ pub fn shards(tcx: TyCtxt<'_>) {
         }
         cx.b.push(S::Meta, hasher);
         cx.b.push(S::Meta, exporter);
-        let krate = tcx.crate_name(LOCAL_CRATE).to_string();
-        cx.b.finish(&krate, tcx.stable_crate_id(LOCAL_CRATE).as_u64(), &mut out);
-        write_record(tcx, &path, &out);
-        written += 1;
+        let krate = tcx.crate_name(LOCAL_CRATE);
+        let mut out = Vec::new();
+        cx.b.finish(krate.as_str(), tcx.stable_crate_id(LOCAL_CRATE).as_u64(), &mut out);
+        write_record(tcx, path, &out);
+    };
+    if written == 1 {
+        let (cgu, path) = &dirty[0];
+        emit_cgu(cgu, path);
+    } else if written > 1 {
+        rustc_data_structures::sync::par_for_each_in(dirty.as_slice(), |(cgu, path)| {
+            emit_cgu(cgu, path);
+        });
     }
     if crate::env_flag("NANORUST_EXPORT_TIMING") {
         eprintln!(
@@ -377,24 +389,6 @@ fn all_monos() -> bool {
     }
 }
 
-pub fn def_span(tcx: TyCtxt<'_>, def: DefId) -> Option<(String, u32, u32)> {
-    let span = match def.as_local() {
-        Some(local) => tcx.source_span(local),
-        None => tcx.def_span(def),
-    };
-    let span = span.source_callsite();
-    if span.is_dummy() {
-        return None;
-    }
-    let map = tcx.sess.source_map();
-    let lo = map.lookup_byte_offset(span.lo());
-    let hi = map.lookup_byte_offset(span.hi());
-    if !std::sync::Arc::ptr_eq(&lo.sf, &hi.sf) {
-        return None;
-    }
-    Some((lo.sf.name.prefer_local_unconditionally().to_string(), lo.pos.0, hi.pos.0))
-}
-
 fn record_name(tcx: TyCtxt<'_>, cnum: CrateNum) -> String {
     format!("{}-{:016x}.nrx", tcx.crate_name(cnum), tcx.stable_crate_id(cnum).as_u64())
 }
@@ -446,10 +440,16 @@ fn int_code(int: Integer) -> u32 {
     }
 }
 
+pub type MemKey = (u8, u8, Box<[u8]>, Box<[(u64, u32)]>);
+
 pub struct Cx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub b: Builder,
     cnum: CrateNum,
+    defs: HashMap<DefId, u32>,
+    krates: HashMap<CrateNum, u32>,
+    source_files: HashMap<usize, u32>,
+    abi_strs: HashMap<rustc_abi::ExternAbi, u32>,
     tys: HashMap<Ty<'tcx>, u32>,
     regions: HashMap<ty::Region<'tcx>, u32>,
     consts: HashMap<ty::Const<'tcx>, u32>,
@@ -457,6 +457,8 @@ pub struct Cx<'tcx> {
     layouts: HashMap<Ty<'tcx>, u32>,
     pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
     pub allocs: HashMap<rustc_middle::mir::interpret::AllocId, u32>,
+    pub ga_dedup: HashMap<(u8, u32, u32, u32), u32>,
+    pub mem_dedup: HashMap<MemKey, u32>,
     layout_flags: u8,
     layout_infos: HashMap<Ty<'tcx>, Option<LayoutInfo<'tcx>>>,
     side: crate::export_check::Side<'tcx>,
@@ -533,7 +535,7 @@ fn export_crate<'tcx>(
     out: &mut Vec<u8>,
 ) -> (usize, crate::export_check::Side<'tcx>) {
     let mut cx = Cx::new(tcx, cnum);
-    let mut defs: Vec<DefId> = if cnum == LOCAL_CRATE {
+    let defs: Vec<DefId> = if cnum == LOCAL_CRATE {
         tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
     } else {
         (0..tcx.num_extern_def_ids(cnum))
@@ -543,7 +545,10 @@ fn export_crate<'tcx>(
             })
             .collect()
     };
-    defs.sort_by_cached_key(|&def| tcx.def_path_hash(def));
+    let mut hashed: Vec<(DefId, rustc_hir::definitions::DefPathHash)> =
+        rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)));
+    hashed.sort_unstable_by_key(|&(_, hash)| hash);
+    let defs: Vec<DefId> = hashed.into_iter().map(|(def, _)| def).collect();
     let root = cx.def(DefId {
         krate: cnum,
         index: rustc_hir::def_id::CRATE_DEF_INDEX,
@@ -551,6 +556,28 @@ fn export_crate<'tcx>(
     assert!(root == 0, "the crate root is def 0");
     let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let start = Instant::now();
+    rustc_data_structures::sync::par_for_each_in(defs.as_slice(), |&def| {
+        let kind = tcx.def_kind(def);
+        match kind {
+            DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                let _ = tcx.generics_of(def);
+                let _ = tcx.clauses_of(def);
+                let _ = tcx.type_of(def);
+                let _ = tcx.adt_def(def);
+            }
+            DefKind::Fn | DefKind::AssocFn => {
+                let _ = tcx.generics_of(def);
+                let _ = tcx.clauses_of(def);
+                let _ = tcx.fn_sig(def);
+                let _ = tcx.codegen_fn_attrs(def);
+            }
+            DefKind::Impl { .. } | DefKind::Trait => {
+                let _ = tcx.generics_of(def);
+                let _ = tcx.clauses_of(def);
+            }
+            _ => {}
+        }
+    });
     let mut exported = 0;
     for &def in &defs {
         if cx.item(def) {
@@ -612,6 +639,10 @@ impl<'tcx> Cx<'tcx> {
             tcx,
             b: Builder::new(),
             cnum,
+            defs: HashMap::default(),
+            krates: HashMap::default(),
+            source_files: HashMap::default(),
+            abi_strs: HashMap::default(),
             tys: HashMap::default(),
             regions: HashMap::default(),
             consts: HashMap::default(),
@@ -619,6 +650,8 @@ impl<'tcx> Cx<'tcx> {
             layouts: HashMap::default(),
             mir_consts: HashMap::default(),
             allocs: HashMap::default(),
+            ga_dedup: HashMap::default(),
+            mem_dedup: HashMap::default(),
             layout_flags: 0,
             layout_infos: HashMap::default(),
             side: crate::export_check::Side {
@@ -629,32 +662,82 @@ impl<'tcx> Cx<'tcx> {
     }
 
     pub fn def(&mut self, def: DefId) -> u32 {
+        if let Some(&id) = self.defs.get(&def) {
+            return id;
+        }
         let tcx = self.tcx;
         let (hi, lo) = tcx.def_path_hash(def).0.split();
         let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
         if let Some(id) = self.b.def_of(hash) {
+            self.defs.insert(def, id);
             return id;
         }
-        let path = match tcx.def_key(def).disambiguated_data {
-            data if def.index == rustc_hir::def_id::CRATE_DEF_INDEX => {
-                let _ = data;
-                String::new()
-            }
-            data => data.as_sym(true).to_string(),
+        let path_sym = if def.index == rustc_hir::def_id::CRATE_DEF_INDEX {
+            None
+        } else {
+            Some(tcx.def_key(def).disambiguated_data.as_sym(true))
         };
-        let name = tcx.opt_item_name(def).map(|name| name.to_string()).unwrap_or_default();
+        let path = path_sym.as_ref().map(|sym| sym.as_str()).unwrap_or("");
+        let name_sym = tcx.opt_item_name(def);
+        let name = name_sym.as_ref().map(|sym| sym.as_str()).unwrap_or("");
         let kind = tcx.def_kind(def);
         let mut flags = 0;
         if def.krate != self.cnum {
             flags |= schema::DEF_FOREIGN;
         }
-        let krate = tcx.crate_name(def.krate).to_string();
-        let id = self.b.def(hash, &path, &name, kind_code(kind), &krate, flags);
+        let krate = if let Some(&id) = self.krates.get(&def.krate) {
+            id
+        } else {
+            let sym = tcx.crate_name(def.krate);
+            let id = self.b.str(sym.as_str());
+            self.krates.insert(def.krate, id);
+            id
+        };
+        let id = self.b.def_with_krate(hash, path, name, kind_code(kind), krate, flags);
+        self.defs.insert(def, id);
         if let Some(parent) = tcx.opt_parent(def) {
             let parent = self.def(parent);
             self.b.set(S::DefParent, id, parent as u128);
         }
         id
+    }
+
+    fn abi_str(&mut self, abi: rustc_abi::ExternAbi) -> u32 {
+        if let Some(&id) = self.abi_strs.get(&abi) {
+            return id;
+        }
+        let formatted = format!("{abi}");
+        let id = self.b.str(formatted.trim_matches('"'));
+        self.abi_strs.insert(abi, id);
+        id
+    }
+
+    fn def_span_cached(&mut self, def: DefId) -> Option<(u32, u32, u32)> {
+        let tcx = self.tcx;
+        let span = match def.as_local() {
+            Some(local) => tcx.source_span(local),
+            None => tcx.def_span(def),
+        };
+        let span = span.source_callsite();
+        if span.is_dummy() {
+            return None;
+        }
+        let map = tcx.sess.source_map();
+        let lo = map.lookup_byte_offset(span.lo());
+        let hi = map.lookup_byte_offset(span.hi());
+        if !std::sync::Arc::ptr_eq(&lo.sf, &hi.sf) {
+            return None;
+        }
+        let key = std::sync::Arc::as_ptr(&lo.sf) as usize;
+        let file = if let Some(&id) = self.source_files.get(&key) {
+            id
+        } else {
+            let name = lo.sf.name.prefer_local_unconditionally().to_string();
+            let id = self.b.str(&name);
+            self.source_files.insert(key, id);
+            id
+        };
+        Some((file, lo.pos.0, hi.pos.0))
     }
 
     pub fn flag(&mut self, id: u32, flag: u8) {
@@ -691,8 +774,7 @@ impl<'tcx> Cx<'tcx> {
             return false;
         }
         let id = self.def(def);
-        if let Some((file, lo, hi)) = def_span(tcx, def) {
-            let file = self.b.str(&file);
+        if let Some((file, lo, hi)) = self.def_span_cached(def) {
             self.b.set(S::DefSpanFile, id, file as u128);
             self.b.set(S::DefSpanLo, id, lo as u128);
             self.b.set(S::DefSpanHi, id, hi as u128);
@@ -842,7 +924,7 @@ impl<'tcx> Cx<'tcx> {
         if sig.c_variadic() {
             flags |= schema::FN_PTR_VARIADIC;
         }
-        let abi = self.b.str(format!("{}", sig.abi()).trim_matches('"'));
+        let abi = self.abi_str(sig.abi());
         let list = self.tys(sig.inputs_and_output);
         self.b.ty(schema::Ty::FnPtr, flags, bound, abi, list)
     }
@@ -970,7 +1052,7 @@ impl<'tcx> Cx<'tcx> {
                 if header.c_variadic() {
                     flags |= schema::FN_PTR_VARIADIC;
                 }
-                let abi = self.b.str(format!("{}", header.abi()).trim_matches('"'));
+                let abi = self.abi_str(header.abi());
                 let list = self.tys(sig_tys.skip_binder().inputs_and_output);
                 self.b.ty(K::FnPtr, flags, bound, abi, list)
             }
@@ -1752,7 +1834,7 @@ impl<'tcx> Cx<'tcx> {
             .filter(|item| !matches!(item, MonoItem::GlobalAsm(_)))
             .collect();
         let mut items: Vec<Prepared<'tcx>> = rustc_data_structures::sync::par_map(mono_items, |item| prepare(tcx, item, locals));
-        items.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        items.sort_by(|a, b| a.symbol.cmp(b.symbol));
         let mut roots: Vec<Ty<'tcx>> = Vec::new();
         for prepared in &items {
             roots.extend(prepared.locals.iter().copied());
@@ -1766,7 +1848,7 @@ impl<'tcx> Cx<'tcx> {
         let prepared_time = start.elapsed();
         let count = items.len();
         for prepared in items {
-            let symbol = self.b.str(&prepared.symbol);
+            let symbol = self.b.str(prepared.symbol);
             match prepared.item {
                 MonoItem::Fn(instance) => {
                     for ty in prepared.locals {
@@ -1938,7 +2020,7 @@ fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LayoutInfo<'tcx>
 static PREPARE_NANOS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub struct Prepared<'tcx> {
-    symbol: String,
+    symbol: &'tcx str,
     item: MonoItem<'tcx>,
     fn_abi: Option<&'tcx rustc_target::callconv::FnAbi<'tcx, Ty<'tcx>>>,
     sig: String,
@@ -1950,30 +2032,30 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepa
     let typing_env = TypingEnv::fully_monomorphized();
     match item {
         MonoItem::Fn(instance) => {
-            let clock = Instant::now();
-            let symbol = tcx.symbol_name(instance).name.to_string();
-            let after_symbol = clock.elapsed();
+            let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
+            let clock = timing.then(Instant::now);
+            let symbol = tcx.symbol_name(instance).name;
+            let after_symbol = clock.map(|c| c.elapsed());
             let fn_abi = crate::module::LayoutCx(tcx).fn_abi_of_instance(instance, ty::List::empty());
-            let after_abi = clock.elapsed();
+            let after_abi = clock.map(|c| c.elapsed());
             let sig = abi::signature(tcx, fn_abi).map(|sig| sig_text(&sig)).unwrap_or_default();
-            let after_sig = clock.elapsed();
-            let add = |at: usize, spent: std::time::Duration| {
-                PREPARE_NANOS[at].fetch_add(spent.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            };
-            add(0, after_symbol);
-            add(1, after_abi - after_symbol);
-            add(2, after_sig - after_abi);
+            let after_sig = clock.map(|c| c.elapsed());
+            if let (Some(s), Some(a), Some(g)) = (after_symbol, after_abi, after_sig) {
+                PREPARE_NANOS[0].fetch_add(s.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                PREPARE_NANOS[1].fetch_add((a - s).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                PREPARE_NANOS[2].fetch_add((g - a).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let mut tys = Vec::new();
             if locals && instance.def_id().is_local() {
                 let mir = tcx.instance_mir(instance.def);
+                tys.reserve(mir.local_decls.len());
                 for local in mir.local_decls.iter() {
                     tys.push(instance.instantiate_mir_and_normalize_erasing_regions(tcx, typing_env, ty::EarlyBinder::bind(tcx, local.ty)));
                 }
             }
-            PREPARE_NANOS[3].fetch_add(
-                (clock.elapsed() - after_sig).as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            if let (Some(c), Some(g)) = (clock, after_sig) {
+                PREPARE_NANOS[3].fetch_add((c.elapsed() - g).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             Prepared {
                 symbol,
                 item,
@@ -1983,7 +2065,7 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepa
             }
         }
         MonoItem::Static(def) => Prepared {
-            symbol: tcx.symbol_name(Instance::mono(tcx, def)).name.to_string(),
+            symbol: tcx.symbol_name(Instance::mono(tcx, def)).name,
             item,
             fn_abi: None,
             sig: String::new(),
@@ -1995,20 +2077,67 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepa
 
 pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
     use nanorust_ir::ParamKind;
-    let param = |param: &nanorust_ir::AbiParam| match param.kind {
-        ParamKind::Plain => param.ty.name().to_string(),
-        ParamKind::Zext => format!("{} zext", param.ty),
-        ParamKind::Sext => format!("{} sext", param.ty),
-        ParamKind::Sret => format!("{} sret", param.ty),
-        ParamKind::NoAlias { bytes: 0 } => format!("{} noalias", param.ty),
-        ParamKind::NoAlias { bytes } => format!("{} noalias({bytes})", param.ty),
-        ParamKind::Vector => format!("{} vector", param.ty),
-        ParamKind::ByVal { size, align } => format!("{} byval({size}, {align})", param.ty),
+    use std::fmt::Write;
+    let write_param = |out: &mut String, param: &nanorust_ir::AbiParam| match param.kind {
+        ParamKind::Plain => out.push_str(param.ty.name()),
+        ParamKind::Zext => {
+            out.push_str(param.ty.name());
+            out.push_str(" zext");
+        }
+        ParamKind::Sext => {
+            out.push_str(param.ty.name());
+            out.push_str(" sext");
+        }
+        ParamKind::Sret => {
+            out.push_str(param.ty.name());
+            out.push_str(" sret");
+        }
+        ParamKind::NoAlias { bytes: 0 } => {
+            out.push_str(param.ty.name());
+            out.push_str(" noalias");
+        }
+        ParamKind::NoAlias { bytes } => {
+            let _ = write!(out, "{} noalias({bytes})", param.ty.name());
+        }
+        ParamKind::Vector => {
+            out.push_str(param.ty.name());
+            out.push_str(" vector");
+        }
+        ParamKind::ByVal { size, align } => {
+            let _ = write!(out, "{} byval({size}, {align})", param.ty.name());
+        }
     };
-    let mut params: Vec<String> = sig.params.iter().map(param).collect();
-    if let Some(fixed) = sig.variadic {
-        params.insert((fixed as usize).min(params.len()), "...".to_string());
+    let mut out = String::with_capacity(32 + (sig.params.len() + sig.returns.len()) * 8);
+    let _ = write!(out, "{} (", sig.call_conv);
+    let variadic_at = sig.variadic.map(|fixed| (fixed as usize).min(sig.params.len()));
+    let mut first = true;
+    for (index, param) in sig.params.iter().enumerate() {
+        if variadic_at == Some(index) {
+            if !first {
+                out.push_str(", ");
+            }
+            out.push_str("...");
+            first = false;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        write_param(&mut out, param);
+        first = false;
     }
-    let returns: Vec<String> = sig.returns.iter().map(param).collect();
-    format!("{} ({}) -> ({})", sig.call_conv, params.join(", "), returns.join(", "))
+    if variadic_at == Some(sig.params.len()) {
+        if !first {
+            out.push_str(", ");
+        }
+        out.push_str("...");
+    }
+    out.push_str(") -> (");
+    for (index, param) in sig.returns.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_param(&mut out, param);
+    }
+    out.push(')');
+    out
 }

@@ -87,11 +87,34 @@ fn cast_code(kind: CastKind) -> u32 {
 }
 
 fn bin_code(op: BinOp) -> u32 {
-    let name = format!("{op:?}");
-    schema::BIN_NAMES
-        .iter()
-        .position(|candidate| *candidate == name)
-        .expect("a known binary op") as u32
+    match op {
+        BinOp::Add => 0,
+        BinOp::AddUnchecked => 1,
+        BinOp::AddWithOverflow => 2,
+        BinOp::Sub => 3,
+        BinOp::SubUnchecked => 4,
+        BinOp::SubWithOverflow => 5,
+        BinOp::Mul => 6,
+        BinOp::MulUnchecked => 7,
+        BinOp::MulWithOverflow => 8,
+        BinOp::Div => 9,
+        BinOp::Rem => 10,
+        BinOp::BitXor => 11,
+        BinOp::BitAnd => 12,
+        BinOp::BitOr => 13,
+        BinOp::Shl => 14,
+        BinOp::ShlUnchecked => 15,
+        BinOp::Shr => 16,
+        BinOp::ShrUnchecked => 17,
+        BinOp::Eq => 18,
+        BinOp::Lt => 19,
+        BinOp::Le => 20,
+        BinOp::Ne => 21,
+        BinOp::Ge => 22,
+        BinOp::Gt => 23,
+        BinOp::Cmp => 24,
+        BinOp::Offset => 25,
+    }
 }
 
 fn un_code(op: UnOp) -> u32 {
@@ -105,14 +128,15 @@ fn un_code(op: UnOp) -> u32 {
 impl<'tcx> Cx<'tcx> {
     pub fn bodies(&mut self, defs: &[DefId]) {
         let tcx = self.tcx;
-        if crate::env_flag("NANORUST_EXPORT_TIMING") {
-            let start = std::time::Instant::now();
-            let wanted: Vec<DefId> = defs.iter().copied().filter(|&def| wants_mir(tcx, def)).collect();
-            let filtered = start.elapsed();
-            for &def in &wanted {
-                let _ = tcx.optimized_mir(def);
-                let _ = tcx.promoted_mir(def);
-            }
+        let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
+        let start = std::time::Instant::now();
+        let wanted: Vec<DefId> = defs.iter().copied().filter(|&def| wants_mir(tcx, def)).collect();
+        let filtered = start.elapsed();
+        rustc_data_structures::sync::par_for_each_in(wanted.as_slice(), |&def| {
+            let _ = tcx.optimized_mir(def);
+            let _ = tcx.promoted_mir(def);
+        });
+        if timing {
             eprintln!(
                 "nanorust-export: timing mir queries filter={:.1}ms optimized_mir={:.1}ms bodies={}",
                 filtered.as_secs_f64() * 1000.0,
@@ -120,54 +144,62 @@ impl<'tcx> Cx<'tcx> {
                 wanted.len()
             );
         }
-        for &def in defs {
-            if !wants_mir(tcx, def) {
-                continue;
-            }
+        let mut locals = Vec::new();
+        let mut code = Vec::new();
+        let mut blocks = Vec::new();
+        for &def in &wanted {
             let id = self.def(def);
             self.flag(id, schema::DEF_MIR);
             let body = tcx.optimized_mir(def);
-            self.body(id, body, schema::MIR_NOT_PROMOTED);
+            self.body(id, body, schema::MIR_NOT_PROMOTED, &mut locals, &mut code, &mut blocks);
             for (index, promoted) in tcx.promoted_mir(def).iter_enumerated() {
-                self.body(id, promoted, index.as_u32() + 1);
+                self.body(id, promoted, index.as_u32() + 1, &mut locals, &mut code, &mut blocks);
             }
         }
     }
 
-    fn body(&mut self, def: u32, body: &Body<'tcx>, promoted: u32) {
-        let locals: Vec<(u32, u8)> = body
-            .local_decls
-            .iter()
-            .map(|local| (self.ty(local.ty), if local.mutability.is_mut() { schema::LOCAL_MUT } else { 0 }))
-            .collect();
-        let mut code = Vec::new();
-        let mut blocks = Vec::with_capacity(body.basic_blocks.len());
+    fn body(
+        &mut self,
+        def: u32,
+        body: &Body<'tcx>,
+        promoted: u32,
+        locals: &mut Vec<(u32, u8)>,
+        code: &mut Vec<u32>,
+        blocks: &mut Vec<(u32, u8)>,
+    ) {
+        locals.clear();
+        locals.reserve(body.local_decls.len());
+        for local in body.local_decls.iter() {
+            let ty = self.ty(local.ty);
+            locals.push((ty, if local.mutability.is_mut() { schema::LOCAL_MUT } else { 0 }));
+        }
+        code.clear();
+        blocks.clear();
+        blocks.reserve(body.basic_blocks.len());
         let mut supported = true;
         for block in body.basic_blocks.iter() {
             blocks.push((code.len() as u32, if block.is_cleanup { schema::BLOCK_CLEANUP } else { 0 }));
             for statement in &block.statements {
-                self.statement(&mut code, &statement.kind);
+                self.statement(code, &statement.kind);
             }
             let terminator = block.terminator();
-            supported &= self.terminator(&mut code, body, terminator);
+            supported &= self.terminator(code, body, terminator);
         }
         let base = self.b.rows(S::MirCode);
-        for word in code {
-            self.b.push(S::MirCode, word as u128);
-        }
+        self.b.push_u32_slice(S::MirCode, code);
         let flags = promoted | if supported { 0 } else { schema::MIR_UNSUPPORTED };
-        self.b.push(S::MirDef, def as u128);
-        self.b.push(S::MirFlags, flags as u128);
-        self.b.push(S::MirArgCount, body.arg_count as u128);
+        self.b.push_u32(S::MirDef, def);
+        self.b.push_u32(S::MirFlags, flags);
+        self.b.push_u32(S::MirArgCount, body.arg_count as u32);
         self.b.open(S::MirLocalStart);
-        for (ty, local_flags) in locals {
-            self.b.push(S::LocalTy, ty as u128);
-            self.b.push(S::LocalFlags, local_flags as u128);
+        for &(ty, local_flags) in locals.iter() {
+            self.b.push_u32(S::LocalTy, ty);
+            self.b.push_u8(S::LocalFlags, local_flags);
         }
         self.b.open(S::MirBlockStart);
-        for (offset, block_flags) in blocks {
-            self.b.push(S::BlockCode, (base + offset) as u128);
-            self.b.push(S::BlockFlags, block_flags as u128);
+        for &(offset, block_flags) in blocks.iter() {
+            self.b.push_u32(S::BlockCode, base + offset);
+            self.b.push_u8(S::BlockFlags, block_flags);
         }
     }
 
@@ -558,7 +590,7 @@ impl<'tcx> Cx<'tcx> {
             return id;
         }
         let tcx = self.tcx;
-        let (kind, a, b) = match tcx.global_alloc(alloc_id) {
+        let (kind, a, b, c) = match tcx.global_alloc(alloc_id) {
             GlobalAlloc::Function { instance } => {
                 let (code, extra_ty, extra) = instance_code(instance);
                 let def = self.def(instance.def_id());
@@ -567,27 +599,29 @@ impl<'tcx> Cx<'tcx> {
                     items.push(tagged(TAG_TY, self.ty(ty)));
                 }
                 let list = self.b.list(&items);
-                self.b.push(S::GaC, extra as u128);
-                (schema::GA_FUNCTION | ((code as u8) << 3), def, list)
+                (schema::GA_FUNCTION | ((code as u8) << 3), def, list, extra)
             }
             GlobalAlloc::VTable(ty, preds) => {
-                self.b.push(S::GaC, 0);
                 let ty = self.ty(ty);
                 let items: Vec<u32> = preds.iter().map(|pred| tagged(schema::TAG_PRED, self.existential(pred))).collect();
                 let list = self.b.list(&items);
-                (schema::GA_VTABLE, ty, list)
+                (schema::GA_VTABLE, ty, list, 0)
             }
-            GlobalAlloc::Static(def) => (schema::GA_STATIC, self.def(def), 0),
-            GlobalAlloc::Memory(allocation) => (schema::GA_MEMORY, self.memory(allocation), 0),
-            GlobalAlloc::TypeId { ty } => (schema::GA_TYPE_ID, self.ty(ty), 0),
+            GlobalAlloc::Static(def) => (schema::GA_STATIC, self.def(def), 0, 0),
+            GlobalAlloc::Memory(allocation) => (schema::GA_MEMORY, self.memory(allocation), 0, 0),
+            GlobalAlloc::TypeId { ty } => (schema::GA_TYPE_ID, self.ty(ty), 0, 0),
         };
-        if !matches!(kind & 7, schema::GA_FUNCTION | schema::GA_VTABLE) {
-            self.b.push(S::GaC, 0);
+        let key = (kind, a, b, c);
+        if let Some(&id) = self.ga_dedup.get(&key) {
+            self.allocs.insert(alloc_id, id);
+            return id;
         }
         let id = self.b.rows(S::GaKind);
-        self.b.push(S::GaKind, kind as u128);
-        self.b.push(S::GaA, a as u128);
-        self.b.push(S::GaB, b as u128);
+        self.b.push_u8(S::GaKind, kind);
+        self.b.push_u32(S::GaA, a);
+        self.b.push_u32(S::GaB, b);
+        self.b.push_u32(S::GaC, c);
+        self.ga_dedup.insert(key, id);
         self.allocs.insert(alloc_id, id);
         id
     }
@@ -605,19 +639,23 @@ impl<'tcx> Cx<'tcx> {
             .into_iter()
             .map(|(offset, alloc)| (offset, self.global_alloc(alloc)))
             .collect();
-        let id = self.b.rows(S::AllocAlign);
-        self.b.push(S::AllocAlign, inner.align.bytes().trailing_zeros() as u128);
-        self.b.push(
-            S::AllocFlags,
-            if inner.mutability.is_mut() { schema::ALLOC_MUTABLE } else { 0 } as u128,
-        );
-        self.b.open(S::AllocByteStart);
-        self.b.push_bytes(S::AllocBytes, &bytes);
-        self.b.open(S::AllocProvStart);
-        for (offset, alloc) in refs {
-            self.b.push(S::ProvOffset, offset as u128);
-            self.b.push(S::ProvRef, alloc as u128);
+        let align = inner.align.bytes().trailing_zeros() as u8;
+        let flags = if inner.mutability.is_mut() { schema::ALLOC_MUTABLE } else { 0 };
+        let key = (align, flags, bytes.into_boxed_slice(), refs.into_boxed_slice());
+        if let Some(&id) = self.mem_dedup.get(&key) {
+            return id;
         }
+        let id = self.b.rows(S::AllocAlign);
+        self.b.push_u8(S::AllocAlign, align);
+        self.b.push_u8(S::AllocFlags, flags);
+        self.b.open(S::AllocByteStart);
+        self.b.push_bytes(S::AllocBytes, &key.2);
+        self.b.open(S::AllocProvStart);
+        for &(offset, alloc) in key.3.iter() {
+            self.b.push(S::ProvOffset, offset as u128);
+            self.b.push_u32(S::ProvRef, alloc);
+        }
+        self.mem_dedup.insert(key, id);
         id
     }
 }
