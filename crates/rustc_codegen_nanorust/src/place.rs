@@ -39,7 +39,10 @@ pub struct CPlace<'tcx> {
 pub fn is_simd128(tcx: rustc_middle::ty::TyCtxt<'_>, layout: TyAndLayout<'_>) -> bool {
     matches!(layout.backend_repr, BackendRepr::SimdVector { .. })
         && layout.size.bytes() == 16
-        && tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+        && matches!(
+            tcx.sess.target.arch,
+            rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
+        )
 }
 
 pub fn align_flags(align: u64) -> MemFlags {

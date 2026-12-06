@@ -26,6 +26,7 @@ mod driver;
 mod intrinsics;
 mod lower;
 mod module;
+mod neon;
 mod num;
 mod place;
 mod shims;

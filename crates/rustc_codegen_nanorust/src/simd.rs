@@ -217,7 +217,7 @@ fn lane_cast(fx: &mut FunctionCx<'_, '_>, value: Value, from_signed: bool, to: T
     })
 }
 
-fn write_scalar<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, value: Value) -> R<()> {
+pub(crate) fn write_scalar<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, value: Value) -> R<()> {
     match dest.layout.backend_repr {
         BackendRepr::Scalar(scalar) => {
             let ty = crate::module::scalar_type(fx.tcx, scalar)?;
@@ -676,6 +676,9 @@ pub fn lower_llvm_intrinsic<'tcx>(
     }
     if try_x86(fx, name, args, &values, dest)? {
         return Ok(true);
+    }
+    if name.starts_with(crate::neon::NEON_PREFIX) {
+        return crate::neon::lower_neon(fx, name, &values, dest);
     }
     if dest.is_vars() && crate::place::is_simd128(fx.tcx, dest.layout) {
         let temp = CPlace::new_stack_slot(fx, dest.layout)?;

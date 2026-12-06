@@ -1,0 +1,366 @@
+use crate::lower::{FunctionCx, R, unsupported};
+use crate::place::{CPlace, CValue, is_simd128};
+use nanorust_ir::{BinaryOp, CastOp, IntCC, Lanes, MemFlags, Type, Value, VectorOp};
+
+pub const NEON_PREFIX: &str = "llvm.aarch64.neon.";
+
+#[derive(Clone, Copy)]
+struct Shape {
+    count: u64,
+    ty: Type,
+}
+
+fn shape(text: &str) -> Option<Shape> {
+    let body = text.strip_prefix('v')?;
+    let split = body.find(['i', 'f'])?;
+    let count: u64 = body[..split].parse().ok()?;
+    let ty = match &body[split..] {
+        "i8" => Type::I8,
+        "i16" => Type::I16,
+        "i32" => Type::I32,
+        "i64" => Type::I64,
+        _ => return None,
+    };
+    if count == 0 || count * u64::from(ty.bytes()) > 16 {
+        return None;
+    }
+    Some(Shape { count, ty })
+}
+
+fn scalar_type(text: &str) -> Option<Type> {
+    match text {
+        "i32" => Some(Type::I32),
+        "i64" => Some(Type::I64),
+        _ => None,
+    }
+}
+
+fn vector_lanes(shape: Shape) -> Option<Lanes> {
+    match (shape.ty, shape.count) {
+        (Type::I8, 16) => Some(Lanes::I8x16),
+        (Type::I16, 8) => Some(Lanes::I16x8),
+        (Type::I32, 4) => Some(Lanes::I32x4),
+        (Type::I64, 2) => Some(Lanes::I64x2),
+        _ => None,
+    }
+}
+
+fn wide_type(ty: Type) -> Type {
+    if ty == Type::I64 { Type::I128 } else { Type::I64 }
+}
+
+fn bounds(ty: Type, signed: bool) -> (i128, i128) {
+    let bits = ty.bits();
+    if signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+
+fn ld(fx: &mut FunctionCx<'_, '_>, ptr: Value, ty: Type, index: u64) -> Value {
+    let offset = index * u64::from(ty.bytes());
+    fx.b.load(ty, MemFlags::aligned(1), ptr, offset as i32)
+}
+
+fn st(fx: &mut FunctionCx<'_, '_>, ptr: Value, index: u64, value: Value) {
+    let ty = fx.b.body.value_type(value);
+    let offset = index * u64::from(ty.bytes());
+    fx.b.store(MemFlags::aligned(1), value, ptr, offset as i32);
+}
+
+fn imm(fx: &mut FunctionCx<'_, '_>, ty: Type, value: i128) -> Value {
+    fx.b.iconst(ty, (value as u128) & ty.mask())
+}
+
+fn clamp(fx: &mut FunctionCx<'_, '_>, wide: Value, ty: Type, signed: bool) -> R<Value> {
+    let wide_ty = fx.b.body.value_type(wide);
+    let (min, max) = bounds(ty, signed);
+    let low = imm(fx, wide_ty, min);
+    let high = imm(fx, wide_ty, max);
+    let below = fx.b.icmp(IntCC::Slt, wide, low);
+    let clamped = fx.b.select(below, low, wide);
+    let above = fx.b.icmp(IntCC::Sgt, clamped, high);
+    let clamped = fx.b.select(above, high, clamped);
+    fx.convert_int(clamped, ty, false)
+}
+
+fn ptr_of<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+    let (ptr, _) = value.force_stack(fx)?;
+    Ok(ptr)
+}
+
+fn vector_fast<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: &str, shape: Shape, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    let Some(lanes) = vector_lanes(shape) else {
+        return Ok(false);
+    };
+    let vector_op = match op {
+        "urhadd" => VectorOp::AvgU,
+        "uqadd" => VectorOp::AddSatU,
+        "sqadd" => VectorOp::AddSatS,
+        "uqsub" => VectorOp::SubSatU,
+        "sqsub" => VectorOp::SubSatS,
+        "smax" => VectorOp::MaxS,
+        "smin" => VectorOp::MinS,
+        "umax" => VectorOp::MaxU,
+        "umin" => VectorOp::MinU,
+        _ => return Ok(false),
+    };
+    if values.len() != 2 || !vector_op.legal(lanes) || !is_simd128(fx.tcx, dest.layout) {
+        return Ok(false);
+    }
+    if !values.iter().all(|value| is_simd128(fx.tcx, value.layout)) {
+        return Ok(false);
+    }
+    let a = values[0].load_scalar(fx)?;
+    let a = fx.convert(a, Type::V128)?;
+    let b = values[1].load_scalar(fx)?;
+    let b = fx.convert(b, Type::V128)?;
+    let result = fx.b.vector(vector_op, lanes, a, b);
+    dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+    Ok(true)
+}
+
+fn lane_binary(fx: &mut FunctionCx<'_, '_>, op: &str, ty: Type, a: Value, b: Value) -> R<Option<Value>> {
+    let signed = op.starts_with('s');
+    let wide_ty = wide_type(ty);
+    let widen = |fx: &mut FunctionCx<'_, '_>, value: Value| fx.convert_int(value, wide_ty, signed);
+    Ok(Some(match op {
+        "uhadd" | "shadd" | "urhadd" | "srhadd" => {
+            let (x, y) = (widen(fx, a)?, widen(fx, b)?);
+            let mut sum = fx.b.binary(BinaryOp::Iadd, x, y);
+            if op.ends_with("rhadd") {
+                let one = imm(fx, wide_ty, 1);
+                sum = fx.b.binary(BinaryOp::Iadd, sum, one);
+            }
+            let one = imm(fx, wide_ty, 1);
+            let half = fx.b.binary(if signed { BinaryOp::Sshr } else { BinaryOp::Ushr }, sum, one);
+            fx.convert_int(half, ty, false)?
+        }
+        "uqadd" | "sqadd" | "uqsub" | "sqsub" => {
+            let (x, y) = (widen(fx, a)?, widen(fx, b)?);
+            let combine = if op.ends_with("add") { BinaryOp::Iadd } else { BinaryOp::Isub };
+            let raw = fx.b.binary(combine, x, y);
+            clamp(fx, raw, ty, signed)?
+        }
+        "smax" | "smin" | "umax" | "umin" | "smaxp" | "sminp" | "umaxp" | "uminp" => {
+            let cc = if signed { IntCC::Sgt } else { IntCC::Ugt };
+            let greater = fx.b.icmp(cc, a, b);
+            if op.contains("max") {
+                fx.b.select(greater, a, b)
+            } else {
+                fx.b.select(greater, b, a)
+            }
+        }
+        "uabd" | "sabd" => {
+            let (x, y) = (widen(fx, a)?, widen(fx, b)?);
+            let cc = if signed { IntCC::Sgt } else { IntCC::Ugt };
+            let greater = fx.b.icmp(cc, x, y);
+            let forward = fx.b.binary(BinaryOp::Isub, x, y);
+            let backward = fx.b.binary(BinaryOp::Isub, y, x);
+            let distance = fx.b.select(greater, forward, backward);
+            fx.convert_int(distance, ty, false)?
+        }
+        "addp" => fx.b.binary(BinaryOp::Iadd, a, b),
+        "ushl" | "sshl" => {
+            let byte = fx.convert_int(b, Type::I8, false)?;
+            let count = fx.convert_int(byte, Type::I64, true)?;
+            let bits = i128::from(ty.bits());
+            let zero64 = imm(fx, Type::I64, 0);
+            let left = fx.b.icmp(IntCC::Sge, count, zero64);
+            let negated = fx.b.binary(BinaryOp::Isub, zero64, count);
+            let limit = imm(fx, Type::I64, bits - 1);
+            let left_big = fx.b.icmp(IntCC::Sgt, count, limit);
+            let right_big = fx.b.icmp(IntCC::Sgt, negated, limit);
+            let left_amount = fx.b.select(left_big, limit, count);
+            let right_amount = fx.b.select(right_big, limit, negated);
+            let left_amount = fx.convert_int(left_amount, ty, false)?;
+            let right_amount = fx.convert_int(right_amount, ty, false)?;
+            let zero = imm(fx, ty, 0);
+            let shifted_left = fx.b.binary(BinaryOp::Ishl, a, left_amount);
+            let shifted_left = fx.b.select(left_big, zero, shifted_left);
+            let shifted_right = if signed {
+                fx.b.binary(BinaryOp::Sshr, a, right_amount)
+            } else {
+                let raw = fx.b.binary(BinaryOp::Ushr, a, right_amount);
+                fx.b.select(right_big, zero, raw)
+            };
+            fx.b.select(left, shifted_left, shifted_right)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+fn finish<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, temp: Option<CPlace<'tcx>>) -> R<()> {
+    if let Some(temp) = temp {
+        let value = temp.to_cvalue(fx)?;
+        dest.write_cvalue(fx, value)?;
+    }
+    Ok(())
+}
+
+fn out_ptr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>) -> R<(Value, Option<CPlace<'tcx>>)> {
+    if dest.is_vars() {
+        let temp = CPlace::new_stack_slot(fx, dest.layout)?;
+        let (ptr, _) = temp.addr()?;
+        return Ok((ptr, Some(temp)));
+    }
+    let (ptr, _) = dest.addr()?;
+    Ok((ptr, None))
+}
+
+pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    let Some(rest) = name.strip_prefix(NEON_PREFIX) else {
+        return Ok(false);
+    };
+    let parts: Vec<&str> = rest.split('.').collect();
+    let op = parts[0];
+    match (op, &parts[1..]) {
+        ("umaxv" | "uminv" | "smaxv" | "sminv" | "uaddlv" | "saddlv", [result, vector]) => {
+            let (Some(result_ty), Some(shape)) = (scalar_type(result), shape(vector)) else {
+                return Ok(false);
+            };
+            if values.len() != 1 {
+                return Ok(false);
+            }
+            let signed = op.starts_with('s');
+            let ptr = ptr_of(fx, values[0])?;
+            let mut acc = ld(fx, ptr, shape.ty, 0);
+            if op.ends_with("addlv") {
+                acc = fx.convert_int(acc, Type::I64, signed)?;
+            }
+            for index in 1..shape.count {
+                let lane = ld(fx, ptr, shape.ty, index);
+                acc = if op.ends_with("addlv") {
+                    let lane = fx.convert_int(lane, Type::I64, signed)?;
+                    fx.b.binary(BinaryOp::Iadd, acc, lane)
+                } else {
+                    let cc = if signed { IntCC::Sgt } else { IntCC::Ugt };
+                    let greater = fx.b.icmp(cc, lane, acc);
+                    if op.contains("max") {
+                        fx.b.select(greater, lane, acc)
+                    } else {
+                        fx.b.select(greater, acc, lane)
+                    }
+                };
+            }
+            let value = fx.convert_int(acc, result_ty, signed)?;
+            crate::simd::write_scalar(fx, dest, value)?;
+            Ok(true)
+        }
+        ("sqxtn" | "uqxtn" | "sqxtun", [narrow]) => {
+            let Some(shape) = shape(narrow) else {
+                return Ok(false);
+            };
+            if values.len() != 1 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let source_ty = match shape.ty {
+                Type::I8 => Type::I16,
+                Type::I16 => Type::I32,
+                _ => Type::I64,
+            };
+            let source_signed = op.starts_with('s');
+            let result_signed = op == "sqxtn";
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let lane = ld(fx, ptr, source_ty, index);
+                let wide = fx.convert_int(lane, Type::I128, source_signed)?;
+                let narrowed = clamp(fx, wide, shape.ty, result_signed)?;
+                st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("umull" | "smull", [wide]) => {
+            let Some(shape) = shape(wide) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || shape.ty == Type::I8 {
+                return Ok(false);
+            }
+            let narrow_ty = match shape.ty {
+                Type::I16 => Type::I8,
+                Type::I32 => Type::I16,
+                _ => Type::I32,
+            };
+            let signed = op == "smull";
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let x = ld(fx, a, narrow_ty, index);
+                let y = ld(fx, b, narrow_ty, index);
+                let x = fx.convert_int(x, shape.ty, signed)?;
+                let y = fx.convert_int(y, shape.ty, signed)?;
+                let product = fx.b.binary(BinaryOp::Imul, x, y);
+                st(fx, out, index, product);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("tbl1", [result]) => {
+            let Some(shape) = shape(result) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || shape.ty != Type::I8 {
+                return Ok(false);
+            }
+            let table = ptr_of(fx, values[0])?;
+            let indices = ptr_of(fx, values[1])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let selector = ld(fx, indices, Type::I8, index);
+                let limit = imm(fx, Type::I8, 16);
+                let inside = fx.b.icmp(IntCC::Ult, selector, limit);
+                let zero8 = imm(fx, Type::I8, 0);
+                let safe = fx.b.select(inside, selector, zero8);
+                let offset = fx.b.cast(CastOp::Zext, Type::I64, safe);
+                let base = fx.b.cast(CastOp::Bitcast, Type::I64, table);
+                let addr = fx.b.binary(BinaryOp::Iadd, base, offset);
+                let addr = fx.b.cast(CastOp::Bitcast, Type::Ptr, addr);
+                let picked = ld(fx, addr, Type::I8, 0);
+                let value = fx.b.select(inside, picked, zero8);
+                st(fx, out, index, value);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        (_, [vector]) => {
+            let Some(shape) = shape(vector) else {
+                return Ok(false);
+            };
+            if values.len() != 2 {
+                return Ok(false);
+            }
+            if vector_fast(fx, op, shape, values, dest)? {
+                return Ok(true);
+            }
+            let pairwise = op.ends_with('p');
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let mut results = Vec::with_capacity(shape.count as usize);
+            for index in 0..shape.count {
+                let (x, y) = if pairwise {
+                    let half = shape.count / 2;
+                    let (source, lane) = if index < half { (a, 2 * index) } else { (b, 2 * (index - half)) };
+                    (ld(fx, source, shape.ty, lane), ld(fx, source, shape.ty, lane + 1))
+                } else {
+                    (ld(fx, a, shape.ty, index), ld(fx, b, shape.ty, index))
+                };
+                let Some(value) = lane_binary(fx, op, shape.ty, x, y)? else {
+                    return unsupported(format!("LLVM intrinsic {name}"));
+                };
+                results.push(value);
+            }
+            let (out, temp) = out_ptr(fx, dest)?;
+            for (index, value) in results.into_iter().enumerate() {
+                st(fx, out, index as u64, value);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
