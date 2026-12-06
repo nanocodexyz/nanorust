@@ -3,7 +3,8 @@ use super::expr::Gen;
 
 impl Gen {
     pub fn library_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3, 3, 4, 4]) {
+        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3, 3, 4, 4, 2]) {
+            11 => self.executor(out),
             10 => self.layouts(out),
             9 => self.concurrency(out),
             8 => self.seen_sets(out),
@@ -175,5 +176,14 @@ impl Gen {
             }
         };
         out.push(Stmt::line(template, vec![x]));
+    }
+    fn executor(&mut self, out: &mut Vec<Stmt>) {
+        let seed = self.expr(&Ty::u64(), 2);
+        let tasks = self.between(1, 12);
+        let threads = self.between(1, 4);
+        let template = r#"{ use std::future::Future; use std::pin::Pin; use std::sync::{Arc, Mutex}; use std::sync::atomic::{AtomicU64, Ordering}; use std::task::{Context, Poll, Wake, Waker}; struct Yield(u32); impl Future for Yield { type Output = (); fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> { if self.0 == 0 { Poll::Ready(()) } else { self.0 -= 1; cx.waker().wake_by_ref(); Poll::Pending } } } type Queue = Arc<Mutex<std::collections::VecDeque<Arc<Task>>>>; struct Task { fut: Mutex<Option<Pin<Box<dyn Future<Output = u64> + Send>>>>, queue: Queue } impl Wake for Task { fn wake(self: Arc<Self>) { let queue = self.queue.clone(); queue.lock().unwrap().push_back(self); } } async fn work(seed: u64, id: u64, yields: u32) -> u64 { let mut acc = seed ^ id; for i in 0..yields { Yield(i % 3).await; acc = mix(acc, i as u64); } acc } let seed: u64 = $0; let queue: Queue = Arc::new(Mutex::new(std::collections::VecDeque::new())); let results: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new())); for id in 0..TASKSu64 { let results = results.clone(); let fut: Pin<Box<dyn Future<Output = u64> + Send>> = Box::pin(async move { let v = work(seed, id, (id % 5) as u32 + 1).await; results.lock().unwrap().push((id, v)); v }); let task = Arc::new(Task { fut: Mutex::new(Some(fut)), queue: queue.clone() }); queue.lock().unwrap().push_back(task); } let remaining = AtomicU64::new(TASKS); std::thread::scope(|s| { for _ in 0..THREADS { let (queue, remaining) = (&queue, &remaining); s.spawn(move || { while remaining.load(Ordering::Acquire) > 0 { let next = queue.lock().unwrap().pop_front(); let Some(task) = next else { std::thread::yield_now(); continue; }; let waker = Waker::from(task.clone()); let mut cx = Context::from_waker(&waker); let mut slot = task.fut.lock().unwrap(); if let Some(mut fut) = slot.take() { match fut.as_mut().poll(&mut cx) { Poll::Ready(_) => { remaining.fetch_sub(1, Ordering::AcqRel); } Poll::Pending => *slot = Some(fut), } } } }); } }); let mut got = results.lock().unwrap().clone(); got.sort(); *h = mix(*h, got.iter().fold(got.len() as u64, |a, (i, v)| mix(a, i ^ v))); }"#
+            .replace("TASKS", &tasks.to_string())
+            .replace("THREADS", &threads.to_string());
+        out.push(Stmt::line(template, vec![seed]));
     }
 }
