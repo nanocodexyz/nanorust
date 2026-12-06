@@ -202,7 +202,7 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
         Err(CompileError::Failed(detail)) if detail.contains("LLVM ERROR") => {
             stats.notes.push(format!(
                 "llvm note seed={seed} the LLVM reference crashed: {}",
-                first_line_with_error(&detail)
+                detail.lines().find(|line| line.contains("LLVM ERROR")).unwrap_or("")
             ));
             return Ok(());
         }

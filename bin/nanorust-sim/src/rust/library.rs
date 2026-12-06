@@ -3,7 +3,8 @@ use super::expr::Gen;
 
 impl Gen {
     pub fn library_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3, 3, 4]) {
+        match self.prng.weighted(&[3, 3, 3, 3, 3, 3, 2, 3, 3, 4, 4]) {
+            10 => self.layouts(out),
             9 => self.concurrency(out),
             8 => self.seen_sets(out),
             0 => self.deque_heap(out),
@@ -153,5 +154,26 @@ impl Gen {
             ),
         };
         out.push(Stmt::line(template, vec![seed]));
+    }
+    fn layouts(&mut self, out: &mut Vec<Stmt>) {
+        let x = self.expr(&Ty::u64(), 2);
+        let template = match self.prng.below(5) {
+            0 => {
+                r#"{ let x: u64 = $0; let a: Option<Box<u64>> = if x % 3 == 0 { None } else { Some(Box::new(x)) }; let b: Option<&u64> = a.as_deref(); let c: Option<std::num::NonZeroU32> = std::num::NonZeroU32::new((x >> 7) as u32 & 0xff); let d: Option<Option<bool>> = match x % 4 { 0 => None, 1 => Some(None), 2 => Some(Some(false)), _ => Some(Some(true)) }; let e: Result<u8, std::cmp::Ordering> = if x % 5 < 2 { Ok(x as u8) } else { Err((x % 3).cmp(&1)) }; let sizes = [std::mem::size_of_val(&a), std::mem::size_of_val(&b), std::mem::size_of_val(&c), std::mem::size_of_val(&d), std::mem::size_of_val(&e)]; let tag = format!("{:?}|{:?}|{:?}|{:?}|{:?}", b, c, d, e, sizes); *h = mix(*h, tag.hsh() ^ b.copied().unwrap_or(7) ^ c.map_or(0, |n| n.get() as u64)); }"#
+            }
+            1 => {
+                r#"{ #[repr(u8)] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)] enum Op { Nop = 0, Push = 3, Pop = 4, Jump = 200, Halt = 255 } let x: u64 = $0; let ops: Vec<Op> = (0..12u64).map(|i| match (x >> (i * 5)) % 5 { 0 => Op::Nop, 1 => Op::Push, 2 => Op::Pop, 3 => Op::Jump, _ => Op::Halt }).collect(); let bytes: Vec<u8> = ops.iter().map(|o| *o as u8).collect(); let back: Vec<Op> = bytes.iter().map(|b| match b { 0 => Op::Nop, 3 => Op::Push, 4 => Op::Pop, 200 => Op::Jump, _ => Op::Halt }).collect(); let shape = match back.as_slice() { [] => 0u64, [only] => *only as u64, [first, .., last] if first == last => 1000, [first @ (Op::Push | Op::Pop), rest @ ..] => 2000 + *first as u64 + rest.len() as u64, [_, middle @ .., _] => 3000 + middle.len() as u64 }; let mut sorted = back.clone(); sorted.sort_unstable_by_key(|o| std::cmp::Reverse(*o)); let raw: [u8; 2] = unsafe { std::mem::transmute::<u16, [u8; 2]>(u16::from_le_bytes([bytes[0], bytes[1]])) }; *h = mix(*h, g_fold(&bytes, shape ^ format!("{:?}", sorted).len() as u64 ^ raw[1] as u64)); }"#
+            }
+            2 => {
+                r#"{ let x: u64 = $0; let text = format!("k{}={:x};n={:o}; w={:>width$}|{:<w2$.prec$}", x % 97, x, x % 4096, x % 1000, (x % 10000) as f64 / 7.0, width = (x % 9) as usize, w2 = 10, prec = (x % 4) as usize); let mut fields: Vec<(String, u64)> = Vec::new(); for part in text.split(';') { if let Some((k, v)) = part.trim().split_once('=') { let radix = if k.starts_with('k') { 16 } else { 8 }; let digits: String = v.chars().take_while(|c| c.is_ascii_hexdigit()).collect(); fields.push((k.to_string(), u64::from_str_radix(&digits, radix).unwrap_or(1))); } } let mut out = String::with_capacity(64); { use std::fmt::Write as _; for (k, v) in &fields { let _ = write!(out, "{k}:{v:08};"); } } let tail = text.rsplit('|').next().unwrap_or("").trim_matches(' ').to_string(); *h = mix(*h, out.hsh() ^ tail.hsh() ^ fields.len() as u64); println!("{}", out); }"#
+            }
+            3 => {
+                r#"{ let x: u64 = $0; let boxed: Box<[u32]> = (0..(x % 9) as u32).map(|i| i.wrapping_mul(x as u32)).collect(); let shared: std::rc::Rc<[u32]> = std::rc::Rc::from(&boxed[..]); let name: std::sync::Arc<str> = std::sync::Arc::from(format!("n{}", x % 1000).as_str()); let items: Vec<Box<dyn std::any::Any>> = vec![Box::new(x), Box::new(name.clone()), Box::new(boxed.len() as u8), Box::new(std::num::Wrapping(x as u16) * std::num::Wrapping(321))]; let mut acc = 0u64; for item in &items { if let Some(v) = item.downcast_ref::<u64>() { acc = mix(acc, *v); } else if let Some(s) = item.downcast_ref::<std::sync::Arc<str>>() { acc = mix(acc, s.len() as u64); } else if let Some(w) = item.downcast_ref::<std::num::Wrapping<u16>>() { acc = mix(acc, w.0 as u64); } else if item.is::<u8>() { acc = mix(acc, 99); } } *h = mix(*h, acc ^ g_fold(&shared, std::rc::Rc::strong_count(&shared) as u64) ^ name.len() as u64); }"#
+            }
+            _ => {
+                r#"{ #[derive(Default, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)] struct Key<T> { id: u32, tag: Option<T>, _m: std::marker::PhantomData<fn() -> T> } fn bucket<T>(keys: &[Key<T>]) -> std::collections::BTreeMap<u32, usize> where T: Clone + Ord { let mut m = std::collections::BTreeMap::new(); for k in keys { *m.entry(k.id % 5).or_insert(0) += 1; } m } let x: u64 = $0; let keys: Vec<Key<u16>> = (0..(x % 13)).map(|i| Key { id: x.rotate_left(i as u32 * 3) as u32, tag: if i % 3 == 0 { None } else { Some(i as u16) }, ..Default::default() }).collect(); let mut sorted = keys.clone(); sorted.sort(); sorted.dedup(); let hashed = { use std::hash::{Hash, Hasher}; let mut s = Fnv::default(); sorted.hash(&mut s); s.finish() }; *h = mix(*h, hashed ^ bucket(&keys).iter().fold(0u64, |a, (k, v)| mix(a, (*k as u64) << 8 | *v as u64)) ^ format!("{:?}", sorted.first()).len() as u64); }"#
+            }
+        };
+        out.push(Stmt::line(template, vec![x]));
     }
 }
