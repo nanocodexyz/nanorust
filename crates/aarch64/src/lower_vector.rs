@@ -1,7 +1,7 @@
 use crate::inst::{CselOp, Inst, MulOp};
 use crate::lower::{Lower, Lowered, Vals, unsupported};
 use crate::minst::{def, mod_, use_, v, x};
-use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShiftOp};
+use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShaTwoOp, ShiftOp};
 use crate::regs::{Cond, Fp, Reg as Hw, Size};
 use nanorust_codegen::{RegClass, VReg};
 use nanorust_ir::{ArmOp, Inst as IrInst, Lanes, Value, VectorOp, VectorShiftOp, X86Op};
@@ -592,6 +592,29 @@ impl Lower<'_> {
             self.copy(RegClass::Float, dst, product);
             return Ok(());
         }
+        if op == ArmOp::Sha1h {
+            let source = self.get_one(args[0])?;
+            let (low, rotated) = (self.float(), self.float());
+            self.gpr_to_low(low, source);
+            self.neon(
+                Neon::ShaTwo {
+                    op: ShaTwoOp::Sha1h,
+                    rd: v(0),
+                    rn: v(1),
+                },
+                &[def(rotated), use_(low)],
+            );
+            self.neon(
+                Neon::Umov {
+                    elem: Elem::S,
+                    rd: x(0),
+                    rn: v(1),
+                    index: 0,
+                },
+                &[def(dst), use_(rotated)],
+            );
+            return Ok(());
+        }
         let first = self.get_one(args[0])?;
         let result = self.float();
         match op {
@@ -619,22 +642,44 @@ impl Lower<'_> {
                     &[mod_(result), use_(key)],
                 );
             }
-            ArmOp::Sha256su0 | ArmOp::Sha512su0 => {
+            ArmOp::Sha1su1 | ArmOp::Sha256su0 | ArmOp::Sha512su0 => {
                 let second = self.get_one(args[1])?;
                 self.copy(RegClass::Float, result, first);
                 self.neon(
-                    Neon::ShaSu0 {
-                        wide: op == ArmOp::Sha512su0,
+                    Neon::ShaTwo {
+                        op: match op {
+                            ArmOp::Sha1su1 => ShaTwoOp::Sha1su1,
+                            ArmOp::Sha256su0 => ShaTwoOp::Sha256su0,
+                            _ => ShaTwoOp::Sha512su0,
+                        },
                         rd: v(0),
                         rn: v(1),
                     },
                     &[mod_(result), use_(second)],
                 );
             }
-            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 | ArmOp::Sha512h | ArmOp::Sha512h2 | ArmOp::Sha512su1 => {
-                let second = self.get_one(args[1])?;
+            ArmOp::Sha1c
+            | ArmOp::Sha1p
+            | ArmOp::Sha1m
+            | ArmOp::Sha1su0
+            | ArmOp::Sha256h
+            | ArmOp::Sha256h2
+            | ArmOp::Sha256su1
+            | ArmOp::Sha512h
+            | ArmOp::Sha512h2
+            | ArmOp::Sha512su1 => {
+                let mut second = self.get_one(args[1])?;
+                if matches!(op, ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m) {
+                    let low = self.float();
+                    self.gpr_to_low(low, second);
+                    second = low;
+                }
                 let third = self.get_one(args[2])?;
                 let sha = match op {
+                    ArmOp::Sha1c => ShaOp::Sha1c,
+                    ArmOp::Sha1p => ShaOp::Sha1p,
+                    ArmOp::Sha1m => ShaOp::Sha1m,
+                    ArmOp::Sha1su0 => ShaOp::Sha1su0,
                     ArmOp::Sha256h => ShaOp::Sha256h,
                     ArmOp::Sha256h2 => ShaOp::Sha256h2,
                     ArmOp::Sha256su1 => ShaOp::Sha256su1,

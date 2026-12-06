@@ -281,6 +281,12 @@ named_enum!(ArmOp {
     Aesd = "aesd",
     Aesmc = "aesmc",
     Aesimc = "aesimc",
+    Sha1c = "sha1c",
+    Sha1p = "sha1p",
+    Sha1m = "sha1m",
+    Sha1h = "sha1h",
+    Sha1su0 = "sha1su0",
+    Sha1su1 = "sha1su1",
     Sha256h = "sha256h",
     Sha256h2 = "sha256h2",
     Sha256su0 = "sha256su0",
@@ -303,8 +309,17 @@ named_enum!(ArmOp {
 impl ArmOp {
     pub fn arity(self) -> usize {
         match self {
-            ArmOp::Aesmc | ArmOp::Aesimc => 1,
-            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 | ArmOp::Sha512h | ArmOp::Sha512h2 | ArmOp::Sha512su1 => 3,
+            ArmOp::Aesmc | ArmOp::Aesimc | ArmOp::Sha1h => 1,
+            ArmOp::Sha1c
+            | ArmOp::Sha1p
+            | ArmOp::Sha1m
+            | ArmOp::Sha1su0
+            | ArmOp::Sha256h
+            | ArmOp::Sha256h2
+            | ArmOp::Sha256su1
+            | ArmOp::Sha512h
+            | ArmOp::Sha512h2
+            | ArmOp::Sha512su1 => 3,
             _ => 2,
         }
     }
@@ -312,6 +327,8 @@ impl ArmOp {
     pub fn operand_types(self) -> [Type; 3] {
         match self {
             ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
+            ArmOp::Sha1h => [Type::I32, Type::I32, Type::I32],
+            ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => [Type::V128, Type::I32, Type::V128],
             ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32],
             ArmOp::Crc32b | ArmOp::Crc32h | ArmOp::Crc32w | ArmOp::Crc32cb | ArmOp::Crc32ch | ArmOp::Crc32cw => {
                 [Type::I32, Type::I32, Type::I32]
@@ -321,7 +338,11 @@ impl ArmOp {
     }
 
     pub fn result_type(self) -> Type {
-        if self.crc_bytes().is_some() { Type::I32 } else { Type::V128 }
+        if self.crc_bytes().is_some() || self == ArmOp::Sha1h {
+            Type::I32
+        } else {
+            Type::V128
+        }
     }
 
     pub fn crc_bytes(self) -> Option<(u32, bool)> {
@@ -364,6 +385,18 @@ impl ArmOp {
             ArmOp::Aesd => sub_bytes(inv_shift_rows(a ^ b), true),
             ArmOp::Aesmc => mix_columns(a, false),
             ArmOp::Aesimc => mix_columns(a, true),
+            ArmOp::Sha1c | ArmOp::Sha1p | ArmOp::Sha1m => sha1_hash(self, a, b as u32, args[2]),
+            ArmOp::Sha1h => u128::from((a as u32).rotate_left(30)),
+            ArmOp::Sha1su0 => ((b << 64) | (a >> 64)) ^ a ^ args[2],
+            ArmOp::Sha1su1 => {
+                let t = a ^ (b >> 32);
+                let mut out = [0u32; 4];
+                for (index, word) in out.iter_mut().enumerate() {
+                    *word = dword(t, index as u32).rotate_left(1);
+                }
+                out[3] ^= dword(t, 0).rotate_left(2);
+                words(out)
+            }
             ArmOp::Sha256h => sha256_hash(a, b, args[2]).0,
             ArmOp::Sha256h2 => sha256_hash(b, a, args[2]).1,
             ArmOp::Sha256su0 => {
@@ -401,6 +434,28 @@ impl ArmOp {
             _ => unreachable!("crc operations return above"),
         }
     }
+}
+
+fn sha1_hash(op: ArmOp, abcd: u128, e: u32, wk: u128) -> u128 {
+    let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
+    let mut x = [dword(abcd, 0), dword(abcd, 1), dword(abcd, 2), dword(abcd, 3)];
+    let mut y = e;
+    for round in 0..4 {
+        let (b, c, d) = (x[1], x[2], x[3]);
+        let f = match op {
+            ArmOp::Sha1c => ((c ^ d) & b) ^ d,
+            ArmOp::Sha1p => b ^ c ^ d,
+            _ => (b & c) | ((b | c) & d),
+        };
+        y = y.wrapping_add(x[0].rotate_left(5)).wrapping_add(f).wrapping_add(dword(wk, round));
+        x[1] = x[1].rotate_left(30);
+        let spill = x[3];
+        x = [y, x[0], x[1], x[2]];
+        y = spill;
+    }
+    x.iter().enumerate().fold(0u128, |vector, (index, value)| {
+        Lanes::I32x4.set(vector, index as u32, u128::from(*value))
+    })
 }
 
 fn sha512(op: ArmOp, w: [u64; 2], x: [u64; 2], y: [u64; 2]) -> (u64, u64) {

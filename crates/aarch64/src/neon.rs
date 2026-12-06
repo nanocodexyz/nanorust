@@ -523,8 +523,8 @@ pub enum Neon {
         rn: Reg,
         rm: Reg,
     },
-    ShaSu0 {
-        wide: bool,
+    ShaTwo {
+        op: ShaTwoOp,
         rd: Reg,
         rn: Reg,
     },
@@ -553,12 +553,24 @@ pub enum AesOp {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ShaOp {
+    Sha1c,
+    Sha1p,
+    Sha1m,
+    Sha1su0,
     Sha256h,
     Sha256h2,
     Sha256su1,
     Sha512h,
     Sha512h2,
     Sha512su1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ShaTwoOp {
+    Sha1h,
+    Sha1su1,
+    Sha256su0,
+    Sha512su0,
 }
 
 fn vr(reg: Reg, what: &'static str) -> Encoded {
@@ -658,6 +670,10 @@ impl Neon {
             }
             Neon::Sha { op, rd, rn, rm } => {
                 let opcode = match op {
+                    ShaOp::Sha1c => 0x5e00_0000,
+                    ShaOp::Sha1p => 0x5e00_1000,
+                    ShaOp::Sha1m => 0x5e00_2000,
+                    ShaOp::Sha1su0 => 0x5e00_3000,
                     ShaOp::Sha256h => 0x5e00_4000,
                     ShaOp::Sha256h2 => 0x5e00_5000,
                     ShaOp::Sha256su1 => 0x5e00_6000,
@@ -667,8 +683,13 @@ impl Neon {
                 };
                 Ok(opcode | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
             }
-            Neon::ShaSu0 { wide, rd, rn } => {
-                let opcode = if wide { 0xcec0_8000 } else { 0x5e28_2800 };
+            Neon::ShaTwo { op, rd, rn } => {
+                let opcode = match op {
+                    ShaTwoOp::Sha1h => 0x5e28_0800,
+                    ShaTwoOp::Sha1su1 => 0x5e28_1800,
+                    ShaTwoOp::Sha256su0 => 0x5e28_2800,
+                    ShaTwoOp::Sha512su0 => 0xcec0_8000,
+                };
                 Ok(opcode | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
             }
             Neon::Pmull { high, rd, rn, rm } => {
@@ -741,6 +762,10 @@ impl Neon {
             }
             Neon::Sha { op, rd, rn, rm } => {
                 let (name, arrangement, scalar) = match op {
+                    ShaOp::Sha1c => ("sha1c", "4s", true),
+                    ShaOp::Sha1p => ("sha1p", "4s", true),
+                    ShaOp::Sha1m => ("sha1m", "4s", true),
+                    ShaOp::Sha1su0 => ("sha1su0", "4s", false),
                     ShaOp::Sha256h => ("sha256h", "4s", true),
                     ShaOp::Sha256h2 => ("sha256h2", "4s", true),
                     ShaOp::Sha256su1 => ("sha256su1", "4s", false),
@@ -748,11 +773,12 @@ impl Neon {
                     ShaOp::Sha512h2 => ("sha512h2", "2d", true),
                     ShaOp::Sha512su1 => ("sha512su1", "2d", false),
                 };
+                let middle = if matches!(op, ShaOp::Sha1c | ShaOp::Sha1p | ShaOp::Sha1m) { 's' } else { 'q' };
                 if scalar {
                     format!(
                         "{name} {}, {}, {}.{arrangement}",
                         rd.vector_name('q'),
-                        rn.vector_name('q'),
+                        rn.vector_name(middle),
                         rm.vector_name('v')
                     )
                 } else {
@@ -764,8 +790,13 @@ impl Neon {
                     )
                 }
             }
-            Neon::ShaSu0 { wide, rd, rn } => {
-                let (name, arrangement) = if wide { ("sha512su0", "2d") } else { ("sha256su0", "4s") };
+            Neon::ShaTwo { op, rd, rn } => {
+                let (name, arrangement) = match op {
+                    ShaTwoOp::Sha1h => return format!("sha1h {}, {}", rd.vector_name('s'), rn.vector_name('s')),
+                    ShaTwoOp::Sha1su1 => ("sha1su1", "4s"),
+                    ShaTwoOp::Sha256su0 => ("sha256su0", "4s"),
+                    ShaTwoOp::Sha512su0 => ("sha512su0", "2d"),
+                };
                 format!(
                     "{name} {}.{arrangement}, {}.{arrangement}",
                     rd.vector_name('v'),
@@ -887,8 +918,8 @@ impl Neon {
                 rn: g(rn),
                 rm: g(rm),
             },
-            Neon::ShaSu0 { wide, rd, rn } => Neon::ShaSu0 {
-                wide,
+            Neon::ShaTwo { op, rd, rn } => Neon::ShaTwo {
+                op,
                 rd: g(rd),
                 rn: g(rn),
             },
@@ -928,6 +959,10 @@ impl Neon {
                 },
                 1 => Neon::Sha {
                     op: rng.pick(&[
+                        ShaOp::Sha1c,
+                        ShaOp::Sha1p,
+                        ShaOp::Sha1m,
+                        ShaOp::Sha1su0,
                         ShaOp::Sha256h,
                         ShaOp::Sha256h2,
                         ShaOp::Sha256su1,
@@ -939,8 +974,8 @@ impl Neon {
                     rn: v(rng),
                     rm: v(rng),
                 },
-                2 => Neon::ShaSu0 {
-                    wide: rng.chance(1, 2),
+                2 => Neon::ShaTwo {
+                    op: rng.pick(&[ShaTwoOp::Sha1h, ShaTwoOp::Sha1su1, ShaTwoOp::Sha256su0, ShaTwoOp::Sha512su0]),
                     rd: v(rng),
                     rn: v(rng),
                 },
