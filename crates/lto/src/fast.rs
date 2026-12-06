@@ -382,6 +382,43 @@ pub struct Generated {
     ids: Vec<FnId>,
 }
 
+pub const SHELL_CHUNK_ITEMS: usize = 4096;
+
+fn parallel_map<T: Sync, U: Send>(items: &[T], threads: usize, map: &(dyn Fn(&T) -> U + Sync)) -> Vec<U> {
+    if threads == 1 || items.len() <= SHELL_CHUNK_ITEMS {
+        return items.iter().map(map).collect();
+    }
+    let chunks: Vec<&[T]> = items.chunks(SHELL_CHUNK_ITEMS).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<(usize, Vec<U>)> = Vec::with_capacity(chunks.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(chunks.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(index) else {
+                            break;
+                        };
+                        done.push((index, chunk.iter().map(map).collect::<Vec<U>>()));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            parts.extend(worker.join().expect("shell worker panicked"));
+        }
+    });
+    parts.sort_by_key(|(index, _)| *index);
+    let mut out = Vec::with_capacity(items.len());
+    for (_, part) in parts {
+        out.extend(part);
+    }
+    out
+}
+
 pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), LtoError> {
     let mut prepared = prepare(input)?;
     let generated = generate(&mut prepared, input)?;
@@ -491,8 +528,14 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut own_data_slots: Vec<(usize, usize)> = Vec::new();
     for (index, data) in own.datas.iter().enumerate() {
         let empty = Data {
+            name: data.name.clone(),
+            linkage: data.linkage,
+            visibility: data.visibility,
+            align: data.align,
+            mutable: data.mutable,
+            tls: data.tls,
+            section: data.section.clone(),
             init: None,
-            ..data.clone()
         };
         if data.linkage == Linkage::Local {
             let name = names.unique_local(&data.name);
@@ -648,14 +691,31 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut srcs: Vec<Src> = Vec::new();
     let mut defined: Vec<bool> = Vec::new();
     let mut sigs: Vec<&Signature> = Vec::new();
+    let mut live_func_list: Vec<usize> = Vec::new();
     for (index, function) in funcs.iter().enumerate() {
         if !live_funcs[index] {
             stats.removed_funcs += 1;
             continue;
         }
-        func_of_m[index] = shell.funcs.len() as u32;
+        func_of_m[index] = live_func_list.len() as u32;
+        live_func_list.push(index);
         sigs.push(function.sig);
-        shell.funcs.push(Function {
+        srcs.push(function.src);
+        defined.push(function.src != Src::None);
+    }
+    let mut live_data_list: Vec<usize> = Vec::new();
+    for index in 0..datas.len() {
+        if !live_datas[index] {
+            stats.removed_datas += 1;
+            continue;
+        }
+        data_of_m[index] = live_data_list.len() as u32;
+        live_data_list.push(index);
+    }
+    let threads = input.threads.max(1);
+    let build_function = |index: &usize| {
+        let function = &funcs[*index];
+        Function {
             name: function.name.to_string(),
             sig: Signature {
                 call_conv: CallConv::C,
@@ -669,37 +729,36 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             inline: function.inline,
             cold: function.cold,
             body: None,
-        });
-        srcs.push(function.src);
-        defined.push(function.src != Src::None);
-    }
-    let mut live_data_count = 0u32;
-    for index in 0..datas.len() {
-        if !live_datas[index] {
-            stats.removed_datas += 1;
-            continue;
         }
-        data_of_m[index] = live_data_count;
-        live_data_count += 1;
-    }
-    for (index, item) in datas.iter().enumerate() {
-        if !live_datas[index] {
-            continue;
-        }
-        let mut data = item.data().clone();
-        data.linkage = item.linkage;
+    };
+    let (func_of_m_ref, data_of_m_ref) = (&func_of_m, &data_of_m);
+    let build_data = |index: &usize| {
+        let item = &datas[*index];
+        let source = item.data();
+        let mut data = Data {
+            name: source.name.clone(),
+            linkage: item.linkage,
+            visibility: source.visibility,
+            align: source.align,
+            mutable: source.mutable,
+            tls: source.tls,
+            section: source.section.clone(),
+            init: source.init.clone(),
+        };
         if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
             for reloc in relocs.iter_mut() {
                 let (id, target) = match reloc.target {
-                    SymbolRef::Func(func) => (func_of_m[func.index()], SymbolRef::Func(FuncId(func_of_m[func.index()]))),
-                    SymbolRef::Data(data) => (data_of_m[data.index()], SymbolRef::Data(DataId(data_of_m[data.index()]))),
+                    SymbolRef::Func(func) => (func_of_m_ref[func.index()], SymbolRef::Func(FuncId(func_of_m_ref[func.index()]))),
+                    SymbolRef::Data(data) => (data_of_m_ref[data.index()], SymbolRef::Data(DataId(data_of_m_ref[data.index()]))),
                 };
                 assert!(id != DEAD, "live data refers only to live symbols");
                 reloc.target = target;
             }
         }
-        shell.datas.push(data);
-    }
+        data
+    };
+    shell.funcs = parallel_map(&live_func_list, threads, &build_function);
+    shell.datas = parallel_map(&live_data_list, threads, &build_data);
     drop(funcs);
     stats.functions = shell.funcs.len();
     stats.own_live = srcs.iter().filter(|src| matches!(src, Src::Own(_))).count();
