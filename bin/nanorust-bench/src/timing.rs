@@ -72,7 +72,10 @@ fn missing(options: &Options, need: &str) -> Fallible<()> {
                 .arg("-p")
                 .output()
                 .map_err(|error| format!("ldconfig: {error}"))?;
-            String::from_utf8_lossy(&output.stdout).contains(&format!("{name}."))
+            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                let library = line.trim_start();
+                library.starts_with(&format!("{name}.")) || library.starts_with(&format!("{name}-"))
+            })
         }
         _ => return Err(format!("need {need:?}: kind is not target, program or library")),
     };
