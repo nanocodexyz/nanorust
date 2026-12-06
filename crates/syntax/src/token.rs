@@ -235,24 +235,40 @@ const fn slot(key: u64) -> usize {
     (key.wrapping_mul(KEYWORD_MULTIPLIER) >> 57) as usize
 }
 
-const fn keyword_table() -> [(u64, T, Edition); KEYWORD_SLOTS] {
-    let mut table = [(0u64, T::Ident, Edition::E2015); KEYWORD_SLOTS];
+const fn keyword_keys() -> [u64; KEYWORD_SLOTS] {
+    let mut table = [u64::MAX; KEYWORD_SLOTS];
     let mut at = 0;
     while at < KEYWORDS.len() {
-        let (text, kind, edition) = KEYWORDS[at];
+        let (text, _, _) = KEYWORDS[at];
         let key = pack(text);
         let index = slot(key);
-        assert!(table[index].0 == 0);
-        table[index] = (key, kind, edition);
+        assert!(table[index] == u64::MAX);
+        table[index] = key;
         at += 1;
     }
     table
 }
 
-static KEYWORD_TABLE: [(u64, T, Edition); KEYWORD_SLOTS] = keyword_table();
+const fn keyword_values() -> [(T, Edition); KEYWORD_SLOTS] {
+    let mut table = [(T::Ident, Edition::E2015); KEYWORD_SLOTS];
+    let mut at = 0;
+    while at < KEYWORDS.len() {
+        let (text, kind, edition) = KEYWORDS[at];
+        let key = pack(text);
+        let index = slot(key);
+        table[index] = (kind, edition);
+        at += 1;
+    }
+    table
+}
 
-#[inline]
+static KEYWORD_KEYS: [u64; KEYWORD_SLOTS] = keyword_keys();
+static KEYWORD_VALUES: [(T, Edition); KEYWORD_SLOTS] = keyword_values();
+
+#[inline(always)]
 pub fn keyword_packed(key: u64, edition: Edition) -> T {
-    let (candidate, kind, since) = KEYWORD_TABLE[slot(key)];
+    let index = slot(key);
+    let candidate = KEYWORD_KEYS[index];
+    let (kind, since) = KEYWORD_VALUES[index];
     if candidate == key && edition >= since { kind } else { T::Ident }
 }

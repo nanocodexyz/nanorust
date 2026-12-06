@@ -31,76 +31,189 @@ pub struct P<'a> {
     pub pos: usize,
     pub last: usize,
     pub ast: &'a mut Ast,
+    ast_len: usize,
+    ast_cap: usize,
+    ast_kind: *mut N,
+    ast_lo: *mut u32,
+    ast_hi: *mut u32,
+    ast_size: *mut u32,
     pub edition: Edition,
     pub depth: u32,
 }
 
+impl Drop for P<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            self.ast.kind.set_len(self.ast_len);
+            self.ast.lo.set_len(self.ast_len);
+            self.ast.hi.set_len(self.ast_len);
+            self.ast.size.set_len(self.ast_len);
+        }
+    }
+}
+
 pub fn parse(tokens: &Tokens, source: &str, edition: Edition, ast: &mut Ast) {
     ast.clear();
-    let estimate = tokens.kind.len() / 2 + 8;
-    ast.kind.reserve(estimate);
-    ast.lo.reserve(estimate);
-    ast.hi.reserve(estimate);
-    ast.size.reserve(estimate);
     assert!(!tokens.kind.is_empty());
-    let mut p = P {
-        k: &tokens.kind,
-        s: &tokens.start,
-        e: &tokens.end,
-        src: source.as_bytes(),
-        pos: 0,
-        last: tokens.kind.len() - 1,
-        ast,
-        edition,
-        depth: 0,
-    };
+    assert!(tokens.kind.len() == tokens.start.len() && tokens.kind.len() == tokens.end.len());
+    let last = tokens.kind.len() - 1;
+    assert!(tokens.kind[last] == T::Eof);
     if let Some(error) = tokens.errors.first() {
         let token = tokens.start.partition_point(|&start| start < error.offset) as u32;
-        p.ast.error = Some(ParseError { token, what: error.what });
+        ast.error = Some(ParseError { token, what: error.what });
         return;
     }
+    let estimate = tokens.kind.len() * 3 / 4 + 32;
+    let mut p = P::new(tokens, source, edition, 0, ast, estimate);
     let _ = p.file();
 }
 
 impl<'a> P<'a> {
-    #[inline]
-    pub fn k(&self) -> T {
-        self.k[self.pos]
+    fn new(tokens: &'a Tokens, source: &'a str, edition: Edition, pos: usize, ast: &'a mut Ast, reserve: usize) -> Self {
+        let ast_len = ast.kind.len();
+        if ast.kind.capacity() < ast_len + reserve {
+            ast.kind.reserve(reserve);
+        }
+        if ast.lo.capacity() < ast_len + reserve {
+            ast.lo.reserve(reserve);
+        }
+        if ast.hi.capacity() < ast_len + reserve {
+            ast.hi.reserve(reserve);
+        }
+        if ast.size.capacity() < ast_len + reserve {
+            ast.size.reserve(reserve);
+        }
+        let ast_cap = ast
+            .kind
+            .capacity()
+            .min(ast.lo.capacity())
+            .min(ast.hi.capacity())
+            .min(ast.size.capacity());
+        let ast_kind = ast.kind.as_mut_ptr();
+        let ast_lo = ast.lo.as_mut_ptr();
+        let ast_hi = ast.hi.as_mut_ptr();
+        let ast_size = ast.size.as_mut_ptr();
+        P {
+            k: &tokens.kind,
+            s: &tokens.start,
+            e: &tokens.end,
+            src: source.as_bytes(),
+            pos,
+            last: tokens.kind.len() - 1,
+            ast,
+            ast_len,
+            ast_cap,
+            ast_kind,
+            ast_lo,
+            ast_hi,
+            ast_size,
+            edition,
+            depth: 0,
+        }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn grow_ast(&mut self) {
+        let target = (self.ast_cap.max(32) * 2).max(self.ast_len + 64);
+        let add = target - self.ast_len;
+        unsafe {
+            self.ast.kind.set_len(self.ast_len);
+            self.ast.lo.set_len(self.ast_len);
+            self.ast.hi.set_len(self.ast_len);
+            self.ast.size.set_len(self.ast_len);
+        }
+        self.ast.kind.reserve(add);
+        self.ast.lo.reserve(add);
+        self.ast.hi.reserve(add);
+        self.ast.size.reserve(add);
+        self.ast_kind = self.ast.kind.as_mut_ptr();
+        self.ast_lo = self.ast.lo.as_mut_ptr();
+        self.ast_hi = self.ast.hi.as_mut_ptr();
+        self.ast_size = self.ast.size.as_mut_ptr();
+        self.ast_cap = self
+            .ast
+            .kind
+            .capacity()
+            .min(self.ast.lo.capacity())
+            .min(self.ast.hi.capacity())
+            .min(self.ast.size.capacity());
+    }
+
+    #[inline(always)]
+    pub fn last_kind(&self) -> N {
+        debug_assert!(self.ast_len > 0);
+        unsafe { *self.ast_kind.add(self.ast_len - 1) }
+    }
+
+    #[inline(always)]
+    pub fn set_last_kind(&mut self, kind: N) {
+        debug_assert!(self.ast_len > 0);
+        unsafe {
+            *self.ast_kind.add(self.ast_len - 1) = kind;
+        }
+    }
+
+    #[inline(always)]
+    pub fn pop_last(&mut self) -> N {
+        debug_assert!(self.ast_len > 0);
+        self.ast_len -= 1;
+        unsafe { *self.ast_kind.add(self.ast_len) }
+    }
+
+    #[inline(always)]
+    pub fn prepend_attrs_to_last(&mut self, attrs: usize, lo: usize) {
+        debug_assert!(self.ast_len > 0);
+        let last = self.ast_len - 1;
+        unsafe {
+            *self.ast_size.add(last) += attrs as u32;
+            *self.ast_lo.add(last) = lo as u32;
+        }
+    }
+
+    #[inline(always)]
+    pub fn k(&self) -> T {
+        unsafe { *self.k.get_unchecked(self.pos) }
+    }
+
+    #[inline(always)]
     pub fn nth(&self, n: usize) -> T {
         let at = self.pos + n;
-        if at < self.last { self.k[at] } else { T::Eof }
+        if at < self.last {
+            unsafe { *self.k.get_unchecked(at) }
+        } else {
+            T::Eof
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn joint(&self, at: usize) -> bool {
-        at < self.last && self.e[at] == self.s[at + 1]
+        at < self.last && unsafe { *self.e.get_unchecked(at) == *self.s.get_unchecked(at + 1) }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at(&self, t: T) -> bool {
-        self.k[self.pos] == t
+        self.k() == t
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at2(&self, a: T, b: T) -> bool {
         self.k() == a && self.nth(1) == b && self.joint(self.pos)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at3(&self, a: T, b: T, c: T) -> bool {
         self.at2(a, b) && self.nth(2) == c && self.joint(self.pos + 1)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn bump(&mut self) {
-        assert!(self.pos < self.last);
+        debug_assert!(self.pos < self.last);
         self.pos += 1;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn eat(&mut self, t: T) -> bool {
         if self.at(t) {
             self.pos += 1;
@@ -110,7 +223,7 @@ impl<'a> P<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn eat2(&mut self, a: T, b: T) -> bool {
         if self.at2(a, b) {
             self.pos += 2;
@@ -120,11 +233,13 @@ impl<'a> P<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn expect(&mut self, t: T, what: &'static str) -> R {
         if self.eat(t) { Ok(()) } else { self.err(what) }
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn err<X>(&mut self, what: &'static str) -> Result<X, Stop> {
         if self.ast.error.is_none() {
             self.ast.error = Some(ParseError {
@@ -135,33 +250,42 @@ impl<'a> P<'a> {
         Err(Stop)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn text(&self, at: usize) -> &'a [u8] {
-        &self.src[self.s[at] as usize..self.e[at] as usize]
+        let s = unsafe { *self.s.get_unchecked(at) } as usize;
+        let e = unsafe { *self.e.get_unchecked(at) } as usize;
+        unsafe { self.src.get_unchecked(s..e) }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn at_word(&self, word: &[u8]) -> bool {
         self.k() == T::Ident && self.text(self.pos) == word
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn nth_word(&self, n: usize, word: &[u8]) -> bool {
         self.nth(n) == T::Ident && self.text(self.pos + n) == word
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn mark(&self) -> usize {
-        self.ast.kind.len()
+        self.ast_len
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn finish(&mut self, kind: N, mark: usize, lo: usize) {
-        let size = self.ast.kind.len() - mark + 1;
-        self.ast.kind.push(kind);
-        self.ast.lo.push(lo as u32);
-        self.ast.hi.push(self.pos as u32);
-        self.ast.size.push(size as u32);
+        let len = self.ast_len;
+        if len == self.ast_cap {
+            self.grow_ast();
+        }
+        let size = (len - mark + 1) as u32;
+        unsafe {
+            self.ast_kind.add(len).write(kind);
+            self.ast_lo.add(len).write(lo as u32);
+            self.ast_hi.add(len).write(self.pos as u32);
+            self.ast_size.add(len).write(size);
+        }
+        self.ast_len = len + 1;
     }
 
     #[inline]
@@ -284,7 +408,17 @@ impl<'a> P<'a> {
         }
     }
 
+    #[inline(always)]
     pub fn outer_attrs(&mut self) -> R {
+        let t = self.k();
+        if t != T::Pound && !t.is_doc() {
+            return Ok(());
+        }
+        self.outer_attrs_slow()
+    }
+
+    #[cold]
+    fn outer_attrs_slow(&mut self) -> R {
         loop {
             match self.k() {
                 T::DocOuterLine | T::DocOuterBlock => self.leaf(N::DocAttr),
@@ -958,8 +1092,7 @@ impl<'a> P<'a> {
         }
         self.ty_with(true)?;
         if self.eat(T::KwFor) {
-            let trait_ref = self.ast.kind.len() - 1;
-            self.ast.kind[trait_ref] = N::TraitRef;
+            self.set_last_kind(N::TraitRef);
             self.ty_with(true)?;
         }
         self.where_opt()?;
@@ -1739,23 +1872,21 @@ pub fn fragment_end(tokens: &Tokens, source: &str, edition: Edition, start: usiz
         _ => {}
     }
     ast.clear();
-    let mut p = P {
-        k: &tokens.kind,
-        s: &tokens.start,
-        e: &tokens.end,
-        src: source.as_bytes(),
-        pos: start,
-        last,
-        ast,
-        edition,
-        depth: 0,
-    };
+    assert!(tokens.kind.len() == tokens.start.len() && tokens.kind.len() == tokens.end.len());
+    assert!(tokens.kind[last] == T::Eof);
+    let mut p = P::new(tokens, source, edition, start, ast, 16);
     let result = match fragment {
         Fragment::Tt => p.skip_group(),
         Fragment::Block => p.block(),
         Fragment::Expr => p.expr(),
         Fragment::Ty => p.ty(),
-        Fragment::Pat => p.pat_top(),
+        Fragment::Pat => {
+            if edition < Edition::E2021 {
+                p.pat_no_top_alt()
+            } else {
+                p.pat_top()
+            }
+        }
         Fragment::PatParam => p.pat_no_top_alt(),
         Fragment::Path => p.path(PathStyle::Type),
         Fragment::Stmt => p.stmt_fragment(),

@@ -556,11 +556,24 @@ pub struct Segment {
     pub len: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Splice {
+    pub file: u32,
+    pub semi: u32,
+    pub child: u32,
+    pub open: u32,
+    pub close: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrateSource {
     pub text: String,
     pub files: Vec<String>,
     pub segments: Vec<Segment>,
+    pub texts: Vec<String>,
+    pub ranges: Vec<(u32, u32)>,
+    pub splices: Vec<Splice>,
+    pub module_paths: Vec<Vec<String>>,
 }
 
 impl CrateSource {
@@ -574,7 +587,7 @@ impl CrateSource {
 pub fn inline_crate(root: &str, edition: Edition, sources: &mut dyn Sources) -> Result<CrateSource, TableError> {
     let root = normalize(root);
     let mut out = CrateSource::default();
-    inline_file(&root, parent(&root), edition, 0, sources, &mut out)?;
+    inline_file(&root, parent(&root), &[], edition, 0, sources, &mut out)?;
     Ok(out)
 }
 
@@ -590,9 +603,68 @@ fn copy_segment(out: &mut CrateSource, file: u32, source: &str, lo: usize, hi: u
     }
 }
 
+fn module_ident(source: &str, file: &File, lo: u32, hi: u32) -> String {
+    let tokens = &file.tokens;
+    let mut at = lo as usize;
+    while at + 1 < hi as usize {
+        if tokens.kind[at] == T::KwMod {
+            return source[tokens.start[at + 1] as usize..tokens.end[at + 1] as usize].to_string();
+        }
+        at += 1;
+    }
+    String::new()
+}
+
+struct InlineMod {
+    lo: u32,
+    hi: u32,
+    inline_dirs: Vec<String>,
+    inline_idents: Vec<String>,
+}
+
+fn collect_out_of_line_mods(
+    source: &str,
+    file: &File,
+    node: u32,
+    dirs: &mut Vec<String>,
+    idents: &mut Vec<String>,
+    out: &mut Vec<InlineMod>,
+) {
+    let mut children = Vec::new();
+    file.ast.children(node, &mut children);
+    for child in children {
+        let kind = file.ast.kind[child as usize];
+        if kind == N::ItemMod {
+            let lo = file.ast.lo[child as usize];
+            let hi = file.ast.hi[child as usize];
+            if hi > lo && file.tokens.kind[hi as usize - 1] == T::Semi {
+                out.push(InlineMod {
+                    lo,
+                    hi,
+                    inline_dirs: dirs.clone(),
+                    inline_idents: idents.clone(),
+                });
+            } else {
+                let ident = module_ident(source, file, lo, hi);
+                let plain = ident.strip_prefix("r#").unwrap_or(&ident).to_string();
+                let mut direct = Vec::new();
+                let mut conditional = Vec::new();
+                let attrs_end = crate::spans::skip_outer_attrs(&file.tokens, lo, hi) as usize;
+                attribute_paths(source, file, lo as usize, attrs_end, &mut direct, &mut conditional);
+                dirs.push(direct.into_iter().next().unwrap_or(plain));
+                idents.push(ident);
+                collect_out_of_line_mods(source, file, child, dirs, idents, out);
+                dirs.pop();
+                idents.pop();
+            }
+        }
+    }
+}
+
 fn inline_file(
     path: &str,
     dir: &str,
+    module_path: &[String],
     edition: Edition,
     depth: usize,
     sources: &mut dyn Sources,
@@ -606,6 +678,9 @@ fn inline_file(
     }
     let index = out.files.len() as u32;
     out.files.push(path.to_string());
+    out.texts.push(String::new());
+    out.ranges.push((out.text.len() as u32, 0));
+    out.module_paths.push(module_path.to_vec());
     let bytes = sources.read(path).unwrap_or_default();
     let source = String::from_utf8(bytes).map_err(|_| TableError::Parse {
         path: path.to_string(),
@@ -620,68 +695,89 @@ fn inline_file(
             what: error.what,
         });
     }
-    let mut items = Vec::new();
-    identity::items(&source, &file.tokens, &file.ast, &mut items);
-    let mut declarations: Vec<&Item> = items.iter().filter(|item| out_of_line(&file, item)).collect();
-    declarations.sort_by_key(|item| item.token_lo);
+    let source = source.as_str();
+    let mut declarations = Vec::new();
+    let mut dirs = Vec::new();
+    let mut idents = Vec::new();
+    collect_out_of_line_mods(source, &file, file.ast.root(), &mut dirs, &mut idents, &mut declarations);
+    declarations.sort_by_key(|item| item.lo);
     let mut cursor = 0usize;
     for item in declarations {
-        let name = module_name(&source, &file, item);
+        let ident = module_ident(source, &file, item.lo, item.hi);
+        let name = ident.strip_prefix("r#").unwrap_or(&ident);
         let mut direct = Vec::new();
         let mut conditional = Vec::new();
-        attribute_paths(
-            &source,
-            &file,
-            item.token_lo as usize,
-            attributes_end(&file, item),
-            &mut direct,
-            &mut conditional,
-        );
-        let inline = inline_components(&source, &file, &items, item.parent);
+        let attrs_end = crate::spans::skip_outer_attrs(&file.tokens, item.lo, item.hi) as usize;
+        attribute_paths(source, &file, item.lo as usize, attrs_end, &mut direct, &mut conditional);
         let mut module_dir = dir.to_string();
-        for component in &inline {
+        for component in &item.inline_dirs {
             module_dir = join(&module_dir, component);
         }
-        let (child, child_dir) = match direct.first().or(conditional.first()) {
-            Some(attribute) => {
-                let base = if inline.is_empty() { parent(path) } else { module_dir.as_str() };
-                let child = normalize(&join(base, attribute));
-                let child_dir = parent(&child).to_string();
-                (child, child_dir)
-            }
-            None => {
-                let flat = normalize(&join(&module_dir, &format!("{name}.rs")));
-                let nested = normalize(&join(&module_dir, &format!("{name}/mod.rs")));
-                let child = if sources.exists(&flat) || !sources.exists(&nested) {
-                    flat
-                } else {
-                    nested
-                };
-                let child_dir = if armed(Canary::SyntaxModuleDirIgnoresParent) {
-                    module_dir.clone()
-                } else {
-                    normalize(&join(&module_dir, &name))
-                };
-                (child, child_dir)
-            }
+        let base = if item.inline_dirs.is_empty() {
+            parent(path)
+        } else {
+            module_dir.as_str()
         };
-        if !sources.exists(&child) || out.files.contains(&child) {
+        let mut chosen = None;
+        for attribute in direct.iter().chain(&conditional) {
+            let child = normalize(&join(base, attribute));
+            if sources.exists(&child) {
+                let child_dir = parent(&child).to_string();
+                chosen = Some((child, child_dir));
+                break;
+            }
+        }
+        if chosen.is_none() && direct.is_empty() {
+            let flat = normalize(&join(&module_dir, &format!("{name}.rs")));
+            let nested = normalize(&join(&module_dir, &format!("{name}/mod.rs")));
+            let child = if sources.exists(&flat) || !sources.exists(&nested) {
+                flat
+            } else {
+                nested
+            };
+            let child_dir = if armed(Canary::SyntaxModuleDirIgnoresParent) {
+                module_dir.clone()
+            } else {
+                normalize(&join(&module_dir, name))
+            };
+            if sources.exists(&child) {
+                chosen = Some((child, child_dir));
+            }
+        }
+        let Some((child, child_dir)) = chosen else {
+            continue;
+        };
+        if out.files.contains(&child) {
             continue;
         }
-        let semi = item.token_hi as usize - 1;
-        copy_segment(out, index, &source, cursor, file.tokens.start[semi] as usize);
+        let mut child_mod_path = module_path.to_vec();
+        child_mod_path.extend(item.inline_idents);
+        child_mod_path.push(ident);
+        let semi = item.hi as usize - 1;
+        copy_segment(out, index, source, cursor, file.tokens.start[semi] as usize);
+        let open = out.text.len() as u32;
+        let child_index = out.files.len() as u32;
         out.text.push_str(
             "{
 ",
         );
-        inline_file(&child, &child_dir, edition, depth + 1, sources, out)?;
+        inline_file(&child, &child_dir, &child_mod_path, edition, depth + 1, sources, out)?;
         out.text.push_str(
             "
 }",
         );
+        out.splices.push(Splice {
+            file: index,
+            semi: file.tokens.start[semi],
+            child: child_index,
+            open,
+            close: out.text.len() as u32 - 1,
+        });
         cursor = file.tokens.end[semi] as usize;
     }
-    copy_segment(out, index, &source, cursor, source.len());
+    copy_segment(out, index, source, cursor, source.len());
+    out.ranges[index as usize].1 = out.text.len() as u32;
+    out.texts[index as usize] = source.to_string();
     Ok(())
 }
 

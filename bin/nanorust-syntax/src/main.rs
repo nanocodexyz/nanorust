@@ -606,8 +606,14 @@ fn main() -> ExitCode {
                 read: Some(&read),
             };
             let start = Instant::now();
-            let expansion = nanorust_syntax::expand::expand_with(&combined.text, &options).expect("expand");
+            let whole = nanorust_syntax::expand::expand_with(&combined.text, &options).expect("expand");
+            let expanded_whole = start.elapsed();
+            let start = Instant::now();
+            let split = nanorust_syntax::crate_expand::expand_crate(&combined, &options, jobs).expect("expand");
             let expanded = start.elapsed();
+            let expansion = split.expansion;
+            let same = nanorust_syntax::expand::comparable_tokens(&expansion.source, edition)
+                == nanorust_syntax::expand::comparable_tokens(&whole.source, edition);
             let start = Instant::now();
             let mut file = File::default();
             assert!(file.parse(&expansion.source, edition).is_none());
@@ -625,7 +631,7 @@ fn main() -> ExitCode {
             let resolved = start.elapsed();
             let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1e3;
             println!(
-                "{} files, {} bytes, {} expanded bytes, {} invocations in {} passes, {} paths: records {:.1} ms, inline {:.1} ms, expand {:.1} ms, parse {:.1} ms, resolve {:.1} ms",
+                "{} files, {} bytes, {} expanded bytes, {} invocations in {} passes, {} paths: records {:.1} ms, inline {:.1} ms, expand {:.1} ms on {jobs} threads (split {}, same tokens {same}; whole crate {:.1} ms), parse {:.1} ms, resolve {:.1} ms",
                 combined.files.len(),
                 combined.text.len(),
                 expansion.source.len(),
@@ -635,8 +641,94 @@ fn main() -> ExitCode {
                 ms(loaded),
                 ms(inlined),
                 ms(expanded),
+                split.split,
+                ms(expanded_whole),
                 ms(parsed),
                 ms(resolved)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("expand-crates") if arguments.len() >= 2 => {
+            let list = read_list(&arguments[1]);
+            let library = standard_library();
+            let counters: [AtomicUsize; 5] = Default::default();
+            let nanos: [AtomicUsize; 2] = Default::default();
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                let Ok(combined) = crate_table::inline_crate(path, *edition, &mut Disk) else {
+                    return;
+                };
+                let directory = std::path::Path::new(path)
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default();
+                let read = move |relative: &str| std::fs::read(directory.join(relative)).ok();
+                let options = nanorust_syntax::expand::Options {
+                    edition: *edition,
+                    file_name: path,
+                    crate_name: "krate",
+                    cfg: &nanorust_syntax::expand::HOST_CFG,
+                    env: Some(&[]),
+                    library: Some(&library),
+                    read: Some(&read),
+                };
+                let start = Instant::now();
+                let whole = nanorust_syntax::expand::expand_with(&combined.text, &options);
+                let whole_time = start.elapsed();
+                let start = Instant::now();
+                let split = nanorust_syntax::crate_expand::expand_crate(&combined, &options, 1);
+                let split_time = start.elapsed();
+                counters[0].fetch_add(1, Ordering::Relaxed);
+                nanos[0].fetch_add(whole_time.as_nanos() as usize, Ordering::Relaxed);
+                nanos[1].fetch_add(split_time.as_nanos() as usize, Ordering::Relaxed);
+                match (whole, split) {
+                    (Ok(whole), Ok(split)) => {
+                        if split.split {
+                            counters[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                        let mine = nanorust_syntax::expand::comparable_tokens(&split.expansion.source, *edition);
+                        let theirs = nanorust_syntax::expand::comparable_tokens(&whole.source, *edition);
+                        if mine == theirs {
+                            counters[2].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let at = mine
+                                .iter()
+                                .zip(&theirs)
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(mine.len().min(theirs.len()));
+                            let window = |tokens: &[(nanorust_syntax::T, String)]| {
+                                tokens[at.saturating_sub(6)..(at + 6).min(tokens.len())]
+                                    .iter()
+                                    .map(|(_, text)| text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            };
+                            println!(
+                                "DIFFERS {path} at token {at}: per file [{}] whole [{}]",
+                                window(&mine),
+                                window(&theirs)
+                            );
+                        }
+                    }
+                    (Err(_), Err(_)) => {
+                        counters[3].fetch_add(1, Ordering::Relaxed);
+                    }
+                    (whole, split) => {
+                        counters[4].fetch_add(1, Ordering::Relaxed);
+                        println!("ONE FAILS {path}: whole {:?} per file {:?}", whole.err(), split.err());
+                    }
+                }
+            });
+            let count = |at: usize| counters[at].load(Ordering::Relaxed);
+            println!(
+                "expanded {} crates: {} split per file, {} identical tokens, {} fail both ways, {} fail one way; summed time whole {:.2} s, per file on one thread {:.2} s",
+                count(0),
+                count(1),
+                count(2),
+                count(3),
+                count(4),
+                nanos[0].load(Ordering::Relaxed) as f64 / 1e9,
+                nanos[1].load(Ordering::Relaxed) as f64 / 1e9
             );
             ExitCode::SUCCESS
         }
@@ -793,6 +885,34 @@ fn main() -> ExitCode {
                 list.len(),
                 failures.load(Ordering::Relaxed),
                 extra.load(Ordering::Relaxed)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("neutralbench") => {
+            let list = &arguments[1];
+            let runs: usize = arguments.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let entries = read_list(list);
+            let loaded: Vec<(String, Edition)> = entries
+                .iter()
+                .filter_map(|(path, edition)| std::fs::read_to_string(path).ok().map(|text| (text, *edition)))
+                .collect();
+            let total_bytes: usize = loaded.iter().map(|(text, _)| text.len()).sum();
+            let mut best = u128::MAX;
+            let mut sink = 0u128;
+            for _ in 0..runs {
+                let start = Instant::now();
+                for (text, edition) in &loaded {
+                    sink ^= nanorust_syntax::hash_neutral(text, *edition);
+                }
+                best = best.min(start.elapsed().as_nanos());
+            }
+            let seconds = best as f64 / 1e9;
+            println!(
+                "neutral {:.1} ms {:.0} MB/s (files={} avg={:.3} ms xor={sink:#x})",
+                seconds * 1e3,
+                total_bytes as f64 / 1e6 / seconds,
+                loaded.len(),
+                seconds * 1e3 / loaded.len().max(1) as f64
             );
             ExitCode::SUCCESS
         }

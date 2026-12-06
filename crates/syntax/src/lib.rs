@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod builtin;
+pub mod crate_expand;
 pub mod crate_table;
 pub mod expand;
 pub mod expr;
@@ -30,3 +31,5 @@ impl File {
         self.ast.error
     }
 }
+
+pub use lex::hash_neutral;

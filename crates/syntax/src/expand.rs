@@ -465,6 +465,51 @@ fn emit(out: &mut Vec<Tok>, kind: T, text: &str, joint: bool) {
     });
 }
 
+fn is_block_expr(tokens: &Tokens, start: usize, end: usize) -> bool {
+    if start >= end || tokens.kind[end - 1] != T::CloseBrace {
+        return false;
+    }
+    let first = tokens.kind[start];
+    if !matches!(first, T::OpenBrace | T::KwIf | T::KwMatch | T::KwLoop | T::KwWhile | T::KwFor) {
+        return false;
+    }
+    let mut at = start;
+    let mut seen_brace = false;
+    while at < end {
+        let k = tokens.kind[at];
+        if k.is_open() {
+            let mut depth = 0u32;
+            while at < end {
+                if tokens.kind[at].is_open() {
+                    depth += 1;
+                } else if tokens.kind[at].is_close() {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                at += 1;
+            }
+            if at >= end {
+                return false;
+            }
+            if k == T::OpenBrace {
+                seen_brace = true;
+                if at + 1 == end {
+                    return true;
+                }
+                if first != T::KwIf || tokens.kind[at + 1] != T::KwElse {
+                    return false;
+                }
+            }
+        } else if seen_brace && first == T::KwIf && k == T::KwElse {
+            seen_brace = false;
+        }
+        at += 1;
+    }
+    false
+}
+
 fn transcribe(
     name: &str,
     transcribers: &[Transcriber],
@@ -503,7 +548,8 @@ fn transcribe(
                     let (start, end) = (*start as usize, *end as usize);
                     let wrap = *fragment == Fragment::Expr
                         && end - start > 1
-                        && !(input.tokens.kind[start].is_open() && input.close(start) + 1 == end);
+                        && !(input.tokens.kind[start].is_open() && input.close(start) + 1 == end)
+                        && !is_block_expr(&input.tokens, start, end);
                     if wrap {
                         emit(out, T::OpenParen, INVISIBLE_OPEN_TEXT, false);
                     }
@@ -811,7 +857,7 @@ impl Library {
     }
 }
 
-pub type ReadFile<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+pub type ReadFile<'a> = &'a (dyn Fn(&str) -> Option<Vec<u8>> + Sync);
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
@@ -1333,36 +1379,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         let open = at + 2;
                         let close = stream.close(open);
                         let Some(rules) = parse_rules(&stream, open, close) else { continue };
-                        let mut container = parent[node as usize];
-                        while container != u32::MAX && !matches!(ast.kind[container as usize], N::Block | N::ItemMod | N::File | N::ItemFn)
-                        {
-                            container = parent[container as usize];
-                        }
-                        let mut scope_end = if container == u32::MAX {
-                            tokens.kind.len() as u32
-                        } else {
-                            ast.hi[container as usize]
-                        };
-                        if container != u32::MAX && ast.kind[container as usize] == N::ItemMod {
-                            let attrs = &text[tokens.start[ast.lo[container as usize] as usize] as usize
-                                ..tokens.start[crate::spans::skip_outer_attrs(
-                                    &tokens,
-                                    ast.lo[container as usize],
-                                    ast.hi[container as usize],
-                                ) as usize] as usize];
-                            if attrs.contains("macro_use") {
-                                let mut outer = parent[container as usize];
-                                while outer != u32::MAX && !matches!(ast.kind[outer as usize], N::Block | N::ItemMod | N::File | N::ItemFn)
-                                {
-                                    outer = parent[outer as usize];
-                                }
-                                scope_end = if outer == u32::MAX {
-                                    tokens.kind.len() as u32
-                                } else {
-                                    ast.hi[outer as usize]
-                                };
-                            }
-                        }
+                        let scope_end = macro_scope_end(&ast, &tokens, &text, &parent, node);
                         macros.push(Macro {
                             name,
                             rules,
@@ -1522,7 +1539,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 let mut input = Input {
                     source: rendered_arguments,
                     tokens: Tokens::default(),
-                    edition,
+                    edition: definition_edition,
                     origins: Vec::new(),
                 };
                 lex_with(&input.source, edition, true, &mut input.tokens);
@@ -1920,6 +1937,98 @@ fn needs_semicolon(rendered: &str, edition: Edition) -> bool {
         Some(N::StmtMac) => !rendered.ends_with(';'),
         _ => false,
     }
+}
+
+fn macro_scope_end(ast: &Ast, tokens: &Tokens, text: &str, parent: &[u32], node: u32) -> u32 {
+    let enclosing = |mut at: u32| {
+        while at != u32::MAX && !matches!(ast.kind[at as usize], N::Block | N::ItemMod | N::File | N::ItemFn) {
+            at = parent[at as usize];
+        }
+        at
+    };
+    let end_of = |container: u32| {
+        if container == u32::MAX {
+            tokens.kind.len() as u32
+        } else {
+            ast.hi[container as usize]
+        }
+    };
+    let mut container = enclosing(parent[node as usize]);
+    while container != u32::MAX && ast.kind[container as usize] == N::ItemMod {
+        let attrs_end = crate::spans::skip_outer_attrs(tokens, ast.lo[container as usize], ast.hi[container as usize]);
+        let attrs = &text[tokens.start[ast.lo[container as usize] as usize] as usize..tokens.start[attrs_end as usize] as usize];
+        if !attrs.contains("macro_use") {
+            break;
+        }
+        container = enclosing(parent[container as usize]);
+    }
+    end_of(container)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroSpan {
+    pub name: String,
+    pub lo: u32,
+    pub hi: u32,
+    pub scope_end: u32,
+}
+
+pub fn macro_definitions(text: &str, options: &Options) -> Option<Vec<MacroSpan>> {
+    let mut tokens = Tokens::default();
+    lex_with(text, options.edition, true, &mut tokens);
+    let mut ast = Ast::default();
+    parse(&tokens, text, options.edition, &mut ast);
+    if ast.error.is_some() {
+        return None;
+    }
+    let mut parent = Vec::new();
+    parents(&ast, &mut parent);
+    let stripped: Vec<(u32, u32)> = if options.cfg.is_empty() {
+        Vec::new()
+    } else {
+        strip_cfg(text, &tokens, &ast, &parent, options)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, _, replacement)| replacement.is_empty())
+            .map(|(start, stop, _)| (start as u32, stop as u32))
+            .collect()
+    };
+    let count = tokens.kind.len() as u32 - 1;
+    let mut out = Vec::new();
+    for node in 0..ast.kind.len() as u32 {
+        if ast.kind[node as usize] != N::ItemMacroRules {
+            continue;
+        }
+        let lo_tok = ast.lo[node as usize];
+        let hi_tok = ast.hi[node as usize];
+        let lo_byte = tokens.start[lo_tok as usize];
+        let hi_byte = tokens.end[hi_tok as usize - 1];
+        if stripped.iter().any(|&(start, stop)| lo_byte >= start && hi_byte <= stop) {
+            continue;
+        }
+        let mut at = crate::spans::skip_outer_attrs(&tokens, lo_tok, hi_tok) as usize;
+        while at < hi_tok as usize && tokens.kind[at] != T::Bang {
+            at += 1;
+        }
+        let name = if at + 1 < hi_tok as usize {
+            text[tokens.start[at + 1] as usize..tokens.end[at + 1] as usize].to_string()
+        } else {
+            String::new()
+        };
+        let scope_end = macro_scope_end(&ast, &tokens, text, &parent, node);
+        out.push(MacroSpan {
+            name,
+            lo: tokens.start[lo_tok as usize],
+            hi: tokens.end[hi_tok as usize - 1],
+            scope_end: if scope_end >= count {
+                text.len() as u32
+            } else {
+                tokens.start[scope_end as usize]
+            },
+        });
+    }
+    out.sort_by_key(|span| span.lo);
+    Some(out)
 }
 
 fn finalize(text: &str, edition: Edition, origins: &[(u32, u32)]) -> (String, Vec<(u32, u32)>) {

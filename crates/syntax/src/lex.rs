@@ -1,3 +1,4 @@
+use crate::hash::Hasher;
 use crate::token::{Edition, KEYWORD_BYTES_MAX, T, keyword_packed, pack};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,17 +123,18 @@ const SPACES: u64 = 0x2020_2020_2020_2020;
 const LOW_BITS: u64 = 0x0101_0101_0101_0101;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
-#[inline]
+#[inline(always)]
 fn word_at(src: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(src[at..at + 8].try_into().expect("8 bytes"))
 }
 
-#[inline]
+#[inline(always)]
 fn zero_bytes(word: u64) -> u64 {
     word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS
 }
 
-fn find_byte(src: &[u8], from: usize, byte: u8) -> usize {
+#[inline(always)]
+fn find_byte_swar(src: &[u8], from: usize, byte: u8) -> usize {
     let pattern = LOW_BITS * byte as u64;
     let mut at = from;
     while at + 8 <= src.len() {
@@ -148,7 +150,8 @@ fn find_byte(src: &[u8], from: usize, byte: u8) -> usize {
     at
 }
 
-fn find_either(src: &[u8], from: usize, first: u8, second: u8) -> usize {
+#[inline(always)]
+fn find_either_swar(src: &[u8], from: usize, first: u8, second: u8) -> usize {
     let pattern_first = LOW_BITS * first as u64;
     let pattern_second = LOW_BITS * second as u64;
     let mut at = from;
@@ -166,8 +169,8 @@ fn find_either(src: &[u8], from: usize, first: u8, second: u8) -> usize {
     at
 }
 
-#[inline]
-fn skip_spaces(src: &[u8], mut at: usize) -> usize {
+#[inline(always)]
+fn skip_spaces_swar(src: &[u8], mut at: usize) -> usize {
     while at < src.len() {
         let b = src[at];
         if b == b' ' && at + 8 <= src.len() {
@@ -187,11 +190,184 @@ fn skip_spaces(src: &[u8], mut at: usize) -> usize {
     at
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
 #[inline]
+unsafe fn find_byte_avx2(src: &[u8], from: usize, byte: u8) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut at = from;
+    let needle = _mm256_set1_epi8(byte as i8);
+    while at + 32 <= len {
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)) as u32;
+        if mask != 0 {
+            return at + mask.trailing_zeros() as usize;
+        }
+        at += 32;
+    }
+    find_byte_swar(src, at, byte)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn find_either_avx2(src: &[u8], from: usize, first: u8, second: u8) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut at = from;
+    let n1 = _mm256_set1_epi8(first as i8);
+    let n2 = _mm256_set1_epi8(second as i8);
+    while at + 32 <= len {
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        let eq = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, n1), _mm256_cmpeq_epi8(chunk, n2));
+        let mask = _mm256_movemask_epi8(eq) as u32;
+        if mask != 0 {
+            return at + mask.trailing_zeros() as usize;
+        }
+        at += 32;
+    }
+    find_either_swar(src, at, first, second)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn skip_spaces_avx2(src: &[u8], mut at: usize) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let sp = _mm256_set1_epi8(b' ' as i8);
+    let c_off = _mm256_set1_epi8(0x77u8 as i8);
+    let c_lim = _mm256_set1_epi8(-123i8);
+    while at + 32 <= len {
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        let is_sp = _mm256_cmpeq_epi8(chunk, sp);
+        let is_ctrl = _mm256_cmpgt_epi8(c_lim, _mm256_add_epi8(chunk, c_off));
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(is_sp, is_ctrl)) as u32;
+        let not_sp = !mask;
+        if not_sp != 0 {
+            return at + not_sp.trailing_zeros() as usize;
+        }
+        at += 32;
+    }
+    skip_spaces_swar(src, at)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[inline]
+unsafe fn find_byte_avx512(src: &[u8], from: usize, byte: u8) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut at = from;
+    let needle = _mm512_set1_epi8(byte as i8);
+    while at + 64 <= len {
+        let chunk = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        let mask = _mm512_cmpeq_epi8_mask(chunk, needle);
+        if mask != 0 {
+            return at + mask.trailing_zeros() as usize;
+        }
+        at += 64;
+    }
+    find_byte_swar(src, at, byte)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[inline]
+unsafe fn find_either_avx512(src: &[u8], from: usize, first: u8, second: u8) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut at = from;
+    let n1 = _mm512_set1_epi8(first as i8);
+    let n2 = _mm512_set1_epi8(second as i8);
+    while at + 64 <= len {
+        let chunk = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        let mask = _mm512_cmpeq_epi8_mask(chunk, n1) | _mm512_cmpeq_epi8_mask(chunk, n2);
+        if mask != 0 {
+            return at + mask.trailing_zeros() as usize;
+        }
+        at += 64;
+    }
+    find_either_swar(src, at, first, second)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[inline]
+unsafe fn skip_spaces_avx512(src: &[u8], mut at: usize) -> usize {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let sp = _mm512_set1_epi8(b' ' as i8);
+    let c_off = _mm512_set1_epi8(0x77u8 as i8);
+    let c_lim = _mm512_set1_epi8(-123i8);
+    while at + 64 <= len {
+        let chunk = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        let mask = _mm512_cmpeq_epi8_mask(chunk, sp) | _mm512_cmpgt_epi8_mask(c_lim, _mm512_add_epi8(chunk, c_off));
+        let not_sp = !mask;
+        if not_sp != 0 {
+            return at + not_sp.trailing_zeros() as usize;
+        }
+        at += 64;
+    }
+    skip_spaces_swar(src, at)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+#[inline]
+unsafe fn masks64_avx512(src: &[u8], at: usize) -> (u64, u64) {
+    use std::arch::x86_64::*;
+    let block = unsafe { _mm512_loadu_si512(src.as_ptr().add(at) as *const __m512i) };
+    let lower = _mm512_or_si512(block, _mm512_set1_epi8(0x20));
+    let letter = _mm512_cmpgt_epi8_mask(_mm512_set1_epi8(-102), _mm512_add_epi8(lower, _mm512_set1_epi8(0x1f)));
+    let digit = _mm512_cmpgt_epi8_mask(_mm512_set1_epi8(-118), _mm512_add_epi8(block, _mm512_set1_epi8(0x50)));
+    let underscore = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'_' as i8));
+    let ident = letter | digit | underscore;
+    let control = _mm512_cmpgt_epi8_mask(_mm512_set1_epi8(-123), _mm512_add_epi8(block, _mm512_set1_epi8(0x77)));
+    let space = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b' ' as i8)) | control;
+    (ident, space)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn masks32_avx2(src: &[u8], at: usize) -> (u32, u32) {
+    use std::arch::x86_64::*;
+    let block = unsafe { _mm256_loadu_si256(src.as_ptr().add(at) as *const __m256i) };
+    let lower = _mm256_or_si256(block, _mm256_set1_epi8(0x20));
+    let letter = _mm256_cmpgt_epi8(_mm256_set1_epi8(-102), _mm256_add_epi8(lower, _mm256_set1_epi8(0x1f)));
+    let digit = _mm256_cmpgt_epi8(_mm256_set1_epi8(-118), _mm256_add_epi8(block, _mm256_set1_epi8(0x50)));
+    let underscore = _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'_' as i8));
+    let ident = _mm256_or_si256(_mm256_or_si256(letter, digit), underscore);
+    let control = _mm256_cmpgt_epi8(_mm256_set1_epi8(-123), _mm256_add_epi8(block, _mm256_set1_epi8(0x77)));
+    let space = _mm256_or_si256(_mm256_cmpeq_epi8(block, _mm256_set1_epi8(b' ' as i8)), control);
+    (_mm256_movemask_epi8(ident) as u32, _mm256_movemask_epi8(space) as u32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn masks64_avx2(src: &[u8], at: usize) -> (u64, u64) {
+    let (i0, s0) = unsafe { masks32_avx2(src, at) };
+    let (i1, s1) = unsafe { masks32_avx2(src, at + 32) };
+    ((i0 as u64) | ((i1 as u64) << 32), (s0 as u64) | ((s1 as u64) << 32))
+}
+
+#[inline(always)]
 fn ident_kind(src: &[u8], start: usize, end: usize, edition: Edition) -> T {
     let length = end - start;
     if length > KEYWORD_BYTES_MAX {
         return T::Ident;
+    }
+    if length == 1 {
+        return if src[start] == b'_' { T::KwUnderscore } else { T::Ident };
     }
     let key = if start + 8 <= src.len() {
         let word = word_at(src, start);
@@ -204,24 +380,28 @@ fn ident_kind(src: &[u8], start: usize, end: usize, edition: Edition) -> T {
 
 pub const BLOCK_SLACK_BYTES: usize = 96;
 
-const fn fast_table() -> [u8; 256] {
-    let mut table = [0u8; 256];
+const FK_SPECIAL: u8 = 0;
+const FK_IDENT: u8 = 1;
+const FK_DIGIT: u8 = 2;
+
+const fn fast_kind_table() -> [u8; 256] {
+    let mut table = [FK_SPECIAL; 256];
     let mut byte = 0;
     while byte < 128 {
         let c = byte as u8;
         if c.is_ascii_alphabetic() || c == b'_' {
-            table[byte] = 2;
+            table[byte] = FK_IDENT;
         } else if c.is_ascii_digit() {
-            table[byte] = 3;
+            table[byte] = FK_DIGIT;
         } else if punct(c) as u8 != T::Unknown as u8 && c != b'/' && c != b'\'' && c != b'"' {
-            table[byte] = 1;
+            table[byte] = punct(c) as u8;
         }
         byte += 1;
     }
     table
 }
 
-const FAST: [u8; 256] = fast_table();
+const FAST_KIND: [u8; 256] = fast_kind_table();
 
 const fn after_ident_table() -> [bool; 256] {
     let mut table = [false; 256];
@@ -235,7 +415,7 @@ const fn after_ident_table() -> [bool; 256] {
 
 const AFTER_IDENT_SPECIAL: [bool; 256] = after_ident_table();
 
-#[inline]
+#[inline(always)]
 fn plain_integer(word: u64, run: usize, after: u8) -> bool {
     if run > 8 || after == b'.' || AFTER_IDENT_SPECIAL[after as usize] {
         return false;
@@ -248,7 +428,7 @@ fn plain_integer(word: u64, run: usize, after: u8) -> bool {
 }
 
 #[inline]
-fn masks64(src: &[u8], at: usize) -> (u64, u64) {
+fn masks64_baseline(src: &[u8], at: usize) -> (u64, u64) {
     let mut ident = 0u64;
     let mut space = 0u64;
     for quarter in 0..4 {
@@ -267,17 +447,11 @@ fn masks16(src: &[u8], at: usize) -> (u32, u32) {
     unsafe {
         let block = _mm_loadu_si128(src.as_ptr().add(at) as *const __m128i);
         let lower = _mm_or_si128(block, _mm_set1_epi8(0x20));
-        let letter = _mm_and_si128(
-            _mm_cmpgt_epi8(lower, _mm_set1_epi8(b'a' as i8 - 1)),
-            _mm_cmplt_epi8(lower, _mm_set1_epi8(b'z' as i8 + 1)),
-        );
-        let digit = _mm_and_si128(
-            _mm_cmpgt_epi8(block, _mm_set1_epi8(b'0' as i8 - 1)),
-            _mm_cmplt_epi8(block, _mm_set1_epi8(b'9' as i8 + 1)),
-        );
+        let letter = _mm_cmpgt_epi8(_mm_set1_epi8(-102), _mm_add_epi8(lower, _mm_set1_epi8(0x1f)));
+        let digit = _mm_cmpgt_epi8(_mm_set1_epi8(-118), _mm_add_epi8(block, _mm_set1_epi8(0x50)));
         let underscore = _mm_cmpeq_epi8(block, _mm_set1_epi8(b'_' as i8));
         let ident = _mm_or_si128(_mm_or_si128(letter, digit), underscore);
-        let control = _mm_and_si128(_mm_cmpgt_epi8(block, _mm_set1_epi8(8)), _mm_cmplt_epi8(block, _mm_set1_epi8(14)));
+        let control = _mm_cmpgt_epi8(_mm_set1_epi8(-123), _mm_add_epi8(block, _mm_set1_epi8(0x77)));
         let space = _mm_or_si128(_mm_cmpeq_epi8(block, _mm_set1_epi8(b' ' as i8)), control);
         (_mm_movemask_epi8(ident) as u32, _mm_movemask_epi8(space) as u32)
     }
@@ -336,6 +510,7 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    #[inline(always)]
     fn byte(&self, at: usize) -> u8 {
         if at < self.src.len() { self.src[at] } else { 0 }
     }
@@ -378,7 +553,14 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn eat_quoted(&mut self, quote: u8, errors: &mut Vec<LexError>, start: usize) -> bool {
+    #[inline(always)]
+    fn eat_quoted(
+        &mut self,
+        quote: u8,
+        errors: &mut Vec<LexError>,
+        start: usize,
+        find_either: impl Fn(&[u8], usize, u8, u8) -> usize,
+    ) -> bool {
         let src = self.src;
         let mut at = self.pos;
         loop {
@@ -400,7 +582,8 @@ impl<'a> Lexer<'a> {
         false
     }
 
-    fn eat_raw(&mut self, errors: &mut Vec<LexError>, start: usize) -> bool {
+    #[inline(always)]
+    fn eat_raw(&mut self, errors: &mut Vec<LexError>, start: usize, find_byte: impl Fn(&[u8], usize, u8) -> usize) -> bool {
         let mut hashes = 0usize;
         while self.byte(self.pos) == b'#' {
             hashes += 1;
@@ -417,15 +600,17 @@ impl<'a> Lexer<'a> {
         let src = self.src;
         let mut at = self.pos;
         while at < src.len() {
-            if src[at] == b'"' {
-                let mut count = 0;
-                while count < hashes && at + 1 + count < src.len() && src[at + 1 + count] == b'#' {
-                    count += 1;
-                }
-                if count == hashes {
-                    self.pos = at + 1 + hashes;
-                    return true;
-                }
+            at = find_byte(src, at, b'"');
+            if at >= src.len() {
+                break;
+            }
+            let mut count = 0;
+            while count < hashes && at + 1 + count < src.len() && src[at + 1 + count] == b'#' {
+                count += 1;
+            }
+            if count == hashes {
+                self.pos = at + 1 + hashes;
+                return true;
             }
             at += 1;
         }
@@ -547,20 +732,25 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn block_comment(&mut self, errors: &mut Vec<LexError>, start: usize) {
+    #[inline(always)]
+    fn block_comment(&mut self, errors: &mut Vec<LexError>, start: usize, find_either: impl Fn(&[u8], usize, u8, u8) -> usize) {
         let src = self.src;
         let mut depth = 1u32;
         let mut at = self.pos + 2;
         while at < src.len() {
+            at = find_either(src, at, b'*', b'/');
+            if at + 1 >= src.len() {
+                break;
+            }
             let b = src[at];
-            if b == b'*' && at + 1 < src.len() && src[at + 1] == b'/' {
+            if b == b'*' && src[at + 1] == b'/' {
                 depth -= 1;
                 at += 2;
                 if depth == 0 {
                     self.pos = at;
                     return;
                 }
-            } else if b == b'/' && at + 1 < src.len() && src[at + 1] == b'*' {
+            } else if b == b'/' && src[at + 1] == b'*' {
                 depth += 1;
                 at += 2;
             } else {
@@ -573,37 +763,266 @@ impl<'a> Lexer<'a> {
             what: "unterminated block comment",
         });
     }
+}
 
-    fn line_end(&self, from: usize) -> usize {
-        find_byte(self.src, from, b'\n')
+trait Scanner: Copy {
+    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64);
+    unsafe fn find_byte(self, src: &[u8], from: usize, byte: u8) -> usize;
+    unsafe fn find_either(self, src: &[u8], from: usize, first: u8, second: u8) -> usize;
+    unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize;
+}
+
+#[derive(Clone, Copy)]
+struct BaselineScanner;
+
+impl Scanner for BaselineScanner {
+    #[inline(always)]
+    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+        masks64_baseline(src, at)
+    }
+
+    #[inline(always)]
+    unsafe fn find_byte(self, src: &[u8], from: usize, byte: u8) -> usize {
+        find_byte_swar(src, from, byte)
+    }
+
+    #[inline(always)]
+    unsafe fn find_either(self, src: &[u8], from: usize, first: u8, second: u8) -> usize {
+        find_either_swar(src, from, first, second)
+    }
+
+    #[inline(always)]
+    unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
+        skip_spaces_swar(src, at)
     }
 }
 
-struct Columns {
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Avx2Scanner;
+
+#[cfg(target_arch = "x86_64")]
+impl Scanner for Avx2Scanner {
+    #[inline(always)]
+    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+        unsafe { masks64_avx2(src, at) }
+    }
+
+    #[inline(always)]
+    unsafe fn find_byte(self, src: &[u8], from: usize, byte: u8) -> usize {
+        unsafe { find_byte_avx2(src, from, byte) }
+    }
+
+    #[inline(always)]
+    unsafe fn find_either(self, src: &[u8], from: usize, first: u8, second: u8) -> usize {
+        unsafe { find_either_avx2(src, from, first, second) }
+    }
+
+    #[inline(always)]
+    unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
+        unsafe { skip_spaces_avx2(src, at) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Avx512Scanner;
+
+#[cfg(target_arch = "x86_64")]
+impl Scanner for Avx512Scanner {
+    #[inline(always)]
+    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+        unsafe { masks64_avx512(src, at) }
+    }
+
+    #[inline(always)]
+    unsafe fn find_byte(self, src: &[u8], from: usize, byte: u8) -> usize {
+        unsafe { find_byte_avx512(src, from, byte) }
+    }
+
+    #[inline(always)]
+    unsafe fn find_either(self, src: &[u8], from: usize, first: u8, second: u8) -> usize {
+        unsafe { find_either_avx512(src, from, first, second) }
+    }
+
+    #[inline(always)]
+    unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
+        unsafe { skip_spaces_avx512(src, at) }
+    }
+}
+
+trait TokenSink {
+    fn ensure(&mut self, need: usize);
+    fn prev_is_field_dot(&self) -> bool;
+    unsafe fn write_unchecked(&mut self, kind: T, start: u32, end: u32);
+}
+
+struct VecSink<'a> {
+    out: &'a mut Tokens,
     kinds: *mut T,
     starts: *mut u32,
     ends: *mut u32,
+    count: usize,
     capacity: usize,
 }
 
-fn blocks(src: &[u8], pos: usize, limit: usize, count: usize, columns: &Columns, edition: Edition) -> (usize, usize) {
-    blocks_with(src, pos, limit, count, columns, edition, masks64)
+impl<'a> VecSink<'a> {
+    fn new(out: &'a mut Tokens, src_len: usize) -> Self {
+        out.kind.clear();
+        out.start.clear();
+        out.end.clear();
+        out.errors.clear();
+        let initial = (src_len / 3 + 128).min(src_len + 2);
+        if out.kind.capacity() < initial {
+            out.kind.reserve(initial);
+        }
+        if out.start.capacity() < initial {
+            out.start.reserve(initial);
+        }
+        if out.end.capacity() < initial {
+            out.end.reserve(initial);
+        }
+        let capacity = out.kind.capacity().min(out.start.capacity()).min(out.end.capacity());
+        VecSink {
+            kinds: out.kind.as_mut_ptr(),
+            starts: out.start.as_mut_ptr(),
+            ends: out.end.as_mut_ptr(),
+            out,
+            count: 0,
+            capacity,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, need: usize) {
+        let target = (self.capacity.max(128) * 2).max(self.count + need + 64);
+        unsafe {
+            self.out.kind.set_len(self.count);
+            self.out.start.set_len(self.count);
+            self.out.end.set_len(self.count);
+        }
+        self.out.kind.reserve(target - self.count);
+        self.out.start.reserve(target - self.count);
+        self.out.end.reserve(target - self.count);
+        self.kinds = self.out.kind.as_mut_ptr();
+        self.starts = self.out.start.as_mut_ptr();
+        self.ends = self.out.end.as_mut_ptr();
+        self.capacity = self.out.kind.capacity().min(self.out.start.capacity()).min(self.out.end.capacity());
+    }
+
+    fn finish(mut self, end_pos: u32) {
+        self.ensure(2);
+        unsafe {
+            self.write_unchecked(T::Eof, end_pos, end_pos);
+            self.out.kind.set_len(self.count);
+            self.out.start.set_len(self.count);
+            self.out.end.set_len(self.count);
+        }
+    }
+}
+
+impl<'a> TokenSink for VecSink<'a> {
+    #[inline(always)]
+    fn ensure(&mut self, need: usize) {
+        if self.count + need > self.capacity {
+            self.grow(need);
+        }
+    }
+
+    #[inline(always)]
+    fn prev_is_field_dot(&self) -> bool {
+        let count = self.count;
+        unsafe {
+            count > 0
+                && *self.kinds.add(count - 1) == T::Dot
+                && !(count > 1 && *self.kinds.add(count - 2) == T::Dot && *self.ends.add(count - 2) == *self.starts.add(count - 1))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_unchecked(&mut self, kind: T, start: u32, end: u32) {
+        let c = self.count;
+        unsafe {
+            self.kinds.add(c).write(kind);
+            self.starts.add(c).write(start);
+            self.ends.add(c).write(end);
+        }
+        self.count = c + 1;
+    }
+}
+
+struct HashSink<'a> {
+    src: &'a [u8],
+    hasher: Hasher,
+    prev_kind: T,
+    prev_end: u32,
+    prev2_kind: T,
+    prev2_end: u32,
+    prev_start: u32,
+    total: usize,
+}
+
+impl<'a> HashSink<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        HashSink {
+            src,
+            hasher: Hasher::new(),
+            prev_kind: T::Eof,
+            prev_end: 0,
+            prev2_kind: T::Eof,
+            prev2_end: 0,
+            prev_start: 0,
+            total: 0,
+        }
+    }
+}
+
+impl<'a> TokenSink for HashSink<'a> {
+    #[inline(always)]
+    fn ensure(&mut self, _need: usize) {}
+
+    #[inline(always)]
+    fn prev_is_field_dot(&self) -> bool {
+        self.total > 0 && self.prev_kind == T::Dot && !(self.total > 1 && self.prev2_kind == T::Dot && self.prev2_end == self.prev_start)
+    }
+
+    #[inline(always)]
+    unsafe fn write_unchecked(&mut self, kind: T, start: u32, end: u32) {
+        self.prev2_kind = self.prev_kind;
+        self.prev2_end = self.prev_end;
+        self.prev_kind = kind;
+        self.prev_start = start;
+        self.prev_end = end;
+        self.total += 1;
+        if !kind.is_doc() {
+            let len = (end - start) as usize;
+            let header = (kind as u64) | ((len as u64) << 8);
+            self.hasher.word(header);
+            if len <= 8 && (start as usize) + 8 <= self.src.len() {
+                let raw = unsafe { u64::from_le((self.src.as_ptr().add(start as usize) as *const u64).read_unaligned()) };
+                let masked = if len == 8 { raw } else { raw & ((1u64 << (8 * len)) - 1) };
+                self.hasher.word(masked);
+            } else {
+                self.hasher.bytes(&self.src[start as usize..end as usize]);
+            }
+        }
+    }
 }
 
 #[inline(always)]
-fn blocks_with(
+unsafe fn blocks_with<S: TokenSink, C: Scanner>(
     src: &[u8],
     mut pos: usize,
     limit: usize,
-    mut count: usize,
-    columns: &Columns,
+    sink: &mut S,
     edition: Edition,
-    masks: impl Fn(&[u8], usize) -> (u64, u64),
-) -> (usize, usize) {
-    let (kinds, starts_out, ends_out) = (columns.kinds, columns.starts, columns.ends);
+    scanner: C,
+) -> usize {
+    assert!(limit + BLOCK_SLACK_BYTES <= src.len());
     'blocks: while pos < limit {
-        let (ident, space) = masks(src, pos);
-        assert!(pos + BLOCK_SLACK_BYTES <= src.len() && count + 64 < columns.capacity);
+        sink.ensure(66);
+        let (ident, space) = unsafe { scanner.masks64(src, pos) };
         let block = unsafe { src.as_ptr().add(pos) };
         let mut starts = (ident & !(ident << 1)) | (!ident & !space);
         let ends = ident & !(ident >> 1);
@@ -611,68 +1030,105 @@ fn blocks_with(
             let offset = starts.trailing_zeros() as usize;
             starts &= starts - 1;
             let start = pos + offset;
-            let (b, after, word, length) = unsafe {
-                let at = block.add(offset);
-                let b = *at;
-                let length = if FAST[b as usize] >= 2 {
-                    (ends >> offset).trailing_zeros() as usize + 1
-                } else {
-                    1
-                };
-                (b, *at.add(length), u64::from_le((at as *const u64).read_unaligned()), length)
-            };
-            let fast = FAST[b as usize];
-            let plain = match fast {
-                1 => true,
-                2 => offset + length < 64 && !AFTER_IDENT_SPECIAL[after as usize],
-                3 => offset + length < 64 && plain_integer(word, length, after),
-                _ => false,
-            };
-            if !plain {
-                pos = start;
-                break 'blocks;
+            let at = unsafe { block.add(offset) };
+            let b = unsafe { *at };
+            let fk = FAST_KIND[b as usize];
+            if fk >= 3 {
+                unsafe {
+                    sink.write_unchecked(std::mem::transmute::<u8, T>(fk), start as u32, (start + 1) as u32);
+                }
+                continue;
             }
-            let kind = match fast {
-                2 => {
-                    if length > KEYWORD_BYTES_MAX {
-                        T::Ident
+            if fk == FK_IDENT {
+                let length = (ends >> offset).trailing_zeros() as usize + 1;
+                let after = unsafe { *at.add(length) };
+                if !AFTER_IDENT_SPECIAL[after as usize] && (offset + length < 64 || !IDENT_CONTINUE[after as usize]) {
+                    let mask = if length <= KEYWORD_BYTES_MAX {
+                        u64::MAX >> (64 - 8 * length)
                     } else {
-                        keyword_packed(word & (u64::MAX >> (64 - 8 * length)), edition)
+                        0
+                    };
+                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                    let kind = keyword_packed(word & mask, edition);
+                    unsafe {
+                        sink.write_unchecked(kind, start as u32, (start + length) as u32);
+                    }
+                    continue;
+                }
+                return start;
+            }
+            if fk == FK_DIGIT {
+                let length = (ends >> offset).trailing_zeros() as usize + 1;
+                let after = unsafe { *at.add(length) };
+                if offset + length < 64 && length <= 8 && after != b'.' && !AFTER_IDENT_SPECIAL[after as usize] {
+                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                    if plain_integer(word, length, after) {
+                        unsafe {
+                            sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
+                        }
+                        continue;
                     }
                 }
-                3 => T::Int,
-                _ => PUNCT[b as usize],
-            };
-            unsafe {
-                kinds.add(count).write(kind);
-                starts_out.add(count).write(start as u32);
-                ends_out.add(count).write((start + length) as u32);
+                return start;
             }
-            count += 1;
+            if b == b'/' && unsafe { *at.add(1) } == b'/' {
+                let nl = unsafe { scanner.find_byte(src, start + 2, b'\n') };
+                let third = unsafe { *at.add(2) };
+                if third == b'/' && unsafe { *at.add(3) } != b'/' && start + 2 < nl {
+                    unsafe {
+                        sink.write_unchecked(T::DocOuterLine, start as u32, nl as u32);
+                    }
+                } else if third == b'!' && start + 2 < nl {
+                    unsafe {
+                        sink.write_unchecked(T::DocInnerLine, start as u32, nl as u32);
+                    }
+                }
+                if nl < pos + 64 {
+                    let next_off = nl - pos + 1;
+                    starts = if next_off < 64 { starts & (!0u64 << next_off) } else { 0 };
+                    continue;
+                }
+                pos = if nl < src.len() { nl + 1 } else { nl };
+                continue 'blocks;
+            } else if b == b'"' {
+                let hit = unsafe { scanner.find_either(src, start + 1, b'"', b'\\') };
+                if hit < src.len() && src[hit] == b'"' {
+                    let end = hit + 1;
+                    let after = if end < src.len() { src[end] } else { 0 };
+                    if after < 0x80 && !IDENT_CONTINUE[after as usize] {
+                        unsafe {
+                            sink.write_unchecked(T::Str, start as u32, end as u32);
+                        }
+                        if end < pos + 64 {
+                            starts &= !0u64 << (end - pos);
+                            continue;
+                        }
+                        pos = end;
+                        continue 'blocks;
+                    }
+                }
+            }
+            return start;
         }
         pos += 64;
     }
-    (pos, count)
+    pos
 }
 
 pub const INVISIBLE_OPEN: char = '\u{2e28}';
 pub const INVISIBLE_CLOSE: char = '\u{2e29}';
 
-pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
-    lex_with(source, edition, false, out);
-}
-
-pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
+#[inline(always)]
+unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
+    source: &str,
+    edition: Edition,
+    invisible: bool,
+    sink: &mut S,
+    errors: &mut Vec<LexError>,
+    scanner: C,
+) {
     let src = source.as_bytes();
     assert!(src.len() <= SOURCE_BYTES_MAX);
-    out.kind.clear();
-    out.start.clear();
-    out.end.clear();
-    out.errors.clear();
-    let capacity = src.len() + 2;
-    out.kind.reserve(capacity);
-    out.start.reserve(capacity);
-    out.end.reserve(capacity);
     let mut lx = Lexer { src, pos: 0, edition };
     if src.starts_with("\u{feff}".as_bytes()) {
         lx.pos = 3;
@@ -681,26 +1137,16 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
         let rest = &src[lx.pos + 2..];
         let first = rest.iter().position(|b| !b.is_ascii_whitespace()).map(|at| rest[at]);
         if first != Some(b'[') {
-            lx.pos = lx.line_end(lx.pos);
+            lx.pos = unsafe { scanner.find_byte(src, lx.pos, b'\n') };
         }
     }
-    let errors = &mut out.errors;
-    let kinds = out.kind.as_mut_ptr();
-    let starts_out = out.start.as_mut_ptr();
-    let ends_out = out.end.as_mut_ptr();
-    let mut count = 0usize;
-    let edition = lx.edition;
+    let find_byte = |s: &[u8], a: usize, b: u8| unsafe { scanner.find_byte(s, a, b) };
+    let find_either = |s: &[u8], a: usize, b: u8, c: u8| unsafe { scanner.find_either(s, a, b, c) };
     let block_limit = src.len().saturating_sub(BLOCK_SLACK_BYTES);
     while lx.pos < src.len() {
         let mut pos = lx.pos;
         if pos < block_limit {
-            let columns = Columns {
-                kinds,
-                starts: starts_out,
-                ends: ends_out,
-                capacity,
-            };
-            (pos, count) = blocks(src, pos, block_limit, count, &columns, edition);
+            pos = unsafe { blocks_with(src, pos, block_limit, sink, edition, scanner) };
         }
         lx.pos = pos;
         if pos >= src.len() {
@@ -710,7 +1156,7 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
         let b = src[start];
         let kind = match CLASS[b as usize] {
             C_SPACE => {
-                lx.pos = skip_spaces(src, start + 1);
+                lx.pos = unsafe { scanner.skip_spaces(src, start + 1) };
                 continue;
             }
             C_PUNCT => {
@@ -722,18 +1168,14 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
                 lx.eat_ident_rest();
                 ident_kind(src, start, lx.pos, lx.edition)
             }
-            C_PREFIX => prefixed(&mut lx, errors, start),
+            C_PREFIX => prefixed(&mut lx, errors, start, find_byte, find_either),
             C_DIGIT => {
-                let field = unsafe {
-                    count > 0
-                        && *kinds.add(count - 1) == T::Dot
-                        && !(count > 1 && *kinds.add(count - 2) == T::Dot && *ends_out.add(count - 2) == *starts_out.add(count - 1))
-                };
+                let field = sink.prev_is_field_dot();
                 lx.number(field, errors, start)
             }
             C_SLASH => match lx.byte(start + 1) {
                 b'/' => {
-                    let end = lx.line_end(start);
+                    let end = find_byte(src, start, b'\n');
                     lx.pos = end;
                     let third = lx.byte(start + 2);
                     if third == b'/' && lx.byte(start + 3) != b'/' && start + 2 < end {
@@ -745,7 +1187,7 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
                     }
                 }
                 b'*' => {
-                    lx.block_comment(errors, start);
+                    lx.block_comment(errors, start, find_either);
                     let third = lx.byte(start + 2);
                     let fourth = lx.byte(start + 3);
                     if third == b'*' && fourth != b'*' && fourth != b'/' && lx.pos - start >= 5 {
@@ -761,10 +1203,10 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
                     T::Slash
                 }
             },
-            C_QUOTE => quote(&mut lx, errors, start),
+            C_QUOTE => quote(&mut lx, errors, start, find_either),
             C_DQUOTE => {
                 lx.pos += 1;
-                lx.eat_quoted(b'"', errors, start);
+                lx.eat_quoted(b'"', errors, start, find_either);
                 lx.eat_suffix();
                 T::Str
             }
@@ -798,44 +1240,123 @@ pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Token
                 T::Unknown
             }
         };
-        assert!(count + 1 < capacity);
+        sink.ensure(2);
         unsafe {
-            kinds.add(count).write(kind);
-            starts_out.add(count).write(start as u32);
-            ends_out.add(count).write(lx.pos as u32);
+            sink.write_unchecked(kind, start as u32, lx.pos as u32);
         }
-        count += 1;
-    }
-    assert!(count < capacity);
-    unsafe {
-        kinds.add(count).write(T::Eof);
-        starts_out.add(count).write(src.len() as u32);
-        ends_out.add(count).write(src.len() as u32);
-        out.kind.set_len(count + 1);
-        out.start.set_len(count + 1);
-        out.end.set_len(count + 1);
     }
 }
 
-fn prefixed(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn lex_with_avx512(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
+    let mut errors = Vec::new();
+    let mut sink = VecSink::new(out, source.len());
+    unsafe { lex_kernel(source, edition, invisible, &mut sink, &mut errors, Avx512Scanner) };
+    sink.finish(source.len() as u32);
+    out.errors = errors;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn lex_with_avx2(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
+    let mut errors = Vec::new();
+    let mut sink = VecSink::new(out, source.len());
+    unsafe { lex_kernel(source, edition, invisible, &mut sink, &mut errors, Avx2Scanner) };
+    sink.finish(source.len() as u32);
+    out.errors = errors;
+}
+
+fn lex_with_baseline(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
+    let mut errors = Vec::new();
+    let mut sink = VecSink::new(out, source.len());
+    unsafe { lex_kernel(source, edition, invisible, &mut sink, &mut errors, BaselineScanner) };
+    sink.finish(source.len() as u32);
+    out.errors = errors;
+}
+
+pub fn lex(source: &str, edition: Edition, out: &mut Tokens) {
+    lex_with(source, edition, false, out);
+}
+
+pub fn lex_with(source: &str, edition: Edition, invisible: bool, out: &mut Tokens) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            unsafe { lex_with_avx512(source, edition, invisible, out) };
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { lex_with_avx2(source, edition, invisible, out) };
+            return;
+        }
+    }
+    lex_with_baseline(source, edition, invisible, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn hash_neutral_avx512(source: &str, edition: Edition) -> u128 {
+    let mut errors = Vec::new();
+    let mut sink = HashSink::new(source.as_bytes());
+    unsafe { lex_kernel(source, edition, false, &mut sink, &mut errors, Avx512Scanner) };
+    sink.hasher.word(errors.len() as u64);
+    sink.hasher.finish()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hash_neutral_avx2(source: &str, edition: Edition) -> u128 {
+    let mut errors = Vec::new();
+    let mut sink = HashSink::new(source.as_bytes());
+    unsafe { lex_kernel(source, edition, false, &mut sink, &mut errors, Avx2Scanner) };
+    sink.hasher.word(errors.len() as u64);
+    sink.hasher.finish()
+}
+
+pub fn hash_neutral(source: &str, edition: Edition) -> u128 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            return unsafe { hash_neutral_avx512(source, edition) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { hash_neutral_avx2(source, edition) };
+        }
+    }
+    let mut errors = Vec::new();
+    let mut sink = HashSink::new(source.as_bytes());
+    unsafe { lex_kernel(source, edition, false, &mut sink, &mut errors, BaselineScanner) };
+    sink.hasher.word(errors.len() as u64);
+    sink.hasher.finish()
+}
+
+#[inline(always)]
+fn prefixed(
+    lx: &mut Lexer,
+    errors: &mut Vec<LexError>,
+    start: usize,
+    find_byte: impl Fn(&[u8], usize, u8) -> usize,
+    find_either: impl Fn(&[u8], usize, u8, u8) -> usize,
+) -> T {
     let b = lx.byte(start);
     let next = lx.byte(start + 1);
     match (b, next) {
         (b'b', b'"') => {
             lx.pos = start + 2;
-            lx.eat_quoted(b'"', errors, start);
+            lx.eat_quoted(b'"', errors, start, find_either);
             lx.eat_suffix();
             return T::ByteStr;
         }
         (b'b', b'\'') => {
             lx.pos = start + 2;
-            lx.eat_quoted(b'\'', errors, start);
+            lx.eat_quoted(b'\'', errors, start, find_either);
             lx.eat_suffix();
             return T::Byte;
         }
         (b'c', b'"') if lx.edition >= Edition::E2021 => {
             lx.pos = start + 2;
-            lx.eat_quoted(b'"', errors, start);
+            lx.eat_quoted(b'"', errors, start, find_either);
             lx.eat_suffix();
             return T::CStr;
         }
@@ -847,13 +1368,13 @@ fn prefixed(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
                 return T::RawIdent;
             }
             lx.pos = start + 1;
-            lx.eat_raw(errors, start);
+            lx.eat_raw(errors, start, find_byte);
             lx.eat_suffix();
             return T::RawStr;
         }
         (b'b', b'r') | (b'c', b'r') if matches!(lx.byte(start + 2), b'"' | b'#') && (b == b'b' || lx.edition >= Edition::E2021) => {
             lx.pos = start + 2;
-            lx.eat_raw(errors, start);
+            lx.eat_raw(errors, start, find_byte);
             lx.eat_suffix();
             return if b == b'b' { T::RawByteStr } else { T::RawCStr };
         }
@@ -864,7 +1385,8 @@ fn prefixed(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
     ident_kind(lx.src, start, lx.pos, lx.edition)
 }
 
-fn quote(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
+#[inline(always)]
+fn quote(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize, find_either: impl Fn(&[u8], usize, u8, u8) -> usize) -> T {
     let first = lx.byte(start + 1);
     let second = lx.byte(start + 2);
     if first == b'r' && second == b'#' && lx.edition >= Edition::E2021 && lx.at_id_start(start + 3) {
@@ -890,17 +1412,83 @@ fn quote(lx: &mut Lexer, errors: &mut Vec<LexError>, start: usize) -> T {
         return T::Lifetime;
     }
     lx.pos = start + 1;
-    lx.eat_quoted(b'\'', errors, start);
+    lx.eat_quoted(b'\'', errors, start, find_either);
     lx.eat_suffix();
     T::Char
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512bw")]
+unsafe fn line_starts_avx512(bytes: &[u8], out: &mut Vec<u32>) {
+    use std::arch::x86_64::*;
+    let needle = _mm512_set1_epi8(b'\n' as i8);
+    let mut at = 0usize;
+    let ptr = bytes.as_ptr();
+    while at + 64 <= bytes.len() {
+        let chunk = unsafe { _mm512_loadu_si512(ptr.add(at) as *const __m512i) };
+        let mut mask = _mm512_cmpeq_epi8_mask(chunk, needle);
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            out.push((at + bit + 1) as u32);
+        }
+        at += 64;
+    }
+    while at < bytes.len() {
+        if bytes[at] == b'\n' {
+            out.push((at + 1) as u32);
+        }
+        at += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn line_starts_avx2(bytes: &[u8], out: &mut Vec<u32>) {
+    use std::arch::x86_64::*;
+    let needle = _mm256_set1_epi8(b'\n' as i8);
+    let mut at = 0usize;
+    let ptr = bytes.as_ptr();
+    while at + 32 <= bytes.len() {
+        let chunk = unsafe { _mm256_loadu_si256(ptr.add(at) as *const __m256i) };
+        let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, needle)) as u32;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            out.push((at + bit + 1) as u32);
+        }
+        at += 32;
+    }
+    while at < bytes.len() {
+        if bytes[at] == b'\n' {
+            out.push((at + 1) as u32);
+        }
+        at += 1;
+    }
 }
 
 pub fn line_starts(source: &str, out: &mut Vec<u32>) {
     out.clear();
     out.push(0);
-    for (at, &b) in source.as_bytes().iter().enumerate() {
-        if b == b'\n' {
-            out.push(at as u32 + 1);
+    let bytes = source.as_bytes();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512bw") {
+            unsafe { line_starts_avx512(bytes, out) };
+            return;
         }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { line_starts_avx2(bytes, out) };
+            return;
+        }
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        let nl = find_byte_swar(bytes, at, b'\n');
+        if nl >= bytes.len() {
+            break;
+        }
+        out.push((nl + 1) as u32);
+        at = nl + 1;
     }
 }

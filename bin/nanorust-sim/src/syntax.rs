@@ -1147,12 +1147,7 @@ fn standard_records(rustc: &Path, plugin: &Path, work: &Path) -> &'static Result
         let out = dir.join("records");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&out).map_err(|error| error.to_string())?;
-        std::fs::write(
-            dir.join("main.rs"),
-            "fn main() {}
-",
-        )
-        .map_err(|error| error.to_string())?;
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").map_err(|error| error.to_string())?;
         let output = Command::new(rustc)
             .current_dir(&dir)
             .args(["--edition", "2024", "--crate-type", "bin", "main.rs", "-o", "main"])
@@ -1280,8 +1275,38 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
         library: Some(library),
         read: None,
     };
-    let expansion = nanorust_syntax::expand::expand_with(&combined.text, &options)
+    let whole = nanorust_syntax::expand::expand_with(&combined.text, &options)
         .map_err(|error| violation("SyntaxResolveExpand", seed, format!("{error:?}"), &source))?;
+    let split = nanorust_syntax::crate_expand::expand_crate(&combined, &options, 4)
+        .map_err(|error| violation("SyntaxCrateExpand", seed, format!("{error:?}"), &source))?;
+    if !split.split {
+        return Err(violation(
+            "SyntaxCrateExpand",
+            seed,
+            "the crate fell back to one whole-crate expansion".to_string(),
+            &source,
+        ));
+    }
+    let expansion = split.expansion;
+    let split_tokens = nanorust_syntax::expand::comparable_tokens(&expansion.source, Edition::E2024);
+    let whole_tokens = nanorust_syntax::expand::comparable_tokens(&whole.source, Edition::E2024);
+    if split_tokens != whole_tokens {
+        let at = split_tokens
+            .iter()
+            .zip(&whole_tokens)
+            .position(|(a, b)| a != b)
+            .unwrap_or(split_tokens.len().min(whole_tokens.len()));
+        return Err(violation(
+            "SyntaxCrateExpand",
+            seed,
+            format!(
+                "per-file expansion differs from the whole-crate expansion at token {at}: {:?} vs {:?}",
+                split_tokens.get(at),
+                whole_tokens.get(at)
+            ),
+            &source,
+        ));
+    }
     let mut file = File::default();
     if let Some(error) = file.parse(&expansion.source, Edition::E2024) {
         return Err(violation(

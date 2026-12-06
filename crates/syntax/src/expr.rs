@@ -81,9 +81,7 @@ impl<'a> P<'a> {
         }
         let lhs = self.prefix(r)?;
         if attrs > 0 {
-            let last = self.ast.kind.len() - 1;
-            self.ast.size[last] += attrs as u32;
-            self.ast.lo[last] = lo as u32;
+            self.prepend_attrs_to_last(attrs, lo);
         }
         self.assoc_rest(r, min, mark, lo, lhs)
     }
@@ -142,84 +140,93 @@ impl<'a> P<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn assoc_op(&self) -> Option<(Op, usize, u8)> {
         let t = self.k();
-        let next_eq = self.nth(1) == T::Eq && self.joint(self.pos);
-        Some(match t {
+        match t {
             T::Eq => {
-                if self.nth(1) == T::Eq && self.joint(self.pos) {
-                    (Op::Compare, 2, PREC_COMPARE)
-                } else if self.nth(1) == T::Gt && self.joint(self.pos) {
-                    return None;
+                let n1 = self.nth(1);
+                if n1 == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compare, 2, PREC_COMPARE))
+                } else if n1 == T::Gt && self.joint(self.pos) {
+                    None
                 } else {
-                    (Op::Assign, 1, PREC_ASSIGN)
+                    Some((Op::Assign, 1, PREC_ASSIGN))
                 }
             }
             T::Bang => {
-                if next_eq {
-                    (Op::Compare, 2, PREC_COMPARE)
+                if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compare, 2, PREC_COMPARE))
                 } else {
-                    return None;
+                    None
                 }
             }
             T::Lt => {
                 if self.at3(T::Lt, T::Lt, T::Eq) {
-                    (Op::Compound, 3, PREC_ASSIGN)
+                    Some((Op::Compound, 3, PREC_ASSIGN))
                 } else if self.at2(T::Lt, T::Lt) {
-                    (Op::Binary, 2, PREC_SHIFT)
-                } else if next_eq {
-                    (Op::Compare, 2, PREC_COMPARE)
+                    Some((Op::Binary, 2, PREC_SHIFT))
+                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compare, 2, PREC_COMPARE))
                 } else {
-                    (Op::Compare, 1, PREC_COMPARE)
+                    Some((Op::Compare, 1, PREC_COMPARE))
                 }
             }
             T::Gt => {
                 if self.at3(T::Gt, T::Gt, T::Eq) {
-                    (Op::Compound, 3, PREC_ASSIGN)
+                    Some((Op::Compound, 3, PREC_ASSIGN))
                 } else if self.at2(T::Gt, T::Gt) {
-                    (Op::Binary, 2, PREC_SHIFT)
-                } else if next_eq {
-                    (Op::Compare, 2, PREC_COMPARE)
+                    Some((Op::Binary, 2, PREC_SHIFT))
+                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compare, 2, PREC_COMPARE))
                 } else {
-                    (Op::Compare, 1, PREC_COMPARE)
+                    Some((Op::Compare, 1, PREC_COMPARE))
                 }
             }
             T::And => {
                 if self.at2(T::And, T::And) {
-                    (Op::Binary, 2, PREC_LAND)
-                } else if next_eq {
-                    (Op::Compound, 2, PREC_ASSIGN)
+                    Some((Op::Binary, 2, PREC_LAND))
+                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compound, 2, PREC_ASSIGN))
                 } else {
-                    (Op::Binary, 1, PREC_BITAND)
+                    Some((Op::Binary, 1, PREC_BITAND))
                 }
             }
             T::Or => {
                 if self.at2(T::Or, T::Or) {
-                    (Op::Binary, 2, PREC_LOR)
-                } else if next_eq {
-                    (Op::Compound, 2, PREC_ASSIGN)
+                    Some((Op::Binary, 2, PREC_LOR))
+                } else if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compound, 2, PREC_ASSIGN))
                 } else {
-                    (Op::Binary, 1, PREC_BITOR)
+                    Some((Op::Binary, 1, PREC_BITOR))
                 }
             }
-            T::Minus if self.nth(1) == T::Gt && self.joint(self.pos) => return None,
-            T::Plus | T::Minus | T::Star | T::Slash | T::Percent | T::Caret => {
-                if next_eq {
-                    (Op::Compound, 2, PREC_ASSIGN)
+            T::Minus => {
+                let n1 = self.nth(1);
+                if n1 == T::Gt && self.joint(self.pos) {
+                    None
+                } else if n1 == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compound, 2, PREC_ASSIGN))
+                } else {
+                    Some((Op::Binary, 1, PREC_SUM))
+                }
+            }
+            T::Plus | T::Star | T::Slash | T::Percent | T::Caret => {
+                if self.nth(1) == T::Eq && self.joint(self.pos) {
+                    Some((Op::Compound, 2, PREC_ASSIGN))
                 } else {
                     let prec = match t {
-                        T::Plus | T::Minus => PREC_SUM,
+                        T::Plus => PREC_SUM,
                         T::Caret => PREC_BITXOR,
                         _ => PREC_PRODUCT,
                     };
-                    (Op::Binary, 1, prec)
+                    Some((Op::Binary, 1, prec))
                 }
             }
-            T::Dot if self.at_range_op() => (Op::Range, self.range_op_len(), PREC_RANGE),
-            T::KwAs => (Op::Cast, 1, PREC_CAST),
-            _ => return None,
-        })
+            T::Dot if self.at_range_op() => Some((Op::Range, self.range_op_len(), PREC_RANGE)),
+            T::KwAs => Some((Op::Cast, 1, PREC_CAST)),
+            _ => None,
+        }
     }
 
     fn assoc_rest(&mut self, r: u8, min: u8, mark: usize, lo: usize, mut lhs: N) -> Result<N, Stop> {
@@ -941,12 +948,9 @@ impl<'a> P<'a> {
         let mark = self.mark();
         let lo = self.pos;
         self.item(Ctx::Block)?;
-        let kind = self.ast.kind[self.ast.kind.len() - 1];
+        let kind = self.last_kind();
         let _ = (mark, lo);
-        self.ast.kind.pop();
-        self.ast.lo.pop();
-        self.ast.hi.pop();
-        self.ast.size.pop();
+        let _ = self.pop_last();
         Ok(kind)
     }
 
@@ -1059,7 +1063,7 @@ impl<'a> P<'a> {
                             }
                         }
                     } else {
-                        let only = self.ast.kind[self.ast.kind.len() - 1];
+                        let only = self.last_kind();
                         tuple = only == N::PatRest;
                     }
                 }
