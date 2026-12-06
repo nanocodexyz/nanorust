@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub const CANARY_SEEDS_MAX: u64 = 8;
+pub const CANARY_NATIVE_SEEDS_MAX: u64 = 64;
 pub const CANARY_CHEAP_SEEDS_MAX: u64 = 64;
 pub const REDUCE_TESTS_DEFAULT: usize = 400;
 pub const SEED_TIMEOUT_SECONDS: u64 = 900;
@@ -679,7 +680,8 @@ fn run_canaries() -> ExitCode {
             let seeds = match canary.check() {
                 Check::RustPrograms | Check::RustCrates => 3,
                 Check::Incremental => 2,
-                Check::Native | Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                Check::Native => CANARY_NATIVE_SEEDS_MAX,
+                Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
                 _ => CANARY_CHEAP_SEEDS_MAX,
             };
             Command::new(&executable)

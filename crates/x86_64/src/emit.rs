@@ -1322,7 +1322,7 @@ pub fn emit_function(
             .encoder
             .bind(Label(func.blocks.len() as u32 + tables.len() as u32 + index as u32));
         let constant = if armed(Canary::X86VectorConstantHalves) {
-            constant.rotate_left(64)
+            constant & u128::from(u64::MAX)
         } else {
             *constant
         };
