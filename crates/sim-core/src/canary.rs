@@ -66,6 +66,7 @@ pub enum Canary {
     Aarch64CrcPolynomial,
     LocalSkipsGlobalStore,
     LocalInheritsAnyBlock,
+    LocalPinsClobbered,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -102,6 +103,7 @@ pub enum Canary {
     SyntaxOriginShiftsFragments,
     SyntaxMacroGlobImportIgnored,
     SyntaxResolveCtorKindIgnored,
+    SyntaxResolveIgnoresHygiene,
     ExportMirMove,
     ExportStaleRecord,
     LtoPruneIgnoresKeep,
@@ -109,6 +111,7 @@ pub enum Canary {
     NoopIgnoresTimes,
     FncacheIgnoresImmediates,
     DirectSkipsDependents,
+    WorktreeKeepsUnits,
     LowerShardKeepsLocal,
     FrontOverflowUnchecked,
     VerifyParallelLastError,
@@ -203,6 +206,7 @@ impl Canary {
         Canary::Aarch64CrcPolynomial,
         Canary::LocalSkipsGlobalStore,
         Canary::LocalInheritsAnyBlock,
+        Canary::LocalPinsClobbered,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -239,6 +243,7 @@ impl Canary {
         Canary::SyntaxOriginShiftsFragments,
         Canary::SyntaxMacroGlobImportIgnored,
         Canary::SyntaxResolveCtorKindIgnored,
+        Canary::SyntaxResolveIgnoresHygiene,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
         Canary::LtoPruneIgnoresKeep,
@@ -246,6 +251,7 @@ impl Canary {
         Canary::NoopIgnoresTimes,
         Canary::FncacheIgnoresImmediates,
         Canary::DirectSkipsDependents,
+        Canary::WorktreeKeepsUnits,
         Canary::LowerShardKeepsLocal,
         Canary::FrontOverflowUnchecked,
         Canary::VerifyParallelLastError,
@@ -265,6 +271,7 @@ impl Canary {
             Canary::SyntaxOriginShiftsFragments => "syntax-origin-shifts-fragments",
             Canary::SyntaxMacroGlobImportIgnored => "syntax-macro-glob-import-ignored",
             Canary::SyntaxResolveCtorKindIgnored => "syntax-resolve-ctor-kind-ignored",
+            Canary::SyntaxResolveIgnoresHygiene => "syntax-resolve-ignores-hygiene",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
@@ -312,6 +319,7 @@ impl Canary {
             Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
             Canary::LocalSkipsGlobalStore => "local-skips-global-store",
             Canary::LocalInheritsAnyBlock => "local-inherits-any-block",
+            Canary::LocalPinsClobbered => "local-pins-clobbered",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -325,6 +333,7 @@ impl Canary {
             Canary::NoopIgnoresTimes => "noop-ignores-times",
             Canary::FncacheIgnoresImmediates => "fncache-ignores-immediates",
             Canary::DirectSkipsDependents => "direct-skips-dependents",
+            Canary::WorktreeKeepsUnits => "worktree-keeps-units",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -369,7 +378,8 @@ impl Canary {
             | Canary::SyntaxFormatArgsNlDropsNewline
             | Canary::SyntaxOriginShiftsFragments
             | Canary::SyntaxMacroGlobImportIgnored
-            | Canary::SyntaxResolveCtorKindIgnored => Check::Syntax,
+            | Canary::SyntaxResolveCtorKindIgnored
+            | Canary::SyntaxResolveIgnoresHygiene => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
             Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
@@ -431,7 +441,8 @@ impl Canary {
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide
             | Canary::LocalSkipsGlobalStore
-            | Canary::LocalInheritsAnyBlock => Check::Native,
+            | Canary::LocalInheritsAnyBlock
+            | Canary::LocalPinsClobbered => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
@@ -439,7 +450,8 @@ impl Canary {
             | Canary::NeutralDigestIgnoresText
             | Canary::NoopIgnoresTimes
             | Canary::FncacheIgnoresImmediates
-            | Canary::DirectSkipsDependents => Check::Incremental,
+            | Canary::DirectSkipsDependents
+            | Canary::WorktreeKeepsUnits => Check::Incremental,
         }
     }
 
