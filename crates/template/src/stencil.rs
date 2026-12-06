@@ -5,7 +5,9 @@ use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Precision, RelocKind, Symbo
 pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4a5b_0404];
 pub const IMM32_SENTINEL: i32 = 0x4a5b_0505;
 pub const IMM64_SENTINEL: i64 = 0x4a5b_0606_4a5b_0707;
-pub const KEYS_MAX: usize = 1 << 16;
+pub const KEYS_MAX: usize = 1 << 18;
+pub const IN_RAX: usize = 1;
+pub const KEEP: usize = 2;
 pub const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,6 +82,16 @@ pub enum Shape {
     Clz,
     Ctz,
     Tls,
+    BinImm,
+    IcmpImm,
+    IcmpFlags,
+    IcmpImmFlags,
+    LoadSlot,
+    StoreSlot,
+    StoreSlotImm,
+    StoreImm,
+    CopySmall,
+    SetSmall,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -117,9 +129,59 @@ pub const CONDS: [Cond; 10] = [
     Cond::Ae,
 ];
 
-pub fn key(shape: Shape, a: usize, b: usize) -> usize {
-    assert!(a < 32 && b < 32, "stencil parameters are small");
-    ((shape as usize) << 10) | (a << 5) | b
+pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
+    assert!(a < 32 && b < 32 && variant < 4, "stencil parameters are small");
+    ((shape as usize) << 12) | (a << 7) | (b << 2) | variant
+}
+
+pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
+    match shape {
+        Shape::Bin
+        | Shape::BinImm
+        | Shape::Icmp
+        | Shape::IcmpFlags
+        | Shape::Unary
+        | Shape::Copy
+        | Shape::Load
+        | Shape::Store
+        | Shape::StoreSlot
+        | Shape::Test
+        | Shape::Overflow => true,
+        Shape::IcmpImm | Shape::IcmpImmFlags => b >= 2,
+        Shape::Shift => a == 0 || a >= 3 || b >= 2,
+        Shape::Div | Shape::MulHi => b >= 2,
+        _ => false,
+    }
+}
+
+pub fn chain_keep(shape: Shape, a: usize) -> bool {
+    match shape {
+        Shape::Bin
+        | Shape::BinImm
+        | Shape::IcmpImm
+        | Shape::LoadSlot
+        | Shape::Icmp
+        | Shape::Shift
+        | Shape::Unary
+        | Shape::Copy
+        | Shape::Load
+        | Shape::Zext
+        | Shape::Sext
+        | Shape::Const64
+        | Shape::StackAddr
+        | Shape::StackAddrAligned
+        | Shape::SymbolLocal
+        | Shape::SymbolGot
+        | Shape::Select
+        | Shape::Fcmp
+        | Shape::Fsign
+        | Shape::Clz
+        | Shape::AtomicXchg
+        | Shape::AtomicAdd
+        | Shape::Tls => true,
+        Shape::Div => a < 2,
+        _ => false,
+    }
 }
 
 fn slot(index: usize) -> Mem {
@@ -422,13 +484,13 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             store(2, Gpr::Rax),
         ],
         Shape::Load => vec![
-            load_plain(Gpr::Rcx, 3, slot(0)),
-            load_plain(Gpr::Rax, b, slot_rcx()),
+            load_plain(Gpr::Rax, 3, slot(0)),
+            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, DISP_SENTINELS[3])),
             store(2, Gpr::Rax),
         ],
         Shape::Store => vec![
-            load_plain(Gpr::Rcx, 3, slot(0)),
             load_plain(Gpr::Rax, 3, slot(1)),
+            load_plain(Gpr::Rcx, 3, slot(0)),
             Inst::Store {
                 width: w,
                 dst: slot_rcx(),
@@ -850,6 +912,137 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
             store(2, Gpr::Rax),
         ],
+        Shape::BinImm => {
+            let width = if b == 0 { Width::W32 } else { Width::W64 };
+            let op = if a < BIN_OPS.len() {
+                Inst::AluRI {
+                    op: BIN_OPS[a],
+                    width,
+                    dst: Gpr::Rax,
+                    imm: IMM32_SENTINEL,
+                }
+            } else {
+                Inst::ImulRRI {
+                    width,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                    imm: IMM32_SENTINEL,
+                }
+            };
+            vec![load_plain(Gpr::Rax, if b == 0 { 2 } else { 3 }, slot(0)), op, store(2, Gpr::Rax)]
+        }
+        Shape::IcmpImm | Shape::IcmpImmFlags => {
+            let signed = (2..6).contains(&a);
+            let load = if b < 2 && signed {
+                load_signed(Gpr::Rax, b, slot(0))
+            } else {
+                load_plain(Gpr::Rax, b, slot(0))
+            };
+            let mut insts = vec![
+                load,
+                Inst::AluRI {
+                    op: AluOp::Cmp,
+                    width: reg_width(b),
+                    dst: Gpr::Rax,
+                    imm: IMM32_SENTINEL,
+                },
+            ];
+            if shape == Shape::IcmpImm {
+                insts.push(Inst::Setcc {
+                    cond: CONDS[a],
+                    dst: Gpr::Rax,
+                });
+                insts.push(store(2, Gpr::Rax));
+            }
+            insts
+        }
+        Shape::IcmpFlags => vec![
+            load_plain(Gpr::Rax, 3, slot(0)),
+            load_plain(Gpr::Rcx, 3, slot(1)),
+            Inst::AluRR {
+                op: AluOp::Cmp,
+                width: w,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+        ],
+        Shape::LoadSlot => vec![load_plain(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
+        Shape::StoreSlot => vec![
+            load_plain(Gpr::Rax, 3, slot(1)),
+            Inst::Store {
+                width: w,
+                dst: slot(0),
+                src: Gpr::Rax,
+            },
+        ],
+        Shape::StoreSlotImm | Shape::StoreImm => {
+            let (dst, mut insts) = if shape == Shape::StoreSlotImm {
+                (slot(0), Vec::new())
+            } else {
+                (slot_rcx(), vec![load_plain(Gpr::Rcx, 3, slot(0))])
+            };
+            if b >= 2 {
+                insts.push(Inst::StoreI {
+                    width: w,
+                    dst,
+                    imm: IMM32_SENTINEL,
+                });
+            } else {
+                insts.push(Inst::MovRI {
+                    width: Width::W32,
+                    dst: Gpr::Rax,
+                    imm: i64::from(IMM32_SENTINEL),
+                });
+                insts.push(Inst::Store {
+                    width: w,
+                    dst,
+                    src: Gpr::Rax,
+                });
+            }
+            insts
+        }
+        Shape::CopySmall | Shape::SetSmall => {
+            let mut insts = vec![load_plain(Gpr::Rdi, 3, slot(0))];
+            if shape == Shape::CopySmall {
+                insts.push(load_plain(Gpr::Rsi, 3, slot(1)));
+            } else {
+                insts.push(load_plain(Gpr::Rax, 0, slot(1)));
+                insts.push(Inst::MovRI {
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    imm: 0x0101_0101_0101_0101,
+                });
+                insts.push(Inst::ImulRR {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rdx,
+                });
+            }
+            let len = 8 * a + b;
+            let mut at = 0;
+            for (size, width) in [(8, Width::W64), (4, Width::W32), (2, Width::W16), (1, Width::W8)] {
+                while len - at >= size {
+                    if shape == Shape::CopySmall {
+                        insts.push(match width {
+                            Width::W8 => load_plain(Gpr::Rax, 0, Mem::base(Gpr::Rsi, at as i32)),
+                            Width::W16 => load_plain(Gpr::Rax, 1, Mem::base(Gpr::Rsi, at as i32)),
+                            _ => Inst::Load {
+                                width,
+                                dst: Gpr::Rax,
+                                src: Mem::base(Gpr::Rsi, at as i32),
+                            },
+                        });
+                    }
+                    insts.push(Inst::Store {
+                        width,
+                        dst: Mem::base(Gpr::Rdi, at as i32),
+                        src: Gpr::Rax,
+                    });
+                    at += size;
+                }
+            }
+            insts
+        }
         Shape::RspStore => vec![Inst::Store {
             width: Width::W64,
             dst: Mem::base(Gpr::Rsp, DISP_SENTINELS[2]),
@@ -924,21 +1117,36 @@ impl Table {
         }
     }
 
-    pub fn get(&mut self, shape: Shape, a: usize, b: usize) -> Stencil {
-        let key = key(shape, a, b);
+    pub fn get(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
+        let key = key(shape, a, b, variant);
         let id = self.index[key];
         if id != NONE {
             return self.stencils[id as usize];
         }
-        let stencil = self.build(shape, a, b);
+        let stencil = self.build(shape, a, b, variant);
         self.index[key] = self.stencils.len() as u32;
         self.stencils.push(stencil);
         stencil
     }
 
-    fn build(&mut self, shape: Shape, a: usize, b: usize) -> Stencil {
+    fn build(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
         self.encoder.clear();
-        let (insts, loop_start) = shape_insts(shape, a, b);
+        let (mut insts, loop_start) = shape_insts(shape, a, b);
+        if variant & KEEP != 0 {
+            assert!(
+                chain_keep(shape, a) && insts.last() == Some(&store(2, Gpr::Rax)),
+                "kept stencils end by storing rax"
+            );
+            insts.pop();
+        }
+        if variant & IN_RAX != 0 {
+            assert!(chain_in(shape, a, b), "stencil reads its first operand from rax");
+            assert!(matches!(
+                insts.first(),
+                Some(Inst::Load { dst: Gpr::Rax, .. } | Inst::MovzxRM { dst: Gpr::Rax, .. } | Inst::MovsxRM { dst: Gpr::Rax, .. })
+            ));
+            insts.remove(0);
+        }
         let label = loop_start.map(|_| self.encoder.label());
         for (index, inst) in insts.iter().enumerate() {
             if let (Some((start, end)), Some(label)) = (loop_start, label) {

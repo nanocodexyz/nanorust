@@ -13,6 +13,7 @@ use stencil::{HoleKind, Stencil};
 
 pub const FRAME_BYTES_MAX: u64 = 1 << 28;
 pub const TLS_GET_ADDR: &str = "__tls_get_addr";
+pub const SMALL_COPY_BYTES_MAX: i64 = 128;
 pub const RETURNS_MAX: usize = 2;
 pub const DWARF_RBP: u16 = 6;
 pub const REG_RAX: usize = 6;
@@ -51,6 +52,19 @@ fn int_width(ty: Type) -> Result<usize> {
         return unsupported("float atomic or bit count");
     }
     width(ty)
+}
+
+fn signed_bits(ty: Type, bits: u64) -> i64 {
+    match ty.bytes() {
+        1 => bits as u8 as i8 as i64,
+        2 => bits as u16 as i16 as i64,
+        4 => bits as u32 as i32 as i64,
+        _ => bits as i64,
+    }
+}
+
+fn imm32(value: i64) -> Option<i32> {
+    i32::try_from(value).ok()
 }
 
 fn precision(ty: Type) -> usize {
@@ -188,6 +202,22 @@ struct Emitter {
     pad_offsets: Vec<u32>,
     locs: Vec<Loc>,
     outgoing: usize,
+    rax: Option<i32>,
+    pending: Option<i32>,
+    keep: Option<i32>,
+    uses: Vec<u32>,
+    defs: Vec<Def>,
+    stored: Vec<u32>,
+    epoch: u32,
+    fuse: Option<i32>,
+    flags: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Def {
+    None,
+    Const(i64),
+    Stack(i32),
 }
 
 impl Emitter {
@@ -203,6 +233,15 @@ impl Emitter {
             pad_offsets: Vec::new(),
             locs: Vec::new(),
             outgoing: 0,
+            rax: None,
+            pending: None,
+            keep: None,
+            uses: Vec::new(),
+            defs: Vec::new(),
+            stored: Vec::new(),
+            epoch: 0,
+            fuse: None,
+            flags: None,
         }
     }
 
@@ -211,7 +250,20 @@ impl Emitter {
             Some((target, extra)) => (Some(target), extra),
             None => (None, 0),
         };
-        let stencil: Stencil = self.table.get(shape, a, b);
+        let chain = if shape == Shape::Store { disps[1] } else { disps[0] };
+        let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
+        if let Some(pending) = self.pending.take()
+            && !(take && pending == chain)
+        {
+            self.spill(pending);
+        }
+        let keep = self.keep == Some(disps[2]) && stencil::chain_keep(shape, a);
+        let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP;
+        if keep {
+            self.pending = Some(disps[2]);
+        }
+        self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
+        let stencil: Stencil = self.table.get(shape, a, b, variant);
         let base = self.code.len();
         let start = stencil.start as usize;
         self.code.extend_from_slice(&self.table.bytes[start..start + stencil.len as usize]);
@@ -236,7 +288,24 @@ impl Emitter {
         }
     }
 
+    fn spill(&mut self, disp: i32) {
+        let stencil: Stencil = self.table.get(Shape::RegStore, STORE_RAX, 0, 0);
+        let base = self.code.len();
+        let start = stencil.start as usize;
+        self.code.extend_from_slice(&self.table.bytes[start..start + stencil.len as usize]);
+        let hole = self.table.holes[stencil.holes_start as usize];
+        let at = base + hole.at as usize;
+        self.code[at..at + 4].copy_from_slice(&disp.to_le_bytes());
+    }
+
+    fn settle(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.spill(pending);
+        }
+    }
+
     fn jump(&mut self, cond: Option<u8>) -> u32 {
+        self.settle();
         match cond {
             None => self.code.push(0xe9),
             Some(cond) => self.code.extend_from_slice(&[0x0f, 0x80 + cond]),
@@ -283,20 +352,167 @@ impl Function<'_> {
         let cyclic = args.iter().any(|arg| params.contains(&self.body.resolve(*arg)));
         if cyclic {
             for (index, arg) in args.iter().enumerate() {
-                e.copy(self.v(*arg), -(self.frame.scratch + 8 * (index as i64 + 1)) as i32);
+                self.move_value(e, *arg, -(self.frame.scratch + 8 * (index as i64 + 1)) as i32);
             }
             for (index, param) in params.iter().enumerate() {
                 e.copy(-(self.frame.scratch + 8 * (index as i64 + 1)) as i32, slot(*param));
             }
         } else {
             for (param, arg) in params.iter().zip(args) {
-                e.copy(self.v(*arg), slot(*param));
+                self.move_value(e, *arg, slot(*param));
             }
         }
         if !fall || Some(data.block) != self.next {
             let at = e.jump(None);
             e.fixups.push((at, data.block));
         }
+    }
+
+    fn chain_operand(&self, inst: Inst) -> Option<Value> {
+        let value = match self.body.insts[inst.index()] {
+            InstData::Binary { op, args } if !op.is_float() => {
+                let w = width_of(self.ty(args[0]))?;
+                let ok = match op {
+                    BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => w >= 2,
+                    BinaryOp::Umulhi | BinaryOp::Smulhi => w >= 2,
+                    _ => true,
+                };
+                ok.then_some(args[0])?
+            }
+            InstData::Icmp { args, .. } | InstData::Overflow { args, .. } => args[0],
+            InstData::Unary {
+                op: UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap,
+                arg,
+            } => arg,
+            InstData::Cast {
+                op: CastOp::Trunc | CastOp::Bitcast,
+                arg,
+                ..
+            } => arg,
+            InstData::Load { addr, .. } => addr,
+            InstData::Store { args, .. } => args[0],
+            InstData::Brif { cond, .. } => cond,
+            _ => return None,
+        };
+        Some(self.body.resolve(value))
+    }
+
+    fn def(&self, e: &Emitter, value: Value) -> Def {
+        e.defs[self.body.resolve(value).index()]
+    }
+
+    fn materialize(&self, e: &mut Emitter, value: Value) {
+        let value = self.body.resolve(value);
+        if e.stored[value.index()] == e.epoch {
+            return;
+        }
+        match e.defs[value.index()] {
+            Def::None => return,
+            def => self.put_def(e, def, slot(value)),
+        }
+        e.stored[value.index()] = e.epoch;
+    }
+
+    fn put_def(&self, e: &mut Emitter, def: Def, to: i32) {
+        match def {
+            Def::Const(imm) => match imm32(imm) {
+                Some(small) => {
+                    let planted = i64::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateConstOffByOne));
+                    e.put(Shape::Const32, 0, 0, [0, 0, to, 0], i64::from(small) ^ planted, None);
+                }
+                None => e.put(Shape::Const64, 0, 0, [0, 0, to, 0], imm, None),
+            },
+            Def::Stack(disp) => e.put(Shape::StackAddr, 0, 0, [disp, 0, to, 0], 0, None),
+            Def::None => unreachable!("only deferred values are put"),
+        }
+    }
+
+    fn move_value(&self, e: &mut Emitter, value: Value, to: i32) {
+        match self.def(e, value) {
+            Def::None => e.copy(self.v(value), to),
+            def => self.put_def(e, def, to),
+        }
+    }
+
+    fn small_len(&self, e: &Emitter, len: Value) -> Option<usize> {
+        match self.def(e, len) {
+            Def::Const(bytes) if (1..=SMALL_COPY_BYTES_MAX).contains(&bytes) => Some(bytes as usize),
+            _ => None,
+        }
+    }
+
+    fn bin_imm(&self, e: &Emitter, op: BinaryOp, args: [Value; 2]) -> Option<(usize, i64)> {
+        let index = match op {
+            BinaryOp::Iadd => 0,
+            BinaryOp::Isub => 1,
+            BinaryOp::Band => 2,
+            BinaryOp::Bor => 3,
+            BinaryOp::Bxor => 4,
+            BinaryOp::Imul => 5,
+            _ => return None,
+        };
+        let Def::Const(imm) = self.def(e, args[1]) else { return None };
+        imm32(imm).map(|small| (index, i64::from(small)))
+    }
+
+    fn cmp_imm(&self, e: &Emitter, w: usize, cond: usize, value: Value) -> Option<i64> {
+        let Def::Const(imm) = self.def(e, value) else { return None };
+        let signed = (2..6).contains(&cond);
+        let adjusted = match (w, signed) {
+            (0, false) => imm & 0xff,
+            (1, false) => imm & 0xffff,
+            _ => imm,
+        };
+        imm32(adjusted).map(i64::from)
+    }
+
+    fn prepare(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
+        let data = self.body.insts[inst.index()];
+        let immediate = match data {
+            InstData::Binary { op, args } => self.bin_imm(e, op, args).map(|_| args[0]),
+            InstData::Icmp { cond, args } => {
+                let w = width(self.ty(args[0]))?;
+                self.cmp_imm(e, w, cond_index(cond), args[1]).map(|_| args[0])
+            }
+            _ => None,
+        };
+        if let Some(first) = immediate {
+            self.materialize(e, first);
+            return Ok(());
+        }
+        let mut operands: [Option<Value>; 3] = [None; 3];
+        match data {
+            InstData::Jump { .. } => return Ok(()),
+            InstData::Brif { cond, .. } => operands[0] = Some(cond),
+            InstData::Switch { arg, .. } => operands[0] = Some(arg),
+            InstData::Load { addr, .. } => {
+                if !matches!(self.def(e, addr), Def::Stack(_)) {
+                    operands[0] = Some(addr);
+                }
+            }
+            InstData::Store { args, .. } => {
+                if !matches!(self.def(e, args[1]), Def::Stack(_)) {
+                    operands[0] = Some(args[1]);
+                }
+                if !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
+                    operands[1] = Some(args[0]);
+                }
+            }
+            InstData::Call { args, .. } | InstData::Invoke { args, .. } | InstData::Return { args } => {
+                for value in self.body.list(args).iter() {
+                    self.materialize(e, *value);
+                }
+                return Ok(());
+            }
+            _ => {
+                self.body.for_each_arg(inst, |value| self.materialize(e, value));
+                return Ok(());
+            }
+        }
+        for value in operands.into_iter().flatten() {
+            self.materialize(e, value);
+        }
+        Ok(())
     }
 
     fn has_args(&self, call: BlockCall) -> bool {
@@ -414,21 +630,7 @@ impl Function<'_> {
         let results = self.body.inst_results(inst);
         let result = results.first().map_or(0, |value| slot(*value));
         match data {
-            InstData::Iconst { ty, imm } => {
-                let w = width(ty)?;
-                let bits = 8 << w;
-                let signed = if bits == 64 {
-                    imm as u64 as i64
-                } else {
-                    ((imm as u64) << (64 - bits)) as i64 >> (64 - bits)
-                };
-                if i32::try_from(signed).is_ok() {
-                    let planted = i64::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateConstOffByOne));
-                    e.put(Shape::Const32, 0, 0, [0, 0, result, 0], signed ^ planted, None);
-                } else {
-                    e.put(Shape::Const64, 0, 0, [0, 0, result, 0], signed, None);
-                }
-            }
+            InstData::Iconst { .. } | InstData::Fconst { .. } => {}
             InstData::Binary { op, args } if op.is_float() => {
                 let p = precision(self.ty(args[0]));
                 let index = match op {
@@ -448,13 +650,17 @@ impl Function<'_> {
                     .expect("float condition");
                 e.put(Shape::Fcmp, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
             }
-            InstData::Fconst { ty, bits } => {
-                let signed = if ty == Type::F32 { bits as u32 as i32 as i64 } else { bits as i64 };
-                if i32::try_from(signed).is_ok() {
-                    e.put(Shape::Const32, 0, 0, [0, 0, result, 0], signed, None);
-                } else {
-                    e.put(Shape::Const64, 0, 0, [0, 0, result, 0], signed, None);
-                }
+            InstData::Binary { op, args } if self.bin_imm(e, op, args).is_some() => {
+                let (index, imm) = self.bin_imm(e, op, args).expect("checked");
+                let w = width(self.ty(args[0]))?;
+                e.put(
+                    Shape::BinImm,
+                    index,
+                    usize::from(w == 3),
+                    [self.v(args[0]), 0, result, 0],
+                    imm,
+                    None,
+                );
             }
             InstData::Binary { op, args } => {
                 let w = width(self.ty(args[0]))?;
@@ -504,14 +710,21 @@ impl Function<'_> {
             }
             InstData::Icmp { cond, args } => {
                 let w = width(self.ty(args[0]))?;
-                e.put(
-                    Shape::Icmp,
-                    cond_index(cond),
-                    w,
-                    [self.v(args[0]), self.v(args[1]), result, 0],
-                    0,
-                    None,
-                );
+                let fused = e.fuse == Some(result);
+                let index = cond_index(cond);
+                match self.cmp_imm(e, w, index, args[1]) {
+                    Some(imm) => {
+                        let shape = if fused { Shape::IcmpImmFlags } else { Shape::IcmpImm };
+                        e.put(shape, index, w, [self.v(args[0]), 0, result, 0], imm, None);
+                    }
+                    None => {
+                        let shape = if fused { Shape::IcmpFlags } else { Shape::Icmp };
+                        e.put(shape, index, w, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
+                    }
+                }
+                if fused {
+                    e.flags = Some(stencil::CONDS[index].code());
+                }
             }
             InstData::Select { args } => {
                 let w = width(self.ty(args[0]))?;
@@ -558,15 +771,28 @@ impl Function<'_> {
             }
             InstData::Load { ty, offset, addr, .. } => {
                 let w = width(ty)?;
-                e.put(Shape::Load, 0, w, [self.v(addr), 0, result, offset], 0, None);
+                match self.def(e, addr) {
+                    Def::Stack(disp) => e.put(Shape::LoadSlot, 0, w, [disp + offset, 0, result, 0], 0, None),
+                    _ => e.put(Shape::Load, 0, w, [self.v(addr), 0, result, offset], 0, None),
+                }
             }
             InstData::Store { offset, args, .. } => {
                 let w = width(self.ty(args[0]))?;
-                e.put(Shape::Store, 0, w, [self.v(args[1]), self.v(args[0]), 0, offset], 0, None);
+                let value = match self.def(e, args[0]) {
+                    Def::Const(imm) => imm32(imm),
+                    _ => None,
+                };
+                match (self.def(e, args[1]), value) {
+                    (Def::Stack(disp), Some(imm)) => e.put(Shape::StoreSlotImm, 0, w, [disp + offset, 0, 0, 0], i64::from(imm), None),
+                    (Def::Stack(disp), None) => e.put(Shape::StoreSlot, 0, w, [disp + offset, self.v(args[0]), 0, 0], 0, None),
+                    (_, Some(imm)) => e.put(Shape::StoreImm, 0, w, [self.v(args[1]), 0, 0, offset], i64::from(imm), None),
+                    (_, None) => e.put(Shape::Store, 0, w, [self.v(args[1]), self.v(args[0]), 0, offset], 0, None),
+                }
             }
             InstData::StackAddr { slot: stack, offset } => {
                 let (disp, over) = self.frame.slots[stack.index()];
-                if over == 0 {
+                if over == 0 && e.defs[results[0].index()] != Def::None {
+                } else if over == 0 {
                     e.put(Shape::StackAddr, 0, 0, [disp + offset, 0, result, 0], 0, None);
                 } else {
                     e.put(Shape::StackAddrAligned, 0, 0, [disp, offset, result, 0], -i64::from(over), None);
@@ -574,6 +800,21 @@ impl Function<'_> {
             }
             InstData::DataAddr { data, offset } => self.address(e, SymbolRef::Data(data), offset, result),
             InstData::FuncAddr { func } => self.address(e, SymbolRef::Func(func), 0, result),
+            InstData::Memcpy { args } if self.small_len(e, args[2]).is_some() => {
+                let len = self.small_len(e, args[2]).expect("checked");
+                e.put(
+                    Shape::CopySmall,
+                    len / 8,
+                    len % 8,
+                    [self.v(args[0]), self.v(args[1]), 0, 0],
+                    0,
+                    None,
+                );
+            }
+            InstData::Memset { args } if self.small_len(e, args[2]).is_some() => {
+                let len = self.small_len(e, args[2]).expect("checked");
+                e.put(Shape::SetSmall, len / 8, len % 8, [self.v(args[0]), self.v(args[1]), 0, 0], 0, None);
+            }
             InstData::Memcpy { args } => self.libcall(e, "memcpy", args, false),
             InstData::Memmove { args } => self.libcall(e, "memmove", args, false),
             InstData::Memset { args } => self.libcall(e, "memset", args, true),
@@ -600,8 +841,18 @@ impl Function<'_> {
                 else_dest,
             } => {
                 let w = width(self.ty(cond))?;
-                e.put(Shape::Test, 0, w, [self.v(cond), 0, 0, 0], 0, None);
-                let pending = self.branch(e, COND_NE, then_dest);
+                if let Def::Const(imm) = self.def(e, cond) {
+                    self.edge(e, if imm != 0 { then_dest } else { else_dest }, 0, true);
+                    return Ok(());
+                }
+                let code = match e.flags.take() {
+                    Some(code) => code,
+                    None => {
+                        e.put(Shape::Test, 0, w, [self.v(cond), 0, 0, 0], 0, None);
+                        COND_NE
+                    }
+                };
+                let pending = self.branch(e, code, then_dest);
                 self.edge(e, else_dest, 0, pending.is_none());
                 if let Some((at, call)) = pending {
                     let here = e.code.len() as u32;
@@ -769,13 +1020,58 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         }
     }
     e.locs = locs;
-    for (position, block) in body.layout.iter().enumerate() {
-        e.block_offsets[block.index()] = e.code.len() as u32;
-        f.next = body.layout.get(position + 1).copied();
+    e.uses.clear();
+    e.uses.resize(body.values.len(), 0);
+    e.defs.clear();
+    e.defs.resize(body.values.len(), Def::None);
+    e.stored.clear();
+    e.stored.resize(body.values.len(), 0);
+    e.epoch = 0;
+    for block in &body.layout {
         for inst in &body.blocks[block.index()].insts {
-            f.inst(e, *inst)?;
+            body.for_each_arg(*inst, |value| e.uses[body.resolve(value).index()] += 1);
+            let def = match body.insts[inst.index()] {
+                InstData::Iconst { ty, imm } => Def::Const(signed_bits(ty, imm as u64)),
+                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
+                InstData::StackAddr { slot: stack, offset } => match f.frame.slots[stack.index()] {
+                    (disp, 0) => Def::Stack(disp + offset),
+                    _ => Def::None,
+                },
+                _ => Def::None,
+            };
+            if def != Def::None {
+                e.defs[body.inst_results(*inst)[0].index()] = def;
+            }
         }
     }
+    for (position, block) in body.layout.iter().enumerate() {
+        e.settle();
+        e.rax = None;
+        e.flags = None;
+        e.epoch += 1;
+        e.block_offsets[block.index()] = e.code.len() as u32;
+        f.next = body.layout.get(position + 1).copied();
+        let insts = &body.blocks[block.index()].insts;
+        for (index, inst) in insts.iter().enumerate() {
+            e.keep = match (body.inst_results(*inst), insts.get(index + 1)) {
+                ([result], Some(next)) if e.uses[result.index()] == 1 && f.chain_operand(*next) == Some(*result) => Some(slot(*result)),
+                _ => None,
+            };
+            e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
+                (InstData::Icmp { .. }, Some(InstData::Brif { cond, .. })) => {
+                    let result = body.inst_results(*inst)[0];
+                    (e.uses[result.index()] == 1 && body.resolve(cond) == result).then_some(slot(result))
+                }
+                _ => None,
+            };
+            f.prepare(e, *inst)?;
+            f.inst(e, *inst)?;
+            e.keep = None;
+            e.fuse = None;
+        }
+        e.settle();
+    }
+    e.rax = None;
     f.next = None;
     for index in 0..e.pads.len() {
         let call = e.pads[index].1;
@@ -783,6 +1079,8 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
         let exception = body.blocks[target.index()].params[0];
+        e.rax = None;
+        e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, slot(exception), 0], 0, None);
         f.edge(e, call, 1, false);
     }
