@@ -110,6 +110,7 @@ fn new_module(
 ) -> NanoModule {
     let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
     let opt = match tcx.sess.opts.optimize {
+        rustc_session::config::OptLevel::No if std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "template") => OptLevel::Template,
         rustc_session::config::OptLevel::No => OptLevel::None,
         _ => OptLevel::Speed,
     };
