@@ -280,6 +280,7 @@ fn finish_entry(entry: &mut Vec<u8>) {
 const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
 const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
 const UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
+const EH_ALIAS_NAME: &str = ".L$eh";
 const COMPACT_FRAMELESS_STACK_MAX_BYTES: i64 = 4095 * 16;
 const COMPACT_PAIRS: [(u16, u16, u32); 9] = [
     (19, 20, 0x1),
@@ -394,12 +395,8 @@ fn local_alias(object: &mut Object, symbol: SymbolId, aliases: &mut [Option<Symb
         return alias;
     }
     let definition = original.definition;
-    let mut name = String::with_capacity(original.name.len() + 5);
-    name.push_str(".L");
-    name.push_str(&original.name);
-    name.push_str("$eh");
     let alias = object.add_symbol(Symbol {
-        name,
+        name: String::from(EH_ALIAS_NAME),
         binding: Binding::Local,
         visibility: Visibility::Default,
         kind: SymbolKind::NoType,

@@ -110,6 +110,7 @@ struct Header {
 enum Body<'a> {
     Bytes(&'a [u8]),
     Owned(Vec<u8>),
+    Shared(usize, usize),
     Empty,
 }
 
@@ -201,11 +202,16 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         next += 1;
     }
     let strtab_index = next;
-    let shstrtab_index = next + 1;
-    let section_count = next + 2;
+    let section_count = next + 1;
 
-    let mut shstrtab = StringTable::new();
-    let mut strtab = StringTable::new();
+    let name_bytes: usize = object.sections.iter().map(|section| section.name.len() + 6).sum::<usize>()
+        + object.symbols.iter().map(|symbol| symbol.name.len() + 1).sum::<usize>();
+    let mut strings = StringTable::with_capacity(object.sections.len() * 3 + object.symbols.len(), name_bytes + 64);
+    let relocation_count: usize = object.sections.iter().map(|section| section.relocations.len()).sum();
+    let mut relas = Out {
+        bytes: Vec::with_capacity(relocation_count * RELA_SIZE_BYTES as usize),
+    };
+    let mut section_names = vec![0u32; object.sections.len()];
     let mut layout = Layout {
         headers: Vec::with_capacity(section_count as usize),
         bodies: Vec::with_capacity(section_count as usize),
@@ -225,7 +231,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         Body::Empty,
     );
 
-    let group_name = shstrtab.add(b".group");
+    let group_name = strings.add(b".group");
     for (group, list) in members.iter().enumerate() {
         if list.is_empty() {
             continue;
@@ -262,10 +268,11 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
             flags |= SHF_GNU_RETAIN;
         }
         let name = if section.relocations.is_empty() {
-            shstrtab.add(section.name.as_bytes())
+            strings.append(b"", section.name.as_bytes())
         } else {
-            shstrtab.add_prefixed(b".rela", section.name.as_bytes()) + 5
+            strings.append(b".rela", section.name.as_bytes()) + 5
         };
+        section_names[index] = name;
         let body = if section.kind.is_zero_fill() {
             Body::Empty
         } else {
@@ -287,7 +294,8 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         if section.relocations.is_empty() {
             continue;
         }
-        let mut body = Out::new();
+        let rela_start = relas.bytes.len();
+        let body = &mut relas;
         for relocation in &section.relocations {
             let Some(kind) = reloc_type(relocation.kind) else {
                 return Err(ObjectError::Unsupported {
@@ -309,18 +317,18 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
             kind: SHT_RELA,
             flags: rela_flags,
             offset: 0,
-            size: body.len(),
+            size: (relas.bytes.len() - rela_start) as u64,
             link: symtab_index,
             info: section_index[index],
             align: 8,
             entsize: RELA_SIZE_BYTES,
         };
-        let at = layout.push(header, Body::Owned(body.bytes));
+        let at = layout.push(header, Body::Shared(rela_start, relas.bytes.len() - rela_start));
         assert_eq!(at, rela_index[index]);
     }
 
     if !has_stack_note {
-        let name = shstrtab.add(b".note.GNU-stack");
+        let name = strings.add(b".note.GNU-stack");
         let at = layout.push(
             Header {
                 name,
@@ -377,7 +385,19 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
                 }
             }
         };
-        symtab.u32(strtab.add(symbol.name.as_bytes()));
+        let name = match symbol.definition {
+            Definition::Defined { section, .. } => {
+                let own = object.sections[section.index()].name.as_bytes();
+                let name = symbol.name.as_bytes();
+                if own.len() > name.len() && own.ends_with(name) && own[own.len() - name.len() - 1] == b'.' {
+                    section_names[section.index()] + (own.len() - name.len()) as u32
+                } else {
+                    strings.add(name)
+                }
+            }
+            _ => strings.add(symbol.name.as_bytes()),
+        };
+        symtab.u32(name);
         symtab.u8((bind << 4) | kind);
         symtab.u8(other);
         symtab.u16(section);
@@ -390,7 +410,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         symtab.u64(size);
         shndx.u32(extended);
     }
-    let symtab_name = shstrtab.add(b".symtab");
+    let symtab_name = strings.add(b".symtab");
     let at = layout.push(
         Header {
             name: symtab_name,
@@ -407,7 +427,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     );
     assert_eq!(at, symtab_index);
     if needs_xindex {
-        let name = shstrtab.add(b".symtab_shndx");
+        let name = strings.add(b".symtab_shndx");
         let at = layout.push(
             Header {
                 name,
@@ -424,46 +444,29 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         );
         assert_eq!(at, shndx_index);
     }
-    let strtab_name = shstrtab.add(b".strtab");
-    let shstrtab_name = shstrtab.add(b".shstrtab");
+    let strtab_name = strings.add(b".strtab");
     let at = layout.push(
         Header {
             name: strtab_name,
             kind: SHT_STRTAB,
             flags: 0,
             offset: 0,
-            size: strtab.bytes.len() as u64,
+            size: strings.bytes.len() as u64,
             link: 0,
             info: 0,
             align: 1,
             entsize: 0,
         },
-        Body::Owned(strtab.bytes),
+        Body::Owned(strings.bytes),
     );
     assert_eq!(at, strtab_index);
-    let shstrtab_bytes = shstrtab.bytes;
-    let at = layout.push(
-        Header {
-            name: shstrtab_name,
-            kind: SHT_STRTAB,
-            flags: 0,
-            offset: 0,
-            size: shstrtab_bytes.len() as u64,
-            link: 0,
-            info: 0,
-            align: 1,
-            entsize: 0,
-        },
-        Body::Owned(shstrtab_bytes),
-    );
-    assert_eq!(at, shstrtab_index);
     assert_eq!(layout.headers.len() as u32, section_count);
 
     let mut offset = HEADER_SIZE_BYTES;
     for (header, body) in layout.headers.iter_mut().zip(&layout.bodies).skip(1) {
         offset = align_up(offset, header.align.max(1));
         header.offset = offset;
-        if let Body::Bytes(_) | Body::Owned(_) = body {
+        if let Body::Bytes(_) | Body::Owned(_) | Body::Shared(..) = body {
             offset += header.size;
         }
     }
@@ -471,8 +474,8 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     if section_count >= SECTION_INDEX_RESERVED_MIN {
         layout.headers[0].size = u64::from(section_count);
     }
-    if shstrtab_index >= SECTION_INDEX_RESERVED_MIN {
-        layout.headers[0].link = shstrtab_index;
+    if strtab_index >= SECTION_INDEX_RESERVED_MIN {
+        layout.headers[0].link = strtab_index;
     }
 
     let total = section_headers_offset + u64::from(section_count) * SECTION_HEADER_SIZE_BYTES;
@@ -497,16 +500,17 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     } else {
         section_count as u16
     });
-    out.u16(if shstrtab_index >= SECTION_INDEX_RESERVED_MIN {
+    out.u16(if strtab_index >= SECTION_INDEX_RESERVED_MIN {
         SHN_XINDEX
     } else {
-        shstrtab_index as u16
+        strtab_index as u16
     });
     assert_eq!(out.len(), HEADER_SIZE_BYTES);
     for (header, body) in layout.headers.iter().zip(&layout.bodies).skip(1) {
         let bytes: &[u8] = match body {
             Body::Bytes(bytes) => bytes,
             Body::Owned(bytes) => bytes,
+            Body::Shared(start, len) => &relas.bytes[*start..*start + *len],
             Body::Empty => continue,
         };
         assert!(out.len() <= header.offset);

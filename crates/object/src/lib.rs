@@ -12,6 +12,7 @@ pub const SECTION_COUNT_MAX: usize = 1 << 24;
 pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
 pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 16;
 pub const SECTION_SIZE_MAX_BYTES: u64 = 1 << 40;
+const IMPORT_RESERVE_FRACTION: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Target {
@@ -434,7 +435,8 @@ pub struct Object {
     pub frames: Vec<unwind::Frame>,
     pub darwin_min_version: DarwinVersion,
     pub darwin_sdk_version: DarwinVersion,
-    imports: HashMap<String, SymbolId, BuildHasherDefault<FastHasher>>,
+    imports: HashMap<u64, SymbolId, BuildHasherDefault<FastHasher>>,
+    collided_imports: HashMap<String, SymbolId, BuildHasherDefault<FastHasher>>,
 }
 
 impl Object {
@@ -456,15 +458,26 @@ impl Object {
                 patch: 0,
             },
             imports: HashMap::default(),
+            collided_imports: HashMap::default(),
         }
     }
 
+    pub fn reserve(&mut self, sections: usize, symbols: usize) {
+        self.sections.reserve(sections);
+        self.symbols.reserve(symbols);
+        self.imports.reserve(symbols / IMPORT_RESERVE_FRACTION);
+    }
+
     pub fn add_section(&mut self, name: &str, kind: SectionKind, align_bytes: u64) -> SectionId {
+        self.add_section_owned(name.to_string(), kind, align_bytes)
+    }
+
+    pub fn add_section_owned(&mut self, name: String, kind: SectionKind, align_bytes: u64) -> SectionId {
         assert!(self.sections.len() < SECTION_COUNT_MAX);
         assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
         let id = SectionId(self.sections.len() as u32);
         self.sections.push(Section {
-            name: name.to_string(),
+            name,
             kind,
             align_bytes,
             bytes: Vec::new(),
@@ -507,6 +520,13 @@ impl Object {
         start
     }
 
+    pub fn append_zeros(&mut self, id: SectionId, size_bytes: u64, align_bytes: u64) -> u64 {
+        let start = self.append(id, &[], align_bytes);
+        let section = &mut self.sections[id.index()];
+        section.bytes.resize((start + size_bytes) as usize, 0);
+        start
+    }
+
     pub fn reserve_zero_fill(&mut self, id: SectionId, size_bytes: u64, align_bytes: u64) -> u64 {
         assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
         let section = &mut self.sections[id.index()];
@@ -526,14 +546,33 @@ impl Object {
         }
         let id = SymbolId(self.symbols.len() as u32);
         if symbol.definition == Definition::Undefined {
-            self.imports.entry(symbol.name.clone()).or_insert(id);
+            let hash = name_hash(b"", symbol.name.as_bytes());
+            match self.imports.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(id);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let existing = *slot.get();
+                    if self.symbols[existing.index()].name != symbol.name {
+                        self.collided_imports.entry(symbol.name.clone()).or_insert(id);
+                    }
+                }
+            }
         }
         self.symbols.push(symbol);
         id
     }
 
+    fn find_import(&self, name: &str) -> Option<SymbolId> {
+        let &id = self.imports.get(&name_hash(b"", name.as_bytes()))?;
+        if self.symbols[id.index()].name == name {
+            return Some(id);
+        }
+        self.collided_imports.get(name).copied()
+    }
+
     pub fn import(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
-        if let Some(&id) = self.imports.get(name) {
+        if let Some(id) = self.find_import(name) {
             return id;
         }
         self.add_symbol(Symbol {
@@ -554,8 +593,20 @@ impl Object {
         offset_bytes: u64,
         size_bytes: u64,
     ) -> SymbolId {
+        self.define_owned(name.to_string(), binding, kind, section, offset_bytes, size_bytes)
+    }
+
+    pub fn define_owned(
+        &mut self,
+        name: String,
+        binding: Binding,
+        kind: SymbolKind,
+        section: SectionId,
+        offset_bytes: u64,
+        size_bytes: u64,
+    ) -> SymbolId {
         self.add_symbol(Symbol {
-            name: name.to_string(),
+            name,
             binding,
             visibility: Visibility::Default,
             kind,
@@ -592,7 +643,8 @@ impl Object {
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {
-        let mut defined: HashMap<&str, usize, BuildHasherDefault<FastHasher>> = HashMap::default();
+        let mut defined: HashMap<&str, usize, BuildHasherDefault<FastHasher>> =
+            HashMap::with_capacity_and_hasher(self.symbols.len(), BuildHasherDefault::default());
         for (index, symbol) in self.symbols.iter().enumerate() {
             if symbol.name.is_empty() {
                 return Err(ObjectError::EmptySymbolName);
@@ -783,6 +835,15 @@ impl StringTable {
         }
     }
 
+    pub fn with_capacity(names: usize, bytes: usize) -> StringTable {
+        let mut table = StringTable {
+            bytes: Vec::with_capacity(bytes),
+            offsets: HashMap::with_capacity_and_hasher(names, BuildHasherDefault::default()),
+        };
+        table.bytes.push(0);
+        table
+    }
+
     pub fn add(&mut self, name: &[u8]) -> u32 {
         self.add_prefixed(b"", name)
     }
@@ -805,6 +866,14 @@ impl StringTable {
         self.bytes.extend_from_slice(name);
         self.bytes.push(0);
         self.offsets.entry(hash).or_insert(offset);
+        offset
+    }
+
+    pub fn append(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(prefix);
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(0);
         offset
     }
 }

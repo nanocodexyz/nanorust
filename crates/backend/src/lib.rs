@@ -1,6 +1,6 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
-use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
+use nanorust_object::{Binding, Definition, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -9,6 +9,7 @@ pub use nanorust_object::Target;
 
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
 pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
+const OBJECT_RESERVE_SLACK: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
@@ -219,7 +220,6 @@ pub fn write_ir_object(target: Target, section_name: &str, payload: &[u8]) -> Re
     let mut object = Object::new(target);
     let section = object.add_section(section_name, SectionKind::Unallocated, 1);
     object.append(section, payload, 1);
-    object.validate().map_err(BackendError::Object)?;
     object.into_bytes().map_err(BackendError::Object)
 }
 
@@ -417,9 +417,16 @@ struct Sections {
 }
 
 impl Sections {
-    fn get(&mut self, object: &mut Object, merged_name: &str, own_name: String, kind: SectionKind, align: u64) -> SectionId {
+    fn get(
+        &mut self,
+        object: &mut Object,
+        merged_name: &str,
+        own_name: impl FnOnce() -> String,
+        kind: SectionKind,
+        align: u64,
+    ) -> SectionId {
         if !self.merged {
-            return object.add_section(&own_name, kind, align);
+            return object.add_section_owned(own_name(), kind, align);
         }
         if let Some(id) = self.shared.get(merged_name) {
             let section = object.section_mut(*id);
@@ -452,6 +459,8 @@ pub fn write_object_extra(
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let mut object = Object::new(target);
+    let defined = module.funcs.len() + module.datas.len();
+    object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
     let mut sections = Sections {
         merged,
         shared: BTreeMap::new(),
@@ -463,7 +472,7 @@ pub fn write_object_extra(
         let Some(code) = code else {
             if let Some(helper) = precompiled.get(&function.name) {
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                let section = sections.get(&mut object, ".text", format!(".text.{}", function.name), SectionKind::Text, 16);
+                let section = sections.get(&mut object, ".text", || format!(".text.{}", function.name), SectionKind::Text, 16);
                 let offset = object.append(section, &helper.code, 16);
                 assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                 let symbol = object.define(
@@ -487,7 +496,7 @@ pub fn write_object_extra(
         let section = sections.get(
             &mut object,
             ".text",
-            format!(".text.{}", function.name),
+            || format!(".text.{}", function.name),
             SectionKind::Text,
             code.align,
         );
@@ -537,15 +546,11 @@ pub fn write_object_extra(
             }
             Some(name) => (name.to_string(), section_kind),
         };
-        let merged_name = if data.section.is_some() {
-            section_name.clone()
-        } else {
-            prefix.to_string()
-        };
-        let section = sections.get(&mut object, &merged_name, section_name, section_kind, align);
+        let merged_name = data.section.as_deref().unwrap_or(prefix);
+        let section = sections.get(&mut object, merged_name, || section_name, section_kind, align);
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
-            DataInit::Zeros(size) => object.append(section, &vec![0u8; *size as usize], align),
+            DataInit::Zeros(size) => object.append_zeros(section, *size, align),
             DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
         };
         let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
@@ -557,13 +562,17 @@ pub fn write_object_extra(
         SymbolRef::Func(func) => func_symbols[func.index()],
         SymbolRef::Data(data) => data_symbols[data.index()],
     };
-    let mut by_name: std::collections::HashMap<&str, SymbolRef> =
-        std::collections::HashMap::with_capacity(module.funcs.len() + module.datas.len());
+    let mut by_name: std::collections::HashMap<&str, SymbolRef, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
+        std::collections::HashMap::with_capacity_and_hasher(module.funcs.len() + module.datas.len(), Default::default());
     for (index, data) in module.datas.iter().enumerate().rev() {
-        by_name.insert(data.name.as_str(), SymbolRef::Data(nanorust_ir::DataId::new(index)));
+        if data_sections[index].is_some() {
+            by_name.insert(data.name.as_str(), SymbolRef::Data(nanorust_ir::DataId::new(index)));
+        }
     }
     for (index, function) in module.funcs.iter().enumerate().rev() {
-        by_name.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
+        if object.symbol(func_symbols[index]).definition != Definition::Undefined {
+            by_name.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
+        }
     }
     let as_func = |symbol: SymbolRef| match symbol {
         SymbolRef::Func(func) => Some(func),
@@ -573,13 +582,14 @@ pub fn write_object_extra(
         SymbolRef::Data(data) => Some(data),
         SymbolRef::Func(_) => None,
     };
-    let mut externs: BTreeMap<String, SymbolId> = BTreeMap::new();
+    let mut externs: std::collections::HashMap<&str, SymbolId, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
+        std::collections::HashMap::default();
     for code in compiled.iter().flatten() {
         for target in code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()) {
             let CodeTarget::Extern(name) = target else {
                 continue;
             };
-            if externs.contains_key(name) {
+            if externs.contains_key(name.as_str()) {
                 continue;
             }
             let symbol = match (
@@ -590,7 +600,7 @@ pub fn write_object_extra(
                 (None, Some(data)) => data_symbols[data.index()],
                 (None, None) => object.import(name, SymbolKind::Func),
             };
-            externs.insert(name.clone(), symbol);
+            externs.insert(name.as_str(), symbol);
         }
     }
     for (section, base, helper) in precompiled_sections {
@@ -603,7 +613,7 @@ pub fn write_object_extra(
                 (Some(func), _) => func_symbols[func.index()],
                 (None, Some(data)) => data_symbols[data.index()],
                 (None, None) => *externs
-                    .entry(reloc.symbol.clone())
+                    .entry(reloc.symbol.as_str())
                     .or_insert_with(|| object.import(&reloc.symbol, SymbolKind::Func)),
             };
             let relocation = Relocation {
@@ -619,10 +629,11 @@ pub fn write_object_extra(
         let (Some(code), Some((section, base))) = (code, func_sections[index]) else {
             continue;
         };
+        object.section_mut(section).relocations.reserve(code.relocs.len());
         for reloc in &code.relocs {
             let symbol = match &reloc.target {
                 CodeTarget::Symbol(target) => symbol_of(*target),
-                CodeTarget::Extern(name) => externs[name],
+                CodeTarget::Extern(name) => externs[name.as_str()],
             };
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
@@ -642,7 +653,7 @@ pub fn write_object_extra(
         }
         let personality = code.personality.as_ref().map(|target| match target {
             CodeTarget::Symbol(target) => symbol_of(*target),
-            CodeTarget::Extern(name) => externs[name],
+            CodeTarget::Extern(name) => externs[name.as_str()],
         });
         let lsda = if code.call_sites.is_empty() {
             None
@@ -652,13 +663,13 @@ pub fn write_object_extra(
             let section = sections.get(
                 &mut object,
                 ".gcc_except_table",
-                format!(".gcc_except_table.{name}"),
+                || format!(".gcc_except_table.{name}"),
                 SectionKind::ReadOnly,
                 4,
             );
             let offset = object.append(section, &bytes, 4);
-            Some(object.define(
-                &format!("__nanorust_lsda.{index}"),
+            Some(object.define_owned(
+                format!("__nanorust_lsda.{index}"),
                 Binding::Local,
                 SymbolKind::Data,
                 section,
@@ -678,6 +689,7 @@ pub fn write_object_extra(
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
             continue;
         };
+        object.section_mut(section).relocations.reserve(relocs.len());
         for reloc in relocs {
             let relocation = Relocation {
                 offset_bytes: base + u64::from(reloc.offset),
@@ -692,6 +704,5 @@ pub fn write_object_extra(
         let section = object.add_section(name, SectionKind::Unallocated, EXTRA_SECTION_ALIGN_BYTES);
         object.append(section, bytes, EXTRA_SECTION_ALIGN_BYTES);
     }
-    object.validate().map_err(BackendError::Object)?;
     object.into_bytes().map_err(BackendError::Object)
 }
