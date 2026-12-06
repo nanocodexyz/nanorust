@@ -327,7 +327,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         .iter()
         .map(|unit| unit.externs().iter().filter_map(|path| producer.get(path).copied()).collect())
         .collect();
-    let mut grew = true;
+    let mut grew = !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
     while grew {
         grew = false;
         for (index, list) in deps.iter().enumerate() {
