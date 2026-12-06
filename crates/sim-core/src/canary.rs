@@ -422,9 +422,11 @@ pub fn arm(canary: Canary) {
     assert!(previous == 0 || previous == canary.index(), "a process arms at most one canary");
 }
 
+#[inline]
 pub fn armed(canary: Canary) -> bool {
     assert!(canary != Canary::None);
-    ARMED.load(Ordering::Relaxed) == canary.index()
+    let index = ARMED.load(Ordering::Relaxed);
+    index != 0 && index == canary.index()
 }
 
 pub fn armed_canary() -> Canary {
