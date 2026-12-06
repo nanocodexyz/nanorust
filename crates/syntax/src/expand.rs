@@ -1412,14 +1412,20 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 }
             }
             let mut imports: Vec<(String, Vec<String>)> = Vec::new();
+            let mut import_scopes: Vec<u32> = Vec::new();
             for node in 0..ast.kind.len() {
                 if ast.kind[node] == N::ItemUse {
+                    let mut scope = parent[node];
+                    while scope != u32::MAX && !matches!(ast.kind[scope as usize], N::Block | N::ItemMod | N::File) {
+                        scope = parent[scope as usize];
+                    }
                     let lo = crate::spans::skip_outer_attrs(&tokens, ast.lo[node], ast.hi[node]) as usize;
                     let mut at = lo;
                     while tokens.kind[at] != T::KwUse {
                         at += 1;
                     }
                     use_imports(&stream, at + 1, ast.hi[node] as usize - 1, &mut Vec::new(), &mut imports);
+                    import_scopes.resize(imports.len(), scope);
                 }
             }
             invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
@@ -1444,14 +1450,36 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     None
                 };
                 let imported = if local.is_none() && segments.len() == 1 {
-                    imported_macro(&imports, name)
+                    let mut enclosing = Vec::new();
+                    let mut up = parent[invocation.node as usize];
+                    while up != u32::MAX {
+                        match ast.kind[up as usize] {
+                            N::Block => enclosing.push(up),
+                            N::ItemMod | N::File => {
+                                enclosing.push(up);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        up = parent[up as usize];
+                    }
+                    if up == u32::MAX {
+                        enclosing.push(u32::MAX);
+                    }
+                    imported_macro(&imports, &import_scopes, &enclosing, name)
                 } else {
                     None
                 };
                 let library = if local.is_some() {
                     None
                 } else if let Some((krate, module, imported_name)) = &imported {
-                    options.library.and_then(|library| library.find(Some(krate), module, imported_name))
+                    options.library.and_then(|library| {
+                        library.find(Some(krate), module, imported_name).or_else(|| {
+                            library
+                                .find(None, "", name)
+                                .filter(|_| !armed(Canary::SyntaxMacroImportBlocksPrelude))
+                        })
+                    })
                 } else if segments.len() == 1 {
                     options.library.and_then(|library| library.find(None, "", name))
                 } else if options.library.is_some_and(|library| library.has_crate(segments[0])) {
@@ -1851,9 +1879,10 @@ fn use_imports(stream: &Stream, mut at: usize, end: usize, prefix: &mut Vec<Stri
     prefix.truncate(base);
 }
 
-fn imported_macro(imports: &[(String, Vec<String>)], name: &str) -> Option<(String, String, String)> {
-    for (local, path) in imports {
-        if local == name && path.len() >= 2 {
+fn imported_macro(imports: &[(String, Vec<String>)], scopes: &[u32], enclosing: &[u32], name: &str) -> Option<(String, String, String)> {
+    let visible = |at: usize| enclosing.contains(&scopes[at]);
+    for (at, (local, path)) in imports.iter().enumerate() {
+        if local == name && path.len() >= 2 && visible(at) {
             let krate = if path[0].is_empty() {
                 path.get(1)?.clone()
             } else {
@@ -1862,8 +1891,8 @@ fn imported_macro(imports: &[(String, Vec<String>)], name: &str) -> Option<(Stri
             return Some((krate, path[1..path.len() - 1].join("::"), path[path.len() - 1].clone()));
         }
     }
-    for (local, path) in imports {
-        if local == "*" && !path.is_empty() && !armed(Canary::SyntaxMacroGlobImportIgnored) {
+    for (at, (local, path)) in imports.iter().enumerate() {
+        if local == "*" && !path.is_empty() && visible(at) && !armed(Canary::SyntaxMacroGlobImportIgnored) {
             return Some((path[0].clone(), path[1..].join("::"), name.to_string()));
         }
     }

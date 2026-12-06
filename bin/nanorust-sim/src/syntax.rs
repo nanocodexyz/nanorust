@@ -756,9 +756,7 @@ fn reference(rng: &mut Prng, from: &[usize], item: &GenItem, imported: &[(String
     }
 }
 
-const RESOLUTION_MACROS: &str = "macro_rules! shadow { ($e:expr) => {{ let p = 1u32; let q = 2u32; $e + p * q }} }
-macro_rules! bind { ($v:ident, $e:expr) => { let $v = $e; } }
-";
+const RESOLUTION_MACROS: &str = "macro_rules! shadow { ($e:expr) => {{ let p = 1u32; let q = 2u32; $e + p * q }} }\nmacro_rules! bind { ($v:ident, $e:expr) => { let $v = $e; } }\n";
 
 fn std_value(rng: &mut Prng, a: &str, b: &str, imports: bool) -> String {
     match rng.below(if imports { 12 } else { 10 }) {
@@ -817,11 +815,10 @@ fn resolution_program(seed: u64) -> Vec<(String, String)> {
         let mut text = String::new();
         let std_imports = rng.chance(400);
         if std_imports {
-            text.push_str(
-                "use std::collections::HashMap;
-use std::cmp::*;
-",
-            );
+            text.push_str("use std::collections::HashMap;\nuse std::cmp::*;\n");
+        }
+        if index != 0 && rng.chance(400) {
+            text.push_str("use super::*;\n");
         }
         for item in items.iter().filter(|item| item.module != *module) {
             if rng.chance(250) {

@@ -561,6 +561,85 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Some("inline-crate") if arguments.len() >= 2 => {
+            let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            match crate_table::inline_crate(&arguments[1], edition, &mut Disk) {
+                Ok(combined) => {
+                    print!("{}", combined.text);
+                    eprintln!("{} files, {} bytes", combined.files.len(), combined.text.len());
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{}: {error:?}", arguments[1]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("resolve-crate") if arguments.len() >= 3 => {
+            let edition = arguments.get(3).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            let library = standard_library();
+            let mut blobs: Vec<Vec<u8>> = Vec::new();
+            for entry in std::fs::read_dir(&arguments[2]).expect("records directory").flatten() {
+                if entry.path().extension().is_some_and(|extension| extension == "nrx") {
+                    blobs.push(std::fs::read(entry.path()).expect("record"));
+                }
+            }
+            let slices: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+            let start = Instant::now();
+            let world = nanorust_resolve::World::new(&slices, &[], edition).expect("records");
+            let loaded = start.elapsed();
+            let start = Instant::now();
+            let combined = crate_table::inline_crate(&arguments[1], edition, &mut Disk).expect("crate");
+            let inlined = start.elapsed();
+            let directory = std::path::Path::new(&arguments[1])
+                .parent()
+                .map(|parent| parent.to_path_buf())
+                .unwrap_or_default();
+            let read = move |relative: &str| std::fs::read(directory.join(relative)).ok();
+            let options = nanorust_syntax::expand::Options {
+                edition,
+                file_name: &arguments[1],
+                crate_name: "krate",
+                cfg: &nanorust_syntax::expand::HOST_CFG,
+                env: Some(&[]),
+                library: Some(&library),
+                read: Some(&read),
+            };
+            let start = Instant::now();
+            let expansion = nanorust_syntax::expand::expand_with(&combined.text, &options).expect("expand");
+            let expanded = start.elapsed();
+            let start = Instant::now();
+            let mut file = File::default();
+            assert!(file.parse(&expansion.source, edition).is_none());
+            let parsed = start.elapsed();
+            let input = nanorust_syntax::resolve::Input {
+                source: &expansion.source,
+                tokens: &file.tokens,
+                ast: &file.ast,
+                edition,
+                contexts: &expansion.contexts,
+            };
+            let start = Instant::now();
+            let mut out = Vec::new();
+            nanorust_syntax::resolve::resolve(&input, &world, &mut out);
+            let resolved = start.elapsed();
+            let ms = |duration: std::time::Duration| duration.as_secs_f64() * 1e3;
+            println!(
+                "{} files, {} bytes, {} expanded bytes, {} invocations in {} passes, {} paths: records {:.1} ms, inline {:.1} ms, expand {:.1} ms, parse {:.1} ms, resolve {:.1} ms",
+                combined.files.len(),
+                combined.text.len(),
+                expansion.source.len(),
+                expansion.expanded,
+                expansion.passes,
+                out.len(),
+                ms(loaded),
+                ms(inlined),
+                ms(expanded),
+                ms(parsed),
+                ms(resolved)
+            );
+            ExitCode::SUCCESS
+        }
         Some("resolve-crates") if arguments.len() >= 3 => {
             let list = read_list(&arguments[1]);
             let library = standard_library();

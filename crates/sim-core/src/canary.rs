@@ -104,6 +104,7 @@ pub enum Canary {
     SyntaxMacroGlobImportIgnored,
     SyntaxResolveCtorKindIgnored,
     SyntaxResolveIgnoresHygiene,
+    SyntaxMacroImportBlocksPrelude,
     ExportMirMove,
     ExportStaleRecord,
     LtoPruneIgnoresKeep,
@@ -246,6 +247,7 @@ impl Canary {
         Canary::SyntaxMacroGlobImportIgnored,
         Canary::SyntaxResolveCtorKindIgnored,
         Canary::SyntaxResolveIgnoresHygiene,
+        Canary::SyntaxMacroImportBlocksPrelude,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
         Canary::LtoPruneIgnoresKeep,
@@ -277,6 +279,7 @@ impl Canary {
             Canary::SyntaxMacroGlobImportIgnored => "syntax-macro-glob-import-ignored",
             Canary::SyntaxResolveCtorKindIgnored => "syntax-resolve-ctor-kind-ignored",
             Canary::SyntaxResolveIgnoresHygiene => "syntax-resolve-ignores-hygiene",
+            Canary::SyntaxMacroImportBlocksPrelude => "syntax-macro-import-blocks-prelude",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
@@ -385,7 +388,8 @@ impl Canary {
             | Canary::SyntaxOriginShiftsFragments
             | Canary::SyntaxMacroGlobImportIgnored
             | Canary::SyntaxResolveCtorKindIgnored
-            | Canary::SyntaxResolveIgnoresHygiene => Check::Syntax,
+            | Canary::SyntaxResolveIgnoresHygiene
+            | Canary::SyntaxMacroImportBlocksPrelude => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
             Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
