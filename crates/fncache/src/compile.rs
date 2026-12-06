@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub trait RecordStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool;
     fn put(&self, key: Key, bytes: &[u8]);
+    fn missed(&self, _key: Key, _symbol: &str) {}
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -90,6 +91,7 @@ pub fn compile_module(
             }
         }
         stats.misses += 1;
+        store.missed(key, &function.name);
         if context.opt == OptLevel::None {
             verify_function(module, func).map_err(BackendError::Verify)?;
         }

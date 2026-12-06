@@ -15,6 +15,7 @@ use std::time::Instant;
 pub const ENV_ROOT: &str = "NANORUST_FNCACHE";
 pub const ENV_SALT: &str = "NANORUST_FNCACHE_SALT";
 pub const ENV_STATS: &str = "NANORUST_FNCACHE_STATS";
+pub const ENV_MISSES: &str = "NANORUST_FNCACHE_MISSES";
 pub const BACKEND_FLAG: &str = "-Zcodegen-backend=";
 pub const BACKEND_NAME_PREFIX: &str = "nanorust_";
 pub const NULL_ROOT: &str = "null";
@@ -79,6 +80,15 @@ impl RecordStore for DirStore {
         let clock = Instant::now();
         self.write(key, bytes);
         self.put_nanos.set(self.put_nanos.get() + clock.elapsed().as_nanos() as u64);
+    }
+
+    fn missed(&self, key: Key, symbol: &str) {
+        let Some(path) = std::env::var_os(ENV_MISSES).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(format!("{} {symbol}\n", key.hex()).as_bytes());
+        }
     }
 }
 
