@@ -1,21 +1,8 @@
-use crate::read::Record;
+use crate::mir::{AssertMessage, Body, Op, Operand, Operands, Place, Proj, Rvalue, Statement, Terminator, Unwind};
 use crate::schema::{self, NONE};
 use crate::section::S;
 use crate::text::Text;
 use std::fmt::Write;
-
-struct Cursor<'r, 'a> {
-    record: &'r Record<'a>,
-    at: usize,
-}
-
-impl Cursor<'_, '_> {
-    fn next(&mut self) -> u32 {
-        let word = self.record.u32(S::MirCode, self.at);
-        self.at += 1;
-        word
-    }
-}
 
 fn block(out: &mut String, block: u32) {
     if block == NONE {
@@ -131,181 +118,178 @@ impl Text<'_, '_> {
         }
     }
 
-    fn place(&self, out: &mut String, c: &mut Cursor) {
-        let local = c.next();
-        let count = c.next();
-        let _ = write!(out, "_{local}");
-        for _ in 0..count {
-            match c.next() {
-                schema::PROJ_DEREF => out.push_str(".*"),
-                schema::PROJ_FIELD => {
-                    let field = c.next();
+    fn place(&self, out: &mut String, place: &Place) {
+        let _ = write!(out, "_{}", place.local);
+        for projection in place.projections() {
+            match projection {
+                Proj::Deref => out.push_str(".*"),
+                Proj::Field { field, ty } => {
                     let _ = write!(out, ".{field}:");
-                    let ty = c.next();
                     self.ty(out, ty);
                 }
-                schema::PROJ_INDEX => {
-                    let _ = write!(out, "[_{}]", c.next());
+                Proj::Index { local } => {
+                    let _ = write!(out, "[_{local}]");
                 }
-                schema::PROJ_CONSTANT_INDEX => {
-                    let (offset, min, end) = (c.next(), c.next(), c.next());
-                    let _ = write!(out, "[{offset} of {min}{}]", if end == 1 { "-" } else { "" });
+                Proj::ConstantIndex {
+                    offset,
+                    min_length,
+                    from_end,
+                } => {
+                    let _ = write!(out, "[{offset} of {min_length}{}]", if from_end { "-" } else { "" });
                 }
-                schema::PROJ_SUBSLICE => {
-                    let (from, to, end) = (c.next(), c.next(), c.next());
-                    let _ = write!(out, "[{from}..{to}{}]", if end == 1 { "-" } else { "" });
+                Proj::Subslice { from, to, from_end } => {
+                    let _ = write!(out, "[{from}..{to}{}]", if from_end { "-" } else { "" });
                 }
-                schema::PROJ_DOWNCAST => {
-                    let _ = write!(out, " as v{}", c.next());
+                Proj::Downcast { variant } => {
+                    let _ = write!(out, " as v{variant}");
                 }
-                schema::PROJ_OPAQUE_CAST => {
+                Proj::OpaqueCast { ty } => {
                     out.push_str(" opaque ");
-                    let ty = c.next();
                     self.ty(out, ty);
                 }
-                schema::PROJ_UNWRAP_BINDER => {
+                Proj::UnwrapUnsafeBinder { ty } => {
                     out.push_str(" unwrap ");
-                    let ty = c.next();
                     self.ty(out, ty);
                 }
-                _ => out.push_str(".phantom*"),
+                Proj::PhantomDeref => out.push_str(".phantom*"),
             }
         }
     }
 
-    fn operand(&self, out: &mut String, c: &mut Cursor) {
-        match c.next() {
-            schema::OPERAND_COPY => {
+    fn operand(&self, out: &mut String, operand: &Operand) {
+        match operand {
+            Operand::Copy(place) => {
                 out.push_str("copy ");
-                self.place(out, c);
+                self.place(out, place);
             }
-            schema::OPERAND_MOVE => {
+            Operand::Move(place) => {
                 out.push_str("move ");
-                self.place(out, c);
+                self.place(out, place);
             }
-            schema::OPERAND_CONST => {
+            Operand::Const(id) => {
                 out.push_str("const ");
-                let id = c.next();
-                self.mir_const(out, id);
+                self.mir_const(out, *id);
             }
-            _ => {
-                let _ = write!(out, "checks{}", c.next());
+            Operand::RuntimeChecks(which) => {
+                let _ = write!(out, "checks{which}");
             }
         }
     }
 
-    fn operands(&self, out: &mut String, c: &mut Cursor, count: u32) {
-        for at in 0..count {
+    fn operands(&self, out: &mut String, operands: &Operands) {
+        for (at, operand) in operands.iter().enumerate() {
             if at > 0 {
                 out.push_str(", ");
             }
-            self.operand(out, c);
+            self.operand(out, &operand);
         }
     }
 
-    fn rvalue(&self, out: &mut String, c: &mut Cursor) {
+    fn pair(&self, out: &mut String, left: &Operand, right: &Operand) {
+        self.operand(out, left);
+        out.push_str(", ");
+        self.operand(out, right);
+    }
+
+    fn rvalue(&self, out: &mut String, rvalue: &Rvalue) {
         let r = self.record;
-        match c.next() {
-            schema::RV_USE => {
+        match rvalue {
+            Rvalue::Use { operand, retag } => {
                 out.push_str("use ");
-                self.operand(out, c);
-                if c.next() == 1 {
+                self.operand(out, operand);
+                if *retag {
                     out.push_str(" retag");
                 }
             }
-            schema::RV_REPEAT => {
+            Rvalue::Repeat { operand, count } => {
                 out.push('[');
-                self.operand(out, c);
+                self.operand(out, operand);
                 out.push_str("; ");
-                let count = c.next();
-                self.konst(out, count);
+                self.konst(out, *count);
                 out.push(']');
             }
-            schema::RV_REF => {
+            Rvalue::Ref { region, kind, place } => {
                 out.push('&');
-                let region = c.next();
-                self.region(out, region);
-                let _ = write!(out, " b{} ", c.next());
-                self.place(out, c);
+                self.region(out, *region);
+                let _ = write!(out, " b{kind} ");
+                self.place(out, place);
             }
-            schema::RV_THREAD_LOCAL_REF => {
-                let def = c.next();
-                let _ = write!(out, "tls {}", r.def_path_string(def));
+            Rvalue::ThreadLocalRef { def } => {
+                let _ = write!(out, "tls {}", r.def_path_string(*def));
             }
-            schema::RV_RAW_PTR => {
-                let _ = write!(out, "&raw{} ", c.next());
-                self.place(out, c);
+            Rvalue::RawPtr { kind, place } => {
+                let _ = write!(out, "&raw{kind} ");
+                self.place(out, place);
             }
-            schema::RV_CAST => {
-                let (kind, ty) = (c.next(), c.next());
+            Rvalue::Cast { kind, ty, operand } => {
                 let _ = write!(out, "cast{kind} ");
-                self.operand(out, c);
+                self.operand(out, operand);
                 out.push_str(" as ");
-                self.ty(out, ty);
+                self.ty(out, *ty);
             }
-            schema::RV_BINARY => {
-                let op = c.next();
-                let _ = write!(out, "{}(", schema::BIN_NAMES[op as usize]);
-                self.operands(out, c, 2);
+            Rvalue::Binary { op, left, right } => {
+                let _ = write!(out, "{}(", schema::BIN_NAMES[*op as usize]);
+                self.pair(out, left, right);
                 out.push(')');
             }
-            schema::RV_UNARY => {
-                let op = c.next();
-                let _ = write!(out, "{}(", schema::UN_NAMES[op as usize]);
-                self.operand(out, c);
+            Rvalue::Unary { op, operand } => {
+                let _ = write!(out, "{}(", schema::UN_NAMES[*op as usize]);
+                self.operand(out, operand);
                 out.push(')');
             }
-            schema::RV_DISCRIMINANT => {
+            Rvalue::Discriminant { place } => {
                 out.push_str("discriminant(");
-                self.place(out, c);
+                self.place(out, place);
                 out.push(')');
             }
-            schema::RV_AGGREGATE => {
-                let (kind, a, b, list, field, count) = (c.next(), c.next(), c.next(), c.next(), c.next(), c.next());
+            Rvalue::Aggregate {
+                kind,
+                a,
+                b,
+                list,
+                field,
+                operands,
+            } => {
                 let _ = write!(out, "agg{kind} ");
-                match kind {
-                    schema::AGG_ARRAY | schema::AGG_RAW_PTR => self.ty(out, a),
+                match *kind {
+                    schema::AGG_ARRAY | schema::AGG_RAW_PTR => self.ty(out, *a),
                     schema::AGG_TUPLE => {}
-                    _ => out.push_str(&r.def_path_string(a)),
+                    _ => out.push_str(&r.def_path_string(*a)),
                 }
                 let _ = write!(out, " v{b}");
-                self.args_list(out, list, " <", ">");
-                if field != NONE {
+                self.args_list(out, *list, " <", ">");
+                if *field != NONE {
                     let _ = write!(out, " f{field}");
                 }
                 out.push_str(" (");
-                self.operands(out, c, count);
+                self.operands(out, operands);
                 out.push(')');
             }
-            schema::RV_COPY_FOR_DEREF => {
+            Rvalue::CopyForDeref { place } => {
                 out.push_str("deref_copy ");
-                self.place(out, c);
+                self.place(out, place);
             }
-            schema::RV_WRAP_BINDER => {
-                let ty = c.next();
+            Rvalue::WrapUnsafeBinder { ty, operand } => {
                 out.push_str("wrap ");
-                self.operand(out, c);
+                self.operand(out, operand);
                 out.push_str(" as ");
-                self.ty(out, ty);
+                self.ty(out, *ty);
             }
-            _ => {
-                let (ty, mutable) = (c.next(), c.next());
-                let _ = write!(out, "reborrow{mutable} ");
-                self.ty(out, ty);
+            Rvalue::Reborrow { ty, mutable, place } => {
+                let _ = write!(out, "reborrow{} ", *mutable as u32);
+                self.ty(out, *ty);
                 out.push(' ');
-                self.place(out, c);
+                self.place(out, place);
             }
         }
     }
 
-    fn unwind(&self, out: &mut String, c: &mut Cursor) {
-        let kind = c.next();
-        let _ = write!(out, " unwind{kind}:");
-        block(out, c.next());
+    fn unwind(&self, out: &mut String, unwind: Unwind) {
+        let _ = write!(out, " unwind{}:", unwind.kind);
+        block(out, unwind.block);
     }
 
-    fn location(&self, out: &mut String, c: &mut Cursor) {
-        let location = c.next();
+    fn location(&self, out: &mut String, location: u32) {
         out.push_str(" @");
         if location == schema::LOCATION_INCOMING {
             out.push_str("incoming");
@@ -314,170 +298,178 @@ impl Text<'_, '_> {
         }
     }
 
-    fn mir_statement(&self, out: &mut String, c: &mut Cursor) -> bool {
-        out.push_str("    ");
-        match c.next() {
-            schema::ST_ASSIGN => {
-                self.place(out, c);
+    fn statement(&self, out: &mut String, statement: &Statement) {
+        match statement {
+            Statement::Assign { place, rvalue } => {
+                self.place(out, place);
                 out.push_str(" = ");
-                self.rvalue(out, c);
+                self.rvalue(out, rvalue);
             }
-            schema::ST_SET_DISCRIMINANT => {
+            Statement::SetDiscriminant { place, variant } => {
                 out.push_str("discr(");
-                self.place(out, c);
-                let _ = write!(out, ") = {}", c.next());
+                self.place(out, place);
+                let _ = write!(out, ") = {variant}");
             }
-            schema::ST_STORAGE_LIVE => {
-                let _ = write!(out, "live _{}", c.next());
+            Statement::StorageLive { local } => {
+                let _ = write!(out, "live _{local}");
             }
-            schema::ST_STORAGE_DEAD => {
-                let _ = write!(out, "dead _{}", c.next());
+            Statement::StorageDead { local } => {
+                let _ = write!(out, "dead _{local}");
             }
-            schema::ST_ASSUME => {
+            Statement::Assume { operand } => {
                 out.push_str("assume(");
-                self.operand(out, c);
+                self.operand(out, operand);
                 out.push(')');
             }
-            schema::ST_COPY_NONOVERLAPPING => {
+            Statement::CopyNonOverlapping { src, dst, count } => {
                 out.push_str("copy_nonoverlapping(");
-                self.operands(out, c, 3);
+                self.pair(out, src, dst);
+                out.push_str(", ");
+                self.operand(out, count);
                 out.push(')');
             }
-            schema::TM_GOTO => {
+        }
+    }
+
+    fn terminator(&self, out: &mut String, terminator: &Terminator) {
+        match terminator {
+            Terminator::Goto { target } => {
                 out.push_str("goto ");
-                block(out, c.next());
-                return true;
+                block(out, *target);
             }
-            schema::TM_SWITCH => {
+            Terminator::Switch { discr, targets, otherwise } => {
                 out.push_str("switch ");
-                self.operand(out, c);
+                self.operand(out, discr);
                 out.push_str(" [");
-                let count = c.next();
-                for _ in 0..count {
-                    let value = c.next() as u128 | (c.next() as u128) << 32 | (c.next() as u128) << 64 | (c.next() as u128) << 96;
+                for (value, target) in targets.iter() {
                     let _ = write!(out, "{value}: ");
-                    block(out, c.next());
+                    block(out, target);
                     out.push_str(", ");
                 }
                 out.push_str("] otherwise ");
-                block(out, c.next());
-                return true;
+                block(out, *otherwise);
             }
-            schema::TM_RESUME => {
-                out.push_str("resume");
-                return true;
+            Terminator::Resume => out.push_str("resume"),
+            Terminator::Terminate { abi } => {
+                let _ = write!(out, "terminate{}", *abi as u32);
             }
-            schema::TM_TERMINATE => {
-                let _ = write!(out, "terminate{}", c.next());
-                return true;
-            }
-            schema::TM_RETURN => {
-                out.push_str("return");
-                return true;
-            }
-            schema::TM_UNREACHABLE => {
-                out.push_str("unreachable");
-                return true;
-            }
-            schema::TM_DROP => {
+            Terminator::Return => out.push_str("return"),
+            Terminator::Unreachable => out.push_str("unreachable"),
+            Terminator::Drop {
+                place,
+                target,
+                unwind,
+                replace,
+                drop,
+                location,
+            } => {
                 out.push_str("drop ");
-                self.place(out, c);
+                self.place(out, place);
                 out.push_str(" -> ");
-                block(out, c.next());
-                self.unwind(out, c);
-                let _ = write!(out, " r{} d", c.next());
-                block(out, c.next());
-                self.location(out, c);
-                return true;
+                block(out, *target);
+                self.unwind(out, *unwind);
+                let _ = write!(out, " r{} d", *replace as u32);
+                block(out, *drop);
+                self.location(out, *location);
             }
-            schema::TM_CALL => {
+            Terminator::Call {
+                func,
+                args,
+                destination,
+                target,
+                unwind,
+                location,
+            } => {
                 out.push_str("call ");
-                self.operand(out, c);
+                self.operand(out, func);
                 out.push('(');
-                let count = c.next();
-                self.operands(out, c, count);
+                self.operands(out, args);
                 out.push_str(") -> ");
-                self.place(out, c);
+                self.place(out, destination);
                 out.push(' ');
-                block(out, c.next());
-                self.unwind(out, c);
-                self.location(out, c);
-                return true;
+                block(out, *target);
+                self.unwind(out, *unwind);
+                self.location(out, *location);
             }
-            schema::TM_TAIL_CALL => {
+            Terminator::TailCall { func, args, location } => {
                 out.push_str("tailcall ");
-                self.operand(out, c);
+                self.operand(out, func);
                 out.push('(');
-                let count = c.next();
-                self.operands(out, c, count);
+                self.operands(out, args);
                 out.push(')');
-                self.location(out, c);
-                return true;
+                self.location(out, *location);
             }
-            schema::TM_ASSERT => {
+            Terminator::Assert {
+                cond,
+                expected,
+                message,
+                target,
+                unwind,
+                location,
+            } => {
                 out.push_str("assert ");
-                self.operand(out, c);
-                let expected = c.next();
-                let kind = c.next();
-                let _ = write!(out, " == {expected} k{kind}(");
-                match kind {
-                    schema::ASSERT_BOUNDS_CHECK | schema::ASSERT_MISALIGNED => self.operands(out, c, 2),
-                    schema::ASSERT_OVERFLOW => {
-                        let op = c.next();
-                        let _ = write!(out, "{} ", schema::BIN_NAMES[op as usize]);
-                        self.operands(out, c, 2);
+                self.operand(out, cond);
+                let kind = match message {
+                    AssertMessage::BoundsCheck { .. } => schema::ASSERT_BOUNDS_CHECK,
+                    AssertMessage::Overflow { .. } => schema::ASSERT_OVERFLOW,
+                    AssertMessage::OverflowNeg { .. } => schema::ASSERT_OVERFLOW_NEG,
+                    AssertMessage::DivisionByZero { .. } => schema::ASSERT_DIVISION_BY_ZERO,
+                    AssertMessage::RemainderByZero { .. } => schema::ASSERT_REMAINDER_BY_ZERO,
+                    AssertMessage::Misaligned { .. } => schema::ASSERT_MISALIGNED,
+                    AssertMessage::InvalidEnum { .. } => schema::ASSERT_INVALID_ENUM,
+                    AssertMessage::Other { kind } => *kind,
+                };
+                let _ = write!(out, " == {} k{kind}(", *expected as u32);
+                match message {
+                    AssertMessage::BoundsCheck { len, index } => self.pair(out, len, index),
+                    AssertMessage::Misaligned { required, found } => self.pair(out, required, found),
+                    AssertMessage::Overflow { op, left, right } => {
+                        let _ = write!(out, "{} ", schema::BIN_NAMES[*op as usize]);
+                        self.pair(out, left, right);
                     }
-                    schema::ASSERT_OVERFLOW_NEG
-                    | schema::ASSERT_DIVISION_BY_ZERO
-                    | schema::ASSERT_REMAINDER_BY_ZERO
-                    | schema::ASSERT_INVALID_ENUM => self.operand(out, c),
-                    _ => {}
+                    AssertMessage::OverflowNeg { operand }
+                    | AssertMessage::DivisionByZero { operand }
+                    | AssertMessage::RemainderByZero { operand }
+                    | AssertMessage::InvalidEnum { operand } => self.operand(out, operand),
+                    AssertMessage::Other { .. } => {}
                 }
                 out.push_str(") -> ");
-                block(out, c.next());
-                self.unwind(out, c);
-                self.location(out, c);
-                return true;
+                block(out, *target);
+                self.unwind(out, *unwind);
+                self.location(out, *location);
             }
-            _ => {
-                out.push_str("unsupported");
-                return true;
-            }
+            Terminator::Unsupported => out.push_str("unsupported"),
         }
-        false
     }
 
     pub fn body(&self, out: &mut String, row: usize) {
         let r = self.record;
-        let def = r.u32(S::MirDef, row);
+        let body = Body::new(r, row);
         let flags = r.u32(S::MirFlags, row);
         let _ = writeln!(
             out,
             "body {} flags={flags:#x} args={}",
-            r.def_path_string(def),
-            r.u32(S::MirArgCount, row)
+            r.def_path_string(body.def()),
+            body.arg_count()
         );
-        for (at, local) in r.csr(S::MirLocalStart, row).enumerate() {
+        for (at, (ty, mutable)) in body.locals().enumerate() {
             let _ = write!(out, "  _{at}: ");
-            self.ty(out, r.u32(S::LocalTy, local));
-            if r.u8(S::LocalFlags, local) & schema::LOCAL_MUT != 0 {
+            self.ty(out, ty);
+            if mutable {
                 out.push_str(" mut");
             }
             out.push('\n');
         }
-        for (at, block_row) in r.csr(S::MirBlockStart, row).enumerate() {
-            let cleanup = r.u8(S::BlockFlags, block_row) & schema::BLOCK_CLEANUP != 0;
-            let _ = writeln!(out, "  bb{at}{}:", if cleanup { " cleanup" } else { "" });
-            let mut cursor = Cursor {
-                record: r,
-                at: r.u32(S::BlockCode, block_row) as usize,
-            };
-            loop {
-                let done = self.mir_statement(out, &mut cursor);
-                out.push('\n');
-                if done {
-                    break;
+        for at in 0..body.block_count() {
+            let data = body.block(at as u32);
+            let _ = writeln!(out, "  bb{at}{}:", if data.cleanup() { " cleanup" } else { "" });
+            for op in data.ops() {
+                out.push_str("    ");
+                match op {
+                    Op::Statement(statement) => self.statement(out, &statement),
+                    Op::Terminator(terminator) => self.terminator(out, &terminator),
                 }
+                out.push('\n');
             }
         }
     }
