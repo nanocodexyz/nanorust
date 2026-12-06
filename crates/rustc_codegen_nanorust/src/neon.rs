@@ -490,28 +490,43 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             finish(fx, dest, temp)?;
             Ok(true)
         }
-        ("tbl1", [result]) => {
+        (table_op, [result]) if table_op.len() == 4 && (table_op.starts_with("tbl") || table_op.starts_with("tbx")) => {
             let Some(shape) = shape(result) else {
                 return Ok(false);
             };
-            if values.len() != 2 || shape.ty != Type::I8 {
+            let extended = table_op.starts_with("tbx");
+            let tables = usize::from(table_op.as_bytes()[3].wrapping_sub(b'0'));
+            if !(1..=4).contains(&tables) || values.len() != tables + 1 + usize::from(extended) || shape.ty != Type::I8 {
                 return Ok(false);
             }
-            let table = ptr_of(fx, values[0])?;
-            let indices = ptr_of(fx, values[1])?;
+            let first = usize::from(extended);
+            let mut table_ptrs = Vec::with_capacity(tables);
+            for value in &values[first..first + tables] {
+                table_ptrs.push(ptr_of(fx, *value)?);
+            }
+            let indices = ptr_of(fx, values[first + tables])?;
+            let fallback = if extended { Some(ptr_of(fx, values[0])?) } else { None };
             let (out, temp) = out_ptr(fx, dest)?;
             for index in 0..shape.count {
                 let selector = ld(fx, indices, Type::I8, index);
-                let limit = imm(fx, Type::I8, 16);
-                let inside = fx.b.icmp(IntCC::Ult, selector, limit);
-                let zero8 = imm(fx, Type::I8, 0);
-                let safe = fx.b.select(inside, selector, zero8);
-                let offset = fx.b.cast(CastOp::Zext, Type::I64, safe);
-                let base = fx.b.cast(CastOp::Bitcast, Type::I64, table);
-                let addr = fx.b.binary(BinaryOp::Iadd, base, offset);
-                let addr = fx.b.cast(CastOp::Bitcast, Type::Ptr, addr);
-                let picked = ld(fx, addr, Type::I8, 0);
-                let value = fx.b.select(inside, picked, zero8);
+                let mut value = match fallback {
+                    Some(fallback) => ld(fx, fallback, Type::I8, index),
+                    None => imm(fx, Type::I8, 0),
+                };
+                for (table, &table_ptr) in table_ptrs.iter().enumerate() {
+                    let base_index = imm(fx, Type::I8, 16 * table as i128);
+                    let local = fx.b.binary(BinaryOp::Isub, selector, base_index);
+                    let limit = imm(fx, Type::I8, 16);
+                    let inside = fx.b.icmp(IntCC::Ult, local, limit);
+                    let zero8 = imm(fx, Type::I8, 0);
+                    let safe = fx.b.select(inside, local, zero8);
+                    let offset = fx.b.cast(CastOp::Zext, Type::I64, safe);
+                    let base = fx.b.cast(CastOp::Bitcast, Type::I64, table_ptr);
+                    let addr = fx.b.binary(BinaryOp::Iadd, base, offset);
+                    let addr = fx.b.cast(CastOp::Bitcast, Type::Ptr, addr);
+                    let picked = ld(fx, addr, Type::I8, 0);
+                    value = fx.b.select(inside, picked, value);
+                }
                 st(fx, out, index, value);
             }
             finish(fx, dest, temp)?;
