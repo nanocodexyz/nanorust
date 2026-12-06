@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub const HARNESS_TIMEOUT_SECONDS: u64 = 60;
 pub const NATIVE_RUN_TIMEOUT_SECONDS: u64 = 10;
+pub const NATIVE_RETRY_TIMEOUT_FACTOR: u64 = 2;
 
 pub enum NativeError {
     Unsupported(String),
@@ -133,7 +134,10 @@ pub fn run_on(
     } else {
         NATIVE_RUN_TIMEOUT_SECONDS
     };
-    let outcome = run_command(&mut run, Duration::from_secs(seconds)).map_err(NativeError::Failed)?;
+    let mut outcome = run_command(&mut run, Duration::from_secs(seconds)).map_err(NativeError::Failed)?;
+    if outcome.status == "timeout" {
+        outcome = run_command(&mut run, Duration::from_secs(seconds * NATIVE_RETRY_TIMEOUT_FACTOR)).map_err(NativeError::Failed)?;
+    }
     let values = outcome
         .stdout
         .lines()
