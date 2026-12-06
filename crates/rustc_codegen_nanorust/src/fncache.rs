@@ -1,7 +1,6 @@
 use nanorust_backend::{BackendError, OptLevel, Precompiled, Target};
 use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES, Stats};
 use nanorust_ir::Module;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
@@ -51,8 +50,8 @@ fn thread_cpu_nanos() -> u64 {
 pub struct DirStore {
     root: PathBuf,
     null: bool,
-    get_nanos: Cell<u64>,
-    put_nanos: Cell<u64>,
+    get_nanos: AtomicU64,
+    put_nanos: AtomicU64,
 }
 
 impl DirStore {
@@ -70,7 +69,7 @@ impl RecordStore for DirStore {
         }
         let clock = Instant::now();
         let found = fs::File::open(self.path(key)).and_then(|mut file| file.read_to_end(out)).is_ok();
-        self.get_nanos.set(self.get_nanos.get() + clock.elapsed().as_nanos() as u64);
+        self.get_nanos.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
         found
     }
 
@@ -80,7 +79,7 @@ impl RecordStore for DirStore {
         }
         let clock = Instant::now();
         self.write(key, bytes);
-        self.put_nanos.set(self.put_nanos.get() + clock.elapsed().as_nanos() as u64);
+        self.put_nanos.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     fn missed(&self, key: Key, symbol: &str) {
@@ -199,8 +198,8 @@ pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
     let store = DirStore {
         root: config.root.clone(),
         null: config.null,
-        get_nanos: Cell::new(0),
-        put_nanos: Cell::new(0),
+        get_nanos: AtomicU64::new(0),
+        put_nanos: AtomicU64::new(0),
     };
     Some((store, config.salt))
 }
@@ -213,8 +212,8 @@ fn note(path: &Path, name: &str, stats: Stats, store: &DirStore, nanos: u128, cp
         stats.misses,
         stats.rejected,
         stats.unencodable,
-        store.get_nanos.get(),
-        store.put_nanos.get()
+        store.get_nanos.load(Ordering::Relaxed),
+        store.put_nanos.load(Ordering::Relaxed)
     );
     if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
@@ -241,6 +240,34 @@ pub fn compile(
             name,
             stats,
             store,
+            clock.elapsed().as_nanos(),
+            thread_cpu_nanos().saturating_sub(cpu),
+        );
+    }
+    result
+}
+
+pub fn generate(
+    name: &str,
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    threads: usize,
+) -> Result<Vec<Option<nanorust_backend::CompiledFunction>>, BackendError> {
+    let Some((store, salt)) = open() else {
+        return nanorust_backend::generate_functions_threads(module, target, opt, threads);
+    };
+    let clock = Instant::now();
+    let cpu = thread_cpu_nanos();
+    let context = KeyContext { target, opt, salt };
+    let mut stats = Stats::default();
+    let result = nanorust_fncache::generate_functions_threads(module, &context, &store, threads, &mut stats);
+    if let Some(path) = std::env::var_os(ENV_STATS).filter(|value| !value.is_empty()) {
+        note(
+            Path::new(&path),
+            name,
+            stats,
+            &store,
             clock.elapsed().as_nanos(),
             thread_cpu_nanos().saturating_sub(cpu),
         );

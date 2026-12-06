@@ -1,23 +1,25 @@
 use super::generate::generate;
 use crate::{Stats, Violation};
 use nanorust_backend::{BackendError, OptLevel, Target};
-use nanorust_fncache::{FNID_SECTION, Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids};
+use nanorust_fncache::{
+    FNID_SECTION, Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids, generate_functions_threads,
+};
 use nanorust_ir::{InstData, Linkage, Module, Visibility, print_module};
 use nanorust_sim_core::{Check, Prng};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 const TARGETS: [Target; 2] = [Target::X86_64Linux, Target::Aarch64Linux];
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
 
 #[derive(Default)]
 struct MemoryStore {
-    records: RefCell<BTreeMap<Key, Vec<u8>>>,
+    records: Mutex<BTreeMap<Key, Vec<u8>>>,
 }
 
 impl RecordStore for MemoryStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool {
-        match self.records.borrow().get(&key) {
+        match self.records.lock().expect("store lock").get(&key) {
             Some(bytes) => {
                 out.clear();
                 out.extend_from_slice(bytes);
@@ -28,7 +30,11 @@ impl RecordStore for MemoryStore {
     }
 
     fn put(&self, key: Key, bytes: &[u8]) {
-        self.records.borrow_mut().entry(key).or_insert_with(|| bytes.to_vec());
+        self.records
+            .lock()
+            .expect("store lock")
+            .entry(key)
+            .or_insert_with(|| bytes.to_vec());
     }
 }
 
@@ -146,6 +152,40 @@ fn compare(
     }
 }
 
+const THREADS: usize = 3;
+
+fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(), Violation> {
+    let Ok(plain) = nanorust_backend::generate_functions_threads(module, context.target, context.opt, THREADS) else {
+        return Ok(());
+    };
+    let store = MemoryStore::default();
+    for round in ["cold", "warm"] {
+        let mut cache = CacheStats::default();
+        let compiled = generate_functions_threads(module, context, &store, THREADS, &mut cache).map_err(|error| {
+            violation(
+                "FncacheThreadsError",
+                seed,
+                format!("{round} {:?}: {error}", context.target),
+                module,
+            )
+        })?;
+        if compiled != plain || (round == "warm" && cache.hits + cache.unencodable != cache.functions) {
+            return Err(violation(
+                "FncacheThreads",
+                seed,
+                format!(
+                    "{round} {:?} {:?}: {cache:?}, equal {}",
+                    context.target,
+                    context.opt,
+                    compiled == plain
+                ),
+                module,
+            ));
+        }
+    }
+    Ok(())
+}
+
 type Ids = BTreeMap<String, (Key, Key)>;
 
 fn identities(seed: u64, module: &Module, context: &KeyContext, store: &MemoryStore) -> Result<Ids, Violation> {
@@ -254,6 +294,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 ));
             }
             stats.keys += u64::from(cold.functions + warm.functions);
+            check_threads(seed, module, &context)?;
             let ids = if opt == OptLevel::None {
                 Some(identities(seed, module, &context, &store)?)
             } else {

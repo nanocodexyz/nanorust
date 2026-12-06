@@ -203,7 +203,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let compiled = nanorust_backend::generate_functions_threads(&ir, target, opt, threads)?;
+                let compiled = crate::fncache::generate(&name, &ir, target, opt, threads)?;
                 timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
                 if components() {
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
