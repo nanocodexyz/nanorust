@@ -3,26 +3,105 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::{Canary, armed};
 
-pub const INLINE_COST_MAX: u32 = 30;
+pub const INLINE_COST_MAX: u32 = 40;
+pub const INLINE_HINT_COST_MAX: u32 = 60;
+pub const INLINE_SITE_COST_FACTOR: u32 = 4;
+pub const INLINE_SLOT_ARG_BONUS: u32 = 8;
 pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 400;
 pub const INLINE_COLD_COST_MAX: u32 = 4;
 pub const CALLER_INSTS_MAX: usize = 50_000;
 pub const CALLER_GROWTH_FACTOR: usize = 4;
 pub const CALLER_GROWTH_SLACK: usize = 2000;
 
+fn inst_cost(body: &Body, inst: Inst) -> u32 {
+    match body.insts[inst.index()] {
+        InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::Jump { .. } => 0,
+        InstData::Call { args, .. } | InstData::Invoke { args, .. } => 2 + args.len() as u32 / 2,
+        InstData::Return { .. } => 0,
+        _ => 1,
+    }
+}
+
+fn block_cost(body: &Body, block: Block) -> u32 {
+    body.blocks[block.index()]
+        .insts
+        .iter()
+        .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)))
+}
+
 pub fn cost(body: &Body) -> u32 {
+    body.layout
+        .iter()
+        .fold(0u32, |total, block| total.saturating_add(block_cost(body, *block)))
+}
+
+fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
+    let entry = callee.entry();
+    let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
+    let slot_args = args
+        .iter()
+        .filter(|arg| matches!(crate::util::def_data(caller, **arg), Some(InstData::StackAddr { .. })))
+        .count() as u32;
+    let lookup = |value: Value| -> Option<u128> {
+        match callee.values[value.index()].def {
+            ValueDef::Param(block, index) if block == entry => known.get(index as usize).copied().flatten(),
+            _ => crate::util::iconst_of(callee, value),
+        }
+    };
+    let eval = |value: Value| -> Option<u128> {
+        lookup(value).or_else(|| match crate::util::def_data(callee, value) {
+            Some(InstData::Icmp { cond, args }) => {
+                let (a, b) = (lookup(args[0])?, lookup(args[1])?);
+                Some(u128::from(crate::fold::eval_icmp(callee.value_type(args[0]), cond, a, b)))
+            }
+            _ => None,
+        })
+    };
+    let mut seen = vec![false; callee.blocks.len()];
+    let mut work: Vec<Block> = vec![entry];
+    seen[entry.index()] = true;
     let mut total: u32 = 0;
-    for block in &body.layout {
-        for inst in &body.blocks[block.index()].insts {
-            total = total.saturating_add(match body.insts[inst.index()] {
-                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::Jump { .. } => 0,
-                InstData::Call { args, .. } | InstData::Invoke { args, .. } => 2 + args.len() as u32 / 2,
-                InstData::Return { .. } => 0,
-                _ => 1,
-            });
+    while let Some(block) = work.pop() {
+        total = total.saturating_add(block_cost(callee, block));
+        let Some(term) = callee.terminator(block) else { continue };
+        let mut push = |call: BlockCall| {
+            let target = callee.block_calls[call.index()].block;
+            if !seen[target.index()] {
+                seen[target.index()] = true;
+                work.push(target);
+            }
+        };
+        match callee.insts[term.index()] {
+            InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } => match eval(cond) {
+                Some(imm) => push(if imm != 0 { then_dest } else { else_dest }),
+                None => {
+                    push(then_dest);
+                    push(else_dest);
+                }
+            },
+            InstData::Switch { arg, table } => {
+                let data = &callee.jump_tables[table.index()];
+                match lookup(arg) {
+                    Some(key) => push(match data.cases.binary_search_by_key(&key, |case| case.0) {
+                        Ok(index) => data.cases[index].1,
+                        Err(_) => data.default,
+                    }),
+                    None => {
+                        for case in &data.cases {
+                            push(case.1);
+                        }
+                        push(data.default);
+                    }
+                }
+            }
+            _ => crate::cfg::for_each_successor(callee, term, &mut push),
         }
     }
-    total
+    total.saturating_sub(INLINE_SLOT_ARG_BONUS.saturating_mul(slot_args))
 }
 
 fn calls_anything(body: &Body) -> bool {
@@ -224,7 +303,18 @@ fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId
                     continue;
                 }
             };
-            if !should_inline(module, graph, costs, caller, callee, is_invoke, body.blocks[block.index()].cold) {
+            let args = body.inst_args(inst);
+            if !should_inline(
+                module,
+                graph,
+                costs,
+                caller,
+                callee,
+                is_invoke,
+                body.blocks[block.index()].cold,
+                body,
+                &args,
+            ) {
                 position += 1;
                 continue;
             }
@@ -242,7 +332,18 @@ fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId
     }
 }
 
-fn should_inline(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId, callee: FuncId, is_invoke: bool, cold: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn should_inline(
+    module: &Module,
+    graph: &CallGraph,
+    costs: &[u32],
+    caller: FuncId,
+    callee: FuncId,
+    is_invoke: bool,
+    cold: bool,
+    caller_body: &Body,
+    args: &[Value],
+) -> bool {
     if callee == caller || graph.scc[callee.index()] == graph.scc[caller.index()] || !inlinable(module, callee) {
         return false;
     }
@@ -258,11 +359,19 @@ fn should_inline(module: &Module, graph: &CallGraph, costs: &[u32], caller: Func
     if cold {
         return cost <= INLINE_COLD_COST_MAX;
     }
-    if cost <= INLINE_COST_MAX {
+    let limit = if callee_function.inline == nanorust_ir::InlineHint::Hint {
+        INLINE_HINT_COST_MAX
+    } else {
+        INLINE_COST_MAX
+    };
+    if cost <= limit {
         return true;
     }
     let single = graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
-    single && cost <= INLINE_SINGLE_SITE_COST_MAX
+    if single && cost <= INLINE_SINGLE_SITE_COST_MAX {
+        return true;
+    }
+    cost <= limit.saturating_mul(INLINE_SITE_COST_FACTOR) && site_cost(callee_body, caller_body, args) <= limit
 }
 
 struct Cloner<'a> {
