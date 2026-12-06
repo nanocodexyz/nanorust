@@ -688,6 +688,9 @@ fn run_steps(
         if let Some(edit) = pending {
             stats.incr_steps += 1;
             stats.incr_rebuilt += incremental_build.compiled;
+            let entry = stats.edits.entry(format!("{edit:?}")).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += incremental_build.compiled;
             let over = incremental_build.compiled.saturating_sub(edit.needed());
             stats.incr_over += over;
             if edit.neutral() {
