@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
 
 pub const REAL_SUFFIX: &str = ".nanorust-real";
+pub const REAL_DIRECTORY: &str = ".nanorust-real";
 pub const OUT_FILES_MAX: usize = 20000;
 
 fn quote(text: &str) -> String {
@@ -22,9 +23,11 @@ fn quote(text: &str) -> String {
 
 pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
-    let mut real = script.as_os_str().to_owned();
-    real.push(REAL_SUFFIX);
-    let real = PathBuf::from(real);
+    let parent = script.parent().expect("build script has a directory");
+    let name = script.file_name().expect("build script has a file name");
+    let hidden = parent.join(REAL_DIRECTORY);
+    fs::create_dir_all(&hidden)?;
+    let real = hidden.join(name);
     fs::rename(script, &real)?;
     let (Some(exe), Some(real_text)) = (exe.to_str(), real.to_str()) else {
         return fs::rename(&real, script);
@@ -34,94 +37,27 @@ pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> 
         exe = quote(exe),
         real = quote(real_text)
     );
-    let parent = script.parent().expect("build script has a directory");
     let temporary = parent.join(temporary_name("launcher"));
     fs::write(&temporary, text)?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
     fs::rename(&temporary, script)
 }
 
-struct InPlace {
-    launcher: PathBuf,
-    real: PathBuf,
-    _lock: fs::File,
-}
-
-#[cfg(target_os = "linux")]
-fn exchange(left: &Path, right: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    unsafe extern "C" {
-        fn renameat2(old_directory: i32, old: *const std::ffi::c_char, new_directory: i32, new: *const std::ffi::c_char, flags: u32)
-        -> i32;
+fn launcher_of(real: &Path) -> Option<PathBuf> {
+    if let Some(text) = real.to_str().and_then(|text| text.strip_suffix(REAL_SUFFIX)) {
+        return Some(PathBuf::from(text));
     }
-    const AT_FDCWD: i32 = -100;
-    const RENAME_EXCHANGE: u32 = 2;
-    let left = std::ffi::CString::new(left.as_os_str().as_bytes())?;
-    let right = std::ffi::CString::new(right.as_os_str().as_bytes())?;
-    let result = unsafe { renameat2(AT_FDCWD, left.as_ptr(), AT_FDCWD, right.as_ptr(), RENAME_EXCHANGE) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    let hidden = real.parent()?;
+    if hidden.file_name()? != REAL_DIRECTORY {
+        return None;
     }
-}
-
-#[cfg(target_os = "macos")]
-fn exchange(left: &Path, right: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    unsafe extern "C" {
-        fn renamex_np(from: *const std::ffi::c_char, to: *const std::ffi::c_char, flags: u32) -> i32;
-    }
-    const RENAME_SWAP: u32 = 2;
-    let left = std::ffi::CString::new(left.as_os_str().as_bytes())?;
-    let right = std::ffi::CString::new(right.as_os_str().as_bytes())?;
-    let result = unsafe { renamex_np(left.as_ptr(), right.as_ptr(), RENAME_SWAP) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn exchange(_left: &Path, _right: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-}
-
-impl InPlace {
-    fn swap(real: &str) -> Option<InPlace> {
-        let launcher = PathBuf::from(real.strip_suffix(REAL_SUFFIX)?);
-        let mut lock_path = launcher.as_os_str().to_owned();
-        lock_path.push(".nanorust-lock");
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(PathBuf::from(lock_path))
-            .ok()?;
-        lock.lock().ok()?;
-        let real = PathBuf::from(real);
-        exchange(&launcher, &real).ok()?;
-        Some(InPlace {
-            launcher,
-            real,
-            _lock: lock,
-        })
-    }
-}
-
-impl Drop for InPlace {
-    fn drop(&mut self) {
-        let _ = exchange(&self.launcher, &self.real);
-    }
+    Some(hidden.parent()?.join(real.file_name()?))
 }
 
 fn run_real(real: &str, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
-    let in_place = InPlace::swap(real);
-    let program = in_place
-        .as_ref()
-        .map_or_else(|| PathBuf::from(real), |swapped| swapped.launcher.clone());
-    run_teed(&program, args)
+    let real = Path::new(real);
+    let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
+    run_teed(real, &name, args)
 }
 
 fn exec_real(real: &str, args: &[String]) -> i32 {
@@ -377,8 +313,10 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     })
 }
 
-fn run_teed(program: &Path, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_teed(program: &Path, name: &Path, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new(program)
+        .arg0(name)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
