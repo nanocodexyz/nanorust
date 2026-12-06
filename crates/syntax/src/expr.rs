@@ -616,7 +616,7 @@ impl<'a> P<'a> {
                 self.bump();
                 N::ExprUnderscore
             }
-            T::Ident if self.at_word(b"builtin") && self.nth(1) == T::Pound => {
+            T::Ident if (self.at_word(b"builtin") || self.at_word(b"k")) && self.nth(1) == T::Pound => {
                 self.pos += 2;
                 self.ident()?;
                 self.mac_args()?;

@@ -109,6 +109,7 @@ pub enum Canary {
     SyntaxResolveCtorKindIgnored,
     SyntaxResolveIgnoresHygiene,
     SyntaxMacroImportBlocksPrelude,
+    SyntaxAssertMessageUnbroken,
     ExportMirMove,
     ExportStaleRecord,
     ExportRecordNotRestored,
@@ -258,6 +259,7 @@ impl Canary {
         Canary::SyntaxResolveCtorKindIgnored,
         Canary::SyntaxResolveIgnoresHygiene,
         Canary::SyntaxMacroImportBlocksPrelude,
+        Canary::SyntaxAssertMessageUnbroken,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
         Canary::ExportRecordNotRestored,
@@ -292,6 +294,7 @@ impl Canary {
             Canary::SyntaxResolveCtorKindIgnored => "syntax-resolve-ctor-kind-ignored",
             Canary::SyntaxResolveIgnoresHygiene => "syntax-resolve-ignores-hygiene",
             Canary::SyntaxMacroImportBlocksPrelude => "syntax-macro-import-blocks-prelude",
+            Canary::SyntaxAssertMessageUnbroken => "syntax-assert-message-unbroken",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
             Canary::ExportRecordNotRestored => "export-record-not-restored",
@@ -407,7 +410,8 @@ impl Canary {
             | Canary::SyntaxMacroGlobImportIgnored
             | Canary::SyntaxResolveCtorKindIgnored
             | Canary::SyntaxResolveIgnoresHygiene
-            | Canary::SyntaxMacroImportBlocksPrelude => Check::Syntax,
+            | Canary::SyntaxMacroImportBlocksPrelude
+            | Canary::SyntaxAssertMessageUnbroken => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord | Canary::ExportRecordNotRestored => {
                 Check::Export
             }

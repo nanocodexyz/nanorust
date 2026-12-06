@@ -263,7 +263,7 @@ fn expand_compare(path: &str, edition: Edition) -> Result<usize, String> {
         .args(["-Zunpretty=expanded", "--edition", edition_text, path])
         .output()
         .map_err(|error| error.to_string())?;
-    if !output.status.success() {
+    if output.stdout.is_empty() {
         return Err(format!(
             "rustc: {}",
             String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("")

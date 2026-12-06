@@ -1059,9 +1059,9 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             }
         }
         "offset_of" => {
-            let mut out = text_toks("builtin # offset_of(", edition);
+            let mut out = text_toks("const { k#offset_of(", edition);
             out.extend(input_toks(input, 0, end));
-            out.extend(text_toks(")", edition));
+            out.extend(text_toks(") }", edition));
             Some(out)
         }
         "include_str" | "include_bytes" => {
@@ -1114,7 +1114,7 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             out.extend(input_toks(input, 0, condition_end));
             if rest >= end {
                 let mut file = crate::File::default();
-                let wrapped = format!("fn f() {{ {condition}; }}");
+                let wrapped = format!("fn f() {{ ({condition}); }}");
                 lex_with(&wrapped, input.edition, true, &mut file.tokens);
                 parse(&file.tokens, &wrapped, input.edition, &mut file.ast);
                 if file.ast.error.is_some() {
@@ -1125,7 +1125,7 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 while let Some(node) = stack.pop() {
                     let mut kids = Vec::new();
                     file.ast.children(node, &mut kids);
-                    if file.ast.kind[node as usize] == N::StmtSemi || file.ast.kind[node as usize] == N::StmtExpr {
+                    if file.ast.kind[node as usize] == N::ExprParen {
                         target = kids.first().copied();
                         break;
                     }
@@ -1136,12 +1136,11 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                     tokens: &file.tokens,
                     source: &wrapped,
                     children: Vec::new(),
+                    pp: crate::pp::Pp::new(),
                 };
-                let printed = printer.expr(target?)?;
-                if printed.len() > ASSERT_MESSAGE_BYTES_MAX {
-                    return None;
-                }
-                let message = crate::builtin::string_literal(&format!("assertion failed: {printed}"));
+                printer.expr(target?)?;
+                let printed = printer.pp.eof();
+                let message = crate::builtin::string_literal_escaped(&format!("assertion failed: {printed}"));
                 out.extend(text_toks(&format!(") {{ ::core::panicking::panic({message}) }}"), edition));
                 return Some(out);
             }
@@ -1181,8 +1180,6 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
         _ => None,
     }
 }
-
-pub const ASSERT_MESSAGE_BYTES_MAX: usize = 70;
 
 fn eager_literal(input: &Input, start: usize, end: usize, context: &BuiltinContext, scratch: &mut Ast) -> Option<String> {
     let mut at = start;

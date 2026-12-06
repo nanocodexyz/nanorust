@@ -365,6 +365,10 @@ pub fn normalize_format(pieces: &[Piece], positional: usize, named: &[String], n
     Some(FormatCall { template, arguments })
 }
 
+pub fn string_literal_escaped(value: &str) -> String {
+    format!("\"{}\"", value.escape_default())
+}
+
 pub fn string_literal(value: &str) -> String {
     format!("\"{}\"", value.escape_debug())
 }
@@ -453,7 +457,11 @@ pub struct Printer<'a> {
     pub tokens: &'a Tokens,
     pub source: &'a str,
     pub children: Vec<u32>,
+    pub pp: crate::pp::Pp,
 }
+
+const INVISIBLE_OPEN: &str = "\u{2e28}";
+const INVISIBLE_CLOSE: &str = "\u{2e29}";
 
 impl Printer<'_> {
     fn text(&self, token: u32) -> &str {
@@ -465,56 +473,124 @@ impl Printer<'_> {
         self.children.clone()
     }
 
-    fn tokens_between(&self, lo: u32, hi: u32) -> String {
-        let kinds: Vec<T> = (lo..hi).map(|at| self.tokens.kind[at as usize]).collect();
-        let texts: Vec<&str> = (lo..hi).map(|at| self.text(at)).collect();
-        let adjacent: Vec<bool> = (lo..hi)
-            .map(|at| at + 1 < hi && self.tokens.end[at as usize] == self.tokens.start[at as usize + 1])
-            .collect();
-        print_tokens(&kinds, &texts, &adjacent)
+    fn word_token(&mut self, token: u32) {
+        let text = self.text(token).to_string();
+        self.pp.word(&text);
     }
 
-    fn path(&mut self, node: u32) -> Option<String> {
-        let mut out = String::new();
+    fn token_trees(&mut self, lo: u32, hi: u32) {
+        let visible: Vec<u32> = (lo..hi)
+            .filter(|&at| !matches!(self.text(at), INVISIBLE_OPEN | INVISIBLE_CLOSE))
+            .collect();
+        let kinds: Vec<T> = visible.iter().map(|&at| self.tokens.kind[at as usize]).collect();
+        let mut braces: Vec<bool> = Vec::new();
+        for at in lo..hi {
+            let text = self.text(at).to_string();
+            let kind = self.tokens.kind[at as usize];
+            if kind == T::OpenBrace {
+                let open_space = at + 1 < hi
+                    && self.tokens.kind[at as usize + 1] != T::CloseBrace
+                    && self.tokens.end[at as usize] != self.tokens.start[at as usize + 1];
+                self.pp.cbox(crate::pp::INDENT_UNIT);
+                self.pp.word("{");
+                if open_space {
+                    self.pp.space();
+                }
+                self.pp.ibox(0);
+                braces.push(open_space);
+                continue;
+            }
+            if kind == T::CloseBrace {
+                self.pp.end();
+                if braces.pop().unwrap_or(false) {
+                    self.pp.break_offset(1, -crate::pp::INDENT_UNIT);
+                }
+                self.pp.word("}");
+                self.pp.end();
+            }
+            if text == INVISIBLE_OPEN {
+                self.pp.word("");
+                self.pp.ibox(0);
+                continue;
+            }
+            if text == INVISIBLE_CLOSE {
+                self.pp.end();
+                self.pp.word("");
+                continue;
+            }
+            if kind != T::CloseBrace {
+                if kind.is_close() {
+                    self.pp.end();
+                }
+                self.pp.word(&text);
+                if kind.is_open() {
+                    self.pp.ibox(0);
+                }
+            }
+            let Some(index) = visible.iter().position(|&token| token == at) else {
+                continue;
+            };
+            if index + 1 >= visible.len() {
+                continue;
+            }
+            let invisible_next = at + 1 < hi && matches!(self.text(at + 1), INVISIBLE_OPEN | INVISIBLE_CLOSE);
+            let adjacent = self.tokens.end[at as usize] == self.tokens.start[at as usize + 1];
+            if (invisible_next || !adjacent) && space_between(&kinds, index) {
+                self.pp.space();
+            }
+        }
+    }
+
+    fn commasep(&mut self, items: &[u32], each: fn(&mut Self, u32) -> Option<()>) -> Option<()> {
+        self.pp.rbox(0, crate::pp::Breaks::Inconsistent);
+        for (index, &item) in items.iter().enumerate() {
+            if index > 0 {
+                self.pp.word(",");
+                self.pp.space();
+            }
+            each(self, item)?;
+        }
+        self.pp.end();
+        Some(())
+    }
+
+    fn path(&mut self, node: u32, colons_before_params: bool) -> Option<()> {
         let lo = self.ast.lo[node as usize];
         if self.tokens.kind[lo as usize] == T::Colon {
-            out.push_str("::");
+            self.pp.word("::");
         }
         let kids = self.kids(node);
-        let mut first = true;
-        for seg in kids {
+        for (index, &seg) in kids.iter().enumerate() {
             if self.ast.kind[seg as usize] != N::PathSeg {
                 return None;
             }
-            if !first {
-                out.push_str("::");
+            if index > 0 {
+                self.pp.word("::");
             }
-            first = false;
-            let seg_lo = self.ast.lo[seg as usize];
-            out.push_str(self.text(seg_lo));
+            self.word_token(self.ast.lo[seg as usize]);
             let args = self.kids(seg);
             for arg in args {
                 if self.ast.kind[arg as usize] != N::GenericArgs {
                     return None;
                 }
-                let turbofish = self.tokens.kind[self.ast.lo[arg as usize] as usize - 1] == T::Colon;
-                if turbofish {
-                    out.push_str("::");
+                if colons_before_params {
+                    self.pp.word("::");
                 }
+                self.pp.word("<");
                 let items = self.kids(arg);
-                let mut parts = Vec::new();
-                for item in items {
-                    parts.push(self.ty_or_expr(item)?);
-                }
-                out.push_str(&format!("<{}>", parts.join(", ")));
+                self.commasep(&items, Self::ty_or_expr)?;
+                self.pp.word(">");
             }
         }
-        Some(out)
+        Some(())
     }
 
-    fn ty_or_expr(&mut self, node: u32) -> Option<String> {
+    fn ty_or_expr(&mut self, node: u32) -> Option<()> {
         match self.ast.kind[node as usize] {
-            N::Lifetime => Some(self.text(self.ast.lo[node as usize]).to_string()),
+            N::Lifetime => {
+                self.word_token(self.ast.lo[node as usize]);
+                Some(())
+            }
             kind if kind.category() == crate::ast::Category::Ty => self.ty(node),
             N::ConstArg => {
                 let kids = self.kids(node);
@@ -524,151 +600,375 @@ impl Printer<'_> {
         }
     }
 
-    pub fn ty(&mut self, node: u32) -> Option<String> {
+    pub fn ty(&mut self, node: u32) -> Option<()> {
         let kids = self.kids(node);
+        self.pp.ibox(0);
         match self.ast.kind[node as usize] {
-            N::TyPath => self.path(*kids.first()?),
+            N::TyPath => self.path(*kids.first()?, false)?,
             N::TyRef => {
                 let lo = self.ast.lo[node as usize];
-                let mut out = String::from("&");
+                self.pp.word("&");
                 let mut rest = kids.as_slice();
                 if let Some(&first) = rest.first().filter(|&&first| self.ast.kind[first as usize] == N::Lifetime) {
-                    out.push_str(self.text(self.ast.lo[first as usize]));
-                    out.push(' ');
+                    self.word_token(self.ast.lo[first as usize]);
+                    self.pp.nbsp();
                     rest = &rest[1..];
                 }
                 let inner = *rest.first()?;
                 if self.tokens.kind[self.ast.lo[inner as usize] as usize - 1] == T::KwMut && self.ast.lo[inner as usize] > lo + 1 {
-                    out.push_str("mut ");
+                    self.pp.word_nbsp("mut");
                 }
-                out.push_str(&self.ty(inner)?);
-                Some(out)
+                self.ty(inner)?;
             }
             N::TyTuple => {
-                let parts: Option<Vec<String>> = kids.iter().map(|&kid| self.ty(kid)).collect();
-                let parts = parts?;
-                Some(if parts.len() == 1 {
-                    format!("({},)", parts[0])
-                } else {
-                    format!("({})", parts.join(", "))
-                })
+                self.pp.word("(");
+                self.commasep(&kids, Self::ty)?;
+                if kids.len() == 1 {
+                    self.pp.word(",");
+                }
+                self.pp.word(")");
             }
-            N::TySlice => Some(format!("[{}]", self.ty(*kids.first()?)?)),
-            N::TyArray => Some(format!("[{}; {}]", self.ty(*kids.first()?)?, self.expr(*kids.get(1)?)?)),
-            N::TyNever => Some("!".to_string()),
-            N::TyInfer => Some("_".to_string()),
-            _ => None,
+            N::TySlice => {
+                self.pp.word("[");
+                self.ty(*kids.first()?)?;
+                self.pp.word("]");
+            }
+            N::TyArray => {
+                self.pp.word("[");
+                self.ty(*kids.first()?)?;
+                self.pp.word("; ");
+                self.expr(*kids.get(1)?)?;
+                self.pp.word("]");
+            }
+            N::TyPtr => {
+                self.pp.word("*");
+                let lo = self.ast.lo[node as usize];
+                match self.tokens.kind[lo as usize + 1] {
+                    T::KwMut => self.pp.word_nbsp("mut"),
+                    T::KwConst => self.pp.word_nbsp("const"),
+                    _ => return None,
+                }
+                self.ty(*kids.first()?)?;
+            }
+            N::TyNever => self.pp.word("!"),
+            N::TyInfer => self.pp.word("_"),
+            _ => return None,
         }
+        self.pp.end();
+        Some(())
     }
 
-    pub fn expr(&mut self, node: u32) -> Option<String> {
+    fn call_arguments(&mut self, arguments: &[u32]) -> Option<()> {
+        self.pp.word("(");
+        self.commasep(arguments, Self::expr)?;
+        self.pp.word(")");
+        Some(())
+    }
+
+    fn closure_parameter(&mut self, node: u32) -> Option<()> {
+        let parts = self.kids(node);
+        self.pp.ibox(crate::pp::INDENT_UNIT);
+        self.pat(*parts.first()?)?;
+        if let Some(&ty) = parts.get(1) {
+            self.pp.word(":");
+            self.pp.space();
+            self.ty(ty)?;
+        }
+        self.pp.end();
+        Some(())
+    }
+
+    fn words(&mut self, node: u32) {
+        let text: String = (self.ast.lo[node as usize]..self.ast.hi[node as usize])
+            .map(|at| self.text(at).to_string())
+            .collect();
+        self.pp.word(&text);
+    }
+
+    fn pat(&mut self, node: u32) -> Option<()> {
+        let kids = self.kids(node);
+        let lo = self.ast.lo[node as usize];
+        let hi = self.ast.hi[node as usize];
+        match self.ast.kind[node as usize] {
+            N::PatWild => self.pp.word("_"),
+            N::PatRest => self.pp.word(".."),
+            N::PatLit | N::PatRange => self.words(node),
+            N::PatIdent => {
+                let mut at = lo;
+                while matches!(self.tokens.kind[at as usize], T::KwRef | T::KwMut) {
+                    let keyword = self.text(at).to_string();
+                    self.pp.word_nbsp(&keyword);
+                    at += 1;
+                }
+                self.word_token(at);
+                if let Some(&sub) = kids.first() {
+                    self.pp.space();
+                    self.pp.word_space("@");
+                    self.pat(sub)?;
+                }
+            }
+            N::PatTuple => {
+                self.pp.word("(");
+                self.commasep(&kids, Self::pat)?;
+                if kids.len() == 1 {
+                    self.pp.word(",");
+                }
+                self.pp.word(")");
+            }
+            N::PatSlice => {
+                self.pp.word("[");
+                self.commasep(&kids, Self::pat)?;
+                self.pp.word("]");
+            }
+            N::PatParen => {
+                self.pp.word("(");
+                self.pat(*kids.first()?)?;
+                self.pp.word(")");
+            }
+            N::PatRef => {
+                self.pp.word("&");
+                let inner = *kids.first()?;
+                if self.tokens.kind[lo as usize + 1] == T::KwMut && self.ast.lo[inner as usize] > lo + 1 {
+                    self.pp.word("mut ");
+                }
+                self.pat(inner)?;
+            }
+            N::PatPath => self.path(*kids.first()?, true)?,
+            N::PatTupleStruct => {
+                self.path(*kids.first()?, true)?;
+                self.pp.word("(");
+                self.commasep(&kids[1..], Self::pat)?;
+                self.pp.word(")");
+            }
+            N::PatOr => {
+                self.pp.rbox(0, crate::pp::Breaks::Inconsistent);
+                for (index, &kid) in kids.iter().enumerate() {
+                    if index > 0 {
+                        self.pp.space();
+                        self.pp.word_space("|");
+                    }
+                    self.pat(kid)?;
+                }
+                self.pp.end();
+            }
+            _ => return None,
+        }
+        let _ = hi;
+        Some(())
+    }
+
+    pub fn expr(&mut self, node: u32) -> Option<()> {
         let kind = self.ast.kind[node as usize];
         let lo = self.ast.lo[node as usize];
         let kids = self.kids(node);
         if kids.iter().any(|&kid| matches!(self.ast.kind[kid as usize], N::Attr | N::DocAttr)) {
             return None;
         }
+        self.pp.ibox(crate::pp::INDENT_UNIT);
         match kind {
-            N::ExprLit => Some(self.text(lo).to_string()),
+            N::ExprLit => self.word_token(lo),
             N::ExprPath => {
                 if kids.is_empty() {
-                    return Some(self.text(lo).to_string());
+                    self.word_token(lo);
+                } else {
+                    self.path(kids[0], true)?;
                 }
-                self.path(kids[0])
             }
-            N::ExprParen => Some(format!("({})", self.expr(*kids.first()?)?)),
+            N::ExprParen => {
+                self.pp.word("(");
+                self.expr(*kids.first()?)?;
+                self.pp.word(")");
+            }
             N::ExprUnary => {
-                let operator = self.text(lo).to_string();
-                Some(format!("{operator}{}", self.expr(*kids.first()?)?))
+                self.word_token(lo);
+                self.expr(*kids.first()?)?;
             }
             N::ExprRef => {
                 let inner = *kids.first()?;
-                let between = self.ast.lo[inner as usize] - lo;
-                let prefix = match between {
-                    1 => "&".to_string(),
-                    2 if self.tokens.kind[lo as usize + 1] == T::KwMut => "&mut ".to_string(),
+                self.pp.word("&");
+                match self.ast.lo[inner as usize] - lo {
+                    1 => {}
+                    2 if self.tokens.kind[lo as usize + 1] == T::KwMut => self.pp.word_nbsp("mut"),
                     _ => return None,
-                };
-                Some(format!("{prefix}{}", self.expr(inner)?))
+                }
+                self.expr(inner)?;
             }
             N::ExprBinary | N::ExprAssign | N::ExprAssignOp => {
                 let (left, right) = (*kids.first()?, *kids.get(1)?);
-                let operator = self
-                    .tokens_between(self.ast.hi[left as usize], self.ast.lo[right as usize])
-                    .replace(' ', "");
-                Some(format!("{} {operator} {}", self.expr(left)?, self.expr(right)?))
+                let operator: String = (self.ast.hi[left as usize]..self.ast.lo[right as usize])
+                    .map(|at| self.text(at).to_string())
+                    .collect();
+                self.expr(left)?;
+                self.pp.space();
+                self.pp.word_space(&operator);
+                self.expr(right)?;
             }
-            N::ExprCast => Some(format!("{} as {}", self.expr(*kids.first()?)?, self.ty(*kids.get(1)?)?)),
+            N::ExprCast => {
+                self.expr(*kids.first()?)?;
+                self.pp.space();
+                self.pp.word_space("as");
+                self.ty(*kids.get(1)?)?;
+            }
             N::ExprCall => {
-                let callee = self.expr(*kids.first()?)?;
-                let args: Option<Vec<String>> = kids[1..].iter().map(|&kid| self.expr(kid)).collect();
-                Some(format!("{callee}({})", args?.join(", ")))
+                self.expr(*kids.first()?)?;
+                self.call_arguments(&kids[1..])?;
             }
             N::ExprMethod => {
                 let receiver = *kids.first()?;
                 let name_token = self.ast.hi[receiver as usize] + 1;
-                let mut out = format!("{}.{}", self.expr(receiver)?, self.text(name_token));
+                self.expr(receiver)?;
+                self.pp.word(".");
+                self.word_token(name_token);
                 let mut rest = &kids[1..];
                 if let Some(&args) = rest.first().filter(|&&args| self.ast.kind[args as usize] == N::GenericArgs) {
                     let items = self.kids(args);
-                    let parts: Option<Vec<String>> = items.iter().map(|&item| self.ty_or_expr(item)).collect();
-                    out.push_str(&format!("::<{}>", parts?.join(", ")));
+                    self.pp.word("::");
+                    self.pp.word("<");
+                    self.commasep(&items, Self::ty_or_expr)?;
+                    self.pp.word(">");
                     rest = &rest[1..];
                 }
-                let args: Option<Vec<String>> = rest.iter().map(|&kid| self.expr(kid)).collect();
-                Some(format!("{out}({})", args?.join(", ")))
+                self.call_arguments(rest)?;
             }
             N::ExprField => {
-                let receiver = *kids.first()?;
-                Some(format!("{}.{}", self.expr(receiver)?, self.text(self.ast.hi[node as usize] - 1)))
+                self.expr(*kids.first()?)?;
+                self.pp.word(".");
+                self.word_token(self.ast.hi[node as usize] - 1);
             }
-            N::ExprIndex => Some(format!("{}[{}]", self.expr(*kids.first()?)?, self.expr(*kids.get(1)?)?)),
-            N::ExprTry => Some(format!("{}?", self.expr(*kids.first()?)?)),
-            N::ExprAwait => Some(format!("{}.await", self.expr(*kids.first()?)?)),
-            N::ExprTuple => {
-                let parts: Option<Vec<String>> = kids.iter().map(|&kid| self.expr(kid)).collect();
-                let parts = parts?;
-                Some(if parts.len() == 1 {
-                    format!("({},)", parts[0])
+            N::ExprIndex => {
+                self.expr(*kids.first()?)?;
+                self.pp.word("[");
+                self.expr(*kids.get(1)?)?;
+                self.pp.word("]");
+            }
+            N::ExprRange => {
+                let starts_open = self.tokens.kind[lo as usize] == T::Dot;
+                let (start, end) = match (starts_open, kids.len()) {
+                    (true, 0) => (None, None),
+                    (true, 1) => (None, Some(kids[0])),
+                    (false, 1) => (Some(kids[0]), None),
+                    (false, 2) => (Some(kids[0]), Some(kids[1])),
+                    _ => return None,
+                };
+                let operator_lo = start.map(|start| self.ast.hi[start as usize]).unwrap_or(lo);
+                let operator_hi = end.map(|end| self.ast.lo[end as usize]).unwrap_or(self.ast.hi[node as usize]);
+                if let Some(start) = start {
+                    self.expr(start)?;
+                }
+                let operator: String = (operator_lo..operator_hi).map(|at| self.text(at).to_string()).collect();
+                self.pp.word(&operator);
+                if let Some(end) = end {
+                    self.expr(end)?;
+                }
+            }
+            N::ExprStruct => {
+                self.path(*kids.first()?, true)?;
+                self.pp.nbsp();
+                self.pp.word("{");
+                let fields: Vec<u32> = kids
+                    .iter()
+                    .copied()
+                    .filter(|&kid| self.ast.kind[kid as usize] == N::FieldInit)
+                    .collect();
+                let base = kids.iter().copied().find(|&kid| self.ast.kind[kid as usize] == N::StructBase);
+                if fields.is_empty() && base.is_none() {
+                    self.pp.word("}");
                 } else {
-                    format!("({})", parts.join(", "))
-                })
+                    self.pp.cbox(0);
+                    for (index, &field) in fields.iter().enumerate() {
+                        if index == 0 {
+                            self.pp.space();
+                        }
+                        let parts = self.kids(field);
+                        let value = *parts.last()?;
+                        if parts.len() != 1 {
+                            return None;
+                        }
+                        if self.ast.lo[field as usize] != self.ast.lo[value as usize] {
+                            self.word_token(self.ast.lo[field as usize]);
+                            self.pp.word_nbsp(":");
+                        }
+                        self.expr(value)?;
+                        if index + 1 < fields.len() || base.is_some() {
+                            self.pp.word_space(",");
+                        } else {
+                            self.pp.trailing_comma_or_space();
+                        }
+                    }
+                    if let Some(base) = base {
+                        if fields.is_empty() {
+                            self.pp.space();
+                        }
+                        self.pp.word("..");
+                        let parts = self.kids(base);
+                        if let Some(&value) = parts.first() {
+                            self.expr(value)?;
+                        }
+                        self.pp.space();
+                    }
+                    self.pp.offset(-crate::pp::INDENT_UNIT);
+                    self.pp.end();
+                    self.pp.word("}");
+                }
+            }
+            N::ExprTry => {
+                self.expr(*kids.first()?)?;
+                self.pp.word("?");
+            }
+            N::ExprAwait => {
+                self.expr(*kids.first()?)?;
+                self.pp.word(".await");
+            }
+            N::ExprTuple => {
+                self.pp.word("(");
+                self.commasep(&kids, Self::expr)?;
+                if kids.len() == 1 {
+                    self.pp.word(",");
+                }
+                self.pp.word(")");
             }
             N::ExprArray => {
-                let parts: Option<Vec<String>> = kids.iter().map(|&kid| self.expr(kid)).collect();
-                Some(format!("[{}]", parts?.join(", ")))
+                self.pp.ibox(crate::pp::INDENT_UNIT);
+                self.pp.word("[");
+                self.commasep(&kids, Self::expr)?;
+                self.pp.word("]");
+                self.pp.end();
             }
-            N::ExprRepeat => Some(format!("[{}; {}]", self.expr(*kids.first()?)?, self.expr(*kids.get(1)?)?)),
+            N::ExprRepeat => {
+                self.pp.ibox(crate::pp::INDENT_UNIT);
+                self.pp.word("[");
+                self.expr(*kids.first()?)?;
+                self.pp.word_space(";");
+                self.expr(*kids.get(1)?)?;
+                self.pp.word("]");
+                self.pp.end();
+            }
             N::ExprClosure => {
-                let mut params = Vec::new();
-                let mut body = None;
-                for &kid in &kids {
-                    match self.ast.kind[kid as usize] {
-                        N::ClosureParam => {
-                            let parts = self.kids(kid);
-                            if parts.len() != 1
-                                || self.ast.kind[parts[0] as usize] != N::PatIdent
-                                || self.ast.hi[parts[0] as usize] != self.ast.lo[parts[0] as usize] + 1
-                            {
-                                return None;
-                            }
-                            params.push(self.text(self.ast.lo[parts[0] as usize]).to_string());
-                        }
-                        _ => body = Some(kid),
-                    }
-                }
                 if matches!(self.tokens.kind[lo as usize], T::KwMove | T::KwAsync | T::KwStatic) {
                     return None;
                 }
-                Some(format!("|{}| {}", params.join(", "), self.expr(body?)?))
+                let params: Vec<u32> = kids
+                    .iter()
+                    .copied()
+                    .filter(|&kid| self.ast.kind[kid as usize] == N::ClosureParam)
+                    .collect();
+                let body = kids.iter().copied().find(|&kid| self.ast.kind[kid as usize] != N::ClosureParam)?;
+                self.pp.word("|");
+                self.commasep(&params, Self::closure_parameter)?;
+                self.pp.word("|");
+                self.pp.space();
+                self.expr(body)?;
             }
             N::ExprMac => {
                 let path = *kids.first()?;
                 let args = *kids.get(1)?;
-                let (args_lo, args_hi) = (self.ast.lo[args as usize], self.ast.hi[args as usize]);
-                Some(format!("{}!{}", self.path(path)?, self.tokens_between(args_lo, args_hi)))
+                self.path(path, false)?;
+                self.pp.word("!");
+                self.token_trees(self.ast.lo[args as usize], self.ast.hi[args as usize]);
             }
-            _ => None,
+            _ => return None,
         }
+        self.pp.end();
+        Some(())
     }
 }

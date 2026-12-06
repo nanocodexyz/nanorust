@@ -162,7 +162,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
         .and_then(|()| check_macros(seed, &rustc, &dir, stats))
         .and_then(|()| check_resolution(seed, &rustc, settings.toolchain.nanorust.as_deref(), &settings.work, &dir, stats))
-        .and_then(|()| check_std_expansion(seed, &rustc, &dir, &source, stats))
+        .and_then(|()| check_std_expansion(seed, &rustc, &dir, &format!("{source}\n{}", assert_program(seed)), stats))
         .and_then(|()| check_cross_crate(seed, &rustc, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -1422,6 +1422,64 @@ fn standard_library(rustc: &Path) -> &'static nanorust_syntax::expand::Library {
         }
         library
     })
+}
+
+fn assert_expression(rng: &mut Prng, depth: u32) -> String {
+    const NAMES: [&str; 6] = ["alpha", "beta_value", "gamma", "self.delta", "config.rounds_max", "queue"];
+    const METHODS: [&str; 5] = ["len", "is_empty", "contains", "iter_count", "starts_with"];
+    if depth == 0 || rng.chance(250) {
+        return match rng.below(5) {
+            0 => format!("{}u32", rng.below(1000)),
+            1 => "\"text\"".to_string(),
+            2 => "module::Item::LIMIT_MAX".to_string(),
+            _ => rng.pick(&NAMES).to_string(),
+        };
+    }
+    let sub = |rng: &mut Prng| assert_expression(rng, depth - 1);
+    match rng.below(16) {
+        0 => format!(
+            "{}({}, {})",
+            rng.pick(&["check", "module::verify", "Item::new"]),
+            sub(rng),
+            sub(rng)
+        ),
+        1 | 2 => {
+            let receiver = sub(rng);
+            let method = rng.pick(&METHODS).to_string();
+            let argument = sub(rng);
+            format!("{receiver}.{method}({argument})")
+        }
+        3 => format!("{}.field", sub(rng)),
+        4 => format!("{}[{}]", sub(rng), sub(rng)),
+        5 => format!("&{}", sub(rng)),
+        6 => format!("!({})", sub(rng)),
+        7 => format!("({} as u64)", sub(rng)),
+        8 => format!("({}, {})", sub(rng), sub(rng)),
+        9 => format!("[{}, {}, {}]", sub(rng), sub(rng), sub(rng)),
+        10 => format!("{}.iter().all(|(entry, _)| entry != {})", sub(rng), sub(rng)),
+        11 => format!("Point {{ x: {}, y }}", sub(rng)),
+        12 => format!("({}..={}).contains(&{})", sub(rng), sub(rng), sub(rng)),
+        13 => format!("matches!({}, Some(_) | None)", sub(rng)),
+        _ => {
+            let operator = rng.pick(&["&&", "||", "==", "<", "+", "*"]).to_string();
+            if operator == "==" || operator == "<" {
+                format!("({} {operator} {})", sub(rng), sub(rng))
+            } else {
+                format!("{} {operator} {}", sub(rng), sub(rng))
+            }
+        }
+    }
+}
+
+fn assert_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0x6173_7365_7274_0001);
+    let mut out = String::from("#[allow(unused)]\nfn nanorust_asserts() {\n");
+    for _ in 0..rng.between(4, 10) {
+        let depth = rng.between(2, 6) as u32;
+        out.push_str(&format!("    assert!({});\n", assert_expression(&mut rng, depth)));
+    }
+    out.push_str("}\n");
+    out
 }
 
 fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats: &mut Stats) -> Result<(), Violation> {
