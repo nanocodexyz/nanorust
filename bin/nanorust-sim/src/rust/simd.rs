@@ -236,22 +236,6 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
 }
 "#;
 
-pub const NEON_LLVM_ONLY: [&str; 3] = [
-    "vrhaddq_u8(x, y)",
-    "vcombine_u8(vqmovun_s16(s16x), vqmovun_s16(s16y))",
-    "vreinterpretq_u8_u64(vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vabdq_u8(x, y)))))",
-];
-
-pub fn simd_items(llvm_only: bool) -> String {
-    let mut items = SIMD_ITEMS.to_string();
-    if !llvm_only {
-        for intrinsic in NEON_LLVM_ONLY {
-            items = items.replace(intrinsic, "vld1q_u8(scalar(k, a, b).as_ptr())");
-        }
-    }
-    items
-}
-
 pub const SIMD_CHAIN_MAX: u64 = 6;
 pub const SIMD_FILL_MAX: u64 = 60;
 

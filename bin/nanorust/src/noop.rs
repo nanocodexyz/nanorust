@@ -163,7 +163,14 @@ pub fn fresh(plan: &Plan) -> Option<String> {
                     if stale.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    if !view.stamp(index).unchanged(stamp(path_of(view.path(index)))) {
+                    let recorded = view.stamp(index);
+                    let current = stamp(path_of(view.path(index)));
+                    let unchanged = if nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes) {
+                        recorded.size == current.size && recorded.inode == current.inode
+                    } else {
+                        recorded.unchanged(current)
+                    };
+                    if !unchanged {
                         if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
                             eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(view.path(index)));
                         }

@@ -79,6 +79,7 @@ pub enum Canary {
     SyntaxLayoutIgnoresColumns,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
+    NoopIgnoresTimes,
 }
 
 impl Check {
@@ -181,6 +182,7 @@ impl Canary {
         Canary::SyntaxLayoutIgnoresColumns,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
+        Canary::NoopIgnoresTimes,
     ];
 
     pub fn name(self) -> &'static str {
@@ -237,6 +239,7 @@ impl Canary {
             Canary::X86MagicDivide => "x86-magic-divide",
             Canary::StoreKeyIgnoresExterns => "store-key-ignores-externs",
             Canary::ManifestIgnoresEnv => "manifest-ignores-env",
+            Canary::NoopIgnoresTimes => "noop-ignores-times",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
@@ -309,7 +312,8 @@ impl Canary {
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
-            | Canary::DetachedRecordDropsInputs => Check::Incremental,
+            | Canary::DetachedRecordDropsInputs
+            | Canary::NoopIgnoresTimes => Check::Incremental,
         }
     }
 

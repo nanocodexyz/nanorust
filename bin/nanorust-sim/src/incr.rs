@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const STEPS_MIN: u64 = 3;
-pub const STEPS_MAX: u64 = 7;
+pub const STEPS_MIN: u64 = 4;
+pub const STEPS_MAX: u64 = 8;
 pub const BUILD_TIMEOUT_SECONDS: u64 = 600;
 pub const ENV_KNOB: &str = "SIM_KNOB";
 pub const BUILD_ENV_KNOB: &str = "SIM_BUILD_KNOB";
@@ -36,10 +36,15 @@ enum Edit {
     Worktree,
     BuildData,
     BuildEnv,
+    SameSize,
+    DeleteOutput,
+    NewBin,
+    DeleteBin,
+    RenameBack,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 18] = [
+    const RANDOM: [Edit; 23] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -58,15 +63,22 @@ impl Edit {
         Edit::Worktree,
         Edit::BuildData,
         Edit::BuildEnv,
+        Edit::SameSize,
+        Edit::DeleteOutput,
+        Edit::NewBin,
+        Edit::DeleteBin,
+        Edit::RenameBack,
     ];
 
     fn neutral(self) -> bool {
-        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree)
+        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack)
     }
 
     fn needed(self) -> u64 {
         match self {
-            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree => 0,
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack => 0,
+            Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
+            Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
             Edit::KnobBody | Edit::Env | Edit::AddItem | Edit::RemoveItem => 1,
             Edit::KnobInline | Edit::KnobGeneric | Edit::Signature | Edit::Feature => 2,
@@ -88,6 +100,7 @@ struct Knobs {
     extras: Vec<u64>,
     data: String,
     build_env: Option<String>,
+    bin: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -163,6 +176,7 @@ impl Workspace {
             extras: Vec::new(),
             data: "seed".to_string(),
             build_env: None,
+            bin: None,
         };
         let library = format!("{library}\n{}", sim_block(&knobs));
         let binary = binary.replacen("fn main() {\n", &format!("fn main() {{\n{}", knob_line(&knobs)), 1);
@@ -217,6 +231,19 @@ impl Workspace {
             ),
             ("main/src/main.rs".to_string(), self.binary.clone()),
         ];
+        let extra = dir.join("main/src/bin/extra.rs");
+        match self.knobs.bin {
+            Some(value) => {
+                std::fs::create_dir_all(extra.parent().expect("parent")).map_err(|error| format!("mkdir: {error}"))?;
+                let text = format!("fn main() {{ println!(\"{{}}\", knobs::knob() ^ {value}); }}\n");
+                if std::fs::read_to_string(&extra).ok().as_deref() != Some(text.as_str()) {
+                    std::fs::write(&extra, text).map_err(|error| format!("write extra: {error}"))?;
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&extra);
+            }
+        }
         for (name, text) in files {
             let path = dir.join(&name);
             if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
@@ -332,7 +359,22 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
-        Edit::Touch | Edit::Worktree => true,
+        Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack => true,
+        Edit::SameSize => {
+            workspace.knobs.inline ^= 1;
+            true
+        }
+        Edit::NewBin => {
+            workspace.knobs.bin = Some(step);
+            true
+        }
+        Edit::DeleteBin => {
+            if workspace.knobs.bin.is_none() {
+                return false;
+            }
+            workspace.knobs.bin = None;
+            true
+        }
         Edit::BuildData => {
             let extra = "xyz".repeat(1 + prng.index(3));
             workspace.knobs.data = if workspace.knobs.data.len() > 12 {
@@ -520,6 +562,7 @@ impl Runner<'_> {
                 }
                 if store {
                     command.env("NANORUST_DETACHED_RECORD", "all");
+                    command.env("NANORUST_FNCACHE", self.work.join("fncache"));
                 } else {
                     command.arg("--no-store");
                 }
@@ -610,8 +653,13 @@ fn run_steps(
 ) -> Result<(), Violation> {
     let mut workspace = Workspace::new(library, binary);
     let steps = prng.between(STEPS_MIN, STEPS_MAX);
-    let mut edits: Vec<Edit> = vec![Edit::KnobInline, *prng.pick(&[Edit::Env, Edit::BuildEnv])];
-    edits.extend((2..steps).map(|_| *prng.pick(&Edit::RANDOM)));
+    let mut edits: Vec<Edit> = vec![
+        Edit::KnobInline,
+        *prng.pick(&[Edit::Env, Edit::BuildEnv]),
+        Edit::SameSize,
+        Edit::Instantiation,
+    ];
+    edits.extend((4..steps).map(|_| *prng.pick(&Edit::RANDOM)));
     for index in 0..edits.len() {
         let other = index + prng.index(edits.len() - index);
         edits.swap(index, other);
@@ -766,6 +814,22 @@ fn run_steps(
             incremental_target = runner.work.join(format!("incremental{checkout}"));
         }
         write(&workspace, &ws)?;
+        let harness = |error: std::io::Error| incremental("Harness", seed, error.to_string(), &history, &workspace);
+        match edit {
+            Edit::DeleteOutput => {
+                let binary = incremental_target
+                    .join(if runner.optimize { "release" } else { "debug" })
+                    .join("main");
+                let _ = std::fs::remove_file(binary);
+            }
+            Edit::RenameBack => {
+                let source = ws.join("genlib/src/lib.rs");
+                let away = ws.join("genlib/src/lib.rs.away");
+                std::fs::rename(&source, &away).map_err(harness)?;
+                std::fs::rename(&away, &source).map_err(harness)?;
+            }
+            _ => {}
+        }
         if edit == Edit::Touch {
             let target = ws.join(["knobs/src/lib.rs", "genlib/src/lib.rs", "main/src/main.rs"][prng.index(3)]);
             let bytes =
