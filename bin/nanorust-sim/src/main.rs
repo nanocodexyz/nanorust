@@ -55,7 +55,7 @@ pub struct Stats {
     pub incr_neutral_rebuilt: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
-    pub edits: BTreeMap<String, (u64, u64, u64)>,
+    pub edits: BTreeMap<String, (u64, u64)>,
     pub notes: Vec<String>,
 }
 
@@ -86,11 +86,10 @@ impl Stats {
         for (construct, count) in other.unsupported {
             *self.unsupported.entry(construct).or_insert(0) += count;
         }
-        for (edit, (steps, rebuilt, functions)) in other.edits {
-            let entry = self.edits.entry(edit).or_insert((0, 0, 0));
+        for (edit, (steps, rebuilt)) in other.edits {
+            let entry = self.edits.entry(edit).or_insert((0, 0));
             entry.0 += steps;
             entry.1 += rebuilt;
-            entry.2 += functions;
         }
         self.notes.extend(other.notes);
         self.skipped.extend(other.skipped);
@@ -102,8 +101,8 @@ impl Stats {
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count} {construct}\n"));
         }
-        for (edit, (steps, rebuilt, functions)) in &self.edits {
-            out.push_str(&format!("edit {edit} {steps} {rebuilt} {functions}\n"));
+        for (edit, (steps, rebuilt)) in &self.edits {
+            out.push_str(&format!("edit {edit} {steps} {rebuilt}\n"));
         }
         for note in &self.notes {
             out.push_str(&format!("note {note}\n"));
@@ -131,11 +130,10 @@ impl Stats {
             }
         } else if let Some(rest) = line.strip_prefix("edit ") {
             let fields: Vec<&str> = rest.split_whitespace().collect();
-            if let [edit, steps, rebuilt, functions] = fields[..] {
-                let entry = self.edits.entry(edit.to_string()).or_insert((0, 0, 0));
+            if let [edit, steps, rebuilt] = fields[..] {
+                let entry = self.edits.entry(edit.to_string()).or_insert((0, 0));
                 entry.0 += steps.parse::<u64>().unwrap_or(0);
                 entry.1 += rebuilt.parse::<u64>().unwrap_or(0);
-                entry.2 += functions.parse::<u64>().unwrap_or(0);
             }
         } else if let Some(rest) = line.strip_prefix("note ") {
             self.notes.push(rest.to_string());
@@ -174,9 +172,9 @@ impl Stats {
             let rows: Vec<String> = self
                 .edits
                 .iter()
-                .map(|(edit, (steps, rebuilt, functions))| format!("{edit} {rebuilt}/{steps} ({functions} fn)"))
+                .map(|(edit, (steps, rebuilt))| format!("{edit} {rebuilt}/{steps}"))
                 .collect();
-            out.push_str(&format!("crates rebuilt per edit (functions generated): {}\n", rows.join(", ")));
+            out.push_str(&format!("crates rebuilt per edit: {}\n", rows.join(", ")));
         }
         for note in &self.notes {
             out.push_str(&format!("{note}\n"));

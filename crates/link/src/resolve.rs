@@ -499,9 +499,11 @@ impl<'a> Linker<'a> {
 
     fn expand_paths(&mut self, path: &str, depth: u32) -> Result<(), LinkError> {
         let files = self.files;
-        let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
-        let elf_file = elf::is_elf(bytes);
-        let object = elf::kind(bytes) == Some(elf::ET_REL);
+        let head = files
+            .prefix(path, elf::EHDR_BYTES)
+            .ok_or_else(|| LinkError::Missing(path.to_string()))?;
+        let elf_file = elf::is_elf(&head);
+        let object = elf::kind(&head) == Some(elf::ET_REL);
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if object {
@@ -511,9 +513,10 @@ impl<'a> Linker<'a> {
             },
             source: NONE,
         });
-        if elf_file || archive::is_archive(bytes) || archive::is_thin(bytes) {
+        if elf_file || archive::is_archive(&head) || archive::is_thin(&head) {
             return Ok(());
         }
+        let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
         if depth == SCRIPT_DEPTH_MAX {
             return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
         }

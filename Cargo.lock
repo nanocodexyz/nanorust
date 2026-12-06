@@ -183,6 +183,7 @@ dependencies = [
  "nanorust-front",
  "nanorust-interp",
  "nanorust-ir",
+ "nanorust-link",
  "nanorust-lto",
  "nanorust-object",
  "nanorust-opt",

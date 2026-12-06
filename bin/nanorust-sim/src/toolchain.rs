@@ -356,6 +356,14 @@ impl Toolchain {
             &dir,
             &["--crate-name", "main", "-o", "main", "main.rs"],
         )?;
+        if config.backend == Backend::NanorustLinked
+            && let Ok(bytes) = std::fs::read(dir.join("main"))
+            && nanorust_link::build_id_holds(&bytes) == Some(false)
+        {
+            return Err(CompileError::Failed(
+                "nanorust-ld: the build id does not match the output".to_string(),
+            ));
+        }
         Ok(dir.join("main"))
     }
 

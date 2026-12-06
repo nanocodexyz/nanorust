@@ -18,6 +18,7 @@ const BUILD_ID_BYTES: usize = 20;
 const EH_HDR_HEADER_BYTES: u64 = 12;
 const EH_HDR_ENTRY_BYTES: u64 = 8;
 const EH_HDR_COUNT_OFFSET: usize = 8;
+const STALE_SCAN_ENTRIES: usize = 1 << 14;
 const TRAMPOLINE_BYTES: u64 = 5;
 const SCRATCH_BYTES: u64 = 8;
 const PATCH_SHARE_MAX_DIVISOR: u64 = 4;
@@ -880,6 +881,7 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
 
 fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Result<(), String> {
     let header = &mut patcher.header;
+    let mut touched: Vec<(usize, usize)> = Vec::new();
     let new_entries = patch.dynamics.0.len() + patch.dynamics.1.len();
     if header.rela_used + new_entries as u64 > header.rela_capacity {
         return Err("no room for new dynamic relocations".to_string());
@@ -890,13 +892,22 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     }
     if !patch.reused.is_empty() && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsStaleRelocations) {
         let reused = &patch.reused;
-        for index in 0..header.rela_used as usize {
-            let at = header.rela_dyn as usize + index * elf::RELA_BYTES;
-            let offset = elf::u64_at(out, at);
-            let position = reused.partition_point(|&(start, _)| start <= offset);
-            if position > 0 && offset < reused[position - 1].0 + reused[position - 1].1 {
-                put_u64(out, at, patch.scratch);
-            }
+        let rela_dyn = header.rela_dyn as usize;
+        let used = header.rela_used as usize;
+        let view: &[u8] = out;
+        let stale = crate::par::map(used.div_ceil(STALE_SCAN_ENTRIES), |chunk| {
+            (chunk * STALE_SCAN_ENTRIES..((chunk + 1) * STALE_SCAN_ENTRIES).min(used))
+                .map(|index| rela_dyn + index * elf::RELA_BYTES)
+                .filter(|&at| {
+                    let offset = elf::u64_at(view, at);
+                    let position = reused.partition_point(|&(start, _)| start <= offset);
+                    position > 0 && offset < reused[position - 1].0 + reused[position - 1].1
+                })
+                .collect::<Vec<usize>>()
+        });
+        for at in stale.into_iter().flatten() {
+            put_u64(out, at, patch.scratch);
+            touched.push((at, 8));
         }
     }
     for (address, bytes) in &patch.writes {
@@ -908,8 +919,15 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     for (address, bytes) in &patch.writes {
         let start = *address as usize;
         out[start..start + bytes.len()].copy_from_slice(bytes);
+        if !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchStaleBuildId) {
+            touched.push((start, bytes.len()));
+        }
     }
     let mut index = header.rela_used as usize;
+    touched.push((
+        header.rela_dyn as usize + index * elf::RELA_BYTES,
+        (patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES,
+    ));
     for &(offset, info, addend) in patch.dynamics.0.iter().chain(patch.dynamics.1.iter()) {
         let at = header.rela_dyn as usize + index * elf::RELA_BYTES;
         put_u64(out, at, offset);
@@ -920,9 +938,15 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     header.rela_used = index as u64;
     if header.relasz_address != 0 {
         put_u64(out, header.relasz_address as usize, header.rela_used * elf::RELA_BYTES as u64);
+        touched.push((header.relasz_address as usize, 8));
     }
     if header.eh_hdr != 0 && !patch.fdes.is_empty() {
         let hdr = header.eh_hdr as usize;
+        touched.push((hdr + EH_HDR_COUNT_OFFSET, 4));
+        touched.push((
+            hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize,
+            patch.fdes.len() * EH_HDR_ENTRY_BYTES as usize,
+        ));
         for &(pc, fde) in &patch.fdes {
             let at = hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize;
             put_u32(out, at, (pc as i64 - header.eh_hdr as i64) as i32 as u32);
@@ -934,10 +958,35 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     if header.build_id != 0 {
         let at = header.build_id as usize + NOTE_DESC_OFFSET;
         out[at..at + BUILD_ID_BYTES].fill(0);
-        let id = crate::image::parallel_digest(out);
+        touched.push((at, BUILD_ID_BYTES));
+        let id = rehash(patcher.state, out, &touched, &mut patch.state_edits);
         out[at..at + BUILD_ID_BYTES].copy_from_slice(&id);
     }
     Ok(())
+}
+
+fn rehash(state: &State, out: &[u8], touched: &[(usize, usize)], edits: &mut Vec<(u64, Vec<u8>)>) -> [u8; BUILD_ID_BYTES] {
+    let chunk = crate::image::DIGEST_CHUNK_BYTES;
+    let count = out.len().div_ceil(chunk);
+    if state.digest_count() != count {
+        return crate::image::combine_digests(&crate::image::chunk_digests(out));
+    }
+    let mut dirty: Vec<usize> = touched
+        .iter()
+        .filter(|&&(_, bytes)| bytes > 0)
+        .flat_map(|&(start, bytes)| start / chunk..=(start + bytes - 1) / chunk)
+        .collect();
+    dirty.sort_unstable();
+    dirty.dedup();
+    let fresh = crate::par::map(dirty.len(), |index| {
+        crate::image::digest(crate::image::digest_chunk(out, dirty[index]))
+    });
+    let mut parts: Vec<[u8; BUILD_ID_BYTES]> = (0..count).map(|index| state.digest(index)).collect();
+    for (&index, part) in dirty.iter().zip(fresh) {
+        parts[index] = part;
+        edits.push((state.digest_offset(index), part.to_vec()));
+    }
+    crate::image::combine_digests(&parts)
 }
 
 pub fn try_patch(
@@ -957,12 +1006,14 @@ pub fn try_patch(
     if output.identity(&options.output) != Some(old.output_identity) || old.output_identity[0] != old.header.output_bytes {
         return Err("the output changed since the last link".to_string());
     }
+    mark("patch_state");
     let mut linker = Linker::new(options, files);
     linker.resolve_only = true;
     linker.expand_inputs().map_err(|error| error.to_string())?;
     if linker.resolved.len() != old.input_count() {
         return Err("the input list changed".to_string());
     }
+    mark("patch_expand");
     let (identities, changed, rehashed) = changed_inputs(&old, &linker, files)?;
     mark("patch_inputs");
     let mut written = 0u64;
@@ -977,7 +1028,7 @@ pub fn try_patch(
     };
     if !changed.is_empty() {
         let mut entries = Vec::with_capacity(changed.len());
-        let object_bytes = |index: usize| files.read(&linker.resolved[index].path).map_or(0, |bytes| bytes.len() as u64);
+        let object_bytes = |index: usize| identities[index].0[0];
         let total: u64 = (0..linker.resolved.len())
             .filter(|&index| linker.resolved[index].kind == state::INPUT_OBJECT)
             .map(object_bytes)

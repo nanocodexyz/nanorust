@@ -33,6 +33,7 @@ const PLT_ENTRY_BYTES: u64 = 16;
 const GOT_ENTRY_BYTES: u64 = 8;
 const BUILD_ID_BYTES: usize = 20;
 const NOTE_HEADER_BYTES: usize = 16;
+const NT_GNU_BUILD_ID: u32 = 3;
 const EH_FRAME_HDR_HEADER_BYTES: u64 = 12;
 const DYNAMIC_ENTRY_BYTES: u64 = 16;
 const VERNEED_ENTRY_BYTES: u64 = 16;
@@ -404,7 +405,9 @@ impl<'l, 'a> Image<'l, 'a> {
             (written, builder.join().expect("the state thread finishes"))
         });
         let mut state = builder;
-        state::set_relative_total(&mut state, written?);
+        let (relative_total, parts) = written?;
+        state::set_relative_total(&mut state, relative_total);
+        state::set_digests(&mut state, &parts);
         mark("state");
         Ok((bytes, state))
     }
@@ -1837,15 +1840,36 @@ pub fn relocation_bytes(kind: u32) -> usize {
     }
 }
 
-const DIGEST_CHUNK_BYTES: usize = 1 << 20;
+pub const DIGEST_CHUNK_BYTES: usize = 1 << 20;
 
-pub fn parallel_digest(bytes: &[u8]) -> [u8; BUILD_ID_BYTES] {
-    let chunks = bytes.len().div_ceil(DIGEST_CHUNK_BYTES);
-    let parts = crate::par::map(chunks, |index| {
-        let start = index * DIGEST_CHUNK_BYTES;
-        digest(&bytes[start..(start + DIGEST_CHUNK_BYTES).min(bytes.len())])
-    });
-    digest(&parts.concat())
+pub fn digest_chunk(bytes: &[u8], index: usize) -> &[u8] {
+    let start = index * DIGEST_CHUNK_BYTES;
+    &bytes[start..(start + DIGEST_CHUNK_BYTES).min(bytes.len())]
+}
+
+pub fn chunk_digests(bytes: &[u8]) -> Vec<[u8; BUILD_ID_BYTES]> {
+    crate::par::map(bytes.len().div_ceil(DIGEST_CHUNK_BYTES), |index| digest(digest_chunk(bytes, index)))
+}
+
+pub fn build_id_holds(bytes: &[u8]) -> Option<bool> {
+    let header = elf::header(bytes).ok()?;
+    let note = header.sections.iter().find(|section| {
+        let at = section.offset as usize;
+        section.kind == elf::SHT_NOTE
+            && section.size >= (NOTE_HEADER_BYTES + BUILD_ID_BYTES) as u64
+            && elf::u32_at(bytes, at) == 4
+            && elf::u32_at(bytes, at + 4) == BUILD_ID_BYTES as u32
+            && elf::u32_at(bytes, at + 8) == NT_GNU_BUILD_ID
+            && bytes[at + 12..at + 16] == *b"GNU "
+    })?;
+    let at = note.offset as usize + NOTE_HEADER_BYTES;
+    let mut zeroed = bytes.to_vec();
+    zeroed[at..at + BUILD_ID_BYTES].fill(0);
+    Some(combine_digests(&chunk_digests(&zeroed)) == bytes[at..at + BUILD_ID_BYTES])
+}
+
+pub fn combine_digests(parts: &[[u8; BUILD_ID_BYTES]]) -> [u8; BUILD_ID_BYTES] {
+    digest(parts.as_flattened())
 }
 
 pub fn digest(bytes: &[u8]) -> [u8; BUILD_ID_BYTES] {
@@ -2583,7 +2607,7 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
-    fn write(&self, out: &mut [u8], mark: &mut dyn FnMut(&'static str)) -> Result<u32, LinkError> {
+    fn write(&self, out: &mut [u8], mark: &mut dyn FnMut(&'static str)) -> Result<(u32, Vec<[u8; BUILD_ID_BYTES]>), LinkError> {
         let mut dynamics = Dynamics::default();
         self.write_sections(out, &mut dynamics)?;
         mark("sections");
@@ -2600,17 +2624,19 @@ impl<'l, 'a> Image<'l, 'a> {
         self.write_symtab(out);
         mark("symtab");
         let (note, note_bytes) = self.synthetic_address(Synthetic::BuildId);
+        let mut parts = Vec::new();
         if note_bytes != 0 {
             let at = note as usize;
             put_u32(out, at, 4);
             put_u32(out, at + 4, BUILD_ID_BYTES as u32);
             put_u32(out, at + 8, 3);
             out[at + 12..at + 16].copy_from_slice(b"GNU\0");
-            let id = parallel_digest(out);
+            parts = chunk_digests(out);
+            let id = combine_digests(&parts);
             out[at + NOTE_HEADER_BYTES..at + NOTE_HEADER_BYTES + BUILD_ID_BYTES].copy_from_slice(&id);
         }
         mark("build_id");
-        Ok(relative_total)
+        Ok((relative_total, parts))
     }
 }
 

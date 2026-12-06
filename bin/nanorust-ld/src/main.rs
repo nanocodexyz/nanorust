@@ -183,6 +183,13 @@ impl Files for Disk {
         identity_of(path)
     }
 
+    fn prefix(&self, path: &str, bytes: usize) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut head = Vec::with_capacity(bytes);
+        File::open(path).ok()?.take(bytes as u64).read_to_end(&mut head).ok()?;
+        Some(head)
+    }
+
     fn read(&self, path: &str) -> Option<&[u8]> {
         let mut maps = self.maps.lock().expect("file map lock");
         let mapping = match maps.get(path) {

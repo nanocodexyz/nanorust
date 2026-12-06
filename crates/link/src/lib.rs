@@ -14,6 +14,7 @@ mod script;
 mod state;
 mod version;
 
+pub use image::build_id_holds;
 pub use patch::state_path;
 pub use state::IDENTITY_BYTES;
 
@@ -26,6 +27,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub trait Files: Sync {
     fn read(&self, path: &str) -> Option<&[u8]>;
+
+    fn prefix(&self, path: &str, bytes: usize) -> Option<Vec<u8>> {
+        self.read(path).map(|all| all[..all.len().min(bytes)].to_vec())
+    }
 
     fn identity(&self, _path: &str) -> Option<[u64; 3]> {
         None

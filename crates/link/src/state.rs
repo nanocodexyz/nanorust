@@ -1,7 +1,7 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK05";
+pub const MAGIC: &[u8; 8] = b"NRLINK06";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
@@ -19,12 +19,13 @@ const COUNTS_FIRST: usize = 28;
 const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
-const COUNT_FIELDS: usize = 9;
+const COUNT_FIELDS: usize = 10;
 const ADDRESS_BYTES: usize = 32;
 const PLACED_BYTES: usize = 24;
 const GROUP_BYTES: usize = 8;
 const DYNAMIC_BYTES: usize = 20;
 const SYMBOL_BYTES: usize = 64;
+const DIGEST_BYTES: usize = 20;
 const HASH_HIGH_MASK: u64 = 0xffff_ffff_0000_0000;
 
 pub type Identity = [u64; 3];
@@ -227,6 +228,7 @@ impl Builder {
             self.names.len(),
             self.functions.len(),
             self.addresses.len(),
+            0,
         ];
         for (slot, count) in counts.iter().enumerate() {
             words[COUNTS_FIRST + slot] = *count as u64;
@@ -332,6 +334,8 @@ pub struct State<'a> {
     function_count: usize,
     addresses_at: usize,
     address_count: usize,
+    digests_at: usize,
+    digest_count: usize,
     symbols_at: usize,
     symbol_count: usize,
 }
@@ -364,6 +368,7 @@ impl<'a> State<'a> {
         region(counts[6], 1)?;
         let functions_at = region(counts[7], FUNCTION_BYTES)?;
         let addresses_at = region(counts[8], ADDRESS_BYTES)?;
+        let digests_at = region(counts[9], DIGEST_BYTES)?;
         if at != body {
             return None;
         }
@@ -385,9 +390,26 @@ impl<'a> State<'a> {
             function_count: counts[7],
             addresses_at,
             address_count: counts[8],
+            digests_at,
+            digest_count: counts[9],
             symbols_at,
             symbol_count: counts[5],
         })
+    }
+
+    pub fn digest_count(&self) -> usize {
+        self.digest_count
+    }
+
+    pub fn digest(&self, index: usize) -> [u8; DIGEST_BYTES] {
+        assert!(index < self.digest_count);
+        let at = self.digests_at + index * DIGEST_BYTES;
+        self.bytes[at..at + DIGEST_BYTES].try_into().expect("a digest")
+    }
+
+    pub fn digest_offset(&self, index: usize) -> u64 {
+        assert!(index < self.digest_count);
+        (self.digests_at + index * DIGEST_BYTES) as u64
     }
 
     pub fn input_count(&self) -> usize {
@@ -576,6 +598,13 @@ impl<'a> State<'a> {
 }
 
 const RELATIVE_TOTAL_WORD: usize = 10;
+const DIGEST_COUNT_WORD: usize = COUNTS_FIRST + 9;
+
+pub fn set_digests(bytes: &mut Vec<u8>, digests: &[[u8; DIGEST_BYTES]]) {
+    let at = MAGIC.len() + DIGEST_COUNT_WORD * 8;
+    bytes[at..at + 8].copy_from_slice(&(digests.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(digests.as_flattened());
+}
 
 pub fn set_relative_total(bytes: &mut [u8], total: u32) {
     let at = MAGIC.len() + RELATIVE_TOTAL_WORD * 8;
