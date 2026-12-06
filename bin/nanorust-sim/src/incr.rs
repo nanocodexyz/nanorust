@@ -49,6 +49,7 @@ enum Edit {
     PmBody,
     CrossMove,
     CfgFlag,
+    Revert,
 }
 
 impl Edit {
@@ -101,6 +102,7 @@ impl Edit {
             Edit::BodyMix => 2,
             Edit::PmBody | Edit::CrossMove => 3,
             Edit::CfgFlag => 4,
+            Edit::Revert => 4,
             Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
             Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
@@ -423,7 +425,7 @@ fn suffixed_literals(text: &str, from: usize) -> Vec<(usize, usize)> {
 
 fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> bool {
     match edit {
-        Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack | Edit::LockRewrite => true,
+        Edit::Touch | Edit::Worktree | Edit::DeleteOutput | Edit::RenameBack | Edit::LockRewrite | Edit::Revert => true,
         Edit::BodyMix => {
             let starts: Vec<usize> = item_starts(&workspace.library)
                 .into_iter()
@@ -811,6 +813,7 @@ fn run_steps(
     stats: &mut Stats,
 ) -> Result<(), Violation> {
     let mut workspace = Workspace::new(library, binary);
+    let initial = workspace.clone();
     let steps = prng.between(STEPS_MIN, STEPS_MAX);
     let mut edits: Vec<Edit> = vec![
         Edit::KnobInline,
@@ -824,6 +827,8 @@ fn run_steps(
         let other = index + prng.index(edits.len() - index);
         edits.swap(index, other);
     }
+    edits.push(Edit::Revert);
+    edits.push(*prng.pick(&[Edit::Instantiation, Edit::KnobBody, Edit::BodyMix]));
     let mut checkout = 0;
     let mut ws = runner.work.join("ws0");
     let write = |workspace: &Workspace, ws: &Path| {
@@ -966,7 +971,12 @@ fn run_steps(
         }
         let edit = edits[step];
         step += 1;
-        let applied = apply(edit, &mut workspace, prng, step as u64);
+        let applied = if edit == Edit::Revert {
+            workspace = initial.clone();
+            true
+        } else {
+            apply(edit, &mut workspace, prng, step as u64)
+        };
         let edit = if applied { edit } else { Edit::Touch };
         history.push(format!("{edit:?}"));
         if edit == Edit::Worktree {
