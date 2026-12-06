@@ -175,4 +175,5 @@ dependencies = [
  "nanorust-backend",
  "nanorust-fncache",
  "nanorust-ir",
+ "nanorust-sim-core",
 ]

@@ -77,6 +77,12 @@ impl CodegenBackend for NanorustBackend {
 
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
         driver::STARTED.get_or_init(std::time::Instant::now);
+        if let Ok(name) = std::env::var("NANORUST_CANARY")
+            && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
+            && canary == nanorust_sim_core::Canary::X86ForwardWrongTarget
+        {
+            nanorust_sim_core::arm(canary);
+        }
         if target_of(&sess.target.llvm_target).is_none() {
             sess.dcx().fatal(format!("{UNSUPPORTED_PREFIX} target {}", sess.target.llvm_target));
         }

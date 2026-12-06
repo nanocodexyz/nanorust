@@ -55,6 +55,7 @@ pub enum Canary {
     X86LoadFoldPastStore,
     X86ZextAliasesAnyValue,
     X86StencilHoleOffset,
+    X86ForwardWrongTarget,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     Aarch64CrcPolynomial,
@@ -161,6 +162,7 @@ impl Canary {
         Canary::X86LoadFoldPastStore,
         Canary::X86ZextAliasesAnyValue,
         Canary::X86StencilHoleOffset,
+        Canary::X86ForwardWrongTarget,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::Aarch64CrcPolynomial,
@@ -233,6 +235,7 @@ impl Canary {
             Canary::X86LoadFoldPastStore => "x86-load-fold-past-store",
             Canary::X86ZextAliasesAnyValue => "x86-zext-aliases-any-value",
             Canary::X86StencilHoleOffset => "x86-stencil-hole-offset",
+            Canary::X86ForwardWrongTarget => "x86-forward-wrong-target",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
@@ -264,9 +267,11 @@ impl Canary {
     pub fn check(self) -> Check {
         match self {
             Canary::None => unreachable!("no planted bug"),
-            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal | Canary::LinkRelativeAddend => {
-                Check::RustPrograms
-            }
+            Canary::SimMiscompilesRelease
+            | Canary::SimMiscompilesNanorust
+            | Canary::X86ForwardWrongTarget
+            | Canary::CguSplitKeepsInternal
+            | Canary::LinkRelativeAddend => Check::RustPrograms,
             Canary::SyntaxCallSpan | Canary::SyntaxLayoutIgnoresColumns | Canary::SyntaxModuleDirIgnoresParent => Check::Syntax,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold

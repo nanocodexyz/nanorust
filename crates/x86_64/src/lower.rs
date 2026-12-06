@@ -30,6 +30,7 @@ pub const BLOCK_NONE: u32 = u32::MAX;
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
 pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
+pub const BLOCK_FORWARD_STEPS_MAX: u32 = 64;
 pub const ADDRESS_ABSORBED_MAX: usize = ADDRESS_FOLD_DEPTH_MAX as usize + 2;
 
 pub struct AddressPlan {
@@ -290,6 +291,7 @@ pub struct LowerScratch {
     use_counts: Vec<u32>,
     incoming: Vec<u32>,
     block_ids: Vec<u32>,
+    forwarded: Vec<bool>,
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, nanorust_ir::BlockCall)>,
     regs: Vec<VReg>,
@@ -356,6 +358,7 @@ impl<'a> Lower<'a> {
         refill(&mut scratch.use_counts, body.values.len(), 0);
         refill(&mut scratch.incoming, body.blocks.len(), 0);
         refill(&mut scratch.block_ids, body.blocks.len(), BLOCK_NONE);
+        refill(&mut scratch.forwarded, body.blocks.len(), false);
         scratch.block_positions.clear();
         scratch.pending_edges.clear();
         scratch.pending_pads.clear();
@@ -370,7 +373,7 @@ impl<'a> Lower<'a> {
         refill(&mut scratch.address_uses, body.values.len(), 0);
         refill(&mut scratch.address_overflow, body.values.len(), false);
         scratch.addresses.clear();
-        let lower = Lower {
+        let mut lower = Lower {
             module,
             body,
             sig: &function.sig,
@@ -390,10 +393,6 @@ impl<'a> Lower<'a> {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
             }
         }
-        for (index, block) in body.layout.iter().enumerate() {
-            lower.s.block_ids[block.index()] = index as u32;
-        }
-        refill(&mut lower.s.block_positions, body.layout.len(), BLOCK_NONE);
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
@@ -413,6 +412,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        lower.assign_block_ids();
         let mut addresses = std::mem::take(&mut lower.s.addresses);
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
@@ -455,6 +455,61 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(lower)
+    }
+
+    fn forwards_to(&self, block: Block) -> Option<Block> {
+        let data = &self.body.blocks[block.index()];
+        if block == self.body.entry()
+            || !data.params.is_empty()
+            || data.catch
+            || data.insts.len() != 1
+            || self.s.cleanup_targets[block.index()]
+        {
+            return None;
+        }
+        let InstData::Jump { dest } = self.body.insts[data.insts[0].index()] else {
+            return None;
+        };
+        let call = self.body.block_call(dest);
+        if !self.body.list(call.args).is_empty() {
+            return None;
+        }
+        Some(call.block)
+    }
+
+    fn assign_block_ids(&mut self) {
+        let body = self.body;
+        let mut next = 0u32;
+        for &block in &body.layout {
+            if self.forwards_to(block).is_none() {
+                self.s.block_ids[block.index()] = next;
+                next += 1;
+            }
+        }
+        for &block in &body.layout {
+            if self.s.block_ids[block.index()] != BLOCK_NONE {
+                continue;
+            }
+            let mut target = block;
+            let mut steps = 0u32;
+            while let Some(dest) = self.forwards_to(target) {
+                steps += 1;
+                if dest == block || steps > BLOCK_FORWARD_STEPS_MAX {
+                    break;
+                }
+                target = dest;
+            }
+            if self.forwards_to(target).is_some() {
+                self.s.block_ids[block.index()] = next;
+                self.s.forwarded[block.index()] = false;
+                next += 1;
+                continue;
+            }
+            let skew = u32::from(armed(Canary::X86ForwardWrongTarget) && self.s.block_ids[target.index()] + 1 < next);
+            self.s.block_ids[block.index()] = self.s.block_ids[target.index()] + skew;
+            self.s.forwarded[block.index()] = true;
+        }
+        refill(&mut self.s.block_positions, next as usize, BLOCK_NONE);
     }
 
     pub fn new_block_id(&mut self) -> u32 {
@@ -884,8 +939,11 @@ impl<'a> Lower<'a> {
 
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
         let body = self.body;
-        for (index, block) in body.layout.iter().enumerate() {
-            self.lower_block(index as u32, *block)?;
+        for block in &body.layout {
+            if self.s.forwarded[block.index()] {
+                continue;
+            }
+            self.lower_block(self.s.block_ids[block.index()], *block)?;
             let mut pads = std::mem::take(&mut self.s.pending_pads);
             for &(pad, cleanup) in &pads {
                 self.lower_landing_pad(pad, cleanup)?;
@@ -955,7 +1013,7 @@ impl<'a> Lower<'a> {
     }
 
     fn uses_machine_params(&self, block: Block) -> bool {
-        self.s.incoming[block.index()] > 1
+        self.s.incoming[block.index()] > 1 && !self.body.blocks[block.index()].params.is_empty()
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {

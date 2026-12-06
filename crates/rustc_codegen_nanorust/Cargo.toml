@@ -12,6 +12,7 @@ nanorust-ir = { path = "../ir" }
 nanorust-backend = { path = "../backend" }
 nanorust-fncache = { path = "../fncache" }
 nanorust-asm = { path = "../asm" }
+nanorust-sim-core = { path = "../sim-core" }
 
 [package.metadata.rust-analyzer]
 rustc_private = true
