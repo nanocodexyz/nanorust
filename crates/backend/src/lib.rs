@@ -8,6 +8,7 @@ pub use nanorust_object::RelocKind as ObjectRelocKind;
 pub use nanorust_object::Target;
 
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
+pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
@@ -438,6 +439,17 @@ pub fn write_object_sections(
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
 ) -> Result<Vec<u8>, BackendError> {
+    write_object_extra(module, target, compiled, precompiled, merged, &[])
+}
+
+pub fn write_object_extra(
+    module: &Module,
+    target: Target,
+    compiled: &[Option<CompiledFunction>],
+    precompiled: &BTreeMap<String, Precompiled>,
+    merged: bool,
+    extra: &[(&str, &[u8])],
+) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let mut object = Object::new(target);
     let mut sections = Sections {
@@ -675,6 +687,10 @@ pub fn write_object_sections(
             };
             object.add_relocation(section, relocation);
         }
+    }
+    for (name, bytes) in extra {
+        let section = object.add_section(name, SectionKind::Unallocated, EXTRA_SECTION_ALIGN_BYTES);
+        object.append(section, bytes, EXTRA_SECTION_ALIGN_BYTES);
     }
     object.validate().map_err(BackendError::Object)?;
     object.write().map_err(BackendError::Object)

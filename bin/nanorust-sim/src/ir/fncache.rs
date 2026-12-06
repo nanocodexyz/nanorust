@@ -1,7 +1,7 @@
 use super::generate::generate;
 use crate::{Stats, Violation};
 use nanorust_backend::{BackendError, OptLevel, Target};
-use nanorust_fncache::{Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module};
+use nanorust_fncache::{FNID_SECTION, Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids};
 use nanorust_ir::{InstData, Linkage, Module, Visibility, print_module};
 use nanorust_sim_core::{Check, Prng};
 use std::cell::RefCell;
@@ -120,7 +120,7 @@ fn compare(
     plain: &[u8],
 ) -> Result<CacheStats, Violation> {
     let mut cache = CacheStats::default();
-    match compile_module(module, context, &BTreeMap::new(), store, &mut cache) {
+    match compile_module(module, context, &BTreeMap::new(), store, false, &mut cache) {
         Ok(bytes) if bytes == plain => Ok(cache),
         Ok(bytes) => Err(violation(
             "FncacheMismatch",
@@ -144,6 +144,82 @@ fn compare(
             module,
         )),
     }
+}
+
+type Ids = BTreeMap<String, (Key, Key)>;
+
+fn identities(seed: u64, module: &Module, context: &KeyContext, store: &MemoryStore) -> Result<Ids, Violation> {
+    let mut cache = CacheStats::default();
+    let bytes = compile_module(module, context, &BTreeMap::new(), store, true, &mut cache)
+        .map_err(|error| violation("FnidError", seed, format!("{:?}: {error}", context.target), module))?;
+    let summary = nanorust_object::read::read(&bytes)
+        .map_err(|error| violation("FnidRead", seed, format!("{:?}: {error:?}", context.target), module))?;
+    let Some(section) = summary.sections.iter().find(|section| section.name == FNID_SECTION) else {
+        return Err(violation(
+            "FnidMissing",
+            seed,
+            format!("{:?}: no {FNID_SECTION}", context.target),
+            module,
+        ));
+    };
+    let entries = decode_fnids(&section.bytes).map_err(|error| violation("FnidDecode", seed, error.to_string(), module))?;
+    let bodies = module.funcs.iter().filter(|function| function.body.is_some()).count();
+    let sorted = entries.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    if entries.len() != bodies || !sorted {
+        return Err(violation(
+            "FnidTable",
+            seed,
+            format!("{} entries for {bodies} bodies, sorted {sorted}", entries.len()),
+            module,
+        ));
+    }
+    Ok(entries.into_iter().map(|(name, code, link)| (name, (code, link))).collect())
+}
+
+fn references(module: &Module, name: &str) -> bool {
+    let Some(function) = module.funcs.iter().find(|function| function.name == name) else {
+        return false;
+    };
+    function.body.as_ref().is_some_and(|body| {
+        body.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                InstData::FuncAddr { .. }
+                    | InstData::DataAddr { .. }
+                    | InstData::TlsAddr { .. }
+                    | InstData::Call {
+                        callee: nanorust_ir::Callee::Direct(_),
+                        ..
+                    }
+                    | InstData::Invoke {
+                        callee: nanorust_ir::Callee::Direct(_),
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+fn check_renamed_ids(seed: u64, module: &Module, before: &Ids, after: &Ids) -> Result<(), Violation> {
+    for (name, (code, link)) in before {
+        let Some((moved_code, moved_link)) = after.get(&format!("{name}_moved")) else {
+            return Err(violation("FnidRename", seed, format!("{name} has no entry after renaming"), module));
+        };
+        let referencing = references(module, name);
+        if moved_code != code || (moved_link == link) == referencing {
+            return Err(violation(
+                "FnidRename",
+                seed,
+                format!(
+                    "{name}: code key kept {}, link id kept {}, references symbols {referencing}",
+                    moved_code == code,
+                    moved_link == link
+                ),
+                module,
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
@@ -178,6 +254,11 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 ));
             }
             stats.keys += u64::from(cold.functions + warm.functions);
+            let ids = if opt == OptLevel::None {
+                Some(identities(seed, module, &context, &store)?)
+            } else {
+                None
+            };
             let Some((mutated, mutation)) = &mutated else {
                 continue;
             };
@@ -196,6 +277,10 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 ));
             }
             stats.keys += u64::from(after.functions);
+            if let (Some(before), Mutation::Rename) = (&ids, mutation) {
+                let moved = identities(seed, mutated, &context, &store)?;
+                check_renamed_ids(seed, module, before, &moved)?;
+            }
         }
     }
     Ok(())

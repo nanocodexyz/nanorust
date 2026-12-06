@@ -1,7 +1,9 @@
+use crate::fnid::{FNID_SECTION, FnId, encode_fnids, link_id};
 use crate::key::{Key, KeyContext, Keyer};
 use crate::record::{decode, encode};
 use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
 use nanorust_ir::{FuncId, Module, verify_decls, verify_function, verify_module};
+use nanorust_object::Format;
 use std::collections::BTreeMap;
 
 pub trait RecordStore {
@@ -52,6 +54,7 @@ pub fn compile_module(
     context: &KeyContext,
     precompiled: &BTreeMap<String, Precompiled>,
     store: &dyn RecordStore,
+    identities: bool,
     stats: &mut Stats,
 ) -> Result<Vec<u8>, BackendError> {
     let optimized;
@@ -70,6 +73,9 @@ pub fn compile_module(
     let mut generator: Option<Box<dyn CodeGenerator>> = None;
     let mut keyer = Keyer::new();
     let mut record: Vec<u8> = Vec::new();
+    let identities = identities && target.format() == Format::Elf;
+    let mut ids: Vec<FnId> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
     let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
     for (index, function) in module.funcs.iter().enumerate() {
         if function.body.is_none() {
@@ -79,6 +85,13 @@ pub fn compile_module(
         stats.functions += 1;
         let func = FuncId::new(index);
         let key = keyer.key(module, func, context);
+        if identities {
+            ids.push(FnId {
+                func: index,
+                code: key,
+                link: link_id(module, key, keyer.refs(), &mut scratch),
+            });
+        }
         if store.get(key, &mut record) {
             match decode(key, &record, keyer.refs()) {
                 Ok(code) => {
@@ -105,5 +118,9 @@ pub fn compile_module(
         }
         compiled.push(Some(code));
     }
-    nanorust_backend::write_object_with(module, target, &compiled, precompiled)
+    if !identities {
+        return nanorust_backend::write_object_with(module, target, &compiled, precompiled);
+    }
+    encode_fnids(module, &mut ids, &mut scratch);
+    nanorust_backend::write_object_extra(module, target, &compiled, precompiled, false, &[(FNID_SECTION, &scratch)])
 }

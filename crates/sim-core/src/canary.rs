@@ -75,6 +75,7 @@ pub enum Canary {
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
+    FnidIgnoresNames,
     LinkRelativeAddend,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
@@ -180,6 +181,7 @@ impl Canary {
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
+        Canary::FnidIgnoresNames,
         Canary::LinkRelativeAddend,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
@@ -250,6 +252,7 @@ impl Canary {
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
+            Canary::FnidIgnoresNames => "fnid-ignores-names",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
@@ -293,7 +296,7 @@ impl Canary {
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::FncacheIgnoresCalleeDecl => Check::FunctionCache,
+            Canary::FncacheIgnoresCalleeDecl | Canary::FnidIgnoresNames => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset

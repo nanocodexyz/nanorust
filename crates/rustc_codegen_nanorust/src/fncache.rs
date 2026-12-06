@@ -16,6 +16,7 @@ pub const ENV_ROOT: &str = "NANORUST_FNCACHE";
 pub const ENV_SALT: &str = "NANORUST_FNCACHE_SALT";
 pub const ENV_STATS: &str = "NANORUST_FNCACHE_STATS";
 pub const ENV_MISSES: &str = "NANORUST_FNCACHE_MISSES";
+pub const ENV_FNIDS: &str = "NANORUST_FNIDS";
 pub const BACKEND_FLAG: &str = "-Zcodegen-backend=";
 pub const BACKEND_NAME_PREFIX: &str = "nanorust_";
 pub const NULL_ROOT: &str = "null";
@@ -162,6 +163,7 @@ struct Config {
     root: PathBuf,
     null: bool,
     salt: [u8; SALT_BYTES],
+    identities: bool,
 }
 
 static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
@@ -184,7 +186,12 @@ fn configure() -> Option<Config> {
         root: directory,
         null,
         salt,
+        identities: std::env::var(ENV_FNIDS).is_ok_and(|value| value == "1"),
     })
+}
+
+pub fn identities() -> bool {
+    CONFIG.get_or_init(configure).as_ref().is_some_and(|config| config.identities)
 }
 
 pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
@@ -227,7 +234,7 @@ pub fn compile(
     let cpu = thread_cpu_nanos();
     let context = KeyContext { target, opt, salt };
     let mut stats = Stats::default();
-    let result = nanorust_fncache::compile_module(module, &context, precompiled, store, &mut stats);
+    let result = nanorust_fncache::compile_module(module, &context, precompiled, store, identities(), &mut stats);
     if let Some(path) = std::env::var_os(ENV_STATS).filter(|value| !value.is_empty()) {
         note(
             Path::new(&path),
