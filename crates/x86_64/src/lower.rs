@@ -287,6 +287,7 @@ pub struct LowerScratch {
     symbol_ids: HashMap<RelocTarget, u32, BuildHasherDefault<DefaultHasher>>,
     pub slots: Vec<(u32, u32)>,
     pub tables: Vec<Vec<u32>>,
+    pub constants: Vec<u128>,
     vals: Vec<Option<Vals>>,
     use_counts: Vec<u32>,
     incoming: Vec<u32>,
@@ -317,6 +318,7 @@ impl LowerScratch {
         self.symbols = lowered.symbols;
         self.slots = lowered.slots;
         self.tables = lowered.tables;
+        self.constants = lowered.constants;
         self.catch_pads = lowered.catch_pads;
     }
 }
@@ -354,6 +356,7 @@ impl<'a> Lower<'a> {
         scratch.slots.clear();
         scratch.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         scratch.tables.clear();
+        scratch.constants.clear();
         refill(&mut scratch.vals, body.values.len(), None);
         refill(&mut scratch.use_counts, body.values.len(), 0);
         refill(&mut scratch.incoming, body.blocks.len(), 0);
@@ -669,10 +672,18 @@ impl<'a> Lower<'a> {
                 if imm == 0 {
                     self.push(MInst::FloatZero { dst: Reg::Virtual(dst) });
                 } else {
-                    let lo = self.imm_reg(imm as u64 as i64);
-                    let hi = self.imm_reg((imm >> 64) as u64 as i64);
-                    let packed = self.pack_vector(Vals::Two(lo, hi));
-                    self.copy(RegClass::Float, dst, packed);
+                    let index = match self.s.constants.iter().position(|constant| *constant == imm) {
+                        Some(index) => index,
+                        None => {
+                            self.s.constants.push(imm);
+                            self.s.constants.len() - 1
+                        }
+                    };
+                    let label = crate::inst::Label(crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE + index as u32);
+                    self.push(MInst::VectorLoad {
+                        dst: Reg::Virtual(dst),
+                        src: Amode::Label { label, addend: 0 },
+                    });
                 }
             }
             InstData::Iconst { ty, imm } => match vals {
@@ -981,6 +992,7 @@ impl<'a> Lower<'a> {
             outgoing_bytes: self.outgoing_bytes,
             outgoing_align: self.outgoing_align,
             tables: std::mem::take(&mut self.s.tables),
+            constants: std::mem::take(&mut self.s.constants),
         })
     }
 
@@ -1575,4 +1587,5 @@ pub struct LoweredFunction {
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
     pub tables: Vec<Vec<u32>>,
+    pub constants: Vec<u128>,
 }

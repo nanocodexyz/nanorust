@@ -189,6 +189,11 @@ impl Encoder {
         }
     }
 
+    pub fn put_data(&mut self, bytes: &[u8]) {
+        assert!(!self.finished);
+        self.put_slice(bytes);
+    }
+
     pub fn put_label_delta(&mut self, target: Label, base: u32) {
         assert!(!self.finished);
         let at = self.offset();

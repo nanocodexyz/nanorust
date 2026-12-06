@@ -13,6 +13,7 @@ pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
+pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
 pub const RETURN_ADDRESS_BYTES: u64 = 8;
 pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
@@ -376,6 +377,7 @@ fn preg_xmm(preg: PReg) -> Xmm {
 
 pub struct Emitter<'a> {
     pub blocks: u32,
+    pub tables: u32,
     pub encoder: &'a mut Encoder,
     pub frame: &'a Frame,
     pub calls: &'a mut Vec<(u32, u32, u32)>,
@@ -421,10 +423,14 @@ impl Emitter<'_> {
             }
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
+            Amode::Label { label, addend } if label.0 >= crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE => Mem::Label {
+                label: Label(self.blocks + self.tables + label.0 - crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE),
+                addend,
+            },
             Amode::Label { label, addend } => {
                 assert!(
                     label.0 >= crate::lower_inst::BLOCK_LABEL_TABLE_BASE,
-                    "only jump tables are addressed by label"
+                    "only jump tables and vector constants are addressed by label"
                 );
                 Mem::Label {
                     label: Label(self.blocks + label.0 - crate::lower_inst::BLOCK_LABEL_TABLE_BASE),
@@ -1111,20 +1117,23 @@ fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation, s: &m
 }
 
 pub fn emit_function(
-    func: &MachFunction<MInst>,
+    lowered: &crate::lower::LoweredFunction,
     allocation: &Allocation,
     frame: &Frame,
     encoder: &mut Encoder,
     cfi: &mut Vec<(u32, Cfi)>,
-    tables: &[Vec<u32>],
     scratch: &mut EmitScratch,
 ) {
-    encoder.labels_reserve(func.blocks.len() as u32 + tables.len() as u32);
+    let func = &lowered.func;
+    let tables = &lowered.tables;
+    let constants = &lowered.constants;
+    encoder.labels_reserve(func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32);
     let mut calls = std::mem::take(&mut scratch.calls);
     calls.clear();
     let mut emitter = Emitter {
         stencil: scratch.stencil,
         blocks: func.blocks.len() as u32,
+        tables: tables.len() as u32,
         encoder,
         frame,
         calls: &mut calls,
@@ -1213,6 +1222,20 @@ pub fn emit_function(
         for target in table {
             emitter.encoder.put_label_delta(Label(*target), base);
         }
+    }
+    if !constants.is_empty() {
+        emitter.encoder.pad_to(VECTOR_CONSTANT_ALIGN_BYTES);
+    }
+    for (index, constant) in constants.iter().enumerate() {
+        emitter
+            .encoder
+            .bind(Label(func.blocks.len() as u32 + tables.len() as u32 + index as u32));
+        let constant = if armed(Canary::X86VectorConstantHalves) {
+            constant.rotate_left(64)
+        } else {
+            *constant
+        };
+        emitter.encoder.put_data(&constant.to_le_bytes());
     }
     scratch.forward = forward;
     scratch.order = order;

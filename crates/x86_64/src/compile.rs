@@ -300,6 +300,9 @@ impl Compiler {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         };
         if let Some(markers) = slot_markers {
+            if !lowered.constants.is_empty() {
+                return unsupported("stencil needs a vector constant pool");
+            }
             if self.allocation.spill_slots > 0 || !frame.saved.is_empty() || lowered.outgoing_bytes > 0 || frame.frame_pointer {
                 return unsupported("stencil needs spill slots, callee-saved registers or stack arguments");
             }
@@ -311,12 +314,11 @@ impl Compiler {
         self.encoder.clear();
         let mut cfi = Vec::with_capacity(3 + frame.saved.len());
         emit_function(
-            &lowered.func,
+            &lowered,
             &self.allocation,
             &frame,
             &mut self.encoder,
             &mut cfi,
-            &lowered.tables,
             &mut self.emit_scratch,
         );
         if self.encoder.finish().is_err() {

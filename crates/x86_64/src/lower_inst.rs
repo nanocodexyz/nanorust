@@ -12,6 +12,7 @@ pub const INLINE_FILL_BYTES_MAX: u64 = 256;
 pub const JUMP_TABLE_DENSITY: u128 = 3;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
+pub const VECTOR_CONSTANT_LABEL_BASE: u32 = 1 << 29;
 use nanorust_codegen::{PRegSet, Reg, RegClass, SmallList, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
 

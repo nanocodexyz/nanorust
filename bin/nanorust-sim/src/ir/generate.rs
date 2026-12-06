@@ -544,6 +544,10 @@ impl FunctionGen<'_> {
         if !vectors.is_empty() && self.prng.chance(600) {
             return vectors[self.prng.index(vectors.len())];
         }
+        if self.prng.chance(150) {
+            let imm = (u128::from(self.prng.next_u64()) << 64) | u128::from(self.prng.next_u64());
+            return builder.iconst(Type::V128, imm);
+        }
         let wide = self.value(builder, Type::I128);
         builder.cast(CastOp::Bitcast, Type::V128, wide)
     }

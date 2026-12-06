@@ -55,6 +55,7 @@ pub enum Canary {
     X86FramelessIncoming,
     X86RbpUnderFramePointer,
     X86LoadFoldPastStore,
+    X86VectorConstantHalves,
     X86ZextAliasesAnyValue,
     X86StencilHoleOffset,
     X86ForwardWrongTarget,
@@ -178,6 +179,7 @@ impl Canary {
         Canary::X86FramelessIncoming,
         Canary::X86RbpUnderFramePointer,
         Canary::X86LoadFoldPastStore,
+        Canary::X86VectorConstantHalves,
         Canary::X86ZextAliasesAnyValue,
         Canary::X86StencilHoleOffset,
         Canary::X86ForwardWrongTarget,
@@ -268,6 +270,7 @@ impl Canary {
             Canary::X86FramelessIncoming => "x86-frameless-incoming",
             Canary::X86RbpUnderFramePointer => "x86-rbp-under-frame-pointer",
             Canary::X86LoadFoldPastStore => "x86-load-fold-past-store",
+            Canary::X86VectorConstantHalves => "x86-vector-constant-halves",
             Canary::X86ZextAliasesAnyValue => "x86-zext-aliases-any-value",
             Canary::X86StencilHoleOffset => "x86-stencil-hole-offset",
             Canary::X86ForwardWrongTarget => "x86-forward-wrong-target",
@@ -371,6 +374,7 @@ impl Canary {
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore
+            | Canary::X86VectorConstantHalves
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide
