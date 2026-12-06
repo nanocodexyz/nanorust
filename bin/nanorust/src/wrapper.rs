@@ -354,7 +354,7 @@ fn in_process_fallback(stderr: &[u8], crate_name: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
 }
 
-fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &str, crate_name: &str) -> Compiled {
+fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &str, crate_name: &str, retry: bool) -> Compiled {
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
     let empty = std::collections::BTreeSet::new();
@@ -411,6 +411,18 @@ fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &s
         }
     };
     eprintln!("{}", policy::warning_line(crate_name, &reason));
+    if retry {
+        eprintln!(
+            "nanorust: warning: {crate_name}'s LTO flags change its crate hash under LLVM, so the driver builds again with it on LLVM"
+        );
+        return Compiled {
+            code: PIPELINE_RETRY_EXIT,
+            stdout: attempt.stdout,
+            stderr: Vec::new(),
+            backend: Backend::Llvm,
+            fallback: Some(reason),
+        };
+    }
     let shown: std::collections::BTreeSet<Vec<u8>> = attempt.stderr.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
     match run_streaming_with(rustc, args, &with_backend, &[("NANORUST_DELEGATE_LLVM", "1")], &shown, None, false) {
         Ok(rerun) => Compiled {
@@ -476,8 +488,15 @@ fn compile(
             }
         };
     }
-    if *choice == Choice::Nanorust && pipelined && args == llvm_args {
-        return compile_pipelined(rustc, args, extra, backend.expect("nanorust choice has a backend"), crate_name);
+    if *choice == Choice::Nanorust && pipelined {
+        return compile_pipelined(
+            rustc,
+            args,
+            extra,
+            backend.expect("nanorust choice has a backend"),
+            crate_name,
+            args != llvm_args,
+        );
     }
     if *choice == Choice::Nanorust {
         let backend = backend.expect("nanorust choice has a backend");
@@ -1282,6 +1301,7 @@ fn host_speed(args: &[String]) -> Option<Vec<String>> {
 }
 
 pub const IR_ONLY_EXIT: i32 = 101;
+pub const PIPELINE_RETRY_EXIT: i32 = 101;
 
 fn ir_only_dependencies(invocation: &Invocation, compiled: &Compiled, backend_active: bool) -> bool {
     let ir_libraries = std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0");
