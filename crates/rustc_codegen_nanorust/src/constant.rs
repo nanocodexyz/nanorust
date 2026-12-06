@@ -181,7 +181,7 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
 }
 
 pub fn vtable_addr<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, ty: Ty<'tcx>, trait_ref: Option<ExistentialTraitRef<'tcx>>) -> R<Value> {
-    let alloc_id = fx.tcx.vtable_allocation((ty, trait_ref));
+    let alloc_id = fx.mcx.vtable_allocation(ty, trait_ref);
     let data = data_for_alloc(fx.mcx, alloc_id, Mutability::Not)?;
     Ok(fx.b.data_addr(data, 0))
 }
@@ -288,7 +288,7 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
                     let trait_ref = dyn_ty
                         .principal()
                         .map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
-                    let vtable = tcx.vtable_allocation((vtable_ty, trait_ref));
+                    let vtable = mcx.vtable_allocation(vtable_ty, trait_ref);
                     SymbolRef::Data(data_for_alloc(mcx, vtable, Mutability::Not)?)
                 }
                 GlobalAlloc::TypeId { .. } => continue,

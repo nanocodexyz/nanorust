@@ -364,10 +364,10 @@ impl<'tcx> CPlace<'tcx> {
                 Ok(())
             }
             CPlaceInner::Vars(parts) => {
-                let sources: Vec<(u64, Value)> = match from.inner {
-                    CValueInner::Val(value) => vec![(0, value)],
+                let (sources, count) = match from.inner {
+                    CValueInner::Val(value) => ([(0u64, value), (0u64, value)], 1usize),
                     CValueInner::Pair(a, b) => match from.layout.backend_repr {
-                        BackendRepr::ScalarPair { b_offset, .. } => vec![(0, a), (b_offset.bytes(), b)],
+                        BackendRepr::ScalarPair { b_offset, .. } => ([(0u64, a), (b_offset.bytes(), b)], 2usize),
                         _ => return unsupported(format!("pair value of non-pair layout {}", from.layout.ty)),
                     },
                     CValueInner::Ref(ptr, None) => {
@@ -381,8 +381,11 @@ impl<'tcx> CPlace<'tcx> {
                     }
                     CValueInner::Ref(_, Some(_)) => return unsupported(format!("write of unsized value {}", from.layout.ty)),
                 };
+                let sources = &sources[..count];
                 let mut matched = true;
+                let mut part_count = 0usize;
                 for part in parts.iter().flatten() {
+                    part_count += 1;
                     let found = sources
                         .iter()
                         .find(|(offset, value)| *offset == part.offset && fx.b.body.value_type(*value).bytes() == part.ty.bytes());
@@ -390,7 +393,7 @@ impl<'tcx> CPlace<'tcx> {
                         matched = false;
                     }
                 }
-                if matched && sources.len() == parts.iter().flatten().count() {
+                if matched && count == part_count {
                     for part in parts.iter().flatten() {
                         let (_, value) = *sources.iter().find(|(offset, _)| *offset == part.offset).expect("matched above");
                         let value = fx.convert(value, part.ty)?;

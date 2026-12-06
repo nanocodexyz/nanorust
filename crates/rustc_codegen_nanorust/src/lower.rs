@@ -1,6 +1,6 @@
 use crate::module::{LayoutCx, ModuleCx};
 use crate::place::{CPlace, CValue, CValueInner};
-use nanorust_ir::{BinaryOp, Block, FunctionBuilder, IntCC, Type, UnaryOp, Value, Variable};
+use nanorust_ir::{BinaryOp, Block, FuncId, FunctionBuilder, IntCC, Type, UnaryOp, Value, Variable};
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
@@ -8,10 +8,11 @@ use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{self, *};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::layout::{FnAbiOf, TyAndLayout};
+use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeFoldable};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
+use rustc_type_ir::{Flags, TypeVisitableExt};
 
 #[derive(Clone, Debug)]
 pub struct Unsupported(pub String);
@@ -27,6 +28,7 @@ pub struct FunctionCx<'m, 'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub lcx: LayoutCx<'tcx>,
     pub instance: Instance<'tcx>,
+    pub func_id: FuncId,
     pub mir: &'tcx Body<'tcx>,
     pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
     pub b: FunctionBuilder,
@@ -37,6 +39,33 @@ pub struct FunctionCx<'m, 'tcx> {
     pub pads: FxHashMap<BasicBlock, Block>,
     pub unwind_to: Option<Block>,
     pub const_locals: FxHashMap<Local, &'tcx ConstOperand<'tcx>>,
+    pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
+    pub call_args: Vec<Value>,
+    pub call_values: Vec<(CValue<'tcx>, bool)>,
+    pub switch_cases: Vec<(u128, Block)>,
+}
+
+const MONO_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_PARAM
+    .union(ty::TypeFlags::HAS_ALIAS)
+    .union(ty::TypeFlags::HAS_FREE_REGIONS)
+    .union(ty::TypeFlags::HAS_RE_BOUND)
+    .union(ty::TypeFlags::HAS_RE_INFER)
+    .union(ty::TypeFlags::HAS_RE_PLACEHOLDER)
+    .union(ty::TypeFlags::HAS_RE_ERROR)
+    .union(ty::TypeFlags::HAS_TY_INFER)
+    .union(ty::TypeFlags::HAS_CT_INFER)
+    .union(ty::TypeFlags::HAS_PLACEHOLDER)
+    .union(ty::TypeFlags::HAS_ERROR);
+
+fn assert_ignores_unwind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_ASSERT_IGNORES_UNWIND))
+}
+
+#[inline]
+fn can_be_var<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> bool {
+    !layout.is_zst()
+        && (matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) || crate::place::is_simd128(tcx, layout))
 }
 
 struct ConstLocals<'tcx> {
@@ -98,7 +127,7 @@ impl<'tcx> Visitor<'tcx> for ConstLocals<'tcx> {
 const CONST_LOCAL_BYTES_MIN: u64 = 32;
 
 struct LocalUses<'a, 'tcx> {
-    tcx: TyCtxt<'tcx>,
+    mcx: &'a ModuleCx<'tcx>,
     lcx: LayoutCx<'tcx>,
     layouts: &'a IndexVec<Local, TyAndLayout<'tcx>>,
     needs_addr: IndexVec<Local, bool>,
@@ -107,10 +136,13 @@ struct LocalUses<'a, 'tcx> {
 impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
         let local = place.local;
-        for elem in place.projection.iter() {
-            if let PlaceElem::Index(index) = elem {
-                let _ = index;
-            }
+        if self.needs_addr[local] {
+            return;
+        }
+        let layout = self.layouts[local];
+        if !can_be_var(self.mcx.tcx, layout) {
+            self.needs_addr[local] = true;
+            return;
         }
         if place.projection.first() == Some(&PlaceElem::Deref) {
             return;
@@ -128,10 +160,9 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
         if place.projection.is_empty() {
             return;
         }
-        let layout = self.layouts[local];
         let allowed = match place.projection.as_slice() {
             [PlaceElem::Field(field, _)] => {
-                let field_layout = layout.field(&self.lcx, field.index());
+                let field_layout = self.mcx.field_layout(layout, field.index());
                 let offset = layout.fields.offset(field.index());
                 field_layout.is_zst()
                     || match (layout.backend_repr, field_layout.backend_repr) {
@@ -145,7 +176,6 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
             }
             _ => false,
         };
-        let _ = self.tcx;
         if !allowed {
             self.needs_addr[local] = true;
         }
@@ -165,28 +195,65 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     if fn_abi.c_variadic {
         return unsupported("definition of a C-variadic function");
     }
-    let sig = mcx.module.func(func).sig.clone();
-    let mut b = FunctionBuilder::new(&sig);
-    let blocks: IndexVec<BasicBlock, Block> = mir.basic_blocks.indices().map(|_| b.create_block()).collect();
+    let mut b = FunctionBuilder::new(&mcx.module.func(func).sig);
+    let mut scratch = std::mem::take(&mut mcx.lower_scratch);
+    scratch.blocks.clear();
+    scratch.blocks.reserve(mir.basic_blocks.len());
+    for _ in mir.basic_blocks.indices() {
+        scratch.blocks.push(b.create_block());
+    }
+    scratch.locals.clear();
+    scratch.locals.reserve(mir.local_decls.len());
+    scratch.pads.clear();
+    scratch.mono_tys.clear();
+    scratch.call_args.clear();
+    scratch.call_values.clear();
+    scratch.switch_cases.clear();
     let lcx = mcx.lcx;
     let mut fx = FunctionCx {
         mcx,
         tcx,
         lcx,
         instance,
+        func_id: func,
         mir,
         fn_abi,
         b,
-        blocks,
-        locals: IndexVec::with_capacity(mir.local_decls.len()),
+        blocks: IndexVec::from_raw(scratch.blocks),
+        locals: IndexVec::from_raw(scratch.locals),
         caller_location: None,
         exception: None,
-        pads: FxHashMap::default(),
+        pads: scratch.pads,
         unwind_to: None,
         const_locals: FxHashMap::default(),
+        mono_tys: scratch.mono_tys,
+        call_args: scratch.call_args,
+        call_values: scratch.call_values,
+        switch_cases: scratch.switch_cases,
     };
-    fx.lower_body()?;
-    let FunctionCx { mcx, b, .. } = fx;
+    let result = fx.lower_body();
+    let FunctionCx {
+        mcx,
+        b,
+        blocks,
+        locals,
+        pads,
+        mono_tys,
+        call_args,
+        call_values,
+        switch_cases,
+        ..
+    } = fx;
+    mcx.lower_scratch = crate::module::LowerScratch {
+        blocks: blocks.raw,
+        locals: locals.raw,
+        pads,
+        mono_tys,
+        call_args,
+        call_values,
+        switch_cases,
+    };
+    result?;
     let body = b.finish();
     mcx_define(mcx, func, body)
 }
@@ -211,21 +278,46 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     where
         T: Copy + TypeFoldable<TyCtxt<'tcx>>,
     {
+        if !value.has_type_flags(MONO_FLAGS) {
+            return value;
+        }
         crate::module::query(|| {
-            self.instance.instantiate_mir_and_normalize_erasing_regions(
-                self.tcx,
-                ty::TypingEnv::fully_monomorphized(),
-                ty::EarlyBinder::bind(self.tcx, value),
-            )
+            if self.instance.args.is_empty() && !value.has_type_flags(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+                self.tcx.erase_and_anonymize_regions(value)
+            } else {
+                self.instance.instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(self.tcx, value),
+                )
+            }
         })
     }
 
-    pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
-        if ty.is_sized(self.tcx, ty::TypingEnv::fully_monomorphized()) {
-            return false;
+    pub fn monomorphize_ty(&mut self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if !ty.flags().intersects(MONO_FLAGS) {
+            return ty;
         }
-        let tail = self.tcx.struct_tail_for_codegen(ty, ty::TypingEnv::fully_monomorphized());
-        matches!(tail.kind(), ty::Slice(..) | ty::Str | ty::Dynamic(..))
+        if let Some(&cached) = self.mono_tys.get(&ty) {
+            return cached;
+        }
+        let mono = crate::module::query(|| {
+            if self.instance.args.is_empty() && !ty.flags().intersects(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+                self.tcx.erase_and_anonymize_regions(ty)
+            } else {
+                self.instance.instantiate_mir_and_normalize_erasing_regions(
+                    self.tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::EarlyBinder::bind(self.tcx, ty),
+                )
+            }
+        });
+        self.mono_tys.insert(ty, mono);
+        mono
+    }
+
+    pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
+        self.mcx.has_metadata(ty)
     }
 
     pub fn dangling(&mut self, align: u64) -> Value {
@@ -263,36 +355,43 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
 
     fn lower_body(&mut self) -> R<()> {
         let mir = self.mir;
+        let mut has_const_candidate = false;
         let mut layouts: IndexVec<Local, TyAndLayout<'tcx>> = IndexVec::with_capacity(mir.local_decls.len());
         for (local, decl) in mir.local_decls.iter_enumerated() {
             let layout = if local == RETURN_PLACE {
                 self.fn_abi.ret.layout
             } else {
-                self.layout_of(self.monomorphize(decl.ty))
+                let ty = self.monomorphize_ty(decl.ty);
+                self.layout_of(ty)
             };
+            if matches!(layout.backend_repr, BackendRepr::Memory { .. }) && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN {
+                has_const_candidate = true;
+            }
             layouts.push(layout);
         }
         let mut uses = LocalUses {
-            tcx: self.tcx,
+            mcx: self.mcx,
             lcx: self.lcx,
             layouts: &layouts,
             needs_addr: IndexVec::from_elem(false, &mir.local_decls),
         };
         uses.visit_body(mir);
         let needs_addr = uses.needs_addr;
-        let scan = ConstLocals::scan(mir);
-        for local in mir.vars_and_temps_iter() {
-            let layout = layouts[local];
-            let ty = layout.ty;
-            if scan.stores[local] == 1
-                && !scan.disqualified[local]
-                && matches!(layout.backend_repr, BackendRepr::Memory { .. })
-                && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
-                && ty.is_freeze(self.tcx, ty::TypingEnv::fully_monomorphized())
-                && !ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized())
-                && let Some(constant) = scan.constants[local]
-            {
-                self.const_locals.insert(local, constant);
+        if has_const_candidate {
+            let scan = ConstLocals::scan(mir);
+            for local in mir.vars_and_temps_iter() {
+                let layout = layouts[local];
+                let ty = layout.ty;
+                if scan.stores[local] == 1
+                    && !scan.disqualified[local]
+                    && matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                    && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
+                    && ty.is_freeze(self.tcx, ty::TypingEnv::fully_monomorphized())
+                    && !ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized())
+                    && let Some(constant) = scan.constants[local]
+                {
+                    self.const_locals.insert(local, constant);
+                }
             }
         }
         for local in mir.args_iter() {
@@ -713,7 +812,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
 
     pub fn set_discriminant(&mut self, place: CPlace<'tcx>, variant: VariantIdx) -> R<()> {
         let layout = place.layout;
-        if layout.for_variant(&self.lcx, variant).is_uninhabited() {
+        if self.mcx.variant_layout(layout, variant).is_uninhabited() {
             return Ok(());
         }
         match layout.variants {
@@ -1010,29 +1109,66 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let def_id = self.tcx.require_lang_item(item, span);
         let instance = Instance::mono(self.tcx, def_id);
         let func = self.mcx.get_func(instance)?;
-        let sig = self.mcx.module.func(func).sig.clone();
-        if sig.params.len() != args.len() {
-            return unsupported(format!("panic lang item {item:?} with {} parameters", sig.params.len()));
+        let param_len = self.mcx.module.func(func).sig.params.len();
+        if param_len != args.len() {
+            return unsupported(format!("panic lang item {item:?} with {param_len} parameters"));
         }
-        let mut converted = Vec::with_capacity(args.len());
-        for (arg, param) in args.iter().zip(&sig.params) {
-            converted.push(self.convert_int_or_bits(*arg, param.ty)?);
-        }
-        match pad {
-            Some(pad) => {
-                let after = self.b.create_block();
-                self.b.set_cold(after);
-                self.b.invoke(
-                    nanorust_ir::Callee::Direct(func),
-                    &converted,
-                    &sig.return_types(),
-                    (after, &[]),
-                    (pad, &[]),
-                );
-                self.b.switch_to_block(after);
+        if param_len <= 4 {
+            let mut param_tys = [Type::I64; 4];
+            for (index, param) in self.mcx.module.func(func).sig.params.iter().enumerate() {
+                param_tys[index] = param.ty;
             }
-            None => {
-                self.b.call(func, &converted, &sig.return_types());
+            let mut converted = [Value::new(0); 4];
+            for (index, &arg) in args.iter().enumerate() {
+                converted[index] = self.convert_int_or_bits(arg, param_tys[index])?;
+            }
+            let ret_empty = self.mcx.module.func(func).sig.returns.is_empty();
+            let returns_heap = if ret_empty {
+                None
+            } else {
+                Some(self.mcx.module.func(func).sig.return_types())
+            };
+            let returns: &[Type] = returns_heap.as_deref().unwrap_or(&[]);
+            match pad {
+                Some(pad) => {
+                    let after = self.b.create_block();
+                    self.b.set_cold(after);
+                    self.b.invoke(
+                        nanorust_ir::Callee::Direct(func),
+                        &converted[..param_len],
+                        returns,
+                        (after, &[]),
+                        (pad, &[]),
+                    );
+                    self.b.switch_to_block(after);
+                }
+                None => {
+                    self.b.call(func, &converted[..param_len], returns);
+                }
+            }
+        } else {
+            let sig = self.mcx.module.func(func).sig.clone();
+            let mut heap_converted = Vec::with_capacity(args.len());
+            for (arg, param) in args.iter().zip(&sig.params) {
+                heap_converted.push(self.convert_int_or_bits(*arg, param.ty)?);
+            }
+            let returns = sig.return_types();
+            match pad {
+                Some(pad) => {
+                    let after = self.b.create_block();
+                    self.b.set_cold(after);
+                    self.b.invoke(
+                        nanorust_ir::Callee::Direct(func),
+                        &heap_converted,
+                        &returns,
+                        (after, &[]),
+                        (pad, &[]),
+                    );
+                    self.b.switch_to_block(after);
+                }
+                None => {
+                    self.b.call(func, &heap_converted, &returns);
+                }
             }
         }
         self.b.trap();
@@ -1148,7 +1284,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     self.b.brif(cond, failure, &[], target, &[]);
                 }
                 let span = source_info.span;
-                let ignores_unwind = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_ASSERT_IGNORES_UNWIND);
+                let ignores_unwind = assert_ignores_unwind();
                 let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
                 self.b.switch_to_block(failure);
                 match &**msg {
@@ -1190,9 +1326,32 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 };
                 let ty = self.b.body.value_type(discr);
                 let otherwise = self.block(targets.otherwise());
-                let cases: Vec<(u128, BasicBlock)> = targets.iter().collect();
-                if cases.len() == 1 {
-                    let (value, bb) = cases[0];
+                let mut iter = targets.iter();
+                if let Some((value, bb)) = iter.next() {
+                    if let Some((second_value, second_bb)) = iter.next() {
+                        let mut cases = std::mem::take(&mut self.switch_cases);
+                        cases.clear();
+                        let mask = ty.mask();
+                        cases.push((value & mask, self.block(bb)));
+                        cases.push((second_value & mask, self.block(second_bb)));
+                        for (val, target_bb) in iter {
+                            cases.push((val & mask, self.block(target_bb)));
+                        }
+                        if ty == Type::I128 {
+                            for &(val, block) in &cases {
+                                let constant = self.b.iconst(ty, val);
+                                let equal = self.b.icmp(IntCC::Eq, discr, constant);
+                                let next = self.b.create_block();
+                                self.b.brif(equal, block, &[], next, &[]);
+                                self.b.switch_to_block(next);
+                            }
+                            self.b.jump(otherwise, &[]);
+                        } else {
+                            self.b.switch(discr, &cases, otherwise);
+                        }
+                        self.switch_cases = cases;
+                        return Ok(());
+                    }
                     let block = self.block(bb);
                     if value == 0 {
                         self.b.brif(discr, otherwise, &[], block, &[]);
@@ -1205,19 +1364,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     }
                     return Ok(());
                 }
-                let cases: Vec<(u128, Block)> = cases.iter().map(|(value, bb)| (value & ty.mask(), self.block(*bb))).collect();
-                if ty == Type::I128 {
-                    for (value, block) in cases {
-                        let constant = self.b.iconst(ty, value);
-                        let equal = self.b.icmp(IntCC::Eq, discr, constant);
-                        let next = self.b.create_block();
-                        self.b.brif(equal, block, &[], next, &[]);
-                        self.b.switch_to_block(next);
-                    }
-                    self.b.jump(otherwise, &[]);
-                    return Ok(());
-                }
-                self.b.switch(discr, &cases, otherwise);
+                self.b.jump(otherwise, &[]);
                 Ok(())
             }
             TerminatorKind::Call {
@@ -1283,10 +1430,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     }
 
     pub fn fn_abi_of_instance(&self, instance: Instance<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        self.lcx.fn_abi_of_instance(instance, extra)
+        self.mcx.fn_abi_extra(instance, extra)
     }
 
     pub fn fn_abi_of_fn_ptr(&self, sig: ty::PolyFnSig<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        crate::module::query(|| self.lcx.fn_abi_of_fn_ptr(sig, extra))
+        self.mcx.fn_abi_of_fn_ptr(sig, extra)
     }
 }

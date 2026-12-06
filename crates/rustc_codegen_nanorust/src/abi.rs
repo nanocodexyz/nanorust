@@ -80,44 +80,57 @@ pub fn cast_parts(cast: &CastTarget) -> R<Vec<(u64, Type)>> {
     Ok(parts)
 }
 
-fn arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> R<Vec<AbiParam>> {
+fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &mut Vec<AbiParam>) -> R<()> {
     match &arg.mode {
-        PassMode::Ignore => Ok(vec![]),
+        PassMode::Ignore => Ok(()),
         PassMode::Direct(attrs) => match arg.layout.backend_repr {
-            BackendRepr::Scalar(scalar) => Ok(vec![param(crate::module::scalar_type(tcx, scalar)?, attrs)]),
+            BackendRepr::Scalar(scalar) => {
+                out.push(param(crate::module::scalar_type(tcx, scalar)?, attrs));
+                Ok(())
+            }
             BackendRepr::SimdVector { .. } => {
                 let ty = crate::simd::vector_abi_type(tcx, arg.layout)?;
                 let kind = if ty == Type::V128 { ParamKind::Plain } else { ParamKind::Vector };
-                Ok(vec![AbiParam { ty, kind }])
+                out.push(AbiParam { ty, kind });
+                Ok(())
             }
             _ => unsupported(format!("direct argument of {}", arg.layout.ty)),
         },
         PassMode::Pair(a_attrs, b_attrs) => match arg.layout.backend_repr {
-            BackendRepr::ScalarPair { a, b, .. } => Ok(vec![
-                param(crate::module::scalar_type(tcx, a)?, a_attrs),
-                param(crate::module::scalar_type(tcx, b)?, b_attrs),
-            ]),
+            BackendRepr::ScalarPair { a, b, .. } => {
+                out.push(param(crate::module::scalar_type(tcx, a)?, a_attrs));
+                out.push(param(crate::module::scalar_type(tcx, b)?, b_attrs));
+                Ok(())
+            }
             _ => unsupported(format!("pair argument of {}", arg.layout.ty)),
         },
         PassMode::Cast { cast, pad_i32_count } => {
-            let mut params: Vec<AbiParam> = (0..*pad_i32_count).map(|_| AbiParam::new(Type::I32)).collect();
-            for (_, ty) in cast_parts(cast)? {
-                params.push(AbiParam::new(ty));
+            for _ in 0..*pad_i32_count {
+                out.push(AbiParam::new(Type::I32));
             }
-            Ok(params)
+            for (_, ty) in cast_parts(cast)? {
+                out.push(AbiParam::new(ty));
+            }
+            Ok(())
         }
         PassMode::Indirect { attrs, mode, .. } => {
             if *mode == IndirectMode::OnStack {
                 let size = u32::try_from(arg.layout.size.bytes()).or_else(|_| unsupported("byval argument over 4 GiB"))?;
                 let align = attrs.pointee_align.unwrap_or(arg.layout.align).bytes() as u32;
-                return Ok(vec![AbiParam {
+                out.push(AbiParam {
                     ty: Type::Ptr,
                     kind: ParamKind::ByVal { size, align },
-                }]);
+                });
+                return Ok(());
             }
-            Ok(vec![param(Type::Ptr, attrs)])
+            out.push(param(Type::Ptr, attrs));
+            Ok(())
         }
-        PassMode::IndirectUnsized { .. } => Ok(vec![AbiParam::new(Type::Ptr), AbiParam::new(Type::Ptr)]),
+        PassMode::IndirectUnsized { .. } => {
+            out.push(AbiParam::new(Type::Ptr));
+            out.push(AbiParam::new(Type::Ptr));
+            Ok(())
+        }
     }
 }
 
@@ -131,8 +144,8 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
         }
         other => return unsupported(format!("calling convention {other:?}")),
     };
-    let mut params = Vec::new();
-    let mut returns = Vec::new();
+    let mut params = Vec::with_capacity(fn_abi.args.len() + 1);
+    let mut returns = Vec::with_capacity(2);
     match &fn_abi.ret.mode {
         PassMode::Indirect { .. } => params.push(AbiParam {
             ty: Type::Ptr,
@@ -140,11 +153,11 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
         }),
         PassMode::IndirectUnsized { .. } => return unsupported("unsized return value"),
         _ => {
-            for mut ret in arg_params(tcx, &fn_abi.ret)? {
+            push_arg_params(tcx, &fn_abi.ret, &mut returns)?;
+            for ret in &mut returns {
                 if matches!(ret.kind, ParamKind::Sret | ParamKind::ByVal { .. }) {
                     ret.kind = ParamKind::Plain;
                 }
-                returns.push(ret);
             }
         }
     }
@@ -153,7 +166,7 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
         if fn_abi.c_variadic && index == fn_abi.fixed_count as usize {
             variadic = Some(params.len() as u32);
         }
-        params.extend(arg_params(tcx, arg)?);
+        push_arg_params(tcx, arg, &mut params)?;
     }
     if fn_abi.c_variadic && variadic.is_none() {
         variadic = Some(params.len() as u32);
@@ -300,7 +313,7 @@ pub fn prelude<'tcx>(
         };
         fx.locals.push(place);
     }
-    if fx.instance.def.requires_caller_location(fx.tcx) {
+    if fx.mcx.requires_caller_location(fx.instance.def) {
         let Some(arg) = args.next() else {
             return unsupported("missing caller location argument");
         };
@@ -330,7 +343,6 @@ pub fn prelude<'tcx>(
 pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
     let fn_abi = fx.fn_abi;
     let place = fx.local_place(RETURN_PLACE);
-    let returns = fx.mcx.module.func(fx.mcx.instances[&fx.instance]).sig.return_types();
     match &fn_abi.ret.mode {
         PassMode::Ignore | PassMode::Indirect { .. } => fx.b.ret(&[]),
         PassMode::IndirectUnsized { .. } => return unsupported("unsized return"),
@@ -340,8 +352,9 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
             fx.b.ret(&[value]);
         }
         PassMode::Direct(_) => {
+            let ret_ty = fx.mcx.module.func(fx.func_id).sig.returns[0].ty;
             let value = place.to_cvalue(fx)?.load_scalar(fx)?;
-            let value = fx.convert(value, returns[0])?;
+            let value = fx.convert(value, ret_ty)?;
             fx.b.ret(&[value]);
         }
         PassMode::Pair(..) => {
@@ -357,11 +370,18 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
     Ok(())
 }
 
-fn arg_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, owned: bool) -> R<Vec<Value>> {
+fn push_arg_values<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    value: CValue<'tcx>,
+    arg: &ArgAbi<'tcx, Ty<'tcx>>,
+    owned: bool,
+    out: &mut Vec<Value>,
+) -> R<()> {
     match &arg.mode {
-        PassMode::Ignore => Ok(vec![]),
+        PassMode::Ignore => Ok(()),
         PassMode::Direct(_) if matches!(arg.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
-            Ok(vec![crate::simd::vector_to_abi(fx, value)?])
+            out.push(crate::simd::vector_to_abi(fx, value)?);
+            Ok(())
         }
         PassMode::Direct(attrs) => {
             let scalar = value.load_scalar(fx)?;
@@ -369,49 +389,78 @@ fn arg_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, arg: &Ar
                 return unsupported("direct argument without a scalar layout");
             };
             let ty = param(crate::module::scalar_type(fx.tcx, abi_scalar)?, attrs).ty;
-            Ok(vec![fx.convert(scalar, ty)?])
+            out.push(fx.convert(scalar, ty)?);
+            Ok(())
         }
         PassMode::Pair(..) => {
             let (a, b) = value.load_scalar_pair(fx)?;
-            Ok(vec![a, b])
+            out.push(a);
+            out.push(b);
+            Ok(())
         }
         PassMode::Cast { cast, pad_i32_count } => {
-            let mut values: Vec<Value> = (0..*pad_i32_count).map(|_| fx.b.iconst(Type::I32, 0)).collect();
-            values.extend(to_cast_parts(fx, value, cast)?);
-            Ok(values)
+            for _ in 0..*pad_i32_count {
+                out.push(fx.b.iconst(Type::I32, 0));
+            }
+            out.extend(to_cast_parts(fx, value, cast)?);
+            Ok(())
         }
         PassMode::Indirect {
             mode: IndirectMode::OnStack,
             ..
         } => {
             let (ptr, _) = value.force_stack(fx)?;
-            Ok(vec![ptr])
+            out.push(ptr);
+            Ok(())
         }
         PassMode::Indirect { .. } => {
             if owned && let CValueInner::Ref(ptr, None) = value.inner {
-                return Ok(vec![ptr]);
+                out.push(ptr);
+                return Ok(());
             }
             let place = CPlace::new_stack_slot(fx, value.layout)?;
             place.write_cvalue(fx, value)?;
             let (ptr, _) = place.addr()?;
-            Ok(vec![ptr])
+            out.push(ptr);
+            Ok(())
         }
         PassMode::IndirectUnsized { .. } => match value.inner {
-            CValueInner::Ref(ptr, Some(meta)) => Ok(vec![ptr, meta]),
+            CValueInner::Ref(ptr, Some(meta)) => {
+                out.push(ptr);
+                out.push(meta);
+                Ok(())
+            }
             _ => unsupported("unsized argument"),
         },
     }
 }
 
-fn emit_call<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, callee: Callee, sig: &Signature, args: &[Value], can_unwind: bool) -> R<Vec<Value>> {
-    let returns = sig.return_types();
+fn emit_call_returns<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    callee: Callee,
+    returns: &[Type],
+    args: &[Value],
+    can_unwind: bool,
+) -> R<Vec<Value>> {
     if let (Some(pad), true) = (fx.unwind_to, can_unwind) {
         let next = fx.b.create_block();
-        let results = fx.b.invoke(callee, args, &returns, (next, &[]), (pad, &[]));
+        let results = fx.b.invoke(callee, args, returns, (next, &[]), (pad, &[]));
         fx.b.switch_to_block(next);
         return Ok(results);
     }
-    Ok(fx.b.call_with(callee, args, &returns))
+    Ok(fx.b.call_with(callee, args, returns))
+}
+
+fn return_types_inline(params: &[AbiParam]) -> ([Type; 4], usize, Option<Vec<Type>>) {
+    if params.len() <= 4 {
+        let mut buf = [Type::I64; 4];
+        for (index, param) in params.iter().enumerate() {
+            buf[index] = param.ty;
+        }
+        (buf, params.len(), None)
+    } else {
+        ([Type::I64; 4], 0, Some(params.iter().map(|param| param.ty).collect()))
+    }
 }
 
 pub fn lower_call<'tcx>(
@@ -424,22 +473,31 @@ pub fn lower_call<'tcx>(
 ) -> R<()> {
     let callee_value = fx.lower_operand(func)?;
     let fn_ty = callee_value.layout.ty;
-    let fn_sig = fn_ty.fn_sig(fx.tcx);
     let dest = fx.lower_place(destination)?;
-    let instance = if let ty::FnDef(def_id, fn_args) = *fn_ty.kind() {
+    let (instance, is_rust_call, extra, fn_ptr_sig) = if let ty::FnDef(def_id, fn_args) = *fn_ty.kind() {
         let Some(fn_args) = fn_args.no_bound_vars() else {
             return unsupported("call with bound variables");
         };
-        let instance = crate::module::query(|| {
-            Instance::expect_resolve(fx.tcx, ty::TypingEnv::fully_monomorphized(), def_id, fn_args, source_info.span)
-        });
+        let instance = fx.mcx.expect_resolve(def_id, fn_args, source_info.span);
         match instance.def {
             InstanceKind::Intrinsic(_) => match crate::intrinsics::lower_intrinsic(fx, instance, args, dest, target, source_info)? {
                 None => return Ok(()),
-                Some(fallback) => Some(fallback),
+                Some(fallback) => {
+                    let raw_sig = fx.tcx.fn_sig(def_id).skip_binder().skip_binder();
+                    let extra = if raw_sig.c_variadic() && args.len() > raw_sig.inputs().len() {
+                        let extra: Vec<Ty<'tcx>> = args[raw_sig.inputs().len()..]
+                            .iter()
+                            .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                            .collect();
+                        fx.tcx.mk_type_list(&extra)
+                    } else {
+                        ty::List::empty()
+                    };
+                    (Some(fallback), raw_sig.abi() == ExternAbi::RustCall, extra, None)
+                }
             },
             InstanceKind::LlvmIntrinsic(_) => {
-                let name = fx.tcx.symbol_name(instance).name;
+                let name = fx.mcx.symbol_name_str(instance);
                 if crate::simd::lower_llvm_intrinsic(fx, name, args, dest)? {
                     finish_call(fx, target);
                     return Ok(());
@@ -450,82 +508,184 @@ pub fn lower_call<'tcx>(
                 finish_call(fx, target);
                 return Ok(());
             }
-            _ => Some(instance),
+            _ => {
+                let raw_sig = fx.tcx.fn_sig(def_id).skip_binder().skip_binder();
+                let extra = if raw_sig.c_variadic() && args.len() > raw_sig.inputs().len() {
+                    let extra: Vec<Ty<'tcx>> = args[raw_sig.inputs().len()..]
+                        .iter()
+                        .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                        .collect();
+                    fx.tcx.mk_type_list(&extra)
+                } else {
+                    ty::List::empty()
+                };
+                (Some(instance), raw_sig.abi() == ExternAbi::RustCall, extra, None)
+            }
         }
     } else {
-        None
+        let fn_sig = fn_ty.fn_sig(fx.tcx);
+        let fixed = fn_sig.inputs().skip_binder().len();
+        let extra = if args.len() > fixed {
+            let extra: Vec<Ty<'tcx>> = args[fixed..]
+                .iter()
+                .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                .collect();
+            fx.tcx.mk_type_list(&extra)
+        } else {
+            ty::List::empty()
+        };
+        (None, fn_sig.abi() == ExternAbi::RustCall, extra, Some(fn_sig))
     };
-    let fixed = fn_sig.inputs().skip_binder().len();
-    let extra: Vec<Ty<'tcx>> = args[fixed.min(args.len())..]
-        .iter()
-        .map(|arg| fx.monomorphize(arg.node.ty(fx.mir, fx.tcx)))
-        .collect();
-    let extra = fx.tcx.mk_type_list(&extra);
     let fn_abi = match instance {
         Some(instance) => fx.fn_abi_of_instance(instance, extra),
-        None => fx.fn_abi_of_fn_ptr(fn_sig, extra),
+        None => fx.fn_abi_of_fn_ptr(fn_ptr_sig.expect("fn ptr sig"), extra),
     };
-    let mut values: Vec<(CValue<'tcx>, bool)> = Vec::new();
-    if fn_sig.abi() == ExternAbi::RustCall {
+    let mut values = std::mem::take(&mut fx.call_values);
+    values.clear();
+    if is_rust_call {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
             [self_arg, pack] => (Some(self_arg), pack),
-            _ => return unsupported("rust-call with more than two arguments"),
+            _ => {
+                fx.call_values = values;
+                return unsupported("rust-call with more than two arguments");
+            }
         };
         if let Some(self_arg) = self_arg {
-            values.push((fx.lower_operand(&self_arg.node)?, matches!(self_arg.node, Operand::Move(_))));
+            let v = match fx.lower_operand(&self_arg.node) {
+                Ok(v) => v,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            values.push((v, matches!(self_arg.node, Operand::Move(_))));
         }
-        let pack_value = fx.lower_operand(&pack.node)?;
+        let pack_value = match fx.lower_operand(&pack.node) {
+            Ok(v) => v,
+            Err(e) => {
+                fx.call_values = values;
+                return Err(e);
+            }
+        };
         let ty::Tuple(fields) = pack_value.layout.ty.kind() else {
+            fx.call_values = values;
             return unsupported("rust-call argument pack is not a tuple");
         };
         for index in 0..fields.len() {
-            values.push((
-                pack_value.value_field(fx, FieldIdx::new(index))?,
-                matches!(pack.node, Operand::Move(_)),
-            ));
+            let f = match pack_value.value_field(fx, FieldIdx::new(index)) {
+                Ok(f) => f,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            values.push((f, matches!(pack.node, Operand::Move(_))));
         }
     } else {
         for arg in args {
-            values.push((fx.lower_operand(&arg.node)?, matches!(arg.node, Operand::Move(_))));
+            let v = match fx.lower_operand(&arg.node) {
+                Ok(v) => v,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            values.push((v, matches!(arg.node, Operand::Move(_))));
         }
     }
-    if instance.is_some_and(|instance| instance.def.requires_caller_location(fx.tcx)) {
-        let location = fx.caller_location(source_info)?;
+    if instance.is_some_and(|instance| fx.mcx.requires_caller_location(instance.def)) {
+        let location = match fx.caller_location(source_info) {
+            Ok(l) => l,
+            Err(e) => {
+                fx.call_values = values;
+                return Err(e);
+            }
+        };
         values.push((location, false));
     }
     if values.len() != fn_abi.args.len() {
-        return unsupported(format!(
-            "call with {} arguments for {} ABI arguments",
-            values.len(),
-            fn_abi.args.len()
-        ));
+        let len = values.len();
+        fx.call_values = values;
+        return unsupported(format!("call with {} arguments for {} ABI arguments", len, fn_abi.args.len()));
     }
-    let sig = signature(fx.tcx, fn_abi)?;
-    let (callee, pointer, receiver) = match instance {
+    let (callee, pointer, receiver, ret_inline, ret_len, ret_heap) = match instance {
         Some(Instance {
             def: InstanceKind::Virtual(_, index),
             ..
         }) => {
-            let (data, method) = method_of_dyn(fx, values[0].0, index)?;
-            let sig_id = fx.mcx.module.add_sig(sig.clone());
-            (Callee::Indirect(sig_id), Some(method), Some(data))
+            let (data, method) = match method_of_dyn(fx, values[0].0, index) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let sig = match fx.mcx.signature_of(fn_abi) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let (buf, len, heap) = return_types_inline(&sig.returns);
+            let sig_id = fx.mcx.module.add_sig(sig);
+            (Callee::Indirect(sig_id), Some(method), Some(data), buf, len, heap)
         }
         Some(instance) if fn_abi.c_variadic => {
-            let func = fx.mcx.get_func(instance)?;
+            let func = match fx.mcx.get_func(instance) {
+                Ok(f) => f,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
             let pointer = fx.b.func_addr(func);
-            let sig_id = fx.mcx.module.add_sig(sig.clone());
-            (Callee::Indirect(sig_id), Some(pointer), None)
+            let sig = match fx.mcx.signature_of(fn_abi) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let (buf, len, heap) = return_types_inline(&sig.returns);
+            let sig_id = fx.mcx.module.add_sig(sig);
+            (Callee::Indirect(sig_id), Some(pointer), None, buf, len, heap)
         }
-        Some(instance) => (Callee::Direct(fx.mcx.get_func(instance)?), None, None),
+        Some(instance) => {
+            let func = match fx.mcx.get_func(instance) {
+                Ok(f) => f,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let (buf, len, heap) = return_types_inline(&fx.mcx.module.func(func).sig.returns);
+            (Callee::Direct(func), None, None, buf, len, heap)
+        }
         None => {
-            let pointer = callee_value.load_scalar(fx)?;
-            let sig_id = fx.mcx.module.add_sig(sig.clone());
-            (Callee::Indirect(sig_id), Some(pointer), None)
+            let pointer = match callee_value.load_scalar(fx) {
+                Ok(p) => p,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let sig = match fx.mcx.signature_of(fn_abi) {
+                Ok(sig) => sig,
+                Err(e) => {
+                    fx.call_values = values;
+                    return Err(e);
+                }
+            };
+            let (buf, len, heap) = return_types_inline(&sig.returns);
+            let sig_id = fx.mcx.module.add_sig(sig);
+            (Callee::Indirect(sig_id), Some(pointer), None, buf, len, heap)
         }
     };
     let ret_abi = &fn_abi.ret;
-    let mut call_args: Vec<Value> = Vec::new();
+    let mut call_args = std::mem::take(&mut fx.call_args);
+    call_args.clear();
     if let Some(pointer) = pointer {
         call_args.push(pointer);
     }
@@ -538,23 +698,48 @@ pub fn lower_call<'tcx>(
         let ptr = match dest.inner {
             CPlaceInner::Addr(ptr, None) if !dest_in_args => ptr,
             _ => {
-                let temp = CPlace::new_stack_slot(fx, ret_abi.layout)?;
+                let temp = match CPlace::new_stack_slot(fx, ret_abi.layout) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        fx.call_values = values;
+                        fx.call_args = call_args;
+                        return Err(e);
+                    }
+                };
                 ret_temp = Some(temp);
-                temp.addr()?.0
+                match temp.addr() {
+                    Ok((p, _)) => p,
+                    Err(e) => {
+                        fx.call_values = values;
+                        fx.call_args = call_args;
+                        return Err(e);
+                    }
+                }
             }
         };
         call_args.push(ptr);
     }
-    for (index, (value, owned)) in values.into_iter().enumerate() {
+    for (index, &(value, owned)) in values.iter().enumerate() {
         if index == 0
             && let Some(data) = receiver
         {
             call_args.push(data);
             continue;
         }
-        call_args.extend(arg_values(fx, value, &fn_abi.args[index], owned)?);
+        if let Err(e) = push_arg_values(fx, value, &fn_abi.args[index], owned, &mut call_args) {
+            fx.call_values = values;
+            fx.call_args = call_args;
+            return Err(e);
+        }
     }
-    let results = emit_call(fx, callee, &sig, &call_args, fn_abi.can_unwind)?;
+    fx.call_values = values;
+    let ret_slice: &[Type] = match &ret_heap {
+        Some(v) => v.as_slice(),
+        None => &ret_inline[..ret_len],
+    };
+    let results = emit_call_returns(fx, callee, ret_slice, &call_args, fn_abi.can_unwind);
+    fx.call_args = call_args;
+    let results = results?;
     match &ret_abi.mode {
         PassMode::Ignore => {}
         PassMode::Direct(_) if matches!(ret_abi.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
@@ -629,7 +814,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
     } else {
         place
     };
-    let drop_instance = crate::module::query(|| Instance::resolve_drop_glue(fx.tcx, ty));
+    let drop_instance = fx.mcx.resolve_drop_glue(ty);
     if let InstanceKind::Shim(ShimKind::DropGlue(_, None)) = drop_instance.def {
         fx.b.jump(target, &[]);
         return Ok(());
@@ -650,9 +835,9 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                 args: drop_instance.args,
             };
             let fn_abi = fx.fn_abi_of_instance(virtual_drop, ty::List::empty());
-            let sig = signature(fx.tcx, fn_abi)?;
-            let sig_id = fx.mcx.module.add_sig(sig.clone());
-            emit_call(fx, Callee::Indirect(sig_id), &sig, &[drop_fn, ptr], fn_abi.can_unwind)?;
+            let sig = fx.mcx.signature_of(fn_abi)?;
+            let sig_id = fx.mcx.module.add_sig(sig);
+            emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind)?;
             fx.b.jump(target, &[]);
             Ok(())
         }
@@ -660,14 +845,35 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
             let fn_abi = fx.fn_abi_of_instance(drop_instance, ty::List::empty());
             let ref_layout = fx.layout_of(Ty::new_mut_ptr(fx.tcx, ty));
             let reference = place.place_ref(fx, ref_layout)?;
-            let mut args = arg_values(fx, reference, &fn_abi.args[0], true)?;
-            if drop_instance.def.requires_caller_location(fx.tcx) {
-                let location = fx.caller_location(source_info)?;
-                args.extend(arg_values(fx, location, &fn_abi.args[1], false)?);
+            let mut call_args = std::mem::take(&mut fx.call_args);
+            call_args.clear();
+            if let Err(e) = push_arg_values(fx, reference, &fn_abi.args[0], true, &mut call_args) {
+                fx.call_args = call_args;
+                return Err(e);
             }
-            let func = fx.mcx.get_func(drop_instance)?;
-            let sig = fx.mcx.module.func(func).sig.clone();
-            emit_call(fx, Callee::Direct(func), &sig, &args, fn_abi.can_unwind)?;
+            if fx.mcx.requires_caller_location(drop_instance.def) {
+                let location = match fx.caller_location(source_info) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        fx.call_args = call_args;
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = push_arg_values(fx, location, &fn_abi.args[1], false, &mut call_args) {
+                    fx.call_args = call_args;
+                    return Err(e);
+                }
+            }
+            let func = match fx.mcx.get_func(drop_instance) {
+                Ok(f) => f,
+                Err(e) => {
+                    fx.call_args = call_args;
+                    return Err(e);
+                }
+            };
+            let res = emit_call_returns(fx, Callee::Direct(func), &[], &call_args, fn_abi.can_unwind);
+            fx.call_args = call_args;
+            res?;
             fx.b.jump(target, &[]);
             Ok(())
         }

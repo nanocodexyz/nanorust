@@ -1,14 +1,17 @@
 use crate::lower::{R, Unsupported, unsupported};
-use nanorust_ir::{AbiParam, CallConv, Data, DataId, FuncId, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Visibility};
-use rustc_abi::{HasDataLayout, TargetDataLayout};
+use nanorust_ir::{
+    AbiParam, Block, CallConv, Data, DataId, FuncId, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, Visibility,
+};
+use rustc_abi::{HasDataLayout, TargetDataLayout, VariantIdx};
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
-use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
+use rustc_middle::mir::BasicBlock;
 use rustc_middle::mir::interpret::AllocId;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RVisibility};
 use rustc_middle::ty::layout::{FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTyCtxt, HasTypingEnv, LayoutError, LayoutOfHelpers};
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
+use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
@@ -77,6 +80,61 @@ pub enum TodoItem {
     Static(DefId),
 }
 
+pub type FieldLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
+pub type VariantLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, VariantIdx), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
+
+#[derive(Default)]
+pub struct QueryCache<'tcx> {
+    pub layouts: FxHashMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub fn_abis: FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fn_abi_extra: FxHashMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fn_ptr_abis: FxHashMap<(ty::PolyFnSig<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub fields: FieldLayouts<'tcx>,
+    pub variants: VariantLayouts<'tcx>,
+    pub symbols: FxHashMap<Instance<'tcx>, &'tcx str>,
+    pub resolved: FxHashMap<(DefId, ty::GenericArgs<'tcx>), Instance<'tcx>>,
+    pub drop_glues: FxHashMap<Ty<'tcx>, Instance<'tcx>>,
+    pub has_meta: FxHashMap<Ty<'tcx>, bool>,
+    pub vtables: FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
+    pub signatures: FxHashMap<usize, Signature>,
+    pub attrs: FxHashMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
+}
+
+pub struct CachePool<'tcx> {
+    caches: std::sync::Mutex<Vec<QueryCache<'tcx>>>,
+}
+
+impl<'tcx> CachePool<'tcx> {
+    pub fn new() -> Self {
+        Self {
+            caches: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn take(&self) -> QueryCache<'tcx> {
+        self.caches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default()
+    }
+
+    pub fn put(&self, cache: QueryCache<'tcx>) {
+        self.caches.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(cache);
+    }
+}
+
+#[derive(Default)]
+pub struct LowerScratch<'tcx> {
+    pub blocks: Vec<Block>,
+    pub locals: Vec<crate::place::CPlace<'tcx>>,
+    pub pads: FxHashMap<BasicBlock, Block>,
+    pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
+    pub call_args: Vec<Value>,
+    pub call_values: Vec<(crate::place::CValue<'tcx>, bool)>,
+    pub switch_cases: Vec<(u128, Block)>,
+}
+
 pub struct ModuleCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub lcx: LayoutCx<'tcx>,
@@ -88,15 +146,13 @@ pub struct ModuleCx<'tcx> {
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub unwind: bool,
+    pub base_features: u64,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub local_prefix: String,
     pub verify: nanorust_ir::VerifyScratch,
-    pub layouts: std::cell::RefCell<FxHashMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>>,
-    pub fn_abis: std::cell::RefCell<FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>>,
-    pub fields: std::cell::RefCell<FieldLayouts<'tcx>>,
+    pub lower_scratch: LowerScratch<'tcx>,
+    pub cache: std::cell::RefCell<QueryCache<'tcx>>,
 }
-
-pub type FieldLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
     let visibility = match visibility {
@@ -136,6 +192,14 @@ pub fn scalar_type(tcx: TyCtxt<'_>, scalar: rustc_abi::Scalar) -> R<Type> {
 
 impl<'tcx> ModuleCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> ModuleCx<'tcx> {
+        Self::new_with_cache(tcx, QueryCache::default())
+    }
+
+    pub fn new_with_cache(tcx: TyCtxt<'tcx>, cache: QueryCache<'tcx>) -> ModuleCx<'tcx> {
+        let mut base_features = 0u64;
+        for feature in tcx.sess.internal_target_features.iter() {
+            base_features |= feature_bit(feature.as_str());
+        }
         ModuleCx {
             tcx,
             lcx: LayoutCx(tcx),
@@ -147,41 +211,174 @@ impl<'tcx> ModuleCx<'tcx> {
             todo: Vec::new(),
             done: FxHashSet::default(),
             unwind: tcx.sess.panic_strategy().unwinds(),
+            base_features,
             precompiled: std::collections::BTreeMap::new(),
             local_prefix: String::new(),
             verify: nanorust_ir::VerifyScratch::default(),
-            layouts: std::cell::RefCell::new(FxHashMap::default()),
-            fn_abis: std::cell::RefCell::new(FxHashMap::default()),
-            fields: std::cell::RefCell::new(FxHashMap::default()),
+            lower_scratch: LowerScratch::default(),
+            cache: std::cell::RefCell::new(cache),
         }
     }
 
+    pub fn into_cache(self) -> QueryCache<'tcx> {
+        self.cache.into_inner()
+    }
+
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        if let Some(fn_abi) = self.fn_abis.borrow().get(&instance) {
+        if let Some(&fn_abi) = self.cache.borrow().fn_abis.get(&instance) {
             return fn_abi;
         }
         let fn_abi = query(|| self.lcx.fn_abi_of_instance(instance, ty::List::empty()));
-        self.fn_abis.borrow_mut().insert(instance, fn_abi);
+        self.cache.borrow_mut().fn_abis.insert(instance, fn_abi);
+        fn_abi
+    }
+
+    pub fn fn_abi_extra(&self, instance: Instance<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+        if extra.is_empty() {
+            return self.fn_abi(instance);
+        }
+        let key = (instance, extra);
+        if let Some(&fn_abi) = self.cache.borrow().fn_abi_extra.get(&key) {
+            return fn_abi;
+        }
+        let fn_abi = query(|| self.lcx.fn_abi_of_instance(instance, extra));
+        self.cache.borrow_mut().fn_abi_extra.insert(key, fn_abi);
+        fn_abi
+    }
+
+    pub fn fn_abi_of_fn_ptr(&self, sig: ty::PolyFnSig<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
+        let key = (sig, extra);
+        if let Some(&fn_abi) = self.cache.borrow().fn_ptr_abis.get(&key) {
+            return fn_abi;
+        }
+        let fn_abi = query(|| self.lcx.fn_abi_of_fn_ptr(sig, extra));
+        self.cache.borrow_mut().fn_ptr_abis.insert(key, fn_abi);
         fn_abi
     }
 
     pub fn field_layout(&self, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>, index: usize) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
         let key = (layout.ty, layout.layout, index);
-        if let Some(field) = self.fields.borrow().get(&key) {
-            return *field;
+        if let Some(&field) = self.cache.borrow().fields.get(&key) {
+            return field;
         }
         let field = query(|| layout.field(&self.lcx, index));
-        self.fields.borrow_mut().insert(key, field);
+        self.cache.borrow_mut().fields.insert(key, field);
         field
     }
 
+    pub fn variant_layout(
+        &self,
+        layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>,
+        variant: VariantIdx,
+    ) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
+        let key = (layout.ty, layout.layout, variant);
+        if let Some(&found) = self.cache.borrow().variants.get(&key) {
+            return found;
+        }
+        let found = query(|| layout.for_variant(&self.lcx, variant));
+        self.cache.borrow_mut().variants.insert(key, found);
+        found
+    }
+
     pub fn layout_of(&self, ty: Ty<'tcx>) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
-        if let Some(layout) = self.layouts.borrow().get(&ty) {
-            return *layout;
+        if let Some(&layout) = self.cache.borrow().layouts.get(&ty) {
+            return layout;
         }
         let layout = query(|| rustc_middle::ty::layout::LayoutOf::layout_of(&self.lcx, ty));
-        self.layouts.borrow_mut().insert(ty, layout);
+        self.cache.borrow_mut().layouts.insert(ty, layout);
         layout
+    }
+
+    pub fn expect_resolve(&self, def_id: DefId, args: ty::GenericArgs<'tcx>, span: Span) -> Instance<'tcx> {
+        let key = (def_id, args);
+        if let Some(&instance) = self.cache.borrow().resolved.get(&key) {
+            return instance;
+        }
+        let instance = query(|| Instance::expect_resolve(self.tcx, ty::TypingEnv::fully_monomorphized(), def_id, args, span));
+        self.cache.borrow_mut().resolved.insert(key, instance);
+        instance
+    }
+
+    pub fn resolve_drop_glue(&self, ty: Ty<'tcx>) -> Instance<'tcx> {
+        if let Some(&instance) = self.cache.borrow().drop_glues.get(&ty) {
+            return instance;
+        }
+        let instance = query(|| Instance::resolve_drop_glue(self.tcx, ty));
+        self.cache.borrow_mut().drop_glues.insert(ty, instance);
+        instance
+    }
+
+    pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::RawPtr(..)
+            | ty::Ref(..)
+            | ty::FnDef(..)
+            | ty::FnPtr(..)
+            | ty::Never
+            | ty::Array(..)
+            | ty::Closure(..)
+            | ty::CoroutineClosure(..)
+            | ty::Coroutine(..)
+            | ty::CoroutineWitness(..) => return false,
+            ty::Str | ty::Slice(_) | ty::Dynamic(..) => return true,
+            ty::Foreign(_) => return false,
+            _ => {}
+        }
+        if let Some(&meta) = self.cache.borrow().has_meta.get(&ty) {
+            return meta;
+        }
+        let meta = query(|| {
+            let env = ty::TypingEnv::fully_monomorphized();
+            if ty.is_sized(self.tcx, env) {
+                false
+            } else {
+                !matches!(self.tcx.struct_tail_for_codegen(ty, env).kind(), ty::Foreign(_))
+            }
+        });
+        self.cache.borrow_mut().has_meta.insert(ty, meta);
+        meta
+    }
+
+    pub fn vtable_allocation(&self, ty: Ty<'tcx>, trait_ref: Option<ty::ExistentialTraitRef<'tcx>>) -> AllocId {
+        let key = (ty, trait_ref);
+        if let Some(&alloc) = self.cache.borrow().vtables.get(&key) {
+            return alloc;
+        }
+        let alloc = query(|| self.tcx.vtable_allocation(key));
+        self.cache.borrow_mut().vtables.insert(key, alloc);
+        alloc
+    }
+
+    pub fn codegen_instance_attrs(&self, def: InstanceKind<'tcx>) -> std::borrow::Cow<'tcx, CodegenFnAttrs> {
+        if let Some(attrs) = self.cache.borrow().attrs.get(&def) {
+            return attrs.clone();
+        }
+        let attrs = query(|| self.tcx.codegen_instance_attrs(def));
+        self.cache.borrow_mut().attrs.insert(def, attrs.clone());
+        attrs
+    }
+
+    pub fn requires_caller_location(&self, def: InstanceKind<'tcx>) -> bool {
+        match def {
+            InstanceKind::Item(_) => self.codegen_instance_attrs(def).flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+            InstanceKind::Shim(ty::ShimKind::ClosureOnce { track_caller, .. }) => track_caller,
+            _ => def.requires_caller_location(self.tcx),
+        }
+    }
+
+    pub fn signature_of(&self, fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>) -> R<Signature> {
+        let key = fn_abi as *const FnAbi<'tcx, Ty<'tcx>> as usize;
+        if let Some(sig) = self.cache.borrow().signatures.get(&key) {
+            return Ok(sig.clone());
+        }
+        let sig = crate::abi::signature(self.tcx, fn_abi)?;
+        self.cache.borrow_mut().signatures.insert(key, sig.clone());
+        Ok(sig)
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
@@ -216,28 +413,30 @@ impl<'tcx> ModuleCx<'tcx> {
         Ok(id)
     }
 
+    pub fn symbol_name_str(&self, instance: Instance<'tcx>) -> &'tcx str {
+        if let Some(&name) = self.cache.borrow().symbols.get(&instance) {
+            return name;
+        }
+        let name = query(|| self.tcx.symbol_name(instance).name);
+        self.cache.borrow_mut().symbols.insert(instance, name);
+        name
+    }
+
     pub fn symbol_name(&self, instance: Instance<'tcx>) -> String {
-        query(|| self.tcx.symbol_name(instance).name.to_string())
+        self.symbol_name_str(instance).to_owned()
     }
 
     pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
-        let name = self.symbol_name(instance);
+        let name = self.symbol_name_str(instance);
         let fn_abi = self.fn_abi(instance);
-        let sig = crate::abi::signature(self.tcx, fn_abi)?;
-        let id = self.declare_func(&name, sig, linkage, visibility)?;
+        let sig = self.signature_of(fn_abi)?;
+        let id = self.declare_func(name, sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         if linkage != Linkage::Import {
-            let attrs = self.tcx.codegen_instance_attrs(instance.def);
-            let mut bits = 0u64;
-            for feature in self
-                .tcx
-                .sess
-                .internal_target_features
-                .iter()
-                .copied()
-                .chain(attrs.target_features.iter().map(|feature| feature.name))
-            {
-                bits |= feature_bit(feature.as_str());
+            let attrs = self.codegen_instance_attrs(instance.def);
+            let mut bits = self.base_features;
+            for feature in attrs.target_features.iter() {
+                bits |= feature_bit(feature.name.as_str());
             }
             let function = &mut self.module.funcs[id.index()];
             function.target_features = bits;
