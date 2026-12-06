@@ -104,10 +104,11 @@ impl Asm {
             }
             Rm::Mem(mem) => mem,
         };
+        let swapped = nanorust_sim_core::armed(nanorust_sim_core::Canary::AsmSibScale);
         let scale_bits = |scale: u8| match scale {
             1 => Ok(0u8),
-            2 => Ok(1),
-            4 => Ok(2),
+            2 => Ok(if swapped { 2 } else { 1 }),
+            4 => Ok(if swapped { 1 } else { 2 }),
             8 => Ok(3),
             _ => Err(AsmError::Syntax(format!("scale {scale}"))),
         };
@@ -1229,6 +1230,10 @@ fn pick(entry: &Entry, args: &[Arg]) -> Option<Picked> {
 }
 
 fn vex_entry(asm: &mut Asm, entry: &Entry, args: &[Arg], wide: bool) -> Result<bool, AsmError> {
+    let ymm_only = entry.name.starts_with("vinsert") || entry.name.starts_with("vextract") || entry.name.starts_with("vperm");
+    if ymm_only && !wide && entry.name != "vpermilps" {
+        return Ok(false);
+    }
     if let Form::ShImm(digit) = entry.form {
         let [Arg::Vec(dst, _), src, imm] = args else {
             return Ok(false);
@@ -1940,4 +1945,117 @@ pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec
         out[fixup.at..fixup.at + 4].copy_from_slice(&relative.to_le_bytes());
     }
     Ok((out, relocs))
+}
+
+pub fn sample_forms() -> Vec<(&'static str, char, char, char)> {
+    let both = [
+        "movdqa",
+        "movdqu",
+        "movaps",
+        "movups",
+        "movapd",
+        "movupd",
+        "movsldup",
+        "movshdup",
+        "movddup",
+        "sqrtps",
+        "sqrtpd",
+        "andps",
+        "andpd",
+        "andnps",
+        "andnpd",
+        "orps",
+        "orpd",
+        "xorps",
+        "xorpd",
+        "addps",
+        "addpd",
+        "mulps",
+        "mulpd",
+        "subps",
+        "subpd",
+        "minps",
+        "minpd",
+        "divps",
+        "divpd",
+        "maxps",
+        "maxpd",
+        "unpcklps",
+        "unpckhps",
+        "unpcklpd",
+        "unpckhpd",
+        "shufps",
+        "shufpd",
+        "cmpps",
+        "cmppd",
+        "cvtdq2ps",
+        "cvtps2dq",
+        "cvttps2dq",
+        "roundps",
+        "roundpd",
+        "blendps",
+        "blendpd",
+        "dpps",
+        "pclmulqdq",
+        "mpsadbw",
+        "vpblendd",
+        "vpsrlvd",
+        "vpsrlvq",
+        "vpsravd",
+        "vpsllvd",
+        "vpsllvq",
+    ];
+    let narrow_packed = ["pmovzx", "pmovsx", "pextr", "pinsr", "pmovmsk"];
+    let shift_by_xmm = ["psrlw", "psrld", "psrlq", "psraw", "psrad", "psllw", "pslld", "psllq"];
+    let wide_only = ["vperm2i128", "vperm2f128", "vpermq", "vpermpd", "vpermd", "vpermps"];
+    let skipped = [
+        "movhpd",
+        "movlpd",
+        "movhps",
+        "movlps",
+        "movhlps",
+        "movlhps",
+        "movss",
+        "movsd",
+        "cvtpd2ps",
+        "cvttpd2dq",
+        "vinserti128",
+        "vinsertf128",
+    ];
+    let mut forms = Vec::new();
+    for entry in TABLE {
+        let form = match entry.form {
+            Form::Rm => 'r',
+            Form::RmI => 'i',
+            Form::ShImm(_) => 's',
+            Form::Mr => 'm',
+            _ => continue,
+        };
+        if skipped.contains(&entry.name) || (entry.name.starts_with('v') && !matches!(entry.vex, Only | OnlyTwo)) {
+            continue;
+        }
+        if matches!(entry.vex, OnlyTwo) && !wide_only.contains(&entry.name) {
+            continue;
+        }
+        let vex = match entry.vex {
+            No => 'n',
+            Nds => 'd',
+            Two => 't',
+            Only => 'o',
+            OnlyTwo => 'p',
+            Either => continue,
+        };
+        let packed = entry.name.starts_with('p')
+            && !narrow_packed.iter().any(|prefix| entry.name.starts_with(prefix))
+            && !(form == 'r' && shift_by_xmm.contains(&entry.name));
+        let width = if wide_only.contains(&entry.name) {
+            'y'
+        } else if packed || both.contains(&entry.name) {
+            'b'
+        } else {
+            'x'
+        };
+        forms.push((entry.name, form, vex, width));
+    }
+    forms
 }

@@ -45,6 +45,7 @@ pub enum Canary {
     X86LayoutFallthrough,
     Aarch64NeonQBit,
     RemoteAcceptsWrongBlob,
+    AsmSibScale,
 }
 
 impl Check {
@@ -110,6 +111,7 @@ impl Canary {
         Canary::X86LayoutFallthrough,
         Canary::Aarch64NeonQBit,
         Canary::RemoteAcceptsWrongBlob,
+        Canary::AsmSibScale,
     ];
 
     pub fn name(self) -> &'static str {
@@ -144,6 +146,7 @@ impl Canary {
             Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
+            Canary::AsmSibScale => "asm-sib-scale",
         }
     }
 
@@ -170,7 +173,7 @@ impl Canary {
             | Canary::VerifyIgnoresStdout
             | Canary::RemoteAcceptsWrongBlob => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
-            Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase | Canary::Aarch64NeonQBit => Check::Encodings,
+            Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase | Canary::Aarch64NeonQBit | Canary::AsmSibScale => Check::Encodings,
             Canary::AllocatorIgnoresClobbers
             | Canary::AllocatorBackEdgeLiveness
             | Canary::AllocatorIgnoresInactive

@@ -1,5 +1,6 @@
 use std::fmt;
 
+pub mod sample;
 mod x86;
 
 use x86::Asm;

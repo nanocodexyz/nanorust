@@ -129,7 +129,56 @@ pub fn check_encodings(seed: u64, tools: &Tools, stats: &mut Stats) -> Result<()
         ));
     }
     stats.encoded += sample.expected.len() as u64;
+    check_asm(seed, llvm_mc, stats)?;
     check_aarch64(seed, llvm_mc, stats)
+}
+
+pub const ASM_LINES: u32 = 100;
+
+fn check_asm(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let lines = nanorust_asm::sample::sample_lines(seed, ASM_LINES);
+    let ours = nanorust_asm::sample::encode_lines(&lines).map_err(|error| violation(Check::Encodings, "AsmRejects", seed, error))?;
+    let input = format!(".intel_syntax noprefix\n{}\n", lines.join("\n"));
+    let (stdout, stderr, success) = with_input(llvm_mc, &["-triple=x86_64", "-show-encoding", "-x86-asm-syntax=intel"], &input)
+        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    if !success || stderr.contains("error") {
+        return Err(violation(
+            Check::Encodings,
+            "AsmLlvmMcRejects",
+            seed,
+            format!("llvm-mc: {}", stderr.lines().take(6).collect::<Vec<_>>().join(" | ")),
+        ));
+    }
+    let expected: Vec<Vec<u8>> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("encoding: [").map(|(_, rest)| rest.trim_end_matches(']')))
+        .map(|bytes| {
+            bytes
+                .split(',')
+                .filter_map(|byte| u8::from_str_radix(byte.trim().trim_start_matches("0x"), 16).ok())
+                .collect()
+        })
+        .collect();
+    if expected.len() != lines.len() {
+        return Err(violation(
+            Check::Encodings,
+            "AsmEncodingMismatch",
+            seed,
+            format!("{} lines, llvm-mc encoded {}", lines.len(), expected.len()),
+        ));
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if ours[index] != expected[index] {
+            return Err(violation(
+                Check::Encodings,
+                "AsmEncodingMismatch",
+                seed,
+                format!("'{line}': ours {:02x?}, llvm-mc {:02x?}", ours[index], expected[index]),
+            ));
+        }
+    }
+    stats.encoded += lines.len() as u64;
+    Ok(())
 }
 
 fn check_aarch64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violation> {

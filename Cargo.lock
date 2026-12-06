@@ -22,6 +22,9 @@ dependencies = [
 [[package]]
 name = "nanorust-asm"
 version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
 
 [[package]]
 name = "nanorust-backend"
@@ -77,6 +80,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust",
  "nanorust-aarch64",
+ "nanorust-asm",
  "nanorust-backend",
  "nanorust-interp",
  "nanorust-ir",
