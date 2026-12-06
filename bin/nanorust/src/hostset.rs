@@ -43,7 +43,8 @@ pub fn host_crates(metadata: &str) -> Result<Vec<String>, String> {
                 .iter()
                 .map(|kind| kind.get("kind").and_then(Value::text))
                 .collect();
-            let normal = kinds.contains(&None);
+            let normal = kinds.contains(&None)
+                || (nanorust_sim_core::armed(nanorust_sim_core::Canary::HostsetFollowsDevDeps) && kinds.contains(&Some("dev")));
             let build = kinds.contains(&Some("build"));
             if build {
                 host.push(pkg);

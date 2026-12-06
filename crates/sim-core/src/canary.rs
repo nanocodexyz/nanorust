@@ -54,6 +54,8 @@ pub enum Canary {
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
+    HostsetFollowsDevDeps,
+    JsonSplitsSurrogates,
     AsmSibScale,
     X86FrameRealign,
     X86MagicDivide,
@@ -134,6 +136,8 @@ impl Canary {
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
+        Canary::HostsetFollowsDevDeps,
+        Canary::JsonSplitsSurrogates,
         Canary::AsmSibScale,
         Canary::X86FrameRealign,
         Canary::X86MagicDivide,
@@ -183,6 +187,8 @@ impl Canary {
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
+            Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
+            Canary::JsonSplitsSurrogates => "json-splits-surrogates",
             Canary::AsmSibScale => "asm-sib-scale",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
@@ -217,7 +223,9 @@ impl Canary {
             | Canary::VerifyIgnoresStdout
             | Canary::RemoteAcceptsWrongBlob
             | Canary::GcIgnoresIncremental
-            | Canary::StoreForgetsScriptRuns => Check::StoreKeys,
+            | Canary::StoreForgetsScriptRuns
+            | Canary::HostsetFollowsDevDeps
+            | Canary::JsonSplitsSurrogates => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase

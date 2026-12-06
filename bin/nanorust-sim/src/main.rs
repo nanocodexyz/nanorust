@@ -1,4 +1,5 @@
 mod corpus_mode;
+mod hostsim;
 mod ir;
 mod keys;
 mod machine;
@@ -344,6 +345,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 keys::check(seed, &mut stats)?;
                 verdicts::check(seed, &mut stats)?;
                 mirror::check(seed, &mut stats)?;
+                hostsim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
         }

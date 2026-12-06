@@ -178,6 +178,11 @@ impl Parser<'_> {
                             } else {
                                 unit
                             };
+                            let code = if nanorust_sim_core::armed(nanorust_sim_core::Canary::JsonSplitsSurrogates) {
+                                unit
+                            } else {
+                                code
+                            };
                             let c = char::from_u32(code).unwrap_or('\u{fffd}');
                             let mut buffer = [0u8; 4];
                             out.extend_from_slice(c.encode_utf8(&mut buffer).as_bytes());
