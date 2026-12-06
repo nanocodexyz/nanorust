@@ -782,6 +782,37 @@ impl Folder<'_> {
         if ca == Some(mask) && matches!(op, BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr) {
             return self.const_result(body, inst, ty, mask);
         }
+        if op == BinaryOp::Isub && cb.is_none() {
+            let (base_a, ka) = add_parts(body, a);
+            let (base_b, kb) = add_parts(body, b);
+            if base_a == base_b {
+                return self.const_result(body, inst, ty, ka.wrapping_sub(kb) & mask);
+            }
+            if let Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: inner,
+            }) = def_data(body, a)
+            {
+                if inner[1] == b {
+                    return self.replace(body, inst, inner[0]);
+                }
+                if inner[0] == b {
+                    return self.replace(body, inst, inner[1]);
+                }
+            }
+        }
+        if op == BinaryOp::Iadd && cb.is_none() {
+            for (x, y) in [(a, b), (b, a)] {
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: inner,
+                }) = def_data(body, y)
+                    && inner[1] == x
+                {
+                    return self.replace(body, inst, inner[0]);
+                }
+            }
+        }
         let Some(c) = cb else { return Action::Keep };
         if op.is_shift() {
             let amount = (c & amount_ty.mask()) % u128::from(bits);
@@ -1164,4 +1195,13 @@ impl Folder<'_> {
             _ => Action::Keep,
         }
     }
+}
+
+fn add_parts(body: &Body, value: Value) -> (Value, u128) {
+    if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, value)
+        && let Some(k) = iconst_of(body, args[1])
+    {
+        return (args[0], k);
+    }
+    (value, 0)
 }

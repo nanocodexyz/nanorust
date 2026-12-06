@@ -7,10 +7,12 @@ use nanorust_sim_core::{Canary, armed};
 pub const TRIPS_MAX: u64 = 16;
 pub const UNROLLED_INSTS_MAX: usize = 512;
 pub const ROUNDS_MAX: u32 = 8;
+pub const EXITS_MAX: usize = 8;
 
 struct Plan {
     header: Block,
     blocks: Vec<Block>,
+    exits: Vec<Block>,
     entry_call: BlockCall,
     exit_call: BlockCall,
     trips: u64,
@@ -58,7 +60,8 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
             continue;
         }
         if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
-            let unrolled = size * plan.trips as usize;
+            let exits: usize = plan.exits.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
+            let unrolled = (size + exits) * plan.trips as usize;
             if unrolled <= UNROLLED_INSTS_MAX {
                 plans.push(plan);
             }
@@ -68,7 +71,16 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
     plans.into_iter().next()
 }
 
+fn dead_end(body: &Body, block: Block) -> bool {
+    !body.blocks[block.index()].catch
+        && body.blocks[block.index()].params.is_empty()
+        && body
+            .terminator(block)
+            .is_some_and(|term| matches!(body.insts[term.index()], InstData::Trap | InstData::Unreachable))
+}
+
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &[bool]) -> Option<Plan> {
+    let mut exits: Vec<Block> = Vec::new();
     for block in &blocks {
         for inst in &body.blocks[block.index()].insts {
             if matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
@@ -80,7 +92,19 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         }
         let term = body.terminator(*block)?;
         let mut leaves = false;
-        crate::cfg::for_each_successor(body, term, |call| leaves |= !in_loop[body.block_calls[call.index()].block.index()]);
+        crate::cfg::for_each_successor(body, term, |call| {
+            let target = body.block_calls[call.index()].block;
+            if in_loop[target.index()] {
+                return;
+            }
+            if dead_end(body, target) && exits.len() < EXITS_MAX {
+                if !exits.contains(&target) {
+                    exits.push(target);
+                }
+                return;
+            }
+            leaves = true;
+        });
         if leaves || body.blocks[block.index()].catch {
             return None;
         }
@@ -103,10 +127,20 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
         return None;
     };
-    let (iv, limit, cc) = match (iconst_of(body, args[0]), iconst_of(body, args[1])) {
+    let (tested, limit, cc) = match (iconst_of(body, args[0]), iconst_of(body, args[1])) {
         (None, Some(limit)) => (args[0], limit, cc),
         (Some(limit), None) => (args[1], limit, crate::fold::swap_cond(cc)),
         _ => return None,
+    };
+    let (iv, bias) = match body.values[tested.index()].def {
+        ValueDef::Param(..) => (tested, 0),
+        _ => match def_data(body, tested) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [base, delta],
+            }) => (base, iconst_of(body, delta)?),
+            _ => return None,
+        },
     };
     let ValueDef::Param(owner, index) = body.values[iv.index()].def else {
         return None;
@@ -150,7 +184,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let mut value = start;
     let mut trips: u64 = 0;
     loop {
-        let holds = eval_icmp(ty, cc, value, limit);
+        let holds = eval_icmp(ty, cc, value.wrapping_add(bias) & ty.mask(), limit);
         let stays = if then_in { holds } else { !holds };
         if !stays {
             break;
@@ -162,9 +196,11 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         value = value.wrapping_add(step) & ty.mask();
     }
     let trips = if armed(Canary::OptUnroll) && trips > 1 { trips - 1 } else { trips };
+    exits.retain(|exit| !blocks.contains(exit));
     Some(Plan {
         header,
         blocks,
+        exits,
         entry_call,
         exit_call,
         trips,
@@ -175,6 +211,9 @@ fn apply(body: &mut Body, plan: &Plan) {
     let mut in_loop = vec![false; body.blocks.len()];
     for block in &plan.blocks {
         in_loop[block.index()] = true;
+    }
+    for exit in &plan.exits {
+        in_loop[exit.index()] = true;
     }
     let mut ordered: Vec<Block> = body.layout.iter().copied().filter(|block| in_loop[block.index()]).collect();
     if let Some(at) = ordered.iter().position(|block| *block == plan.header) {
