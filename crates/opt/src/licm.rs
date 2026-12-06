@@ -1,6 +1,6 @@
-use crate::alias::{Loc, Memory, Root, escapes, root_of};
+use crate::alias::{Loc, Memory, Root, escaped_slots, escapes, root_of};
 use crate::cfg::Cfg;
-use crate::util::{can_trap, incoming_edges, remove_unreachable, set_call};
+use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, Inst, InstData, MemFlags, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
@@ -104,11 +104,11 @@ fn hoistable(body: &Body, data: &InstData) -> bool {
         )
 }
 
-pub fn run(body: &mut Body) -> bool {
+pub fn run(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     for _ in 0..ROUNDS_MAX {
-        let (round, restart) = round(body);
+        let (round, restart) = round(body, noalias);
         changed |= round;
         if !restart {
             break;
@@ -117,10 +117,97 @@ pub fn run(body: &mut Body) -> bool {
     changed
 }
 
-fn round(body: &mut Body) -> (bool, bool) {
+struct Writes {
+    locs: Vec<Loc>,
+    calls: bool,
+    unknown: bool,
+}
+
+fn loop_writes(body: &Body, lp: &Loop) -> Writes {
+    let mut writes = Writes {
+        locs: Vec::new(),
+        calls: false,
+        unknown: false,
+    };
+    let span = |body: &Body, pointer: Value, len: Value| -> Loc {
+        let (root, offset) = root_of(body, pointer, 0);
+        let size = iconst_of(body, len).and_then(|len| u32::try_from(len).ok()).unwrap_or(u32::MAX);
+        Loc { root, offset, size }
+    };
+    for block in &lp.blocks {
+        for inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Store { flags, offset, args } if !flags.volatile => {
+                    let (root, base) = root_of(body, args[1], i64::from(offset));
+                    writes.locs.push(Loc {
+                        root,
+                        offset: base,
+                        size: body.value_type(args[0]).bytes(),
+                    });
+                }
+                InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                    writes.locs.push(span(body, args[0], args[2]));
+                }
+                InstData::Call { .. } | InstData::Invoke { .. } => writes.calls = true,
+                InstData::Load { flags, .. } if !flags.volatile => {}
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } => {}
+                InstData::Trap | InstData::Unreachable => {}
+                other if is_pure(&other) => {}
+                _ => writes.unknown = true,
+            }
+        }
+    }
+    writes
+}
+
+struct Hoist<'a> {
+    memory: &'a Memory,
+    writes: Writes,
+    noalias: &'a [Option<u32>],
+    params: Vec<Value>,
+}
+
+impl Hoist<'_> {
+    fn load(&self, body: &Body, header: Block, block: Block, position: usize, data: InstData) -> bool {
+        let InstData::Load { ty, flags, offset, addr } = data else {
+            return false;
+        };
+        if flags.volatile || self.writes.unknown {
+            return false;
+        }
+        let (root, base) = root_of(body, addr, i64::from(offset));
+        let loc = Loc {
+            root,
+            offset: base,
+            size: ty.bytes(),
+        };
+        if self.writes.calls && self.memory.call_clobbers(loc) {
+            return false;
+        }
+        if self.writes.locs.iter().any(|write| self.memory.may_alias(*write, loc)) {
+            return false;
+        }
+        let dereferenceable = match root {
+            Root::Value(value) => self.params.iter().zip(self.noalias).any(|(param, facts)| {
+                *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
+            }),
+            _ => false,
+        };
+        let first = block == header
+            && body.blocks[block.index()].insts[..position]
+                .iter()
+                .all(|earlier| !can_trap(body, &body.insts[earlier.index()]));
+        dereferenceable || first
+    }
+}
+
+fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
     let mut changed = false;
     let cfg = Cfg::new(body);
     let loops = find_loops(body, &cfg);
+    let memory = Memory::with_noalias(escaped_slots(body, &cfg), body, &cfg, noalias);
+    let params = body.blocks[body.entry().index()].params.clone();
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for block in &body.layout {
         for param in &body.blocks[block.index()].params {
@@ -139,10 +226,16 @@ fn round(body: &mut Body) -> (bool, bool) {
         }
         let mut candidates: Vec<(Block, Inst)> = Vec::new();
         let mut hoisted = vec![false; body.values.len()];
+        let hoist = Hoist {
+            memory: &memory,
+            writes: loop_writes(body, lp),
+            noalias,
+            params: params.clone(),
+        };
         for block in cfg.rpo.iter().filter(|block| in_loop[block.index()]) {
-            for inst in &body.blocks[block.index()].insts {
+            for (position, inst) in body.blocks[block.index()].insts.iter().enumerate() {
                 let data = body.insts[inst.index()];
-                if !hoistable(body, &data) {
+                if !hoistable(body, &data) && !hoist.load(body, lp.header, *block, position, data) {
                     continue;
                 }
                 let mut invariant = true;
@@ -262,7 +355,7 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             early[slot as usize] = true;
         }
     });
-    let memory = Memory { escaped: early };
+    let memory = Memory::new(early);
     let invariant = |value: Value| -> bool {
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]

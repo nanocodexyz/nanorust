@@ -12,7 +12,7 @@ mod sroa;
 mod unroll;
 mod util;
 
-use nanorust_ir::{Body, FuncId, Module};
+use nanorust_ir::{Body, FuncId, Module, ParamKind};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
 
@@ -79,16 +79,30 @@ impl Observer for Quiet {
     fn after(&mut self, _pass: Pass, _changed: bool) {}
 }
 
-pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass) -> bool {
+pub fn noalias_params(module: &Module, func: FuncId) -> Vec<Option<u32>> {
+    module
+        .func(func)
+        .sig
+        .params
+        .iter()
+        .map(|param| match param.kind {
+            ParamKind::NoAlias { bytes } => Some(bytes),
+            ParamKind::Sret => Some(0),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: &[Option<u32>]) -> bool {
     body.resolve_aliases();
     match pass {
         Pass::Fold => fold::run(module, body),
         Pass::Dce => dce::run(body),
         Pass::Cfg => cfgopt::run(body),
         Pass::Sroa => sroa::run(body),
-        Pass::Gvn => gvn::run(module, body),
+        Pass::Gvn => gvn::run(module, body, noalias),
         Pass::Cond => cond::run(body),
-        Pass::Licm => licm::run(body),
+        Pass::Licm => licm::run(body, noalias),
         Pass::Unroll => unroll::run(body),
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Compact => compact::run(body),
@@ -106,14 +120,15 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
-        run_function_pass(module, &mut body, pass);
+        let noalias = noalias_params(module, FuncId::new(index));
+        run_function_pass(module, &mut body, pass, &noalias);
         module.funcs[index].body = Some(body);
     }
 }
 
-fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer) -> bool {
+fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
     observer.before(pass);
-    let changed = run_function_pass(module, body, pass);
+    let changed = run_function_pass(module, body, pass, noalias);
     observer.after(pass, changed);
     changed
 }
@@ -122,46 +137,46 @@ fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
-fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
+fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
     if branchy(body) {
-        step(module, body, Pass::Cfg, observer);
+        step(module, body, Pass::Cfg, observer, noalias);
     }
-    step(module, body, Pass::Fold, observer);
-    if step(module, body, Pass::Sroa, observer) {
-        step(module, body, Pass::Fold, observer);
+    step(module, body, Pass::Fold, observer, noalias);
+    if step(module, body, Pass::Sroa, observer, noalias) {
+        step(module, body, Pass::Fold, observer, noalias);
     }
-    step(module, body, Pass::Gvn, observer);
-    step(module, body, Pass::Dce, observer);
+    step(module, body, Pass::Gvn, observer, noalias);
+    step(module, body, Pass::Dce, observer, noalias);
     if branchy(body) {
-        step(module, body, Pass::Cfg, observer);
+        step(module, body, Pass::Cfg, observer, noalias);
     }
-    step(module, body, Pass::Compact, observer);
+    step(module, body, Pass::Compact, observer, noalias);
 }
 
-fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer) {
+fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
-    let mut changed = step(module, body, Pass::Cond, observer);
-    if step(module, body, Pass::Thread, observer) {
-        early(module, body, observer);
+    let mut changed = step(module, body, Pass::Cond, observer, noalias);
+    if step(module, body, Pass::Thread, observer, noalias) {
+        early(module, body, observer, noalias);
         changed = true;
     }
-    if step(module, body, Pass::Unroll, observer) {
-        early(module, body, observer);
-        changed = step(module, body, Pass::Cond, observer);
+    if step(module, body, Pass::Unroll, observer, noalias) {
+        early(module, body, observer, noalias);
+        changed = step(module, body, Pass::Cond, observer, noalias);
     }
-    let hoisted = step(module, body, Pass::Licm, observer);
+    let hoisted = step(module, body, Pass::Licm, observer, noalias);
     changed |= hoisted;
     if hoisted {
-        step(module, body, Pass::Sroa, observer);
+        step(module, body, Pass::Sroa, observer, noalias);
     }
     if changed {
-        step(module, body, Pass::Fold, observer);
-        step(module, body, Pass::Gvn, observer);
-        step(module, body, Pass::Dce, observer);
-        step(module, body, Pass::Cfg, observer);
-        step(module, body, Pass::Compact, observer);
+        step(module, body, Pass::Fold, observer, noalias);
+        step(module, body, Pass::Gvn, observer, noalias);
+        step(module, body, Pass::Dce, observer, noalias);
+        step(module, body, Pass::Cfg, observer, noalias);
+        step(module, body, Pass::Compact, observer, noalias);
     }
 }
 
@@ -179,15 +194,17 @@ fn resolve_all(module: &mut Module) {
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
-    inline::run(module, &mut |module: &Module, _func: FuncId, body: &mut Body| {
-        early(module, body, observer);
+    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {
+        let noalias = noalias_params(module, func);
+        early(module, body, observer, &noalias);
     });
     inline::strip_dead_locals(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
-        late(module, &mut body, observer);
+        let noalias = noalias_params(module, FuncId::new(index));
+        late(module, &mut body, observer, &noalias);
         module.funcs[index].body = Some(body);
     }
 }

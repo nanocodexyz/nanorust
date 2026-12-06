@@ -7,7 +7,7 @@ use rustc_middle::mir::{self, Local, Operand, Place, RETURN_PLACE};
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
 use rustc_span::Spanned;
-use rustc_target::callconv::{ArgAbi, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
+use rustc_target::callconv::{ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, FnAbi, IndirectMode, PassMode};
 
 fn reg_type(reg: Reg) -> R<Type> {
     match (reg.kind, reg.size.bytes()) {
@@ -34,6 +34,10 @@ fn param(ty: Type, attrs: &ArgAttributes) -> AbiParam {
     let kind = kind_of(attrs);
     let kind = if ty.is_int() && ty != Type::Ptr && ty.bits() < 32 {
         kind
+    } else if ty == Type::Ptr && attrs.regular.contains(ArgAttribute::NoAlias) {
+        ParamKind::NoAlias {
+            bytes: u32::try_from(attrs.pointee_size.bytes()).unwrap_or(0),
+        }
     } else {
         ParamKind::Plain
     };
@@ -111,7 +115,7 @@ fn arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>) -> R<Vec<Ab
                     kind: ParamKind::ByVal { size, align },
                 }]);
             }
-            Ok(vec![AbiParam::new(Type::Ptr)])
+            Ok(vec![param(Type::Ptr, attrs)])
         }
         PassMode::IndirectUnsized { .. } => Ok(vec![AbiParam::new(Type::Ptr), AbiParam::new(Type::Ptr)]),
     }

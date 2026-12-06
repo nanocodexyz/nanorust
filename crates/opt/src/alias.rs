@@ -1,8 +1,10 @@
 use crate::cfg::Cfg;
 use crate::util::{def_data, iconst_of};
 use nanorust_ir::{BinaryOp, Body, InstData, Type, Value};
+use nanorust_sim_core::{Canary, armed};
 
 pub const ROOT_CHAIN_MAX: u32 = 16;
+pub const NO_OWNER: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Root {
@@ -38,10 +40,36 @@ pub fn root_of(body: &Body, mut value: Value, mut offset: i64) -> (Root, i64) {
 
 pub struct Memory {
     pub escaped: Vec<bool>,
+    pub owner: Vec<u32>,
 }
 
 impl Memory {
+    pub fn new(escaped: Vec<bool>) -> Memory {
+        Memory {
+            escaped,
+            owner: Vec::new(),
+        }
+    }
+
+    pub fn with_noalias(escaped: Vec<bool>, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
+        Memory {
+            escaped,
+            owner: noalias_owners(body, cfg, noalias),
+        }
+    }
+
+    fn owner_of(&self, loc: Loc) -> u32 {
+        match loc.root {
+            Root::Value(value) => self.owner.get(value.index()).copied().unwrap_or(NO_OWNER),
+            _ => NO_OWNER,
+        }
+    }
+
     pub fn may_alias(&self, a: Loc, b: Loc) -> bool {
+        let (owner_a, owner_b) = (self.owner_of(a), self.owner_of(b));
+        if owner_a != owner_b && (owner_a != NO_OWNER || owner_b != NO_OWNER) {
+            return false;
+        }
         let overlap = a.offset < b.offset + i64::from(b.size) && b.offset < a.offset + i64::from(a.size);
         match (a.root, b.root) {
             (x, y) if x == y => overlap,
@@ -55,6 +83,9 @@ impl Memory {
     }
 
     pub fn call_clobbers(&self, loc: Loc) -> bool {
+        if self.owner_of(loc) != NO_OWNER {
+            return false;
+        }
         match loc.root {
             Root::Slot(slot) => self.escaped[slot as usize],
             _ => true,
@@ -103,4 +134,81 @@ pub fn escapes(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, nanorust_ir::Bl
         }
     }
     escaped
+}
+
+fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
+    let mut owner = vec![NO_OWNER; body.values.len()];
+    let entry = body.entry();
+    let mut any = false;
+    let planted = armed(Canary::OptNoAlias);
+    for (index, param) in body.blocks[entry.index()].params.iter().enumerate() {
+        if noalias.get(index).copied().flatten().is_some() {
+            owner[param.index()] = index as u32;
+            any = true;
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    let mut captured = vec![false; body.blocks[entry.index()].params.len()];
+    let capture = |owner: &[u32], value: Value, captured: &mut [bool]| {
+        let index = owner[value.index()];
+        if index != NO_OWNER {
+            captured[index as usize] = true;
+        }
+    };
+    for block in &cfg.rpo {
+        for inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    args,
+                } => {
+                    let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
+                    let result = body.inst_results(*inst)[0];
+                    match (a, b) {
+                        (NO_OWNER, NO_OWNER) => {}
+                        (x, NO_OWNER) | (NO_OWNER, x) => owner[result.index()] = x,
+                        _ => {
+                            capture(&owner, args[0], &mut captured);
+                            capture(&owner, args[1], &mut captured);
+                        }
+                    }
+                }
+                InstData::Cast {
+                    op: nanorust_ir::CastOp::Bitcast,
+                    arg,
+                    ..
+                } => {
+                    let result = body.inst_results(*inst)[0];
+                    owner[result.index()] = owner[arg.index()];
+                }
+                InstData::Load { .. } | InstData::Icmp { .. } => {}
+                InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                    capture(&owner, args[2], &mut captured)
+                }
+                InstData::Store { args, .. } => capture(&owner, args[0], &mut captured),
+                _ => {
+                    body.for_each_arg(*inst, |value| capture(&owner, value, &mut captured));
+                    if data.is_terminator() {
+                        crate::cfg::for_each_successor(body, *inst, |call| {
+                            for value in body.block_call_args(call) {
+                                capture(&owner, *value, &mut captured);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if planted {
+        captured.iter_mut().for_each(|flag| *flag = false);
+    }
+    for index in owner.iter_mut() {
+        if *index != NO_OWNER && captured[*index as usize] {
+            *index = NO_OWNER;
+        }
+    }
+    owner
 }

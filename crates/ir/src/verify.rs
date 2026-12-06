@@ -127,6 +127,7 @@ fn check_sig(location: Location, sig: &Signature) -> Result<(), VerifyError> {
             ParamKind::Plain => true,
             ParamKind::Zext | ParamKind::Sext => param.ty.is_int() && param.ty != Type::Ptr,
             ParamKind::Sret => param.ty == Type::Ptr && index == 0,
+            ParamKind::NoAlias { .. } => param.ty == Type::Ptr,
             ParamKind::Vector => matches!(param.ty, Type::I64 | Type::I128),
             ParamKind::ByVal { align, .. } => param.ty == Type::Ptr && align.is_power_of_two() && align <= ALIGN_BYTES_MAX,
         };
@@ -139,7 +140,7 @@ fn check_sig(location: Location, sig: &Signature) -> Result<(), VerifyError> {
             ParamKind::Plain => true,
             ParamKind::Zext | ParamKind::Sext => param.ty.is_int() && param.ty != Type::Ptr,
             ParamKind::Vector => matches!(param.ty, Type::I64 | Type::I128),
-            ParamKind::Sret | ParamKind::ByVal { .. } => false,
+            ParamKind::Sret | ParamKind::NoAlias { .. } | ParamKind::ByVal { .. } => false,
         };
         if !valid {
             return fail(location, VerifyReason::ParamKindInvalid { index });

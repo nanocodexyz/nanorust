@@ -50,13 +50,11 @@ fn canonical(body: &Body, data: InstData) -> InstData {
     }
 }
 
-pub fn run(_module: &Module, body: &mut Body) -> bool {
+pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     hoist_constants(body);
     let cfg = Cfg::new(body);
-    let memory = Memory {
-        escaped: escaped_slots(body, &cfg),
-    };
+    let memory = Memory::with_noalias(escaped_slots(body, &cfg), body, &cfg, noalias);
     let mut repl = Repl::new(body);
     let mut table: HashMap<InstData, Inst, crate::util::FxBuild> = HashMap::default();
     let mut undo: Vec<(InstData, Option<Inst>)> = Vec::new();

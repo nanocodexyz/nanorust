@@ -454,6 +454,17 @@ impl Parser {
         } else if self.is_keyword("sret") {
             self.at += 1;
             ParamKind::Sret
+        } else if self.is_keyword("noalias") {
+            self.at += 1;
+            let bytes = if self.is_punct('(') {
+                self.punct('(')?;
+                let bytes = self.u32()?;
+                self.punct(')')?;
+                bytes
+            } else {
+                0
+            };
+            ParamKind::NoAlias { bytes }
         } else if self.is_keyword("vector") {
             self.at += 1;
             ParamKind::Vector

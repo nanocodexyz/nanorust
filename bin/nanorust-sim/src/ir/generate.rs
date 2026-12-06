@@ -1,6 +1,7 @@
 use nanorust_ir::{
-    AtomicOrdering, BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Lanes, Linkage, MemFlags,
-    Module, OverflowOp, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp, VectorShiftOp, Visibility, X86Op,
+    AbiParam, AtomicOrdering, BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Lanes, Linkage,
+    MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp, VectorShiftOp, Visibility,
+    X86Op,
 };
 use nanorust_sim_core::Prng;
 
@@ -14,6 +15,8 @@ pub const LOOP_ITERATIONS_MAX: u64 = 6;
 pub const SLOTS_MAX: u64 = 3;
 pub const SLOT_BYTES: u32 = 64;
 pub const RECORD_BYTES: u32 = 32;
+pub const NOALIAS_PER_MILLE: u64 = 300;
+pub const NOALIAS_SEED_SALT: u64 = 0x6e6f_616c_6961_7300;
 pub const MERGE_PARAMS_MAX: u64 = 3;
 pub const CALLS_PER_FUNCTION_MAX: u32 = 3;
 pub const LOOP_MULTIPLIER_MAX: u64 = 64;
@@ -80,6 +83,8 @@ struct FunctionGen<'a> {
     slots: Vec<StackSlot>,
     callees: &'a [(FuncId, Signature, u64, SigId)],
     datas: Vec<(DataId, bool)>,
+    noalias: Option<Value>,
+    cell: DataId,
     calls: u32,
     multiplier: u64,
     cost: u64,
@@ -117,6 +122,20 @@ pub fn generate(seed: u64) -> Generated {
         });
         datas.push((id, tls));
     }
+    let cell = module.declare_data(Data {
+        name: "cell".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: true,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: Vec::new(),
+        }),
+    });
+    let mut side = Prng::new(seed ^ NOALIAS_SEED_SALT);
     let mut exports = Vec::new();
     for index in 0..count {
         let export = index + 1 == count || prng.chance(400);
@@ -132,13 +151,21 @@ pub fn generate(seed: u64) -> Generated {
             }
             returns
         };
-        let sig = Signature::new(&params, &returns);
+        let mut sig = Signature::new(&params, &returns);
+        let noalias = !export && side.chance(NOALIAS_PER_MILLE);
+        if noalias {
+            sig.params.push(AbiParam {
+                ty: Type::Ptr,
+                kind: ParamKind::NoAlias { bytes: SLOT_BYTES },
+            });
+        }
         let linkage = if export { Linkage::Export } else { Linkage::Local };
         let id = module.declare_func(&format!("f{index}"), sig.clone(), linkage, Visibility::Default);
         let sig_id = module.add_sig(sig.clone());
         let mut builder = FunctionBuilder::new(&sig);
         let entry = builder.entry_block();
-        let pool: Vec<Value> = builder.block_params(entry).to_vec();
+        let mut pool: Vec<Value> = builder.block_params(entry).to_vec();
+        let noalias = if noalias { pool.pop() } else { None };
         let mut function = FunctionGen {
             features,
             scalars: scalars.clone(),
@@ -147,6 +174,8 @@ pub fn generate(seed: u64) -> Generated {
             slots: Vec::new(),
             callees: &declared,
             datas: datas.clone(),
+            noalias,
+            cell,
             calls: 0,
             multiplier: 1,
             cost: 0,
@@ -369,10 +398,19 @@ impl FunctionGen<'_> {
     }
 
     fn region_count(&self) -> usize {
-        self.slots.len() + self.datas.len()
+        self.slots.len() + self.datas.len() + usize::from(self.noalias.is_some())
     }
 
     fn region_addr(&mut self, builder: &mut FunctionBuilder, region: usize, offset: i32) -> Value {
+        if let Some(base) = self.noalias
+            && region == self.slots.len() + self.datas.len()
+        {
+            if offset == 0 {
+                return base;
+            }
+            let delta = builder.iconst(Type::Ptr, u128::from(offset as u32));
+            return builder.binary(BinaryOp::Iadd, base, delta);
+        }
         if region < self.slots.len() {
             return builder.stack_addr(self.slots[region], offset);
         }
@@ -594,8 +632,9 @@ impl FunctionGen<'_> {
         } else {
             2
         };
+        let escapes = if self.noalias.is_some() { 10 } else { 0 };
         let made = match self.prng.weighted(&[
-            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2,
+            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2, escapes,
         ]) {
             0 => self.binary(builder, ty),
             1 => self.unary(builder, ty),
@@ -646,7 +685,21 @@ impl FunctionGen<'_> {
                     return;
                 }
                 self.cost += self.multiplier * cost;
-                let args: Vec<Value> = sig.param_types().iter().map(|ty| self.value(builder, *ty)).collect();
+                let mut fresh: Option<Value> = None;
+                let mut args: Vec<Value> = Vec::with_capacity(sig.params.len());
+                for param in &sig.params {
+                    if matches!(param.kind, ParamKind::NoAlias { .. }) {
+                        let slot = builder.create_slot(SLOT_BYTES, 8);
+                        let addr = builder.stack_addr(slot, 0);
+                        let zero = builder.iconst(Type::I8, 0);
+                        let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+                        builder.memset(addr, zero, length);
+                        fresh = Some(addr);
+                        args.push(addr);
+                    } else {
+                        args.push(self.value(builder, param.ty));
+                    }
+                }
                 let results = if self.prng.chance(300) {
                     let target = builder.func_addr(callee);
                     builder.call_indirect(sig_id, target, &args, &sig.return_types())
@@ -655,6 +708,11 @@ impl FunctionGen<'_> {
                 };
                 self.calls += 1;
                 self.pool.extend(results);
+                if let Some(addr) = fresh {
+                    let offset = self.prng.below(u64::from(SLOT_BYTES / 8)) * 8;
+                    let seen = builder.load(Type::I64, MemFlags::aligned(8), addr, i32::try_from(offset).expect("small"));
+                    self.pool.push(seen);
+                }
                 return;
             }
             12 => {
@@ -707,9 +765,34 @@ impl FunctionGen<'_> {
                 Some(value) => value,
                 None => return,
             },
+            17 => match self.escape(builder, ty) {
+                Some(value) => value,
+                None => return,
+            },
             _ => self.constant(builder, ty),
         };
         self.pool.push(made);
+    }
+
+    fn escape(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Option<Value> {
+        let base = self.noalias?;
+        if !ty.is_int() || ty.bytes() > 8 {
+            return None;
+        }
+        let bytes = ty.bytes();
+        let offset = i32::try_from(self.prng.below(u64::from(SLOT_BYTES / bytes)) * u64::from(bytes)).expect("small");
+        let before = builder.load(ty, MemFlags::aligned(bytes), base, offset);
+        let cell = builder.data_addr(self.cell, 0);
+        let volatile = MemFlags {
+            align_log2: 3,
+            volatile: true,
+        };
+        builder.store(volatile, base, cell, 0);
+        let copy = builder.load(Type::Ptr, MemFlags::aligned(8), cell, 0);
+        let value = self.value(builder, ty);
+        builder.store(MemFlags::aligned(bytes), value, copy, offset);
+        self.pool.push(before);
+        Some(builder.load(ty, MemFlags::aligned(bytes), base, offset))
     }
 
     fn record(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Option<Value> {
