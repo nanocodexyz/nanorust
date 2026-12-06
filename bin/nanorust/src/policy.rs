@@ -125,11 +125,27 @@ pub fn classify(exit_code: Option<i32>, stderr: &str) -> Failure {
         let rest = &stderr[at + UNSUPPORTED_MARKER.len()..];
         return Failure::Unsupported(clip(&unescape_json_fragment(rest)));
     }
-    let panicked = stderr
-        .lines()
-        .find_map(|line| line.split_once(" panicked at ").map(|(_, at)| at.to_string()));
-    if let Some(at) = panicked {
-        return Failure::Backend(clip(&format!("backend panicked at {}", unescape_json_fragment(&at))));
+    let lines: Vec<&str> = stderr.lines().collect();
+    let panicked = lines
+        .iter()
+        .enumerate()
+        .find_map(|(index, line)| line.split_once(" panicked at ").map(|(_, at)| (index, at)));
+    if let Some((index, at)) = panicked {
+        let (location, next) = match at.split_once("\\n") {
+            Some((location, rest)) => (unescape_json_fragment(location), unescape_json_fragment(rest)),
+            None => (
+                unescape_json_fragment(at),
+                lines.get(index + 1).map_or(String::new(), |line| line.to_string()),
+            ),
+        };
+        let location = location.trim().trim_end_matches(':');
+        let message =
+            Some(next.trim()).filter(|line| !line.is_empty() && !line.starts_with("note:") && !line.starts_with("stack backtrace:"));
+        let reason = match message {
+            Some(message) => format!("backend panicked at {location}: {message}"),
+            None => format!("backend panicked at {location}"),
+        };
+        return Failure::Backend(clip(&reason));
     }
     match exit_code {
         None => return Failure::Backend("backend killed by a signal".to_string()),
