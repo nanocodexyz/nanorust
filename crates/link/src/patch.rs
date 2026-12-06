@@ -709,12 +709,14 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
 }
 
 pub fn try_patch(arguments: &[String], options: &Options, files: &dyn Files, output: &mut dyn OutputFile) -> Result<Outcome, String> {
-    let bytes = files.read(&state_path(&options.output)).ok_or("no state from a previous link")?;
+    let bytes = files
+        .read(&output.state_path(&options.output))
+        .ok_or("no state from a previous link")?;
     let old = State::parse(bytes).ok_or("state from a previous link is unreadable")?;
     if old.header.fingerprint != state::fingerprint(arguments) {
         return Err("link arguments changed".to_string());
     }
-    if files.identity(&options.output) != Some(old.output_identity) || old.output_identity[0] != old.header.output_bytes {
+    if output.identity(&options.output) != Some(old.output_identity) || old.output_identity[0] != old.header.output_bytes {
         return Err("the output changed since the last link".to_string());
     }
     let mut linker = Linker::new(options, files);

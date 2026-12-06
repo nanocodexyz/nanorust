@@ -104,12 +104,50 @@ impl MappedOutput {
     }
 }
 
+fn stable_directory(path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    match parent.file_name() {
+        Some(name) if name == "out" => parent.parent().unwrap_or(parent).to_path_buf(),
+        _ => parent.to_path_buf(),
+    }
+}
+
+fn stable_path(path: &str, suffix: &str) -> String {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or_else(|| "a.out".into(), |name| name.to_string_lossy().into_owned());
+    stable_directory(path)
+        .join(format!("{name}.{suffix}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn image_path(path: &str) -> String {
+    stable_path(path, "nanorust-image")
+}
+
+fn incremental_enabled() -> bool {
+    !std::env::var("NANORUST_LD_INCREMENTAL").is_ok_and(|value| value == "0")
+}
+
 impl OutputFile for MappedOutput {
+    fn state_path(&self, path: &str) -> String {
+        stable_path(path, "nanorust-link")
+    }
+
+    fn identity(&self, path: &str) -> Option<[u64; 3]> {
+        identity_of(&image_path(path))
+    }
+
     fn existing(&mut self, path: &str, bytes: u64) -> Option<&mut [u8]> {
-        if std::env::var("NANORUST_LD_INCREMENTAL").is_ok_and(|value| value == "0") {
+        if !incremental_enabled() {
             return None;
         }
-        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let file = OpenOptions::new().read(true).write(true).open(image_path(path)).ok()?;
         if file.metadata().ok()?.len() != bytes || bytes == 0 {
             return None;
         }
@@ -137,7 +175,8 @@ impl OutputFile for MappedOutput {
 
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String> {
         self.retiring = retire_output(path);
-        let _ = std::fs::remove_file(nanorust_link::state_path(path));
+        let _ = std::fs::remove_file(self.state_path(path));
+        let _ = std::fs::remove_file(image_path(path));
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -206,8 +245,22 @@ fn fallback(arguments: &[String], reason: &str) -> ExitCode {
 }
 
 fn save_state(path: &str, mut state: Vec<u8>) {
-    let state_path = nanorust_link::state_path(path);
-    let Some(identity) = identity_of(path) else {
+    let state_path = stable_path(path, "nanorust-link");
+    let image = image_path(path);
+    if !incremental_enabled() {
+        return;
+    }
+    if !std::path::Path::new(path).exists() {
+        let _ = std::fs::hard_link(&image, path);
+    }
+    if identity_of(&image) != identity_of(path) {
+        let _ = std::fs::remove_file(&image);
+        if std::fs::hard_link(path, &image).is_err() {
+            let _ = std::fs::remove_file(&state_path);
+            return;
+        }
+    }
+    let Some(identity) = identity_of(&image) else {
         let _ = std::fs::remove_file(&state_path);
         return;
     };
@@ -289,7 +342,11 @@ fn main() -> ExitCode {
             if stats {
                 eprintln!("nanorust-ld total_ms={:.1}", start.elapsed().as_secs_f64() * 1e3);
             }
-            log(&format!("linked {path} bytes={bytes} us={}", start.elapsed().as_micros()));
+            log(&format!(
+                "linked {path} bytes={bytes} us={} {}",
+                start.elapsed().as_micros(),
+                notes.join("; ")
+            ));
             ExitCode::SUCCESS
         }
         Ok(Outcome::Patched { path, changed, state }) => {

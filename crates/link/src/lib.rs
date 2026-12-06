@@ -34,6 +34,14 @@ pub trait OutputFile {
     fn existing(&mut self, _path: &str, _bytes: u64) -> Option<&mut [u8]> {
         None
     }
+
+    fn state_path(&self, path: &str) -> String {
+        patch::state_path(path)
+    }
+
+    fn identity(&self, _path: &str) -> Option<[u64; 3]> {
+        None
+    }
 }
 
 pub struct MemoryOutput {
