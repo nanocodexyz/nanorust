@@ -105,6 +105,21 @@ fn un_code(op: UnOp) -> u32 {
 impl<'tcx> Cx<'tcx> {
     pub fn bodies(&mut self, defs: &[DefId]) {
         let tcx = self.tcx;
+        if crate::env_flag("NANORUST_EXPORT_TIMING") {
+            let start = std::time::Instant::now();
+            let wanted: Vec<DefId> = defs.iter().copied().filter(|&def| wants_mir(tcx, def)).collect();
+            let filtered = start.elapsed();
+            for &def in &wanted {
+                let _ = tcx.optimized_mir(def);
+                let _ = tcx.promoted_mir(def);
+            }
+            eprintln!(
+                "nanorust-export: timing mir queries filter={:.1}ms optimized_mir={:.1}ms bodies={}",
+                filtered.as_secs_f64() * 1000.0,
+                (start.elapsed() - filtered).as_secs_f64() * 1000.0,
+                wanted.len()
+            );
+        }
         for &def in defs {
             if !wants_mir(tcx, def) {
                 continue;

@@ -1264,6 +1264,11 @@ impl<'tcx> Cx<'tcx> {
         let typing_env = TypingEnv::fully_monomorphized();
         let mcx = ModuleCx::new(tcx);
         let mut items: Vec<(String, MonoItem<'tcx>)> = Vec::new();
+        let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
+        let start = Instant::now();
+        let mut locals_time = std::time::Duration::ZERO;
+        let mut abi_time = std::time::Duration::ZERO;
+        let mut layout_time = std::time::Duration::ZERO;
         for item in mono_items {
             let symbol = match item {
                 MonoItem::Fn(instance) => tcx.symbol_name(instance).name.to_string(),
@@ -1273,21 +1278,31 @@ impl<'tcx> Cx<'tcx> {
             items.push((symbol, item));
         }
         items.sort_by(|a, b| a.0.cmp(&b.0));
+        let symbols_time = start.elapsed();
+        let count = items.len();
         for (symbol, item) in items {
             let symbol = self.b.str(&symbol);
             match item {
                 MonoItem::Fn(instance) => {
                     if locals {
+                        let local_start = Instant::now();
                         let mir = tcx.instance_mir(instance.def);
+                        let mut tys = Vec::with_capacity(mir.local_decls.len());
                         for local in mir.local_decls.iter() {
-                            let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                            tys.push(instance.instantiate_mir_and_normalize_erasing_regions(
                                 tcx,
                                 typing_env,
                                 ty::EarlyBinder::bind(tcx, local.ty),
-                            );
+                            ));
+                        }
+                        let layout_start = Instant::now();
+                        locals_time += layout_start - local_start;
+                        for ty in tys {
                             self.layout(ty);
                         }
+                        layout_time += layout_start.elapsed();
                     }
+                    let abi_start = Instant::now();
                     let def = self.def(instance.def_id());
                     let list = self.args(instance.args);
                     let kind = match instance.def {
@@ -1300,6 +1315,7 @@ impl<'tcx> Cx<'tcx> {
                         Err(_) => String::new(),
                     };
                     let sig = self.b.str(&sig_text);
+                    abi_time += abi_start.elapsed();
                     let mut args = Vec::with_capacity(fn_abi.args.len() + 1);
                     for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
                         let layout = self.layout(arg.layout.ty);
@@ -1358,6 +1374,16 @@ impl<'tcx> Cx<'tcx> {
                 }
                 MonoItem::GlobalAsm(_) => {}
             }
+        }
+        if timing {
+            eprintln!(
+                "nanorust-export: timing monos={count} symbols={:.1}ms locals={:.1}ms layouts={:.1}ms abi={:.1}ms total={:.1}ms",
+                symbols_time.as_secs_f64() * 1000.0,
+                locals_time.as_secs_f64() * 1000.0,
+                layout_time.as_secs_f64() * 1000.0,
+                abi_time.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
     }
 }

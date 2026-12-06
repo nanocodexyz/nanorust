@@ -6,11 +6,40 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+fn sections(files: &[String]) -> ExitCode {
+    let mut totals = vec![0usize; section::ALL.len()];
+    let mut bytes = 0usize;
+    for file in files {
+        let Ok(data) = std::fs::read(file) else {
+            eprintln!("nanorust-export: read {file}");
+            return ExitCode::FAILURE;
+        };
+        let Ok(record) = Record::parse(&data) else {
+            eprintln!("nanorust-export: parse {file}");
+            return ExitCode::FAILURE;
+        };
+        bytes += record.bytes();
+        for &s in section::ALL.iter() {
+            totals[s as usize] += record.section_bytes(s).len();
+        }
+    }
+    let mut sorted: Vec<(usize, &str)> = totals.iter().enumerate().map(|(at, &size)| (size, section::NAMES[at])).collect();
+    sorted.sort_by(|a, b| b.cmp(a));
+    println!("{} records {bytes} bytes", files.len());
+    for (size, name) in sorted.iter().take(30) {
+        println!("  {name:<16} {size:>12} {:>5.1}%", *size as f64 * 100.0 / bytes as f64);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, mut files)) = args.split_first() else {
         return usage();
     };
+    if command == "sections" {
+        return sections(files);
+    }
     let mut target = "";
     if command == "resolve" {
         let Some((path, rest)) = files.split_first() else {
