@@ -22,7 +22,7 @@ pub use parse::{ParseError, ParseReason, parse_module};
 pub use print::{print_function, print_module};
 pub use types::Type;
 pub use vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
-pub use verify::{Location, VerifyError, VerifyReason, verify_function, verify_module};
+pub use verify::{Location, VerifyError, VerifyReason, verify_decls, verify_function, verify_module};
 
 pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;
 pub const BLOCK_PARAMS_MAX: usize = 1 << 16;

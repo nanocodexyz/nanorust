@@ -150,6 +150,14 @@ fn check_sig(location: Location, sig: &Signature) -> Result<(), VerifyError> {
 }
 
 pub fn verify_module(module: &Module) -> Result<(), VerifyError> {
+    verify_decls(module)?;
+    for index in 0..module.funcs.len() {
+        verify_function(module, FuncId::new(index))?;
+    }
+    Ok(())
+}
+
+pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
     for (index, sig) in module.sigs.iter().enumerate() {
         check_sig(Location::Sig(index), sig)?;
     }
@@ -207,9 +215,6 @@ pub fn verify_module(module: &Module) -> Result<(), VerifyError> {
                 }
             }
         }
-    }
-    for index in 0..module.funcs.len() {
-        verify_function(module, FuncId::new(index))?;
     }
     Ok(())
 }

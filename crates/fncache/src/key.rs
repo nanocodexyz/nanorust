@@ -1,11 +1,18 @@
 use nanorust_backend::{OptLevel, Target};
 use nanorust_ir::{Callee, DataId, FuncId, InstData, Module, SigId, SymbolRef};
 use nanorust_sim_core::{Canary, armed};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 1;
+pub const KEY_SCHEMA: u32 = 2;
 pub const SALT_BYTES: usize = 32;
-const LANE_SEED: u64 = 0x6e61_6e6f_7275_7374;
+const SECRET: [u64; 5] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+];
+const BLOCK_BYTES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Key(pub [u64; 2]);
@@ -243,11 +250,33 @@ impl Keyer {
     }
 }
 
-fn digest(bytes: &[u8]) -> Key {
-    let mut low = DefaultHasher::new();
-    low.write(bytes);
-    let mut high = DefaultHasher::new();
-    high.write_u64(LANE_SEED);
-    high.write(bytes);
-    Key([low.finish(), high.finish()])
+fn mix(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    (product as u64) ^ ((product >> 64) as u64)
+}
+
+fn word(block: &[u8; BLOCK_BYTES], at: usize) -> u64 {
+    u64::from_le_bytes(block[at..at + 8].try_into().expect("eight bytes"))
+}
+
+fn absorb(lanes: &mut [u64; 4], block: &[u8; BLOCK_BYTES]) {
+    lanes[0] = mix(word(block, 0) ^ SECRET[1], word(block, 8) ^ lanes[0]);
+    lanes[1] = mix(word(block, 16) ^ SECRET[2], word(block, 24) ^ lanes[1]);
+    lanes[2] = mix(word(block, 0) ^ SECRET[3], word(block, 24) ^ lanes[2]);
+    lanes[3] = mix(word(block, 16) ^ SECRET[4], word(block, 8) ^ lanes[3]);
+}
+
+pub fn digest(bytes: &[u8]) -> Key {
+    let mut lanes = [SECRET[0], SECRET[1] ^ SECRET[4], SECRET[2], SECRET[3] ^ SECRET[4]];
+    let (blocks, rest) = bytes.as_chunks::<BLOCK_BYTES>();
+    for block in blocks {
+        absorb(&mut lanes, block);
+    }
+    let mut tail = [0u8; BLOCK_BYTES];
+    tail[..rest.len()].copy_from_slice(rest);
+    absorb(&mut lanes, &tail);
+    let length = bytes.len() as u64;
+    let low = mix(lanes[0] ^ SECRET[0] ^ length, lanes[1] ^ SECRET[1]);
+    let high = mix(lanes[2] ^ SECRET[2], lanes[3] ^ SECRET[3] ^ length.rotate_left(32));
+    Key([mix(low ^ SECRET[4], high ^ SECRET[0]), mix(high ^ SECRET[1], low ^ SECRET[2])])
 }

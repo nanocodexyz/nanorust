@@ -1,7 +1,7 @@
 use crate::key::{Key, KeyContext, Keyer};
 use crate::record::{decode, encode};
 use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
-use nanorust_ir::{FuncId, Module, verify_module};
+use nanorust_ir::{FuncId, Module, verify_decls, verify_function, verify_module};
 use std::collections::BTreeMap;
 
 pub trait RecordStore {
@@ -53,15 +53,16 @@ pub fn compile_module(
     store: &dyn RecordStore,
     stats: &mut Stats,
 ) -> Result<Vec<u8>, BackendError> {
-    verify_module(module).map_err(BackendError::Verify)?;
     let optimized;
     let module = if context.opt == OptLevel::Speed {
+        verify_module(module).map_err(BackendError::Verify)?;
         let mut copy = module.clone();
         nanorust_opt::optimize(&mut copy);
         verify_module(&copy).map_err(BackendError::Verify)?;
         optimized = copy;
         &optimized
     } else {
+        verify_decls(module).map_err(BackendError::Verify)?;
         module
     };
     let target: Target = context.target;
@@ -89,6 +90,9 @@ pub fn compile_module(
             }
         }
         stats.misses += 1;
+        if context.opt == OptLevel::None {
+            verify_function(module, func).map_err(BackendError::Verify)?;
+        }
         let generator = generator.get_or_insert_with(|| nanorust_backend::code_generator(target));
         let code = generator.compile_function(module, func, context.opt)?;
         check(&function.name, &code)?;
