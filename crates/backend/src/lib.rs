@@ -1,6 +1,6 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
-use nanorust_object::{Binding, Definition, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
+use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -10,6 +10,7 @@ pub use nanorust_object::Target;
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
 pub const EXTRA_SECTION_ALIGN_BYTES: u64 = 8;
 const OBJECT_RESERVE_SLACK: usize = 16;
+const EXTERN_LENGTH_WORDS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum OptLevel {
@@ -411,6 +412,33 @@ pub fn write_object_with(
     write_object_sections(module, target, compiled, precompiled, false)
 }
 
+fn dotted(prefix: &str, name: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + name.len());
+    out.push_str(prefix);
+    out.push('.');
+    out.push_str(name);
+    out
+}
+
+fn resolve(
+    object: &mut Object,
+    module: &Module,
+    func_symbols: &mut [Option<SymbolId>],
+    data_symbols: &mut [Option<SymbolId>],
+    target: SymbolRef,
+) -> SymbolId {
+    match target {
+        SymbolRef::Func(func) => {
+            *func_symbols[func.index()].get_or_insert_with(|| object.import(&module.funcs[func.index()].name, SymbolKind::Func))
+        }
+        SymbolRef::Data(data) => {
+            let declared = &module.datas[data.index()];
+            let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
+            *data_symbols[data.index()].get_or_insert_with(|| object.import(&declared.name, kind))
+        }
+    }
+}
+
 struct Sections {
     merged: bool,
     shared: BTreeMap<String, SectionId>,
@@ -465,14 +493,14 @@ pub fn write_object_extra(
         merged,
         shared: BTreeMap::new(),
     };
-    let mut func_symbols: Vec<SymbolId> = Vec::with_capacity(module.funcs.len());
+    let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
     let mut func_sections = Vec::with_capacity(module.funcs.len());
     let mut precompiled_sections = Vec::new();
     for (function, code) in module.funcs.iter().zip(compiled) {
         let Some(code) = code else {
             if let Some(helper) = precompiled.get(&function.name) {
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                let section = sections.get(&mut object, ".text", || format!(".text.{}", function.name), SectionKind::Text, 16);
+                let section = sections.get(&mut object, ".text", || dotted(".text", &function.name), SectionKind::Text, 16);
                 let offset = object.append(section, &helper.code, 16);
                 assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                 let symbol = object.define(
@@ -485,18 +513,18 @@ pub fn write_object_extra(
                 );
                 object.symbol_mut(symbol).visibility = visibility(helper.visibility);
                 precompiled_sections.push((section, offset, helper));
-                func_symbols.push(symbol);
+                func_symbols.push(Some(symbol));
                 func_sections.push(None);
                 continue;
             }
-            func_symbols.push(object.import(&function.name, SymbolKind::Func));
+            func_symbols.push(None);
             func_sections.push(None);
             continue;
         };
         let section = sections.get(
             &mut object,
             ".text",
-            || format!(".text.{}", function.name),
+            || dotted(".text", &function.name),
             SectionKind::Text,
             code.align,
         );
@@ -510,15 +538,15 @@ pub fn write_object_extra(
             code.code.len() as u64,
         );
         object.symbol_mut(symbol).visibility = visibility(function.visibility);
-        func_symbols.push(symbol);
+        func_symbols.push(Some(symbol));
         func_sections.push(Some((section, offset)));
     }
-    let mut data_symbols: Vec<SymbolId> = Vec::with_capacity(module.datas.len());
+    let mut data_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.datas.len());
     let mut data_sections = Vec::with_capacity(module.datas.len());
     for data in &module.datas {
         let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
         let Some(init) = &data.init else {
-            data_symbols.push(object.import(&data.name, kind));
+            data_symbols.push(None);
             data_sections.push(None);
             continue;
         };
@@ -533,7 +561,7 @@ pub fn write_object_extra(
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
         };
         let (section_name, section_kind) = match data.section.as_deref() {
-            None => (format!("{prefix}.{}", data.name), section_kind),
+            None => (dotted(prefix, &data.name), section_kind),
             Some(name) if name == ".init_array" || name.starts_with(".init_array.") => (name.to_string(), SectionKind::InitArray),
             Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => (name.to_string(), SectionKind::FiniArray),
             Some(name) if name.contains("__mod_init_func") => (name.to_string(), SectionKind::InitArray),
@@ -555,70 +583,68 @@ pub fn write_object_extra(
         };
         let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
         object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        data_symbols.push(symbol);
+        data_symbols.push(Some(symbol));
         data_sections.push(Some((section, offset)));
     }
-    let symbol_of = |target: SymbolRef| match target {
-        SymbolRef::Func(func) => func_symbols[func.index()],
-        SymbolRef::Data(data) => data_symbols[data.index()],
-    };
-    let mut by_name: std::collections::HashMap<&str, SymbolRef, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
-        std::collections::HashMap::with_capacity_and_hasher(module.funcs.len() + module.datas.len(), Default::default());
-    for (index, data) in module.datas.iter().enumerate().rev() {
-        if data_sections[index].is_some() {
-            by_name.insert(data.name.as_str(), SymbolRef::Data(nanorust_ir::DataId::new(index)));
-        }
-    }
-    for (index, function) in module.funcs.iter().enumerate().rev() {
-        if object.symbol(func_symbols[index]).definition != Definition::Undefined {
-            by_name.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
-        }
-    }
-    let as_func = |symbol: SymbolRef| match symbol {
-        SymbolRef::Func(func) => Some(func),
-        SymbolRef::Data(_) => None,
-    };
-    let as_data = |symbol: SymbolRef| match symbol {
-        SymbolRef::Data(data) => Some(data),
-        SymbolRef::Func(_) => None,
-    };
-    let mut externs: std::collections::HashMap<&str, SymbolId, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
+    let mut extern_names: Vec<&str> = Vec::new();
+    let mut extern_index: std::collections::HashMap<&str, usize, std::hash::BuildHasherDefault<nanorust_object::FastHasher>> =
         std::collections::HashMap::default();
-    for code in compiled.iter().flatten() {
-        for target in code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()) {
-            let CodeTarget::Extern(name) = target else {
-                continue;
-            };
-            if externs.contains_key(name.as_str()) {
-                continue;
-            }
-            let symbol = match (
-                by_name.get(name.as_str()).copied().and_then(as_func),
-                by_name.get(name.as_str()).copied().and_then(as_data),
-            ) {
-                (Some(func), _) => func_symbols[func.index()],
-                (None, Some(data)) => data_symbols[data.index()],
-                (None, None) => object.import(name, SymbolKind::Func),
-            };
-            externs.insert(name.as_str(), symbol);
+    let compiled_externs = compiled
+        .iter()
+        .flatten()
+        .flat_map(|code| code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()))
+        .filter_map(|target| match target {
+            CodeTarget::Extern(name) => Some(name.as_str()),
+            CodeTarget::Symbol(_) => None,
+        });
+    let precompiled_externs = precompiled_sections
+        .iter()
+        .flat_map(|(_, _, helper)| helper.relocs.iter().map(|reloc| reloc.symbol.as_str()));
+    for name in compiled_externs.chain(precompiled_externs) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = extern_index.entry(name) {
+            slot.insert(extern_names.len());
+            extern_names.push(name);
         }
     }
+    let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
+    let mut long_names = false;
+    for name in &extern_names {
+        match lengths.get_mut(name.len() / 64) {
+            Some(word) => *word |= 1 << (name.len() % 64),
+            None => long_names = true,
+        }
+    }
+    let may_extern = |name: &str| {
+        lengths
+            .get(name.len() / 64)
+            .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
+    };
+    let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
+    let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
+    let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
+    for (name, symbol) in functions.chain(statics) {
+        let Some(symbol) = *symbol else {
+            continue;
+        };
+        if !may_extern(name) {
+            continue;
+        }
+        if let Some(&at) = extern_index.get(name) {
+            matched[at] = matched[at].or(Some(symbol));
+        }
+    }
+    let extern_symbols: Vec<SymbolId> = extern_names
+        .iter()
+        .zip(&matched)
+        .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
+        .collect();
+    let extern_symbol = |name: &str| extern_symbols[extern_index[name]];
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
             assert!(reloc.offset + 4 <= helper.code.len() as u64);
-            let symbol = match (
-                by_name.get(reloc.symbol.as_str()).copied().and_then(as_func),
-                by_name.get(reloc.symbol.as_str()).copied().and_then(as_data),
-            ) {
-                (Some(func), _) => func_symbols[func.index()],
-                (None, Some(data)) => data_symbols[data.index()],
-                (None, None) => *externs
-                    .entry(reloc.symbol.as_str())
-                    .or_insert_with(|| object.import(&reloc.symbol, SymbolKind::Func)),
-            };
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
-                symbol,
+                symbol: extern_symbol(reloc.symbol.as_str()),
                 addend: reloc.addend,
                 kind: reloc.kind,
             };
@@ -632,8 +658,8 @@ pub fn write_object_extra(
         object.section_mut(section).relocations.reserve(code.relocs.len());
         for reloc in &code.relocs {
             let symbol = match &reloc.target {
-                CodeTarget::Symbol(target) => symbol_of(*target),
-                CodeTarget::Extern(name) => externs[name.as_str()],
+                CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
+                CodeTarget::Extern(name) => extern_symbol(name.as_str()),
             };
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
@@ -652,33 +678,35 @@ pub fn write_object_extra(
             continue;
         }
         let personality = code.personality.as_ref().map(|target| match target {
-            CodeTarget::Symbol(target) => symbol_of(*target),
-            CodeTarget::Extern(name) => externs[name.as_str()],
+            CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
+            CodeTarget::Extern(name) => extern_symbol(name.as_str()),
         });
         let lsda = if code.call_sites.is_empty() {
             None
         } else {
-            let bytes = nanorust_object::unwind::lsda(&code.call_sites);
             let name = &module.funcs[index].name;
             let section = sections.get(
                 &mut object,
                 ".gcc_except_table",
-                || format!(".gcc_except_table.{name}"),
+                || dotted(".gcc_except_table", name),
                 SectionKind::ReadOnly,
                 4,
             );
-            let offset = object.append(section, &bytes, 4);
+            let offset = object.append(section, &[], 4);
+            let bytes = &mut object.section_mut(section).bytes;
+            nanorust_object::unwind::lsda_into(&code.call_sites, bytes);
+            let size_bytes = bytes.len() as u64 - offset;
             Some(object.define_owned(
                 format!("__nanorust_lsda.{index}"),
                 Binding::Local,
                 SymbolKind::Data,
                 section,
                 offset,
-                bytes.len() as u64,
+                size_bytes,
             ))
         };
         object.add_frame(Frame {
-            function: func_symbols[index],
+            function: func_symbols[index].expect("compiled functions are defined"),
             size_bytes: code.code.len() as u64,
             cfi: code.cfi.clone(),
             personality,
@@ -693,7 +721,7 @@ pub fn write_object_extra(
         for reloc in relocs {
             let relocation = Relocation {
                 offset_bytes: base + u64::from(reloc.offset),
-                symbol: symbol_of(reloc.target),
+                symbol: resolve(&mut object, module, &mut func_symbols, &mut data_symbols, reloc.target),
                 addend: reloc.addend,
                 kind: RelocKind::Abs64,
             };

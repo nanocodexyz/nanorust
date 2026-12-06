@@ -73,52 +73,63 @@ fn sleb(out: &mut Vec<u8>, mut value: i64) {
 }
 
 fn uleb_len(value: u64) -> usize {
-    let mut scratch = Vec::new();
-    uleb(&mut scratch, value);
-    scratch.len()
+    let bits = (64 - value.leading_zeros()).max(1) as usize;
+    bits.div_ceil(7)
 }
 
-pub fn lsda(call_sites: &[CallSite]) -> Vec<u8> {
+pub fn lsda_into(call_sites: &[CallSite], out: &mut Vec<u8>) {
     assert!(call_sites.len() <= CALL_SITE_COUNT_MAX);
     let catches = call_sites
         .iter()
         .any(|site| site.landing_pad.is_some() && site.action == Action::CatchAll);
-    let mut table = Vec::new();
-    for site in call_sites {
-        uleb(&mut table, u64::from(site.start));
-        uleb(&mut table, u64::from(site.length));
-        uleb(&mut table, site.landing_pad.map_or(0, u64::from));
+    let fields = |site: &CallSite| {
         let action = match (site.landing_pad, site.action) {
             (Some(_), Action::CatchAll) => 1,
             _ => 0,
         };
-        uleb(&mut table, action);
-    }
+        [
+            u64::from(site.start),
+            u64::from(site.length),
+            site.landing_pad.map_or(0, u64::from),
+            action,
+        ]
+    };
+    let table_len: usize = call_sites
+        .iter()
+        .map(|site| fields(site).iter().map(|&field| uleb_len(field)).sum::<usize>())
+        .sum();
+    let table = |out: &mut Vec<u8>| {
+        for site in call_sites {
+            for field in fields(site) {
+                uleb(out, field);
+            }
+        }
+    };
     let actions: &[u8] = if catches { &[0x01, 0x00] } else { &[] };
-    let mut out = vec![0xff];
+    out.push(0xff);
     if !catches {
         out.push(0xff);
         out.push(0x01);
-        uleb(&mut out, table.len() as u64);
-        out.extend_from_slice(&table);
-        return out;
+        uleb(out, table_len as u64);
+        table(out);
+        return;
     }
     out.push(0x03);
-    let tail = 1 + uleb_len(table.len() as u64) + table.len() + actions.len();
+    let tail = 1 + uleb_len(table_len as u64) + table_len + actions.len();
     let mut base = tail + 4;
     loop {
         let header = 2 + uleb_len(base as u64);
         let padding = (4 - (header + tail) % 4) % 4;
         let next = tail + padding + 4;
         if next == base {
-            uleb(&mut out, base as u64);
+            uleb(out, base as u64);
             out.push(0x01);
-            uleb(&mut out, table.len() as u64);
-            out.extend_from_slice(&table);
+            uleb(out, table_len as u64);
+            table(out);
             out.extend_from_slice(actions);
             out.resize(out.len() + padding, 0);
             out.extend_from_slice(&[0, 0, 0, 0]);
-            return out;
+            return;
         }
         base = next;
     }
@@ -281,6 +292,7 @@ const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x0200_0000;
 const UNWIND_ARM64_MODE_DWARF: u32 = 0x0300_0000;
 const UNWIND_ARM64_MODE_FRAME: u32 = 0x0400_0000;
 const EH_ALIAS_NAME: &str = ".L$eh";
+const FDE_RESERVE_BYTES: usize = 32;
 const COMPACT_FRAMELESS_STACK_MAX_BYTES: i64 = 4095 * 16;
 const COMPACT_PAIRS: [(u16, u16, u32); 9] = [
     (19, 20, 0x1),
@@ -501,6 +513,10 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
         return Ok(());
     }
     let eh_frame: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
+    let section = &mut object.sections[eh_frame.index()];
+    section.bytes.reserve(dwarf.len() * FDE_RESERVE_BYTES);
+    section.relocations.reserve(dwarf.len() * 2);
+    object.symbols.reserve(dwarf.len());
     let mut refs: BTreeMap<SymbolId, SymbolId> = BTreeMap::new();
     let mut aliases: Vec<Option<SymbolId>> = vec![None; object.symbols.len()];
     let mut cies: Vec<(CieKey, u64)> = Vec::new();

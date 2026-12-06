@@ -346,10 +346,16 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         assert_eq!(at, stack_note_index);
     }
 
-    let mut symtab = Out::new();
-    let mut shndx = Out::new();
+    let mut symtab = Out {
+        bytes: Vec::with_capacity((symbol_order.len() + 1) * SYMBOL_SIZE_BYTES as usize),
+    };
+    let mut shndx = Out {
+        bytes: Vec::with_capacity(if needs_xindex { (symbol_order.len() + 1) * 4 } else { 0 }),
+    };
     symtab.bytes.resize(SYMBOL_SIZE_BYTES as usize, 0);
-    shndx.u32(0);
+    if needs_xindex {
+        shndx.u32(0);
+    }
     for &index in &symbol_order {
         let symbol = &object.symbols[index];
         let bind: u8 = match symbol.binding {
@@ -408,7 +414,9 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         };
         symtab.u64(value);
         symtab.u64(size);
-        shndx.u32(extended);
+        if needs_xindex {
+            shndx.u32(extended);
+        }
     }
     let symtab_name = strings.add(b".symtab");
     let at = layout.push(
