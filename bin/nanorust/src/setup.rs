@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const BACKEND_CRATE: &str = "rustc_codegen_nanorust";
+pub const SETUP_TARGET: &str = "setup";
 
 fn find_source(given: Option<&str>) -> Option<PathBuf> {
     if let Some(given) = given {
@@ -86,11 +87,34 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
     println!("building {BACKEND_CRATE} in {} with {toolchain}", source.display());
+    let source = fs::canonicalize(&source).unwrap_or(source);
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| source.join("target"))
+        .join(SETUP_TARGET);
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::home_dir().join(".cargo"));
+    let mut remaps = vec![(source.clone(), "/nanorust".to_string()), (cargo_home, "/cargo".to_string())];
+    if let Ok(environment) = crate::driver::locate_toolchain(&toolchain) {
+        remaps.push((environment.sysroot, "/sysroot".to_string()));
+    }
+    if !target.starts_with(&source) {
+        remaps.push((target.clone(), "/nanorust/target".to_string()));
+    }
+    let flags: Vec<String> = remaps
+        .iter()
+        .map(|(from, to)| format!("--remap-path-prefix={}={to}", from.display()))
+        .collect();
     let status = Command::new("cargo")
-        .args(["build", "--release", "-p", BACKEND_CRATE])
+        .args(["build", "--release", "--locked", "-p", BACKEND_CRATE])
         .current_dir(&source)
         .env("RUSTUP_TOOLCHAIN", &toolchain)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
+        .env_remove("RUSTFLAGS")
         .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .env_remove("NANORUST_WRAPPER")
         .env_remove("RUSTC")
         .status();
@@ -105,9 +129,6 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     }
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| source.join("target"));
     let built = target.join("release").join(BACKEND_FILE);
     let bytes = match fs::read(&built) {
         Ok(bytes) => bytes,
