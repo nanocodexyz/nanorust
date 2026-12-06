@@ -155,6 +155,10 @@ impl<'a> Lower<'a> {
         let Some(body) = function.body.as_ref() else {
             return unsupported("function without a body");
         };
+        let vector_sig = |sig: &Signature| sig.params.iter().chain(sig.returns.iter()).any(|param| param.ty == Type::V128);
+        if vector_sig(&function.sig) || body.values.iter().any(|value| value.ty == Type::V128) {
+            return unsupported("v128 vector values");
+        }
         for slot in &body.slots {
             if slot.align > SLOT_ALIGN_MAX_BYTES {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
