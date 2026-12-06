@@ -27,7 +27,12 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         Ok(value) if value == "1" => crates.extend(tcx.crates(()).iter().copied()),
         Ok(value) if !value.is_empty() && value != "0" => {
             let names: Vec<&str> = value.split(',').collect();
-            crates.extend(tcx.crates(()).iter().copied().filter(|&cnum| names.contains(&tcx.crate_name(cnum).as_str())));
+            crates.extend(
+                tcx.crates(())
+                    .iter()
+                    .copied()
+                    .filter(|&cnum| names.contains(&tcx.crate_name(cnum).as_str())),
+            );
         }
         _ => {}
     }

@@ -171,7 +171,7 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
             ));
         }
     }
-    if seed % SPLIT_EVERY_SEEDS == 0 {
+    if seed.is_multiple_of(SPLIT_EVERY_SEEDS) {
         check_split(seed, plugin, rustc, dir, source)?;
     }
     stats.programs += 1;
@@ -189,10 +189,24 @@ fn check_split(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str)
     let _ = std::fs::remove_dir_all(&out);
     let library_arguments = ["--crate-type", "lib", "--crate-name", "genlib", "gen.rs", "-o", "libgenlib.rlib"];
     compile(plugin, rustc, dir, &out, &library_arguments, "").map_err(|error| violation("ExportSplitLibrary", seed, error, &library))?;
-    let binary_arguments = ["--crate-type", "bin", "split.rs", "--extern", "genlib=libgenlib.rlib", "-o", "split-main"];
-    let log = compile(plugin, rustc, dir, &out, &binary_arguments, "genlib").map_err(|error| violation("ExportSplitExtern", seed, error, &binary))?;
+    let binary_arguments = [
+        "--crate-type",
+        "bin",
+        "split.rs",
+        "--extern",
+        "genlib=libgenlib.rlib",
+        "-o",
+        "split-main",
+    ];
+    let log = compile(plugin, rustc, dir, &out, &binary_arguments, "genlib")
+        .map_err(|error| violation("ExportSplitExtern", seed, error, &binary))?;
     if log.matches("nanorust-export: check").count() < 2 {
-        return Err(violation("ExportUnchecked", seed, "the extern library was not exported".to_string(), &binary));
+        return Err(violation(
+            "ExportUnchecked",
+            seed,
+            "the extern library was not exported".to_string(),
+            &binary,
+        ));
     }
     Ok(())
 }
