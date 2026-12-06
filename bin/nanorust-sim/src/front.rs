@@ -893,7 +893,7 @@ pub fn generate(seed: u64) -> String {
             }
         }
     }
-    g.out.push_str("}\n\nfn main() {\n    run();\n}\n");
+    g.out.push_str("    out(probe(g_probe()) as u64);\n}\n\nfn g_probe() -> u8 {\n    9\n}\n\nfn probe(x: u8) -> u8 {\n    x + 250\n}\n\nfn main() {\n    run();\n}\n");
     g.out
 }
 
