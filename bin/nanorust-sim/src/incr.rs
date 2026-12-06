@@ -829,6 +829,8 @@ fn run_steps(
     }
     edits.push(Edit::Revert);
     edits.push(*prng.pick(&[Edit::Instantiation, Edit::KnobBody, Edit::BodyMix]));
+    edits.push(Edit::BodyMix);
+    edits.push(Edit::KnobBody);
     let mut checkout = 0;
     let mut ws = runner.work.join("ws0");
     let write = |workspace: &Workspace, ws: &Path| {

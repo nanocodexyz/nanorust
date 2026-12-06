@@ -1235,7 +1235,11 @@ impl Gen {
             5 => {
                 let b = self.expr(ty, depth - 1);
                 let op = self.prng.pick(&["min", "max"]);
-                Expr::op(ty.clone(), format!("($0.{op}($1) + 0.0)"), vec![a, b])
+                Expr::op(
+                    ty.clone(),
+                    format!("{{ let m = $0.{op}($1); if m == 0.0 {{ 0.0 }} else {{ m }} }}"),
+                    vec![a, b],
+                )
             }
             6 => Expr::op(ty.clone(), "(-$0)", vec![a]),
             7 => {

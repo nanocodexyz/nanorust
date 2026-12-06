@@ -18,4 +18,5 @@ SIM=target/release/nanorust-sim
 "$SIM" --seeds "0..$INCR_SEEDS" --check incr "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$RUST_SEEDS" --check syntax "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$RUST_SEEDS" --check export "${SCOREBOARD[@]}"
+"$SIM" --seeds "0..$(( RUST_SEEDS * 3 ))" --check front "${SCOREBOARD[@]}"
 "$SIM" --canaries

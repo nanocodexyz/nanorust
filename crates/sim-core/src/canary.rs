@@ -122,6 +122,7 @@ pub enum Canary {
     VerifyParallelLastError,
     BinaryLosesMemflags,
     FrontDropIgnoresMoves,
+    AssertIgnoresUnwind,
 }
 
 impl Check {
@@ -269,6 +270,7 @@ impl Canary {
         Canary::VerifyParallelLastError,
         Canary::BinaryLosesMemflags,
         Canary::FrontDropIgnoresMoves,
+        Canary::AssertIgnoresUnwind,
     ];
 
     pub fn name(self) -> &'static str {
@@ -346,6 +348,7 @@ impl Canary {
             Canary::JsonSplitsSurrogates => "json-splits-surrogates",
             Canary::JournalIgnoresCtime => "journal-ignores-ctime",
             Canary::AsmSibScale => "asm-sib-scale",
+            Canary::AssertIgnoresUnwind => "assert-ignores-unwind",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
             Canary::StoreKeyIgnoresExterns => "store-key-ignores-externs",
@@ -479,6 +482,7 @@ impl Canary {
             | Canary::FncacheIgnoresImmediates
             | Canary::DirectSkipsDependents
             | Canary::WorktreeKeepsUnits => Check::Incremental,
+            Canary::AssertIgnoresUnwind => Check::RustPrograms,
         }
     }
 
