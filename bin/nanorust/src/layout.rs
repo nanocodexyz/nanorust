@@ -84,6 +84,21 @@ impl Layout {
             .join(format!("{device:x}-{inode:x}"))
     }
 
+    pub fn stat_relocated(&self, device: u64, inode: u64) -> PathBuf {
+        self.root
+            .join("stat-rel")
+            .join(format!("{:02x}", inode & 0xff))
+            .join(format!("{device:x}-{inode:x}"))
+    }
+
+    pub fn links(&self) -> PathBuf {
+        self.root.join("links")
+    }
+
+    pub fn offsets(&self, digest: &Digest) -> PathBuf {
+        fanned(self.root.join("offsets"), digest)
+    }
+
     pub fn tmp(&self) -> PathBuf {
         self.root.join("tmp")
     }

@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::store::{Store, append_line, io_at, mtime_nanos, write_atomic};
+use crate::store::{Store, append_line, io_at, mtime_nanos, replace_bytes, write_atomic};
 use crate::toolchain::{self, Toolchain};
 use nanorust::derive::{self, Facts, Identity, Kind, absolute, under};
 use nanorust::invocation::{self, Emit, Invocation};
@@ -235,15 +235,25 @@ fn attempt_limit() -> std::time::Duration {
     std::time::Duration::from_secs(seconds.max(1))
 }
 
-fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<Result<Buffered, u64>> {
+fn run_buffered(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    env: &[(&str, String)],
+    rewrite: Option<(&str, &str)>,
+) -> std::io::Result<Result<Buffered, u64>> {
     let limit = attempt_limit();
-    let mut child = rustc_command(rustc)
+    let mut command = rustc_command(rustc);
+    command
         .args(args)
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn()?;
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let out_thread = std::thread::spawn(move || {
@@ -270,8 +280,12 @@ fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Resu
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let mut stdout = out_thread.join().unwrap_or_default();
+    let mut stderr = err_thread.join().unwrap_or_default();
+    if let Some((from, to)) = rewrite {
+        stdout = replace_bytes(&stdout, from.as_bytes(), to.as_bytes());
+        stderr = replace_bytes(&stderr, from.as_bytes(), to.as_bytes());
+    }
     Ok(Ok(Buffered {
         raw: status.code(),
         code: status_code(status),
@@ -296,11 +310,13 @@ fn error_line(line: &[u8]) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_streaming_with(
     rustc: &str,
     args: &[String],
     extra: &[String],
-    env: &[(&str, &str)],
+    env: &[(&str, String)],
+    rewrite: Option<(&str, &str)>,
     skip: &std::collections::BTreeSet<Vec<u8>>,
     limit: Option<std::time::Duration>,
     hold_errors: bool,
@@ -322,16 +338,24 @@ fn run_streaming_with(
             false
         })
     });
-    let mut child_out = child.stdout.take().expect("piped stdout");
+    let out_rewrite = rewrite.map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()));
+    let child_out = child.stdout.take().expect("piped stdout");
     let out_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_out);
         let mut all = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = child_out.read(&mut buffer) {
-            if read == 0 {
-                break;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            let _ = std::io::stdout().write_all(&buffer[..read]);
-            all.extend_from_slice(&buffer[..read]);
+            let chunk = match &out_rewrite {
+                Some((from, to)) => replace_bytes(&line, from, to),
+                None => line.clone(),
+            };
+            let _ = std::io::stdout().write_all(&chunk);
+            all.extend_from_slice(&chunk);
         }
         all
     });
@@ -345,14 +369,18 @@ fn run_streaming_with(
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        if hold_errors && error_line(&line) {
-            held.extend_from_slice(&line);
-        } else if !skip.contains(&line) {
+        let rewritten = match rewrite {
+            Some((from, to)) => replace_bytes(&line, from.as_bytes(), to.as_bytes()),
+            None => line.clone(),
+        };
+        if hold_errors && error_line(&rewritten) {
+            held.extend_from_slice(&rewritten);
+        } else if !skip.contains(&rewritten) {
             let mut error = std::io::stderr();
-            let _ = error.write_all(&line);
+            let _ = error.write_all(&rewritten);
             let _ = error.flush();
         }
-        stderr.extend_from_slice(&line);
+        stderr.extend_from_slice(&rewritten);
     }
     let status = child.wait()?;
     let _ = done_sender.send(());
@@ -394,9 +422,15 @@ fn wait_native(args: &[String]) {
     }
 }
 
-fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_streaming(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    env: &[(&str, String)],
+    rewrite: Option<(&str, &str)>,
+) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     wait_native(args);
-    let streamed = run_streaming_with(rustc, args, extra, &[], &std::collections::BTreeSet::new(), None, false)?;
+    let streamed = run_streaming_with(rustc, args, extra, env, rewrite, &std::collections::BTreeSet::new(), None, false)?;
     Ok((streamed.code, streamed.stdout, streamed.stderr))
 }
 
@@ -407,11 +441,21 @@ fn in_process_fallback(stderr: &[u8], crate_name: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
 }
 
-fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &str, crate_name: &str, retry: bool) -> Compiled {
+#[allow(clippy::too_many_arguments)]
+fn compile_pipelined(
+    rustc: &str,
+    args: &[String],
+    extra: &[String],
+    env: &[(&str, String)],
+    rewrite: Option<(&str, &str)>,
+    backend: &str,
+    crate_name: &str,
+    retry: bool,
+) -> Compiled {
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
     let empty = std::collections::BTreeSet::new();
-    let attempt = match run_streaming_with(rustc, args, &with_backend, &[], &empty, Some(attempt_limit()), true) {
+    let attempt = match run_streaming_with(rustc, args, &with_backend, env, rewrite, &empty, Some(attempt_limit()), true) {
         Ok(attempt) => attempt,
         Err(error) => {
             eprintln!("nanorust: cannot run {rustc}: {error}");
@@ -478,7 +522,9 @@ fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &s
     }
     let shown: std::collections::BTreeSet<Vec<u8>> = attempt.stderr.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
     wait_native(args);
-    match run_streaming_with(rustc, args, &with_backend, &[("NANORUST_DELEGATE_LLVM", "1")], &shown, None, false) {
+    let mut fallback_env = env.to_vec();
+    fallback_env.push(("NANORUST_DELEGATE_LLVM", "1".to_string()));
+    match run_streaming_with(rustc, args, &with_backend, &fallback_env, rewrite, &shown, None, false) {
         Ok(rerun) => Compiled {
             code: rerun.code,
             stdout: rerun.stdout,
@@ -512,6 +558,8 @@ fn compile(
     args: &[String],
     llvm_args: &[String],
     extra: &[String],
+    env: &[(&str, String)],
+    rewrite: Option<(&str, &str)>,
     choice: &Choice,
     backend: Option<&str>,
     crate_name: &str,
@@ -522,7 +570,7 @@ fn compile(
         && let Some(reason) = remembered
     {
         eprintln!("{}", policy::warning_line(crate_name, reason));
-        return match run_streaming(rustc, llvm_args, extra) {
+        return match run_streaming(rustc, llvm_args, extra, env, rewrite) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
                 stdout,
@@ -547,6 +595,8 @@ fn compile(
             rustc,
             args,
             extra,
+            env,
+            rewrite,
             backend.expect("nanorust choice has a backend"),
             crate_name,
             args != llvm_args,
@@ -556,7 +606,7 @@ fn compile(
         let backend = backend.expect("nanorust choice has a backend");
         let mut with_backend = extra.to_vec();
         with_backend.push(format!("-Zcodegen-backend={backend}"));
-        let reason = match run_buffered(rustc, args, &with_backend).and_then(|ran| {
+        let reason = match run_buffered(rustc, args, &with_backend, env, rewrite).and_then(|ran| {
             ran.map_err(|seconds| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("backend took over {seconds}s")))
         }) {
             Ok(Buffered {
@@ -590,7 +640,7 @@ fn compile(
         };
         let line = policy::warning_line(crate_name, &reason);
         eprintln!("{line}");
-        return match run_streaming(rustc, llvm_args, extra) {
+        return match run_streaming(rustc, llvm_args, extra, env, rewrite) {
             Ok((code, stdout, stderr)) => Compiled {
                 code,
                 stdout,
@@ -610,7 +660,7 @@ fn compile(
             }
         };
     }
-    match run_streaming(rustc, llvm_args, extra) {
+    match run_streaming(rustc, llvm_args, extra, env, rewrite) {
         Ok((code, stdout, stderr)) => Compiled {
             code,
             stdout,
@@ -698,8 +748,63 @@ fn discover_roots(invocation: &Invocation, toolchain: &Toolchain, cwd: &str) -> 
     Roots::new(&unique).map_err(|error| error.to_string())
 }
 
+fn native_search_file(name: &str) -> bool {
+    if name.contains(".so.") {
+        return true;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return true;
+    };
+    matches!(
+        ext,
+        "a" | "so"
+            | "dylib"
+            | "lib"
+            | "dll"
+            | "rlib"
+            | "tbd"
+            | "o"
+            | "obj"
+            | "ld"
+            | "lds"
+            | "x"
+            | "def"
+            | "ver"
+            | "exp"
+            | "res"
+            | "bc"
+            | "sl"
+            | "lo"
+    )
+}
+
 pub struct Machine<'a> {
     pub store: &'a Store,
+    pub ws_alias: Option<String>,
+    pub target_root: Option<String>,
+}
+
+impl<'a> Machine<'a> {
+    pub fn plain(store: &'a Store) -> Machine<'a> {
+        Machine {
+            store,
+            ws_alias: None,
+            target_root: None,
+        }
+    }
+
+    pub fn for_roots(store: &'a Store, roots: &Roots) -> Machine<'a> {
+        let target_root = roots.get(Root::Target).map(str::to_string);
+        let ws_alias = roots
+            .get(Root::Ws)
+            .filter(|ws| store.ws_alias_allowed(ws, target_root.as_deref()))
+            .map(|ws| store.ws_alias_path(ws));
+        Machine {
+            store,
+            ws_alias,
+            target_root,
+        }
+    }
 }
 
 impl Facts for Machine<'_> {
@@ -714,6 +819,14 @@ impl Facts for Machine<'_> {
     }
 
     fn digest(&self, path: &str) -> Result<Digest, String> {
+        if let (Some(alias), Some(target)) = (&self.ws_alias, &self.target_root)
+            && under(path, target)
+        {
+            return self
+                .store
+                .file_digest_relocating(Path::new(path), alias)
+                .map_err(|error| error.to_string());
+        }
         self.store.file_digest(Path::new(path)).map_err(|error| error.to_string())
     }
 
@@ -730,6 +843,10 @@ impl Facts for Machine<'_> {
             Ok(entries) => entries
                 .filter_map(Result::ok)
                 .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    if !native_search_file(&name) {
+                        return None;
+                    }
                     let metadata = fs::metadata(entry.path()).ok()?;
                     let path = entry.path().into_os_string().into_string().ok()?;
                     metadata.is_file().then_some((path, metadata.len()))
@@ -838,7 +955,7 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         backend: &backend_identity,
         linker: &linker,
     };
-    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine { store })?;
+    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine::for_roots(store, &roots))?;
     let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
     let syntax = match roots.get(Root::Ws) {
         Some(ws) if under(&root_file, ws) => crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws),
@@ -865,7 +982,7 @@ fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
 fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
-        let machine = Machine { store };
+        let machine = Machine::for_roots(store, &prepared.roots);
         let facts = crate::neutral::Neutral::new(&machine, &prepared.neutral);
         if manifest.digest() != manifest_digest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &facts) {
             continue;
@@ -929,7 +1046,13 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
             continue;
         }
         store
-            .restore_blob(&output.digest, output.bytes, &out_dir.join(&output.name), output.executable)
+            .restore_blob_for_ws(
+                &output.digest,
+                output.bytes,
+                &out_dir.join(&output.name),
+                output.executable,
+                prepared.roots.get(Root::Ws),
+            )
             .map_err(|error| error.to_string())?;
     }
     if let Some(digest) = &action.dep_info {
@@ -1007,7 +1130,14 @@ fn record(
             continue;
         }
         let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let (digest, bytes) = store.ingest(&path, &prepared.roots, &mut held).map_err(|error| error.to_string())?;
+        let ws_alias = prepared
+            .roots
+            .get(Root::Ws)
+            .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
+            .map(|ws| store.ws_alias_path(ws));
+        let (digest, bytes) = store
+            .ingest_relocating(&path, &prepared.roots, &mut held, ws_alias.as_deref())
+            .map_err(|error| error.to_string())?;
         outputs.push(Output {
             name,
             digest,
@@ -1038,7 +1168,7 @@ fn conclude(
     if recording.hold_all {
         held = [true; 4];
     }
-    let machine = Machine { store };
+    let machine = Machine::for_roots(store, &recording.roots);
     let facts = crate::neutral::Neutral::new(&machine, &recording.neutral);
     let manifest = derive::manifest(
         dep_info_text,
@@ -1281,7 +1411,13 @@ fn recorded_job(job: &Path) -> Result<(), String> {
         if metadata.len() != bytes || mtime_nanos(&metadata) != mtime {
             return Err(format!("{name} changed after the compile"));
         }
-        let (digest, ingested) = store.ingest(&path, &roots, &mut held).map_err(|error| error.to_string())?;
+        let ws_alias = roots
+            .get(Root::Ws)
+            .filter(|ws| store.ws_alias_allowed(ws, roots.get(Root::Target)))
+            .map(|ws| store.ws_alias_path(ws));
+        let (digest, ingested) = store
+            .ingest_relocating(&path, &roots, &mut held, ws_alias.as_deref())
+            .map_err(|error| error.to_string())?;
         let after = fs::metadata(&path).map_err(|error| error.to_string())?;
         if ingested != bytes || after.len() != bytes || mtime_nanos(&after) != mtime {
             return Err(format!("{name} changed while it was stored"));
@@ -1706,17 +1842,53 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 invocation.incremental.as_deref(),
                 &prepared.cwd,
             );
+            let ws_alias = prepared
+                .roots
+                .get(Root::Ws)
+                .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
+                .and_then(|ws| store.ensure_ws_alias(ws).ok().map(|alias| (ws.to_string(), alias)));
+            let mut alias_env: Vec<(&str, String)> = Vec::new();
+            let mut compile_extra = extra.clone();
+            if let Some((ws, alias)) = &ws_alias {
+                compile_extra.push(format!("--remap-path-prefix={alias}={REMAPPED_WS}"));
+                for name in ["CARGO_MANIFEST_DIR", "CARGO_MANIFEST_PATH"] {
+                    if let Ok(value) = std::env::var(name)
+                        && under(&value, ws)
+                    {
+                        alias_env.push((name, format!("{alias}{}", &value[ws.len()..])));
+                    }
+                }
+            }
+            let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
                 rustc,
                 args,
                 &llvm_args,
-                &extra,
+                &compile_extra,
+                &alias_env,
+                rewrite,
                 &choice,
                 backend_argument.as_deref(),
                 &invocation.crate_name,
                 remembered.as_deref(),
                 pipelined,
             );
+            if compiled.code == 0
+                && let Some((ws, alias)) = &ws_alias
+            {
+                let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
+                for (emit, name) in invocation.outputs() {
+                    if emit == Emit::DepInfo {
+                        let dep_path = out_dir.join(&name);
+                        if let Ok(text) = fs::read_to_string(&dep_path)
+                            && text.contains(alias.as_str())
+                        {
+                            let cleaned = text.replace(alias.as_str(), ws.as_str());
+                            let _ = write_atomic(&dep_path, cleaned.as_bytes(), 0o644);
+                        }
+                    }
+                }
+            }
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
             if let Some(lineage) = &lineage
@@ -1782,6 +1954,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 args,
                 &llvm_args,
                 &extra,
+                &[],
+                None,
                 &choice,
                 backend_argument.as_deref(),
                 &invocation.crate_name,

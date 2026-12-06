@@ -1,5 +1,5 @@
 use crate::config::Config;
-use crate::store::{Store, StoreError, append_line, io_at, temporary_name, write_atomic};
+use crate::store::{Store, StoreError, append_line, io_at, replace_bytes, temporary_name, write_atomic};
 use crate::toolchain;
 use crate::wrapper::{Machine, cargo_home, find_upwards, workspace_root};
 use nanorust::derive::{self, Directives};
@@ -7,7 +7,7 @@ use nanorust::key::{self, Manifest, ScriptFile, ScriptRun};
 use nanorust::roots::{Root, Roots, plain};
 use nanorust::sha256::Digest;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,14 +76,14 @@ fn prefix_flags(roots: Option<&Roots>) -> Vec<String> {
     flags
 }
 
-fn run_real(real: &str, args: &[String], roots: Option<&Roots>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_real(real: &str, args: &[String], roots: Option<&Roots>, rewrite: Option<(&str, &str)>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
-    run_teed(real, &name, args, roots)
+    run_teed(real, &name, args, roots, rewrite)
 }
 
 fn exec_real(real: &str, args: &[String]) -> i32 {
-    match run_real(real, args, None) {
+    match run_real(real, args, None, None) {
         Ok((code, _, _)) => code,
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");
@@ -132,7 +132,7 @@ fn prepare(config: &Config, program: &Digest) -> Result<Context, String> {
     }
     let roots = Roots::new(&unique).map_err(|error| error.to_string())?;
 
-    let env = derive::script_env(&roots, &Machine { store: &store });
+    let env = derive::script_env(&roots, &Machine::plain(&store));
     let pre_key = key::script_key(&toolchain.version, program, &env);
     if let Ok(directory) = std::env::var("NANORUST_DEBUG_KEYS") {
         let mut text = format!(
@@ -175,7 +175,7 @@ fn lookup(context: &Context) -> Option<ScriptRun> {
 }
 
 fn lookup_local(context: &Context) -> Option<ScriptRun> {
-    let machine = Machine { store: &context.store };
+    let machine = Machine::plain(&context.store);
     for (manifest_digest, path) in context.store.manifests(&context.pre_key) {
         let Ok(manifest) = context.store.read_manifest(&path) else {
             continue;
@@ -285,9 +285,22 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
         let metadata = fs::metadata(&path).map_err(|error| io_at(&path)(error).to_string())?;
         let executable = metadata.permissions().mode() & 0o111 != 0;
         let bytes = fs::read(&path).map_err(|error| io_at(&path)(error).to_string())?;
-        let relocated = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|text| derive::round_trip(&context.roots, text).ok());
+        let ws_rewrite = context
+            .roots
+            .get(Root::Ws)
+            .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
+            .map(|ws| (context.store.ws_alias_path(ws), ws));
+        let relocated = std::str::from_utf8(&bytes).ok().and_then(|text| {
+            let owned;
+            let text = match &ws_rewrite {
+                Some((alias, ws)) if text.contains(alias.as_str()) => {
+                    owned = text.replace(alias.as_str(), ws);
+                    owned.as_str()
+                }
+                _ => text,
+            };
+            derive::round_trip(&context.roots, text).ok()
+        });
         let file = match relocated {
             Some(text) => {
                 let digest = context.store.put_blob(text.as_bytes()).map_err(|error| error.to_string())?;
@@ -325,7 +338,7 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
         &context.package,
         &held,
         started_nanos,
-        &Machine { store: &context.store },
+        &Machine::plain(&context.store),
     )?;
     let run = ScriptRun {
         directories,
@@ -354,7 +367,13 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     })
 }
 
-fn run_teed(program: &Path, name: &Path, args: &[String], roots: Option<&Roots>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_teed(
+    program: &Path,
+    name: &Path,
+    args: &[String],
+    roots: Option<&Roots>,
+    rewrite: Option<(&str, &str)>,
+) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
     command.arg0(name).args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -375,28 +394,42 @@ fn run_teed(program: &Path, name: &Path, args: &[String], roots: Option<&Roots>)
         }
     }
     let mut child = command.spawn()?;
-    let mut child_err = child.stderr.take().expect("piped stderr");
+    let err_rewrite = rewrite.map(|(from, to)| (from.as_bytes().to_vec(), to.as_bytes().to_vec()));
+    let child_err = child.stderr.take().expect("piped stderr");
     let err_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_err);
         let mut all = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while let Ok(read) = child_err.read(&mut buffer) {
-            if read == 0 {
-                break;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
             }
-            let _ = std::io::stderr().write_all(&buffer[..read]);
-            all.extend_from_slice(&buffer[..read]);
+            let chunk = match &err_rewrite {
+                Some((from, to)) => replace_bytes(&line, from, to),
+                None => line.clone(),
+            };
+            let _ = std::io::stderr().write_all(&chunk);
+            all.extend_from_slice(&chunk);
         }
         all
     });
-    let mut child_out = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
     let mut stdout = Vec::new();
-    let mut buffer = [0u8; 8192];
-    while let Ok(read) = child_out.read(&mut buffer) {
-        if read == 0 {
-            break;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
         }
-        let _ = std::io::stdout().write_all(&buffer[..read]);
-        stdout.extend_from_slice(&buffer[..read]);
+        let chunk = match rewrite {
+            Some((from, to)) => replace_bytes(&line, from.as_bytes(), to.as_bytes()),
+            None => line.clone(),
+        };
+        let _ = std::io::stdout().write_all(&chunk);
+        stdout.extend_from_slice(&chunk);
     }
     let _ = std::io::stdout().flush();
     let status = child.wait()?;
@@ -448,7 +481,13 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
             Err(reason) => log(&config, Some(&context), "restore-failed", 0, &reason),
         }
     }
-    let (code, stdout, stderr) = match run_real(real, args, Some(&context.roots)) {
+    let ws_rewrite = context
+        .roots
+        .get(Root::Ws)
+        .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
+        .map(|ws| (context.store.ws_alias_path(ws), ws));
+    let rewrite = ws_rewrite.as_ref().map(|(alias, ws)| (alias.as_str(), *ws));
+    let (code, stdout, stderr) = match run_real(real, args, Some(&context.roots), rewrite) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");

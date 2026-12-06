@@ -597,10 +597,8 @@ pub fn cargo(args: &[String]) -> i32 {
     };
     let log_text = fs::read_to_string(&prepared.log).unwrap_or_default();
     let lto_fallback = log_text.contains(" lto fallback: ");
-    let unrescued = log_text
-        .lines()
-        .any(|line| line.starts_with("failed ") && line.contains("fallback: "));
-    if !status.success() && unrescued && !lto_fallback {
+    let had_fallback = log_text.lines().any(|line| line.contains("fallback: "));
+    if !status.success() && had_fallback && !lto_fallback {
         let _ = fs::remove_file(&prepared.log);
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,

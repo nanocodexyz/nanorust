@@ -527,6 +527,7 @@ pub fn record(
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
     let neutral_file = neutral_path(plan);
+    let mut neutral_digests: BTreeMap<String, Digest> = BTreeMap::new();
     if crate::neutral::enabled()
         && let Some(ws_path) = plan
             .worktree
@@ -544,6 +545,7 @@ pub fn record(
         } else {
             let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
         }
+        neutral_digests = digests;
     } else {
         let _ = fs::remove_file(&neutral_file);
     }
@@ -560,7 +562,7 @@ pub fn record(
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
-        let outcome = crate::worktree::record(&store, ws, key, &all, &units.outputs, target);
+        let outcome = crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests);
         if config.debug {
             match outcome {
                 Ok(rows) => eprintln!("nanorust: debug: worktree record of {rows} rows"),
