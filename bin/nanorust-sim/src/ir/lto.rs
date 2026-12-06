@@ -197,9 +197,17 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             opt: OptLevel::Speed,
             salt: [seed as u8 ^ 0x5a; SALT_BYTES],
         };
-        let image = summarize(&upstream, &context, &none, &always);
-        let decoded =
-            decode_image(&encode_image(&image, 2), THREADS).map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
+        let image = summarize(&upstream, &context, &none, &always, THREADS);
+        if encode_image(&image, 2, 1) != encode_image(&image, 2, THREADS) {
+            return Err(violation(
+                "LtoImageThreads",
+                seed,
+                "the image encodes differently on 1 and 3 threads".to_string(),
+                &upstream,
+            ));
+        }
+        let decoded = decode_image(&encode_image(&image, 2, THREADS), THREADS)
+            .map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
         if decoded != image {
             return Err(violation(
                 "LtoImageRoundTrip",

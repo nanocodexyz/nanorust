@@ -210,8 +210,11 @@ pub fn fat_lto(
     component("lto-link", start, 0);
     if let Some(path) = &image_path {
         let start = Instant::now();
-        let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept);
-        write_image(path, &encode_image(&image, nanorust_lto::CHUNK_ITEMS));
+        let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept, threads);
+        timing("summarize upstream for the LTO image", start);
+        let bytes = encode_image(&image, nanorust_lto::CHUNK_ITEMS, threads);
+        drop(image);
+        write_image(path, &bytes);
         timing("write LTO image", start);
     }
     let start = Instant::now();

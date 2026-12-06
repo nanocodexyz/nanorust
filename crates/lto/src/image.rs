@@ -100,13 +100,59 @@ impl Image {
     }
 }
 
+pub const SUMMARY_CHUNK_ITEMS: usize = 1024;
+
+fn par_map<T: Send>(count: usize, threads: usize, each: &(dyn Fn(&mut Keyer, usize) -> T + Sync)) -> Vec<T> {
+    let chunks = count.div_ceil(SUMMARY_CHUNK_ITEMS);
+    if threads <= 1 || chunks <= 1 {
+        let mut keyer = Keyer::new();
+        return (0..count).map(|index| each(&mut keyer, index)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<(usize, Vec<T>)> = Vec::with_capacity(chunks);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(chunks))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut keyer = Keyer::new();
+                    let mut done = Vec::new();
+                    loop {
+                        let chunk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if chunk >= chunks {
+                            break;
+                        }
+                        let start = chunk * SUMMARY_CHUNK_ITEMS;
+                        let end = (start + SUMMARY_CHUNK_ITEMS).min(count);
+                        done.push((chunk, (start..end).map(|index| each(&mut keyer, index)).collect::<Vec<T>>()));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            parts.extend(worker.join().expect("summary worker panicked"));
+        }
+    });
+    parts.sort_by_key(|(chunk, _)| *chunk);
+    let mut out = Vec::with_capacity(count);
+    for (_, part) in parts {
+        out.extend(part);
+    }
+    out
+}
+
 pub fn summarize(
     module: &Module,
     context: &KeyContext,
     precompiled: &BTreeMap<String, Precompiled>,
-    always_kept: &dyn Fn(&str) -> bool,
+    always_kept: &(dyn Fn(&str) -> bool + Sync),
+    threads: usize,
 ) -> Image {
-    let mut keyer = Keyer::new();
+    let hashed: Vec<Option<(Key, Vec<SymbolRef>)>> = par_map(module.funcs.len(), threads, &|keyer: &mut Keyer, index| {
+        module.funcs[index].body.as_ref()?;
+        let hash = keyer.body_hash(module, FuncId::new(index), context);
+        Some((hash, keyer.refs().to_vec()))
+    });
     let mut sigs: Vec<Signature> = Vec::new();
     let mut sig_ids: HashMap<&Signature, u32> = HashMap::new();
     let mut funcs = Vec::with_capacity(module.funcs.len());
@@ -117,12 +163,12 @@ pub fn summarize(
             (sigs.len() - 1) as u32
         });
         let refs_start = refs.len() as u32;
-        let body_hash = if function.body.is_some() {
-            let hash = keyer.body_hash(module, FuncId::new(index), context);
-            refs.extend_from_slice(keyer.refs());
-            hash
-        } else {
-            Key([0, 0])
+        let body_hash = match &hashed[index] {
+            Some((hash, function_refs)) => {
+                refs.extend_from_slice(function_refs);
+                *hash
+            }
+            None => Key([0, 0]),
         };
         funcs.push(ShellFunc {
             name: function.name.clone(),
@@ -138,8 +184,10 @@ pub fn summarize(
             refs_end: refs.len() as u32,
         });
     }
-    let func_kept = funcs.iter().map(|function| always_kept(&function.name)).collect();
-    let data_kept = module.datas.iter().map(|data| always_kept(&data.name)).collect();
+    let func_kept = par_map(funcs.len(), threads, &|_: &mut Keyer, index| always_kept(&funcs[index].name));
+    let data_kept = par_map(module.datas.len(), threads, &|_: &mut Keyer, index| {
+        always_kept(&module.datas[index].name)
+    });
     let symbols = funcs.len() + module.datas.len();
     let mut names: Vec<u32> = vec![EMPTY_SLOT; table_size(symbols)];
     let mask = names.len() - 1;
@@ -168,7 +216,56 @@ pub fn summarize(
     }
 }
 
-pub fn encode_image(image: &Image, chunk_items: usize) -> Vec<u8> {
+fn write_chunked<T: Sync>(out: &mut Writer, items: &[T], chunk_items: usize, threads: usize, encode: &(dyn Fn(&mut Writer, &T) + Sync)) {
+    let chunks = chunk_count(items.len(), chunk_items);
+    let encode_chunk = |chunk: usize| {
+        let mut part = Writer { bytes: Vec::new() };
+        let start = chunk * chunk_items;
+        for item in &items[start..(start + chunk_items).min(items.len())] {
+            encode(&mut part, item);
+        }
+        part.bytes
+    };
+    let mut parts: Vec<(usize, Vec<u8>)> = Vec::with_capacity(chunks);
+    if threads <= 1 || chunks <= 1 {
+        parts.extend((0..chunks).map(|chunk| (chunk, encode_chunk(chunk))));
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(chunks))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let chunk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if chunk >= chunks {
+                                break;
+                            }
+                            done.push((chunk, encode_chunk(chunk)));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                parts.extend(worker.join().expect("image encoder panicked"));
+            }
+        });
+        parts.sort_by_key(|(chunk, _)| *chunk);
+    }
+    out.u32(items.len() as u32);
+    let mut at = (out.bytes.len() + (chunks + 1) * 8) as u64;
+    for (_, part) in &parts {
+        out.u64(at);
+        at += part.len() as u64;
+    }
+    out.u64(at);
+    for (_, part) in parts {
+        out.bytes.extend_from_slice(&part);
+    }
+}
+
+pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8> {
     assert!((1..=CHUNK_ITEMS_MAX).contains(&chunk_items));
     let mut out = Writer { bytes: Vec::new() };
     out.bytes.extend_from_slice(IMAGE_MAGIC);
@@ -189,28 +286,28 @@ pub fn encode_image(image: &Image, chunk_items: usize) -> Vec<u8> {
     for target in &image.refs {
         out.symbol(*target);
     }
-    let starts = begin_chunks(&mut out, image.funcs.len(), chunk_items);
-    for (index, function) in image.funcs.iter().enumerate() {
-        mark_chunk(&mut out, starts, index, chunk_items);
-        out.bytes(function.name.as_bytes());
-        out.u32(function.sig);
-        out.index_of(Linkage::ALL, function.linkage);
-        out.index_of(Visibility::ALL, function.visibility);
-        out.u64(function.target_features);
-        out.index_of(InlineHint::ALL, function.inline);
-        out.u8(u8::from(function.cold));
-        out.u8(u8::from(function.has_body));
-        out.key(function.body_hash);
-        out.u32(function.refs_start);
-        out.u32(function.refs_end);
-    }
-    end_chunks(&mut out, starts, image.funcs.len(), chunk_items);
-    let starts = begin_chunks(&mut out, image.datas.len(), chunk_items);
-    for (index, data) in image.datas.iter().enumerate() {
-        mark_chunk(&mut out, starts, index, chunk_items);
-        out.data(data);
-    }
-    end_chunks(&mut out, starts, image.datas.len(), chunk_items);
+    write_chunked(
+        &mut out,
+        &image.funcs,
+        chunk_items,
+        threads,
+        &|out: &mut Writer, function: &ShellFunc| {
+            out.bytes(function.name.as_bytes());
+            out.u32(function.sig);
+            out.index_of(Linkage::ALL, function.linkage);
+            out.index_of(Visibility::ALL, function.visibility);
+            out.u64(function.target_features);
+            out.index_of(InlineHint::ALL, function.inline);
+            out.u8(u8::from(function.cold));
+            out.u8(u8::from(function.has_body));
+            out.key(function.body_hash);
+            out.u32(function.refs_start);
+            out.u32(function.refs_end);
+        },
+    );
+    write_chunked(&mut out, &image.datas, chunk_items, threads, &|out: &mut Writer, data: &Data| {
+        out.data(data)
+    });
     out.u32(image.precompiled.len() as u32);
     for (name, helper) in &image.precompiled {
         out.precompiled(name, helper);
@@ -230,31 +327,6 @@ pub const CHUNK_ITEMS_MAX: usize = 1 << 20;
 
 fn chunk_count(items: usize, chunk_items: usize) -> usize {
     items.div_ceil(chunk_items)
-}
-
-fn begin_chunks(out: &mut Writer, items: usize, chunk_items: usize) -> usize {
-    out.u32(items as u32);
-    let starts = out.bytes.len();
-    for _ in 0..=chunk_count(items, chunk_items) {
-        out.u64(0);
-    }
-    starts
-}
-
-fn patch_offset(out: &mut Writer, starts: usize, chunk: usize) {
-    let at = out.bytes.len() as u64;
-    let slot = starts + chunk * 8;
-    out.bytes[slot..slot + 8].copy_from_slice(&at.to_le_bytes());
-}
-
-fn mark_chunk(out: &mut Writer, starts: usize, index: usize, chunk_items: usize) {
-    if index.is_multiple_of(chunk_items) {
-        patch_offset(out, starts, index / chunk_items);
-    }
-}
-
-fn end_chunks(out: &mut Writer, starts: usize, items: usize, chunk_items: usize) {
-    patch_offset(out, starts, chunk_count(items, chunk_items));
 }
 
 fn read_chunked<T: Send>(
