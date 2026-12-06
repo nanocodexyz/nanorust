@@ -47,6 +47,7 @@ pub enum Canary {
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
+    StoreForgetsScriptRuns,
     AsmSibScale,
     X86FrameRealign,
     X86MagicDivide,
@@ -117,6 +118,7 @@ impl Canary {
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
+        Canary::StoreForgetsScriptRuns,
         Canary::AsmSibScale,
         Canary::X86FrameRealign,
         Canary::X86MagicDivide,
@@ -156,6 +158,7 @@ impl Canary {
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
+            Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::AsmSibScale => "asm-sib-scale",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
@@ -183,7 +186,8 @@ impl Canary {
             | Canary::ManifestDropsEnv
             | Canary::VerifyKeepsDurations
             | Canary::VerifyIgnoresStdout
-            | Canary::RemoteAcceptsWrongBlob => Check::StoreKeys,
+            | Canary::RemoteAcceptsWrongBlob
+            | Canary::StoreForgetsScriptRuns => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase

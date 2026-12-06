@@ -1,6 +1,6 @@
 use crate::http::Remote;
 use crate::store::{Store, write_atomic};
-use nanorust::key::{self, Action, ScriptRun};
+use nanorust::key;
 use nanorust::remote::{self, Object};
 use nanorust::sha256::Digest;
 use std::fs;
@@ -39,15 +39,7 @@ pub fn object_path(store: &Store, object: &Object) -> PathBuf {
 }
 
 fn blobs_of(bytes: &[u8]) -> Vec<Digest> {
-    if let Ok(action) = Action::decode(bytes) {
-        let mut out: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
-        out.extend(action.dep_info);
-        return out;
-    }
-    if let Ok(run) = ScriptRun::decode(bytes) {
-        return run.files.iter().map(|file| file.digest).collect();
-    }
-    Vec::new()
+    key::action_blobs(bytes).unwrap_or_default()
 }
 
 impl Mirror {
@@ -138,6 +130,9 @@ impl Mirror {
     }
 
     pub fn push(&self, store: &Store, pre_key: &Digest, manifest: &Digest) -> Result<usize, String> {
+        if self.present(&Object::Manifest(*pre_key, *manifest)) {
+            return Ok(0);
+        }
         let action = Object::Action(key::action_key(pre_key, manifest));
         let action_bytes = fs::read(object_path(store, &action)).map_err(|error| error.to_string())?;
         let mut sent = 0usize;

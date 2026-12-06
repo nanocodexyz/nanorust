@@ -1,4 +1,5 @@
 use crate::{Stats, Violation};
+use nanorust::key::{Action, Backend, Output, ScriptFile, ScriptRun, action_blobs};
 use nanorust::remote::{Object, check_upload, parse_path, path_of};
 use nanorust::sha256::{Digest, digest};
 use nanorust_sim_core::{Check, Prng};
@@ -57,8 +58,75 @@ fn mangle(path: &str, prng: &mut Prng) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+pub const FILES_MAX: u64 = 4;
+
+fn record_bytes(prng: &mut Prng) -> (Vec<u8>, Vec<Digest>, &'static str) {
+    let count = prng.below(FILES_MAX + 1) as usize;
+    let digests: Vec<Digest> = (0..count).map(|_| random_digest(prng)).collect();
+    if prng.chance(500) {
+        let run = ScriptRun {
+            directories: vec!["gen".to_string()],
+            files: digests
+                .iter()
+                .enumerate()
+                .map(|(index, digest)| ScriptFile {
+                    path: format!("gen/file{index}.rs"),
+                    digest: *digest,
+                    bytes: prng.below(1 << 20),
+                    executable: prng.chance(100),
+                    relocated: prng.chance(300),
+                })
+                .collect(),
+            stdout: b"cargo:rerun-if-changed=build.rs\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        return (run.encode(), digests, "script run");
+    }
+    let dep_info = (!digests.is_empty() && prng.chance(700)).then(|| digests[digests.len() - 1]);
+    let outputs = digests.len() - usize::from(dep_info.is_some());
+    let action = Action {
+        backend: if prng.chance(500) { Backend::Nanorust } else { Backend::Llvm },
+        fallback: None,
+        outputs: (0..outputs)
+            .map(|index| Output {
+                name: format!("libdemo{index}.rlib"),
+                digest: digests[index],
+                bytes: prng.below(1 << 20),
+                executable: false,
+            })
+            .collect(),
+        dep_info,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    let mut expected = digests[..outputs].to_vec();
+    expected.extend(dep_info);
+    (action.encode(), expected, "action")
+}
+
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let mut prng = Prng::new(seed ^ 0x6d69_7272);
+    for _ in 0..OBJECTS_PER_SEED {
+        let (bytes, expected, kind) = record_bytes(&mut prng);
+        if action_blobs(&bytes).as_deref() != Some(expected.as_slice()) {
+            return Err(violation(
+                "StoreForgetsBlobs",
+                seed,
+                format!(
+                    "a {kind} referencing {} blobs reads back as {:?}",
+                    expected.len(),
+                    action_blobs(&bytes).map(|blobs| blobs.len())
+                ),
+            ));
+        }
+        if check_upload(&Object::Action(random_digest(&mut prng)), &bytes).is_err() {
+            return Err(violation(
+                "RemoteRejectsAction",
+                seed,
+                format!("a well-formed {kind} was refused as an upload"),
+            ));
+        }
+    }
     for _ in 0..OBJECTS_PER_SEED {
         let object = object(&mut prng);
         let path = path_of(&object);

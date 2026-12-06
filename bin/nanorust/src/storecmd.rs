@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::store::{Store, StoreError};
-use nanorust::key::{self, Action, Manifest};
+use nanorust::key::{self, Manifest};
 use nanorust::sha256::Digest;
 use std::collections::BTreeMap;
 use std::fs;
@@ -101,11 +101,53 @@ pub fn run(args: &[String]) -> i32 {
         }
         Some("verify") => verify(&store, args.iter().any(|arg| arg == "--repair")),
         Some("serve") => serve(store, &args[1..]),
+        Some("push") => push_all(&store),
         _ => {
-            eprintln!("usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only]");
+            eprintln!(
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] | push"
+            );
             2
         }
     }
+}
+
+fn push_all(store: &Store) -> i32 {
+    let config = Config::from_env();
+    let Some(mirror) = crate::mirror::from_env(&config.home) else {
+        eprintln!("nanorust store push: set NANORUST_REMOTE=http://host:port (or it was unreachable in the last minute)");
+        return 2;
+    };
+    let mut entries: Vec<(Digest, Digest)> = Vec::new();
+    for (directory, _) in files_two_deep(&store.layout.manifests()) {
+        let Some(pre_key) = directory.file_name().and_then(|name| name.to_str()).and_then(Digest::from_hex) else {
+            continue;
+        };
+        let Ok(names) = fs::read_dir(&directory) else { continue };
+        for name in names.filter_map(Result::ok) {
+            if let Some(manifest) = name.file_name().to_str().and_then(Digest::from_hex) {
+                entries.push((pre_key, manifest));
+            }
+        }
+    }
+    entries.sort();
+    let (mut sent, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+    for (pre_key, manifest) in &entries {
+        match mirror.push(store, pre_key, manifest) {
+            Ok(0) => skipped += 1,
+            Ok(_) => sent += 1,
+            Err(error) => {
+                failed += 1;
+                if failed <= 3 {
+                    eprintln!("nanorust store push: {}: {error}", pre_key.hex());
+                }
+            }
+        }
+    }
+    say!(
+        "nanorust store push: {} entries: {sent} sent, {skipped} already there, {failed} failed",
+        entries.len()
+    );
+    if failed == 0 { 0 } else { 1 }
 }
 
 pub const SERVE_CONNECTIONS_MAX: usize = 64;
@@ -261,10 +303,7 @@ fn gc(store: &Store, limit: u64) -> i32 {
     let mut actions: Vec<(SystemTime, Digest, PathBuf, Vec<Digest>)> = Vec::new();
     for (path, metadata) in files_two_deep(&store.layout.actions()) {
         let Some(key) = digest_of(&path) else { continue };
-        let referenced = match fs::read(&path).ok().and_then(|bytes| Action::decode(&bytes).ok()) {
-            Some(action) => action.outputs.iter().map(|output| output.digest).chain(action.dep_info).collect(),
-            None => Vec::new(),
-        };
+        let referenced = fs::read(&path).ok().and_then(|bytes| key::action_blobs(&bytes)).unwrap_or_default();
         actions.push((metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH), key, path, referenced));
     }
     actions.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
@@ -364,14 +403,9 @@ fn verify(store: &Store, repair: bool) -> i32 {
     }
     for (path, _) in files_two_deep(&store.layout.actions()) {
         checked += 1;
-        match fs::read(&path).ok().and_then(|bytes| Action::decode(&bytes).ok()) {
-            Some(action) => {
-                let missing = action
-                    .outputs
-                    .iter()
-                    .map(|output| output.digest)
-                    .chain(action.dep_info)
-                    .find(|digest| !store.has_blob(digest));
+        match fs::read(&path).ok().and_then(|bytes| key::action_blobs(&bytes)) {
+            Some(referenced) => {
+                let missing = referenced.into_iter().find(|digest| !store.has_blob(digest));
                 if let Some(digest) = missing {
                     report(format!("action references missing blob {digest}"), &path);
                 }

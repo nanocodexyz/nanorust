@@ -504,3 +504,15 @@ pub fn script_key(toolchain: &str, program: &Digest, env: &[(String, String)]) -
     }
     hasher.finish()
 }
+
+pub fn action_blobs(bytes: &[u8]) -> Option<Vec<Digest>> {
+    if let Ok(action) = Action::decode(bytes) {
+        return Some(action.outputs.iter().map(|output| output.digest).chain(action.dep_info).collect());
+    }
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::StoreForgetsScriptRuns) {
+        return None;
+    }
+    ScriptRun::decode(bytes)
+        .ok()
+        .map(|run| run.files.iter().map(|file| file.digest).collect())
+}
