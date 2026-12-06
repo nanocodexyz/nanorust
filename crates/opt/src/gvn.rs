@@ -9,8 +9,6 @@ pub const AVAILABLE_MAX: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Avail {
-    addr: Value,
-    offset: i32,
     ty: Type,
     value: Value,
     loc: Loc,
@@ -119,7 +117,7 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     let found = avail
                         .iter()
                         .rev()
-                        .find(|entry| entry.addr == addr && entry.offset == offset && entry.ty == ty)
+                        .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
                         .copied();
                     if let Some(entry) = found {
                         let result = body.inst_results(inst)[0];
@@ -135,8 +133,6 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     push_avail(
                         &mut avail,
                         Avail {
-                            addr,
-                            offset,
                             ty,
                             value: body.inst_results(inst)[0],
                             loc,
@@ -152,9 +148,18 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         offset: base,
                         size: ty.bytes(),
                     };
+                    let redundant = avail
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+                        .is_some_and(|entry| entry.value == args[0]);
+                    if redundant {
+                        changed = true;
+                        continue;
+                    }
                     let mut killed_store: Option<Inst> = None;
                     avail.retain(|entry| {
-                        if entry.addr == args[1] && entry.offset == offset && entry.ty == ty && entry.store.is_some() {
+                        if entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset && entry.store.is_some() {
                             killed_store = entry.store;
                             return false;
                         }
@@ -167,8 +172,6 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     push_avail(
                         &mut avail,
                         Avail {
-                            addr: args[1],
-                            offset,
                             ty,
                             value: args[0],
                             loc,

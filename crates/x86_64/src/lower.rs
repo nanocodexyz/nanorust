@@ -310,6 +310,8 @@ pub struct LowerScratch {
     address_uses: Vec<u32>,
     address_overflow: Vec<bool>,
     addresses: Vec<(Value, i32)>,
+    hoisted: Vec<bool>,
+    cold_blocks: Vec<bool>,
 }
 
 impl LowerScratch {
@@ -320,6 +322,7 @@ impl LowerScratch {
         self.tables = lowered.tables;
         self.constants = lowered.constants;
         self.catch_pads = lowered.catch_pads;
+        self.cold_blocks = lowered.cold_blocks;
     }
 }
 
@@ -376,6 +379,8 @@ impl<'a> Lower<'a> {
         refill(&mut scratch.address_uses, body.values.len(), 0);
         refill(&mut scratch.address_overflow, body.values.len(), false);
         scratch.addresses.clear();
+        refill(&mut scratch.hoisted, body.values.len(), false);
+        scratch.cold_blocks.clear();
         let mut lower = Lower {
             module,
             body,
@@ -457,7 +462,153 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        lower.mark_hoisted_constants();
         Ok(lower)
+    }
+
+    fn mark_hoisted_constants(&mut self) {
+        let body = self.body;
+        let block_count = body.blocks.len();
+        if block_count <= 1 || body.layout.is_empty() {
+            return;
+        }
+        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); block_count];
+        let mut backedges: Vec<(u32, u32)> = Vec::new();
+        let mut state = vec![0u8; block_count];
+        let mut stack: Vec<(u32, usize)> = Vec::with_capacity(block_count);
+        let mut succs: Vec<Vec<u32>> = vec![Vec::new(); block_count];
+        for &block in &body.layout {
+            if let Some(term) = body.terminator(block) {
+                let mut list = Vec::new();
+                body.for_each_successor(term, |call| {
+                    let target = body.block_call(call).block.index() as u32;
+                    list.push(target);
+                    preds[target as usize].push(block.index() as u32);
+                });
+                succs[block.index()] = list;
+            }
+        }
+        let entry = body.entry().index() as u32;
+        state[entry as usize] = 1;
+        stack.push((entry, 0));
+        while let Some((b, idx)) = stack.last_mut() {
+            let b_idx = *b as usize;
+            if *idx < succs[b_idx].len() {
+                let next = succs[b_idx][*idx];
+                *idx += 1;
+                match state[next as usize] {
+                    0 => {
+                        state[next as usize] = 1;
+                        stack.push((next, 0));
+                    }
+                    1 => backedges.push((*b, next)),
+                    _ => {}
+                }
+            } else {
+                state[b_idx] = 2;
+                stack.pop();
+            }
+        }
+        if backedges.is_empty() {
+            return;
+        }
+        let mut block_has_call = vec![false; block_count];
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                if matches!(
+                    body.insts[inst.index()],
+                    InstData::Call { .. }
+                        | InstData::Invoke { .. }
+                        | InstData::Memcpy { .. }
+                        | InstData::Memmove { .. }
+                        | InstData::Memset { .. }
+                ) {
+                    block_has_call[block.index()] = true;
+                    break;
+                }
+            }
+        }
+        let mut loop_depth = vec![0u16; block_count];
+        let mut leaf_loop = vec![false; block_count];
+        let mut seen = vec![0u32; block_count];
+        let mut bfs = Vec::new();
+        let mut gen_id = 0u32;
+        for (latch, header) in backedges {
+            gen_id += 1;
+            bfs.clear();
+            seen[header as usize] = gen_id;
+            if latch != header {
+                seen[latch as usize] = gen_id;
+                bfs.push(latch);
+            }
+            let mut cursor = 0;
+            while cursor < bfs.len() {
+                let cur = bfs[cursor];
+                cursor += 1;
+                for &pred in &preds[cur as usize] {
+                    if state[pred as usize] == 2 && seen[pred as usize] != gen_id {
+                        seen[pred as usize] = gen_id;
+                        bfs.push(pred);
+                    }
+                }
+            }
+            let mut has_call = block_has_call[header as usize];
+            for &b in &bfs {
+                has_call |= block_has_call[b as usize];
+            }
+            loop_depth[header as usize] = loop_depth[header as usize].saturating_add(1);
+            if !has_call {
+                leaf_loop[header as usize] = true;
+            }
+            for &b in &bfs {
+                loop_depth[b as usize] = loop_depth[b as usize].saturating_add(1);
+                if !has_call {
+                    leaf_loop[b as usize] = true;
+                }
+            }
+        }
+        let mut def_block = vec![u32::MAX; body.values.len()];
+        for &block in &body.layout {
+            let b = block.index() as u32;
+            for &inst in &body.blocks[block.index()].insts {
+                for &res in body.inst_results(inst) {
+                    def_block[res.index()] = b;
+                }
+            }
+        }
+        for &block in &body.layout {
+            let ub = block.index();
+            if loop_depth[ub] == 0 || body.blocks[ub].cold {
+                continue;
+            }
+            let is_leaf = leaf_loop[ub];
+            for &inst in &body.blocks[ub].insts {
+                if self.s.absorbed[inst.index()] {
+                    continue;
+                }
+                body.for_each_arg(inst, |arg| {
+                    let v = body.resolve(arg);
+                    if self.s.hoisted[v.index()] {
+                        return;
+                    }
+                    let db = def_block[v.index()];
+                    if db == u32::MAX || loop_depth[ub] <= loop_depth[db as usize] {
+                        return;
+                    }
+                    let expensive = match self.defining(v) {
+                        Some(InstData::Iconst { ty: Type::V128, imm }) => *imm != 0,
+                        Some(InstData::Iconst { ty, .. }) => is_leaf && *ty != Type::I128 && self.imm32_of(v).is_none(),
+                        Some(InstData::Fconst { bits, .. }) => is_leaf && *bits != 0,
+                        Some(InstData::DataAddr { data, .. }) => !self.symbol_is_local(SymbolRef::Data(*data)),
+                        Some(InstData::FuncAddr { func }) => !self.symbol_is_local(SymbolRef::Func(*func)),
+                        _ => false,
+                    };
+                    if expensive {
+                        self.s.hoisted[v.index()] = true;
+                    }
+                });
+            }
+        }
     }
 
     fn forwards_to(&self, block: Block) -> Option<Block> {
@@ -524,6 +675,7 @@ impl<'a> Lower<'a> {
         assert!(self.s.block_positions[id as usize] == BLOCK_NONE, "a block is started once");
         let position = self.s.func.begin_block(params);
         self.s.block_positions[id as usize] = position;
+        self.s.cold_blocks.push(false);
         self.current_block = id;
     }
 
@@ -619,6 +771,10 @@ impl<'a> Lower<'a> {
     }
 
     pub fn is_remat(&self, value: Value) -> bool {
+        let value = self.body.resolve(value);
+        if self.s.hoisted[value.index()] {
+            return false;
+        }
         matches!(
             self.defining(value),
             Some(
@@ -993,6 +1149,7 @@ impl<'a> Lower<'a> {
             outgoing_align: self.outgoing_align,
             tables: std::mem::take(&mut self.s.tables),
             constants: std::mem::take(&mut self.s.constants),
+            cold_blocks: std::mem::take(&mut self.s.cold_blocks),
         })
     }
 
@@ -1040,6 +1197,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.begin(id, &params);
+        if self.block_is_cold(block) {
+            *self.s.cold_blocks.last_mut().expect("started block") = true;
+        }
         self.s.regs = params;
         if is_entry {
             self.lower_entry_params(block)?;
@@ -1153,7 +1313,7 @@ impl<'a> Lower<'a> {
         let InstData::Binary { op, args } = self.body.insts[user.index()] else {
             return false;
         };
-        if self.is_absorbed(user) {
+        if self.is_absorbed(user) || self.s.scaled_adds[user.index()].is_some() {
             return false;
         }
         let commutative = match op {
@@ -1185,10 +1345,9 @@ impl<'a> Lower<'a> {
             return None;
         };
         let ty = self.value_type(args[0]);
-        if !ty.is_int() || ty == Type::I128 || self.s.absorbed[inst.index()] {
+        if (!ty.is_int() && ty != Type::Ptr) || ty == Type::I128 || self.s.absorbed[inst.index()] {
             return None;
         }
-        let loaded = |value: Value| matches!(self.defining(value), Some(InstData::Load { .. }));
         for (shifted, other) in [(args[1], args[0]), (args[0], args[1])] {
             let shifted = self.body.resolve(shifted);
             let other = self.body.resolve(other);
@@ -1213,8 +1372,6 @@ impl<'a> Lower<'a> {
                 || self.const_of(operands[0]).is_some()
                 || self.const_of(other).is_some()
                 || shifted == other
-                || loaded(other)
-                || loaded(operands[0])
             {
                 continue;
             }
@@ -1428,8 +1585,33 @@ impl<'a> Lower<'a> {
         self.s.pending_pads.push((pad, cleanup));
     }
 
+    fn block_is_cold(&self, block: Block) -> bool {
+        let data = &self.body.blocks[block.index()];
+        if data.cold || data.catch {
+            return true;
+        }
+        if matches!(
+            self.body.terminator(block).map(|inst| self.body.insts[inst.index()]),
+            Some(InstData::Trap | InstData::Unreachable)
+        ) {
+            return true;
+        }
+        data.insts.iter().any(|&inst| match self.body.insts[inst.index()] {
+            InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::Invoke {
+                callee: Callee::Direct(func),
+                ..
+            } => self.module.func(func).cold,
+            _ => false,
+        })
+    }
+
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
+        *self.s.cold_blocks.last_mut().expect("started block") = true;
         if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
             self.s.catch_pads.push(pad);
         }
@@ -1588,4 +1770,5 @@ pub struct LoweredFunction {
     pub outgoing_align: u32,
     pub tables: Vec<Vec<u32>>,
     pub constants: Vec<u128>,
+    pub cold_blocks: Vec<bool>,
 }

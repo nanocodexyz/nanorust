@@ -300,11 +300,114 @@ fn emit_insts(emitter: &mut Emitter, code: &Code, copied: u32, insts: (u32, u32)
 
 const BLOCK_NONE: u32 = u32::MAX;
 
-fn block_order(func: &MachFunction<MInst>, s: &mut EmitScratch) {
+fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32]) -> (Vec<u16>, Vec<u32>) {
+    let count = func.blocks.len();
+    let mut depth = vec![0u16; count];
+    let mut header_of = vec![u32::MAX; count];
+    if count <= 1 {
+        return (depth, header_of);
+    }
+    let mut succs: Vec<[u32; 2]> = vec![[u32::MAX; 2]; count];
+    let mut succ_len: Vec<u8> = vec![0; count];
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (index, block) in func.blocks.iter().enumerate() {
+        match func.insts[block.insts_end as usize - 1] {
+            MInst::Jmp { target } => {
+                let t = forward[target as usize];
+                succs[index][0] = t;
+                succ_len[index] = 1;
+                preds[t as usize].push(index as u32);
+            }
+            MInst::Jcc { taken, not_taken, .. } => {
+                let a = forward[not_taken as usize];
+                let b = forward[taken as usize];
+                succs[index][0] = a;
+                succs[index][1] = b;
+                succ_len[index] = 2;
+                preds[a as usize].push(index as u32);
+                if b != a {
+                    preds[b as usize].push(index as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut state = vec![0u8; count];
+    let mut stack: Vec<(u32, u8)> = Vec::with_capacity(count);
+    let mut backedges: Vec<(u32, u32)> = Vec::new();
+    state[0] = 1;
+    stack.push((0, 0));
+    while let Some((b, idx)) = stack.last_mut() {
+        let bi = *b as usize;
+        if *idx < succ_len[bi] {
+            let next = succs[bi][*idx as usize];
+            *idx += 1;
+            match state[next as usize] {
+                0 => {
+                    state[next as usize] = 1;
+                    stack.push((next, 0));
+                }
+                1 => backedges.push((*b, next)),
+                _ => {}
+            }
+        } else {
+            state[bi] = 2;
+            stack.pop();
+        }
+    }
+    if backedges.is_empty() {
+        return (depth, header_of);
+    }
+    let mut best_size = vec![usize::MAX; count];
+    let mut seen = vec![0u32; count];
+    let mut bfs: Vec<u32> = Vec::new();
+    let mut gen_id = 0u32;
+    for (latch, header) in backedges {
+        gen_id += 1;
+        bfs.clear();
+        seen[header as usize] = gen_id;
+        if latch != header {
+            seen[latch as usize] = gen_id;
+            bfs.push(latch);
+        }
+        let mut cursor = 0;
+        while cursor < bfs.len() {
+            let cur = bfs[cursor];
+            cursor += 1;
+            for &pred in &preds[cur as usize] {
+                if state[pred as usize] == 2 && seen[pred as usize] != gen_id {
+                    seen[pred as usize] = gen_id;
+                    bfs.push(pred);
+                }
+            }
+        }
+        let size = bfs.len() + 1;
+        depth[header as usize] = depth[header as usize].saturating_add(1);
+        if size < best_size[header as usize] {
+            best_size[header as usize] = size;
+            header_of[header as usize] = header;
+        }
+        for &b in &bfs {
+            depth[b as usize] = depth[b as usize].saturating_add(1);
+            if size < best_size[b as usize] {
+                best_size[b as usize] = size;
+                header_of[b as usize] = header;
+            }
+        }
+    }
+    (depth, header_of)
+}
+
+fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], s: &mut EmitScratch) {
     let count = func.blocks.len();
     let forward = std::mem::take(&mut s.forward);
     let mut cold = std::mem::take(&mut s.cold);
     refill(&mut cold, count, false);
+    for (index, flag) in cold_blocks.iter().enumerate() {
+        if index < count && *flag {
+            cold[index] = true;
+        }
+    }
     let mut targets = std::mem::take(&mut s.targets);
     for block in &func.blocks {
         for inst in block.insts_start..block.insts_end {
@@ -320,33 +423,62 @@ fn block_order(func: &MachFunction<MInst>, s: &mut EmitScratch) {
             cold[index] = true;
         }
     }
+    cold[0] = false;
+    let (loop_depth, loop_header) = compute_machine_loops(func, &forward);
     let mut placed = std::mem::take(&mut s.placed);
     refill(&mut placed, count, false);
     let mut order = std::mem::take(&mut s.order);
     order.clear();
     let mut seed = 0usize;
     let mut cold_pass = false;
+    let mut last_header = u32::MAX;
     while order.len() < count {
-        while seed < count && (placed[seed] || cold[seed] != cold_pass) {
-            seed += 1;
+        let mut chosen: Option<u32> = None;
+        if !cold_pass && last_header != u32::MAX {
+            for candidate in 0..count {
+                if !placed[candidate] && !cold[candidate] && loop_header[candidate] == last_header {
+                    chosen = Some(candidate as u32);
+                    break;
+                }
+            }
         }
-        if seed == count {
-            assert!(!cold_pass, "every block is placed");
-            cold_pass = true;
-            seed = 0;
-            continue;
-        }
-        let mut current = seed as u32;
+        let mut current = match chosen {
+            Some(block) => block,
+            None => {
+                while seed < count && (placed[seed] || cold[seed] != cold_pass) {
+                    seed += 1;
+                }
+                if seed == count {
+                    assert!(!cold_pass, "every block is placed");
+                    cold_pass = true;
+                    last_header = u32::MAX;
+                    seed = 0;
+                    continue;
+                }
+                seed as u32
+            }
+        };
         loop {
             placed[current as usize] = true;
             order.push(current);
+            last_header = loop_header[current as usize];
             let block = func.blocks[current as usize];
             targets.clear();
             match func.insts[block.insts_end as usize - 1] {
                 MInst::Jmp { target } => targets.push(forward[target as usize]),
                 MInst::Jcc { taken, not_taken, .. } => {
-                    targets.push(forward[not_taken as usize]);
-                    targets.push(forward[taken as usize]);
+                    let a = forward[not_taken as usize];
+                    let b = forward[taken as usize];
+                    let cur_hdr = loop_header[current as usize];
+                    let score_a = (loop_depth[a as usize], loop_header[a as usize] == cur_hdr);
+                    let score_b = (loop_depth[b as usize], loop_header[b as usize] == cur_hdr);
+                    if score_b > score_a {
+                        targets.push(b);
+                        targets.push(a);
+                    } else {
+                        targets.push(a);
+                        targets.push(b);
+                    }
                 }
                 _ => {}
             }
@@ -1244,7 +1376,7 @@ pub fn emit_function(
         emitter.prologue(cfi);
     }
     forwarding_targets(func, allocation, scratch);
-    block_order(func, scratch);
+    block_order(func, &lowered.cold_blocks, scratch);
     refill(&mut scratch.position, func.blocks.len(), 0);
     for at in 0..scratch.order.len() {
         let block = scratch.order[at];

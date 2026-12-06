@@ -36,7 +36,14 @@ impl Lower<'_> {
             | InstData::Fconst { .. }
             | InstData::StackAddr { .. }
             | InstData::FuncAddr { .. }
-            | InstData::DataAddr { .. } => Ok(()),
+            | InstData::DataAddr { .. } => {
+                let value = self.body.inst_results(inst)[0];
+                if !self.is_remat(value) {
+                    let vals = self.result_vals(value);
+                    self.materialize(&data, vals)?;
+                }
+                Ok(())
+            }
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
             InstData::Binary { op, args } => self.lower_binary(inst, op, args),
             InstData::Overflow { op, args } => self.lower_overflow(inst, op, args),

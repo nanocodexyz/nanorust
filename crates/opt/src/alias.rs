@@ -23,15 +23,30 @@ pub struct Loc {
 pub fn root_of(body: &Body, mut value: Value, mut offset: i64) -> (Root, i64) {
     for _ in 0..ROOT_CHAIN_MAX {
         match def_data(body, value) {
-            Some(InstData::StackAddr { slot, offset: base }) => return (Root::Slot(slot.0), offset + i64::from(base)),
-            Some(InstData::DataAddr { data, offset: base }) => return (Root::Data(data.0), offset + i64::from(base)),
-            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => match iconst_of(body, args[1]) {
-                Some(imm) => {
+            Some(InstData::StackAddr { slot, offset: base }) => {
+                return (Root::Slot(slot.0), offset.wrapping_add(i64::from(base)));
+            }
+            Some(InstData::DataAddr { data, offset: base }) => {
+                return (Root::Data(data.0), offset.wrapping_add(i64::from(base)));
+            }
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
+                if let Some(imm) = iconst_of(body, args[1]) {
                     offset = offset.wrapping_add(Type::Ptr.sign_extend(imm) as i64);
                     value = args[0];
+                } else if let Some(imm) = iconst_of(body, args[0]) {
+                    offset = offset.wrapping_add(Type::Ptr.sign_extend(imm) as i64);
+                    value = args[1];
+                } else {
+                    break;
                 }
-                None => break,
-            },
+            }
+            Some(InstData::Cast {
+                op: nanorust_ir::CastOp::Bitcast,
+                arg,
+                ..
+            }) => {
+                value = arg;
+            }
             _ => break,
         }
     }
