@@ -517,6 +517,9 @@ impl Lower<'_> {
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
+        if self.absorbed[inst.index()] {
+            return Ok(());
+        }
         let data = self.body.insts[inst.index()];
         match data {
             InstData::Iconst { .. }
@@ -574,7 +577,7 @@ impl Lower<'_> {
             InstData::Select { args } => self.lower_select(inst, args),
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
             InstData::Load { ty, offset, addr, .. } => {
-                let address = self.mem_addr(addr, i64::from(offset))?;
+                let address = self.access_addr(addr, i64::from(offset), ty)?;
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.mem(load_op(ty), dst, address),
                     Vals::Two(lo, hi) => {
@@ -587,7 +590,7 @@ impl Lower<'_> {
             InstData::Store { offset, args, .. } => {
                 let ty = self.value_type(args[0]);
                 let vals = self.get(args[0])?;
-                let address = self.mem_addr(args[1], i64::from(offset))?;
+                let address = self.access_addr(args[1], i64::from(offset), ty)?;
                 match vals {
                     Vals::One(src) => self.mem(store_op(ty), src, address),
                     Vals::Two(lo, hi) => {
@@ -2686,5 +2689,6 @@ fn shifted(address: MemAddr, by: i64) -> MemAddr {
     match address {
         MemAddr::Slot { slot, offset } => MemAddr::Slot { slot, offset: offset + by },
         MemAddr::Base { base, offset } => MemAddr::Base { base, offset: offset + by },
+        MemAddr::Indexed { .. } => unreachable!("indexed addresses are only planned for single-register accesses"),
     }
 }

@@ -148,6 +148,7 @@ pub struct Lower<'a> {
     pub has_calls: bool,
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
+    pub absorbed: Vec<bool>,
     forward: Vec<Block>,
     reachable: Vec<bool>,
 }
@@ -196,6 +197,7 @@ impl<'a> Lower<'a> {
             has_calls: false,
             vector,
             recent_compare: None,
+            absorbed: vec![false; body.insts.len()],
             forward: (0..body.blocks.len()).map(Block::new).collect(),
             reachable: vec![false; body.blocks.len()],
         };
@@ -260,6 +262,25 @@ impl<'a> Lower<'a> {
                     lower.cleanup_targets[target.index()] = true;
                 }
             }
+        }
+        let mut absorbed = Vec::new();
+        for block in &body.layout {
+            if !lower.reachable[block.index()] {
+                continue;
+            }
+            for inst in &body.blocks[block.index()].insts {
+                let plan = match body.insts[inst.index()] {
+                    InstData::Load { ty, offset, addr, .. } => lower.index_plan(addr, i64::from(offset), ty),
+                    InstData::Store { offset, args, .. } => lower.index_plan(args[1], i64::from(offset), lower.value_type(args[0])),
+                    _ => None,
+                };
+                if let Some(plan) = plan {
+                    absorbed.extend(plan.absorbed);
+                }
+            }
+        }
+        for inst in absorbed {
+            lower.absorbed[inst.index()] = true;
         }
         Ok(lower)
     }
@@ -1181,6 +1202,76 @@ impl<'a> Lower<'a> {
         );
     }
 
+    pub fn index_plan(&self, addr: Value, offset: i64, ty: Type) -> Option<IndexPlan> {
+        if offset != 0 || ty == Type::I128 {
+            return None;
+        }
+        let addr = self.body.resolve(addr);
+        let ValueDef::Result(add, 0) = self.body.values[addr.index()].def else {
+            return None;
+        };
+        let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args,
+        } = self.body.insts[add.index()]
+        else {
+            return None;
+        };
+        if self.const_of(args[0]).is_some() || self.const_of(args[1]).is_some() {
+            return None;
+        }
+        let single = self.use_counts[addr.index()] == 1;
+        let bytes = u128::from(ty.bytes());
+        for (base, index) in [(args[0], args[1]), (args[1], args[0])] {
+            let index = self.body.resolve(index);
+            let ValueDef::Result(shift, 0) = self.body.values[index.index()].def else {
+                continue;
+            };
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Ishl,
+                args: shifted,
+            } = self.body.insts[shift.index()]
+            else {
+                continue;
+            };
+            let amount = self.const_of(shifted[1]).map(|imm| imm & self.value_type(shifted[1]).mask());
+            if bytes > 1 && amount == Some(u128::from(bytes.trailing_zeros())) {
+                let mut absorbed = Vec::new();
+                if single {
+                    absorbed.push(add);
+                    if self.use_counts[index.index()] == 1 {
+                        absorbed.push(shift);
+                    }
+                }
+                return Some(IndexPlan {
+                    base,
+                    index: shifted[0],
+                    shift: true,
+                    absorbed,
+                });
+            }
+        }
+        Some(IndexPlan {
+            base: args[0],
+            index: args[1],
+            shift: false,
+            absorbed: if single { vec![add] } else { Vec::new() },
+        })
+    }
+
+    pub fn access_addr(&mut self, addr: Value, offset: i64, ty: Type) -> Lowered<MemAddr> {
+        if let Some(plan) = self.index_plan(addr, offset, ty) {
+            let base = self.get_one(plan.base)?;
+            let index = self.get_one(plan.index)?;
+            return Ok(MemAddr::Indexed {
+                base,
+                index,
+                shift: plan.shift,
+            });
+        }
+        self.mem_addr(addr, offset)
+    }
+
     pub fn mem_addr(&mut self, addr: Value, offset: i64) -> Lowered<MemAddr> {
         if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(addr).copied() {
             return Ok(MemAddr::Slot {
@@ -1235,6 +1326,19 @@ impl<'a> Lower<'a> {
                 slot,
                 offset,
             }),
+            MemAddr::Indexed { base, index, shift } => self.op(
+                Inst::Mem {
+                    op,
+                    rt: rt_hw,
+                    addr: Addr::Register {
+                        base: x(1),
+                        index: x(2),
+                        extend: crate::inst::IndexExtend::Lsl,
+                        shift,
+                    },
+                },
+                &[rt_operand, use_(base), use_(index)],
+            ),
             MemAddr::Base { base, offset } => {
                 let scale = i64::from(op.info().access_bytes);
                 let address = if offset >= 0 && offset % scale == 0 && offset / scale < 4096 {
@@ -1281,10 +1385,19 @@ impl<'a> Lower<'a> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct IndexPlan {
+    pub base: Value,
+    pub index: Value,
+    pub shift: bool,
+    pub absorbed: Vec<IrInst>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemAddr {
     Slot { slot: u32, offset: i64 },
     Base { base: VReg, offset: i64 },
+    Indexed { base: VReg, index: VReg, shift: bool },
 }
 
 pub fn fmov_imm8(ty: Type, bits: u64) -> Option<u8> {
