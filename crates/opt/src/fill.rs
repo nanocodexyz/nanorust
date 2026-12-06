@@ -1,0 +1,354 @@
+use crate::cfg::Cfg;
+use crate::util::{def_data, iconst_of, set_call};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, InstData, IntCC, Lanes, MemFlags, Type, Value, ValueDef};
+use nanorust_sim_core::{Canary, armed};
+
+pub const VECTOR_BYTES: u32 = 16;
+pub const LOOPS_MAX: usize = 16;
+
+struct Fill {
+    header: Block,
+    entry_call: nanorust_ir::BlockCall,
+    pre: Block,
+    bound: Value,
+    base: Value,
+    value: Value,
+    stride: u32,
+}
+
+pub fn run(body: &mut Body) -> bool {
+    let cfg = Cfg::new(body);
+    let mut fills: Vec<Fill> = Vec::new();
+    for header in &cfg.rpo {
+        if fills.len() >= LOOPS_MAX {
+            break;
+        }
+        if let Some(fill) = find(body, &cfg, *header) {
+            fills.push(fill);
+        }
+    }
+    for fill in &fills {
+        apply(body, fill);
+    }
+    !fills.is_empty()
+}
+
+fn outside(cfg_blocks: &[Block], body: &Body, value: Value) -> bool {
+    let block = match body.values[value.index()].def {
+        ValueDef::Param(block, _) => block,
+        ValueDef::Result(inst, _) => match body.layout.iter().find(|block| body.blocks[block.index()].insts.contains(&inst)) {
+            Some(block) => *block,
+            None => return false,
+        },
+        _ => return false,
+    };
+    !cfg_blocks.contains(&block)
+}
+
+fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
+    let preds = cfg.preds(header);
+    if preds.len() != 2 || body.blocks[header.index()].params.len() != 1 || body.blocks[header.index()].catch {
+        return None;
+    }
+    let latch = *preds.iter().find(|pred| cfg.dominates(header, **pred))?;
+    let pre = *preds.iter().find(|pred| **pred != latch)?;
+    if latch == header || cfg.preds(latch) != [header] || cfg.edges_in[header.index()] != 2 {
+        return None;
+    }
+    let iv = body.blocks[header.index()].params[0];
+    let header_insts = &body.blocks[header.index()].insts;
+    if header_insts.len() != 2 {
+        return None;
+    }
+    let InstData::Icmp { cond, args } = body.insts[header_insts[0].index()] else {
+        return None;
+    };
+    let InstData::Brif {
+        cond: test,
+        then_dest,
+        else_dest,
+    } = body.insts[header_insts[1].index()]
+    else {
+        return None;
+    };
+    if test != body.inst_results(header_insts[0])[0]
+        || body.block_call(then_dest).block != latch
+        || !body.block_call_args(then_dest).is_empty()
+    {
+        return None;
+    }
+    if body.block_call(else_dest).block == latch || body.block_call(else_dest).block == header {
+        return None;
+    }
+    let bound = match (cond, args) {
+        (IntCC::Ult, [a, b]) if a == iv => b,
+        (IntCC::Ugt, [a, b]) if b == iv => a,
+        _ => return None,
+    };
+    let blocks = [header, latch];
+    if !outside(&blocks, body, bound) || body.value_type(iv) != Type::I64 {
+        return None;
+    }
+    let mut store: Option<(Value, Value)> = None;
+    let mut next: Option<Value> = None;
+    let latch_insts = &body.blocks[latch.index()].insts;
+    let (term, rest) = latch_insts.split_last()?;
+    let InstData::Jump { dest } = body.insts[term.index()] else {
+        return None;
+    };
+    if body.block_call(dest).block != header {
+        return None;
+    }
+    for inst in rest {
+        match body.insts[inst.index()] {
+            InstData::Store { offset: 0, args, flags } if !flags.volatile && store.is_none() => store = Some((args[0], args[1])),
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } if a == iv && iconst_of(body, b) == Some(1) => next = Some(body.inst_results(*inst)[0]),
+            InstData::Binary { .. } | InstData::Cast { .. } | InstData::Iconst { .. } => {}
+            _ => return None,
+        }
+    }
+    let (value, addr) = store?;
+    let next = next?;
+    if body.block_call_args(dest) != [next] {
+        return None;
+    }
+    let ty = body.value_type(value);
+    let stride = ty.bytes();
+    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, value) {
+        return None;
+    }
+    let (base, scaled) = match def_data(body, addr)? {
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        } if outside(&blocks, body, a) => (a, b),
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        } if outside(&blocks, body, b) => (b, a),
+        _ => return None,
+    };
+    let (index, scale) = match def_data(body, scaled) {
+        Some(InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [x, k],
+        }) => (x, 1u128.checked_shl(u32::try_from(iconst_of(body, k)?).ok()?)?),
+        Some(InstData::Binary {
+            op: BinaryOp::Imul,
+            args: [x, k],
+        }) => (x, iconst_of(body, k)?),
+        _ => (scaled, 1),
+    };
+    if scale != u128::from(stride) {
+        return None;
+    }
+    let index = match def_data(body, index) {
+        Some(InstData::Cast {
+            op: CastOp::Bitcast, arg, ..
+        }) => arg,
+        _ => index,
+    };
+    if index != iv {
+        return None;
+    }
+    for inst in rest {
+        let mut escapes = false;
+        for result in body.inst_results(*inst) {
+            escapes |= used_outside(body, &blocks, *result);
+        }
+        if escapes {
+            return None;
+        }
+    }
+    let entry_call = entry_call(body, pre, header)?;
+    Some(Fill {
+        header,
+        entry_call,
+        pre,
+        bound,
+        base,
+        value,
+        stride,
+    })
+}
+
+fn used_outside(body: &Body, blocks: &[Block], value: Value) -> bool {
+    for block in &body.layout {
+        if blocks.contains(block) {
+            continue;
+        }
+        for inst in &body.blocks[block.index()].insts {
+            let mut used = false;
+            body.for_each_arg(*inst, |arg| used |= arg == value);
+            if body.insts[inst.index()].is_terminator() {
+                crate::cfg::for_each_successor(body, *inst, |call| used |= body.block_call_args(call).contains(&value));
+            }
+            if used {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entry_call(body: &Body, pre: Block, header: Block) -> Option<nanorust_ir::BlockCall> {
+    let term = body.terminator(pre)?;
+    let mut found: Option<nanorust_ir::BlockCall> = None;
+    let mut count = 0;
+    crate::cfg::for_each_successor(body, term, |call| {
+        if body.block_calls[call.index()].block == header {
+            found = Some(call);
+            count += 1;
+        }
+    });
+    if count != 1 || matches!(body.insts[term.index()], InstData::Invoke { .. }) {
+        return None;
+    }
+    found
+}
+
+fn value_of(body: &mut Body, block: Block, data: InstData, ty: Type) -> Value {
+    let inst = body.append_inst(block, data, &[ty]);
+    body.inst_results(inst)[0]
+}
+
+fn apply(body: &mut Body, fill: &Fill) {
+    let lanes = match fill.stride {
+        1 => Lanes::I8x16,
+        2 => Lanes::I16x8,
+        4 => Lanes::I32x4,
+        _ => Lanes::I64x2,
+    };
+    let per_vector = u128::from(VECTOR_BYTES / fill.stride);
+    let step = if armed(Canary::OptFill) { per_vector + 1 } else { per_vector };
+    let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
+    let splat = value_of(body, fill.pre, InstData::Splat { lanes, arg: fill.value }, Type::V128);
+    body.blocks[fill.pre.index()].insts.push(term);
+    let test = body.make_block();
+    let room = body.make_block();
+    let store = body.make_block();
+    let index = body.append_block_param(test, Type::I64);
+    let start = body.block_call_args(fill.entry_call).to_vec();
+    set_call(body, fill.entry_call, test, &start);
+    let below = value_of(
+        body,
+        test,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [index, fill.bound],
+        },
+        Type::I8,
+    );
+    let to_room = body.make_block_call(room, &[]);
+    let to_header = body.make_block_call(fill.header, &[index]);
+    body.append_inst(
+        test,
+        InstData::Brif {
+            cond: below,
+            then_dest: to_room,
+            else_dest: to_header,
+        },
+        &[],
+    );
+    let left = value_of(
+        body,
+        room,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [fill.bound, index],
+        },
+        Type::I64,
+    );
+    let width = value_of(
+        body,
+        room,
+        InstData::Iconst {
+            ty: Type::I64,
+            imm: per_vector,
+        },
+        Type::I64,
+    );
+    let fits = value_of(
+        body,
+        room,
+        InstData::Icmp {
+            cond: IntCC::Uge,
+            args: [left, width],
+        },
+        Type::I8,
+    );
+    let to_store = body.make_block_call(store, &[]);
+    let to_tail = body.make_block_call(fill.header, &[index]);
+    body.append_inst(
+        room,
+        InstData::Brif {
+            cond: fits,
+            then_dest: to_store,
+            else_dest: to_tail,
+        },
+        &[],
+    );
+    let wide = value_of(
+        body,
+        store,
+        InstData::Cast {
+            op: CastOp::Bitcast,
+            to: Type::Ptr,
+            arg: index,
+        },
+        Type::Ptr,
+    );
+    let scale = value_of(
+        body,
+        store,
+        InstData::Iconst {
+            ty: Type::Ptr,
+            imm: u128::from(fill.stride),
+        },
+        Type::Ptr,
+    );
+    let offset = value_of(
+        body,
+        store,
+        InstData::Binary {
+            op: BinaryOp::Imul,
+            args: [wide, scale],
+        },
+        Type::Ptr,
+    );
+    let addr = value_of(
+        body,
+        store,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [fill.base, offset],
+        },
+        Type::Ptr,
+    );
+    body.append_inst(
+        store,
+        InstData::Store {
+            flags: MemFlags::aligned(1),
+            offset: 0,
+            args: [splat, addr],
+        },
+        &[],
+    );
+    let advance = value_of(body, store, InstData::Iconst { ty: Type::I64, imm: step }, Type::I64);
+    let after = value_of(
+        body,
+        store,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [index, advance],
+        },
+        Type::I64,
+    );
+    let back = body.make_block_call(test, &[after]);
+    body.append_inst(store, InstData::Jump { dest: back }, &[]);
+    let at = body.layout.iter().position(|block| *block == fill.header).expect("header placed");
+    body.layout.splice(at..at, [test, room, store]);
+}

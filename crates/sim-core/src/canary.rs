@@ -31,6 +31,7 @@ pub enum Canary {
     OptThread,
     OptSroaCopy,
     OptNoAlias,
+    OptFill,
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
@@ -107,6 +108,7 @@ impl Canary {
         Canary::OptThread,
         Canary::OptSroaCopy,
         Canary::OptNoAlias,
+        Canary::OptFill,
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
@@ -152,6 +154,7 @@ impl Canary {
             Canary::OptThread => "opt-thread",
             Canary::OptSroaCopy => "opt-sroa-copy",
             Canary::OptNoAlias => "opt-noalias",
+            Canary::OptFill => "opt-fill",
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
@@ -196,7 +199,8 @@ impl Canary {
             | Canary::OptUnroll
             | Canary::OptThread
             | Canary::OptSroaCopy
-            | Canary::OptNoAlias => Check::Opt,
+            | Canary::OptNoAlias
+            | Canary::OptFill => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv

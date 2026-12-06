@@ -4,6 +4,7 @@ mod cfgopt;
 mod compact;
 mod cond;
 mod dce;
+mod fill;
 mod fold;
 mod gvn;
 mod inline;
@@ -28,6 +29,7 @@ pub enum Pass {
     Licm,
     Unroll,
     Thread,
+    Fill,
     Compact,
 }
 
@@ -43,6 +45,7 @@ impl Pass {
         Pass::Licm,
         Pass::Unroll,
         Pass::Thread,
+        Pass::Fill,
         Pass::Compact,
     ];
 
@@ -58,6 +61,7 @@ impl Pass {
             Pass::Licm => "licm",
             Pass::Unroll => "unroll",
             Pass::Thread => "thread",
+            Pass::Fill => "fill",
             Pass::Compact => "compact",
         }
     }
@@ -105,6 +109,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Licm => licm::run(body, noalias),
         Pass::Unroll => unroll::run(body),
         Pass::Thread => cfgopt::thread_pass(body),
+        Pass::Fill => fill::run(body),
         Pass::Compact => compact::run(body),
         Pass::Inline => false,
     }
@@ -168,6 +173,7 @@ fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: 
     }
     let hoisted = step(module, body, Pass::Licm, observer, noalias);
     changed |= hoisted;
+    changed |= step(module, body, Pass::Fill, observer, noalias);
     if hoisted {
         step(module, body, Pass::Sroa, observer, noalias);
     }

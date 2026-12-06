@@ -17,6 +17,7 @@ pub const SLOT_BYTES: u32 = 64;
 pub const RECORD_BYTES: u32 = 32;
 pub const NOALIAS_PER_MILLE: u64 = 300;
 pub const NOALIAS_SEED_SALT: u64 = 0x6e6f_616c_6961_7300;
+pub const FILL_PER_MILLE: u64 = 300;
 pub const MERGE_PARAMS_MAX: u64 = 3;
 pub const CALLS_PER_FUNCTION_MAX: u32 = 3;
 pub const LOOP_MULTIPLIER_MAX: u64 = 64;
@@ -195,8 +196,14 @@ pub fn generate(seed: u64) -> Generated {
             let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
             builder.memset(addr, zero, length);
         }
+        let filled = if side.chance(FILL_PER_MILLE) {
+            fill_loop(&mut builder, &mut side, &function.pool)
+        } else {
+            Vec::new()
+        };
         function.region(&mut builder, 0);
         let mut observed = function.pool.clone();
+        observed.extend(filled);
         for (slot, align) in function.slots.clone().into_iter().zip(aligns) {
             if align > 16 {
                 let addr = builder.stack_addr(slot, 0);
@@ -1137,4 +1144,61 @@ impl FunctionGen<'_> {
         builder.seal_block(header);
         self.land(builder, exit, saved);
     }
+}
+
+fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -> Vec<Value> {
+    let shift = side.below(4) as u32;
+    let stride = 1u32 << shift;
+    let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
+    let elements = SLOT_BYTES / stride;
+    let slot = builder.create_slot(SLOT_BYTES, 8);
+    let base = builder.stack_addr(slot, 0);
+    let zero_byte = builder.iconst(Type::I8, 0);
+    let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+    builder.memset(base, zero_byte, length);
+    let source = params.iter().copied().find(|value| {
+        let param_ty = builder.body.value_type(*value);
+        param_ty.is_int() && param_ty != Type::Ptr
+    });
+    let raw = match source {
+        Some(value) => match builder.body.value_type(value).bits() {
+            64 => value,
+            bits if bits > 64 => builder.cast(CastOp::Trunc, Type::I64, value),
+            _ => builder.cast(CastOp::Zext, Type::I64, value),
+        },
+        None => builder.iconst(Type::I64, u128::from(side.below(u64::from(elements)))),
+    };
+    let mask = builder.iconst(Type::I64, u128::from(elements - 1));
+    let bound = builder.binary(BinaryOp::Band, raw, mask);
+    let value = builder.iconst(ty, u128::from(side.next_u64()) & ty.mask());
+    let header = builder.create_block();
+    let index = builder.append_block_param(header, Type::I64);
+    let body = builder.create_block();
+    let exit = builder.create_block();
+    let start = builder.iconst(Type::I64, 0);
+    builder.jump(header, &[start]);
+    builder.switch_to_block(header);
+    let more = builder.icmp(IntCC::Ult, index, bound);
+    builder.brif(more, body, &[], exit, &[]);
+    builder.switch_to_block(body);
+    builder.seal_block(body);
+    let wide = builder.cast(CastOp::Bitcast, Type::Ptr, index);
+    let scaled = if shift == 0 {
+        wide
+    } else {
+        let amount = builder.iconst(Type::Ptr, u128::from(shift));
+        builder.binary(BinaryOp::Ishl, wide, amount)
+    };
+    let addr = builder.binary(BinaryOp::Iadd, base, scaled);
+    builder.store(MemFlags::aligned(stride), value, addr, 0);
+    let one = builder.iconst(Type::I64, 1);
+    let next = builder.binary(BinaryOp::Iadd, index, one);
+    builder.jump(header, &[next]);
+    builder.seal_block(header);
+    builder.switch_to_block(exit);
+    builder.seal_block(exit);
+    (0..SLOT_BYTES)
+        .step_by(8)
+        .map(|offset| builder.load(Type::I64, MemFlags::aligned(8), base, i32::try_from(offset).expect("small")))
+        .collect()
 }
