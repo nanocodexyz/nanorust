@@ -555,7 +555,7 @@ impl Gen {
 
     pub fn leaf(&mut self, ty: &Ty) -> Expr {
         if *ty == Ty::u64() && self.h_ok && self.chance(100) {
-            return Expr::atom(Ty::u64(), "(*h)");
+            return Expr::atom(Ty::u64(), "({ *h })");
         }
         if self.chance(650)
             && let Some(read) = self.read(ty)
