@@ -54,6 +54,10 @@ impl Lower<'_> {
             InstData::Fcmp { cond, args } => self.lower_fcmp(inst, cond, args),
             InstData::Select { args } => self.lower_select(inst, args),
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
+            InstData::Load { .. } if self.load_folds(inst) => {
+                self.mark_folded_load(inst);
+                Ok(())
+            }
             InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
             InstData::Store { offset, args, .. } => self.lower_store(args[0], args[1], offset),
             InstData::TlsAddr { data } => self.lower_tls_addr(inst, data),

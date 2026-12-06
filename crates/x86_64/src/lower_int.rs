@@ -40,6 +40,21 @@ impl Lower<'_> {
         let dst = self.result(inst, 0).one();
         if let Some(alu) = alu_of(op) {
             let commutative = alu != AluOp::Sub;
+            let folded_left = commutative && self.folded_load_of(args[0]).is_some();
+            if folded_left || self.folded_load_of(args[1]).is_some() {
+                let (left, right) = if folded_left { (args[1], args[0]) } else { (args[0], args[1]) };
+                let (offset, addr) = self.folded_load_of(right).expect("the folded operand is on the right");
+                let left = self.get_one(left)?;
+                let src = self.amode(addr, offset)?;
+                self.copy(RegClass::Int, dst, left);
+                self.push(MInst::AluMem {
+                    op: alu,
+                    width: op_width(ty),
+                    dst: virt(dst),
+                    src,
+                });
+                return Ok(());
+            }
             let constant_left = self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_none();
             let dying_right = self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1;
             let (left, right) = if commutative && (constant_left || dying_right) {

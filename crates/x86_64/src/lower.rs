@@ -6,6 +6,7 @@ use nanorust_ir::{
     AbiParam, Block, Body, Callee, DataId, FuncId, Inst, InstData, IntCC, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
     ValueDef, Visibility,
 };
+use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
 pub const INT_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -27,6 +28,7 @@ pub const XMM_COUNT: u8 = 16;
 pub const BLOCK_NONE: u32 = u32::MAX;
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
+pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
 
 pub struct AddressPlan {
     pub base: Value,
@@ -296,6 +298,10 @@ pub struct Lower<'a> {
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     absorbed: Vec<bool>,
+    folded_loads: Vec<bool>,
+    plan_operands: Vec<bool>,
+    block_insts: Vec<Inst>,
+    inst_index: usize,
     address_uses: Vec<u32>,
     address_overflow: Vec<bool>,
     current_block: u32,
@@ -334,6 +340,10 @@ impl<'a> Lower<'a> {
             catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             absorbed: vec![false; body.insts.len()],
+            folded_loads: vec![false; body.insts.len()],
+            plan_operands: vec![false; body.values.len()],
+            block_insts: Vec::new(),
+            inst_index: 0,
             address_uses: vec![0; body.values.len()],
             address_overflow: vec![false; body.values.len()],
             current_block: BLOCK_NONE,
@@ -392,7 +402,12 @@ impl<'a> Lower<'a> {
             lower.address_uses[body.resolve(addr).index()] += 1;
         }
         for (addr, offset) in addresses {
-            for inst in lower.fold_plan(addr, offset).absorbed {
+            let plan = lower.fold_plan(addr, offset);
+            lower.plan_operands[body.resolve(plan.base).index()] = true;
+            if let Some((index, _)) = plan.index {
+                lower.plan_operands[body.resolve(index).index()] = true;
+            }
+            for inst in plan.absorbed {
                 lower.absorbed[inst.index()] = true;
             }
         }
@@ -669,6 +684,9 @@ impl<'a> Lower<'a> {
             let Some(imm) = self.imm32_of(args[1]) else {
                 break;
             };
+            if self.folded_load_of(args[0]).is_some() {
+                break;
+            }
             chain &= single;
             if chain {
                 absorbed.push(inst);
@@ -688,6 +706,8 @@ impl<'a> Lower<'a> {
         )) = self.def_of(current)
             && self.const_of(args[0]).is_none()
             && self.const_of(args[1]).is_none()
+            && self.folded_load_of(args[0]).is_none()
+            && self.folded_load_of(args[1]).is_none()
         {
             chain &= single;
             if chain {
@@ -892,8 +912,10 @@ impl<'a> Lower<'a> {
             self.copy_params_in(call)?;
         }
         let insts = self.body.blocks[block.index()].insts.clone();
+        self.block_insts.clone_from(&insts);
         let mut sunk: Vec<Inst> = Vec::new();
         for (index, inst) in insts.iter().enumerate() {
+            self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
@@ -910,6 +932,98 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub fn folded_load_of(&self, value: Value) -> Option<(i32, Value)> {
+        let value = self.body.resolve(value);
+        let ValueDef::Result(inst, 0) = self.body.values[value.index()].def else {
+            return None;
+        };
+        if !self.folded_loads[inst.index()] {
+            return None;
+        }
+        let InstData::Load { offset, addr, .. } = self.body.insts[inst.index()] else {
+            unreachable!("only loads fold");
+        };
+        Some((offset, addr))
+    }
+
+    pub fn mark_folded_load(&mut self, inst: Inst) {
+        self.folded_loads[inst.index()] = true;
+    }
+
+    pub fn load_folds(&self, inst: Inst) -> bool {
+        let InstData::Load { ty, flags, .. } = self.body.insts[inst.index()] else {
+            return false;
+        };
+        if flags.volatile || !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+            return false;
+        }
+        let result = self.body.inst_results(inst)[0];
+        if self.use_count(result) != 1 || self.plan_operands[self.body.resolve(result).index()] {
+            return false;
+        }
+        let last = self
+            .block_insts
+            .len()
+            .saturating_sub(1)
+            .min(self.inst_index + LOAD_FOLD_DISTANCE_MAX);
+        for position in self.inst_index + 1..last {
+            let other = self.block_insts[position];
+            let mut uses = false;
+            self.body.for_each_arg(other, |arg| uses |= self.body.resolve(arg) == result);
+            if uses {
+                return self.folds_into(other, result, ty);
+            }
+            let pure = match self.body.insts[other.index()] {
+                InstData::Binary { op, .. } => !matches!(
+                    op,
+                    nanorust_ir::BinaryOp::Udiv | nanorust_ir::BinaryOp::Sdiv | nanorust_ir::BinaryOp::Urem | nanorust_ir::BinaryOp::Srem
+                ),
+                InstData::Store { .. } => armed(Canary::X86LoadFoldPastStore),
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Unary { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Select { .. }
+                | InstData::Cast { .. }
+                | InstData::Load { .. }
+                | InstData::StackAddr { .. } => true,
+                _ => false,
+            };
+            if !pure {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn folds_into(&self, user: Inst, loaded: Value, ty: Type) -> bool {
+        let InstData::Binary { op, args } = self.body.insts[user.index()] else {
+            return false;
+        };
+        if self.is_absorbed(user) {
+            return false;
+        }
+        let commutative = match op {
+            nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Bor | nanorust_ir::BinaryOp::Bxor => true,
+            nanorust_ir::BinaryOp::Isub => false,
+            _ => return false,
+        };
+        let left = self.body.resolve(args[0]);
+        let right = self.body.resolve(args[1]);
+        if self.value_type(left) != ty || left == right {
+            return false;
+        }
+        let other = if right == loaded {
+            left
+        } else if commutative && left == loaded {
+            right
+        } else {
+            return false;
+        };
+        self.folded_load_of(other).is_none() && self.imm32_of(other).is_none()
+    }
+
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
         let InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
@@ -920,6 +1034,9 @@ impl<'a> Lower<'a> {
         };
         let ty = self.value_type(args[0]);
         if !ty.is_int() || ty == Type::I128 || (self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_some()) {
+            return false;
+        }
+        if self.folded_load_of(args[0]).is_some() || self.folded_load_of(args[1]).is_some() {
             return false;
         }
         let result = self.body.inst_results(inst)[0];

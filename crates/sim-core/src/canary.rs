@@ -48,6 +48,7 @@ pub enum Canary {
     X86LayoutFallthrough,
     X86FramelessIncoming,
     X86RbpUnderFramePointer,
+    X86LoadFoldPastStore,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     RemoteAcceptsWrongBlob,
@@ -125,6 +126,7 @@ impl Canary {
         Canary::X86LayoutFallthrough,
         Canary::X86FramelessIncoming,
         Canary::X86RbpUnderFramePointer,
+        Canary::X86LoadFoldPastStore,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::RemoteAcceptsWrongBlob,
@@ -171,6 +173,7 @@ impl Canary {
             Canary::X86LayoutFallthrough => "x86-layout-fallthrough",
             Canary::X86FramelessIncoming => "x86-frameless-incoming",
             Canary::X86RbpUnderFramePointer => "x86-rbp-under-frame-pointer",
+            Canary::X86LoadFoldPastStore => "x86-load-fold-past-store",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
@@ -223,6 +226,7 @@ impl Canary {
             | Canary::X86LayoutFallthrough
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
+            | Canary::X86LoadFoldPastStore
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
         }
