@@ -7,10 +7,15 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
         return Ok(*id);
     }
     if world.exported && !exact_without_export(world, ty) {
-        return Err(crate::Error::Missing(format!(
-            "layout missing from the export: {}",
-            world.ty_name(ty)
-        )));
+        if let Some(id) = crate::import::lookup_layout(world, ty) {
+            return Ok(id);
+        }
+        if world.tys.kind(ty) != K::Array {
+            return Err(crate::Error::Missing(format!(
+                "layout missing from the export: {}",
+                world.ty_name(ty)
+            )));
+        }
     }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;
@@ -27,7 +32,8 @@ fn exact_without_export(world: &World, ty: Ty) -> bool {
             !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign)
         }
         K::Tuple => world.tys.args_of(ty).is_empty(),
-        K::FnDef | K::Never | K::Str | K::Slice => true,
+        K::Array => exact_without_export(world, world.tys.inner(ty)),
+        K::FnDef | K::FnPtr | K::Never | K::Str | K::Slice => true,
         _ => kind.is_scalar_prim(),
     }
 }
@@ -157,6 +163,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 _ => return unsupported("layout of a union", NONE),
             }
         }
+        K::FnPtr => Layout::scalar(ptr_scalar(true)),
         K::FnDef => Layout {
             size: 0,
             align: 1,

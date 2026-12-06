@@ -1132,10 +1132,12 @@ impl<'a> Lower<'a> {
             }
             if adj.autoref > 0 {
                 let addr = self.place_addr(place, place_ty, expr)?;
-                return Ok(match place {
+                let val = match place {
                     Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
                     _ => V::Scalar(addr),
-                });
+                };
+                let ref_ty = self.world.tys.reference(place_ty, adj.autoref == 2);
+                return self.apply_coerce(expr, val, ref_ty);
             }
             return self.read(place, place_ty);
         }
@@ -2064,6 +2066,26 @@ impl<'a> Lower<'a> {
                     Ok(V::Scalar(ptr))
                 }
             }
+            ConstVal::Array(elems) => {
+                if kind != K::Array {
+                    return unsupported("const array for non-array type", expr);
+                }
+                let lay = self.lay(ty)?;
+                let elem_ty = self.world.tys.inner(ty);
+                let elem_lay = self.lay(elem_ty)?;
+                let addr = self.slot(lay.size.max(1), lay.align)?;
+                for (index, elem) in elems.iter().enumerate() {
+                    let val = self.const_val(elem, elem_ty, expr)?;
+                    let at = if index == 0 || elem_lay.size == 0 {
+                        addr
+                    } else {
+                        let off = self.b.iconst(Type::Ptr, (index as u64 * elem_lay.size) as u128);
+                        self.b.binary(BinaryOp::Iadd, addr, off)
+                    };
+                    self.store(Place::Mem(at, None), val, elem_ty)?;
+                }
+                self.canonical_owned(addr, ty)
+            }
         }
     }
 
@@ -2611,6 +2633,16 @@ impl<'a> Lower<'a> {
             self.b.cast(if fk.is_signed() { CastOp::StoF } else { CastOp::UtoF }, to_ir, value)
         } else if from_ir == to_ir {
             value
+        } else if to_ir == Type::Ptr {
+            let wide = if from_ir.bits() == 64 {
+                value
+            } else if from_ir.bits() > 64 {
+                self.b.cast(CastOp::Trunc, Type::I64, value)
+            } else {
+                self.b
+                    .cast(if fk.is_signed() { CastOp::Sext } else { CastOp::Zext }, Type::I64, value)
+            };
+            self.b.cast(CastOp::Bitcast, Type::Ptr, wide)
         } else if from_ir.bits() == to_ir.bits() {
             self.b.cast(CastOp::Bitcast, to_ir, value)
         } else if from_ir.bits() > to_ir.bits() {
@@ -2744,8 +2776,119 @@ impl<'a> Lower<'a> {
                 self.lower_from_bytes(which, value, arg_ty, ty, expr)
             }
             Res::Mac(tag) => self.lower_mac_call(tag, expr, &children[1..], ty),
+            Res::FnPtr => self.lower_fn_ptr_call(callee, &children[1..], ty, expr),
             _ => unsupported("call kind", expr),
         }
+    }
+
+    fn abi_param_for_scalar(scalar: Scalar) -> nanorust_ir::AbiParam {
+        let ir = ir_scalar(scalar);
+        let kind = if scalar.prim.bytes() < 4 && scalar.prim != Prim::F32 && scalar.prim != Prim::F64 && scalar.prim != Prim::Ptr {
+            if scalar.signed {
+                nanorust_ir::ParamKind::Sext
+            } else {
+                nanorust_ir::ParamKind::Zext
+            }
+        } else {
+            nanorust_ir::ParamKind::Plain
+        };
+        nanorust_ir::AbiParam { ty: ir, kind }
+    }
+
+    fn lower_fn_ptr_call(&mut self, callee: u32, arg_nodes: &[u32], ret_ty: Ty, expr: u32) -> R<V> {
+        let callee_ty = self.adjusted_ty(callee);
+        let callee_val = self.operand(callee)?;
+        if self.dead() {
+            return Ok(V::Zst);
+        }
+        let mut held = Vec::new();
+        let callee_val = self.hold_arg(callee_val, callee_ty, &mut held)?;
+        let mut values = Vec::new();
+        for arg in arg_nodes {
+            let arg_ty = self.adjusted_ty(*arg);
+            let arg_ty = self.coerced_ty(*arg, arg_ty);
+            let value = self.operand(*arg)?;
+            if self.dead() {
+                return Ok(V::Zst);
+            }
+            let value = self.hold_arg(value, arg_ty, &mut held)?;
+            values.push((value, arg_ty));
+        }
+        self.release_held(&held);
+        let callee_ptr = self.scalar(callee_val, callee_ty)?;
+        let ret_lay = self.lay(ret_ty)?;
+        let mut params = Vec::new();
+        let mut returns = Vec::new();
+        let ret_pass = if ret_lay.size == 0 || ret_lay.repr == Repr::Uninhabited {
+            Pass::Ignore
+        } else {
+            match ret_lay.repr {
+                Repr::Scalar(sc) => {
+                    returns.push(Self::abi_param_for_scalar(sc));
+                    Pass::Direct
+                }
+                Repr::Pair(a, b) => {
+                    returns.push(Self::abi_param_for_scalar(a));
+                    returns.push(Self::abi_param_for_scalar(b));
+                    Pass::Pair
+                }
+                _ => return unsupported("indirect call aggregate return", expr),
+            }
+        };
+        let mut ir_args = Vec::new();
+        for (value, arg_ty) in &values {
+            let lay = self.lay(*arg_ty)?;
+            if lay.size == 0 || lay.repr == Repr::Uninhabited {
+                continue;
+            }
+            match lay.repr {
+                Repr::Scalar(sc) => {
+                    params.push(Self::abi_param_for_scalar(sc));
+                    ir_args.push(self.scalar(*value, *arg_ty)?);
+                }
+                Repr::Pair(a, b) => {
+                    params.push(Self::abi_param_for_scalar(a));
+                    params.push(Self::abi_param_for_scalar(b));
+                    let (va, vb) = self.pair(*value, *arg_ty)?;
+                    ir_args.push(va);
+                    ir_args.push(vb);
+                }
+                _ => return unsupported("indirect call aggregate argument", expr),
+            }
+        }
+        let sig = Signature {
+            call_conv: nanorust_ir::CallConv::C,
+            params,
+            returns,
+            variadic: None,
+        };
+        let ret_types = sig.return_types();
+        let sig_id = self.module.add_sig(sig);
+        let pad = self.cleanup_pad()?;
+        let results = match pad {
+            Some(pad) => {
+                let mut all = Vec::with_capacity(ir_args.len() + 1);
+                all.push(callee_ptr);
+                all.extend_from_slice(&ir_args);
+                let next = self.b.create_block();
+                let results = self
+                    .b
+                    .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, &ret_types, (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+                results
+            }
+            None => self.b.call_indirect(sig_id, callee_ptr, &ir_args, &ret_types),
+        };
+        if self.world.tys.kind(ret_ty) == K::Never || ret_lay.repr == Repr::Uninhabited {
+            self.b.unreachable();
+            return Ok(V::Zst);
+        }
+        Ok(match ret_pass {
+            Pass::Ignore => V::Zst,
+            Pass::Direct => V::Scalar(results[0]),
+            Pass::Pair => V::Pair(results[0], results[1]),
+            _ => return unsupported("indirect call return mode", expr),
+        })
     }
 
     fn lower_mac_call(&mut self, tag: u8, expr: u32, args: &[u32], ty: Ty) -> R<V> {
@@ -3035,10 +3178,17 @@ impl<'a> Lower<'a> {
         }
         self.release_held(&held);
         let args = self.node_args(expr);
-        if self.is_slice_len(def) && values.len() == 1 {
-            return match values[0].0 {
-                V::Pair(_, len) => Ok(V::Scalar(len)),
-                _ => unsupported("slice len receiver", expr),
+        if let Some(op) = self.slice_or_str_intrinsic(def)
+            && values.len() == 1
+        {
+            return match (op, values[0].0) {
+                (0, V::Pair(_, len)) => Ok(V::Scalar(len)),
+                (1, V::Pair(ptr, _)) => Ok(V::Scalar(ptr)),
+                (2, V::Pair(_, len)) => {
+                    let zero = self.b.iconst(Type::I64, 0);
+                    Ok(V::Scalar(self.b.icmp(IntCC::Eq, len, zero)))
+                }
+                _ => unsupported("slice intrinsic receiver", expr),
             };
         }
         let abi = self.abi_for(def, args, expr)?;
@@ -3977,6 +4127,91 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
+        let option = self.world.prelude_def("Option", true);
+        let result = self.world.prelude_def("Result", true);
+        let ret_ty = self.ret_ty;
+        if self.world.tys.kind(operand_ty) == K::Adt && self.world.tys.kind(ret_ty) == K::Adt {
+            let op_def = self.world.tys.a(operand_ty);
+            let ret_def = self.world.tys.a(ret_ty);
+            if Some(op_def) == option && Some(ret_def) == option && self.world.load_adt(op_def) {
+                let variants = self.world.def_variants[op_def as usize].clone();
+                if let (Some(some_var), Some(none_var)) = (
+                    variants.iter().copied().find(|v| self.world.name(*v) == "Some"),
+                    variants.iter().copied().find(|v| self.world.name(*v) == "None"),
+                ) {
+                    let place = self.spill(value, operand_ty)?;
+                    let continue_block = self.b.create_block();
+                    let break_block = self.b.create_block();
+                    if let Some(test) = self.variant_test(place, operand_ty, some_var)? {
+                        self.b.brif(test, continue_block, &[], break_block, &[]);
+                    } else {
+                        self.b.jump(continue_block, &[]);
+                    }
+                    self.b.switch_to_block(break_block);
+                    self.b.set_cold(break_block);
+                    let ret_val = self.construct(ret_ty, none_var, &[])?;
+                    if !self.dead() {
+                        self.emit_return(ret_val)?;
+                    }
+                    self.b.switch_to_block(continue_block);
+                    let out_place = self.project_field_any(place, operand_ty, some_var, 0, expr)?;
+                    return self.read(out_place, output);
+                }
+            }
+            if Some(op_def) == result && Some(ret_def) == result && self.world.load_adt(op_def) {
+                let op_args = self.world.tys.args_of(operand_ty).to_vec();
+                let ret_args = self.world.tys.args_of(ret_ty).to_vec();
+                let variants = self.world.def_variants[op_def as usize].clone();
+                if op_args.len() == 2
+                    && ret_args.len() == 2
+                    && let (Some(ok_var), Some(err_var)) = (
+                        variants.iter().copied().find(|v| self.world.name(*v) == "Ok"),
+                        variants.iter().copied().find(|v| self.world.name(*v) == "Err"),
+                    )
+                {
+                    let op_err = op_args[1];
+                    let ret_err = ret_args[1];
+                    let place = self.spill(value, operand_ty)?;
+                    let continue_block = self.b.create_block();
+                    let break_block = self.b.create_block();
+                    if let Some(test) = self.variant_test(place, operand_ty, ok_var)? {
+                        self.b.brif(test, continue_block, &[], break_block, &[]);
+                    } else {
+                        self.b.jump(continue_block, &[]);
+                    }
+                    self.b.switch_to_block(break_block);
+                    self.b.set_cold(break_block);
+                    let err_place = self.project_field_any(place, operand_ty, err_var, 0, expr)?;
+                    let err_val = self.read(err_place, op_err)?;
+                    let converted = if op_err == ret_err {
+                        err_val
+                    } else if let Some(from_trait) = self.world.prelude_def("From", true)
+                        && let Some(from_fn) = self.world.trait_method(from_trait, "from")
+                    {
+                        let from_args = self.world.tys.tuple(&[ret_err, op_err]);
+                        let from_abi = self.abi_for(from_fn, from_args, expr)?;
+                        let mut vals = vec![(err_val, op_err)];
+                        if from_abi.args.len() == 2 {
+                            let token = self.src.hi(expr) - 1;
+                            let loc = self.location_token(token)?;
+                            vals.push((V::Scalar(loc), self.world.tys.ptr(Tys::UNIT, false)));
+                        }
+                        self.call_args(&from_abi, &vals, ret_err)?
+                    } else {
+                        return unsupported("? error conversion", expr);
+                    };
+                    if !self.dead() {
+                        let ret_val = self.construct(ret_ty, err_var, &[converted])?;
+                        if !self.dead() {
+                            self.emit_return(ret_val)?;
+                        }
+                    }
+                    self.b.switch_to_block(continue_block);
+                    let out_place = self.project_field_any(place, operand_ty, ok_var, 0, expr)?;
+                    return self.read(out_place, output);
+                }
+            }
+        }
         let Some((_, residual)) = self.world.try_parts(operand_ty) else {
             return unsupported("? operand", expr);
         };
@@ -4029,27 +4264,38 @@ impl<'a> Lower<'a> {
         self.read(output_place, output)
     }
 
-    fn is_slice_len(&mut self, def: u32) -> bool {
-        if self.world.name(def) != "len" || !self.world.ext.def_src.contains_key(&def) {
-            return false;
+    fn slice_or_str_intrinsic(&mut self, def: u32) -> Option<u8> {
+        let op = match self.world.name(def) {
+            "len" => 0u8,
+            "as_ptr" | "as_mut_ptr" => 1u8,
+            "is_empty" => 2u8,
+            _ => return None,
+        };
+        if !self.world.ext.def_src.contains_key(&def) {
+            return None;
         }
         let parent = self.world.def_parent[def as usize];
         if parent == NONE || self.world.kind(parent) != DefKind::Impl {
-            return false;
+            return None;
         }
-        let Some(&(rec_id, row)) = self.world.ext.def_src.get(&parent) else {
-            return false;
-        };
+        let &(rec_id, row) = self.world.ext.def_src.get(&parent)?;
         let rec = self.world.ext.recs[rec_id as usize];
         if rec.krate() != "core" {
-            return false;
+            return None;
         }
         let extra = rec.def_extra(row);
         if extra == NONE || extra as usize >= rec.rows(nanorust_export::S::ImplDef) {
-            return false;
+            return None;
         }
         let self_ty = rec.u32(nanorust_export::S::ImplSelf, extra as usize);
-        rec.ty_kind(self_ty) == nanorust_export::schema::Ty::Slice && rec.u32(nanorust_export::S::ImplTrait, extra as usize) == NONE
+        let kind = rec.ty_kind(self_ty);
+        if matches!(kind, nanorust_export::schema::Ty::Slice | nanorust_export::schema::Ty::Str)
+            && rec.u32(nanorust_export::S::ImplTrait, extra as usize) == NONE
+        {
+            Some(op)
+        } else {
+            None
+        }
     }
 
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {

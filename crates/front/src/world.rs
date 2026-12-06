@@ -198,6 +198,7 @@ pub enum ConstVal {
     Char(u32),
     Str(String),
     Bytes(Vec<u8>),
+    Array(Vec<ConstVal>),
 }
 
 #[derive(Default)]

@@ -1,6 +1,8 @@
 use crate::direct::{Unit, Units};
+use nanorust_front::collect::SourceFile;
+use nanorust_front::import::map_file;
 use nanorust_front::patch;
-use nanorust_front::splice::{DiskSources, Target, compile_bodies};
+use nanorust_front::splice::{DiskSources, Target, compile_bodies, compile_bodies_with_upstream, splice_crate_with_upstream};
 use nanorust_ir::Signature;
 use nanorust_syntax::Edition;
 use nanorust_syntax::crate_table;
@@ -60,8 +62,14 @@ fn panics(session: &Path) -> HashMap<String, (String, Signature)> {
 }
 
 pub fn latest_session(incremental: &Path, crate_name: &str) -> Option<PathBuf> {
+    latest_session_for(incremental, crate_name, None)
+}
+
+fn latest_session_for(incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
     let prefix = format!("{crate_name}-");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
+    let norm_root = root_file.map(crate_table::normalize);
+    let mut best_match: Option<(SystemTime, PathBuf)> = None;
+    let mut best_any: Option<(SystemTime, PathBuf)> = None;
     for crate_entry in fs::read_dir(incremental).ok()?.flatten() {
         let name = crate_entry.file_name();
         if !name.to_string_lossy().starts_with(&prefix) {
@@ -74,12 +82,20 @@ pub fn latest_session(incremental: &Path, crate_name: &str) -> Option<PathBuf> {
             let record = dir.join(SESSION_RECORD);
             let Ok(meta) = fs::metadata(&record) else { continue };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
-                best = Some((modified, dir));
+            if let Some(ref want) = norm_root
+                && let Ok(syn_bytes) = fs::read(dir.join(SYNTAX_TABLE))
+                && let Ok(syn_rec) = crate_table::Record::parse(&syn_bytes)
+                && syn_rec.root() == want.as_str()
+                && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time)
+            {
+                best_match = Some((modified, dir.clone()));
+            }
+            if best_any.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+                best_any = Some((modified, dir));
             }
         }
     }
-    best.map(|(_, dir)| dir)
+    best_match.or(best_any).map(|(_, dir)| dir)
 }
 
 fn resolve_path(path: &str, cwd: &str) -> String {
@@ -211,7 +227,12 @@ fn overflow_checks_from_args(args: &[String]) -> bool {
 
 fn binary_output_for_unit(unit: &Unit) -> Option<PathBuf> {
     for output in &unit.outputs {
-        if output.ends_with(".d") || output.ends_with(".rlib") || output.ends_with(".rmeta") || output.ends_with(".o") {
+        if output.ends_with(".d")
+            || output.ends_with(".rlib")
+            || output.ends_with(".rmeta")
+            || output.ends_with(".o")
+            || output.ends_with(".a")
+        {
             continue;
         }
         let path = PathBuf::from(output);
@@ -220,6 +241,9 @@ fn binary_output_for_unit(unit: &Unit) -> Option<PathBuf> {
         }
     }
     for (from, _) in &unit.uplifts {
+        if from.ends_with(".a") {
+            continue;
+        }
         let path = PathBuf::from(from);
         if patch::find_state_for_binary(&path).is_ok() {
             return Some(path);
@@ -228,7 +252,17 @@ fn binary_output_for_unit(unit: &Unit) -> Option<PathBuf> {
     None
 }
 
-fn read_shards(session_dir: &Path) -> Vec<Vec<u8>> {
+fn matching_uplifts(unit: &Unit, bin_out: &Path) -> Vec<PathBuf> {
+    let bin_str = bin_out.to_string_lossy();
+    let bin_name = bin_out.file_name();
+    unit.uplifts
+        .iter()
+        .filter(|(from, _)| from == bin_str.as_ref() || Path::new(from).file_name() == bin_name)
+        .map(|(_, to)| PathBuf::from(to))
+        .collect()
+}
+
+fn map_shards(session_dir: &Path) -> Vec<&'static [u8]> {
     let mut paths: Vec<PathBuf> = fs::read_dir(session_dir)
         .ok()
         .into_iter()
@@ -238,7 +272,78 @@ fn read_shards(session_dir: &Path) -> Vec<Vec<u8>> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(SHARD_EXTENSION))
         .collect();
     paths.sort();
-    paths.into_iter().filter_map(|path| fs::read(&path).ok()).collect()
+    paths.into_iter().filter_map(|path| map_file(&path)).collect()
+}
+
+fn collect_upstream_shard_dirs(units: &Units, deps: &[Vec<usize>], root_idx: usize) -> Vec<PathBuf> {
+    let mut inc_cache: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>> = HashMap::new();
+    let mut visited = BTreeSet::new();
+    visited.insert(root_idx);
+    let mut queue = std::collections::VecDeque::new();
+    let mut initial = deps[root_idx].clone();
+    initial.sort();
+    for dep in initial {
+        queue.push_back(dep);
+    }
+    let mut dirs = Vec::new();
+    let mut seen_dirs = BTreeSet::new();
+    while let Some(idx) = queue.pop_front() {
+        if !visited.insert(idx) {
+            continue;
+        }
+        let unit = &units.units[idx];
+        if !unit.is_build_script()
+            && let Ok(inv) = nanorust::invocation::parse(&unit.argv[1..])
+            && let Some(inc) = inv.incremental.as_deref()
+        {
+            let inc_path = PathBuf::from(resolve_path(inc, &unit.cwd));
+            let by_crate = inc_cache.entry(inc_path.clone()).or_insert_with(|| {
+                let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                if let Ok(entries) = fs::read_dir(&inc_path) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        if let Some((prefix, _)) = s.rsplit_once('-') {
+                            map.entry(prefix.to_string()).or_default().push(entry.path());
+                        }
+                    }
+                }
+                for list in map.values_mut() {
+                    list.sort();
+                }
+                map
+            });
+            if let Some(crate_dirs) = by_crate.get(&inv.crate_name) {
+                let mut best: Option<(SystemTime, PathBuf)> = None;
+                for crate_dir in crate_dirs {
+                    let Ok(sessions) = fs::read_dir(crate_dir) else { continue };
+                    for session in sessions.flatten() {
+                        let dir = session.path();
+                        let Ok(meta) = fs::metadata(dir.join(SESSION_RECORD)) else {
+                            continue;
+                        };
+                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        if best.as_ref().is_none_or(|(bt, _)| modified > *bt) {
+                            best = Some((modified, dir));
+                        }
+                    }
+                }
+                if let Some((_, sess)) = best
+                    && seen_dirs.insert(sess.clone())
+                {
+                    dirs.push(sess);
+                }
+            }
+        }
+        let mut next = deps[idx].clone();
+        next.sort();
+        for dep in next {
+            if !visited.contains(&dep) {
+                queue.push_back(dep);
+            }
+        }
+    }
+    dirs
 }
 
 fn collect_reachable_crate_names(units: &Units, deps: &[Vec<usize>], start: usize) -> HashSet<String> {
@@ -327,19 +432,22 @@ pub fn try_live_patch(
     if root_types.iter().any(|ct| ct == "proc-macro") {
         return None;
     }
+    let edition = crate::neutral::edition_of(&root_inv.args);
+    let root_file = resolve_path(&root_inv.source, &root_unit.cwd);
     let incremental = root_inv.incremental.as_deref()?;
     let inc_path = PathBuf::from(resolve_path(incremental, &root_unit.cwd));
-    let session_dir = latest_session(&inc_path, &root_inv.crate_name)?;
+    let session_dir = latest_session_for(&inc_path, &root_inv.crate_name, Some(&root_file))?;
     let syntax_path = session_dir.join(SYNTAX_TABLE);
     let old_syntax = fs::read(&syntax_path).ok()?;
     let old_rec = crate_table::Record::parse(&old_syntax).ok()?;
 
-    let is_root_bin = root_types.iter().any(|ct| ct == "bin") && all_dirty.len() == 1;
-    let is_lib_edit = !is_root_bin;
+    let is_root_bin = root_types.iter().any(|ct| ct == "bin" || ct == "cdylib") && all_dirty.len() == 1;
+    let has_non_elf = root_types.iter().any(|ct| ct == "lib" || ct == "rlib" || ct == "staticlib");
+    let is_lib_edit = !is_root_bin || has_non_elf;
     let mut bin_targets: Vec<(usize, PathBuf, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
     if is_root_bin {
         let bin_out = binary_output_for_unit(root_unit)?;
-        let uplifts = root_unit.uplifts.iter().map(|(_, to)| PathBuf::from(to)).collect();
+        let uplifts = matching_uplifts(root_unit, &bin_out);
         bin_targets.push((root_idx, bin_out, uplifts, None));
     } else {
         for &idx in all_dirty {
@@ -360,12 +468,13 @@ pub fn try_live_patch(
             }
             if cts.iter().any(|ct| ct == "bin" || ct == "cdylib") {
                 let bin_out = binary_output_for_unit(unit)?;
-                let uplifts = unit.uplifts.iter().map(|(_, to)| PathBuf::from(to)).collect();
+                let uplifts = matching_uplifts(unit, &bin_out);
+                let bin_root = resolve_path(&inv.source, &unit.cwd);
                 let bin_sess = inv
                     .incremental
                     .as_deref()
                     .map(|inc| PathBuf::from(resolve_path(inc, &unit.cwd)))
-                    .and_then(|inc| latest_session(&inc, &inv.crate_name));
+                    .and_then(|inc| latest_session_for(&inc, &inv.crate_name, Some(&bin_root)));
                 bin_targets.push((idx, bin_out, uplifts, bin_sess));
             }
         }
@@ -374,42 +483,210 @@ pub fn try_live_patch(
         }
     }
 
-    let edition = crate::neutral::edition_of(&root_inv.args);
-    let root_file = resolve_path(&root_inv.source, &root_unit.cwd);
-    let table = crate_table::build(&root_file, edition, "", &mut DiskSources).ok()?;
-    let mut new_syntax = Vec::new();
-    crate_table::encode(&table, &mut new_syntax);
-    let new_rec = crate_table::Record::parse(&new_syntax).ok()?;
-    let mut diff_changes = Vec::new();
-    crate_table::diff(&old_rec, &new_rec, &mut diff_changes);
-    if !crate_table::body_only(&diff_changes) {
-        if trace {
-            eprintln!("nanorust-fastpath: decline: not body_only");
-        }
-        return None;
-    }
-    let mut only: HashSet<String> = HashSet::new();
-    for (key, change) in &diff_changes {
-        if *change == Change::Body {
-            let Some(fn_name) = last_segment(key).strip_prefix("fn ") else {
-                if trace {
-                    eprintln!("nanorust-fastpath: decline: non-fn body change {key}");
-                }
-                return None;
-            };
-            if changes.iter().any(|path| has_inline_always_near(path, fn_name)) {
-                return None;
-            }
-            only.insert((*key).to_string());
-        }
-    }
-    if only.is_empty() {
-        return None;
+    enum FastDiff {
+        BodyOnly(HashSet<String>, Vec<u8>, HashMap<String, SourceFile>),
+        NotBodyOnly,
+        Fallback,
     }
 
+    let fast_diff = (|| -> FastDiff {
+        let norm_root = crate_table::normalize(&root_file);
+        let rel_root = Path::new(&norm_root)
+            .strip_prefix(&root_unit.cwd)
+            .ok()
+            .map(|p| crate_table::normalize(&p.to_string_lossy()));
+        let rec_root = old_rec.root();
+        let root_matches = rec_root == norm_root
+            || rel_root.as_deref() == Some(rec_root)
+            || rec_root.ends_with(&format!("/{}", root_inv.source))
+            || rec_root == root_inv.source;
+        if !root_matches {
+            return FastDiff::Fallback;
+        }
+        let files_n = old_rec.file_count();
+        let entries_n = old_rec.entry_count();
+        if old_syntax.len() < crate_table::HEADER_BYTES {
+            return FastDiff::Fallback;
+        }
+        let strings_off = u32::from_le_bytes(old_syntax[40..44].try_into().unwrap()) as usize;
+        if strings_off != crate_table::HEADER_BYTES + crate_table::FILE_BYTES * files_n + crate_table::ENTRY_BYTES * entries_n {
+            return FastDiff::Fallback;
+        }
+        let mut fi_by_path: HashMap<String, usize> = HashMap::with_capacity(files_n);
+        for fi in 0..files_n {
+            let (p, _, present) = old_rec.file(fi);
+            if present {
+                let abs = crate_table::normalize(&resolve_path(p, &root_unit.cwd));
+                fi_by_path.insert(abs, fi);
+                fi_by_path.insert(p.to_string(), fi);
+                if let Some(stripped) = p.strip_prefix("/nanorust/ws/") {
+                    fi_by_path.insert(stripped.to_string(), fi);
+                    fi_by_path.insert(crate_table::normalize(&resolve_path(stripped, &root_unit.cwd)), fi);
+                }
+            }
+        }
+        let root_dir = Path::new(&norm_root).parent().unwrap_or(Path::new(""));
+        let mut changed_fis: Vec<(usize, String)> = Vec::new();
+        let mut seen_fi: BTreeSet<usize> = BTreeSet::new();
+        for changed_path in changes {
+            let norm = crate_table::normalize(&resolve_path(changed_path, &root_unit.cwd));
+            let rel = Path::new(&norm)
+                .strip_prefix(&root_unit.cwd)
+                .ok()
+                .map(|p| crate_table::normalize(&p.to_string_lossy()));
+            let found = fi_by_path
+                .get(&norm)
+                .copied()
+                .or_else(|| rel.as_deref().and_then(|r| fi_by_path.get(r).copied()));
+            if let Some(fi) = found {
+                if seen_fi.insert(fi) {
+                    changed_fis.push((fi, norm));
+                }
+            } else if norm.ends_with(".rs") && Path::new(&norm).starts_with(root_dir) {
+                return FastDiff::Fallback;
+            }
+        }
+        if changed_fis.is_empty() {
+            return FastDiff::Fallback;
+        }
+        let mut new_syntax = old_syntax.clone();
+        let mut only = HashSet::new();
+        let mut parsed_cache: HashMap<String, SourceFile> = HashMap::new();
+        for (fi, path) in changed_fis {
+            let Ok(bytes) = fs::read(&path) else {
+                return FastDiff::Fallback;
+            };
+            let Ok(source) = String::from_utf8(bytes.clone()) else {
+                return FastDiff::NotBodyOnly;
+            };
+            let mut file = nanorust_syntax::File::default();
+            if file.parse(&source, edition).is_some() {
+                return FastDiff::NotBodyOnly;
+            }
+            let mut items = Vec::new();
+            nanorust_syntax::identity::items(&source, &file.tokens, &file.ast, &mut items);
+            let mut old_entries: Vec<(usize, crate_table::EntryView<'_>)> = Vec::new();
+            let mut prefix: Option<String> = None;
+            for ei in 0..entries_n {
+                let e = old_rec.entry(ei);
+                if e.file == fi as u32 {
+                    if e.key.contains("#include ") {
+                        return FastDiff::Fallback;
+                    }
+                    if let Some(p) = e.key.strip_suffix("<file>") {
+                        prefix = Some(p.to_string());
+                    }
+                    old_entries.push((ei, e));
+                }
+            }
+            let Some(prefix) = prefix else {
+                return FastDiff::Fallback;
+            };
+            let mut seen_keys: HashMap<String, u32> = HashMap::new();
+            let mut new_entries: Vec<(String, u32, u32, u128, u128, u128)> = Vec::with_capacity(items.len());
+            for item in &items {
+                let base_key = if item.key.is_empty() {
+                    format!("{prefix}<file>")
+                } else {
+                    format!("{prefix}{}", item.key)
+                };
+                let count = seen_keys.entry(base_key.clone()).or_insert(0);
+                *count += 1;
+                let key = if *count == 1 { base_key } else { format!("{base_key}#{}", *count) };
+                new_entries.push((key, item.kind as u32, item.anchor, item.interface, item.body, item.layout));
+            }
+            new_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            if new_entries.len() != old_entries.len() {
+                return FastDiff::NotBodyOnly;
+            }
+            for ((ei, old_e), (key, kind, anchor, interface, body, layout)) in old_entries.iter().zip(new_entries) {
+                if old_e.key != key || old_e.kind != kind || old_e.interface != interface {
+                    return FastDiff::NotBodyOnly;
+                }
+                if old_e.body != body {
+                    if old_e.key.ends_with("<file>") {
+                        return FastDiff::NotBodyOnly;
+                    }
+                    let Some(fn_name) = last_segment(&key).strip_prefix("fn ") else {
+                        return FastDiff::NotBodyOnly;
+                    };
+                    if changes.iter().any(|p| has_inline_always_near(p, fn_name)) {
+                        return FastDiff::NotBodyOnly;
+                    }
+                    only.insert(key);
+                }
+                let base = crate_table::HEADER_BYTES + crate_table::FILE_BYTES * files_n + crate_table::ENTRY_BYTES * (*ei);
+                new_syntax[base + 16..base + 20].copy_from_slice(&anchor.to_le_bytes());
+                new_syntax[base + 40..base + 56].copy_from_slice(&body.to_le_bytes());
+                new_syntax[base + 56..base + 72].copy_from_slice(&layout.to_le_bytes());
+            }
+            let mut hasher = nanorust_syntax::hash::Hasher::new();
+            hasher.bytes(&bytes);
+            let content_hash = hasher.finish();
+            let fbase = crate_table::HEADER_BYTES + crate_table::FILE_BYTES * fi;
+            new_syntax[fbase + 8..fbase + 24].copy_from_slice(&content_hash.to_le_bytes());
+            parsed_cache.insert(path.clone(), SourceFile { path, source, file });
+        }
+        if only.is_empty() {
+            return FastDiff::NotBodyOnly;
+        }
+        FastDiff::BodyOnly(only, new_syntax, parsed_cache)
+    })();
+
+    let (only, new_syntax, mut parsed_cache, full_table): (
+        HashSet<String>,
+        Vec<u8>,
+        HashMap<String, SourceFile>,
+        Option<crate_table::Table>,
+    ) = match fast_diff {
+        FastDiff::BodyOnly(only, new_syntax, cache) => (only, new_syntax, cache, None),
+        FastDiff::NotBodyOnly => {
+            if trace {
+                eprintln!(
+                    "nanorust-fastpath: decline: not body_only ({:.1} ms)",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            return None;
+        }
+        FastDiff::Fallback => {
+            let table = crate_table::build(&root_file, edition, "", &mut DiskSources).ok()?;
+            let mut new_syntax = Vec::new();
+            crate_table::encode(&table, &mut new_syntax);
+            let new_rec = crate_table::Record::parse(&new_syntax).ok()?;
+            let mut diff_changes = Vec::new();
+            crate_table::diff(&old_rec, &new_rec, &mut diff_changes);
+            if !crate_table::body_only(&diff_changes) {
+                if trace {
+                    eprintln!("nanorust-fastpath: decline: not body_only");
+                }
+                return None;
+            }
+            let mut only: HashSet<String> = HashSet::new();
+            for (key, change) in &diff_changes {
+                if *change == Change::Body {
+                    let Some(fn_name) = last_segment(key).strip_prefix("fn ") else {
+                        if trace {
+                            eprintln!("nanorust-fastpath: decline: non-fn body change {key}");
+                        }
+                        return None;
+                    };
+                    if changes.iter().any(|path| has_inline_always_near(path, fn_name)) {
+                        return None;
+                    }
+                    only.insert((*key).to_string());
+                }
+            }
+            if only.is_empty() {
+                return None;
+            }
+            (only, new_syntax, HashMap::new(), Some(table))
+        }
+    };
+
     let export_dir = target.join(EXPORT_DIRECTORY);
-    let local_bytes = fs::read(session_dir.join(SESSION_RECORD)).ok()?;
-    let local_meta = nanorust_export::Record::parse(&local_bytes).ok()?;
+    let local_static = map_file(&session_dir.join(SESSION_RECORD))?;
+    let local_meta = nanorust_export::Record::open(local_static).ok()?;
     let local_krate = local_meta.krate().to_string();
     let local_stable = local_meta.stable_crate_id();
 
@@ -423,44 +700,38 @@ pub fn try_live_patch(
         .collect();
     nrx_paths.sort();
 
-    let local_shards = read_shards(&session_dir);
-    let mut dep_bufs: Vec<Vec<u8>> = Vec::with_capacity(local_shards.len() + nrx_paths.len());
-    dep_bufs.extend(local_shards);
+    let local_shards = map_shards(&session_dir);
+    let mut deps_static: Vec<&'static [u8]> = Vec::with_capacity(local_shards.len() + nrx_paths.len());
+    deps_static.extend(local_shards);
 
-    let loaded_deps: Vec<Vec<u8>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = nrx_paths.iter().map(|path| scope.spawn(move || fs::read(path).ok())).collect();
-        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
-    });
     let mut seen_crates: HashSet<(String, u64)> = HashSet::new();
     seen_crates.insert((local_krate, local_stable));
-    for buf in loaded_deps {
-        if let Ok(rec) = nanorust_export::Record::parse(&buf) {
+    for path in &nrx_paths {
+        if let Some(buf) = map_file(path)
+            && let Ok(rec) = nanorust_export::Record::open(buf)
+        {
             let key = (rec.krate().to_string(), rec.stable_crate_id());
             if seen_crates.insert(key) {
-                dep_bufs.push(buf);
+                deps_static.push(buf);
             }
         }
     }
 
-    if is_lib_edit {
+    if !is_root_bin {
         for (_, _, _, bin_sess) in &bin_targets {
             if let Some(sess) = bin_sess.as_deref() {
-                dep_bufs.extend(read_shards(sess));
-                if let Ok(bin_rec) = fs::read(sess.join(SESSION_RECORD))
-                    && let Ok(parsed) = nanorust_export::Record::parse(&bin_rec)
+                deps_static.extend(map_shards(sess));
+                if let Some(bin_rec) = map_file(&sess.join(SESSION_RECORD))
+                    && let Ok(parsed) = nanorust_export::Record::open(bin_rec)
                     && seen_crates.insert((parsed.krate().to_string(), parsed.stable_crate_id()))
                 {
-                    dep_bufs.push(bin_rec);
+                    deps_static.push(bin_rec);
                 }
             }
         }
     }
 
-    let local_static: &'static [u8] = Box::leak(local_bytes.into_boxed_slice());
-    let deps_static: Vec<&'static [u8]> = dep_bufs
-        .into_iter()
-        .map(|buf| Box::leak(buf.into_boxed_slice()) as &'static [u8])
-        .collect();
+    let upstream_shard_dirs = collect_upstream_shard_dirs(units, deps, root_idx);
     let target_cfg = Target {
         record: local_static,
         deps: deps_static,
@@ -468,15 +739,77 @@ pub fn try_live_patch(
         cfg: Some(cfg_from_args(&root_inv.args)),
         overflow_checks: overflow_checks_from_args(&root_inv.args),
     };
-    let splice = match compile_bodies(&table, &mut DiskSources, target_cfg, Some(&only)) {
+    let splice = match full_table {
+        Some(ref table) => compile_bodies_with_upstream(table, &mut DiskSources, target_cfg, upstream_shard_dirs, Some(&only)),
+        None => {
+            let norm_root = crate_table::normalize(&root_file);
+            let root_sf = match parsed_cache.remove(&norm_root) {
+                Some(sf) => sf,
+                None => {
+                    let source = fs::read_to_string(&norm_root).ok()?;
+                    let mut file = nanorust_syntax::File::default();
+                    if file.parse(&source, edition).is_some() {
+                        return None;
+                    }
+                    SourceFile {
+                        path: norm_root,
+                        source,
+                        file,
+                    }
+                }
+            };
+            let mut load = |parent_path: &str, name: &str, _prefix: &str| -> Option<SourceFile> {
+                let dir = Path::new(parent_path).parent().unwrap_or(Path::new(""));
+                let stem = Path::new(parent_path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let is_root_like = matches!(stem, "lib" | "main" | "mod");
+                let mut candidates = Vec::new();
+                if is_root_like {
+                    candidates.push(dir.join(format!("{name}.rs")));
+                    candidates.push(dir.join(name).join("mod.rs"));
+                } else {
+                    candidates.push(dir.join(stem).join(format!("{name}.rs")));
+                    candidates.push(dir.join(stem).join(name).join("mod.rs"));
+                    candidates.push(dir.join(format!("{name}.rs")));
+                    candidates.push(dir.join(name).join("mod.rs"));
+                }
+                for cand in candidates {
+                    let norm = crate_table::normalize(&cand.to_string_lossy());
+                    if let Some(sf) = parsed_cache.remove(&norm) {
+                        return Some(sf);
+                    }
+                    if let Ok(source) = fs::read_to_string(&norm) {
+                        let mut file = nanorust_syntax::File::default();
+                        if file.parse(&source, edition).is_some() {
+                            return None;
+                        }
+                        return Some(SourceFile { path: norm, source, file });
+                    }
+                }
+                None
+            };
+            splice_crate_with_upstream(root_sf, &mut load, target_cfg, upstream_shard_dirs, Some(&only))
+        }
+    };
+    let splice = match splice {
         Ok(s) => s,
         Err(e) => {
             if trace {
-                eprintln!("nanorust-fastpath: compile_bodies err: {e:?}");
+                eprintln!(
+                    "nanorust-fastpath: compile_bodies err: {e:?} ({:.1} ms)",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
             }
             return None;
         }
     };
+    if trace {
+        let phase_str: Vec<String> = splice.phases.iter().skip(1).map(|(n, _, ms)| format!("{n}={ms:.1}ms")).collect();
+        eprintln!(
+            "nanorust-fastpath: phases [{}] total={:.1}ms",
+            phase_str.join(" "),
+            start.elapsed().as_secs_f64() * 1e3
+        );
+    }
     if !splice.refused.is_empty() || splice.bodies.is_empty() {
         if trace {
             for r in &splice.refused {
@@ -499,7 +832,7 @@ pub fn try_live_patch(
     let mut total_bytes = 0usize;
     for (_, bin_out, uplifts, _) in &bin_targets {
         let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
-        let report = match patch::patch_binary_with(&delta_obj, bin_out, &extra_refs, !is_lib_edit) {
+        let report = match patch::patch_binary_with(&delta_obj, bin_out, &extra_refs, is_root_bin) {
             Ok(r) => r,
             Err(e) => {
                 if trace {
@@ -554,25 +887,23 @@ pub fn dry_run(session: &Path, export_dir: &Path, root_file: &str, changed: &[St
         });
     }
     let start = Instant::now();
-    let local_bytes = fs::read(session.join(SESSION_RECORD)).map_err(|e| e.to_string())?;
-    let mut dep_bufs = read_shards(session);
+    let local = map_file(&session.join(SESSION_RECORD)).ok_or_else(|| "session record unreadable".to_string())?;
+    let mut deps = map_shards(session);
     if let Ok(entries) = fs::read_dir(export_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("nrx")
-                && let Ok(bytes) = fs::read(&path)
-            {
-                dep_bufs.push(bytes);
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|ext| ext.to_str()) == Some("nrx"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Some(bytes) = map_file(&path) {
+                deps.push(bytes);
             }
         }
     }
     let table = crate_table::build(root_file, Edition::E2024, "", &mut DiskSources).map_err(|e| format!("{e:?}"))?;
     let only = resolve_changed_keys(&table, changed);
-    let local: &'static [u8] = Box::leak(local_bytes.into_boxed_slice());
-    let deps: Vec<&'static [u8]> = dep_bufs
-        .into_iter()
-        .map(|buf| Box::leak(buf.into_boxed_slice()) as &'static [u8])
-        .collect();
     let mut cfg: Vec<(String, Option<String>)> = vec![("unix".to_string(), None)];
     if overflow_checks {
         cfg.push(("debug_assertions".to_string(), None));

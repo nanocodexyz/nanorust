@@ -78,8 +78,8 @@ const SHT_STRTAB: u32 = 3;
 
 struct LocalSymtab {
     loaded: bool,
-    sym_bytes: Vec<u8>,
-    str_bytes: Vec<u8>,
+    sym_bytes: &'static [u8],
+    str_bytes: &'static [u8],
     entsize: usize,
     cache: HashMap<Vec<u8>, Option<u64>>,
 }
@@ -88,8 +88,8 @@ impl LocalSymtab {
     fn new() -> LocalSymtab {
         LocalSymtab {
             loaded: false,
-            sym_bytes: Vec::new(),
-            str_bytes: Vec::new(),
+            sym_bytes: &[],
+            str_bytes: &[],
             entsize: 0,
             cache: HashMap::new(),
         }
@@ -112,15 +112,15 @@ impl LocalSymtab {
         let target_len = name.len();
         for i in 0..count {
             let b = i * self.entsize;
-            let st_name = u32_at(&self.sym_bytes, b) as usize;
+            let st_name = u32_at(self.sym_bytes, b) as usize;
             if st_name == 0 || st_name + target_len >= self.str_bytes.len() {
                 continue;
             }
             if self.str_bytes[st_name + target_len] != 0 || &self.str_bytes[st_name..st_name + target_len] != name {
                 continue;
             }
-            let st_shndx = u16_at(&self.sym_bytes, b + 6);
-            let st_value = u64_at(&self.sym_bytes, b + 8);
+            let st_shndx = u16_at(self.sym_bytes, b + 6);
+            let st_value = u64_at(self.sym_bytes, b + 8);
             if st_shndx == 0 || st_shndx >= 0xff00 || st_value == 0 {
                 continue;
             }
@@ -135,31 +135,71 @@ impl LocalSymtab {
         found
     }
 
+    fn get_v0_instantiation(&mut self, image_path: &str, name: &[u8]) -> Option<u64> {
+        if !name.starts_with(b"_R") {
+            return None;
+        }
+        let mut key = Vec::with_capacity(name.len() + 2);
+        key.extend_from_slice(name);
+        key.extend_from_slice(b"Cs");
+        if let Some(&cached) = self.cache.get(&key) {
+            return cached;
+        }
+        if !self.loaded {
+            self.loaded = true;
+            let _ = self.load(image_path);
+        }
+        if self.entsize == 0 || self.sym_bytes.is_empty() {
+            return None;
+        }
+        let count = self.sym_bytes.len() / self.entsize;
+        let prefix_len = key.len();
+        let mut found: Option<u64> = None;
+        for i in 0..count {
+            let b = i * self.entsize;
+            let st_name = u32_at(self.sym_bytes, b) as usize;
+            if st_name == 0 || st_name + prefix_len >= self.str_bytes.len() {
+                continue;
+            }
+            if &self.str_bytes[st_name..st_name + prefix_len] != key.as_slice() {
+                continue;
+            }
+            let st_shndx = u16_at(self.sym_bytes, b + 6);
+            let st_value = u64_at(self.sym_bytes, b + 8);
+            if st_shndx == 0 || st_shndx >= 0xff00 || st_value == 0 {
+                continue;
+            }
+            found = Some(st_value);
+            break;
+        }
+        self.cache.insert(key, found);
+        found
+    }
+
     fn load(&mut self, image_path: &str) -> Result<(), String> {
-        let file = std::fs::File::open(image_path).map_err(|e| e.to_string())?;
-        let mut ehdr = [0u8; 64];
-        file.read_exact_at(&mut ehdr, 0).map_err(|e| e.to_string())?;
-        if &ehdr[0..4] != b"ELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        let Some(img) = crate::import::map_file(Path::new(image_path)) else {
+            return Ok(());
+        };
+        if img.len() < 64 || &img[0..4] != b"ELF" || img[4] != 2 || img[5] != 1 {
             return Ok(());
         }
-        let shoff = u64_at(&ehdr, 40);
-        let shentsize = u16_at(&ehdr, 58) as usize;
-        let shnum = u16_at(&ehdr, 60) as usize;
-        if shoff == 0 || shentsize < 64 || shnum == 0 {
+        let shoff = u64_at(img, 40) as usize;
+        let shentsize = u16_at(img, 58) as usize;
+        let shnum = u16_at(img, 60) as usize;
+        if shoff == 0 || shentsize < 64 || shnum == 0 || shoff + shentsize * shnum > img.len() {
             return Ok(());
         }
-        let mut shdrs = vec![0u8; shentsize * shnum];
-        file.read_exact_at(&mut shdrs, shoff).map_err(|e| e.to_string())?;
+        let shdrs = &img[shoff..shoff + shentsize * shnum];
         let mut symtab_info = None;
         for i in 0..shnum {
             let base = i * shentsize;
-            let kind = u32_at(&shdrs, base + 4);
+            let kind = u32_at(shdrs, base + 4);
             if kind == SHT_SYMTAB {
-                let offset = u64_at(&shdrs, base + 24);
-                let size = u64_at(&shdrs, base + 32) as usize;
-                let link = u32_at(&shdrs, base + 40) as usize;
-                let entsize = u64_at(&shdrs, base + 56) as usize;
-                if link < shnum && entsize >= 24 && size >= entsize {
+                let offset = u64_at(shdrs, base + 24) as usize;
+                let size = u64_at(shdrs, base + 32) as usize;
+                let link = u32_at(shdrs, base + 40) as usize;
+                let entsize = u64_at(shdrs, base + 56) as usize;
+                if link < shnum && entsize >= 24 && size >= entsize && offset + size <= img.len() {
                     symtab_info = Some((offset, size, link, entsize));
                     break;
                 }
@@ -169,15 +209,16 @@ impl LocalSymtab {
             return Ok(());
         };
         let str_base = str_idx * shentsize;
-        if u32_at(&shdrs, str_base + 4) != SHT_STRTAB {
+        if u32_at(shdrs, str_base + 4) != SHT_STRTAB {
             return Ok(());
         }
-        let str_off = u64_at(&shdrs, str_base + 24);
-        let str_size = u64_at(&shdrs, str_base + 32) as usize;
-        self.sym_bytes = vec![0u8; sym_size];
-        self.str_bytes = vec![0u8; str_size];
-        file.read_exact_at(&mut self.sym_bytes, sym_off).map_err(|e| e.to_string())?;
-        file.read_exact_at(&mut self.str_bytes, str_off).map_err(|e| e.to_string())?;
+        let str_off = u64_at(shdrs, str_base + 24) as usize;
+        let str_size = u64_at(shdrs, str_base + 32) as usize;
+        if str_off + str_size > img.len() {
+            return Ok(());
+        }
+        self.sym_bytes = &img[sym_off..sym_off + sym_size];
+        self.str_bytes = &img[str_off..str_off + str_size];
         self.entsize = entsize;
         Ok(())
     }
@@ -635,8 +676,8 @@ pub fn patch_binary_with(
         return Err("delta object is not ELF64 little-endian".to_string());
     }
     let (state_path, image_path) = find_state_for_binary(binary)?;
-    let state_bytes = std::fs::read(&state_path).map_err(|e| format!("{state_path}: {e}"))?;
-    let state = LinkState::parse(&state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK07 state"))?;
+    let state_bytes = crate::import::map_file(Path::new(&state_path)).ok_or_else(|| format!("{state_path}: unreadable"))?;
+    let state = LinkState::parse(state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK07 state"))?;
     let current_id = identity_of(&image_path).ok_or_else(|| format!("{image_path}: missing image"))?;
     if current_id[0] != state.header.output_bytes {
         return Err(format!(
@@ -690,10 +731,40 @@ pub fn patch_binary_with(
         });
     }
 
+    let mut skip_sec = vec![false; shnum];
+    if !require_all_symbols {
+        let mut sec_funcs: Vec<Vec<&[u8]>> = vec![Vec::new(); shnum];
+        for sym in &syms {
+            let si = sym.shndx as usize;
+            if sym.shndx != 0
+                && si < shnum
+                && !sym.name.is_empty()
+                && matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+                && (sym.kind == STT_FUNC || (sections[si].flags & SHF_EXECINSTR != 0))
+            {
+                sec_funcs[si].push(sym.name);
+            }
+        }
+        for (idx, names) in sec_funcs.iter().enumerate() {
+            if names.is_empty() {
+                continue;
+            }
+            let any_in_binary = names.iter().any(|&raw| {
+                let (name, ver) = split_version(raw);
+                state.symbol(name, ver).is_some_and(|r| r.kind == SYMBOL_DEFINED)
+                    || state.address(name, ver).is_some()
+                    || symtab.get(&image_path, name).is_some()
+            });
+            if !any_in_binary {
+                skip_sec[idx] = true;
+            }
+        }
+    }
+
     let mut sec_addrs: Vec<Option<u64>> = vec![None; shnum];
     let mut sec_data: Vec<Option<Vec<u8>>> = vec![None; shnum];
     for (idx, sec) in sections.iter().enumerate() {
-        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 {
+        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 || skip_sec[idx] {
             continue;
         }
         let addr = grow(&mut header, sec.flags, sec.size as u64, sec.align)?;
@@ -723,6 +794,13 @@ pub fn patch_binary_with(
         }
     }
     if patched_funcs.is_empty() {
+        if !require_all_symbols {
+            return Ok(PatchReport {
+                patched_symbols: 0,
+                bytes_written: 0,
+                image_path,
+            });
+        }
         return Err("delta object defines no functions to patch".to_string());
     }
 
@@ -753,6 +831,9 @@ pub fn patch_binary_with(
             let r_type = (r_info & 0xffff_ffff) as u32;
             let sym = &syms[sym_idx];
             let (resolved, record): (Resolved, Option<SymbolRecord>) = if sym.shndx != 0 && (sym.shndx as usize) < shnum {
+                if skip_sec[sym.shndx as usize] {
+                    continue;
+                }
                 let base = sec_addrs[sym.shndx as usize].ok_or("reloc targets unallocated section")?;
                 (Resolved::Address(base + sym.value), None)
             } else if let Some(&addr) = local_defs.get(sym.name) {
@@ -808,6 +889,8 @@ pub fn patch_binary_with(
                     };
                     (Resolved::Address(addr), Some(synth))
                 } else if let Some(addr) = symtab.get(&image_path, name) {
+                    (Resolved::Address(addr), None)
+                } else if let Some(addr) = symtab.get_v0_instantiation(&image_path, name) {
                     (Resolved::Address(addr), None)
                 } else {
                     return Err(format!("undefined symbol in binary: {}", String::from_utf8_lossy(sym.name)));

@@ -1,9 +1,34 @@
+use crate::ty::{K, Ty};
 use crate::world::{DefKind, Encoding, Layout, Mono, NONE, Pass, Prim, Repr, Scalar, World};
 use nanorust_export::Record;
 use nanorust_export::schema;
 use nanorust_export::section::S;
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Signature, Type};
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
+use std::os::raw::c_void;
+use std::path::Path;
+
+unsafe extern "C" {
+    fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
+}
+
+const PROT_READ: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+pub fn map_file(path: &Path) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if length == 0 {
+        return Some(&[]);
+    }
+    let address = unsafe { mmap(std::ptr::null_mut(), length, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+    if address == MAP_FAILED || address.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(address as *const u8, length) })
+}
 
 #[derive(Default, Debug)]
 pub struct ImportStats {
@@ -255,39 +280,72 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
     let rec = world.ext.recs[local as usize];
     let mut stats = ImportStats::default();
     let krate = rec.krate().to_string();
-    let mut by_path: HashMap<String, u32> = HashMap::new();
-    for def in 0..rec.defs() as u32 {
-        if rec.def_flags(def) & schema::DEF_FOREIGN == 0 {
-            by_path.insert(rec.def_path_string(def), def);
-        }
-    }
+    let rec_root = (0..rec.defs() as u32).find(|&d| {
+        rec.def_flags(d) & schema::DEF_FOREIGN == 0 && rec.def_parent(d) == NONE && rec.str(rec.u32(S::DefKrate, d as usize)) == krate
+    });
     let mut matched: Vec<(u32, u32)> = Vec::new();
-    let mut local_paths: Vec<(u32, String, bool)> = Vec::new();
-    let mut seen: HashMap<String, u32> = HashMap::new();
+    let mut children_by_parent: HashMap<(u32, String), Vec<(u32, bool)>> = HashMap::new();
+    let mut has_children: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut seen: HashMap<(u32, String, bool), u32> = HashMap::new();
     for def in 1..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def) {
             continue;
         }
-        let path = local_path(world, def, &krate);
+        let parent = world.def_parent[def as usize];
+        let seg = world.name(def).to_string();
         let value = matches!(
             world.kind(def),
             DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static
         );
-        *seen.entry(format!("{path}#{value}")).or_default() += 1;
-        local_paths.push((def, path, value));
+        *seen.entry((parent, seg.clone(), value)).or_default() += 1;
+        has_children.insert(parent);
+        children_by_parent.entry((parent, seg)).or_default().push((def, value));
     }
-    for (def, path, value) in local_paths {
-        if seen[&format!("{path}#{value}")] > 1 {
-            stats.ambiguous += 1;
-            continue;
+    if let Some(root_rec) = rec_root {
+        let mut frontier: HashMap<u32, u32> = HashMap::new();
+        frontier.insert(root_rec, 0);
+        for (&w_def, &(r_id, r_def)) in &world.ext.def_src {
+            if r_id == local && has_children.contains(&w_def) {
+                frontier.insert(r_def, w_def);
+            }
         }
-        if let Some(found) = by_path.get(&path) {
-            let hash = rec.def_hash(*found);
-            world.ext.def_of_hash.insert(hash, def);
-            world.ext.def_src.insert(def, (local, *found));
-            world.def_hash.insert(def, hash);
-            matched.push((*found, def));
-            stats.defs_matched += 1;
+        let mut rec_matches: HashMap<(u32, String), u32> = HashMap::new();
+        while !frontier.is_empty() {
+            let mut next_frontier: HashMap<u32, u32> = HashMap::new();
+            rec_matches.clear();
+            for d in 0..rec.defs() as u32 {
+                if rec.def_flags(d) & schema::DEF_FOREIGN != 0 {
+                    continue;
+                }
+                let rp = rec.def_parent(d);
+                let Some(&wp) = frontier.get(&rp) else {
+                    continue;
+                };
+                let seg = rec.def_segment(d);
+                if children_by_parent.contains_key(&(wp, seg.to_string())) {
+                    rec_matches.insert((wp, seg.to_string()), d);
+                }
+            }
+            for ((wp, seg), found) in rec_matches.drain() {
+                if let Some(list) = children_by_parent.get(&(wp, seg.clone())) {
+                    for &(def, value) in list {
+                        if seen[&(wp, seg.clone(), value)] > 1 {
+                            stats.ambiguous += 1;
+                            continue;
+                        }
+                        let hash = rec.def_hash(found);
+                        world.ext.def_of_hash.insert(hash, def);
+                        world.ext.def_src.insert(def, (local, found));
+                        world.def_hash.insert(def, hash);
+                        matched.push((found, def));
+                        stats.defs_matched += 1;
+                        if has_children.contains(&def) {
+                            next_frontier.insert(found, def);
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
         }
     }
     for (row, def) in matched {
@@ -323,24 +381,139 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
             layout_recs.push(id);
         }
     }
-    for rec_id in layout_recs {
+    for &rec_id in &layout_recs {
         let shard = world.ext.recs[rec_id as usize];
-        let mut memo = HashMap::new();
-        for row in 0..shard.rows(S::LayTy) {
-            let ty_id = shard.u32(S::LayTy, row);
-            if ty_id == NONE {
-                continue;
-            }
-            let Some(ty) = world.rec_ty(rec_id, ty_id) else { continue };
-            let Some(id) = layout(world, &shard, &mut memo, row as u32) else {
-                stats.layout_failures.push(world.ty_name(ty));
-                continue;
-            };
-            world.layout_of.insert(ty, id);
-            stats.layouts += 1;
-        }
         stats.monos += shard.rows(S::MonoDef) as u32;
     }
+    world.ext.layout_recs = layout_recs;
     world.exported = true;
     Ok(stats)
+}
+
+fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
+    let kind = world.tys.kind(ty);
+    let rec_ids: Vec<u16> = world.ext.layout_recs[start..].to_vec();
+    match kind {
+        K::Adt | K::Closure => {
+            let def = world.tys.a(ty);
+            let hash = *world.def_hash.get(&def)?;
+            let want = if kind == K::Adt { schema::Ty::Adt } else { schema::Ty::Closure };
+            for rec_id in rec_ids {
+                let rec = world.ext.recs[rec_id as usize];
+                let Some(rec_def) = rec.find_def(hash) else {
+                    continue;
+                };
+                for row in 0..rec.rows(S::LayTy) {
+                    let ty_id = rec.u32(S::LayTy, row);
+                    if ty_id == NONE {
+                        continue;
+                    }
+                    if rec.ty_kind(ty_id) != want || rec.ty_ops(ty_id)[0] != rec_def {
+                        continue;
+                    }
+                    if world.rec_ty(rec_id, ty_id) == Some(ty) {
+                        let mut memo = HashMap::new();
+                        let id = layout(world, &rec, &mut memo, row as u32)?;
+                        world.layout_of.insert(ty, id);
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        K::Tuple => {
+            let want_len = world.tys.args_of(ty).len();
+            for rec_id in rec_ids {
+                let rec = world.ext.recs[rec_id as usize];
+                for row in 0..rec.rows(S::LayTy) {
+                    let ty_id = rec.u32(S::LayTy, row);
+                    if ty_id == NONE {
+                        continue;
+                    }
+                    if rec.ty_kind(ty_id) != schema::Ty::Tuple || rec.list_len(rec.ty_list(ty_id)) != want_len {
+                        continue;
+                    }
+                    if world.rec_ty(rec_id, ty_id) == Some(ty) {
+                        let mut memo = HashMap::new();
+                        let id = layout(world, &rec, &mut memo, row as u32)?;
+                        world.layout_of.insert(ty, id);
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        K::Array => {
+            let want_len = world.tys.b(ty);
+            for rec_id in rec_ids {
+                let rec = world.ext.recs[rec_id as usize];
+                for row in 0..rec.rows(S::LayTy) {
+                    let ty_id = rec.u32(S::LayTy, row);
+                    if ty_id == NONE {
+                        continue;
+                    }
+                    if rec.ty_kind(ty_id) != schema::Ty::Array || rec.ty_ops(ty_id)[1] != want_len {
+                        continue;
+                    }
+                    if world.rec_ty(rec_id, ty_id) == Some(ty) {
+                        let mut memo = HashMap::new();
+                        let id = layout(world, &rec, &mut memo, row as u32)?;
+                        world.layout_of.insert(ty, id);
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+        _ => {
+            let want = match kind {
+                K::Ref | K::RefMut => Some(schema::Ty::Ref),
+                K::Ptr | K::PtrMut => Some(schema::Ty::RawPtr),
+                K::Slice => Some(schema::Ty::Slice),
+                K::Dyn => Some(schema::Ty::Dynamic),
+                K::FnPtr => Some(schema::Ty::FnPtr),
+                _ => None,
+            };
+            for rec_id in rec_ids {
+                let rec = world.ext.recs[rec_id as usize];
+                for row in 0..rec.rows(S::LayTy) {
+                    let ty_id = rec.u32(S::LayTy, row);
+                    if ty_id == NONE {
+                        continue;
+                    }
+                    if let Some(w) = want
+                        && rec.ty_kind(ty_id) != w
+                    {
+                        continue;
+                    }
+                    if world.rec_ty(rec_id, ty_id) == Some(ty) {
+                        let mut memo = HashMap::new();
+                        let id = layout(world, &rec, &mut memo, row as u32)?;
+                        world.layout_of.insert(ty, id);
+                        return Some(id);
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
+    if let Some(&id) = world.layout_of.get(&ty) {
+        return Some(id);
+    }
+    if let Some(id) = search_layout_recs(world, ty, 0) {
+        return Some(id);
+    }
+    loop {
+        let prev = world.ext.layout_recs.len();
+        if !world.load_next_upstream_dir() {
+            break;
+        }
+        if let Some(id) = search_layout_recs(world, ty, prev) {
+            return Some(id);
+        }
+    }
+    None
 }

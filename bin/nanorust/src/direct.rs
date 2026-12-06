@@ -339,6 +339,11 @@ pub fn rebuild(plan: &Plan) -> Outcome {
     if changes.is_empty() {
         return Outcome::Cargo("nothing changed".to_string());
     }
+    let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
+    let change_names: Vec<&str> = changes
+        .iter()
+        .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+        .collect();
     let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, unit) in units.units.iter().enumerate() {
         let Some(dep_info) = unit.dep_info() else {
@@ -347,11 +352,17 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         let Ok(text) = fs::read_to_string(dep_info) else {
             return Outcome::Cargo(format!("{dep_info} unreadable"));
         };
+        if !change_names.iter().any(|name| text.contains(name)) {
+            continue;
+        }
         let Ok(parsed) = nanorust::depinfo::parse(&text) else {
             return Outcome::Cargo(format!("{dep_info} unparsable"));
         };
         for file in &parsed.files {
-            readers.entry(resolve(file, &unit.cwd)).or_default().push(index);
+            let resolved = resolve(file, &unit.cwd);
+            if change_set.contains(resolved.as_str()) {
+                readers.entry(resolved).or_default().push(index);
+            }
         }
     }
     let mut root_dirty: BTreeSet<usize> = BTreeSet::new();
@@ -421,7 +432,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
                 .collect();
             let _ = crate::store::write_atomic(&live_sidecar, body.as_bytes(), 0o644);
         }
-        update_journals(plan, &units, &dirty, &changes, target.as_deref());
+        update_journals_live(plan, &changes, target.as_deref());
         let elapsed_ms = clock.elapsed().as_secs_f64() * 1000.0;
         let line = format!(
             "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms, live-patched {} symbols, {} bytes)
@@ -522,6 +533,46 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         line.push_str(&summary);
     }
     Outcome::Built(line)
+}
+
+fn update_journals_live(plan: &Plan, changes: &[String], target: Option<&Path>) {
+    let bytes = fs::read(&plan.path).unwrap_or_default();
+    let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
+    let mut entries: Vec<(String, Stamp)> = Vec::new();
+    if let Some(view) = View::open(&bytes) {
+        entries.reserve(view.len());
+        for index in 0..view.len() {
+            let path = String::from_utf8_lossy(view.path(index)).into_owned();
+            let current = if change_set.contains(path.as_str()) {
+                let mut s = stamp(Path::new(&path));
+                if s != Stamp::ABSENT && target.is_some_and(|t| Path::new(&path).starts_with(t)) {
+                    s.ctime = journal::CTIME_ANY;
+                }
+                s
+            } else {
+                view.stamp(index)
+            };
+            entries.push((path, current));
+        }
+    }
+    let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    let neutral_file = crate::noop::neutral_path(plan);
+    if let Ok(existing_bytes) = fs::read(&neutral_file)
+        && let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes)
+    {
+        for path in changes {
+            let normalized = nanorust_syntax::crate_table::normalize(path);
+            if !Path::new(&normalized).is_file() {
+                digests.remove(&normalized);
+            } else if digests.contains_key(&normalized)
+                && let Ok(src) = fs::read(&normalized)
+                && let Some(digest) = crate::neutral::digest_of(&src)
+            {
+                digests.insert(normalized, digest);
+            }
+        }
+        let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
+    }
 }
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {

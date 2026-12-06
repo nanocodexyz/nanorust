@@ -27,6 +27,12 @@ pub struct Ext {
     pub scope_traits: HashMap<u32, Vec<u32>>,
     pub inherent: HashMap<u128, Vec<(u16, u32)>>,
     pub mono_index: HashMap<u128, HashMap<Ty, (u16, u32)>>,
+    pub mono_recs: Vec<u16>,
+    pub layout_recs: Vec<u16>,
+    pub local_root_def: Option<u32>,
+    pub local_mod_children: Option<HashMap<(u32, String), u32>>,
+    pub upstream_shard_dirs: Vec<std::path::PathBuf>,
+    pub upstream_next_dir: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -177,9 +183,8 @@ impl World {
             } else {
                 self.ext.krates.insert(rec.krate().to_string());
             }
-            for row in 0..rec.rows(S::MonoDef) {
-                let def = rec.u32(S::MonoDef, row);
-                self.ext.monos_by_def.entry(rec.def_hash(def)).or_default().push((id, row as u32));
+            if rec.rows(S::MonoDef) > 0 {
+                self.ext.mono_recs.push(id);
             }
             for row in 0..rec.rows(S::LangName) {
                 let name = rec.str(rec.u32(S::LangName, row)).to_string();
@@ -940,11 +945,50 @@ impl World {
                         continue;
                     }
                 }
-                if found.is_some() {
-                    return None;
+                let impl_row = rec.u32(S::ImplDef, row as usize);
+                let generics = rec.def_generics(impl_row);
+                if generics != NONE {
+                    let sized_hash = self.ext.lang.get("sized").copied();
+                    let copy_hash = self.ext.lang.get("copy").copied();
+                    let clone_hash = self.ext.lang.get("clone").copied();
+                    let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+                    let mut disqualified = false;
+                    for &item in &preds {
+                        let (_, pred) = untag(item);
+                        let pred = pred as usize;
+                        if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
+                            continue;
+                        }
+                        let pred_trait = rec.def_hash(rec.u32(S::PredDef, pred));
+                        let requires_sized =
+                            Some(pred_trait) == sized_hash || Some(pred_trait) == copy_hash || Some(pred_trait) == clone_hash;
+                        if !requires_sized {
+                            continue;
+                        }
+                        let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
+                            continue;
+                        };
+                        if let Some(&self_arg) = pred_args.first() {
+                            let sub = self.tys.subst(self_arg, &binds);
+                            if matches!(self.tys.kind(sub), K::Str | K::Slice | K::Dyn) {
+                                disqualified = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disqualified {
+                        continue;
+                    }
                 }
-                found = self.impl_assoc_type((rec_id, row), assoc, &binds);
-                found?;
+                let next = self.impl_assoc_type((rec_id, row), assoc, &binds);
+                let next_ty = next?;
+                if let Some(prev) = found {
+                    if prev != next_ty {
+                        return None;
+                    }
+                } else {
+                    found = Some(next_ty);
+                }
             }
             if found.is_some() {
                 return found;
@@ -1181,32 +1225,121 @@ impl World {
         found.pop()
     }
 
+    pub fn load_next_upstream_dir(&mut self) -> bool {
+        while self.ext.upstream_next_dir < self.ext.upstream_shard_dirs.len() {
+            let dir = self.ext.upstream_shard_dirs[self.ext.upstream_next_dir].clone();
+            self.ext.upstream_next_dir += 1;
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut paths: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("nrm"))
+                .collect();
+            paths.sort();
+            let mut added = false;
+            for path in paths {
+                if self.ext.recs.len() >= u16::MAX as usize {
+                    return added;
+                }
+                let Some(bytes) = crate::import::map_file(&path) else { continue };
+                let Ok(rec) = Record::open(bytes) else { continue };
+                let id = self.ext.recs.len() as u16;
+                self.ext.recs.push(rec);
+                if rec.rows(S::MonoDef) > 0 {
+                    self.ext.mono_recs.push(id);
+                }
+                if rec.rows(S::LayTy) > 0 {
+                    self.ext.layout_recs.push(id);
+                }
+                added = true;
+            }
+            if added {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_mono_in_range(&mut self, hash: u128, args: Ty, start: usize, end: usize) -> Option<(u16, u32)> {
+        let want_args = self.tys.args_of(args).to_vec();
+        let want_len = want_args.len();
+        let first_adt_hash = want_args.first().and_then(|&t| {
+            if matches!(self.tys.kind(t), K::Adt | K::Closure) {
+                self.def_hash.get(&self.tys.a(t)).copied()
+            } else {
+                None
+            }
+        });
+        let local = self.ext.local_rec;
+        let mut order: Vec<u16> = self.ext.mono_recs[start..end].to_vec();
+        order.sort_by_key(|rec_id| Some(*rec_id) != local && !self.ext.local_shards.contains(rec_id));
+        for rec_id in order {
+            let rec = self.ext.recs[rec_id as usize];
+            let Some(local_def) = rec.find_def(hash) else {
+                continue;
+            };
+            let rec_first_adt = if let Some(ah) = first_adt_hash {
+                let Some(rd) = rec.find_def(ah) else {
+                    continue;
+                };
+                Some(rd)
+            } else {
+                None
+            };
+            for row in 0..rec.rows(S::MonoDef) {
+                if rec.u32(S::MonoDef, row) != local_def {
+                    continue;
+                }
+                let kind = rec.u8(S::MonoKind, row);
+                let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
+                if kind != schema::MONO_ITEM && !drop_glue {
+                    continue;
+                }
+                let list_id = rec.u32(S::MonoList, row);
+                if rec.list_len(list_id) != want_len {
+                    continue;
+                }
+                if let Some(rd) = rec_first_adt
+                    && let Some(first_item) = rec.list(list_id).next()
+                {
+                    let (tag, payload) = untag(first_item);
+                    if tag == schema::TAG_TY {
+                        let tk = rec.ty_kind(payload);
+                        if !matches!(tk, schema::Ty::Adt | schema::Ty::Closure) || rec.ty_ops(payload)[0] != rd {
+                            continue;
+                        }
+                    }
+                }
+                let Some(list) = self.rec_args(rec_id, list_id) else {
+                    continue;
+                };
+                if self.tys.tuple(&list) == args {
+                    return Some((rec_id, row as u32));
+                }
+            }
+        }
+        None
+    }
+
     pub fn ext_mono(&mut self, def: u32, args: Ty) -> Option<u32> {
         if let Some(mono) = self.monos.get(&(def, args)) {
             return Some(*mono);
         }
         let hash = *self.def_hash.get(&def)?;
-        if !self.ext.mono_index.contains_key(&hash) {
-            let mut rows = self.ext.monos_by_def.get(&hash).cloned().unwrap_or_default();
-            let local = self.ext.local_rec;
-            let shards = &self.ext.local_shards;
-            rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local && !shards.contains(rec_id));
-            let mut index: HashMap<Ty, (u16, u32)> = HashMap::new();
-            for (rec_id, row) in rows {
-                let rec = self.ext.recs[rec_id as usize];
-                let drop_glue = rec.u8(S::MonoKind, row as usize) == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
-                if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM && !drop_glue {
-                    continue;
-                }
-                let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
-                    continue;
-                };
-                let tuple = self.tys.tuple(&list);
-                index.entry(tuple).or_insert((rec_id, row));
-            }
-            self.ext.mono_index.insert(hash, index);
+        if let Some(&(rec_id, row)) = self.ext.mono_index.get(&hash).and_then(|m| m.get(&args)) {
+            let mono = crate::import::mono_row(self, rec_id, row)?;
+            return Some(self.add_mono(def, args, mono));
         }
-        let (rec_id, row) = *self.ext.mono_index.get(&hash)?.get(&args)?;
+        let mut found = self.find_mono_in_range(hash, args, 0, self.ext.mono_recs.len());
+        while found.is_none() {
+            let prev = self.ext.mono_recs.len();
+            if !self.load_next_upstream_dir() {
+                break;
+            }
+            found = self.find_mono_in_range(hash, args, prev, self.ext.mono_recs.len());
+        }
+        let (rec_id, row) = found?;
+        self.ext.mono_index.entry(hash).or_default().insert(args, (rec_id, row));
         let mono = crate::import::mono_row(self, rec_id, row)?;
         Some(self.add_mono(def, args, mono))
     }
@@ -1215,7 +1348,38 @@ impl World {
         let Some(&hash) = self.def_hash.get(&def) else {
             return Vec::new();
         };
-        let _ = self.ext_mono(def, Tys::UNIT);
+        let mut rows: Vec<(u16, u32)> = Vec::new();
+        for &rec_id in &self.ext.mono_recs {
+            let rec = self.ext.recs[rec_id as usize];
+            let Some(local_def) = rec.find_def(hash) else {
+                continue;
+            };
+            for row in 0..rec.rows(S::MonoDef) {
+                if rec.u32(S::MonoDef, row) == local_def {
+                    rows.push((rec_id, row as u32));
+                }
+            }
+        }
+        let local = self.ext.local_rec;
+        let shards = &self.ext.local_shards;
+        rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local && !shards.contains(rec_id));
+        let mut pairs: Vec<(Ty, (u16, u32))> = Vec::new();
+        for (rec_id, row) in rows {
+            let rec = self.ext.recs[rec_id as usize];
+            let kind = rec.u8(S::MonoKind, row as usize);
+            let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
+            if kind != schema::MONO_ITEM && !drop_glue {
+                continue;
+            }
+            let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
+                continue;
+            };
+            pairs.push((self.tys.tuple(&list), (rec_id, row)));
+        }
+        let entry = self.ext.mono_index.entry(hash).or_default();
+        for (tuple, loc) in pairs {
+            entry.entry(tuple).or_insert(loc);
+        }
         let local = self.ext.local_rec;
         let shards = &self.ext.local_shards;
         let mut found: Vec<Ty> = match self.ext.mono_index.get(&hash) {
@@ -1255,6 +1419,9 @@ impl World {
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
         if let Some(found) = self.ext.drop_memo.get(&ty) {
             return Some(*found);
+        }
+        if self.exported && !self.layout_of.contains_key(&ty) && matches!(self.tys.kind(ty), K::Adt | K::Closure) {
+            let _ = crate::import::lookup_layout(self, ty);
         }
         if let Some(id) = self.layout_of.get(&ty)
             && let Some(flags) = self.layouts[*id as usize].flags

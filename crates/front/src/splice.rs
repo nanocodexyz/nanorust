@@ -66,6 +66,16 @@ pub struct Target {
 }
 
 pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, only: Option<&HashSet<String>>) -> R<Splice> {
+    compile_bodies_with_upstream(table, sources, target, Vec::new(), only)
+}
+
+pub fn compile_bodies_with_upstream(
+    table: &Table,
+    sources: &mut dyn Sources,
+    target: Target,
+    upstream_shard_dirs: Vec<std::path::PathBuf>,
+    only: Option<&HashSet<String>>,
+) -> R<Splice> {
     let mut files: HashMap<&str, &str> = HashMap::new();
     for entry in &table.entries {
         let Some(prefix) = entry.key.strip_suffix(FILE_KEY) else { continue };
@@ -108,7 +118,7 @@ pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, 
             read_raw(sources, path, edition)
         }
     };
-    splice_crate(root, &mut load, target, only)
+    splice_crate_with_upstream(root, &mut load, target, upstream_shard_dirs, only)
 }
 
 pub fn splice_crate(
@@ -117,14 +127,26 @@ pub fn splice_crate(
     target: Target,
     only: Option<&HashSet<String>>,
 ) -> R<Splice> {
+    splice_crate_with_upstream(root, load, target, Vec::new(), only)
+}
+
+pub fn splice_crate_with_upstream(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    target: Target,
+    upstream_shard_dirs: Vec<std::path::PathBuf>,
+    only: Option<&HashSet<String>>,
+) -> R<Splice> {
     let mut phases = vec![("start", std::time::Instant::now(), 0.0)];
     let mut world = World::new();
     world.overflow_checks = target.overflow_checks;
     world.panic_symbols = target.panic_symbols;
+    world.ext.upstream_shard_dirs = upstream_shard_dirs;
     crate::import::load(&mut world, target.record, target.deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     lap(&mut phases, "load records");
     let mut items = Items {
         cfg: target.cfg,
+        lazy_only: only.cloned(),
         ..Items::default()
     };
     let root_node = root.file.ast.root();

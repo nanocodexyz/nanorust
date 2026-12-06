@@ -35,6 +35,8 @@ pub struct Items {
     pub prefixes: Vec<String>,
     pub keys: Vec<HashMap<u32, String>>,
     pub cfg: Option<Vec<(String, Option<String>)>>,
+    pub lazy_only: Option<std::collections::HashSet<String>>,
+    pub referenced_idents: std::collections::HashSet<String>,
 }
 
 impl Items {
@@ -244,6 +246,171 @@ fn add_child(world: &mut World, parent: u32, name: u32, def: u32, types: bool) {
     table.entry((parent, name)).or_insert(def);
 }
 
+fn record_lazy_refs(items: &mut Items, file: u32) {
+    let Some(ref only_set) = items.lazy_only else {
+        return;
+    };
+    let prefix = items.prefixes[file as usize].clone();
+    let mut matched_nodes = Vec::new();
+    for (&node, key) in &items.keys[file as usize] {
+        let full = format!("{prefix}{key}");
+        if only_set.contains(&full) {
+            matched_nodes.push(node);
+        }
+    }
+    if matched_nodes.is_empty() {
+        return;
+    }
+    let mut refs = Vec::new();
+    {
+        let src = items.files[file as usize].src();
+        let root = src.ast.root();
+        let impl_nodes: Vec<u32> = src.children(root).into_iter().filter(|c| src.kind(*c) == N::ItemImpl).collect();
+        for node in matched_nodes {
+            for tok in src.lo(node)..src.hi(node) {
+                if src.tok(tok) == T::Ident {
+                    refs.push(src.ident(tok).to_string());
+                }
+            }
+            for &imp in &impl_nodes {
+                if src.lo(imp) <= src.lo(node) && src.hi(node) <= src.hi(imp) {
+                    let header_end = (src.lo(imp)..src.hi(imp))
+                        .find(|&t| src.tok(t) == T::OpenBrace)
+                        .unwrap_or(src.hi(imp));
+                    for tok in src.lo(imp)..header_end {
+                        if src.tok(tok) == T::Ident {
+                            refs.push(src.ident(tok).to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for r in refs {
+        items.referenced_idents.insert(r);
+    }
+    fn walk_use_tree(src: &Src, tree: u32, prefix: &mut Vec<String>, refs: &std::collections::HashSet<String>, extra: &mut Vec<String>) {
+        let children = src.children(tree);
+        let nested: Vec<u32> = children.iter().copied().filter(|c| src.kind(*c) == N::UseTree).collect();
+        let path_node = children.iter().copied().find(|c| src.kind(*c) == N::Path);
+        let saved = prefix.len();
+        if let Some(path) = path_node {
+            for seg in segments(src, path) {
+                prefix.push(seg_name(src, seg).to_string());
+            }
+        }
+        if !nested.is_empty() {
+            for child in nested {
+                walk_use_tree(src, child, prefix, refs, extra);
+            }
+        } else {
+            let is_glob = (src.lo(tree)..src.hi(tree)).any(|tok| src.tok(tok) == T::Star);
+            let alias = (src.lo(tree)..src.hi(tree))
+                .position(|tok| src.tok(tok) == T::KwAs)
+                .and_then(|pos| {
+                    let t = src.lo(tree) + pos as u32 + 1;
+                    (t < src.hi(tree) && src.tok(t) == T::Ident).then(|| src.ident(t))
+                });
+            let leaf = alias.or_else(|| prefix.last().map(String::as_str));
+            if is_glob || leaf.is_some_and(|name| refs.contains(name)) {
+                for seg in prefix.iter() {
+                    if !refs.contains(seg) {
+                        extra.push(seg.clone());
+                    }
+                }
+            }
+        }
+        prefix.truncate(saved);
+    }
+    for _ in 0..2 {
+        let mut extra = Vec::new();
+        {
+            let src = items.files[file as usize].src();
+            let root = src.ast.root();
+            let mut prefix = Vec::new();
+            for child in src.children(root) {
+                if src.kind(child) != N::ItemUse {
+                    continue;
+                }
+                for tree in src.children(child) {
+                    if src.kind(tree) == N::UseTree {
+                        prefix.clear();
+                        walk_use_tree(&src, tree, &mut prefix, &items.referenced_idents, &mut extra);
+                    }
+                }
+            }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        for r in extra {
+            items.referenced_idents.insert(r);
+        }
+    }
+}
+
+fn ensure_local_mods(world: &mut World) {
+    if world.ext.local_mod_children.is_some() {
+        return;
+    }
+    let Some(local) = world.ext.local_rec else {
+        return;
+    };
+    let rec = world.ext.recs[local as usize];
+    let krate = rec.krate();
+    let mut map: HashMap<(u32, String), u32> = HashMap::new();
+    let mut root_def = world.ext.local_root_def;
+    for d in 0..rec.defs() as u32 {
+        if rec.def_flags(d) & nanorust_export::schema::DEF_FOREIGN != 0 {
+            continue;
+        }
+        let parent = rec.def_parent(d);
+        if parent == NONE {
+            if root_def.is_none()
+                && (rec.def_kind(d) == nanorust_export::schema::DefKind::Mod as u8
+                    || rec.str(rec.u32(nanorust_export::section::S::DefKrate, d as usize)) == krate)
+            {
+                root_def = Some(d);
+            }
+            continue;
+        }
+        if rec.def_kind(d) == nanorust_export::schema::DefKind::Mod as u8 {
+            map.insert((parent, rec.def_segment(d).to_string()), d);
+        }
+    }
+    world.ext.local_root_def = root_def;
+    world.ext.local_mod_children = Some(map);
+}
+
+fn link_exported_mod(world: &mut World, module: u32, def: u32, name: &str) -> bool {
+    ensure_local_mods(world);
+    let Some(local) = world.ext.local_rec else {
+        return false;
+    };
+    let parent_rec = if module == 0 {
+        world.ext.local_root_def
+    } else {
+        world.ext.def_src.get(&module).and_then(|&(r, d)| (r == local).then_some(d))
+    };
+    let Some(parent_rec) = parent_rec else {
+        return false;
+    };
+    let Some(&mod_rec) = world
+        .ext
+        .local_mod_children
+        .as_ref()
+        .and_then(|map| map.get(&(parent_rec, name.to_string())))
+    else {
+        return false;
+    };
+    let rec = world.ext.recs[local as usize];
+    let hash = rec.def_hash(mod_rec);
+    world.ext.def_of_hash.insert(hash, def);
+    world.ext.def_src.insert(def, (local, mod_rec));
+    world.def_hash.insert(def, hash);
+    true
+}
+
 pub fn collect(
     world: &mut World,
     items: &mut Items,
@@ -252,10 +419,12 @@ pub fn collect(
     module: u32,
     load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
 ) -> R<()> {
+    record_lazy_refs(items, file);
     let item_nodes = {
         let src = items.files[file as usize].src();
         src.children(root)
     };
+    let mut deferred_mods: Vec<(u32, u32, String, String, String)> = Vec::new();
     for node in item_nodes {
         let (kind, name_token, src_path) = {
             let src = items.files[file as usize].src();
@@ -383,12 +552,20 @@ pub fn collect(
                         None => format!("mod {text}"),
                     };
                     let prefix = format!("{}{declared}::", items.prefixes[file as usize]);
-                    let Some(loaded) = load(&src_path, &text, &prefix) else {
-                        return unsupported("module file not found", node);
-                    };
-                    let root = loaded.file.ast.root();
-                    let index = items.push_file(loaded, prefix);
-                    collect(world, items, index, root, def, load)?;
+                    let on_target = items
+                        .lazy_only
+                        .as_ref()
+                        .is_none_or(|only_set| only_set.iter().any(|k| k.starts_with(&prefix)));
+                    if on_target {
+                        let Some(loaded) = load(&src_path, &text, &prefix) else {
+                            return unsupported("module file not found", node);
+                        };
+                        let root = loaded.file.ast.root();
+                        let index = items.push_file(loaded, prefix);
+                        collect(world, items, index, root, def, load)?;
+                    } else {
+                        deferred_mods.push((node, def, src_path, text, prefix));
+                    }
                 }
             }
             N::ItemUse => collect_use(world, items, file, node, module),
@@ -438,6 +615,18 @@ pub fn collect(
             }
             _ => {}
         }
+    }
+    let prune_mods = deferred_mods.len() > 32;
+    for (node, def, src_path, text, prefix) in deferred_mods {
+        if prune_mods && !items.referenced_idents.contains(&text) && link_exported_mod(world, module, def, &text) {
+            continue;
+        }
+        let Some(loaded) = load(&src_path, &text, &prefix) else {
+            return unsupported("module file not found", node);
+        };
+        let mod_root = loaded.file.ast.root();
+        let index = items.push_file(loaded, prefix);
+        collect(world, items, index, mod_root, def, load)?;
     }
     Ok(())
 }
@@ -699,7 +888,8 @@ impl TyCx<'_> {
                     PathRes::SelfTy if segs.len() == 1 && !self.self_ty.is_none() => Ok(self.self_ty),
                     PathRes::Def(def)
                         if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union)
-                            && world.ext.def_src.get(&def).is_some_and(|src| Some(src.0) != world.ext.local_rec) =>
+                            && !self.items.def_file.contains_key(&def)
+                            && world.ext.def_src.contains_key(&def) =>
                     {
                         let Some(kinds) = world.param_kinds(def) else {
                             return unsupported("generics of an extern type", node);
@@ -748,7 +938,8 @@ impl TyCx<'_> {
                     }
                     PathRes::Def(def)
                         if world.kind(def) == DefKind::TyAlias
-                            && world.ext.def_src.get(&def).is_some_and(|src| Some(src.0) != world.ext.local_rec) =>
+                            && !self.items.def_file.contains_key(&def)
+                            && world.ext.def_src.contains_key(&def) =>
                     {
                         let aliased = world.ext_def_ty(def);
                         if aliased.is_none() {
@@ -795,7 +986,39 @@ impl TyCx<'_> {
                     _ => unsupported("type path kind", node),
                 }
             }
-            N::TyFnPtr => unsupported("fn pointer type", node),
+            N::TyFnPtr => {
+                let mut inputs = Vec::new();
+                let mut output = Tys::UNIT;
+                for child in src.children(node) {
+                    match src.kind(child) {
+                        N::Param => {
+                            let parts = src.children(child);
+                            if parts.iter().any(|part| matches!(src.kind(*part), N::TyVarArgs | N::Variadic)) {
+                                return unsupported("variadic fn pointer type", child);
+                            }
+                            let Some(ty_node) = parts
+                                .iter()
+                                .rev()
+                                .copied()
+                                .find(|part| src.kind(*part).category() == nanorust_syntax::Category::Ty)
+                            else {
+                                return unsupported("fn pointer parameter", child);
+                            };
+                            inputs.push(self.lower_ty(world, ty_node)?);
+                        }
+                        N::TyVarArgs | N::Variadic => return unsupported("variadic fn pointer type", child),
+                        N::RetTy => {
+                            let Some(ty_node) = src.children(child).first().copied() else {
+                                return unsupported("fn pointer return type", child);
+                            };
+                            output = self.lower_ty(world, ty_node)?;
+                        }
+                        _ => {}
+                    }
+                }
+                inputs.push(output);
+                Ok(world.tys.fn_ptr(&inputs, 0))
+            }
             N::TyImplTrait | N::TyDynTrait | N::TyBareTrait => unsupported("trait object or impl trait type", node),
             N::TyInfer => unsupported("inferred type in an item signature", node),
             _ => unsupported("type syntax", node),
@@ -806,6 +1029,30 @@ impl TyCx<'_> {
 pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     let mut pending = std::mem::take(&mut items.pending);
     pending.sort();
+    if world.def_kind.len() > 500
+        && let Some(ref only_set) = items.lazy_only
+    {
+        let mut keep_impls: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut keep_defs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for &(def, _) in &pending {
+            let kind = world.kind(def);
+            let is_target = items.def_key(world, def).is_some_and(|k| only_set.contains(&k));
+            if is_target || items.referenced_idents.contains(world.name(def)) {
+                keep_defs.insert(def);
+                let parent = world.def_parent[def as usize];
+                if parent != NONE && world.kind(parent) == DefKind::Impl {
+                    keep_impls.insert(parent);
+                }
+            } else if !matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Impl) {
+                keep_defs.insert(def);
+            }
+        }
+        pending.retain(|&(def, _)| match world.kind(def) {
+            DefKind::Impl => keep_impls.contains(&def),
+            DefKind::Fn | DefKind::AssocFn => keep_defs.contains(&def),
+            _ => true,
+        });
+    }
     for (def, file) in &pending {
         let node = world.def_node[*def as usize];
         let names = generic_param_names(&items.files[*file as usize].src(), node);
@@ -1125,6 +1372,26 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
         N::ExprParen => {
             let inner = src.children(node).first().copied()?;
             eval_const(world, items, file, module, inner, depth + 1)
+        }
+        N::ExprArray => {
+            let children = src.children(node);
+            let mut elems = Vec::with_capacity(children.len());
+            for child in children {
+                elems.push(eval_const(world, items, file, module, child, depth + 1)?);
+            }
+            Some(ConstVal::Array(elems))
+        }
+        N::ExprRepeat => {
+            let children = src.children(node);
+            if children.len() < 2 {
+                return None;
+            }
+            let val = eval_const(world, items, file, module, children[0], depth + 1)?;
+            let count = eval_const_usize(world, items, file, module, children[1], depth + 1)? as usize;
+            if count > 4096 {
+                return None;
+            }
+            Some(ConstVal::Array(vec![val; count]))
         }
         N::ExprLit => {
             let tok = src.lo(node);

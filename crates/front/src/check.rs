@@ -16,6 +16,7 @@ pub enum Res {
     PrimBytes(u8),
     Mac(u8),
     Combinator(u8),
+    FnPtr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -1090,10 +1091,7 @@ impl<'a> Cx<'a> {
     }
 
     pub fn is_ext(&self, def: u32) -> bool {
-        match self.world.ext.def_src.get(&def) {
-            Some((rec, _)) => Some(*rec) != self.world.ext.local_rec,
-            None => false,
-        }
+        !self.items.def_file.contains_key(&def) && self.world.ext.def_src.contains_key(&def)
     }
 
     fn fresh_args(&mut self, def: u32) -> R<Vec<Ty>> {
@@ -2258,7 +2256,7 @@ impl<'a> Cx<'a> {
                 } else if self.world.tys.b(s) == 2 {
                     self.set_res(expr, self.t.res(callee));
                 } else {
-                    return unsupported("call through a fn pointer", expr);
+                    self.set_res(expr, Res::FnPtr);
                 }
                 Ok(*output)
             }
@@ -2616,6 +2614,55 @@ impl<'a> Cx<'a> {
                 derefs += 1;
                 current = target;
                 continue;
+            }
+            if k == K::Array {
+                let elem = self.world.tys.inner(s);
+                let slice_ty = self.world.tys.slice(elem);
+                if let Some((method, generic, autoref)) = self.probe_step(slice_ty, name, expr)?
+                    && autoref > 0
+                {
+                    if !turbo.is_empty() {
+                        let parent = self.world.def_parent[method as usize];
+                        let parent_params = if parent != NONE {
+                            self.world.def_params[parent as usize] as usize
+                        } else {
+                            0
+                        };
+                        let kinds = self.world.param_kinds(method);
+                        let mut own_types = Vec::new();
+                        for (idx, &param_ty) in generic.iter().enumerate().skip(parent_params) {
+                            let is_lt = kinds
+                                .as_ref()
+                                .and_then(|ks| ks.get(idx))
+                                .is_some_and(|k| *k == nanorust_export::schema::PARAM_LIFETIME)
+                                || self.world.tys.kind(param_ty) == K::Region;
+                            if !is_lt {
+                                own_types.push(param_ty);
+                            }
+                        }
+                        if own_types.len() != turbo.len() {
+                            return unsupported("method turbofish", expr);
+                        }
+                        for (param, explicit) in own_types.into_iter().zip(turbo.iter().copied()) {
+                            if !self.unify(param, explicit) {
+                                return self.mismatch(expr, param, explicit);
+                            }
+                        }
+                    }
+                    let sig = self.world.ext_def_ty(method);
+                    let sig = self.world.tys.subst(sig, &generic);
+                    let inputs = self.world.tys.args_of(sig).to_vec();
+                    let (output, inputs) = inputs.split_last().expect("output");
+                    let adj = self.adj_mut(receiver);
+                    adj.derefs = derefs;
+                    adj.autoref = autoref;
+                    adj.coerce = Coerce::Unsize;
+                    self.check_args(&args, &inputs[1..], expr)?;
+                    let tuple = self.world.tys.tuple(&generic);
+                    self.set_res(expr, Res::Def(method));
+                    self.set_args(expr, tuple);
+                    return Ok(*output);
+                }
             }
             return unsupported("method not found", expr);
         }
@@ -3632,6 +3679,10 @@ impl<'a> Cx<'a> {
                 true
             }
             (f, t) if f.is_ptr() && (t == K::Usize || t == K::U64 || t == K::Isize) => true,
+            (f, t) if (f.is_int() || f == K::IntVar) && t.is_ptr() => {
+                let ti = self.world.tys.inner(ts);
+                !matches!(self.kind_of(ti), K::Slice | K::Str | K::Dyn)
+            }
             (f, t) if f == t => self.unify(fs, ts),
             _ => false,
         };
