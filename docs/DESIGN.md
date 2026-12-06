@@ -33,3 +33,11 @@ Upstream crates from the sysroot (core, alloc, std) keep the object code they sh
 ## Bench
 
 `bin/nanorust-bench` builds the nanocodexyz repositories with LLVM, Forge and nanorust, cold and warm, and reports wall time, CPU time and binary size as interleaved medians.
+
+## Front end
+
+rustc's front end is most of a nanorust compile: in cold debug builds of the corpus it is about 78% of rustc CPU. The split is typeck 17%, trait solving 10%, borrowck 10%, MIR optimization 8%, monomorphization 7%, expansion, resolution and HIR 7%, MIR building 5%. Our backend and lowering are 18% and linking is 3%. nanorust uses rustc's front end unchanged and makes it cheaper in three ways:
+
+- Parallelism: the driver passes `-Zthreads=min(8, cores)` to nanorust crates (`NANORUST_THREADS` overrides). Output bytes do not depend on the thread count.
+- Pipelining: with `NANORUST_PIPELINE=1`, cargo starts dependents on a crate's rmeta while its code is still being generated.
+- Incremental state that moves between worktrees: workspace crates are remapped with `-Zremap-cwd-prefix`. rustc then tracks no absolute path in the hash that guards incremental state, so a session made in one worktree is valid in another. With `NANORUST_INCREMENTAL_STORE=1`, on a store miss the driver copies the newest session for the crate's lineage (toolchain, backend, flags and normalized arguments, but no source digests) into an empty incremental directory, and after the compile it stores the new session as blobs. rustc revalidates every reused query by fingerprint, so a stale session costs time and never correctness.
