@@ -36,6 +36,8 @@ pub enum Canary {
     X86EncodeRexBase,
     AllocatorIgnoresClobbers,
     AllocatorBackEdgeLiveness,
+    VerifyKeepsDurations,
+    VerifyIgnoresStdout,
 }
 
 impl Check {
@@ -92,6 +94,8 @@ impl Canary {
         Canary::X86EncodeRexBase,
         Canary::AllocatorIgnoresClobbers,
         Canary::AllocatorBackEdgeLiveness,
+        Canary::VerifyKeepsDurations,
+        Canary::VerifyIgnoresStdout,
     ];
 
     pub fn name(self) -> &'static str {
@@ -117,6 +121,8 @@ impl Canary {
             Canary::X86EncodeRexBase => "x86-encode-rex-base",
             Canary::AllocatorIgnoresClobbers => "allocator-ignores-clobbers",
             Canary::AllocatorBackEdgeLiveness => "allocator-back-edge-liveness",
+            Canary::VerifyKeepsDurations => "verify-keeps-durations",
+            Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
         }
     }
 
@@ -134,7 +140,11 @@ impl Canary {
             | Canary::OptCond
             | Canary::OptLicm
             | Canary::OptUnroll => Check::Opt,
-            Canary::StoreKeyIgnoresInput | Canary::RootPrefixOfLongerDir | Canary::ManifestDropsEnv => Check::StoreKeys,
+            Canary::StoreKeyIgnoresInput
+            | Canary::RootPrefixOfLongerDir
+            | Canary::ManifestDropsEnv
+            | Canary::VerifyKeepsDurations
+            | Canary::VerifyIgnoresStdout => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase => Check::Encodings,
             Canary::AllocatorIgnoresClobbers | Canary::AllocatorBackEdgeLiveness => Check::Native,

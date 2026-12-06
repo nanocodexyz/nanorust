@@ -96,6 +96,9 @@ pub fn test_results(stdout: &str) -> BTreeMap<String, String> {
 const DURATION_UNITS: [&str; 6] = ["ns", "µs", "us", "ms", "s", "m"];
 
 pub fn without_durations(text: &str) -> String {
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::VerifyKeepsDurations) {
+        return text.to_string();
+    }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut index = 0usize;
@@ -194,11 +197,11 @@ pub fn compare(kind: Kind, llvm: &Outcome, nanorust: &Outcome) -> Vec<String> {
             }
         }
         Kind::Exact => {
-            differences.extend(first_difference(
-                "stdout",
-                &without_durations(&llvm.stdout),
-                &without_durations(&nanorust.stdout),
-            ));
+            let stdout_ignored = nanorust_sim_core::armed(nanorust_sim_core::Canary::VerifyIgnoresStdout);
+            differences.extend(
+                first_difference("stdout", &without_durations(&llvm.stdout), &without_durations(&nanorust.stdout))
+                    .filter(|_| !stdout_ignored),
+            );
             differences.extend(first_difference(
                 "stderr",
                 &without_durations(&normalize_stderr(&llvm.stderr)),

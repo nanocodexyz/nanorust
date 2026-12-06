@@ -5,6 +5,7 @@ mod machine;
 mod programs;
 mod rust;
 mod toolchain;
+mod verdicts;
 
 use nanorust_sim_core::{Canary, Check, arm};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -338,7 +339,10 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
             Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
-            Check::StoreKeys => keys::check(seed, &mut stats)?,
+            Check::StoreKeys => {
+                keys::check(seed, &mut stats)?;
+                verdicts::check(seed, &mut stats)?;
+            }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
         }
     }
