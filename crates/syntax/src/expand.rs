@@ -771,20 +771,25 @@ impl Library {
                 .iter()
                 .find(|candidate| candidate.krate == krate && candidate.module == module && candidate.name == name)
         };
-        if let Some(krate) = krate
-            && let Some(found) = exact(krate, module).or_else(|| exact(krate, ""))
-        {
-            return Some(found);
-        }
-        LIBRARY_CRATES
-            .iter()
-            .find_map(|krate| exact(krate, module).or_else(|| exact(krate, "")))
-            .or_else(|| {
-                self.macros.iter().find(|candidate| {
-                    candidate.name == name
-                        && krate.map_or(LIBRARY_CRATES.contains(&candidate.krate.as_str()), |krate| candidate.krate == krate)
+        match krate {
+            None => LIBRARY_CRATES.iter().find_map(|krate| exact(krate, "")),
+            Some(krate) => exact(krate, module)
+                .or_else(|| exact(krate, ""))
+                .or_else(|| {
+                    self.macros
+                        .iter()
+                        .find(|candidate| candidate.krate == krate && candidate.name == name)
                 })
-            })
+                .or_else(|| {
+                    if LIBRARY_CRATES.contains(&krate) {
+                        self.macros
+                            .iter()
+                            .find(|candidate| candidate.name == name && LIBRARY_CRATES.contains(&candidate.krate.as_str()))
+                    } else {
+                        None
+                    }
+                }),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -800,7 +805,9 @@ impl Library {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+pub type ReadFile<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
     pub edition: Edition,
     pub file_name: &'a str,
@@ -808,7 +815,10 @@ pub struct Options<'a> {
     pub cfg: &'a [(&'a str, Option<&'a str>)],
     pub env: Option<&'a [(&'a str, &'a str)]>,
     pub library: Option<&'a Library>,
+    pub read: Option<ReadFile<'a>>,
 }
+
+pub const KEPT_BUILTINS: [&str; 5] = ["asm", "global_asm", "naked_asm", "llvm_asm", "concat_idents"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context {
@@ -934,11 +944,12 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
         "format_args" | "format_args_nl" | "const_format_args" => {
             let parts = split_commas(input, end);
             let (first_start, first_end) = *parts.first()?;
-            if first_end != first_start + 1 || !matches!(input.tokens.kind[first_start], T::Str | T::RawStr) {
-                return None;
-            }
             let template_token = input.tok(first_start);
-            let template = crate::builtin::unescape(&template_token.text)?;
+            let template = if first_end == first_start + 1 && matches!(input.tokens.kind[first_start], T::Str | T::RawStr) {
+                crate::builtin::unescape(&template_token.text)?
+            } else {
+                eager_literal(input, first_start, first_end, context, scratch)?
+            };
             let pieces = crate::builtin::parse_template(&template)?;
             let mut positional: Vec<(usize, usize)> = Vec::new();
             let mut named = Vec::new();
@@ -1004,7 +1015,8 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 let negative = input.tokens.kind[start] == T::Minus;
                 let at = if negative { start + 1 } else { start };
                 if stop != at + 1 {
-                    return None;
+                    out.push_str(&eager_literal(input, start, stop, context, scratch)?);
+                    continue;
                 }
                 let token = input.tok(at);
                 out.push_str(&crate::builtin::concat_piece(token.kind, &token.text, negative)?);
@@ -1029,6 +1041,31 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
                 ("option_env", None) => text("::core::option::Option::None::<&'static str>"),
                 (_, Some(value)) => text(&crate::builtin::string_literal(value)),
                 _ => None,
+            }
+        }
+        "offset_of" => {
+            let mut out = text_toks("builtin # offset_of(", edition);
+            out.extend(input_toks(input, 0, end));
+            out.extend(text_toks(")", edition));
+            Some(out)
+        }
+        "include_str" | "include_bytes" => {
+            let parts = split_commas(input, end);
+            let (start, stop) = *parts.first()?;
+            if stop != start + 1 {
+                return None;
+            }
+            let relative = crate::builtin::unescape(&input.tok(start).text)?;
+            let bytes = (context.options.read?)(&relative)?;
+            if name == "include_str" {
+                text(&crate::builtin::string_literal(std::str::from_utf8(&bytes).ok()?))
+            } else {
+                let mut literal = String::from("b\"");
+                for byte in bytes {
+                    literal.extend(std::ascii::escape_default(byte).map(char::from));
+                }
+                literal.push('"');
+                text(&literal)
             }
         }
         "line" => text(&format!("{}u32", context.line)),
@@ -1130,7 +1167,40 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
     }
 }
 
-pub const ASSERT_MESSAGE_BYTES_MAX: usize = 60;
+pub const ASSERT_MESSAGE_BYTES_MAX: usize = 70;
+
+fn eager_literal(input: &Input, start: usize, end: usize, context: &BuiltinContext, scratch: &mut Ast) -> Option<String> {
+    let mut at = start;
+    while at < end
+        && (input.tokens.kind[at] == T::Colon || input.tokens.kind[at].is_ident_like())
+        && !(at + 1 < end && input.tokens.kind[at + 1] == T::Bang)
+    {
+        at += 1;
+    }
+    if at + 2 >= end || input.tokens.kind[at + 1] != T::Bang || !input.tokens.kind[at + 2].is_open() || input.close(at + 2) + 1 != end {
+        return None;
+    }
+    let name = input.tok(at).text;
+    if !matches!(name.as_str(), "concat" | "stringify" | "line" | "column" | "file" | "module_path") {
+        return None;
+    }
+    let open = at + 2;
+    let close = input.close(open);
+    let mut inner = Input {
+        source: String::new(),
+        tokens: Tokens::default(),
+        edition: input.edition,
+        origins: Vec::new(),
+    };
+    inner.source = input_text(input, open + 1, close);
+    lex_with(&inner.source, input.edition, true, &mut inner.tokens);
+    inner.origins = vec![(MACRO_ORIGIN, 0); inner.tokens.kind.len() - 1];
+    let output = builtin(&name, &inner, context, scratch)?;
+    if output.len() != 1 || output[0].kind != T::Str {
+        return None;
+    }
+    crate::builtin::unescape(&output[0].text)
+}
 
 pub const STANDARD_CRATES: [&str; 3] = ["core", "alloc", "std"];
 
@@ -1176,6 +1246,7 @@ pub fn expand(source: &str, edition: Edition) -> Result<Expansion, ExpandError> 
         cfg: &[],
         env: None,
         library: None,
+        read: None,
     };
     expand_with(source, &options)
 }
@@ -1377,6 +1448,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let (definition, crate_path, definition_edition) = match (local, library) {
                     (Some(local), _) => (Definition::Rules(local.rules.clone()), "crate".to_string(), edition),
+                    (None, Some(found)) if found.krate == "core" && found.name == "offset_of" => {
+                        (Definition::Builtin("offset_of".to_string()), "::core".to_string(), found.edition)
+                    }
                     (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), found.edition),
                     (None, None) => continue,
                 };
@@ -1447,6 +1521,11 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             });
                         }
                     }
+                    Definition::Builtin(builtin_name) if KEPT_BUILTINS.contains(&builtin_name.as_str()) => {
+                        frozen.insert((root, here_context, invocation.name.clone()));
+                        covered_until = invocation.replace_hi;
+                        continue;
+                    }
                     Definition::Builtin(builtin_name) => {
                         let (line, column) = original.line_col(source, (root as usize).min(source.len()) as u32);
                         let mut module_path = vec![options.crate_name.to_string()];
@@ -1475,7 +1554,11 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         match builtin(builtin_name, &input, &context, &mut scratch) {
                             Some(toks) => output = toks,
                             None => {
-                                unsupported.push(format!("{builtin_name}! @{root}:{here_context}"));
+                                let near = source
+                                    .get(root as usize..)
+                                    .map(|rest| rest.chars().take(80).collect::<String>())
+                                    .unwrap_or_default();
+                                unsupported.push(format!("{builtin_name}! @{root}:{here_context} {near}"));
                                 frozen.insert((root, here_context, invocation.name.clone()));
                                 covered_until = invocation.replace_hi;
                                 continue;

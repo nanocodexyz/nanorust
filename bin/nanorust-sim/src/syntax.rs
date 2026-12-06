@@ -1200,6 +1200,7 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
         cfg: &nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(library),
+        read: None,
     };
     let ours = nanorust_syntax::expand::expand_with(source, &options)
         .map_err(|error| violation("SyntaxStdExpand", seed, format!("{error:?}"), source))?;
@@ -1390,6 +1391,7 @@ fn check_cross_crate(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> 
         cfg: &nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(&library),
+        read: None,
     };
     let ours = nanorust_syntax::expand::expand_with(&bin, &options)
         .map_err(|error| violation("SyntaxCrossExpand", seed, format!("{error:?}"), &bin))?;

@@ -232,6 +232,11 @@ fn expand_file(
         .file_stem()
         .map(|stem| stem.to_string_lossy().replace('-', "_"))
         .unwrap_or_default();
+    let directory = std::path::Path::new(path)
+        .parent()
+        .map(|parent| parent.to_path_buf())
+        .unwrap_or_default();
+    let read = move |relative: &str| std::fs::read(directory.join(relative)).ok();
     let options = nanorust_syntax::expand::Options {
         edition,
         file_name: path,
@@ -239,6 +244,7 @@ fn expand_file(
         cfg: &nanorust_syntax::expand::HOST_CFG,
         env: Some(&[]),
         library: Some(library),
+        read: Some(&read),
     };
     nanorust_syntax::expand::expand_with(&source, &options).map_err(|error| format!("{error:?}"))
 }
@@ -456,6 +462,68 @@ fn main() -> ExitCode {
                 "expanded {} files ({} with local macro_rules invocations), {} invocations, {} failures, {:.2} s",
                 list.len(),
                 changed.load(Ordering::Relaxed),
+                expanded.load(Ordering::Relaxed),
+                failures.load(Ordering::Relaxed),
+                start.elapsed().as_secs_f64()
+            );
+            ExitCode::SUCCESS
+        }
+        Some("expand-std") => {
+            let list = read_list(&arguments[1]);
+            let library = standard_library();
+            let failures = AtomicUsize::new(0);
+            let expanded = AtomicUsize::new(0);
+            let remaining = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+            let unsupported = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+            let start = Instant::now();
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                match expand_file(path, *edition, &library) {
+                    Ok(expansion) => {
+                        expanded.fetch_add(expansion.expanded, Ordering::Relaxed);
+                        let mut tokens = nanorust_syntax::Tokens::default();
+                        nanorust_syntax::lex(&expansion.source, *edition, &mut tokens);
+                        let mut local = std::collections::BTreeMap::<String, usize>::new();
+                        for at in 0..tokens.kind.len().saturating_sub(2) {
+                            if tokens.kind[at].is_ident_like()
+                                && tokens.kind[at + 1] == nanorust_syntax::T::Bang
+                                && tokens.kind[at + 2].is_open()
+                            {
+                                let name = &expansion.source[tokens.start[at] as usize..tokens.end[at] as usize];
+                                if name != "macro_rules" && name != "format_args" {
+                                    *local.entry(name.to_string()).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                        let mut shared = remaining.lock().expect("remaining");
+                        for (name, count) in local {
+                            *shared.entry(name).or_insert(0) += count;
+                        }
+                        let mut shared = unsupported.lock().expect("unsupported");
+                        for entry in &expansion.unsupported {
+                            if std::env::var("SHOW_UNSUPPORTED").is_ok_and(|value| entry.starts_with(&value)) {
+                                println!("UNSUPPORTED {path}: {}", entry.replace('\n', " "));
+                            }
+                            *shared.entry(entry.split('!').next().unwrap_or("").to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        println!("FAIL {path}: {}", error.chars().take(300).collect::<String>());
+                    }
+                }
+            });
+            let mut remaining: Vec<(String, usize)> = remaining.into_inner().expect("remaining").into_iter().collect();
+            remaining.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            let total_remaining: usize = remaining.iter().map(|(_, count)| count).sum();
+            println!("unsupported builtins: {:?}", unsupported.into_inner().expect("unsupported"));
+            println!(
+                "remaining unexpanded invocations: {total_remaining}, top: {:?}",
+                remaining.iter().take(30).collect::<Vec<_>>()
+            );
+            println!(
+                "expanded {} files with std's macros: {} invocations, {} failures, {:.2} s",
+                list.len(),
                 expanded.load(Ordering::Relaxed),
                 failures.load(Ordering::Relaxed),
                 start.elapsed().as_secs_f64()

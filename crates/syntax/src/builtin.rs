@@ -353,10 +353,16 @@ pub fn normalize_format(pieces: &[Piece], positional: usize, named: &[String], n
     if newline && !armed(Canary::SyntaxFormatArgsNlDropsNewline) {
         template.push('\n');
     }
-    Some(FormatCall {
-        template,
-        arguments: captured,
-    })
+    let arguments = captured
+        .into_iter()
+        .map(|name| {
+            let reserved = name.len() <= 8
+                && name != "_"
+                && crate::token::keyword_packed(crate::token::pack(name.as_bytes()), crate::token::Edition::E2024) != T::Ident;
+            if reserved { format!("r#{name}") } else { name }
+        })
+        .collect();
+    Some(FormatCall { template, arguments })
 }
 
 pub fn string_literal(value: &str) -> String {
@@ -633,6 +639,29 @@ impl Printer<'_> {
                 Some(format!("[{}]", parts?.join(", ")))
             }
             N::ExprRepeat => Some(format!("[{}; {}]", self.expr(*kids.first()?)?, self.expr(*kids.get(1)?)?)),
+            N::ExprClosure => {
+                let mut params = Vec::new();
+                let mut body = None;
+                for &kid in &kids {
+                    match self.ast.kind[kid as usize] {
+                        N::ClosureParam => {
+                            let parts = self.kids(kid);
+                            if parts.len() != 1
+                                || self.ast.kind[parts[0] as usize] != N::PatIdent
+                                || self.ast.hi[parts[0] as usize] != self.ast.lo[parts[0] as usize] + 1
+                            {
+                                return None;
+                            }
+                            params.push(self.text(self.ast.lo[parts[0] as usize]).to_string());
+                        }
+                        _ => body = Some(kid),
+                    }
+                }
+                if matches!(self.tokens.kind[lo as usize], T::KwMove | T::KwAsync | T::KwStatic) {
+                    return None;
+                }
+                Some(format!("|{}| {}", params.join(", "), self.expr(body?)?))
+            }
             N::ExprMac => {
                 let path = *kids.first()?;
                 let args = *kids.get(1)?;
