@@ -274,6 +274,7 @@ pub struct Lower<'a> {
     current_block: u32,
     next_inst: Option<Inst>,
     prev_inst: Option<Inst>,
+    pub pending_flag: Option<(Value, Cond)>,
 }
 
 impl<'a> Lower<'a> {
@@ -308,6 +309,7 @@ impl<'a> Lower<'a> {
             current_block: BLOCK_NONE,
             next_inst: None,
             prev_inst: None,
+            pending_flag: None,
         };
         for slot in &body.slots {
             if slot.align > FRAME_ALIGN_BYTES_MAX {
@@ -903,6 +905,23 @@ impl<'a> Lower<'a> {
 
     pub fn prev_inst(&self) -> Option<Inst> {
         self.prev_inst
+    }
+
+    pub fn emit_flag(&mut self, inst: Inst, index: usize, cond: Cond) {
+        let value = self.body.inst_results(inst)[index];
+        let fuses = self.use_count(value) == 1
+            && self.next_inst.is_some_and(
+                |next| matches!(self.body.insts[next.index()], InstData::Brif { cond: tested, .. } if self.body.resolve(tested) == value),
+            );
+        if fuses {
+            self.pending_flag = Some((value, cond));
+            return;
+        }
+        let dst = self.result_vals(value).one();
+        self.push(MInst::Setcc {
+            cond,
+            dst: Reg::Virtual(dst),
+        });
     }
 
     pub fn use_count(&self, value: Value) -> u32 {

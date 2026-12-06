@@ -3,7 +3,7 @@ use crate::lower::{Lower, Lowered, Vals, int_width, op_width, unsupported};
 use crate::minst::{MInst, gpr_reg};
 use crate::regs::{Cond, Gpr, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
-use nanorust_ir::{BinaryOp, CastOp, Inst, IntCC, OverflowOp, Type, UnaryOp, Value};
+use nanorust_ir::{BinaryOp, CastOp, Inst, InstData, IntCC, OverflowOp, Type, UnaryOp, Value};
 
 fn virt(reg: VReg) -> Reg {
     Reg::Virtual(reg)
@@ -265,13 +265,18 @@ impl Lower<'_> {
                 dst: virt(hi),
                 src: virt(right_hi),
             });
-            self.push(MInst::Setcc { cond, dst: virt(flag) });
+            self.emit_flag(inst, 1, cond);
             return Ok(());
         }
         let width = int_width(ty);
         let dst = self.result(inst, 0).one();
         let left = self.get_one(args[0])?;
-        let right = self.get_one(args[1])?;
+        let right_imm = if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub) {
+            self.imm32_of(args[1])
+        } else {
+            None
+        };
+        let right = if right_imm.is_some() { left } else { self.get_one(args[1])? };
         match op {
             OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub => {
                 let alu = if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd) {
@@ -285,13 +290,21 @@ impl Lower<'_> {
                     Cond::O
                 };
                 self.copy(RegClass::Int, dst, left);
-                self.push(MInst::Alu {
-                    op: alu,
-                    width,
-                    dst: virt(dst),
-                    src: virt(right),
-                });
-                self.push(MInst::Setcc { cond, dst: virt(flag) });
+                match right_imm {
+                    Some(imm) => self.push(MInst::AluImm {
+                        op: alu,
+                        width,
+                        dst: virt(dst),
+                        imm,
+                    }),
+                    None => self.push(MInst::Alu {
+                        op: alu,
+                        width,
+                        dst: virt(dst),
+                        src: virt(right),
+                    }),
+                }
+                self.emit_flag(inst, 1, cond);
             }
             OverflowOp::Umul => {
                 self.push(MInst::Copy {
@@ -304,10 +317,7 @@ impl Lower<'_> {
                     width,
                     src: virt(right),
                 });
-                self.push(MInst::Setcc {
-                    cond: Cond::O,
-                    dst: virt(flag),
-                });
+                self.emit_flag(inst, 1, Cond::O);
                 self.push(MInst::Copy {
                     class: RegClass::Int,
                     dst: virt(dst),
@@ -326,10 +336,7 @@ impl Lower<'_> {
                         width,
                         src: virt(right),
                     });
-                    self.push(MInst::Setcc {
-                        cond: Cond::O,
-                        dst: virt(flag),
-                    });
+                    self.emit_flag(inst, 1, Cond::O);
                     self.push(MInst::Copy {
                         class: RegClass::Int,
                         dst: virt(dst),
@@ -342,10 +349,7 @@ impl Lower<'_> {
                         dst: virt(dst),
                         src: virt(right),
                     });
-                    self.push(MInst::Setcc {
-                        cond: Cond::O,
-                        dst: virt(flag),
-                    });
+                    self.emit_flag(inst, 1, Cond::O);
                 }
             }
         }
@@ -740,6 +744,45 @@ impl Lower<'_> {
         }
         let when_true = self.get(args[1])?;
         let when_false = self.get(args[2])?;
+        let fused = match self.defining(args[0]) {
+            Some(InstData::Icmp {
+                cond: code,
+                args: compared,
+            }) if ty.is_int() && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
+            _ => None,
+        };
+        if let Some((code, compared)) = fused {
+            let flag = self.emit_icmp(code, compared)?;
+            match (self.result(inst, 0), when_true, when_false) {
+                (Vals::Two(lo, hi), Vals::Two(true_lo, true_hi), Vals::Two(false_lo, false_hi)) => {
+                    self.copy(RegClass::Int, lo, false_lo);
+                    self.copy(RegClass::Int, hi, false_hi);
+                    self.push(MInst::Cmov {
+                        cond: flag,
+                        width: Width::W64,
+                        dst: virt(lo),
+                        src: virt(true_lo),
+                    });
+                    self.push(MInst::Cmov {
+                        cond: flag,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(true_hi),
+                    });
+                }
+                (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
+                    self.copy(RegClass::Int, dst, when_false);
+                    self.push(MInst::Cmov {
+                        cond: flag,
+                        width: op_width(ty),
+                        dst: virt(dst),
+                        src: virt(when_true),
+                    });
+                }
+                _ => unreachable!("select operands share a shape"),
+            }
+            return Ok(());
+        }
         let cond = self.get_one(args[0])?;
         let dst = self.result(inst, 0);
         if ty == Type::V128 {

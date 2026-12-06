@@ -129,6 +129,7 @@ impl Lower<'_> {
         }
         match self.body.insts[next.index()] {
             InstData::Brif { cond, .. } => self.body.resolve(cond) == result,
+            InstData::Select { args } => self.body.resolve(args[0]) == result && self.value_type(args[1]).is_int(),
             _ => false,
         }
     }
@@ -162,6 +163,16 @@ impl Lower<'_> {
     fn lower_brif(&mut self, cond: Value, then_dest: nanorust_ir::BlockCall, else_dest: nanorust_ir::BlockCall) -> Lowered<()> {
         let taken = self.block_target(then_dest, false)?;
         let not_taken = self.block_target(else_dest, false)?;
+        if let Some((value, flag)) = self.pending_flag.take() {
+            assert!(value == self.body.resolve(cond), "a deferred flag feeds the next branch");
+            self.push(MInst::Jcc {
+                cond: flag,
+                taken,
+                not_taken,
+            });
+            self.end();
+            return Ok(());
+        }
         let fused = match self.defining(cond) {
             Some(InstData::Icmp { cond: code, args }) if self.use_count(cond) == 1 && self.fused_here(cond) => Some((*code, *args)),
             _ => None,
@@ -200,6 +211,10 @@ impl Lower<'_> {
         });
         self.end();
         Ok(())
+    }
+
+    pub fn fused_icmp_before(&self, cond: Value) -> bool {
+        self.fused_here(cond)
     }
 
     fn fused_here(&self, cond: Value) -> bool {
