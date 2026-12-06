@@ -25,6 +25,7 @@ pub struct LocalAllocator {
     pending: Vec<PRegSet>,
     sole_pred: Vec<u32>,
     weight: Vec<u32>,
+    use_blocks: Vec<[u32; 2]>,
     pin: Vec<u8>,
     ranked: Vec<(u32, u32)>,
     touched: PRegSet,
@@ -102,6 +103,7 @@ impl LocalAllocator {
         reset(&mut self.pending, func.insts.len(), PRegSet::EMPTY);
         reset(&mut self.sole_pred, func.blocks.len(), NONE);
         reset(&mut self.weight, vregs, 0);
+        reset(&mut self.use_blocks, vregs, [NONE; 2]);
         reset(&mut self.pin, vregs, HOME_NONE);
         self.touched = PRegSet::EMPTY;
         self.calls = false;
@@ -121,6 +123,16 @@ impl LocalAllocator {
         let last = &mut self.last_use[vreg as usize];
         *last = (*last).max(inst);
         self.weight[vreg as usize] += 1;
+        if !defines {
+            let blocks = &mut self.use_blocks[vreg as usize];
+            if blocks[0] == NONE || blocks[0] == block {
+                blocks[0] = block;
+            } else if blocks[1] == NONE || blocks[1] == block {
+                blocks[1] = block;
+            } else {
+                *blocks = [BLOCK_MANY; 2];
+            }
+        }
     }
 
     fn choose_pins<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv) {
@@ -613,8 +625,16 @@ impl LocalAllocator {
         if edges.is_empty() || inherited || nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalSkipsGlobalStore) {
             return;
         }
+        let next = block + 1;
+        let carried = (next as usize) < self.sole_pred.len() && self.sole_pred[next as usize] == block;
         for preg in bits(self.occupied) {
             let vreg = self.occupant[preg.index()];
+            let used_here = self.use_blocks[vreg as usize]
+                .iter()
+                .all(|used| *used == NONE || *used == block || *used == next);
+            if carried && used_here {
+                continue;
+            }
             if self.global(vreg) && self.dirty[vreg as usize] {
                 let slot = self.slot_of(vreg);
                 Self::edit(
