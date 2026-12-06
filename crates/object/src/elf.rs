@@ -356,6 +356,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     if needs_xindex {
         shndx.u32(0);
     }
+    let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
     for &index in &symbol_order {
         let symbol = &object.symbols[index];
         let bind: u8 = match symbol.binding {
@@ -410,11 +411,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         symtab.u8((bind << 4) | kind);
         symtab.u8(other);
         symtab.u16(section);
-        let value = if nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue) {
-            value ^ 1
-        } else {
-            value
-        };
+        let value = if bad_symbol_value { value ^ 1 } else { value };
         symtab.u64(value);
         symtab.u64(size);
         if needs_xindex {

@@ -154,10 +154,12 @@ impl CodegenBackend for NanorustBackend {
         _outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        ongoing_codegen
+        let result = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::Driver>>()
             .expect("ongoing codegen of this backend")
-            .join(sess, incr_comp_session, crate_info)
+            .join(sess, incr_comp_session, crate_info);
+        fncache::flush();
+        result
     }
 
     fn link(

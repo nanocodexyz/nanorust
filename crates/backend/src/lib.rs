@@ -117,7 +117,7 @@ impl CodeGenerator for X86Generator {
         };
         let relocs = compiled
             .relocs
-            .iter()
+            .into_iter()
             .map(|reloc| CodeReloc {
                 offset: u64::from(reloc.offset),
                 kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
@@ -276,6 +276,47 @@ pub fn optimize_module_marked(
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
     Ok(())
+}
+
+pub fn optimize_module_unchecked(module: &mut Module, opt: OptLevel, threads: usize, after_inline: &mut dyn FnMut()) {
+    if opt == OptLevel::Speed {
+        nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+    }
+}
+
+pub fn compile_module_in_place(
+    module: &mut Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    verify: bool,
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    assert!(threads >= 1);
+    if verify {
+        nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+    }
+    if opt == OptLevel::Speed {
+        nanorust_opt::optimize_threads(module, threads);
+        if verify {
+            nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+        }
+    }
+    if threads > 1 {
+        return generate_module_threads(module, target, opt, precompiled, threads);
+    }
+    let mut generator = code_generator(target);
+    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+    for (index, function) in module.funcs.iter().enumerate() {
+        if function.body.is_none() {
+            compiled.push(None);
+            continue;
+        }
+        let code = generator.compile_function(module, FuncId::new(index), opt)?;
+        check_code(&function.name, &code)?;
+        compiled.push(Some(code));
+    }
+    write_object_with(module, target, &compiled, precompiled)
 }
 
 pub fn generate_module_threads(

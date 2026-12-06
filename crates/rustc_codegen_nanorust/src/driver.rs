@@ -339,7 +339,11 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         if !module.optimized {
             let threads = library_threads();
             let insts = if components() { instructions(&module.module) } else { 0 };
-            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, threads).map_err(|error| error.to_string())?;
+            if crate::lower::verify_ir_enabled() {
+                nanorust_backend::optimize_module_threads(&mut module.module, module.opt, threads).map_err(|error| error.to_string())?;
+            } else {
+                nanorust_backend::optimize_module_unchecked(&mut module.module, module.opt, threads, &mut || {});
+            }
             component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
         }
         let prune_start = std::time::Instant::now();
@@ -380,11 +384,17 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             let mut inline_done = start;
             let optimized = if module_optimized {
                 Ok(())
-            } else {
+            } else if crate::lower::verify_ir_enabled() {
                 nanorust_backend::optimize_module_marked(&mut ir, opt, threads, &mut || {
                     timing("inline and early passes", start);
                     inline_done = std::time::Instant::now();
                 })
+            } else {
+                nanorust_backend::optimize_module_unchecked(&mut ir, opt, threads, &mut || {
+                    timing("inline and early passes", start);
+                    inline_done = std::time::Instant::now();
+                });
+                Ok(())
             };
             optimized.and_then(|()| {
                 timing("late passes", inline_done);
@@ -413,11 +423,41 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 OptLevel::None => BOUND_NS_PER_INST_GENERATE,
                 _ => BOUND_NS_PER_INST_GENERATE + BOUND_NS_PER_INST_OPTIMIZE,
             };
-            let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
-                Some((store, salt)) => {
-                    crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
+            let verify = crate::lower::verify_ir_enabled();
+            let cgu_threads = if module.opt == OptLevel::Speed {
+                let defined = module.module.funcs.iter().filter(|f| f.body.is_some()).count();
+                if defined >= 512 {
+                    4
+                } else if defined >= 256 {
+                    2
+                } else {
+                    1
                 }
-                None => nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled),
+            } else {
+                1
+            };
+            let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
+                Some((store, salt)) => crate::fncache::compile_owned(
+                    &store,
+                    salt,
+                    &name,
+                    &mut module.module,
+                    &module.precompiled,
+                    crate::fncache::CompileOptions {
+                        target: module.target,
+                        opt: module.opt,
+                        verify,
+                        threads: cgu_threads,
+                    },
+                ),
+                None => nanorust_backend::compile_module_in_place(
+                    &mut module.module,
+                    module.target,
+                    module.opt,
+                    &module.precompiled,
+                    verify,
+                    cgu_threads,
+                ),
             };
             if let Ok(bytes) = &compiled {
                 component("codegen", start, insts * per_inst + object_bound_ns(bytes));
@@ -489,7 +529,11 @@ pub(crate) fn merge_for_lto(
     let mut own =
         nanorust_ir::link_modules_owned(own).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
     let own_insts = if components() { instructions(&own) } else { 0 };
-    nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+    if crate::lower::verify_ir_enabled() {
+        nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+    } else {
+        nanorust_backend::optimize_module_unchecked(&mut own, opt, threads, &mut || {});
+    }
     timing(&format!("optimize own modules ({} functions)", own.funcs.len()), start);
     component("optimize", start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
     let mut ir: Vec<Module> = Vec::with_capacity(1 + upstream.units.len());
