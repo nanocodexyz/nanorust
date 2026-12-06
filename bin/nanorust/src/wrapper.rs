@@ -936,7 +936,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let mut extra: Vec<String> = frontend.clone();
     if let Ok(prepared) = &prepared {
         if let Some(ws) = prepared.roots.get(Root::Ws) {
-            extra.push(format!("--remap-path-prefix={ws}={REMAPPED_WS}"));
+            extra.push(crate::incremental::ws_remap(ws, &prepared.cwd, REMAPPED_WS));
         }
         if let Some(target) = prepared.roots.get(Root::Target)
             && !prepared.roots.get(Root::Ws).is_some_and(|ws| under(target, ws))
@@ -1010,6 +1010,17 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
+            let lineage = crate::incremental::begin(
+                store,
+                choice == Choice::Nanorust,
+                toolchain.as_ref().map_or("", |toolchain| toolchain.version.as_str()),
+                backend,
+                &frontend,
+                &prepared.args,
+                &invocation.crate_name,
+                invocation.incremental.as_deref(),
+                &prepared.cwd,
+            );
             let compiled = compile(
                 rustc,
                 args,
@@ -1023,6 +1034,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             );
             remember(&compiled);
             let elapsed = clock.elapsed().as_millis();
+            if let Some(lineage) = &lineage
+                && compiled.code == 0
+                && compiled.backend == Backend::Nanorust
+            {
+                crate::incremental::finish(store, lineage, elapsed);
+            }
             let fallback = compiled
                 .fallback
                 .as_deref()

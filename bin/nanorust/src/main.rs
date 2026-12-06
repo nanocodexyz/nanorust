@@ -2,6 +2,7 @@ mod buildscript;
 mod config;
 mod doctor;
 mod driver;
+mod incremental;
 mod setup;
 mod store;
 mod storecmd;
