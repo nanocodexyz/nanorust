@@ -714,7 +714,7 @@ pub fn lower_llvm_intrinsic<'tcx>(
 
 fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: Vec<CValue<'tcx>>, dest: CPlace<'tcx>) -> R<bool> {
     match name {
-        "llvm.x86.sse2.pause" | "llvm.aarch64.isb" => Ok(true),
+        "llvm.x86.sse2.pause" | "llvm.aarch64.isb" | "llvm.x86.avx.vzeroupper" | "llvm.x86.avx.vzeroall" => Ok(true),
         "llvm.x86.xgetbv" => {
             let zero = imm(fx, Type::I64, 0);
             write_scalar(fx, dest, zero)?;
@@ -1156,6 +1156,35 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
                 let half = fx.convert_int(half, ty, false)?;
                 st(fx, out, index * step, half);
             }
+            Ok(true)
+        }
+        "llvm.x86.addcarry.32" | "llvm.x86.addcarry.64" | "llvm.x86.subborrow.32" | "llvm.x86.subborrow.64" => {
+            let ty = if name.ends_with("64") { Type::I64 } else { Type::I32 };
+            let carry_in = values[0].load_scalar(fx)?;
+            let a = values[1].load_scalar(fx)?;
+            let b = values[2].load_scalar(fx)?;
+            let zero = imm(fx, Type::I8, 0);
+            let carry_in = fx.b.icmp(IntCC::Ne, carry_in, zero);
+            let carry_in = fx.convert_int(carry_in, Type::I128, false)?;
+            let a = fx.convert_int(a, Type::I128, false)?;
+            let b = fx.convert_int(b, Type::I128, false)?;
+            let wide = if name.contains("addcarry") {
+                let sum = fx.b.binary(BinaryOp::Iadd, a, b);
+                fx.b.binary(BinaryOp::Iadd, sum, carry_in)
+            } else {
+                let difference = fx.b.binary(BinaryOp::Isub, a, b);
+                fx.b.binary(BinaryOp::Isub, difference, carry_in)
+            };
+            let result = fx.convert_int(wide, ty, false)?;
+            let shift = imm(fx, Type::I128, u128::from(ty.bits()));
+            let high = fx.b.binary(BinaryOp::Ushr, wide, shift);
+            let one = imm(fx, Type::I128, 1);
+            let carry = fx.b.binary(BinaryOp::Band, high, one);
+            let carry = fx.convert_int(carry, Type::I8, false)?;
+            let carry_place = dest.place_field(fx, rustc_abi::FieldIdx::from_u32(0))?;
+            let result_place = dest.place_field(fx, rustc_abi::FieldIdx::from_u32(1))?;
+            carry_place.write_cvalue(fx, CValue::by_val(carry, carry_place.layout))?;
+            result_place.write_cvalue(fx, CValue::by_val(result, result_place.layout))?;
             Ok(true)
         }
         "llvm.x86.rdtscp" => {
