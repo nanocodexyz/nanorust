@@ -10,6 +10,7 @@ pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
+pub const FORWARDING_STEPS_MAX: u32 = 64;
 
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
@@ -695,6 +696,36 @@ pub fn dwarf_register(gpr: Gpr) -> u16 {
     NUMBERS[gpr.number() as usize]
 }
 
+fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation) -> Vec<u32> {
+    let count = func.blocks.len();
+    let mut direct: Vec<u32> = (0..count as u32).collect();
+    for (index, block) in func.blocks.iter().enumerate() {
+        if block.insts_end - block.insts_start != 1 {
+            continue;
+        }
+        let inst = block.insts_start;
+        if let MInst::Jmp { target } = func.insts[inst as usize]
+            && allocation.inst_edits(inst).is_empty()
+            && target as usize != index
+        {
+            direct[index] = target;
+        }
+    }
+    let mut resolved = direct.clone();
+    for (index, slot) in resolved.iter_mut().enumerate() {
+        let mut target = index as u32;
+        for _ in 0..FORWARDING_STEPS_MAX {
+            let next = direct[target as usize];
+            if next == target {
+                break;
+            }
+            target = next;
+        }
+        *slot = target;
+    }
+    resolved
+}
+
 pub fn emit_function(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
@@ -712,6 +743,7 @@ pub fn emit_function(
         calls,
     };
     emitter.prologue(cfi);
+    let forward = forwarding_targets(func, allocation);
     let mut edits = allocation.edits.iter().peekable();
     for (block_index, block) in func.blocks.iter().enumerate() {
         emitter.encoder.bind(Label(block_index as u32));
@@ -736,6 +768,14 @@ pub fn emit_function(
                 cursor += 1;
             });
             assert!(cursor == pregs.len(), "operand order is stable");
+            match &mut physical {
+                MInst::Jmp { target } => *target = forward[*target as usize],
+                MInst::Jcc { taken, not_taken, .. } => {
+                    *taken = forward[*taken as usize];
+                    *not_taken = forward[*not_taken as usize];
+                }
+                _ => {}
+            }
             emitter.inst(&physical, next_block);
             while let Some(edit) = edits.peek()
                 && edit.inst == inst
