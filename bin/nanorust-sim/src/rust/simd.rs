@@ -125,7 +125,7 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         scalar(k, a, b)
     }
@@ -136,9 +136,87 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
         unsafe { _mm_movemask_epi8(_mm_loadu_si128(a.as_ptr().cast())) as u32 }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn mask(a: [u8; 16]) -> u32 {
         scalar_mask(a)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        use core::arch::aarch64::*;
+        unsafe {
+            let x = vld1q_u8(a.as_ptr());
+            let y = vld1q_u8(b.as_ptr());
+            let (x16, y16) = (vreinterpretq_u16_u8(x), vreinterpretq_u16_u8(y));
+            let (s16x, s16y) = (vreinterpretq_s16_u8(x), vreinterpretq_s16_u8(y));
+            let r = match k % OPS {
+                0 => vaddq_u8(x, y),
+                1 => vreinterpretq_u8_u16(vsubq_u16(x16, y16)),
+                2 => vreinterpretq_u8_u32(vaddq_u32(vreinterpretq_u32_u8(x), vreinterpretq_u32_u8(y))),
+                3 => vreinterpretq_u8_u64(vaddq_u64(vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y))),
+                4 => vceqq_u8(x, y),
+                5 => vcgtq_s8(vreinterpretq_s8_u8(x), vreinterpretq_s8_u8(y)),
+                6 => vminq_u8(x, y),
+                7 => vreinterpretq_u8_s16(vmaxq_s16(s16x, s16y)),
+                8 => vqaddq_u8(x, y),
+                9 => vreinterpretq_u8_s8(vqsubq_s8(vreinterpretq_s8_u8(x), vreinterpretq_s8_u8(y))),
+                10 => vrhaddq_u8(x, y),
+                11 => vreinterpretq_u8_u16(vmulq_u16(x16, y16)),
+                12 => {
+                    let lo = vmull_u16(vget_low_u16(x16), vget_low_u16(y16));
+                    let hi = vmull_high_u16(x16, y16);
+                    vreinterpretq_u8_u16(vuzp2q_u16(vreinterpretq_u16_u32(lo), vreinterpretq_u16_u32(hi)))
+                }
+                13 => vzip1q_u8(x, y),
+                14 => vreinterpretq_u8_u16(vzip2q_u16(x16, y16)),
+                15 => vandq_u8(x, y),
+                16 => vbicq_u8(y, x),
+                17 => veorq_u8(x, y),
+                18 => vcombine_u8(vqmovun_s16(s16x), vqmovun_s16(s16y)),
+                19 => {
+                    let lo = vmull_s16(vget_low_s16(s16x), vget_low_s16(s16y));
+                    let hi = vmull_high_s16(s16x, s16y);
+                    vreinterpretq_u8_s32(vpaddq_s32(lo, hi))
+                }
+                20 => vreinterpretq_u8_u64(vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vabdq_u8(x, y))))),
+                21 => {
+                    let r = vrev64q_u32(vreinterpretq_u32_u8(x));
+                    vreinterpretq_u8_u32(vextq_u32::<2>(r, r))
+                }
+                22 => vreinterpretq_u8_u32(vshlq_n_u32::<3>(vreinterpretq_u32_u8(x))),
+                23 => vreinterpretq_u8_u64(vshrq_n_u64::<7>(vreinterpretq_u64_u8(x))),
+                24 => vreinterpretq_u8_s16(vshrq_n_s16::<5>(s16x)),
+                25 => vextq_u8::<13>(vdupq_n_u8(0), x),
+                26 => vreinterpretq_u8_u32(vceqq_u32(vreinterpretq_u32_u8(x), vreinterpretq_u32_u8(y))),
+                _ => vorrq_u8(x, y),
+            };
+            let mut o = [0u8; 16];
+            vst1q_u8(o.as_mut_ptr(), r);
+            o
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn neon_mask(v: core::arch::aarch64::uint8x16_t) -> u32 {
+        use core::arch::aarch64::*;
+        unsafe {
+            let weights: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+            let bits = vandq_u8(vshrq_n_u8::<7>(v), vdupq_n_u8(1));
+            let w = vmulq_u8(bits, vld1q_u8(weights.as_ptr()));
+            vaddv_u8(vget_low_u8(w)) as u32 | (vaddv_u8(vget_high_u8(w)) as u32) << 8
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn mask(a: [u8; 16]) -> u32 {
+        neon_mask(unsafe { core::arch::aarch64::vld1q_u8(a.as_ptr()) })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn group_match(group: &[u8], tag: u8) -> u32 {
+        use core::arch::aarch64::*;
+        assert!(group.len() >= 16);
+        neon_mask(unsafe { vceqq_u8(vld1q_u8(group.as_ptr()), vdupq_n_u8(tag)) })
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -151,12 +229,28 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn group_match(group: &[u8], tag: u8) -> u32 {
         (0..16).fold(0, |m, i| if group[i] == tag { m | 1 << i } else { m })
     }
 }
 "#;
+
+pub const NEON_LLVM_ONLY: [&str; 3] = [
+    "vrhaddq_u8(x, y)",
+    "vcombine_u8(vqmovun_s16(s16x), vqmovun_s16(s16y))",
+    "vreinterpretq_u8_u64(vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(vabdq_u8(x, y)))))",
+];
+
+pub fn simd_items(llvm_only: bool) -> String {
+    let mut items = SIMD_ITEMS.to_string();
+    if !llvm_only {
+        for intrinsic in NEON_LLVM_ONLY {
+            items = items.replace(intrinsic, "vld1q_u8(scalar(k, a, b).as_ptr())");
+        }
+    }
+    items
+}
 
 pub const SIMD_CHAIN_MAX: u64 = 6;
 pub const SIMD_FILL_MAX: u64 = 60;

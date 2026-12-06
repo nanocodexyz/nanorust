@@ -30,7 +30,8 @@ impl Gen {
             items.push(Item::Text(super::corpus::CORPUS_ITEMS.to_string()));
         }
         if self.simd {
-            items.push(Item::Text(super::simd::SIMD_ITEMS.to_string()));
+            let llvm_only = self.chance(150);
+            items.push(Item::Text(super::simd::simd_items(llvm_only)));
         }
         let structs = self.between(0, STRUCTS_MAX);
         let enums = self.between(0, ENUMS_MAX);
