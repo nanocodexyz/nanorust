@@ -490,6 +490,9 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
             true
         }
         Edit::BuildEnv => {
+            if !workspace.knobs.rerun_lines {
+                return false;
+            }
             workspace.knobs.build_env = match workspace.knobs.build_env {
                 None => Some("k".to_string()),
                 Some(ref value) if value.len() < 4 => Some(format!("{value}kk")),
