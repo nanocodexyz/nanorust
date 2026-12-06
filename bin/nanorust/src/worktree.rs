@@ -291,6 +291,9 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries.dedup_by(|left, right| left.0 == right.0);
+    if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
+        let _ = fs::remove_file(crate::direct::units_path(plan));
+    }
     let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
     Some(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",
