@@ -163,6 +163,7 @@ impl CodegenBackend for NanorustBackend {
         outputs: &OutputFilenames,
     ) {
         keep_upstream_objects(sess, &mut crate_info);
+        wait_for_native_archives(sess);
         let start = std::time::Instant::now();
         rustc_codegen_ssa::back::link::link_binary(
             sess,
@@ -191,6 +192,58 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
         return rustc_codegen_llvm::LlvmCodegenBackend::new();
     }
     Box::new(NanorustBackend)
+}
+
+pub const NATIVE_PENDING_SUFFIX: &str = ".nanorust-pending";
+pub const NATIVE_PENDING_POLL_MS: u64 = 20;
+pub const NATIVE_PENDING_SECONDS_DEFAULT: u64 = 1800;
+
+fn pending_markers(sess: &Session) -> Vec<std::path::PathBuf> {
+    use rustc_session::search_paths::PathKind;
+    let mut pending = Vec::new();
+    for search in sess.opts.search_paths.iter() {
+        if !matches!(search.kind, PathKind::Native | PathKind::All) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&search.dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(NATIVE_PENDING_SUFFIX) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    pending.sort();
+    pending
+}
+
+fn wait_for_native_archives(sess: &Session) {
+    if !env_flag("NANORUST_NATIVE_PENDING") {
+        return;
+    }
+    let seconds = std::env::var("NANORUST_NATIVE_PENDING_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(NATIVE_PENDING_SECONDS_DEFAULT);
+    let start = std::time::Instant::now();
+    loop {
+        let pending = pending_markers(sess);
+        if pending.is_empty() {
+            if start.elapsed().as_millis() > 50 {
+                driver::timing("waited for native archives", start);
+            }
+            return;
+        }
+        if start.elapsed().as_secs() >= seconds {
+            let list: Vec<String> = pending.iter().map(|path| path.display().to_string()).collect();
+            sess.dcx().fatal(format!(
+                "nanorust: native archives still pending after {seconds} s: {}",
+                list.join(", ")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(NATIVE_PENDING_POLL_MS));
+    }
 }
 
 fn keep_upstream_objects(sess: &Session, info: &mut CrateInfo) {
