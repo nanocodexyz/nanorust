@@ -530,6 +530,12 @@ impl Parser {
         if tls {
             self.at += 1;
         }
+        let section = if self.is_keyword("section") {
+            self.at += 1;
+            Some(self.string()?)
+        } else {
+            None
+        };
         let init = if self.is_keyword("zeros") {
             self.at += 1;
             let size = self.uint()?;
@@ -592,6 +598,7 @@ impl Parser {
             align,
             mutable,
             tls,
+            section,
             init,
         })
     }

@@ -85,6 +85,7 @@ pub fn generate(seed: u64) -> Generated {
             align: 16,
             mutable: true,
             tls: false,
+            section: None,
             init: Some(DataInit::Bytes { bytes, relocs: Vec::new() }),
         }));
     }

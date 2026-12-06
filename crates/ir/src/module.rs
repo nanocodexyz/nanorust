@@ -136,6 +136,7 @@ pub struct Data {
     pub align: u32,
     pub mutable: bool,
     pub tls: bool,
+    pub section: Option<String>,
     pub init: Option<DataInit>,
 }
 

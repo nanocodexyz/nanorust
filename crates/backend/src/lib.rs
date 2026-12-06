@@ -309,7 +309,21 @@ pub fn write_object_with(
             (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
         };
-        let section = object.add_section(&format!("{prefix}.{}", data.name), section_kind, align);
+        let (section_name, section_kind) = match data.section.as_deref() {
+            None => (format!("{prefix}.{}", data.name), section_kind),
+            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => (name.to_string(), SectionKind::InitArray),
+            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => (name.to_string(), SectionKind::FiniArray),
+            Some(name) if name.contains("__mod_init_func") => (name.to_string(), SectionKind::InitArray),
+            Some(name) if name.contains("__mod_term_func") => (name.to_string(), SectionKind::FiniArray),
+            Some(name) if section_kind.is_zero_fill() => {
+                return Err(BackendError::Unsupported {
+                    symbol: data.name.clone(),
+                    what: format!("zero-filled static in section {name}"),
+                });
+            }
+            Some(name) => (name.to_string(), section_kind),
+        };
+        let section = object.add_section(&section_name, section_kind, align);
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append(section, &vec![0u8; *size as usize], align),

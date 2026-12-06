@@ -115,6 +115,7 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
         align: 1,
         mutable: mutability.is_mut(),
         tls: false,
+        section: None,
         init: Some(DataInit::Zeros(0)),
     })?;
     mcx.allocs.insert(alloc_id, id);
@@ -145,6 +146,7 @@ pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
         align: 1,
         mutable: true,
         tls: attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL),
+        section: None,
         init: None,
     })?;
     mcx.statics.insert(def_id, (id, false));
@@ -154,11 +156,9 @@ pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
 pub fn define_static(mcx: &mut ModuleCx<'_>, def_id: DefId, linkage: Linkage, visibility: Visibility) -> R<()> {
     let tcx = mcx.tcx;
     let attrs = tcx.codegen_fn_attrs(def_id);
-    if attrs.link_section.is_some() {
-        return unsupported("static with #[link_section]");
-    }
     let id = data_for_static(mcx, def_id)?;
     let data = &mut mcx.module.datas[id.index()];
+    data.section = attrs.link_section.map(|section| section.to_string());
     data.linkage = linkage;
     data.visibility = if linkage == Linkage::Local {
         Visibility::Default

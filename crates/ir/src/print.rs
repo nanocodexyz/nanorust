@@ -68,6 +68,10 @@ fn print_data(out: &mut String, index: usize, data: &Data) {
     if data.tls {
         out.push_str(" tls");
     }
+    if let Some(section) = &data.section {
+        out.push_str(" section ");
+        out.push_str(&quote(section));
+    }
     match &data.init {
         None => {}
         Some(DataInit::Zeros(size)) => {

@@ -180,6 +180,13 @@ pub fn verify_module(module: &Module) -> Result<(), VerifyError> {
             );
         }
         check_align(location, data.align)?;
+        if data
+            .section
+            .as_ref()
+            .is_some_and(|section| section.is_empty() || section.len() > SYMBOL_NAME_BYTES_MAX)
+        {
+            return fail(location, VerifyReason::NameEmpty);
+        }
         if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
             let mut end: u64 = 0;
             for reloc in relocs {
