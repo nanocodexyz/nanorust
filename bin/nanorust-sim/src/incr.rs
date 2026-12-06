@@ -518,7 +518,9 @@ impl Runner<'_> {
                 if canary != Canary::None {
                     command.env("NANORUST_CANARY", canary.name());
                 }
-                if !store {
+                if store {
+                    command.env("NANORUST_DETACHED_RECORD", "all");
+                } else {
                     command.arg("--no-store");
                 }
                 command

@@ -801,6 +801,36 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
     Ok((expand(&action.stdout)?, expand(&action.stderr)?))
 }
 
+struct Recording {
+    roots: Roots,
+    cwd: String,
+    pre_key: Digest,
+    relocatable: Digest,
+    hold_all: bool,
+    backend: Backend,
+    fallback: Option<String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    started_nanos: i128,
+}
+
+fn recording(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Recording {
+    Recording {
+        roots: prepared.roots.clone(),
+        cwd: prepared.cwd.clone(),
+        pre_key: prepared.pre_key,
+        relocatable: prepared.relocatable,
+        hold_all: invocation.bitcode_only && compiled.backend == Backend::Llvm && !prepared.strip_lto,
+        backend: compiled.backend,
+        fallback: compiled.fallback.clone(),
+        stdout: compiled.stdout.clone(),
+        stderr: compiled.stderr.clone(),
+        started_nanos: started
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as i128),
+    }
+}
+
 fn record(
     store: &Store,
     invocation: &Invocation,
@@ -828,50 +858,275 @@ fn record(
             executable: metadata.permissions().mode() & 0o111 != 0,
         });
     }
+    let dep_info_text = dep_info_text.ok_or("no dep-info")?;
+    conclude(
+        store,
+        &recording(invocation, prepared, compiled, started),
+        outputs,
+        held,
+        &dep_info_text,
+        clock,
+    )
+}
+
+fn conclude(
+    store: &Store,
+    recording: &Recording,
+    mut outputs: Vec<Output>,
+    mut held: [bool; 4],
+    dep_info_text: &str,
+    clock: Instant,
+) -> Result<(String, Digest, Digest), String> {
     outputs.sort_by(|left, right| left.name.cmp(&right.name));
-    if invocation.bitcode_only && compiled.backend == Backend::Llvm && !prepared.strip_lto {
+    if recording.hold_all {
         held = [true; 4];
     }
-    let dep_info_text = dep_info_text.ok_or("no dep-info")?;
-    let started_nanos = started
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos() as i128);
     let manifest = derive::manifest(
-        &dep_info_text,
-        &prepared.roots,
-        &prepared.cwd,
+        dep_info_text,
+        &recording.roots,
+        &recording.cwd,
         &held,
-        started_nanos,
+        recording.started_nanos,
         &Machine { store },
     )?;
-    let dep_info = derive::round_trip(&prepared.roots, &dep_info_text)?;
+    let dep_info = derive::round_trip(&recording.roots, dep_info_text)?;
     let dep_info = store.put_blob(dep_info.as_bytes()).map_err(|error| error.to_string())?;
     let text = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "compiler output is not UTF-8")?;
-        Ok(derive::round_trip(&prepared.roots, text)?.into_bytes())
+        Ok(derive::round_trip(&recording.roots, text)?.into_bytes())
     };
     let action = Action {
-        backend: compiled.backend,
-        fallback: compiled.fallback.clone(),
+        backend: recording.backend,
+        fallback: recording.fallback.clone(),
         outputs,
         dep_info: Some(dep_info),
-        stdout: text(&compiled.stdout)?,
-        stderr: text(&compiled.stderr)?,
+        stdout: text(&recording.stdout)?,
+        stderr: text(&recording.stderr)?,
     };
     let manifest_digest = manifest.digest();
-    let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
+    let action_key = key::action_key(&recording.pre_key, &manifest_digest);
     store.write_action(&action_key, &action).map_err(|error| error.to_string())?;
     store
-        .write_manifest(&prepared.pre_key, &manifest)
+        .write_manifest(&recording.pre_key, &manifest)
         .map_err(|error| error.to_string())?;
     let pins: Vec<&str> = manifest.pins.iter().map(|(root, _)| root.name()).collect();
     let mut detail = format!("store={}ms", clock.elapsed().as_millis());
     if !pins.is_empty() {
         detail.push_str(&format!(" pinned={}", pins.join(",")));
     }
-    let program = derive::program(&prepared.relocatable, &manifest, &Machine { store });
+    let program = derive::program(&recording.relocatable, &manifest, &Machine { store });
     note_identities(store, &program, &action);
     Ok((detail, program, manifest_digest))
+}
+
+pub const DETACHED_RECORD_BYTES_MIN: u64 = 64 * 1024 * 1024;
+pub const DETACHED_RECORD_HINT: &str = "nanorust-record";
+pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v1";
+pub const DETACHED_OUTPUTS_MAX: usize = 64;
+
+fn detachable(invocation: &Invocation, prepared: &Prepared) -> bool {
+    let setting = std::env::var("NANORUST_DETACHED_RECORD").unwrap_or_default();
+    if invocation.is_build_script() || setting == "0" {
+        return false;
+    }
+    if setting == "all" {
+        return true;
+    }
+    let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
+    let bytes: u64 = invocation
+        .outputs()
+        .iter()
+        .filter(|(emit, _)| *emit != Emit::DepInfo)
+        .filter_map(|(_, name)| fs::metadata(out_dir.join(name)).ok())
+        .map(|metadata| metadata.len())
+        .sum();
+    bytes >= DETACHED_RECORD_BYTES_MIN
+}
+
+fn plain_file_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\n')
+}
+
+fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<(), String> {
+    let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
+    let job = out_dir.join(crate::store::temporary_name(DETACHED_RECORD_HINT));
+    fs::create_dir(&job).map_err(|error| io_at(&job)(error).to_string())?;
+    let written = (|| -> Result<(), String> {
+        let recording = recording(invocation, prepared, compiled, started);
+        let mut text = format!(
+            "{DETACHED_RECORD_SCHEMA}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            recording.cwd,
+            recording.pre_key.hex(),
+            recording.relocatable.hex(),
+            u8::from(recording.hold_all),
+            recording.backend.name(),
+            recording.started_nanos,
+            recording.fallback.as_deref().unwrap_or("").replace('\n', " "),
+        );
+        text.push_str(&format!("{}\n", u8::from(recording.fallback.is_some())));
+        text.push_str(&format!("{}\n", recording.roots.entries().len()));
+        for (root, path) in recording.roots.entries() {
+            text.push_str(&format!("{} {path}\n", root.name()));
+        }
+        let mut dep_info = false;
+        for (emit, name) in invocation.outputs() {
+            let path = out_dir.join(&name);
+            if !plain_file_name(&name) {
+                return Err(format!("output name {name:?}"));
+            }
+            if emit == Emit::DepInfo {
+                fs::copy(&path, job.join("dep-info")).map_err(|error| io_at(&path)(error).to_string())?;
+                dep_info = true;
+                continue;
+            }
+            let pinned = job.join(format!("o-{name}"));
+            fs::hard_link(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            let metadata = fs::metadata(&pinned).map_err(|error| io_at(&pinned)(error).to_string())?;
+            text.push_str(&format!(
+                "{} {} {} {name}\n",
+                u8::from(metadata.permissions().mode() & 0o111 != 0),
+                metadata.len(),
+                mtime_nanos(&metadata)
+            ));
+        }
+        if !dep_info {
+            return Err("no dep-info".to_string());
+        }
+        fs::write(job.join("stdout"), &recording.stdout).map_err(|error| error.to_string())?;
+        fs::write(job.join("stderr"), &recording.stderr).map_err(|error| error.to_string())?;
+        fs::write(job.join("job"), text).map_err(|error| error.to_string())?;
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        Command::new(exe)
+            .arg("__record")
+            .arg(&job)
+            .env_remove("NANORUST_WRAPPER")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map(drop)
+            .map_err(|error| error.to_string())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_dir_all(&job);
+    }
+    written
+}
+
+pub fn run_record(args: &[String]) -> i32 {
+    let [job] = args else { return 2 };
+    let job = PathBuf::from(job);
+    let named = job
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(&format!(".{DETACHED_RECORD_HINT}.")) && name.ends_with(".tmp"));
+    if !named {
+        return 2;
+    }
+    let code = match recorded_job(&job) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    };
+    let _ = fs::remove_dir_all(&job);
+    code
+}
+
+fn recorded_job(job: &Path) -> Result<(), String> {
+    let clock = Instant::now();
+    let text = fs::read_to_string(job.join("job")).map_err(|error| error.to_string())?;
+    let mut lines = text.lines();
+    let mut next = || lines.next().ok_or_else(|| "short job".to_string());
+    if next()? != DETACHED_RECORD_SCHEMA {
+        return Err("job schema".to_string());
+    }
+    let cwd = next()?.to_string();
+    let pre_key = Digest::from_hex(next()?).ok_or("pre-key")?;
+    let relocatable = Digest::from_hex(next()?).ok_or("relocatable")?;
+    let hold_all = next()? == "1";
+    let backend = match next()? {
+        "llvm" => Backend::Llvm,
+        "nanorust" => Backend::Nanorust,
+        _ => return Err("backend".to_string()),
+    };
+    let started_nanos: i128 = next()?.parse().map_err(|_| "started")?;
+    let fallback_text = next()?.to_string();
+    let fallback = (next()? == "1").then_some(fallback_text);
+    let root_count: usize = next()?.parse().map_err(|_| "roots")?;
+    let mut given = Vec::with_capacity(root_count);
+    for _ in 0..root_count.min(Root::ALL.len()) {
+        let (name, path) = next()?.split_once(' ').ok_or("root")?;
+        given.push((Root::parse(name).ok_or("root name")?, path.to_string()));
+    }
+    let roots = Roots::new(&given).map_err(|error| format!("{error:?}"))?;
+    let mut pinned: Vec<(bool, u64, i128, String)> = Vec::new();
+    for line in lines.by_ref() {
+        let mut parts = line.splitn(4, ' ');
+        let (Some(executable), Some(bytes), Some(mtime), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+            return Err("output line".to_string());
+        };
+        if !plain_file_name(name) || pinned.len() >= DETACHED_OUTPUTS_MAX {
+            return Err("output name".to_string());
+        }
+        pinned.push((
+            executable == "1",
+            bytes.parse().map_err(|_| "bytes")?,
+            mtime.parse().map_err(|_| "mtime")?,
+            name.to_string(),
+        ));
+    }
+    let config = Config::from_env();
+    let root = config.store.ok_or("store disabled")?;
+    let store = Store::open(&root).map_err(|error| error.to_string())?;
+    let mut held = [false; 4];
+    let mut outputs = Vec::with_capacity(pinned.len());
+    for (executable, bytes, mtime, name) in pinned {
+        let path = job.join(format!("o-{name}"));
+        let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+        if metadata.len() != bytes || mtime_nanos(&metadata) != mtime {
+            return Err(format!("{name} changed after the compile"));
+        }
+        let (digest, ingested) = store.ingest(&path, &roots, &mut held).map_err(|error| error.to_string())?;
+        let after = fs::metadata(&path).map_err(|error| error.to_string())?;
+        if ingested != bytes || after.len() != bytes || mtime_nanos(&after) != mtime {
+            return Err(format!("{name} changed while it was stored"));
+        }
+        outputs.push(Output {
+            name,
+            digest,
+            bytes,
+            executable,
+        });
+    }
+    let mut dep_info_text = fs::read_to_string(job.join("dep-info")).map_err(|error| error.to_string())?;
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::DetachedRecordDropsInputs) {
+        dep_info_text = dep_info_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_once(": "))
+            .map(|(target, _)| {
+                format!(
+                    "{target}:
+"
+                )
+            })
+            .unwrap_or_default();
+    }
+    let recording = Recording {
+        roots,
+        cwd,
+        pre_key,
+        relocatable,
+        hold_all,
+        backend,
+        fallback,
+        stdout: fs::read(job.join("stdout")).map_err(|error| error.to_string())?,
+        stderr: fs::read(job.join("stderr")).map_err(|error| error.to_string())?,
+        started_nanos,
+    };
+    let (_, _, manifest) = conclude(&store, &recording, outputs, held, &dep_info_text, clock)?;
+    crate::mirror::spawn_push(&pre_key, &manifest);
+    Ok(())
 }
 
 fn note_identities(store: &Store, program: &Digest, action: &Action) {
@@ -1165,6 +1420,18 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if compiled.code != 0 {
                 log_event(&config, Some(store), "failed", &invocation, compiled.backend, elapsed, &fallback);
                 return compiled.code;
+            }
+            if detachable(&invocation, prepared) && detach_record(&invocation, prepared, &compiled, started).is_ok() {
+                log_event(
+                    &config,
+                    Some(store),
+                    "miss",
+                    &invocation,
+                    compiled.backend,
+                    elapsed,
+                    &format!("store=detached {fallback}"),
+                );
+                return 0;
             }
             let recorded = record(store, &invocation, prepared, &compiled, started);
             if let Ok((_, program, manifest)) = &recorded {

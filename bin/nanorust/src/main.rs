@@ -121,6 +121,7 @@ fn run(args: &[String]) -> i32 {
         Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
         Some("__push") => mirror::run_push(&args[1..]),
         Some("__incremental-snapshot") => incremental::run_snapshot(&args[1..]),
+        Some("__record") => wrapper::run_record(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),

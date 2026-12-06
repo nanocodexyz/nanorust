@@ -70,6 +70,7 @@ pub enum Canary {
     CguSplitKeepsInternal,
     GcIgnoresIncremental,
     MonoCacheSkipsUses,
+    DetachedRecordDropsInputs,
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
@@ -171,6 +172,7 @@ impl Canary {
         Canary::CguSplitKeepsInternal,
         Canary::GcIgnoresIncremental,
         Canary::MonoCacheSkipsUses,
+        Canary::DetachedRecordDropsInputs,
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
@@ -243,6 +245,7 @@ impl Canary {
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
+            Canary::DetachedRecordDropsInputs => "detached-record-drops-inputs",
         }
     }
 
@@ -303,7 +306,10 @@ impl Canary {
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
-            Canary::StoreKeyIgnoresExterns | Canary::ManifestIgnoresEnv | Canary::MonoCacheSkipsUses => Check::Incremental,
+            Canary::StoreKeyIgnoresExterns
+            | Canary::ManifestIgnoresEnv
+            | Canary::MonoCacheSkipsUses
+            | Canary::DetachedRecordDropsInputs => Check::Incremental,
         }
     }
 
