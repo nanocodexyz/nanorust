@@ -2,8 +2,8 @@ use crate::image::Image;
 use nanorust_backend::{BackendError, CodeGenerator, CodeReloc, CodeTarget, CompiledFunction, Precompiled};
 use nanorust_fncache::{Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode, encode, encode_fnids, link_id};
 use nanorust_ir::{
-    Body, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, LinkError, Linkage, Module, Signature, SymbolRef,
-    Visibility,
+    Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, LinkError, Linkage, Module, Signature,
+    SymbolRef, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::borrow::Cow;
@@ -34,7 +34,8 @@ pub struct LtoInput<'a> {
     pub image: &'a Image,
     pub own: &'a Module,
     pub own_precompiled: &'a BTreeMap<String, Precompiled>,
-    pub keep: &'a (dyn Fn(&str) -> bool + Sync),
+    pub exported: &'a BTreeSet<&'a str>,
+    pub always_kept: &'a (dyn Fn(&str) -> bool + Sync),
     pub context: &'a KeyContext,
     pub store: &'a (dyn RecordStore + Sync),
     pub threads: usize,
@@ -50,6 +51,7 @@ pub struct FastStats {
     pub removed_datas: usize,
     pub hits: usize,
     pub own_misses: usize,
+    pub own_live: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,13 +102,13 @@ fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
 }
 
 struct Names<'a> {
-    image: HashMap<&'a str, SymbolRef>,
+    image: &'a Image,
     own: HashMap<String, SymbolRef>,
 }
 
 impl Names<'_> {
     fn get(&self, name: &str) -> Option<SymbolRef> {
-        self.image.get(name).or_else(|| self.own.get(name)).copied()
+        self.image.lookup(name).or_else(|| self.own.get(name).copied())
     }
 
     fn unique_local(&self, name: &str) -> String {
@@ -167,6 +169,7 @@ fn remap_body(body: &mut Body, map: &dyn Fn(SymbolRef) -> SymbolRef) {
 
 struct Final<'a> {
     shell: Module,
+    sigs: Vec<&'a Signature>,
     srcs: Vec<Src>,
     defined: Vec<bool>,
     func_of_m: Vec<u32>,
@@ -206,7 +209,7 @@ impl Final<'_> {
             SymbolRef::Func(func) => {
                 let function = &self.shell.funcs[func.index()];
                 Decl::Func {
-                    sig: &function.sig,
+                    sig: self.sigs[func.index()],
                     linkage: function.linkage,
                     visibility: function.visibility,
                     defined: self.defined[func.index()],
@@ -330,6 +333,7 @@ fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_r
     mini.sigs = own.sigs.clone();
     mini.funcs.push(Function {
         body: None,
+        sig: fin.sigs[index].clone(),
         ..function.clone()
     });
     let mut mini_refs: Vec<SymbolRef> = Vec::with_capacity(own_refs.len());
@@ -342,6 +346,7 @@ fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_r
                 let callee = &shell.funcs[func.index()];
                 mini.funcs.push(Function {
                     body: fin.defined[func.index()].then(Body::default),
+                    sig: fin.sigs[func.index()].clone(),
                     ..callee.clone()
                 });
                 SymbolRef::Func(FuncId::new(mini.funcs.len() - 1))
@@ -365,17 +370,34 @@ fn mini_module(fin: &Final<'_>, own: &Module, source: usize, index: usize, own_r
     (mini, mini_refs)
 }
 
+pub struct Prepared<'a> {
+    fin: Final<'a>,
+    precompiled: BTreeMap<String, Precompiled>,
+    pub stats: FastStats,
+}
+
+pub struct Generated {
+    compiled: Vec<Option<CompiledFunction>>,
+    ids: Vec<FnId>,
+}
+
 pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), LtoError> {
+    let mut prepared = prepare(input)?;
+    let generated = generate(&mut prepared, input)?;
+    let bytes = write(&prepared, generated, input)?;
+    Ok((bytes, prepared.stats))
+}
+
+pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let image = input.image;
     let own = input.own;
     let mut stats = FastStats::default();
     let mut names = Names {
-        image: HashMap::with_capacity(image.funcs.len() + image.datas.len()),
+        image,
         own: HashMap::new(),
     };
     let mut funcs: Vec<MFunc<'_>> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
     for (index, function) in image.funcs.iter().enumerate() {
-        names.image.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
         funcs.push(MFunc {
             name: Cow::Borrowed(function.name.as_str()),
             sig: &image.sigs[function.sig as usize],
@@ -388,8 +410,7 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
         });
     }
     let mut datas: Vec<MData<'_>> = Vec::with_capacity(image.datas.len() + own.datas.len());
-    for (index, data) in image.datas.iter().enumerate() {
-        names.image.insert(data.name.as_str(), SymbolRef::Data(DataId::new(index)));
+    for data in image.datas.iter() {
         datas.push(MData {
             src: DSrc::Image(data),
             linkage: data.linkage,
@@ -535,16 +556,33 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
         data.tls = source.tls;
         data.init = init;
     }
-    let keep = input.keep;
-    for function in funcs.iter_mut() {
-        if function.src != Src::None && function.linkage != Linkage::Local && !keep(&function.name) {
+    let keep_name = |name: &str| input.exported.contains(name) || (input.always_kept)(name);
+    let exported: BTreeSet<SymbolRef> = input.exported.iter().filter_map(|name| names.get(name)).collect();
+    for (index, function) in funcs.iter_mut().enumerate() {
+        if function.src == Src::None || function.linkage == Linkage::Local {
+            continue;
+        }
+        let kept = exported.contains(&SymbolRef::Func(FuncId::new(index)))
+            || match image.func_kept.get(index) {
+                Some(kept) => *kept,
+                None => (input.always_kept)(&function.name),
+            };
+        if !kept {
             function.linkage = Linkage::Local;
             stats.internalized += 1;
         }
     }
-    for item in datas.iter_mut() {
+    for (index, item) in datas.iter_mut().enumerate() {
         let data = item.data();
-        if data.init.is_some() && item.linkage != Linkage::Local && data.section.is_none() && !keep(&data.name) {
+        if data.init.is_none() || item.linkage == Linkage::Local || data.section.is_some() {
+            continue;
+        }
+        let kept = exported.contains(&SymbolRef::Data(DataId::new(index)))
+            || match image.data_kept.get(index) {
+                Some(kept) => *kept,
+                None => (input.always_kept)(&data.name),
+            };
+        if !kept {
             item.linkage = Linkage::Local;
             stats.internalized += 1;
         }
@@ -553,7 +591,7 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
     precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
     let roots: BTreeSet<&str> = precompiled
         .iter()
-        .filter(|(name, helper)| helper.linkage != Linkage::Local && keep(name))
+        .filter(|(name, helper)| helper.linkage != Linkage::Local && keep_name(name))
         .map(|(name, _)| name.as_str())
         .collect();
     let mut live_funcs = vec![false; funcs.len()];
@@ -606,15 +644,22 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
     let mut shell = Module::new();
     let mut srcs: Vec<Src> = Vec::new();
     let mut defined: Vec<bool> = Vec::new();
+    let mut sigs: Vec<&Signature> = Vec::new();
     for (index, function) in funcs.iter().enumerate() {
         if !live_funcs[index] {
             stats.removed_funcs += 1;
             continue;
         }
         func_of_m[index] = shell.funcs.len() as u32;
+        sigs.push(function.sig);
         shell.funcs.push(Function {
             name: function.name.to_string(),
-            sig: function.sig.clone(),
+            sig: Signature {
+                call_conv: CallConv::C,
+                params: Vec::new(),
+                returns: Vec::new(),
+                variadic: None,
+            },
             linkage: function.linkage,
             visibility: function.visibility,
             target_features: function.target_features,
@@ -652,9 +697,11 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
     }
     drop(funcs);
     stats.functions = shell.funcs.len();
+    stats.own_live = srcs.iter().filter(|src| matches!(src, Src::Own(_))).count();
     stats.datas = shell.datas.len();
     let fin = Final {
         shell,
+        sigs,
         srcs,
         defined,
         func_of_m,
@@ -663,6 +710,12 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
         own_data_map,
         image,
     };
+    Ok(Prepared { fin, precompiled, stats })
+}
+
+pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Generated, LtoError> {
+    let fin = &prepared.fin;
+    let stats = &mut prepared.stats;
     let count = fin.shell.funcs.len();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut parts: Vec<(Vec<Done>, usize, usize)> = Vec::new();
@@ -689,7 +742,7 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
                             if !fin.defined[index] {
                                 continue;
                             }
-                            done.push((index, worker.generate(&fin, input, index, &mut scratch)));
+                            done.push((index, worker.generate(fin, input, index, &mut scratch)));
                         }
                     }
                     (done, worker.hits, worker.own_misses)
@@ -729,13 +782,20 @@ pub fn link_and_generate(input: &LtoInput<'_>) -> Result<(Vec<u8>, FastStats), L
     if let Some((_, error)) = first_error {
         return Err(error);
     }
+    Ok(Generated { compiled, ids })
+}
+
+pub fn write(prepared: &Prepared<'_>, generated: Generated, input: &LtoInput<'_>) -> Result<Vec<u8>, LtoError> {
+    let Generated { compiled, mut ids } = generated;
+    let fin = &prepared.fin;
+    let precompiled = &prepared.precompiled;
     let target = input.context.target;
     let bytes = if input.identities && target.format() == nanorust_object::Format::Elf {
         let mut table = Vec::new();
         encode_fnids(&fin.shell, &mut ids, &mut table);
-        nanorust_backend::write_object_extra(&fin.shell, target, &compiled, &precompiled, true, &[(FNID_SECTION, &table)])
+        nanorust_backend::write_object_extra(&fin.shell, target, &compiled, precompiled, true, &[(FNID_SECTION, &table)])
     } else {
-        nanorust_backend::write_object_sections(&fin.shell, target, &compiled, &precompiled, true)
+        nanorust_backend::write_object_sections(&fin.shell, target, &compiled, precompiled, true)
     };
-    bytes.map(|bytes| (bytes, stats)).map_err(LtoError::Backend)
+    bytes.map_err(LtoError::Backend)
 }

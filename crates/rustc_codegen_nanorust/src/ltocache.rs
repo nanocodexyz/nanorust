@@ -2,7 +2,7 @@ use crate::driver::{NanoModule, component, lto_threads, merge_for_lto, since_sta
 use nanorust_backend::Precompiled;
 use nanorust_fncache::{KeyContext, digest};
 use nanorust_lto::{
-    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, link_and_generate, reference_link_and_generate, summarize,
+    LtoError, LtoInput, ReferenceInput, decode_image, encode_image, generate, prepare, reference_link_and_generate, summarize, write,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -106,16 +106,38 @@ pub fn fat_lto(
                     image: &image,
                     own: &own,
                     own_precompiled: &own_precompiled,
-                    keep: &keep,
+                    exported: &exported,
+                    always_kept: &crate::lto::always_kept,
                     context: &context,
                     store: &store,
                     threads,
                     identities,
                 };
-                match link_and_generate(&input) {
+                let incremental = (|| {
+                    let mut prepared = prepare(&input)?;
+                    timing("incremental LTO: link and prune", start);
+                    component(
+                        "lto-link",
+                        start,
+                        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
+                    );
+                    let generate_start = Instant::now();
+                    let generated = generate(&mut prepared, &input)?;
+                    timing("incremental LTO: function records", generate_start);
+                    component(
+                        "codegen",
+                        generate_start,
+                        prepared.stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL,
+                    );
+                    let write_start = Instant::now();
+                    let object = write(&prepared, generated, &input)?;
+                    timing("incremental LTO: write object", write_start);
+                    component("object", write_start, object.len() as u64 / BOUND_NS_PER_IMAGE_BYTE_DIVISOR);
+                    Ok::<_, LtoError>((object, prepared.stats))
+                })();
+                match incremental {
                     Ok((object, stats)) => {
                         timing(&format!("incremental LTO: {stats:?}"), start);
-                        component("lto-incremental", start, stats.functions as u64 * BOUND_NS_PER_FUNCTION_INCREMENTAL);
                         return Ok(Output::Object(object));
                     }
                     Err(LtoError::Miss { symbol }) => timing(&format!("incremental LTO has no record for {symbol}; full LTO"), start),
@@ -163,7 +185,7 @@ pub fn fat_lto(
     component("lto-link", start, 0);
     if let Some(path) = &image_path {
         let start = Instant::now();
-        let image = summarize(&upstream_module, &context, &upstream_precompiled);
+        let image = summarize(&upstream_module, &context, &upstream_precompiled, &crate::lto::always_kept);
         write_image(path, &encode_image(&image));
         timing("write LTO image", start);
     }

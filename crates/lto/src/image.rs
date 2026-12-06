@@ -5,7 +5,7 @@ use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRe
 use std::collections::{BTreeMap, HashMap};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 1;
+pub const IMAGE_VERSION: u32 = 2;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ShellFunc {
@@ -32,16 +32,38 @@ pub struct Image {
     pub refs: Vec<SymbolRef>,
     pub datas: Vec<Data>,
     pub precompiled: BTreeMap<String, Precompiled>,
+    pub func_kept: Vec<bool>,
+    pub data_kept: Vec<bool>,
+    pub names: Vec<SymbolRef>,
 }
 
 impl Image {
+    pub fn name_of(&self, target: SymbolRef) -> &str {
+        match target {
+            SymbolRef::Func(func) => &self.funcs[func.index()].name,
+            SymbolRef::Data(data) => &self.datas[data.index()].name,
+        }
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<SymbolRef> {
+        self.names
+            .binary_search_by(|candidate| self.name_of(*candidate).cmp(name))
+            .ok()
+            .map(|at| self.names[at])
+    }
+
     pub fn refs_of(&self, func: usize) -> &[SymbolRef] {
         let function = &self.funcs[func];
         &self.refs[function.refs_start as usize..function.refs_end as usize]
     }
 }
 
-pub fn summarize(module: &Module, context: &KeyContext, precompiled: &BTreeMap<String, Precompiled>) -> Image {
+pub fn summarize(
+    module: &Module,
+    context: &KeyContext,
+    precompiled: &BTreeMap<String, Precompiled>,
+    always_kept: &dyn Fn(&str) -> bool,
+) -> Image {
     let mut keyer = Keyer::new();
     let mut sigs: Vec<Signature> = Vec::new();
     let mut sig_ids: HashMap<&Signature, u32> = HashMap::new();
@@ -74,6 +96,17 @@ pub fn summarize(module: &Module, context: &KeyContext, precompiled: &BTreeMap<S
             refs_end: refs.len() as u32,
         });
     }
+    let func_kept = funcs.iter().map(|function| always_kept(&function.name)).collect();
+    let data_kept = module.datas.iter().map(|data| always_kept(&data.name)).collect();
+    let mut names: Vec<SymbolRef> = (0..funcs.len())
+        .map(|index| SymbolRef::Func(FuncId::new(index)))
+        .chain((0..module.datas.len()).map(|index| SymbolRef::Data(nanorust_ir::DataId::new(index))))
+        .collect();
+    let name_of = |target: &SymbolRef| match target {
+        SymbolRef::Func(func) => funcs[func.index()].name.as_str(),
+        SymbolRef::Data(data) => module.datas[data.index()].name.as_str(),
+    };
+    names.sort_by(|a, b| name_of(a).cmp(name_of(b)));
     Image {
         target: context.target,
         opt: context.opt,
@@ -83,6 +116,9 @@ pub fn summarize(module: &Module, context: &KeyContext, precompiled: &BTreeMap<S
         refs,
         datas: module.datas.clone(),
         precompiled: precompiled.clone(),
+        func_kept,
+        data_kept,
+        names,
     }
 }
 
@@ -126,6 +162,13 @@ pub fn encode_image(image: &Image) -> Vec<u8> {
     out.u32(image.precompiled.len() as u32);
     for (name, helper) in &image.precompiled {
         out.precompiled(name, helper);
+    }
+    for kept in image.func_kept.iter().chain(&image.data_kept) {
+        out.u8(u8::from(*kept));
+    }
+    out.u32(image.names.len() as u32);
+    for target in &image.names {
+        out.symbol(*target);
     }
     out.bytes
 }
@@ -200,8 +243,35 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         let (name, helper) = reader.precompiled()?;
         precompiled.insert(name, helper);
     }
+    let mut func_kept = Vec::with_capacity(funcs.len());
+    for _ in 0..funcs.len() {
+        func_kept.push(reader.flag()?);
+    }
+    let mut data_kept = Vec::with_capacity(datas.len());
+    for _ in 0..datas.len() {
+        data_kept.push(reader.flag()?);
+    }
+    let count = reader.count(4)?;
+    if count != funcs.len() + datas.len() {
+        return Err("LTO image name index has the wrong length".to_string());
+    }
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let target = reader.symbol()?;
+        if !in_range(&target) {
+            return Err("LTO image name index out of range".to_string());
+        }
+        names.push(target);
+    }
     if reader.at != bytes.len() {
         return Err("trailing bytes after LTO image".to_string());
+    }
+    let name_of = |target: &SymbolRef| match target {
+        SymbolRef::Func(func) => funcs[func.index()].name.as_str(),
+        SymbolRef::Data(data) => datas[data.index()].name.as_str(),
+    };
+    if !names.windows(2).all(|pair| name_of(&pair[0]) < name_of(&pair[1])) {
+        return Err("LTO image name index is not strictly sorted".to_string());
     }
     Ok(Image {
         target,
@@ -212,5 +282,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         refs,
         datas,
         precompiled,
+        func_kept,
+        data_kept,
+        names,
     })
 }

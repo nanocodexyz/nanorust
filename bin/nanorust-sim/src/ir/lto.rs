@@ -186,8 +186,9 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let Ok(upstream) = link_modules_owned(scenario.units.clone()) else {
         return Ok(());
     };
-    let keep_set = scenario.keep.clone();
-    let keep = move |name: &str| keep_set.contains(name);
+    let exported: BTreeSet<&str> = scenario.keep.iter().map(String::as_str).collect();
+    let always = |name: &str| name.ends_with('3');
+    let keep = |name: &str| exported.contains(name) || always(name);
     let none = BTreeMap::new();
     for target in [Target::X86_64Linux, Target::Aarch64Linux] {
         let context = KeyContext {
@@ -195,7 +196,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             opt: OptLevel::Speed,
             salt: [seed as u8 ^ 0x5a; SALT_BYTES],
         };
-        let image = summarize(&upstream, &context, &none);
+        let image = summarize(&upstream, &context, &none, &always);
         let decoded = decode_image(&encode_image(&image)).map_err(|error| violation("LtoImageDecode", seed, error, &upstream))?;
         if decoded != image {
             return Err(violation(
@@ -233,7 +234,8 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
                 image: &decoded,
                 own: &own,
                 own_precompiled: &none,
-                keep: &keep,
+                exported: &exported,
+                always_kept: &always,
                 context: &context,
                 store: &store,
                 threads: THREADS,
