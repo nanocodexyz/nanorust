@@ -212,7 +212,7 @@ fn bisect(rest: &[String], kind: compare::Kind, reference: &Outcome, suspects: &
     let all: Vec<String> = suspects.iter().cloned().collect();
     let mut candidates = all.clone();
     let mut steps = 0usize;
-    let mut differs = |only: &[String], steps: &mut usize| -> Option<bool> {
+    let differs = |only: &[String], steps: &mut usize| -> Option<bool> {
         *steps += 1;
         let mut llvm_crates: Vec<String> = all.iter().filter(|name| !only.contains(name)).cloned().collect();
         llvm_crates.extend(user.iter().cloned());
