@@ -14,6 +14,7 @@ pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
+pub const TAIL_DUPLICATE_INSTS_MAX: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
 pub const RETURN_ADDRESS_BYTES: u64 = 8;
 pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
@@ -111,6 +112,7 @@ pub struct EmitScratch {
     targets: Vec<u32>,
     edges: Vec<u32>,
     saved: Vec<(u32, Mirrors)>,
+    duplicate: Vec<u32>,
     pub calls: Vec<(u32, u32, u32)>,
     pub stencil: bool,
 }
@@ -194,6 +196,109 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], s: &mut Emi
     s.plain = plain;
     s.targets = targets;
     s.edges = edges;
+}
+
+fn duplicable(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -> bool {
+    let block = func.blocks[block as usize];
+    if block.insts_end - block.insts_start > TAIL_DUPLICATE_INSTS_MAX {
+        return false;
+    }
+    let last = block.insts_end - 1;
+    if !matches!(func.insts[last as usize], MInst::Jcc { .. }) {
+        return false;
+    }
+    let simple = func.insts[block.insts_start as usize..last as usize].iter().all(|inst| {
+        matches!(
+            inst,
+            MInst::Alu { .. }
+                | MInst::AluImm { .. }
+                | MInst::AluMem { .. }
+                | MInst::Test { .. }
+                | MInst::TestImm { .. }
+                | MInst::Copy { .. }
+                | MInst::MovImm { .. }
+                | MInst::Load { .. }
+                | MInst::Extend { .. }
+                | MInst::Lea { .. }
+                | MInst::Shift { .. }
+                | MInst::Setcc { .. }
+                | MInst::Cmov { .. }
+        )
+    });
+    let first_edit = allocation.edits.partition_point(|edit| edit.inst < last);
+    simple && !allocation.edits[first_edit..].iter().any(|edit| edit.inst == last && edit.after)
+}
+
+fn tail_duplicates(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut EmitScratch) {
+    let mut duplicate = std::mem::take(&mut s.duplicate);
+    refill(&mut duplicate, func.blocks.len(), BLOCK_NONE);
+    if !s.stencil {
+        for (at, &block) in s.order.iter().enumerate() {
+            let end = func.blocks[block as usize].insts_end;
+            let MInst::Jmp { target } = func.insts[end as usize - 1] else {
+                continue;
+            };
+            let target = s.forward[target as usize];
+            if target != block && s.order.get(at + 1) != Some(&target) && duplicable(func, allocation, target) {
+                duplicate[block as usize] = target;
+            }
+        }
+    }
+    s.duplicate = duplicate;
+}
+
+struct Code<'a> {
+    func: &'a MachFunction<MInst>,
+    allocation: &'a Allocation,
+    forward: &'a [u32],
+    order: &'a [u32],
+    position: &'a [u32],
+}
+
+fn emit_insts(emitter: &mut Emitter, code: &Code, copied: u32, insts: (u32, u32), next_block: Option<u32>, mirrors: &mut Mirrors) {
+    let allocation = code.allocation;
+    let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < insts.0);
+    for inst in insts.0..insts.1 {
+        let edit_first = edit_cursor;
+        while edit_cursor < allocation.edits.len() && allocation.edits[edit_cursor].inst == inst {
+            edit_cursor += 1;
+        }
+        let inst_edits = &allocation.edits[edit_first..edit_cursor];
+        for edit in inst_edits.iter().filter(|edit| !edit.after) {
+            emitter.edit_move(edit.class, edit.from, edit.to, mirrors);
+        }
+        if inst + 1 == insts.1 && copied != BLOCK_NONE {
+            let block = code.func.blocks[copied as usize];
+            let next_block = if armed(Canary::X86TailDuplicateFallthrough) {
+                code.order.get(code.position[copied as usize] as usize + 1).copied()
+            } else {
+                next_block
+            };
+            emit_insts(emitter, code, BLOCK_NONE, (block.insts_start, block.insts_end), next_block, mirrors);
+            return;
+        }
+        let mut physical = code.func.insts[inst as usize];
+        let pregs = allocation.inst_pregs(inst);
+        let mut cursor = 0usize;
+        physical.visit(&mut |reg, _| {
+            *reg = Reg::Physical(pregs[cursor]);
+            cursor += 1;
+        });
+        assert!(cursor == pregs.len(), "operand order is stable");
+        match &mut physical {
+            MInst::Jmp { target } => *target = code.forward[*target as usize],
+            MInst::Jcc { taken, not_taken, .. } => {
+                *taken = code.forward[*taken as usize];
+                *not_taken = code.forward[*not_taken as usize];
+            }
+            _ => {}
+        }
+        emitter.inst(&physical, next_block);
+        mirrors.after_inst(&physical);
+        for edit in inst_edits.iter().filter(|edit| edit.after) {
+            emitter.edit_move(edit.class, edit.from, edit.to, mirrors);
+        }
+    }
 }
 
 const BLOCK_NONE: u32 = u32::MAX;
@@ -1148,6 +1253,7 @@ pub fn emit_function(
         let block = scratch.order[at];
         scratch.position[block as usize] = at as u32;
     }
+    tail_duplicates(func, allocation, scratch);
     inherited_states(func, tables, scratch);
     let forward = std::mem::take(&mut scratch.forward);
     let order = std::mem::take(&mut scratch.order);
@@ -1155,6 +1261,15 @@ pub fn emit_function(
     let mut heirs = std::mem::take(&mut scratch.heirs);
     let mut saved = std::mem::take(&mut scratch.saved);
     saved.clear();
+    let duplicate = std::mem::take(&mut scratch.duplicate);
+    let position = std::mem::take(&mut scratch.position);
+    let code = Code {
+        func,
+        allocation,
+        forward: &forward,
+        order: &order,
+        position: &position,
+    };
     let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
     for (at, &block_index) in order.iter().enumerate() {
         let block_index = block_index as usize;
@@ -1178,38 +1293,14 @@ pub fn emit_function(
         } else {
             order.get(at + 1).copied()
         };
-        let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < block.insts_start);
-        for inst in block.insts_start..block.insts_end {
-            let edit_first = edit_cursor;
-            while edit_cursor < allocation.edits.len() && allocation.edits[edit_cursor].inst == inst {
-                edit_cursor += 1;
-            }
-            let inst_edits = &allocation.edits[edit_first..edit_cursor];
-            for edit in inst_edits.iter().filter(|edit| !edit.after) {
-                emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
-            }
-            let mut physical = func.insts[inst as usize];
-            let pregs = allocation.inst_pregs(inst);
-            let mut cursor = 0usize;
-            physical.visit(&mut |reg, _| {
-                *reg = Reg::Physical(pregs[cursor]);
-                cursor += 1;
-            });
-            assert!(cursor == pregs.len(), "operand order is stable");
-            match &mut physical {
-                MInst::Jmp { target } => *target = forward[*target as usize],
-                MInst::Jcc { taken, not_taken, .. } => {
-                    *taken = forward[*taken as usize];
-                    *not_taken = forward[*not_taken as usize];
-                }
-                _ => {}
-            }
-            emitter.inst(&physical, next_block);
-            mirrors.after_inst(&physical);
-            for edit in inst_edits.iter().filter(|edit| edit.after) {
-                emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
-            }
-        }
+        emit_insts(
+            &mut emitter,
+            &code,
+            duplicate[block_index],
+            (block.insts_start, block.insts_end),
+            next_block,
+            &mut mirrors,
+        );
         if heirs[block_index] > 0 {
             saved.push((block_index as u32, mirrors));
         }
@@ -1242,5 +1333,7 @@ pub fn emit_function(
     scratch.inherit = inherit;
     scratch.heirs = heirs;
     scratch.saved = saved;
+    scratch.duplicate = duplicate;
+    scratch.position = position;
     scratch.calls = calls;
 }
