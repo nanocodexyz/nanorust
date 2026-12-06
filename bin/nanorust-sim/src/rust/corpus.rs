@@ -344,12 +344,81 @@ pub const CORPUS_ITEMS: &str = r#"pub mod corpus {
             }
         }
     }
+    pub struct Guard<'a>(pub &'a std::cell::Cell<u64>, pub u64);
+
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get().wrapping_mul(31).wrapping_add(self.1));
+        }
+    }
+
+    #[inline(never)]
+    pub fn dive(log: &std::cell::Cell<u64>, n: u32, depth: u32, at: u32) -> u64 {
+        let _g = Guard(log, u64::from(n) + 1);
+        if n == at {
+            let v: Vec<u64> = Vec::new();
+            return v[n as usize];
+        }
+        if n >= depth {
+            return u64::from(n);
+        }
+        dive(log, n + 1, depth, at) + 1
+    }
+
+    #[inline]
+    pub fn dive_a(log: &std::cell::Cell<u64>, n: u32, depth: u32, at: u32) -> u64 {
+        let _g = Guard(log, 40 + u64::from(n));
+        if n == at {
+            panic!("dive_a {n}");
+        }
+        if n >= depth { u64::from(n) } else { dive_b(log, n + 1, depth, at).wrapping_mul(3) }
+    }
+
+    #[inline(never)]
+    pub fn dive_b(log: &std::cell::Cell<u64>, n: u32, depth: u32, at: u32) -> u64 {
+        let _g = Guard(log, 60 + u64::from(n));
+        let _h = Guard(log, 80 + u64::from(n));
+        if n == at {
+            None::<u64>.expect("dive_b");
+        }
+        if n >= depth { u64::from(n) } else { dive_a(log, n + 1, depth, at) + 7 }
+    }
+
+    pub fn dive_loop(log: &std::cell::Cell<u64>, depth: u32, at: u32) -> u64 {
+        let mut acc = 0u64;
+        for i in 0..=depth {
+            let _g = Guard(log, 100 + u64::from(i));
+            if i == at {
+                let slice: &[u64] = &[1, 2];
+                acc += slice[i as usize + 2];
+            }
+            acc = acc.wrapping_add(dive(log, i, depth, depth + 9));
+        }
+        acc
+    }
+
+    pub fn dive_closure(log: &std::cell::Cell<u64>, depth: u32, at: u32) -> u64 {
+        let step = |k: u32| -> u64 {
+            let _g = Guard(log, 200 + u64::from(k));
+            if k == at {
+                panic!("closure {k}");
+            }
+            u64::from(k) * 5
+        };
+        let nested = |k: u32| -> u64 {
+            let _g = Guard(log, 300 + u64::from(k));
+            step(k) + dive_a(log, k, k + 1, at + 50)
+        };
+        (0..=depth).map(nested).sum()
+    }
+
 }
 "#;
 
 impl Gen {
     pub fn corpus_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3, 3, 3]) {
+        match self.prng.weighted(&[3, 2, 3, 3, 2, 3, 3, 3, 3, 5]) {
+            9 => self.unwind_dives(out),
             7 => self.errors(out),
             8 => self.associated(out),
             0 => self.async_block(out),
@@ -476,5 +545,18 @@ impl Gen {
             ),
         };
         out.push(Stmt::line(template, vec![a]));
+    }
+    fn unwind_dives(&mut self, out: &mut Vec<Stmt>) {
+        let x = self.u64_expr();
+        let call = *self.prng.pick(&[
+            "corpus::dive(&log, 0, depth, at)",
+            "corpus::dive_a(&log, 0, depth, at)",
+            "corpus::dive_b(&log, 0, depth, at)",
+            "corpus::dive_loop(&log, depth, at)",
+            "corpus::dive_closure(&log, depth, at)",
+            "(0..depth).map(|k| corpus::dive(&log, k, depth, at.wrapping_add(k))).fold(0u64, u64::wrapping_add)",
+        ]);
+        let template = r#"{ let x: u64 = $0; let log = std::cell::Cell::new(1u64); let depth = (x % 6) as u32 + 1; let at = ((x >> 8) % u64::from(depth + 2)) as u32; let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _outer = corpus::Guard(&log, 7); CALL_HERE })); println!("dive {} {} {}", log.get(), r.is_err(), r.as_ref().map_or(0, |v| *v)); *h = mix(*h, log.get() ^ r.map_or(999, |v| v)); }"#.replace("CALL_HERE", call);
+        out.push(Stmt::line(template, vec![x]));
     }
 }
