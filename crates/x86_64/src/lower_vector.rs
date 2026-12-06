@@ -625,6 +625,48 @@ impl Lower<'_> {
                 return self.packed_imm(PackedImmOp::Shufps, b, a, imm(dwords));
             }
         }
+        if bytes.iter().enumerate().all(|(index, &select)| select == index as u8) {
+            return a;
+        }
+        if bytes.iter().enumerate().all(|(index, &select)| select == (index as u8) + 16) {
+            return b;
+        }
+        if self.has(features::SSSE3) {
+            let start = bytes[0];
+            if start > 0 && start < 16 && bytes.iter().enumerate().all(|(index, &select)| select == start + index as u8) {
+                return self.packed_imm(PackedImmOp::Palignr, b, a, start);
+            }
+            if start > 16
+                && start < 32
+                && bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &select)| usize::from(select) == (usize::from(start) + index) % 32)
+            {
+                return self.packed_imm(PackedImmOp::Palignr, a, b, start - 16);
+            }
+        }
+        if self.has(features::SSE41) {
+            let mut mask = 0u8;
+            let mut words_ok = true;
+            for word in 0..8usize {
+                let lo = bytes[word * 2];
+                let hi = bytes[word * 2 + 1];
+                let base = (word * 2) as u8;
+                if lo == base && hi == base + 1 {
+                    continue;
+                }
+                if lo == base + 16 && hi == base + 17 {
+                    mask |= 1u8 << word;
+                } else {
+                    words_ok = false;
+                    break;
+                }
+            }
+            if words_ok {
+                return self.packed_imm(PackedImmOp::Pblendw, a, b, mask);
+            }
+        }
         if self.has(features::SSSE3) {
             let mut from_a = [0x80u8; 16];
             let mut from_b = [0x80u8; 16];

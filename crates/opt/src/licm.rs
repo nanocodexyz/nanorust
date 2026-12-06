@@ -89,19 +89,241 @@ fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
     true
 }
 
+pub const INT_LIVE_BUDGET_CALL: usize = 6;
+pub const FLOAT_LIVE_BUDGET_CALL: usize = 0;
+pub const INT_LIVE_BUDGET_NOCALL: usize = 11;
+pub const FLOAT_LIVE_BUDGET_NOCALL: usize = 12;
+pub const CALL_CHEAP_HOIST_CAP: usize = 4;
+
+fn is_trivial_materializable(data: &InstData) -> bool {
+    matches!(
+        data,
+        InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::FuncAddr { .. }
+            | InstData::DataAddr { .. }
+    )
+}
+
+fn is_cheap_alu(data: &InstData) -> bool {
+    matches!(
+        data,
+        InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd
+                | nanorust_ir::BinaryOp::Isub
+                | nanorust_ir::BinaryOp::Band
+                | nanorust_ir::BinaryOp::Bor
+                | nanorust_ir::BinaryOp::Bxor
+                | nanorust_ir::BinaryOp::Ishl
+                | nanorust_ir::BinaryOp::Ushr
+                | nanorust_ir::BinaryOp::Sshr,
+            ..
+        } | InstData::Cast { .. }
+            | InstData::Icmp { .. }
+    )
+}
+
+fn hoist_rank(data: &InstData) -> u8 {
+    match data {
+        InstData::Load { .. } => 0,
+        InstData::Binary {
+            op:
+                nanorust_ir::BinaryOp::Sdiv
+                | nanorust_ir::BinaryOp::Udiv
+                | nanorust_ir::BinaryOp::Srem
+                | nanorust_ir::BinaryOp::Urem
+                | nanorust_ir::BinaryOp::Fdiv
+                | nanorust_ir::BinaryOp::Imul
+                | nanorust_ir::BinaryOp::Fmul
+                | nanorust_ir::BinaryOp::Fadd
+                | nanorust_ir::BinaryOp::Fsub,
+            ..
+        } => 1,
+        other if is_cheap_alu(other) => 3,
+        _ => 2,
+    }
+}
+
+fn value_is_float_class(ty: Type) -> bool {
+    ty.is_float() || ty == Type::V128
+}
+
+fn select_candidates(
+    body: &Body,
+    lp: &Loop,
+    in_loop: &[bool],
+    defined_in: &[u32],
+    has_calls: bool,
+    candidates: &[(Block, Inst)],
+) -> Vec<(Block, Inst)> {
+    if armed(Canary::OptLicm) {
+        return candidates.to_vec();
+    }
+    let count = candidates.len();
+    let mut cand_of_val: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for (idx, (_, inst)) in candidates.iter().enumerate() {
+        for result in body.inst_results(*inst) {
+            cand_of_val[result.index()] = idx as u32;
+        }
+    }
+    let mut is_cand_inst = vec![false; body.insts.len()];
+    for (_, inst) in candidates {
+        is_cand_inst[inst.index()] = true;
+    }
+    let mut is_root = vec![false; count];
+    let mut outside_non_cand_uses = vec![0u32; body.values.len()];
+    let mut live_in_seen = vec![false; body.values.len()];
+    let mut live_int = 0usize;
+    let mut live_float = 0usize;
+    for &param in body.block_params(lp.header) {
+        if value_is_float_class(body.value_type(param)) {
+            live_float += 1;
+        } else {
+            live_int += 1;
+        }
+    }
+    for block in &lp.blocks {
+        for inst in &body.blocks[block.index()].insts {
+            let non_cand = !is_cand_inst[inst.index()];
+            body.for_each_arg(*inst, |value| {
+                if non_cand {
+                    let c = cand_of_val[value.index()];
+                    if c != u32::MAX {
+                        is_root[c as usize] = true;
+                    }
+                }
+                let def_blk = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+                let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
+                if outside {
+                    if non_cand {
+                        outside_non_cand_uses[value.index()] = outside_non_cand_uses[value.index()].saturating_add(1);
+                    }
+                    if !live_in_seen[value.index()] {
+                        live_in_seen[value.index()] = true;
+                        let trivial = crate::util::def_data(body, value).is_some_and(|d| is_trivial_materializable(&d));
+                        if !trivial {
+                            if value_is_float_class(body.value_type(value)) {
+                                live_float += 1;
+                            } else {
+                                live_int += 1;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+    let (int_budget, float_budget) = if has_calls {
+        (INT_LIVE_BUDGET_CALL, FLOAT_LIVE_BUDGET_CALL)
+    } else {
+        (INT_LIVE_BUDGET_NOCALL, FLOAT_LIVE_BUDGET_NOCALL)
+    };
+    let mut roots: Vec<(u8, usize)> = (0..count)
+        .filter(|&idx| is_root[idx])
+        .map(|idx| (hoist_rank(&body.insts[candidates[idx].1.index()]), idx))
+        .collect();
+    roots.sort_unstable();
+    let mut kept = vec![false; count];
+    let mut dep_stack: Vec<usize> = Vec::new();
+    let mut cone: Vec<usize> = Vec::new();
+    let mut in_cone = vec![false; count];
+    for (_, root_idx) in roots {
+        if kept[root_idx] {
+            continue;
+        }
+        let root_data = body.insts[candidates[root_idx].1.index()];
+        if is_trivial_materializable(&root_data) {
+            continue;
+        }
+        cone.clear();
+        dep_stack.clear();
+        dep_stack.push(root_idx);
+        in_cone[root_idx] = true;
+        while let Some(cur) = dep_stack.pop() {
+            cone.push(cur);
+            body.for_each_arg(candidates[cur].1, |arg| {
+                let dep = cand_of_val[arg.index()];
+                if dep != u32::MAX && !kept[dep as usize] && !in_cone[dep as usize] {
+                    in_cone[dep as usize] = true;
+                    dep_stack.push(dep as usize);
+                }
+            });
+        }
+        let mut add_int = 0usize;
+        let mut add_float = 0usize;
+        for &c in &cone {
+            if is_root[c] {
+                for result in body.inst_results(candidates[c].1) {
+                    if value_is_float_class(body.value_type(*result)) {
+                        add_float += 1;
+                    } else {
+                        add_int += 1;
+                    }
+                }
+            }
+        }
+        let mut freed_int = 0usize;
+        let mut freed_float = 0usize;
+        for &c in &cone {
+            body.for_each_arg(candidates[c].1, |arg| {
+                let def_blk = defined_in.get(arg.index()).copied().unwrap_or(u32::MAX);
+                let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
+                if outside && outside_non_cand_uses[arg.index()] == 0 {
+                    let trivial = crate::util::def_data(body, arg).is_some_and(|d| is_trivial_materializable(&d));
+                    if !trivial {
+                        let used_by_other = candidates.iter().enumerate().any(|(other_idx, (_, other_inst))| {
+                            !kept[other_idx] && !in_cone[other_idx] && {
+                                let mut found = false;
+                                body.for_each_arg(*other_inst, |v| {
+                                    if v == arg {
+                                        found = true;
+                                    }
+                                });
+                                found
+                            }
+                        });
+                        if !used_by_other {
+                            if value_is_float_class(body.value_type(arg)) {
+                                freed_float += 1;
+                            } else {
+                                freed_int += 1;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let net_int = add_int as isize - freed_int as isize;
+        let net_float = add_float as isize - freed_float as isize;
+        let next_int = (live_int as isize + net_int).max(0) as usize;
+        let next_float = (live_float as isize + net_float).max(0) as usize;
+        let cheap_blocked = has_calls && is_cheap_alu(&root_data) && net_int > 0 && live_int >= CALL_CHEAP_HOIST_CAP;
+        let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= int_budget && next_float <= float_budget));
+        if allow {
+            for &c in &cone {
+                kept[c] = true;
+            }
+            live_int = next_int;
+            live_float = next_float;
+        }
+        for &c in &cone {
+            in_cone[c] = false;
+        }
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| kept[*idx])
+        .map(|(_, entry)| *entry)
+        .collect()
+}
+
 fn hoistable(body: &Body, data: &InstData) -> bool {
     if armed(Canary::OptLicm) && matches!(data, InstData::Load { .. }) {
         return true;
     }
-    !can_trap(body, data)
-        && !matches!(
-            data,
-            InstData::Iconst { .. }
-                | InstData::Fconst { .. }
-                | InstData::StackAddr { .. }
-                | InstData::FuncAddr { .. }
-                | InstData::DataAddr { .. }
-        )
+    !can_trap(body, data) && !is_trivial_materializable(data)
 }
 
 pub fn run(body: &mut Body, noalias: &[Option<u32>]) -> bool {
@@ -192,6 +414,7 @@ impl Hoist<'_> {
             Root::Value(value) => self.params.iter().zip(self.noalias).any(|(param, facts)| {
                 *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
             }),
+            Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
             _ => false,
         };
         let first = block == header
@@ -255,6 +478,7 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
                 candidates.push((*block, *inst));
             }
         }
+        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.calls, &candidates);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
                 && promote(body, &cfg, lp, &in_loop, pre, &defined_in)

@@ -38,6 +38,13 @@ pub fn run(body: &mut Body) -> bool {
             }
         }
     }
+    for block in &body.layout {
+        if incoming[block.index()].iter().any(|edge| edge.cleanup)
+            && let Some(&param) = body.blocks[block.index()].params.first()
+        {
+            mark(param, &mut live_value, &mut work);
+        }
+    }
     while let Some(value) = work.pop() {
         match body.values[value.index()].def {
             ValueDef::Result(inst, _) => {

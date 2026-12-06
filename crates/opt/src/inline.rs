@@ -121,6 +121,105 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
     total.saturating_sub(INLINE_SLOT_ARG_BONUS.saturating_mul(slot_args))
 }
 
+pub fn resume_func(module: &Module) -> Option<FuncId> {
+    module
+        .funcs
+        .iter()
+        .enumerate()
+        .find(|(_, function)| {
+            function.name == "_Unwind_Resume"
+                && function.linkage == Linkage::Import
+                && function.sig.params.len() == 1
+                && function.sig.params[0].ty == nanorust_ir::Type::Ptr
+                && function.sig.returns.is_empty()
+        })
+        .map(|(index, _)| FuncId(index as u32))
+}
+
+fn is_trivial_resume(body: &Body, target: Block, resume: FuncId) -> bool {
+    let mut cur = target;
+    let params = body.block_params(cur);
+    if params.is_empty() {
+        return false;
+    }
+    let mut exn = params[0];
+    for _ in 0..4 {
+        let data = &body.blocks[cur.index()];
+        if data.catch {
+            return false;
+        }
+        let insts = &data.insts;
+        if insts.len() == 1 {
+            let InstData::Jump { dest } = body.insts[insts[0].index()] else {
+                return false;
+            };
+            let call = body.block_call(dest);
+            let args = body.list(call.args);
+            let next_exn = match body.values[exn.index()].def {
+                ValueDef::Param(owner, _) if owner == cur => {
+                    let Some(pos) = args.iter().position(|arg| *arg == exn) else {
+                        return false;
+                    };
+                    body.block_params(call.block)[pos]
+                }
+                _ => exn,
+            };
+            cur = call.block;
+            exn = next_exn;
+            continue;
+        }
+        if insts.len() == 2 {
+            let InstData::Call {
+                callee: Callee::Direct(callee),
+                args,
+            } = body.insts[insts[0].index()]
+            else {
+                return false;
+            };
+            let list = body.list(args);
+            return callee == resume
+                && list.len() == 1
+                && list[0] == exn
+                && matches!(body.insts[insts[1].index()], InstData::Trap | InstData::Unreachable);
+        }
+        return false;
+    }
+    false
+}
+
+pub fn simplify_trivial_invokes(body: &mut Body, resume: Option<FuncId>) -> bool {
+    let Some(resume) = resume else {
+        return false;
+    };
+    let mut changed = false;
+    for block in body.layout.clone() {
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Invoke {
+            callee,
+            args,
+            normal,
+            cleanup,
+        } = body.insts[term.index()]
+        else {
+            continue;
+        };
+        let target = body.block_call(cleanup).block;
+        if !is_trivial_resume(body, target, resume) {
+            continue;
+        }
+        body.insts[term.index()] = InstData::Call { callee, args };
+        let jump = body.make_inst(InstData::Jump { dest: normal }, &[]);
+        body.blocks[block.index()].insts.push(jump);
+        changed = true;
+    }
+    if changed {
+        crate::util::remove_unreachable(body);
+    }
+    changed
+}
+
 fn has_unwind(body: &Body) -> bool {
     body.layout.iter().any(|block| {
         body.blocks[block.index()].catch
@@ -129,6 +228,34 @@ fn has_unwind(body: &Body) -> bool {
                 .iter()
                 .any(|inst| matches!(body.insts[inst.index()], InstData::Invoke { .. }))
     })
+}
+
+fn can_inline_unwind(callee: &Body, resume: Option<FuncId>) -> bool {
+    for block in &callee.layout {
+        let data = &callee.blocks[block.index()];
+        if data.catch {
+            return false;
+        }
+        for (pos, inst) in data.insts.iter().enumerate() {
+            if let InstData::Call {
+                callee: Callee::Direct(func),
+                args,
+            } = callee.insts[inst.index()]
+                && Some(func) == resume
+            {
+                let list = callee.list(args);
+                if list.len() != 1
+                    || !callee.inst_results(*inst).is_empty()
+                    || callee.value_type(list[0]) != nanorust_ir::Type::Ptr
+                    || pos + 2 != data.insts.len()
+                    || !matches!(callee.insts[data.insts[pos + 1].index()], InstData::Trap | InstData::Unreachable)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn reachable_blocks(body: &Body) -> Vec<bool> {
@@ -462,6 +589,8 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
 }
 
 fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller: FuncId, body: &mut Body) {
+    let resume = resume_func(module);
+    simplify_trivial_invokes(body, resume);
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -478,15 +607,16 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
         while position < body.blocks[block.index()].insts.len() {
             let inst = body.blocks[block.index()].insts[position];
             let data = body.insts[inst.index()];
-            let (callee, is_invoke) = match data {
+            let (callee, is_invoke, caller_cleanup_catch) = match data {
                 InstData::Call {
                     callee: Callee::Direct(func),
                     ..
-                } => (func, false),
+                } => (func, false, false),
                 InstData::Invoke {
                     callee: Callee::Direct(func),
+                    cleanup,
                     ..
-                } => (func, true),
+                } => (func, true, body.blocks[body.block_call(cleanup).block.index()].catch),
                 _ => {
                     position += 1;
                     continue;
@@ -500,6 +630,8 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
                 caller,
                 callee,
                 is_invoke,
+                caller_cleanup_catch,
+                resume,
                 body.blocks[block.index()].cold,
                 body,
                 &args,
@@ -514,7 +646,7 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
                 continue;
             }
             size += added;
-            let (cont, cont_reachable) = inline_site(body, block, position, callee_body);
+            let (cont, cont_reachable) = inline_site(body, block, position, callee_body, resume);
             if cont_reachable {
                 if cont.index() >= reachable.len() {
                     reachable.resize(cont.index() + 1, false);
@@ -535,6 +667,8 @@ fn should_inline(
     caller: FuncId,
     callee: FuncId,
     is_invoke: bool,
+    caller_cleanup_catch: bool,
+    resume: Option<FuncId>,
     cold: bool,
     caller_body: &Body,
     args: &[Value],
@@ -549,7 +683,7 @@ fn should_inline(
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
-    if is_invoke && has_unwind(callee_body) {
+    if is_invoke && has_unwind(callee_body) && (caller_cleanup_catch || !can_inline_unwind(callee_body, resume)) {
         return false;
     }
     let cost = source.cost(callee);
@@ -605,7 +739,7 @@ impl Cloner<'_> {
     }
 }
 
-fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) -> (Block, bool) {
+fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body, resume: Option<FuncId>) -> (Block, bool) {
     let call_inst = body.blocks[block.index()].insts[position];
     let call_data = body.insts[call_inst.index()];
     let (args, normal, cleanup_info) = match call_data {
@@ -774,6 +908,18 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
             expanded.push(cur);
             for inst in insts {
                 if let InstData::Call { callee, args } = body.insts[inst.index()] {
+                    if let Callee::Direct(func) = callee
+                        && Some(func) == resume
+                    {
+                        let exn = body.list(args)[0];
+                        let mut jump_args = Vec::with_capacity(1 + cleanup_args.len());
+                        jump_args.push(exn);
+                        jump_args.extend_from_slice(&cleanup_args);
+                        let dest = body.make_block_call(cleanup_target, &jump_args);
+                        body.insts[inst.index()] = InstData::Jump { dest };
+                        body.blocks[cur.index()].insts.push(inst);
+                        break;
+                    }
                     let after = body.make_block();
                     body.blocks[after.index()].cold = cold;
                     let normal = body.make_block_call(after, &[]);

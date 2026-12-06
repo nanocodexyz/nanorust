@@ -9,7 +9,7 @@ use crate::regs::{Cond, Gpr, Width};
 pub const JUMP_TABLE_CASES_MIN: u64 = 4;
 pub const INLINE_COPY_BYTES_MAX: u64 = 128;
 pub const INLINE_FILL_BYTES_MAX: u64 = 256;
-pub const JUMP_TABLE_DENSITY: u128 = 3;
+pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
 pub const VECTOR_CONSTANT_LABEL_BASE: u32 = 1 << 29;
@@ -283,6 +283,18 @@ impl Lower<'_> {
         let width = int_width(ty);
         let reg = self.get_one(arg)?;
         let count = data.cases.len() as u64;
+        let default_unreachable = self.unreachable_block(data.default);
+        if count >= 3 && !default_unreachable {
+            let first = data.cases[0].1;
+            if first != data.default && data.cases.iter().all(|(_, call)| *call == first) {
+                let ulow = data.cases[0].0;
+                let uhigh = data.cases[data.cases.len() - 1].0;
+                let uspan = uhigh - ulow + 1;
+                if uspan <= 64 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128 {
+                    return self.lower_switch_bitmask(ty, reg, ulow as i32, uspan as u32, first, &data);
+                }
+            }
+        }
         if count >= JUMP_TABLE_CASES_MIN {
             let low = ty.sign_extend(data.cases[0].0);
             let high = ty.sign_extend(data.cases[data.cases.len() - 1].0);
@@ -291,9 +303,178 @@ impl Lower<'_> {
                 return self.lower_jump_table(ty, reg, low as i32, span as u32, &data);
             }
         }
-        let default_unreachable = self.unreachable_block(data.default);
-        for (index, (case, call)) in data.cases.iter().enumerate() {
-            if default_unreachable && index + 1 == data.cases.len() {
+        if count >= 8 {
+            let wide = self.widen(false, ty, reg);
+            return self.lower_switch_bsearch(wide, &data.cases, data.default, default_unreachable);
+        }
+        self.lower_switch_linear(ty, width, reg, &data.cases, data.default, default_unreachable)
+    }
+
+    fn lower_switch_bitmask(
+        &mut self,
+        ty: Type,
+        reg: VReg,
+        low: i32,
+        span: u32,
+        hit: nanorust_ir::BlockCall,
+        data: &nanorust_ir::JumpTableData,
+    ) -> Lowered<()> {
+        let mut mask = 0u64;
+        for &(case, _) in &data.cases {
+            let bit = (case - low as u128) as u32;
+            mask |= 1u64 << bit;
+        }
+        let wide = self.widen(false, ty, reg);
+        let idx = self.int();
+        self.copy(RegClass::Int, idx, wide);
+        if low != 0 {
+            self.push(MInst::AluImm {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: virt(idx),
+                imm: low,
+            });
+        }
+        let default = self.block_target(data.default, false)?;
+        let test = self.new_block_id();
+        self.s.func.edge(test, &[]);
+        self.push(MInst::AluImm {
+            op: AluOp::Cmp,
+            width: Width::W64,
+            dst: virt(idx),
+            imm: span as i32 - 1,
+        });
+        self.push(MInst::Jcc {
+            cond: Cond::A,
+            taken: default,
+            not_taken: test,
+        });
+        self.end();
+        self.begin(test, &[]);
+        let bits = self.imm_reg(mask as i64);
+        let shifted = self.int();
+        self.copy(RegClass::Int, shifted, bits);
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rcx),
+            src: virt(idx),
+        });
+        self.push(MInst::ShiftCl {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: virt(shifted),
+        });
+        self.push(MInst::TestImm {
+            width: Width::W32,
+            left: virt(shifted),
+            imm: 1,
+        });
+        let taken = self.block_target(hit, false)?;
+        let miss = self.block_target(data.default, false)?;
+        self.push(MInst::Jcc {
+            cond: Cond::Ne,
+            taken,
+            not_taken: miss,
+        });
+        self.end();
+        Ok(())
+    }
+
+    fn lower_switch_bsearch(
+        &mut self,
+        wide: VReg,
+        cases: &[(u128, nanorust_ir::BlockCall)],
+        default: nanorust_ir::BlockCall,
+        default_unreachable: bool,
+    ) -> Lowered<()> {
+        if cases.len() <= 4 {
+            for (index, (case, call)) in cases.iter().enumerate() {
+                if default_unreachable && index + 1 == cases.len() {
+                    let target = self.block_target(*call, true)?;
+                    self.push(MInst::Jmp { target });
+                    self.end();
+                    return Ok(());
+                }
+                let taken = self.block_target(*call, false)?;
+                let next = self.new_block_id();
+                self.s.func.edge(next, &[]);
+                let imm = *case as i64;
+                match i32::try_from(imm) {
+                    Ok(imm) => self.push(MInst::AluImm {
+                        op: AluOp::Cmp,
+                        width: Width::W64,
+                        dst: virt(wide),
+                        imm,
+                    }),
+                    Err(_) => {
+                        let c = self.imm_reg(imm);
+                        self.push(MInst::Alu {
+                            op: AluOp::Cmp,
+                            width: Width::W64,
+                            dst: virt(wide),
+                            src: virt(c),
+                        });
+                    }
+                }
+                self.push(MInst::Jcc {
+                    cond: Cond::E,
+                    taken,
+                    not_taken: next,
+                });
+                self.end();
+                self.begin(next, &[]);
+            }
+            let target = self.block_target(default, true)?;
+            self.push(MInst::Jmp { target });
+            self.end();
+            return Ok(());
+        }
+        let mid = cases.len() / 2;
+        let pivot = cases[mid].0 as i64;
+        let left_block = self.new_block_id();
+        let right_block = self.new_block_id();
+        self.s.func.edge(left_block, &[]);
+        self.s.func.edge(right_block, &[]);
+        match i32::try_from(pivot) {
+            Ok(imm) => self.push(MInst::AluImm {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: virt(wide),
+                imm,
+            }),
+            Err(_) => {
+                let c = self.imm_reg(pivot);
+                self.push(MInst::Alu {
+                    op: AluOp::Cmp,
+                    width: Width::W64,
+                    dst: virt(wide),
+                    src: virt(c),
+                });
+            }
+        }
+        self.push(MInst::Jcc {
+            cond: Cond::B,
+            taken: left_block,
+            not_taken: right_block,
+        });
+        self.end();
+        self.begin(left_block, &[]);
+        self.lower_switch_bsearch(wide, &cases[..mid], default, default_unreachable)?;
+        self.begin(right_block, &[]);
+        self.lower_switch_bsearch(wide, &cases[mid..], default, default_unreachable)
+    }
+
+    fn lower_switch_linear(
+        &mut self,
+        ty: Type,
+        width: Width,
+        reg: VReg,
+        cases: &[(u128, nanorust_ir::BlockCall)],
+        default: nanorust_ir::BlockCall,
+        default_unreachable: bool,
+    ) -> Lowered<()> {
+        for (index, (case, call)) in cases.iter().enumerate() {
+            if default_unreachable && index + 1 == cases.len() {
                 let target = self.block_target(*call, true)?;
                 self.push(MInst::Jmp { target });
                 self.end();
@@ -328,7 +509,7 @@ impl Lower<'_> {
             self.end();
             self.begin(next, &[]);
         }
-        let target = self.block_target(data.default, true)?;
+        let target = self.block_target(default, true)?;
         self.push(MInst::Jmp { target });
         self.end();
         Ok(())
@@ -935,9 +1116,33 @@ impl Lower<'_> {
     }
 
     fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
+        let const_byte = self.const_of(byte).map(|value| value as u8);
+        let dst = self.amode(dst, 0)?;
+        let mut offset = 0u32;
+        if const_byte == Some(0) && len >= 16 {
+            let zero = self.float();
+            self.push(MInst::FloatZero { dst: virt(zero) });
+            while len - offset >= 16 {
+                self.push(MInst::VectorStore {
+                    src: virt(zero),
+                    dst: Self::offset_amode(dst, offset as i32),
+                });
+                offset += 16;
+            }
+            if offset < len && len > 16 {
+                self.push(MInst::VectorStore {
+                    src: virt(zero),
+                    dst: Self::offset_amode(dst, (len - 16) as i32),
+                });
+                return Ok(());
+            }
+            if offset == len {
+                return Ok(());
+            }
+        }
         let pattern = self.int();
-        match self.const_of(byte) {
-            Some(value) => self.mov_imm(pattern, (value as u8 as u64).wrapping_mul(0x0101_0101_0101_0101) as i64),
+        match const_byte {
+            Some(value) => self.mov_imm(pattern, u64::from(value).wrapping_mul(0x0101_0101_0101_0101) as i64),
             None => {
                 let raw = self.get_one(byte)?;
                 let ones = self.imm_reg(0x0101_0101_0101_0101);
@@ -955,8 +1160,6 @@ impl Lower<'_> {
                 });
             }
         }
-        let dst = self.amode(dst, 0)?;
-        let mut offset = 0u32;
         while offset < len {
             let rest = len - offset;
             let (size, width) = if rest >= 8 {
@@ -985,22 +1188,7 @@ impl Lower<'_> {
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rdi),
-            src: virt(dst),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rsi),
-            src: virt(src),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rcx),
-            src: virt(len),
-        });
-        self.push(MInst::RepMovsb);
+        self.call_extern("memcpy", &[dst, src, len], &[], &[], &[]);
         Ok(())
     }
 
@@ -1011,22 +1199,15 @@ impl Lower<'_> {
         let dst = self.get_one(args[0])?;
         let byte = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rdi),
-            src: virt(dst),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rax),
+        let fill = self.int();
+        self.push(MInst::Extend {
+            signed: false,
+            from: Width::W8,
+            to: Width::W32,
+            dst: virt(fill),
             src: virt(byte),
         });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rcx),
-            src: virt(len),
-        });
-        self.push(MInst::RepStosb);
+        self.call_extern("memset", &[dst, fill, len], &[], &[], &[]);
         Ok(())
     }
 
@@ -1037,93 +1218,7 @@ impl Lower<'_> {
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
         let len = self.length_reg(args[2])?;
-        let distance = self.int();
-        self.copy(RegClass::Int, distance, dst);
-        self.push(MInst::Alu {
-            op: AluOp::Sub,
-            width: Width::W64,
-            dst: virt(distance),
-            src: virt(src),
-        });
-        self.push(MInst::Alu {
-            op: AluOp::Cmp,
-            width: Width::W64,
-            dst: virt(distance),
-            src: virt(len),
-        });
-        let forward = self.new_block_id();
-        let backward = self.new_block_id();
-        let done = self.new_block_id();
-        self.s.func.edge(forward, &[]);
-        self.s.func.edge(backward, &[]);
-        self.push(MInst::Jcc {
-            cond: Cond::Ae,
-            taken: forward,
-            not_taken: backward,
-        });
-        self.end();
-        self.begin(backward, &[]);
-        let last_dst = self.int();
-        let last_src = self.int();
-        let index = Some((virt(len), crate::inst::Scale::S1));
-        self.push(MInst::Lea {
-            dst: virt(last_dst),
-            src: Amode::Base {
-                base: virt(dst),
-                index,
-                disp: -1,
-            },
-        });
-        self.push(MInst::Lea {
-            dst: virt(last_src),
-            src: Amode::Base {
-                base: virt(src),
-                index,
-                disp: -1,
-            },
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rdi),
-            src: virt(last_dst),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rsi),
-            src: virt(last_src),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rcx),
-            src: virt(len),
-        });
-        self.push(MInst::Std);
-        self.push(MInst::RepMovsb);
-        self.push(MInst::Cld);
-        self.s.func.edge(done, &[]);
-        self.push(MInst::Jmp { target: done });
-        self.end();
-        self.begin(forward, &[]);
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rdi),
-            src: virt(dst),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rsi),
-            src: virt(src),
-        });
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rcx),
-            src: virt(len),
-        });
-        self.push(MInst::RepMovsb);
-        self.s.func.edge(done, &[]);
-        self.push(MInst::Jmp { target: done });
-        self.end();
-        self.begin(done, &[]);
+        self.call_extern("memmove", &[dst, src, len], &[], &[], &[]);
         Ok(())
     }
 
@@ -1467,15 +1562,11 @@ impl Lower<'_> {
                 }
             },
             UnaryOp::Bitrev => {
-                let wide = self.widen(false, ty, src);
-                self.bit_reverse64(dst, wide);
-                if bits < 64 {
-                    self.push(MInst::Shift {
-                        op: ShiftOp::Shr,
-                        width: Width::W64,
-                        dst: virt(dst),
-                        amount: (64 - bits) as u8,
-                    });
+                if bits <= 32 {
+                    let wide = self.widen32(false, ty, src);
+                    self.bit_reverse32(dst, wide, bits);
+                } else {
+                    self.bit_reverse64(dst, src);
                 }
             }
             _ => unreachable!("float unary operations are lowered elsewhere"),
@@ -1567,6 +1658,64 @@ impl Lower<'_> {
             dst: virt(x),
             amount: 56,
         });
+        self.copy(RegClass::Int, dst, x);
+    }
+
+    pub fn bit_reverse32(&mut self, dst: VReg, src: VReg, bits: u32) {
+        let x = self.int();
+        self.copy(RegClass::Int, x, src);
+        let steps: [(u8, i32); 3] = match bits {
+            8 => [(1, 0x55), (2, 0x33), (4, 0x0f)],
+            16 => [(1, 0x5555), (2, 0x3333), (4, 0x0f0f)],
+            _ => [(1, 0x5555_5555), (2, 0x3333_3333), (4, 0x0f0f_0f0f)],
+        };
+        for (shift, mask) in steps {
+            let high = self.int();
+            self.copy(RegClass::Int, high, x);
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width: Width::W32,
+                dst: virt(high),
+                amount: shift,
+            });
+            self.push(MInst::AluImm {
+                op: AluOp::And,
+                width: Width::W32,
+                dst: virt(high),
+                imm: mask,
+            });
+            self.push(MInst::AluImm {
+                op: AluOp::And,
+                width: Width::W32,
+                dst: virt(x),
+                imm: mask,
+            });
+            self.push(MInst::Shift {
+                op: ShiftOp::Shl,
+                width: Width::W32,
+                dst: virt(x),
+                amount: shift,
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Or,
+                width: Width::W32,
+                dst: virt(x),
+                src: virt(high),
+            });
+        }
+        match bits {
+            8 => {}
+            16 => self.push(MInst::Shift {
+                op: ShiftOp::Rol,
+                width: Width::W16,
+                dst: virt(x),
+                amount: 8,
+            }),
+            _ => self.push(MInst::Bswap {
+                width: Width::W32,
+                dst: virt(x),
+            }),
+        }
         self.copy(RegClass::Int, dst, x);
     }
 

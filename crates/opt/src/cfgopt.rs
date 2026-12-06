@@ -17,13 +17,17 @@ pub fn thread_pass(body: &mut Body) -> bool {
 }
 
 fn run_with(body: &mut Body, repair: bool) -> bool {
-    let mut demoted_any = false;
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
-        if has_forwarders(body) && thread(body, repair, &mut demoted_any) {
+        let mut demoted_round = false;
+        if has_forwarders(body) && thread(body, repair, &mut demoted_round) {
             round = true;
             remove_unreachable(body);
+            if demoted_round {
+                crate::sroa::run(body);
+                crate::dce::run(body);
+            }
         }
         round |= merge(body);
         if !round {
@@ -38,10 +42,6 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
         .any(|block| !body.blocks[block.index()].params.is_empty())
     {
         changed |= forward_params(body);
-    }
-    if demoted_any {
-        crate::sroa::run(body);
-        crate::dce::run(body);
     }
     changed
 }

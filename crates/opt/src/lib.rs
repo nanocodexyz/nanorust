@@ -217,10 +217,43 @@ fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias:
     }
     step(module, body, Pass::Gvn, observer, noalias);
     step(module, body, Pass::Dce, observer, noalias);
+    if inline::simplify_trivial_invokes(body, inline::resume_func(module)) {
+        step(module, body, Pass::Dce, observer, noalias);
+    }
     if branchy(body) {
         step(module, body, Pass::Cfg, observer, noalias);
     }
     step(module, body, Pass::Compact, observer, noalias);
+}
+
+fn has_cycle(body: &Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let mut state = vec![0u8; body.blocks.len()];
+    let mut stack: Vec<(nanorust_ir::Block, usize)> = Vec::with_capacity(body.layout.len());
+    let entry = body.entry();
+    state[entry.index()] = 1;
+    stack.push((entry, 0));
+    while let Some((block, next)) = stack.last_mut() {
+        let succs = body.successor_blocks(*block);
+        if *next < succs.len() {
+            let succ = succs[*next];
+            *next += 1;
+            match state[succ.index()] {
+                0 => {
+                    state[succ.index()] = 1;
+                    stack.push((succ, 0));
+                }
+                1 => return true,
+                _ => {}
+            }
+        } else {
+            state[block.index()] = 2;
+            stack.pop();
+        }
+    }
+    false
 }
 
 fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
@@ -230,17 +263,20 @@ fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: 
     let mut changed = step(module, body, Pass::Cond, observer, noalias);
     if step(module, body, Pass::Thread, observer, noalias) {
         early(module, body, observer, noalias);
+        step(module, body, Pass::Cond, observer, noalias);
         changed = true;
     }
-    if step(module, body, Pass::Unroll, observer, noalias) {
-        early(module, body, observer, noalias);
-        changed = step(module, body, Pass::Cond, observer, noalias);
-    }
-    let hoisted = step(module, body, Pass::Licm, observer, noalias);
-    changed |= hoisted;
-    changed |= step(module, body, Pass::Fill, observer, noalias);
-    if hoisted {
-        step(module, body, Pass::Sroa, observer, noalias);
+    if has_cycle(body) {
+        if step(module, body, Pass::Unroll, observer, noalias) {
+            early(module, body, observer, noalias);
+            changed = step(module, body, Pass::Cond, observer, noalias);
+        }
+        let hoisted = step(module, body, Pass::Licm, observer, noalias);
+        changed |= hoisted;
+        changed |= step(module, body, Pass::Fill, observer, noalias);
+        if hoisted {
+            step(module, body, Pass::Sroa, observer, noalias);
+        }
     }
     if changed {
         step(module, body, Pass::Fold, observer, noalias);

@@ -250,9 +250,18 @@ struct Code<'a> {
     forward: &'a [u32],
     order: &'a [u32],
     position: &'a [u32],
+    cold: &'a [bool],
 }
 
-fn emit_insts(emitter: &mut Emitter, code: &Code, copied: u32, insts: (u32, u32), next_block: Option<u32>, mirrors: &mut Mirrors) {
+fn emit_insts(
+    emitter: &mut Emitter,
+    code: &Code,
+    cur_pos: u32,
+    copied: u32,
+    insts: (u32, u32),
+    next_block: Option<u32>,
+    mirrors: &mut Mirrors,
+) {
     let allocation = code.allocation;
     let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < insts.0);
     for inst in insts.0..insts.1 {
@@ -271,7 +280,15 @@ fn emit_insts(emitter: &mut Emitter, code: &Code, copied: u32, insts: (u32, u32)
             } else {
                 next_block
             };
-            emit_insts(emitter, code, BLOCK_NONE, (block.insts_start, block.insts_end), next_block, mirrors);
+            emit_insts(
+                emitter,
+                code,
+                cur_pos,
+                BLOCK_NONE,
+                (block.insts_start, block.insts_end),
+                next_block,
+                mirrors,
+            );
             return;
         }
         let mut physical = code.func.insts[inst as usize];
@@ -284,9 +301,19 @@ fn emit_insts(emitter: &mut Emitter, code: &Code, copied: u32, insts: (u32, u32)
         assert!(cursor == pregs.len(), "operand order is stable");
         match &mut physical {
             MInst::Jmp { target } => *target = code.forward[*target as usize],
-            MInst::Jcc { taken, not_taken, .. } => {
+            MInst::Jcc { cond, taken, not_taken } => {
                 *taken = code.forward[*taken as usize];
                 *not_taken = code.forward[*not_taken as usize];
+                if next_block != Some(*taken) && next_block != Some(*not_taken) {
+                    let taken_back = code.position[*taken as usize] <= cur_pos;
+                    let fall_back = code.position[*not_taken as usize] <= cur_pos;
+                    let taken_cold = code.cold[*taken as usize];
+                    let fall_cold = code.cold[*not_taken as usize];
+                    if (fall_back && !taken_back) || (taken_cold && !fall_cold) {
+                        *cond = cond.invert();
+                        std::mem::swap(taken, not_taken);
+                    }
+                }
             }
             _ => {}
         }
@@ -1398,6 +1425,7 @@ pub fn emit_function(
         forward: &forward,
         order: &order,
         position: &position,
+        cold: &scratch.cold,
     };
     let mut mirrors = Mirrors::new();
     for (at, &block_index) in order.iter().enumerate() {
@@ -1425,6 +1453,7 @@ pub fn emit_function(
         emit_insts(
             &mut emitter,
             &code,
+            at as u32,
             duplicate[block_index],
             (block.insts_start, block.insts_end),
             next_block,
