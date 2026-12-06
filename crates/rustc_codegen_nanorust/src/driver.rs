@@ -510,6 +510,56 @@ pub(crate) fn merge_for_lto(
     })
 }
 
+fn compile_unit(tcx: TyCtxt<'_>, cgu_name: Symbol) -> (ModuleCodegen<NanoModule>, u64) {
+    let start = std::time::Instant::now();
+    let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
+    let (module, _) = tcx.dep_graph.with_task(
+        dep_node,
+        tcx,
+        || ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), lower_cgu(tcx, cgu_name)),
+        Some(rustc_middle::dep_graph::hash_result),
+    );
+    (module, start.elapsed().as_nanos() as u64)
+}
+
+type LoweredUnit = (ModuleCodegen<NanoModule>, u64);
+
+type Prelowered = std::collections::HashMap<String, LoweredUnit>;
+
+static PRELOWERED: std::sync::Mutex<Option<Prelowered>> = std::sync::Mutex::new(None);
+
+fn take_prelowered(name: &str) -> Option<LoweredUnit> {
+    PRELOWERED.lock().expect("prelowered units").as_mut()?.remove(name)
+}
+
+pub fn prelower_units(tcx: TyCtxt<'_>) {
+    if frontend_threads(tcx) < 2 || std::env::var("NANORUST_PRELOWER").is_ok_and(|value| value == "0") {
+        return;
+    }
+    let incremental = tcx.dep_graph.is_fully_enabled();
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let pending: Vec<Symbol> = units
+        .iter()
+        .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
+        .map(|cgu| cgu.name())
+        .collect();
+    if pending.len() < 2 {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
+        rustc_data_structures::sync::par_map(pending, |name| {
+            (
+                name.as_str().to_owned(),
+                rustc_data_structures::sync::IntoDynSyncSend(compile_unit(tcx, name)),
+            )
+        });
+    let count = lowered.len();
+    let map: Prelowered = lowered.into_iter().map(|(name, module)| (name, module.0)).collect();
+    *PRELOWERED.lock().expect("prelowered units") = Some(map);
+    timing(&format!("lowered {count} codegen units in parallel"), start);
+}
+
 #[derive(Copy, Clone)]
 pub struct Driver;
 
@@ -523,15 +573,10 @@ impl ExtraBackendMethods for Driver {
     }
 
     fn compile_codegen_unit(&self, tcx: TyCtxt<'_>, cgu_name: Symbol, _bitcode_needed: bool) -> (ModuleCodegen<NanoModule>, u64) {
-        let start = std::time::Instant::now();
-        let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
-        let (module, _) = tcx.dep_graph.with_task(
-            dep_node,
-            tcx,
-            || ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), lower_cgu(tcx, cgu_name)),
-            Some(rustc_middle::dep_graph::hash_result),
-        );
-        (module, start.elapsed().as_nanos() as u64)
+        if let Some(lowered) = take_prelowered(cgu_name.as_str()) {
+            return lowered;
+        }
+        compile_unit(tcx, cgu_name)
     }
 }
 

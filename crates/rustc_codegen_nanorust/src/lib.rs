@@ -138,6 +138,7 @@ impl CodegenBackend for NanorustBackend {
             driver::since_start("front end done");
         }
         partition::mark_reusable_units(tcx);
+        driver::prelower_units(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
     }
 
