@@ -1,7 +1,7 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK04";
+pub const MAGIC: &[u8; 8] = b"NRLINK05";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
@@ -19,7 +19,8 @@ const COUNTS_FIRST: usize = 28;
 const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
-const COUNT_FIELDS: usize = 8;
+const COUNT_FIELDS: usize = 9;
+const ADDRESS_BYTES: usize = 32;
 const PLACED_BYTES: usize = 24;
 const GROUP_BYTES: usize = 8;
 const DYNAMIC_BYTES: usize = 20;
@@ -75,6 +76,7 @@ pub struct SymbolRecord {
     pub tls_gd: u32,
     pub tp_off: u32,
     pub slot: u32,
+    pub got_offset: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +109,7 @@ pub struct Header {
     pub rela_used: u64,
     pub rela_capacity: u64,
     pub relasz_address: u64,
+    pub got_capacity: u32,
 }
 
 impl Header {
@@ -134,6 +137,7 @@ impl Header {
             self.rela_used,
             self.rela_capacity,
             self.relasz_address,
+            self.got_capacity as u64,
         ]);
         assert!(words.len() <= COUNTS_FIRST);
         words
@@ -162,6 +166,7 @@ impl Header {
             rela_used: field(23),
             rela_capacity: field(24),
             relasz_address: field(25),
+            got_capacity: u32::try_from(field(26)).ok()?,
         })
     }
 }
@@ -173,6 +178,7 @@ pub struct Builder {
     pub placed: Vec<Placed>,
     pub groups: Vec<u64>,
     pub functions: Vec<FunctionRecord>,
+    pub addresses: Vec<(u64, u64, u64)>,
     pub symbols: Vec<SymbolRecord>,
     pub names: Vec<u8>,
 }
@@ -203,6 +209,7 @@ impl Builder {
                 + dynamics.len() * DYNAMIC_BYTES
                 + self.groups.len() * GROUP_BYTES
                 + self.functions.len() * FUNCTION_BYTES
+                + self.addresses.len() * ADDRESS_BYTES
                 + self.symbols.len() * SYMBOL_BYTES
                 + self.names.len(),
         );
@@ -219,6 +226,7 @@ impl Builder {
             self.symbols.len(),
             self.names.len(),
             self.functions.len(),
+            self.addresses.len(),
         ];
         for (slot, count) in counts.iter().enumerate() {
             words[COUNTS_FIRST + slot] = *count as u64;
@@ -288,6 +296,12 @@ impl Builder {
             put(&mut bytes, function.address);
             put(&mut bytes, function.slot as u64);
         }
+        for &(hash, check, address) in &self.addresses {
+            put(&mut bytes, hash);
+            put(&mut bytes, check);
+            put(&mut bytes, address);
+            put(&mut bytes, NONE as u64);
+        }
         bytes
     }
 }
@@ -316,6 +330,8 @@ pub struct State<'a> {
     group_count: usize,
     functions_at: usize,
     function_count: usize,
+    addresses_at: usize,
+    address_count: usize,
     symbols_at: usize,
     symbol_count: usize,
 }
@@ -347,6 +363,7 @@ impl<'a> State<'a> {
         let symbols_at = region(counts[5], SYMBOL_BYTES)?;
         region(counts[6], 1)?;
         let functions_at = region(counts[7], FUNCTION_BYTES)?;
+        let addresses_at = region(counts[8], ADDRESS_BYTES)?;
         if at != body {
             return None;
         }
@@ -366,6 +383,8 @@ impl<'a> State<'a> {
             group_count: counts[4],
             functions_at,
             function_count: counts[7],
+            addresses_at,
+            address_count: counts[8],
             symbols_at,
             symbol_count: counts[5],
         })
@@ -459,10 +478,43 @@ impl<'a> State<'a> {
             tls_gd: half(bytes, at + 48),
             tp_off: half(bytes, at + 52),
             slot: half(bytes, at + 56),
+            got_offset: (at + 44) as u64,
         }
     }
 
     pub fn symbol(&self, name: &[u8], version: &[u8]) -> Option<SymbolRecord> {
+        self.symbol_position(name, version).map(|index| self.symbol_at(index))
+    }
+
+    pub fn address(&self, name: &[u8], version: &[u8]) -> Option<(usize, u64, u32)> {
+        let hash = symbol_key(name, version);
+        let check = symbol_check(name, version);
+        let entry = |index: usize| {
+            let at = self.addresses_at + index * ADDRESS_BYTES;
+            (
+                word(self.bytes, at),
+                word(self.bytes, at + 8),
+                word(self.bytes, at + 16),
+                word(self.bytes, at + 24) as u32,
+            )
+        };
+        let (mut low, mut high) = (0usize, self.address_count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if (entry(middle).0, entry(middle).1) < (hash, check) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        (low < self.address_count && entry(low).0 == hash && entry(low).1 == check).then(|| (low, entry(low).2, entry(low).3))
+    }
+
+    pub fn address_got_offset(&self, index: usize) -> u64 {
+        (self.addresses_at + index * ADDRESS_BYTES + 24) as u64
+    }
+
+    pub fn symbol_position(&self, name: &[u8], version: &[u8]) -> Option<usize> {
         let hash = symbol_key(name, version);
         let check = symbol_check(name, version);
         let (mut low, mut high) = (0usize, self.symbol_count);
@@ -475,9 +527,8 @@ impl<'a> State<'a> {
             }
         }
         (low..self.symbol_count)
-            .map(|index| self.symbol_at(index))
-            .take_while(|symbol| symbol.hash == hash)
-            .find(|symbol| symbol.check == check)
+            .take_while(|&index| self.symbol_at(index).hash == hash)
+            .find(|&index| self.symbol_at(index).check == check)
     }
 
     pub fn function(&self, index: usize) -> Option<FunctionRecord> {

@@ -1008,7 +1008,7 @@ impl<'l, 'a> Image<'l, 'a> {
             elf::SHT_PROGBITS,
             alloc | write,
             8,
-            self.got_slots as u64 * GOT_ENTRY_BYTES,
+            (self.got_slots + self.growth.got) as u64 * GOT_ENTRY_BYTES,
             Synthetic::Got,
         );
         if self.eh_bytes > 0 {
@@ -1068,6 +1068,7 @@ impl<'l, 'a> Image<'l, 'a> {
         self.mark_command_line();
         let linker = self.linker;
         let (mut text, mut rodata, mut data, mut fdes) = (0u64, 0u64, 0u64, 0u64);
+        let mut totals = [0u64; 3];
         for (index, object) in linker.objects.iter().enumerate() {
             if !self.command_line[index] {
                 continue;
@@ -1102,17 +1103,30 @@ impl<'l, 'a> Image<'l, 'a> {
             text = text.max(object_text);
             rodata = rodata.max(object_rodata + object_fdes);
             data = data.max(object_data);
+            totals[0] += object_text;
+            totals[1] += object_rodata + object_fdes;
+            totals[2] += object_data;
             fdes = fdes.max(object_fdes / 16);
         }
         if text == 0 && rodata == 0 && data == 0 {
             return;
         }
         self.growth = Growth {
-            text: align_up((GROWTH_FACTOR * text).max(GROWTH_MIN_BYTES), GROWTH_ALIGN_BYTES),
-            rodata: align_up((GROWTH_FACTOR * rodata).max(GROWTH_MIN_BYTES), GROWTH_ALIGN_BYTES),
-            data: align_up((GROWTH_FACTOR * data).max(GROWTH_MIN_BYTES), GROWTH_ALIGN_BYTES),
+            text: align_up(
+                (GROWTH_FACTOR * text).max(totals[0] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                GROWTH_ALIGN_BYTES,
+            ),
+            rodata: align_up(
+                (GROWTH_FACTOR * rodata).max(totals[1] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                GROWTH_ALIGN_BYTES,
+            ),
+            data: align_up(
+                (GROWTH_FACTOR * data).max(totals[2] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                GROWTH_ALIGN_BYTES,
+            ),
             fdes: (GROWTH_FACTOR * fdes).max(GROWTH_FDES_MIN),
             relas: (GROWTH_FACTOR * data / 8).max(GROWTH_RELAS_MIN),
+            got: (self.got_slots / GROWTH_GOT_DIVISOR).max(GROWTH_GOT_MIN),
         };
     }
 
@@ -1676,9 +1690,12 @@ const WRITE_JOB_BYTES: u64 = 1 << 20;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
 const STATE_SYMBOL_CHUNK: usize = 1 << 14;
 const GROWTH_FACTOR: u64 = 4;
+const GROWTH_TOTAL_DIVISOR: u64 = 1;
 const GROWTH_MIN_BYTES: u64 = 1 << 20;
 const GROWTH_FDES_MIN: u64 = 1024;
 const GROWTH_RELAS_MIN: u64 = 1024;
+const GROWTH_GOT_MIN: u32 = 1024;
+const GROWTH_GOT_DIVISOR: u32 = 8;
 
 #[derive(Clone, Copy, Default)]
 struct Growth {
@@ -1687,6 +1704,7 @@ struct Growth {
     data: u64,
     fdes: u64,
     relas: u64,
+    got: u32,
 }
 
 #[derive(Default)]
@@ -2800,9 +2818,21 @@ impl<'l, 'a> Image<'l, 'a> {
         let chunks = linker.symbols.len().div_ceil(STATE_SYMBOL_CHUNK);
         let parts = crate::par::map(chunks, |part| {
             let mut chunk = Vec::new();
+            let mut extra = Vec::new();
             let end = ((part + 1) * STATE_SYMBOL_CHUNK).min(linker.symbols.len());
             for id in part * STATE_SYMBOL_CHUNK..end {
                 if !wanted[id] {
+                    let symbol = &linker.symbols[id];
+                    let target = self.global_target(id as u32);
+                    let placed = match target {
+                        Target::Section { object, section, .. } => self.addresses[object as usize][section as usize] != u64::MAX,
+                        Target::Synthetic(_) => true,
+                        _ => false,
+                    };
+                    if placed && symbol.version.is_empty() {
+                        let address = self.value(target).unwrap_or(0);
+                        extra.push((state::symbol_key(symbol.name, b""), state::symbol_check(symbol.name, b""), address));
+                    }
                     continue;
                 }
                 let symbol = &linker.symbols[id];
@@ -2838,12 +2868,20 @@ impl<'l, 'a> Image<'l, 'a> {
                     tls_gd: self.got_slot_of(GotKey::TlsGd(target)),
                     tp_off: self.got_slot_of(GotKey::TpOff(target)),
                     slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                    got_offset: 0,
                 });
             }
-            chunk
+            (chunk, extra)
         });
-        let mut symbols: Vec<state::SymbolRecord> = parts.into_iter().flatten().collect();
+        let mut symbols: Vec<state::SymbolRecord> = Vec::new();
+        let mut addresses: Vec<(u64, u64, u64)> = Vec::new();
+        for (chunk, extra) in parts {
+            symbols.extend(chunk);
+            addresses.extend(extra);
+        }
         symbols.sort_unstable_by_key(|symbol| (symbol.hash, symbol.check));
+        addresses.sort_unstable();
+        addresses.dedup_by_key(|entry| (entry.0, entry.1));
         let (build_id, _) = self.synthetic_address(Synthetic::BuildId);
         state::Builder {
             header: state::Header {
@@ -2867,12 +2905,14 @@ impl<'l, 'a> Image<'l, 'a> {
                 rela_used: self.section_dynamic + self.got_dynamic,
                 rela_capacity: self.section_dynamic + self.got_dynamic + self.growth.relas,
                 relasz_address: self.relasz_address(),
+                got_capacity: self.got_slots + self.growth.got,
             },
             inputs,
             objects,
             placed: all_placed,
             groups,
             functions,
+            addresses,
             symbols,
             names,
         }

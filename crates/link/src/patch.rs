@@ -2,10 +2,10 @@ use crate::args::Options;
 use crate::ehframe::{EhFrame, NONE as EH_NONE};
 use crate::elf::{self, Sym, align_up, put_u32, put_u64};
 use crate::image::{
-    R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64, R_X86_64_GOTOFF64, R_X86_64_GOTPC32, R_X86_64_GOTPC64,
-    R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_GOTTPOFF, R_X86_64_NONE, R_X86_64_PC32, R_X86_64_PC64, R_X86_64_PLT32,
-    R_X86_64_RELATIVE, R_X86_64_REX_GOTPCRELX, R_X86_64_TLSGD, R_X86_64_TLSLD, R_X86_64_TPOFF32, Relaxation, relax, relaxation,
-    relocation_bytes,
+    R_X86_64_32, R_X86_64_32S, R_X86_64_64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64, R_X86_64_GLOB_DAT, R_X86_64_GOTOFF64, R_X86_64_GOTPC32,
+    R_X86_64_GOTPC64, R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_GOTTPOFF, R_X86_64_NONE, R_X86_64_PC32, R_X86_64_PC64,
+    R_X86_64_PLT32, R_X86_64_RELATIVE, R_X86_64_REX_GOTPCRELX, R_X86_64_TLSGD, R_X86_64_TLSLD, R_X86_64_TPOFF32, Relaxation, relax,
+    relaxation, relocation_bytes,
 };
 use crate::input::Object;
 use crate::resolve::Linker;
@@ -20,6 +20,8 @@ const EH_HDR_ENTRY_BYTES: u64 = 8;
 const EH_HDR_COUNT_OFFSET: usize = 8;
 const TRAMPOLINE_BYTES: u64 = 5;
 const SCRATCH_BYTES: u64 = 8;
+const PATCH_SHARE_MAX_DIVISOR: u64 = 4;
+const PATCH_ALWAYS_BYTES: u64 = 32 << 20;
 const OPCODE_JUMP: u8 = 0xe9;
 const UNPLACED: u64 = u64::MAX;
 
@@ -114,7 +116,7 @@ impl Patcher<'_, '_> {
                 let local = matches!(resolved, Resolved::Address(_));
                 match relaxation(kind, bytes, at as u64, local) {
                     Relaxation::None => {
-                        let got = self.got(record?.got)?;
+                        let got = self.got_or_new(record?, resolved)?;
                         write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
                     }
                     relaxed => relax(relaxed, bytes, at, s.wrapping_add(a).wrapping_sub(p)).ok(),
@@ -162,6 +164,9 @@ impl Patcher<'_, '_> {
 struct Patcher<'s, 'a> {
     state: &'s State<'a>,
     header: Header,
+    got_used: std::cell::Cell<u32>,
+    assigned: std::cell::RefCell<FastMap<(u64, u64), u32>>,
+    new_slots: std::cell::RefCell<Vec<(u32, Resolved, u64)>>,
 }
 
 struct Changed<'a> {
@@ -183,6 +188,7 @@ struct Patch {
     trampolines: Vec<u64>,
     reused: Vec<(u64, u64)>,
     scratch: u64,
+    state_edits: Vec<(u64, Vec<u8>)>,
 }
 
 fn class_of(flags: u64) -> usize {
@@ -200,6 +206,33 @@ impl<'s, 'a> Patcher<'s, 'a> {
         self.state.symbol(name, version)
     }
 
+    fn got_or_new(&self, record: SymbolRecord, resolved: Resolved) -> Option<i64> {
+        if record.got != state::NONE {
+            return self.got(record.got);
+        }
+        if let Resolved::Shared { dynsym, .. } = resolved
+            && dynsym == state::NONE
+        {
+            return None;
+        }
+        let key = (record.hash, record.check);
+        let slot = self.assigned.borrow().get(&key).copied();
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.got_used.get();
+                if slot >= self.header.got_capacity {
+                    return None;
+                }
+                self.got_used.set(slot + 1);
+                self.assigned.borrow_mut().insert(key, slot);
+                self.new_slots.borrow_mut().push((slot, resolved, record.got_offset));
+                slot
+            }
+        };
+        Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
+    }
+
     fn got(&self, slot: u32) -> Option<i64> {
         if slot == state::NONE || slot >= self.header.got_slots {
             return None;
@@ -215,7 +248,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
         };
         let offset = align_up(region[2], align.max(1));
         if offset + size > region[1] {
-            return Err("the growth region is full".to_string());
+            return Err(format!(
+                "the growth region {class} is full ({} of {} bytes used, {size} more wanted)",
+                region[2], region[1]
+            ));
         }
         region[2] = offset + size;
         Ok(region[0] + offset)
@@ -248,6 +284,22 @@ impl<'s, 'a> Patcher<'s, 'a> {
             if record.kind != state::SYMBOL_UNPLACED && record.kind != state::SYMBOL_UNDEFINED {
                 return Ok((resolved, Some(record)));
             }
+        }
+        if let Some((index, address, got)) = self.state.address(base, version) {
+            let record = SymbolRecord {
+                hash: state::symbol_key(base, version),
+                check: state::symbol_check(base, version),
+                kind: state::SYMBOL_DEFINED,
+                value: address,
+                plt: 0,
+                dynsym: state::NONE,
+                got,
+                tls_gd: state::NONE,
+                tp_off: state::NONE,
+                slot: 0,
+                got_offset: self.state.address_got_offset(index),
+            };
+            return Ok((Resolved::Address(address), Some(record)));
         }
         if let Some(&(owner, index)) = definitions.get(base)
             && version.is_empty()
@@ -798,6 +850,26 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         patcher.frames(changed, &definitions, owner, &mut patch)?;
     }
     patcher.trampolines(changed, &mut patch)?;
+    for (slot, resolved, offset) in patcher.new_slots.borrow().iter().copied() {
+        let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
+        let value = match resolved {
+            Resolved::Address(value) => {
+                patch.dynamics.0.push((at, R_X86_64_RELATIVE as u64, value as i64));
+                value
+            }
+            Resolved::Shared { dynsym, .. } => {
+                patch.dynamics.1.push((at, ((dynsym as u64) << 32) | R_X86_64_GLOB_DAT as u64, 0));
+                0
+            }
+            Resolved::Absolute(value) => value,
+            Resolved::Zero => 0,
+        };
+        patch.writes.push((at, value.to_le_bytes().to_vec()));
+        if offset != 0 {
+            patch.state_edits.push((offset, slot.to_le_bytes().to_vec()));
+        }
+    }
+    patcher.header.got_slots = patcher.got_used.get();
     patch.reused = changed.iter().flat_map(|entry| entry.reused.iter().copied()).collect();
     patch.reused.sort_unstable();
     if !patch.reused.is_empty() {
@@ -895,12 +967,28 @@ pub fn try_patch(
     mark("patch_inputs");
     let mut written = 0u64;
     let mut retired: Vec<u32> = Vec::new();
+    let mut slot_edits: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut patcher = Patcher {
         state: &old,
         header: old.header,
+        got_used: std::cell::Cell::new(old.header.got_slots),
+        assigned: std::cell::RefCell::new(FastMap::default()),
+        new_slots: std::cell::RefCell::new(Vec::new()),
     };
     if !changed.is_empty() {
         let mut entries = Vec::with_capacity(changed.len());
+        let object_bytes = |index: usize| files.read(&linker.resolved[index].path).map_or(0, |bytes| bytes.len() as u64);
+        let total: u64 = (0..linker.resolved.len())
+            .filter(|&index| linker.resolved[index].kind == state::INPUT_OBJECT)
+            .map(object_bytes)
+            .sum();
+        let moved: u64 = changed.iter().map(|&(index, _)| object_bytes(index)).sum();
+        if moved > PATCH_ALWAYS_BYTES && moved * PATCH_SHARE_MAX_DIVISOR > total {
+            return Err(format!(
+                "{} objects changed ({moved} of {total} bytes): a full link is cheaper",
+                changed.len()
+            ));
+        }
         for &(index, object) in &changed {
             let path = linker.resolved[index].path.clone();
             let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
@@ -917,13 +1005,14 @@ pub fn try_patch(
             });
         }
         mark("patch_parse");
-        let mut patch = build(&mut patcher, &mut entries)?;
+        let mut patch = build(&mut patcher, &mut entries).map_err(|why| format!("{why} ({} objects changed)", changed.len()))?;
         mark("patch_build");
         let out = output
             .existing(&options.output, old.header.output_bytes)
             .ok_or("the output cannot be opened for patching")?;
         apply_patch(&mut patcher, &mut patch, out)?;
         mark("patch_apply");
+        slot_edits = std::mem::take(&mut patch.state_edits);
         let trampolined: crate::FastSet<u64> = patch.trampolines.iter().copied().collect();
         for entry in &entries {
             retired.extend(
@@ -951,7 +1040,8 @@ pub fn try_patch(
             }
         })
         .collect();
-    let edits = old.edits(&patcher.header, &inputs, &retired);
+    let mut edits = old.edits(&patcher.header, &inputs, &retired);
+    edits.extend(slot_edits);
     Ok(Outcome::Patched {
         path: options.output.clone(),
         changed: changed.len(),
