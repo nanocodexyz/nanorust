@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const IR_SECTION: &str = ".nanorust.ir";
-const MAGIC: &[u8] = b"NANORUST-IR 1\n";
+const MAGIC: &[u8] = b"NANORUST-IR 2\n";
 pub const PAYLOAD_BYTES_MAX: usize = 1 << 34;
-const PARSE_BYTES_PER_THREAD: usize = 4 << 20;
-const PARSE_THREADS_MAX: usize = 8;
+const CODEC_BYTES_PER_THREAD: usize = 4 << 20;
+const CODEC_THREADS_MAX: usize = 8;
 
-pub fn serialize(module: &Module, precompiled: &BTreeMap<String, Precompiled>) -> Vec<u8> {
-    let text = nanorust_ir::print_module(module);
-    let mut out = Vec::with_capacity(text.len() + 64);
+pub fn serialize(module: &Module, precompiled: &BTreeMap<String, Precompiled>, threads: usize) -> Vec<u8> {
+    let encoded = nanorust_ir::encode_module_threads(module, threads.clamp(1, CODEC_THREADS_MAX));
+    let mut out = Vec::with_capacity(encoded.len() + 64);
     out.extend_from_slice(MAGIC);
-    put_bytes(&mut out, text.as_bytes());
+    put_bytes(&mut out, &encoded);
     out.extend_from_slice(&(precompiled.len() as u32).to_le_bytes());
     for (name, helper) in precompiled {
         put_bytes(&mut out, name.as_bytes());
@@ -105,9 +105,9 @@ pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
     if reader.take(MAGIC.len())? != MAGIC {
         return Err("not a nanorust IR payload".to_string());
     }
-    let text = std::str::from_utf8(reader.bytes()?).map_err(|_| "IR text is not UTF-8")?;
-    let threads = (text.len() / PARSE_BYTES_PER_THREAD).clamp(1, PARSE_THREADS_MAX);
-    let module = nanorust_ir::parse_module_threads(text, threads).map_err(|error| format!("parsing IR: {error}"))?;
+    let encoded = reader.bytes()?;
+    let threads = (encoded.len() / CODEC_BYTES_PER_THREAD).clamp(1, CODEC_THREADS_MAX);
+    let module = nanorust_ir::decode_module_threads(encoded, threads).map_err(|error| format!("decoding IR: {error}"))?;
     let count = reader.u32()?;
     let mut precompiled = BTreeMap::new();
     for _ in 0..count {

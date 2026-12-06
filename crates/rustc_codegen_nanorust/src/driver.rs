@@ -323,7 +323,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
         }
         let write_start = std::time::Instant::now();
-        let payload = crate::lto::serialize(&module.module, &module.precompiled);
+        let payload = crate::lto::serialize(&module.module, &module.precompiled, library_threads());
         let bytes =
             nanorust_backend::write_ir_object(module.target, crate::lto::IR_SECTION, &payload).map_err(|error| error.to_string())?;
         component("object", write_start, object_bound_ns(&payload));
