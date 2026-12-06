@@ -43,14 +43,75 @@ pub fn edition_of(args: &[String]) -> Edition {
     found.and_then(Edition::parse).unwrap_or(Edition::E2015)
 }
 
-pub fn eligible(root_file: &str, edition: Edition, workspace: &str) -> BTreeSet<String> {
-    let mut chosen = BTreeSet::new();
-    if !enabled() {
-        return chosen;
-    }
+#[derive(Default)]
+pub struct Syntax {
+    pub eligible: BTreeSet<String>,
+    pub record: Vec<u8>,
+}
+
+pub fn analyze(root_file: &str, edition: Edition, workspace: &str) -> Syntax {
     let Ok(table) = crate_table::build(root_file, edition, "", &mut Disk) else {
-        return chosen;
+        return Syntax::default();
     };
+    let mut record = Vec::new();
+    crate_table::encode(&table, &mut record);
+    let eligible = if enabled() { eligible(&table, workspace) } else { BTreeSet::new() };
+    Syntax { eligible, record }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EditClass {
+    Unchanged,
+    Functions(usize),
+    Other(usize),
+}
+
+pub const POSITIONLESS: [&str; 8] = ["impl ", "trait ", "mod ", "struct ", "enum ", "union ", "type ", "use "];
+
+fn last_segment(key: &str) -> &str {
+    key.rsplit("::").next().unwrap_or("")
+}
+
+impl EditClass {
+    pub fn name(&self) -> String {
+        match self {
+            EditClass::Unchanged => "unchanged".to_string(),
+            EditClass::Functions(count) => format!("functions:{count}"),
+            EditClass::Other(count) => format!("other:{count}"),
+        }
+    }
+}
+
+pub fn classify(previous: &[u8], current: &[u8]) -> Option<EditClass> {
+    let old = crate_table::Record::parse(previous).ok()?;
+    let new = crate_table::Record::parse(current).ok()?;
+    let mut changes = Vec::new();
+    crate_table::diff(&old, &new, &mut changes);
+    let changed: Vec<&(&str, nanorust_syntax::identity::Change)> = changes
+        .iter()
+        .filter(|(_, change)| *change != nanorust_syntax::identity::Change::Unchanged)
+        .collect();
+    if changed.is_empty() {
+        return Some(EditClass::Unchanged);
+    }
+    let function = |key: &str| last_segment(key).starts_with("fn ");
+    let positionless = |key: &str| POSITIONLESS.iter().any(|prefix| last_segment(key).starts_with(prefix));
+    let functions = crate_table::body_only(&changes)
+        && changed.iter().all(|(key, change)| {
+            function(key)
+                || *change == nanorust_syntax::identity::Change::Moved
+                || (positionless(key) && *change == nanorust_syntax::identity::Change::Layout)
+        });
+    let recompiled = changed.iter().filter(|(key, _)| function(key)).count();
+    Some(if functions {
+        EditClass::Functions(recompiled)
+    } else {
+        EditClass::Other(changed.len())
+    })
+}
+
+fn eligible(table: &crate_table::Table, workspace: &str) -> BTreeSet<String> {
+    let mut chosen = BTreeSet::new();
     let mut included: BTreeSet<String> = BTreeSet::new();
     for entry in &table.entries {
         let Some(at) = entry.key.find("#include ") else { continue };

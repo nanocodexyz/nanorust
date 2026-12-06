@@ -408,6 +408,13 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
         }
         let _ = fs::remove_dir(&directory);
     }
+    if let Ok(entries) = fs::read_dir(store.layout.root.join("tables")) {
+        for entry in entries.filter_map(Result::ok) {
+            if entry.metadata().is_ok_and(|metadata| old(&metadata, retain::INCREMENTAL_AGE_MAX)) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let mut removed_stats = 0u64;
     for (path, metadata) in files_two_deep(&store.layout.stats()) {
         if old(&metadata, STAT_RECORD_AGE_MAX) && fs::remove_file(&path).is_ok() {

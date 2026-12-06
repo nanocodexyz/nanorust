@@ -560,6 +560,7 @@ fn compile(
 
 struct Prepared {
     neutral: std::collections::BTreeSet<String>,
+    syntax: Vec<u8>,
     args: Vec<String>,
     roots: Roots,
     cwd: String,
@@ -766,12 +767,13 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
     };
     let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine { store })?;
     let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
-    let neutral = match roots.get(Root::Ws) {
-        Some(ws) if under(&root_file, ws) => crate::neutral::eligible(&root_file, crate::neutral::edition_of(&invocation.args), ws),
-        _ => std::collections::BTreeSet::new(),
+    let syntax = match roots.get(Root::Ws) {
+        Some(ws) if under(&root_file, ws) => crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws),
+        _ => crate::neutral::Syntax::default(),
     };
     Ok(Prepared {
-        neutral,
+        neutral: syntax.eligible,
+        syntax: syntax.record,
         args: derived.args,
         roots,
         cwd: cwd.to_string(),
@@ -779,6 +781,10 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         relocatable: derived.relocatable,
         strip_lto: plan.strip_lto,
     })
+}
+
+fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
+    store.layout.root.join("tables").join(prepared.pre_key.hex())
 }
 
 fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
@@ -1481,6 +1487,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
+                        if !prepared.syntax.is_empty() {
+                            let _ = write_atomic(&syntax_table_path(store, prepared), &prepared.syntax, 0o644);
+                        }
                         if let Some(reason) = &action.fallback {
                             eprintln!("{}", policy::warning_line(&invocation.crate_name, reason));
                         }
@@ -1510,6 +1519,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
+            let tables = syntax_table_path(store, prepared);
+            let edit = match fs::read(&tables) {
+                Ok(previous) if !prepared.syntax.is_empty() => crate::neutral::classify(&previous, &prepared.syntax),
+                _ => None,
+            };
+            let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default();
             let lineage = crate::incremental::begin(
                 store,
                 choice == Choice::Nanorust,
@@ -1549,6 +1564,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 log_event(&config, Some(store), "failed", &invocation, compiled.backend, elapsed, &fallback);
                 return compiled.code;
             }
+            if !prepared.syntax.is_empty() {
+                let _ = write_atomic(&tables, &prepared.syntax, 0o644);
+            }
             if detachable(&invocation, prepared) && detach_record(&invocation, prepared, &compiled, started).is_ok() {
                 log_event(
                     &config,
@@ -1557,7 +1575,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     &invocation,
                     compiled.backend,
                     elapsed,
-                    &format!("store=detached {fallback}"),
+                    &format!("store=detached{edit_detail} {fallback}"),
                 );
                 return 0;
             }
@@ -1574,7 +1592,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     &invocation,
                     compiled.backend,
                     elapsed,
-                    &format!("{detail} {fallback}"),
+                    &format!("{detail}{edit_detail} {fallback}"),
                 ),
                 Err(reason) => log_event(
                     &config,
