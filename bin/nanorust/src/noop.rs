@@ -48,10 +48,16 @@ pub const PROJECT_FILES: [&str; 6] = [
 ];
 pub const TARGET_DIRS: [&str; 6] = ["", "src", "src/bin", "examples", "tests", "benches"];
 
+pub const NEUTRAL_STALE_MAX: usize = 64;
+
 pub struct Plan {
     pub path: PathBuf,
     pub environment: Digest,
-    pub worktree: Option<(PathBuf, String)>,
+    pub worktree: Option<(PathBuf, PathBuf, String)>,
+}
+
+pub fn neutral_path(plan: &Plan) -> PathBuf {
+    plan.path.with_extension("neutral")
 }
 
 fn subcommand(args: &[String]) -> Option<&str> {
@@ -115,12 +121,15 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
     let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
-    let worktree = crate::worktree::workspace_root(&cwd).filter(|_| !custom_target).and_then(|ws| {
-        let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
-        let movable = environment_digest_without(&["CARGO_TARGET_DIR"]);
-        let key = crate::worktree::key(&relative, args, llvm, no_store, &movable);
-        Some((ws, key))
-    });
+    let worktree = crate::worktree::manifest_root(&cwd)
+        .filter(|_| !custom_target)
+        .and_then(|manifest| {
+            let ws = crate::worktree::workspace_scope(&manifest);
+            let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
+            let movable = environment_digest_without(&["CARGO_TARGET_DIR"]);
+            let key = crate::worktree::key(&relative, args, llvm, no_store, &movable);
+            Some((ws, manifest, key))
+        });
     Some(Plan {
         path: home.join("journal").join(&key[..32]),
         environment,
@@ -194,35 +203,86 @@ pub fn fresh(plan: &Plan) -> Option<String> {
         .min(count.div_ceil(STAT_CHUNK_MIN))
         .max(1);
     let chunk = count.div_ceil(threads);
-    let stale = std::sync::atomic::AtomicBool::new(false);
+    let neutral_enabled = crate::neutral::enabled();
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let stale_rs: std::sync::Mutex<Vec<(usize, Stamp)>> = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for part in 0..threads {
-            let (view, stale) = (&view, &stale);
+            let (view, aborted, stale_rs) = (&view, &aborted, &stale_rs);
             scope.spawn(move || {
                 for index in part * chunk..((part + 1) * chunk).min(count) {
-                    if stale.load(std::sync::atomic::Ordering::Relaxed) {
+                    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
+                    let raw = view.path(index);
                     let recorded = view.stamp(index);
-                    let current = stamp(path_of(view.path(index)));
+                    let current = stamp(path_of(raw));
                     let unchanged = if nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes) {
                         recorded.size == current.size && recorded.inode == current.inode
                     } else {
                         recorded.unchanged(current)
                     };
                     if !unchanged {
-                        if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
-                            eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(view.path(index)));
+                        let candidate = neutral_enabled
+                            && raw.ends_with(b".rs")
+                            && recorded != Stamp::ABSENT
+                            && current != Stamp::ABSENT
+                            && recorded.ctime != journal::CTIME_ANY;
+                        if candidate
+                            && let Ok(mut list) = stale_rs.lock()
+                            && list.len() < NEUTRAL_STALE_MAX
+                        {
+                            list.push((index, current));
+                            continue;
                         }
-                        stale.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
+                            eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(raw));
+                        }
+                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
                 }
             });
         }
     });
-    if stale.load(std::sync::atomic::Ordering::Relaxed) {
+    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
+    }
+    let stale_rs = stale_rs.into_inner().ok()?;
+    if !stale_rs.is_empty() {
+        let sidecar = fs::read(neutral_path(plan)).ok()?;
+        let mut updates: Vec<(usize, Stamp)> = Vec::with_capacity(stale_rs.len());
+        for (index, current) in stale_rs {
+            let path_bytes = view.path(index);
+            let path_str = std::str::from_utf8(path_bytes).ok()?;
+            let normalized = nanorust_syntax::crate_table::normalize(path_str);
+            let expected = crate::neutral::lookup_journal(&sidecar, &normalized)?;
+            if current.size > crate::neutral::SOURCE_BYTES_MAX {
+                return None;
+            }
+            let file_bytes = fs::read(path_of(path_bytes)).ok()?;
+            if stamp(path_of(path_bytes)) != current {
+                return None;
+            }
+            let actual = crate::neutral::digest_of(&file_bytes)?;
+            if actual != expected {
+                if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
+                    eprintln!("nanorust: debug: journal token-changed at {path_str}");
+                }
+                return None;
+            }
+            updates.push((index, current));
+        }
+        let mut updated = bytes;
+        for (index, current) in updates {
+            journal::patch_stamp(&mut updated, index, current);
+        }
+        let _ = crate::store::write_atomic(&plan.path, &updated, 0o644);
+        component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
+        return Some(format!(
+            "    Finished nanorust: {count} inputs and outputs unchanged (comment-neutral, {:.1} ms)",
+            clock.elapsed().as_secs_f64() * 1000.0
+        ));
     }
     component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
     Some(format!(
@@ -233,10 +293,11 @@ pub fn fresh(plan: &Plan) -> Option<String> {
 
 #[derive(Default)]
 pub struct Units {
-    pub candidates: Vec<(Vec<String>, String)>,
+    pub candidates: Vec<(Vec<String>, String, bool)>,
     pub outputs: BTreeSet<String>,
     pub manifests: BTreeMap<String, String>,
     pub scripts: Vec<(String, String)>,
+    pub crates: Vec<(String, nanorust_syntax::Edition)>,
 }
 
 impl Units {
@@ -262,7 +323,24 @@ impl Units {
                     candidates.extend(journal::dep_info_beside(file));
                     self.outputs.insert(file.clone());
                 }
-                self.candidates.push((candidates, manifest));
+                let custom_build = message
+                    .get("target")
+                    .and_then(|target| target.get("kind"))
+                    .map_or(&[][..], Value::list)
+                    .iter()
+                    .filter_map(Value::text)
+                    .any(|kind| kind == "custom-build");
+                if !custom_build
+                    && let Some(target) = message.get("target")
+                    && let Some(src_path) = text(target, "src_path")
+                {
+                    let edition = text(target, "edition")
+                        .as_deref()
+                        .and_then(nanorust_syntax::Edition::parse)
+                        .unwrap_or(nanorust_syntax::Edition::E2015);
+                    self.crates.push((src_path, edition));
+                }
+                self.candidates.push((candidates, manifest, custom_build));
             }
             Some("build-script-executed") => {
                 if let (Some(package), Some(out_dir)) = (text(&message, "package_id"), text(&message, "out_dir")) {
@@ -326,13 +404,14 @@ pub fn record(
         .and_then(|text| crate::direct::decode(&text));
     let _ = fs::remove_file(&units_file);
     let _ = fs::remove_file(&held);
-    let mut dep_infos: BTreeMap<String, String> = BTreeMap::new();
-    for (candidates, manifest) in &units.candidates {
+    let mut dep_infos: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for (candidates, manifest, custom_build) in &units.candidates {
         let found = candidates
             .iter()
             .find(|candidate| Path::new(candidate).is_file())
             .ok_or_else(|| format!("no dep-info among {candidates:?}"))?;
-        dep_infos.insert(found.clone(), manifest.clone());
+        let entry = dep_infos.entry(found.clone()).or_insert_with(|| (manifest.clone(), *custom_build));
+        entry.1 |= *custom_build;
     }
     let config = Config::from_env();
     let cargo_home = PathBuf::from(crate::wrapper::cargo_home());
@@ -349,13 +428,19 @@ pub fn record(
         .filter(|directory| !directory.starts_with(&cargo_home))
         .cloned()
         .collect();
-    for (dep_info, manifest) in &dep_infos {
+    let mut script_excluded_files: BTreeSet<String> = BTreeSet::new();
+    let mut script_excluded_dirs: Vec<String> = Vec::new();
+    for (dep_info, (manifest, custom_build)) in &dep_infos {
         let text = fs::read_to_string(dep_info).map_err(|error| format!("{dep_info}: {error}"))?;
         let parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{dep_info}: {error}"))?;
         paths.insert(dep_info.clone());
         let base = Path::new(manifest).parent().map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
         for file in parsed.files {
-            paths.insert(resolve(&file, &base));
+            let resolved = resolve(&file, &base);
+            if *custom_build {
+                script_excluded_files.insert(nanorust_syntax::crate_table::normalize(&resolved));
+            }
+            paths.insert(resolved);
         }
     }
     for (package, out_dir) in &units.scripts {
@@ -374,13 +459,19 @@ pub fn record(
                 for path in watched {
                     let full = directory.join(&path);
                     if full.is_dir() {
+                        script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&full.to_string_lossy()));
                         walk(&full, &mut paths)?;
                     } else {
-                        paths.insert(full.to_string_lossy().into_owned());
+                        let text = full.to_string_lossy().into_owned();
+                        script_excluded_files.insert(nanorust_syntax::crate_table::normalize(&text));
+                        paths.insert(text);
                     }
                 }
             }
-            None => walk(&directory, &mut paths)?,
+            None => {
+                script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&directory.to_string_lossy()));
+                walk(&directory, &mut paths)?;
+            }
         }
     }
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -435,6 +526,27 @@ pub fn record(
     let count = entries.len();
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
+    let neutral_file = neutral_path(plan);
+    if crate::neutral::enabled()
+        && let Some(ws_path) = plan
+            .worktree
+            .as_ref()
+            .map(|(ws, _, _)| ws.clone())
+            .or_else(|| crate::worktree::workspace_root(&cwd))
+        && let Some(ws_str) = ws_path.to_str()
+    {
+        if let Some(target) = &target {
+            script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&target.to_string_lossy()));
+        }
+        let (digests, _) = crate::neutral::collect_workspace_digests(&units.crates, ws_str, &script_excluded_dirs, &script_excluded_files);
+        if digests.is_empty() {
+            let _ = fs::remove_file(&neutral_file);
+        } else {
+            let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
+        }
+    } else {
+        let _ = fs::remove_file(&neutral_file);
+    }
     if let Some(directory) = units_dir {
         match crate::direct::collect(directory, previous, driver_env, &units.outputs, &units_file) {
             Ok(recorded) => {
@@ -444,7 +556,7 @@ pub fn record(
             Err(_) => {}
         }
     }
-    if let (Some((ws, key)), Some(target), Some(root)) = (&plan.worktree, &target, &config.store)
+    if let (Some((ws, _, key)), Some(target), Some(root)) = (&plan.worktree, &target, &config.store)
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
@@ -460,12 +572,13 @@ pub fn record(
 }
 
 pub fn restore(plan: &Plan) -> Option<String> {
-    let (ws, key) = plan.worktree.as_ref()?;
+    let (ws, manifest, key) = plan.worktree.as_ref()?;
     let root = Config::from_env().store?;
     let store = crate::store::Store::open(&root).ok()?;
-    crate::worktree::restore(plan, &store, ws, key)
+    crate::worktree::restore(plan, &store, ws, manifest, key)
 }
 
 pub fn forget(plan: &Plan) {
     let _ = fs::remove_file(&plan.path);
+    let _ = fs::remove_file(neutral_path(plan));
 }

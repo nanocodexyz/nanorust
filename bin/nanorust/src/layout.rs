@@ -58,6 +58,14 @@ impl Layout {
         fanned(self.identities(), digest)
     }
 
+    pub fn programs(&self) -> PathBuf {
+        self.root.join("programs")
+    }
+
+    pub fn program(&self, action_key: &Digest) -> PathBuf {
+        fanned(self.programs(), action_key)
+    }
+
     pub fn fallbacks(&self) -> PathBuf {
         self.root.join("fallbacks")
     }

@@ -54,14 +54,36 @@ fn launcher_of(real: &Path) -> Option<PathBuf> {
     Some(hidden.parent()?.join(real.file_name()?))
 }
 
-fn run_real(real: &str, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn prefix_flags(roots: Option<&Roots>) -> Vec<String> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let Some(roots) = roots else {
+        return Vec::new();
+    };
+    let mut flags = Vec::new();
+    for (root, remapped) in [
+        (Root::Target, crate::wrapper::REMAPPED_TARGET),
+        (Root::Ws, crate::wrapper::REMAPPED_WS),
+    ] {
+        if let Some(path) = roots.get(root)
+            && !path.is_empty()
+            && !path.bytes().any(|byte| byte.is_ascii_whitespace() || byte == b'=')
+        {
+            flags.push(format!("-ffile-prefix-map={path}={remapped}"));
+        }
+    }
+    flags
+}
+
+fn run_real(real: &str, args: &[String], roots: Option<&Roots>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
-    run_teed(real, &name, args)
+    run_teed(real, &name, args, roots)
 }
 
 fn exec_real(real: &str, args: &[String]) -> i32 {
-    match run_real(real, args) {
+    match run_real(real, args, None) {
         Ok((code, _, _)) => code,
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");
@@ -332,14 +354,27 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     })
 }
 
-fn run_teed(program: &Path, name: &Path, args: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+fn run_teed(program: &Path, name: &Path, args: &[String], roots: Option<&Roots>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     use std::os::unix::process::CommandExt;
-    let mut child = Command::new(program)
-        .arg0(name)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut command = Command::new(program);
+    command.arg0(name).args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let extra = prefix_flags(roots);
+    if !extra.is_empty() {
+        let joined = extra.join(" ");
+        for variable in ["CFLAGS", "CXXFLAGS"] {
+            let existing = std::env::var(variable).unwrap_or_default();
+            if existing.contains("-ffile-prefix-map") {
+                continue;
+            }
+            let updated = if existing.trim().is_empty() {
+                joined.clone()
+            } else {
+                format!("{existing} {joined}")
+            };
+            command.env(variable, updated);
+        }
+    }
+    let mut child = command.spawn()?;
     let mut child_err = child.stderr.take().expect("piped stderr");
     let err_thread = std::thread::spawn(move || {
         let mut all = Vec::new();
@@ -413,7 +448,7 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
             Err(reason) => log(&config, Some(&context), "restore-failed", 0, &reason),
         }
     }
-    let (code, stdout, stderr) = match run_real(real, args) {
+    let (code, stdout, stderr) = match run_real(real, args, Some(&context.roots)) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("nanorust: cannot run build script {real}: {error}");
@@ -497,7 +532,7 @@ pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
         if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
             return 1;
         }
-        std::thread::sleep(crate::native::POLL);
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
     match record(&context, stdout, stderr, started) {

@@ -872,7 +872,10 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)
         }
         let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
         if let Ok(Some(action)) = store.read_action(&action_key) {
-            let program = derive::program(&prepared.relocatable, &manifest, &facts);
+            let program = fs::read_to_string(store.layout.program(&action_key))
+                .ok()
+                .and_then(|text| Digest::from_hex(text.trim()))
+                .unwrap_or_else(|| derive::program(&prepared.relocatable, &manifest, &facts));
             note_identities(store, &program, &action);
             return Some((action_key, action, program));
         }
@@ -1071,6 +1074,10 @@ fn conclude(
         detail.push_str(&format!(" pinned={}", pins.join(",")));
     }
     let program = derive::program(&recording.relocatable, &manifest, &facts);
+    let program_path = store.layout.program(&action_key);
+    if !program_path.is_file() {
+        let _ = write_atomic(&program_path, format!("{}\n", program.hex()).as_bytes(), 0o644);
+    }
     note_identities(store, &program, &action);
     Ok((detail, program, manifest_digest))
 }
@@ -1103,10 +1110,22 @@ fn plain_file_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\n')
 }
 
-fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Result<(), String> {
+fn detach_record(
+    store: &Store,
+    invocation: &Invocation,
+    prepared: &Prepared,
+    compiled: &Compiled,
+    started: SystemTime,
+) -> Result<(), String> {
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
-    let job = out_dir.join(crate::store::temporary_name(DETACHED_RECORD_HINT));
-    fs::create_dir(&job).map_err(|error| io_at(&job)(error).to_string())?;
+    let staged = store.layout.tmp().join(crate::store::temporary_name(DETACHED_RECORD_HINT));
+    let job = if fs::create_dir(&staged).is_ok() {
+        staged
+    } else {
+        let fallback = out_dir.join(crate::store::temporary_name(DETACHED_RECORD_HINT));
+        fs::create_dir(&fallback).map_err(|error| io_at(&fallback)(error).to_string())?;
+        fallback
+    };
     let written = (|| -> Result<(), String> {
         let recording = recording(invocation, prepared, compiled, started);
         let mut text = format!(
@@ -1149,8 +1168,8 @@ fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compil
             let pinned = job.join(format!("o-{name}"));
             if invocation.links() {
                 fs::copy(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
-            } else {
-                fs::hard_link(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            } else if fs::hard_link(&path, &pinned).is_err() {
+                fs::copy(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
             }
             let metadata = fs::metadata(&pinned).map_err(|error| io_at(&pinned)(error).to_string())?;
             text.push_str(&format!(
@@ -1309,18 +1328,11 @@ fn recorded_job(job: &Path) -> Result<(), String> {
 fn note_identities(store: &Store, program: &Digest, action: &Action) {
     for output in &action.outputs {
         let path = store.layout.identity(&output.digest);
-        let identity = derive::output_identity(program, &output.name).hex();
-        if fs::read_to_string(&path).ok().as_deref().map(str::trim) != Some(identity.as_str()) {
-            let _ = write_atomic(
-                &path,
-                format!(
-                    "{identity}
-"
-                )
-                .as_bytes(),
-                0o644,
-            );
+        if path.is_file() {
+            continue;
         }
+        let identity = derive::output_identity(program, &output.name).hex();
+        let _ = write_atomic(&path, format!("{identity}\n").as_bytes(), 0o644);
     }
 }
 
@@ -1503,6 +1515,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             None
         }
     });
+    wait_native(args);
     let prepared = match (&store, &toolchain, &cwd) {
         (Some(store), Ok(toolchain), Some(cwd)) => prepare(
             store,
@@ -1724,7 +1737,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if !prepared.syntax.is_empty() {
                 let _ = write_atomic(&tables, &prepared.syntax, 0o644);
             }
-            if detachable(&invocation, prepared) && detach_record(&invocation, prepared, &compiled, started).is_ok() {
+            if detachable(&invocation, prepared) && detach_record(store, &invocation, prepared, &compiled, started).is_ok() {
                 log_event(
                     &config,
                     Some(store),

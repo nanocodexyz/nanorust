@@ -141,6 +141,21 @@ impl<'a> View<'a> {
     }
 }
 
+pub fn patch_stamp(bytes: &mut [u8], index: usize, stamp: Stamp) {
+    assert!(bytes.len() >= HEADER_BYTES && &bytes[..4] == MAGIC);
+    let count = half(bytes, 36) as usize;
+    assert!(index < count);
+    assert!(bytes.len() >= HEADER_BYTES + count * 32);
+    let write = |bytes: &mut [u8], number: usize, value: u64| {
+        let at = HEADER_BYTES + number * count * 8 + index * 8;
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    write(bytes, 0, stamp.size);
+    write(bytes, 1, stamp.mtime as u64);
+    write(bytes, 2, stamp.ctime as u64);
+    write(bytes, 3, stamp.inode);
+}
+
 pub fn rerun_paths(stdout: &str) -> Option<Vec<String>> {
     let mut paths = Vec::new();
     for line in stdout.lines() {

@@ -477,6 +477,42 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         })
         .collect();
     let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    let neutral_file = crate::noop::neutral_path(plan);
+    if let Ok(existing_bytes) = fs::read(&neutral_file)
+        && let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes)
+        && let Some(ws_path) = plan
+            .worktree
+            .as_ref()
+            .map(|(ws, _, _)| ws.clone())
+            .or_else(|| std::env::current_dir().ok().and_then(|cwd| crate::worktree::workspace_root(&cwd)))
+        && let Some(ws_str) = ws_path.to_str()
+    {
+        let mut dirty_crates = Vec::new();
+        for index in &dirty {
+            let unit = &units.units[*index];
+            if let Ok(parsed) = nanorust::invocation::parse(&unit.argv[1..]) {
+                let source = resolve(&parsed.source, &unit.cwd);
+                let edition = crate::neutral::edition_of(&parsed.args);
+                dirty_crates.push((source, edition));
+            }
+        }
+        let (updated, included) = crate::neutral::collect_workspace_digests(&dirty_crates, ws_str, &[], &BTreeSet::new());
+        for path in &included {
+            digests.remove(path);
+        }
+        for (path, digest) in updated {
+            if digests.contains_key(&path) {
+                digests.insert(path, digest);
+            }
+        }
+        for path in &changes {
+            let normalized = nanorust_syntax::crate_table::normalize(path);
+            if !Path::new(&normalized).is_file() {
+                digests.remove(&normalized);
+            }
+        }
+        let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
+    }
     let mut line = format!(
         "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms)",
         dirty.len(),

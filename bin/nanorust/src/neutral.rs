@@ -8,22 +8,39 @@ use std::fs;
 use std::path::Path;
 
 pub const SCHEMA: &str = "nanorust-neutral-v1";
+pub const JOURNAL_SCHEMA: &str = "nanorust-neutral-journal-v1";
 pub const SOURCE_BYTES_MAX: u64 = 64 * 1024 * 1024;
+pub const ANALYZE_BYTES_MAX: u64 = 256 * 1024;
 pub const SOURCES_MAX: usize = 65536;
+pub const COLLECT_THREADS_MAX: usize = 16;
 
 pub fn enabled() -> bool {
     std::env::var("NANORUST_NEUTRAL_EDITS").map_or(true, |value| value != "0")
 }
 
-struct Disk;
+fn has_structural_tokens(bytes: &[u8]) -> bool {
+    bytes.windows(7).any(|window| window == b"include") || bytes.windows(4).any(|window| window == b"mod ")
+}
+
+struct Disk {
+    tainted: bool,
+}
 
 impl Sources for Disk {
     fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        if self.tainted {
+            return None;
+        }
+        let metadata = fs::metadata(path).ok()?;
+        if metadata.len() > ANALYZE_BYTES_MAX {
+            self.tainted = true;
+            return None;
+        }
         fs::read(path).ok()
     }
 
     fn exists(&mut self, path: &str) -> bool {
-        Path::new(path).exists()
+        !self.tainted && Path::new(path).exists()
     }
 }
 
@@ -50,9 +67,13 @@ pub struct Syntax {
 }
 
 pub fn analyze(root_file: &str, edition: Edition, workspace: &str) -> Syntax {
-    let Ok(table) = crate_table::build(root_file, edition, "", &mut Disk) else {
+    let mut disk = Disk { tainted: false };
+    let Ok(table) = crate_table::build(root_file, edition, "", &mut disk) else {
         return Syntax::default();
     };
+    if disk.tainted {
+        return Syntax::default();
+    }
     let mut record = Vec::new();
     crate_table::encode(&table, &mut record);
     let eligible = if enabled() { eligible(&table, workspace) } else { BTreeSet::new() };
@@ -260,4 +281,189 @@ impl Facts for Neutral<'_> {
     fn identity(&self, digest: &Digest) -> Digest {
         self.inner.identity(digest)
     }
+}
+
+struct CachingDisk {
+    read: BTreeMap<String, Vec<u8>>,
+    skipped: BTreeSet<String>,
+    tainted: bool,
+}
+
+impl Sources for CachingDisk {
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        if self.tainted {
+            return None;
+        }
+        let normalized = crate_table::normalize(path);
+        if self.skipped.contains(&normalized) {
+            return Some(Vec::new());
+        }
+        if let Some(bytes) = self.read.get(&normalized) {
+            return Some(bytes.clone());
+        }
+        let metadata = fs::metadata(&normalized).ok()?;
+        if metadata.len() > SOURCE_BYTES_MAX {
+            self.tainted = true;
+            return None;
+        }
+        let bytes = fs::read(&normalized).ok()?;
+        if metadata.len() > ANALYZE_BYTES_MAX {
+            if has_structural_tokens(&bytes) {
+                self.tainted = true;
+                return None;
+            }
+            self.skipped.insert(normalized);
+            return Some(Vec::new());
+        }
+        self.read.insert(normalized, bytes.clone());
+        Some(bytes)
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        !self.tainted && Path::new(path).exists()
+    }
+}
+
+fn collect_one(root_file: &str, edition: Edition, workspace: &str) -> (BTreeMap<String, Digest>, BTreeSet<String>) {
+    let mut disk = CachingDisk {
+        read: BTreeMap::new(),
+        skipped: BTreeSet::new(),
+        tainted: false,
+    };
+    let Ok(table) = crate_table::build(root_file, edition, "", &mut disk) else {
+        return (BTreeMap::new(), BTreeSet::new());
+    };
+    if disk.tainted {
+        return (BTreeMap::new(), BTreeSet::new());
+    }
+    let mut included = BTreeSet::new();
+    for entry in &table.entries {
+        let Some(at) = entry.key.find("#include ") else { continue };
+        let Some(from) = table.files.get(entry.file as usize) else {
+            return (BTreeMap::new(), included);
+        };
+        let include = &entry.key[at + "#include ".len()..];
+        included.insert(crate_table::normalize(&format!("{}/{include}", parent(&from.path))));
+    }
+    let mut digests = BTreeMap::new();
+    for file in &table.files {
+        if file.present && file.path.ends_with(".rs") && under(&file.path, workspace) && !included.contains(&file.path) {
+            let normalized = crate_table::normalize(&file.path);
+            if disk.skipped.contains(&normalized) {
+                continue;
+            }
+            let bytes = disk.read.get(&normalized).map(Vec::as_slice);
+            let found = match bytes {
+                Some(bytes) => digest_of(bytes),
+                None => fs::metadata(&normalized)
+                    .ok()
+                    .filter(|metadata| metadata.len() <= SOURCE_BYTES_MAX)
+                    .and_then(|_| fs::read(&normalized).ok())
+                    .and_then(|bytes| digest_of(&bytes)),
+            };
+            if let Some(digest) = found {
+                digests.insert(normalized, digest);
+            }
+        }
+    }
+    (digests, included)
+}
+
+pub fn collect_workspace_digests(
+    crates: &[(String, Edition)],
+    workspace: &str,
+    excluded_dirs: &[String],
+    excluded_files: &BTreeSet<String>,
+) -> (BTreeMap<String, Digest>, BTreeSet<String>) {
+    let workspace = crate_table::normalize(workspace);
+    let mut unique: Vec<(String, Edition)> = crates
+        .iter()
+        .map(|(path, edition)| (crate_table::normalize(path), *edition))
+        .filter(|(path, _)| under(path, &workspace))
+        .collect();
+    unique.sort_by(|left, right| left.0.cmp(&right.0));
+    unique.dedup_by(|left, right| left.0 == right.0);
+    if unique.is_empty() {
+        return (BTreeMap::new(), BTreeSet::new());
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(COLLECT_THREADS_MAX)
+        .min(unique.len())
+        .max(1);
+    let chunk = unique.len().div_ceil(threads);
+    let parts: Vec<(BTreeMap<String, Digest>, BTreeSet<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique
+            .chunks(chunk)
+            .map(|slice| {
+                let workspace = &workspace;
+                scope.spawn(move || {
+                    let mut digests = BTreeMap::new();
+                    let mut included = BTreeSet::new();
+                    for (root_file, edition) in slice {
+                        let (found, inc) = collect_one(root_file, *edition, workspace);
+                        digests.extend(found);
+                        included.extend(inc);
+                    }
+                    (digests, included)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap_or_default()).collect()
+    });
+    let mut digests = BTreeMap::new();
+    let mut included = BTreeSet::new();
+    for (part_digests, part_included) in parts {
+        digests.extend(part_digests);
+        included.extend(part_included);
+    }
+    digests
+        .retain(|path, _| !included.contains(path) && !excluded_files.contains(path) && !excluded_dirs.iter().any(|dir| under(path, dir)));
+    (digests, included)
+}
+
+pub fn encode_journal(digests: &BTreeMap<String, Digest>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(JOURNAL_SCHEMA.len() + 1 + digests.len() * 128);
+    out.extend_from_slice(JOURNAL_SCHEMA.as_bytes());
+    out.push(b'\n');
+    for (path, digest) in digests {
+        if path.contains('\n') {
+            continue;
+        }
+        out.extend_from_slice(digest.hex().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(path.as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+pub fn decode_journal(bytes: &[u8]) -> Option<BTreeMap<String, Digest>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != JOURNAL_SCHEMA {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for line in lines {
+        let (hex, path) = line.split_once(' ')?;
+        let digest = Digest::from_hex(hex)?;
+        out.insert(path.to_string(), digest);
+    }
+    Some(out)
+}
+
+pub fn lookup_journal(bytes: &[u8], target: &str) -> Option<Digest> {
+    let rest = bytes.strip_prefix(JOURNAL_SCHEMA.as_bytes())?.strip_prefix(b"\n")?;
+    let target = target.as_bytes();
+    for line in rest.split(|byte| *byte == b'\n') {
+        if line.len() <= 65 || line[64] != b' ' {
+            continue;
+        }
+        if &line[65..] == target {
+            let hex = std::str::from_utf8(&line[..64]).ok()?;
+            return Digest::from_hex(hex);
+        }
+    }
+    None
 }

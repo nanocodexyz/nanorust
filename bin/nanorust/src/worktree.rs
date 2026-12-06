@@ -14,7 +14,7 @@ pub const SCAN_CHUNK_BYTES: usize = 1 << 22;
 pub const HASH_BYTES_PER_US: u128 = 2000;
 pub const LINK_US: u128 = 5;
 
-pub fn target_root(ws: &Path) -> PathBuf {
+pub fn target_root(manifest_root: &Path) -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
         Some(directory) => {
             let directory = PathBuf::from(directory);
@@ -24,14 +24,90 @@ pub fn target_root(ws: &Path) -> PathBuf {
                 std::env::current_dir().unwrap_or_default().join(directory)
             }
         }
-        None => ws.join("target"),
+        None => manifest_root.join("target"),
     }
 }
 
+pub fn manifest_root(cwd: &Path) -> Option<PathBuf> {
+    if let Some(found) = cwd.ancestors().find(|directory| directory.join("Cargo.lock").is_file()) {
+        return Some(found.to_path_buf());
+    }
+    let home = crate::config::home_dir();
+    let git = crate::wrapper::find_upwards(cwd, ".git");
+    let mut found = None;
+    for directory in cwd.ancestors() {
+        if directory == home || directory == Path::new("/") {
+            break;
+        }
+        if directory.join("Cargo.toml").is_file() {
+            found = Some(directory.to_path_buf());
+        }
+        if git.as_deref() == Some(directory) {
+            break;
+        }
+    }
+    found
+}
+
+fn safe_scope(parent: &Path, cargo_home: &str) -> bool {
+    let home = crate::config::home_dir();
+    let Some(text) = parent.to_str() else { return false };
+    if parent == Path::new("/") || parent == home || matches!(text, "/tmp" | "/var" | "/var/tmp" | "/dev" | "/dev/shm" | "/home" | "/Users")
+    {
+        return false;
+    }
+    !nanorust::derive::under(cargo_home, text) && !nanorust::derive::under(text, cargo_home)
+}
+
+fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str) -> bool {
+    let Ok(text) = fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let Some(parent) = manifest_dir.parent() else {
+        return false;
+    };
+    if !safe_scope(parent, cargo_home) {
+        return false;
+    }
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("");
+        for quote in ['"', '\''] {
+            let mut rest = trimmed;
+            while let Some(at) = rest.find("path") {
+                rest = &rest[at + 4..];
+                let after = rest.trim_start();
+                let Some(after) = after.strip_prefix('=') else { continue };
+                let after = after.trim_start();
+                let Some(after) = after.strip_prefix(quote) else { continue };
+                let Some(end) = after.find(quote) else { continue };
+                let rel = &after[..end];
+                if let Some(sub) = rel.strip_prefix("../")
+                    && !sub.starts_with("..")
+                    && !sub.is_empty()
+                {
+                    let candidate = parent.join(sub);
+                    if candidate.exists() && !candidate.starts_with(manifest_dir) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn workspace_scope(manifest_dir: &Path) -> PathBuf {
+    let cargo_home = nanorust::roots::plain(&crate::wrapper::cargo_home());
+    if has_sibling_path_dep(manifest_dir, &cargo_home)
+        && let Some(parent) = manifest_dir.parent()
+    {
+        return parent.to_path_buf();
+    }
+    manifest_dir.to_path_buf()
+}
+
 pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .find(|directory| directory.join("Cargo.lock").is_file())
-        .map(Path::to_path_buf)
+    manifest_root(cwd).map(|root| workspace_scope(&root))
 }
 
 pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, environment: &Digest) -> String {
@@ -106,11 +182,16 @@ pub fn record(
                 continue;
             }
             let digest = store.file_digest(full).map_err(|error| error.to_string())?;
-            let scanned = store.layout.root.join("worktrees").join("clean").join(format!(
-                "{}-{}",
-                digest.hex(),
-                &nanorust::sha256::digest(needle).hex()[..16]
-            ));
+            let mut scope_hasher = Sha256::new();
+            scope_hasher.field("ws", needle);
+            scope_hasher.field("target", target_needle);
+            let scanned =
+                store
+                    .layout
+                    .root
+                    .join("worktrees")
+                    .join("clean")
+                    .join(format!("{}-{}", digest.hex(), &scope_hasher.finish().hex()[..16]));
             if !scanned.is_file() {
                 if holds(full, needle)? || holds(full, target_needle)? {
                     return Err(format!("{path} holds the workspace or target path"));
@@ -213,7 +294,7 @@ fn valid(view: &TreeView<'_>, index: usize, ws: &Path, store: &Store) -> bool {
     }
 }
 
-pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<String> {
+pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let clock = Instant::now();
     let bytes = fs::read(record_path(store, key)).ok()?;
@@ -250,7 +331,7 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
     if stale.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
-    let target = target_root(ws);
+    let target = target_root(manifest);
     let mut restored = 0usize;
     for index in 0..count {
         let kind = view.kind(index);
@@ -295,6 +376,7 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<Strin
         let units = crate::direct::units_path(plan);
         let _ = fs::rename(&units, units.with_extension("units-held"));
     }
+    let _ = fs::remove_file(crate::noop::neutral_path(plan));
     let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
     Some(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",

@@ -62,7 +62,7 @@ pub fn chosen_toolchain() -> String {
     }
 }
 
-fn workspace_of(cargo: &Path, cwd: &Path, manifest_path: Option<&str>) -> Option<String> {
+fn workspace_of(cargo: &Path, cwd: &Path, manifest_path: Option<&str>) -> Option<(PathBuf, String)> {
     let mut command = Command::new(cargo);
     command
         .args(["locate-project", "--workspace", "--message-format", "plain"])
@@ -75,7 +75,15 @@ fn workspace_of(cargo: &Path, cwd: &Path, manifest_path: Option<&str>) -> Option
         return None;
     }
     let manifest = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    workspace_root(manifest.parent()?, &nanorust::roots::plain(&cargo_home()))
+    let manifest_dir = manifest.parent()?.to_path_buf();
+    let base = workspace_root(&manifest_dir, &nanorust::roots::plain(&cargo_home()))?;
+    let scoped = crate::worktree::workspace_scope(&manifest_dir);
+    let ws = if scoped != manifest_dir {
+        scoped.to_str().map(str::to_string).unwrap_or(base)
+    } else {
+        base
+    };
+    Some((manifest_dir, ws))
 }
 
 #[derive(Default)]
@@ -163,20 +171,24 @@ pub fn summarize(log: &Path) -> Option<String> {
     Some(line)
 }
 
-fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, ws: &str, cargo_args: &[String]) -> Option<String> {
-    let lock = fs::read(Path::new(ws).join("Cargo.lock")).ok()?;
-    let mut hasher = nanorust::sha256::Sha256::new();
-    hasher.field("ws", ws.as_bytes());
-    hasher.field("toolchain", toolchain.as_bytes());
-    hasher.field("lock", &lock);
-    let cached = config.home.join("hostsets").join(hasher.finish().hex());
-    if let Ok(text) = fs::read_to_string(&cached) {
+fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, manifest_dir: &Path, cargo_args: &[String]) -> Option<String> {
+    let lock = fs::read(manifest_dir.join("Cargo.lock")).ok();
+    let cached = lock.as_ref().map(|lock| {
+        let mut hasher = nanorust::sha256::Sha256::new();
+        hasher.field("ws", manifest_dir.as_os_str().as_encoded_bytes());
+        hasher.field("toolchain", toolchain.as_bytes());
+        hasher.field("lock", lock);
+        config.home.join("hostsets").join(hasher.finish().hex())
+    });
+    if let Some(cached) = &cached
+        && let Ok(text) = fs::read_to_string(cached)
+    {
         return Some(text.trim().to_string());
     }
     let mut command = Command::new(cargo);
     command
         .args(["metadata", "--format-version", "1", "--manifest-path"])
-        .arg(Path::new(ws).join("Cargo.toml"))
+        .arg(manifest_dir.join("Cargo.toml"))
         .args(
             cargo_args
                 .iter()
@@ -192,8 +204,12 @@ fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, ws:
     let names = nanorust::hostset::host_crates(&String::from_utf8_lossy(&output.stdout))
         .ok()?
         .join(",");
-    let _ = fs::create_dir_all(cached.parent()?);
-    let _ = crate::store::write_atomic(&cached, format!("{names}\n").as_bytes(), 0o644);
+    if let Some(cached) = &cached
+        && let Some(parent) = cached.parent()
+    {
+        let _ = fs::create_dir_all(parent);
+        let _ = crate::store::write_atomic(cached, format!("{names}\n").as_bytes(), 0o644);
+    }
     Some(names)
 }
 
@@ -332,7 +348,7 @@ pub fn cargo_command_with(
         .position(|arg| arg == "--manifest-path")
         .and_then(|index| cargo_args.get(index + 1))
         .map(String::as_str);
-    let ws = workspace_of(&cargo, &cwd, manifest_path);
+    let workspace = workspace_of(&cargo, &cwd, manifest_path);
     let logs = config.home.join("logs");
     let _ = fs::create_dir_all(&logs);
     let log = logs.join(format!(
@@ -350,7 +366,7 @@ pub fn cargo_command_with(
         .env("NANORUST_WRAPPER", "1")
         .env("NANORUST_BUILD_LOG", &log)
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
-    if let Some(ws) = &ws {
+    if let Some((_, ws)) = &workspace {
         command.env("NANORUST_WS", ws);
     }
     let rustdoc = environment.sysroot.join("bin").join("rustdoc");
@@ -390,14 +406,14 @@ pub fn cargo_command_with(
             .env("NANORUST_NATIVE_PENDING", "1");
     }
     let host_opt = std::env::var("NANORUST_HOST_OPT").map_or(true, |value| value != "0");
-    if let Some(ws) = &ws
+    if let Some((manifest_dir, _)) = &workspace
         && host_opt
         && !llvm
         && config.mode == nanorust::policy::Mode::Auto
         && std::env::var_os("NANORUST_HOST_CRATES").is_none()
     {
         let clock = Instant::now();
-        let names = host_crates(&config, &cargo, &rustc, &environment.toolchain, ws, cargo_args);
+        let names = host_crates(&config, &cargo, &rustc, &environment.toolchain, manifest_dir, cargo_args);
         if config.debug {
             eprintln!(
                 "nanorust: debug: {} host crates built optimized ({:.2}s)",
