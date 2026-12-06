@@ -3,8 +3,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const THREADS_MAX: usize = 64;
 
+pub const INPUT_BYTES_PER_THREAD: u64 = 8 << 20;
+
+static LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
+
+pub fn limit_to_work(input_bytes: u64) {
+    let wanted = (input_bytes / INPUT_BYTES_PER_THREAD).clamp(1, THREADS_MAX as u64) as usize;
+    LIMIT.store(wanted, Ordering::Relaxed);
+}
+
 pub fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |count| count.get()).min(THREADS_MAX)
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(THREADS_MAX)
+        .min(LIMIT.load(Ordering::Relaxed))
 }
 
 pub fn map<T: Send + Sync, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> Vec<T> {

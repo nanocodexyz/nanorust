@@ -583,6 +583,14 @@ impl<'a> Linker<'a> {
 
     pub fn load(&mut self, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
         self.expand_inputs()?;
+        let input_bytes: u64 = self
+            .sources
+            .iter()
+            .map(|source| match source {
+                Source::Object { bytes, .. } | Source::Shared { bytes, .. } => bytes.len() as u64,
+            })
+            .sum();
+        crate::par::limit_to_work(input_bytes);
         mark("load_expand");
         let mut parsed = self.parse_sources();
         mark("load_parse");
