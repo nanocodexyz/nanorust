@@ -2,6 +2,7 @@ use crate::sha256::Digest;
 
 pub const MAGIC: &[u8; 4] = b"NRJ1";
 pub const MISSING: u64 = u64::MAX;
+pub const CTIME_ANY: i64 = i64::MIN;
 pub const ENTRIES_MAX: usize = 1 << 22;
 pub const HEADER_BYTES: usize = 4 + 32 + 4 + 4;
 pub const ROW_BYTES: usize = 8 * 4 + 4;
@@ -24,6 +25,9 @@ impl Stamp {
 
     pub fn unchanged(self, current: Stamp) -> bool {
         if nanorust_sim_core::armed(nanorust_sim_core::Canary::JournalIgnoresCtime) {
+            return self.size == current.size && self.mtime == current.mtime && self.inode == current.inode;
+        }
+        if self.ctime == CTIME_ANY {
             return self.size == current.size && self.mtime == current.mtime && self.inode == current.inode;
         }
         self == current
@@ -154,4 +158,129 @@ pub fn dep_info_beside(output: &str) -> Vec<String> {
         out.push(format!("{directory}/{bare}.d"));
     }
     out
+}
+
+pub const TREE_MAGIC: &[u8; 4] = b"NRW1";
+pub const KIND_FILE: u8 = 0;
+pub const KIND_DIRECTORY: u8 = 1;
+pub const KIND_ABSENT: u8 = 2;
+pub const KIND_EXTERNAL: u8 = 3;
+pub const KIND_OUTPUT: u8 = 4;
+pub const KIND_EXECUTABLE: u8 = 5;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Row {
+    pub kind: u8,
+    pub path: String,
+    pub digest: Digest,
+    pub stamp: Stamp,
+}
+
+pub fn encode_tree(rows: &[Row]) -> Vec<u8> {
+    assert!(rows.len() <= ENTRIES_MAX);
+    let paths: usize = rows.iter().map(|row| row.path.len()).sum();
+    let padded = rows.len().next_multiple_of(8);
+    let mut out = Vec::with_capacity(12 + padded + rows.len() * 64 + (rows.len() + 1) * 4 + paths);
+    out.extend_from_slice(TREE_MAGIC);
+    out.extend_from_slice(&u32::try_from(rows.len()).expect("row count fits u32").to_le_bytes());
+    out.extend_from_slice(&u32::try_from(paths).expect("path bytes fit u32").to_le_bytes());
+    out.extend(rows.iter().map(|row| row.kind));
+    out.resize(12 + padded, 0);
+    for row in rows {
+        out.extend_from_slice(&row.digest.0);
+    }
+    for row in rows {
+        out.extend_from_slice(&row.stamp.size.to_le_bytes());
+    }
+    for row in rows {
+        out.extend_from_slice(&row.stamp.mtime.to_le_bytes());
+    }
+    for row in rows {
+        out.extend_from_slice(&row.stamp.ctime.to_le_bytes());
+    }
+    for row in rows {
+        out.extend_from_slice(&row.stamp.inode.to_le_bytes());
+    }
+    let mut offset = 0u32;
+    for row in rows {
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += u32::try_from(row.path.len()).expect("path fits u32");
+    }
+    out.extend_from_slice(&offset.to_le_bytes());
+    for row in rows {
+        out.extend_from_slice(row.path.as_bytes());
+    }
+    out
+}
+
+pub struct TreeView<'a> {
+    count: usize,
+    padded: usize,
+    bytes: &'a [u8],
+    paths: usize,
+}
+
+impl<'a> TreeView<'a> {
+    pub fn open(bytes: &'a [u8]) -> Option<TreeView<'a>> {
+        if bytes.len() < 12 || &bytes[..4] != TREE_MAGIC {
+            return None;
+        }
+        let count = half(bytes, 4) as usize;
+        let path_bytes = half(bytes, 8) as usize;
+        if count > ENTRIES_MAX {
+            return None;
+        }
+        let padded = count.next_multiple_of(8);
+        let paths = 12 + padded + count * 64 + (count + 1) * 4;
+        if bytes.len() != paths + path_bytes {
+            return None;
+        }
+        let view = TreeView {
+            count,
+            padded,
+            bytes,
+            paths,
+        };
+        let offsets_ok = (0..count).all(|index| view.offset(index) <= view.offset(index + 1)) && view.offset(count) as usize == path_bytes;
+        offsets_ok.then_some(view)
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn offset(&self, index: usize) -> u32 {
+        half(self.bytes, 12 + self.padded + self.count * 64 + index * 4)
+    }
+
+    pub fn kind(&self, index: usize) -> u8 {
+        self.bytes[12 + index]
+    }
+
+    pub fn path(&self, index: usize) -> &'a [u8] {
+        let start = self.paths + self.offset(index) as usize;
+        let end = self.paths + self.offset(index + 1) as usize;
+        &self.bytes[start..end]
+    }
+
+    pub fn digest(&self, index: usize) -> Digest {
+        let at = 12 + self.padded + index * 32;
+        Digest(self.bytes[at..at + 32].try_into().expect("32 bytes"))
+    }
+
+    pub fn stamp(&self, index: usize) -> Stamp {
+        assert!(index < self.count);
+        let base = 12 + self.padded + self.count * 32;
+        let column = |number: usize| word(self.bytes, base + number * self.count * 8 + index * 8);
+        Stamp {
+            size: column(0),
+            mtime: column(1) as i64,
+            ctime: column(2) as i64,
+            inode: column(3),
+        }
+    }
 }

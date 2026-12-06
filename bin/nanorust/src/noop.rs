@@ -47,6 +47,7 @@ pub const TARGET_DIRS: [&str; 6] = ["", "src", "src/bin", "examples", "tests", "
 pub struct Plan {
     pub path: PathBuf,
     pub environment: Digest,
+    pub worktree: Option<(PathBuf, String)>,
 }
 
 fn subcommand(args: &[String]) -> Option<&str> {
@@ -94,9 +95,15 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
     let environment = environment_digest();
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
+    let worktree = crate::worktree::workspace_root(&cwd).and_then(|ws| {
+        let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
+        let key = crate::worktree::key(&relative, args, llvm, no_store, &environment);
+        Some((ws, key))
+    });
     Some(Plan {
         path: home.join("journal").join(&key[..32]),
         environment,
+        worktree,
     })
 }
 
@@ -141,6 +148,9 @@ pub fn fresh(plan: &Plan) -> Option<String> {
                         return;
                     }
                     if !view.stamp(index).unchanged(stamp(path_of(view.path(index)))) {
+                        if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
+                            eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(view.path(index)));
+                        }
                         stale.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
@@ -340,7 +350,26 @@ pub fn record(plan: &Plan, units: &Units, started_nanos: i64) -> Result<usize, S
     let count = entries.len();
     let bytes = journal::encode(&plan.environment, &entries);
     crate::store::write_atomic(&plan.path, &bytes, 0o644).map_err(|error| error.to_string())?;
+    if let (Some((ws, key)), Some(target), Some(root)) = (&plan.worktree, &target, &config.store)
+        && let Ok(store) = crate::store::Store::open(root)
+    {
+        let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        let outcome = crate::worktree::record(&store, ws, key, &all, &units.outputs, target);
+        if config.debug {
+            match outcome {
+                Ok(rows) => eprintln!("nanorust: debug: worktree record of {rows} rows"),
+                Err(reason) => eprintln!("nanorust: debug: no worktree record: {reason}"),
+            }
+        }
+    }
     Ok(count)
+}
+
+pub fn restore(plan: &Plan) -> Option<String> {
+    let (ws, key) = plan.worktree.as_ref()?;
+    let root = Config::from_env().store?;
+    let store = crate::store::Store::open(&root).ok()?;
+    crate::worktree::restore(plan, &store, ws, key)
 }
 
 pub fn forget(plan: &Plan) {

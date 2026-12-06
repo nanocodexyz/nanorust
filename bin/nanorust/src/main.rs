@@ -11,6 +11,7 @@ mod store;
 mod storecmd;
 mod toolchain;
 mod verify;
+mod worktree;
 mod wrapper;
 
 const USAGE: &str = "usage: nanorust <command> [args]

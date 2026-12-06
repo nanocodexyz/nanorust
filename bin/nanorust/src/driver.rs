@@ -419,7 +419,7 @@ pub fn cargo(args: &[String]) -> i32 {
     }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);
     if let Some(plan) = &journal
-        && let Some(line) = crate::noop::fresh(plan)
+        && let Some(line) = crate::noop::fresh(plan).or_else(|| crate::noop::restore(plan))
     {
         eprintln!("{line}");
         return 0;

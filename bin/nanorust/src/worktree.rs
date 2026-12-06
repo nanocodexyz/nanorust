@@ -1,0 +1,288 @@
+use crate::noop::{Plan, stamp};
+use crate::store::{Store, write_atomic};
+use nanorust::journal::{self, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, Row, Stamp, TreeView};
+use nanorust::sha256::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const THREADS_MAX: usize = 16;
+pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
+pub const SCAN_CHUNK_BYTES: usize = 1 << 22;
+
+pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|directory| directory.join("Cargo.lock").is_file())
+        .map(Path::to_path_buf)
+}
+
+pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, environment: &Digest) -> String {
+    let mut hasher = Sha256::new();
+    hasher.field("cwd", relative_cwd.as_bytes());
+    for arg in args {
+        hasher.field("arg", arg.as_bytes());
+    }
+    hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
+    hasher.field("toolchain", crate::driver::chosen_toolchain().as_bytes());
+    hasher.field("environment", &environment.0);
+    hasher.finish().hex()[..32].to_string()
+}
+
+fn record_path(store: &Store, key: &str) -> PathBuf {
+    store.layout.root.join("worktrees").join(key)
+}
+
+fn listing(directory: &Path) -> Digest {
+    let mut names: Vec<Vec<u8>> = fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().into_encoded_bytes())
+                .filter(|name| name.as_slice() != b"target")
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut hasher = Sha256::new();
+    for name in &names {
+        hasher.field("name", name);
+    }
+    hasher.finish()
+}
+
+fn holds(path: &Path, needle: &[u8]) -> Result<bool, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut buffer = vec![0u8; SCAN_CHUNK_BYTES + needle.len()];
+    let mut kept = 0usize;
+    loop {
+        let read = file.read(&mut buffer[kept..]).map_err(|error| error.to_string())?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let filled = kept + read;
+        let window = &buffer[..filled];
+        let mut at = 0usize;
+        while let Some(found) = window[at..].iter().position(|byte| *byte == needle[0]) {
+            let start = at + found;
+            if window.len() - start < needle.len() {
+                break;
+            }
+            if &window[start..start + needle.len()] == needle {
+                return Ok(true);
+            }
+            at = start + 1;
+        }
+        kept = needle.len().min(filled);
+        buffer.copy_within(filled - kept..filled, 0);
+    }
+}
+
+pub fn record(
+    store: &Store,
+    ws: &Path,
+    key: &str,
+    paths: &BTreeSet<String>,
+    outputs: &BTreeSet<String>,
+    target: &Path,
+) -> Result<usize, String> {
+    let mut rows: Vec<Row> = Vec::with_capacity(paths.len());
+    let zero = Digest([0u8; 32]);
+    let needle = ws.as_os_str().as_encoded_bytes();
+    for path in paths {
+        let full = Path::new(path);
+        if full.starts_with(target) {
+            let relative = full.strip_prefix(target).map_err(|error| error.to_string())?;
+            let intermediate = relative
+                .components()
+                .any(|part| INTERMEDIATE.iter().any(|name| part.as_os_str() == *name));
+            let is_file = full.is_file();
+            if intermediate || !outputs.contains(path) || !is_file || path.ends_with(".d") {
+                continue;
+            }
+            let digest = store.file_digest(full).map_err(|error| error.to_string())?;
+            let scanned = store.layout.root.join("worktrees").join("clean").join(format!(
+                "{}-{}",
+                digest.hex(),
+                &nanorust::sha256::digest(needle).hex()[..16]
+            ));
+            if !scanned.is_file() {
+                if holds(full, needle)? {
+                    return Err(format!("{path} holds the workspace path"));
+                }
+                let _ = write_atomic(&scanned, b"", 0o644);
+            }
+            if !store.has_blob(&digest) {
+                let bytes = fs::read(full).map_err(|error| error.to_string())?;
+                store.put_blob(&bytes).map_err(|error| error.to_string())?;
+            }
+            let executable = fs::metadata(full)
+                .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if executable {
+                let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
+            }
+            let relative = full
+                .strip_prefix(ws)
+                .map_err(|_| "the target dir is not inside the workspace".to_string())?;
+            rows.push(Row {
+                kind: if executable { KIND_EXECUTABLE } else { KIND_OUTPUT },
+                path: relative.to_string_lossy().into_owned(),
+                digest,
+                stamp: Stamp::ABSENT,
+            });
+            continue;
+        }
+        let current = stamp(full);
+        if let Ok(relative) = full.strip_prefix(ws) {
+            let relative = relative.to_string_lossy().into_owned();
+            let row = if current == Stamp::ABSENT {
+                Row {
+                    kind: KIND_ABSENT,
+                    path: relative,
+                    digest: zero,
+                    stamp: current,
+                }
+            } else if full.is_dir() {
+                Row {
+                    kind: KIND_DIRECTORY,
+                    path: relative,
+                    digest: listing(full),
+                    stamp: current,
+                }
+            } else {
+                let digest = store.file_digest(full).map_err(|error| error.to_string())?;
+                Row {
+                    kind: KIND_FILE,
+                    path: relative,
+                    digest,
+                    stamp: current,
+                }
+            };
+            rows.push(row);
+        } else {
+            let digest = if full.is_file() {
+                store.file_digest(full).map_err(|error| error.to_string())?
+            } else {
+                zero
+            };
+            rows.push(Row {
+                kind: KIND_EXTERNAL,
+                path: path.clone(),
+                digest,
+                stamp: current,
+            });
+        }
+    }
+    let tag = target.join("CACHEDIR.TAG");
+    if let (Ok(bytes), Ok(relative)) = (fs::read(&tag), tag.strip_prefix(ws)) {
+        let digest = store.put_blob(&bytes).map_err(|error| error.to_string())?;
+        rows.push(Row {
+            kind: KIND_OUTPUT,
+            path: relative.to_string_lossy().into_owned(),
+            digest,
+            stamp: Stamp::ABSENT,
+        });
+    }
+    if !rows.iter().any(|row| row.kind == KIND_OUTPUT || row.kind == KIND_EXECUTABLE) {
+        return Err("no final outputs".to_string());
+    }
+    let count = rows.len();
+    write_atomic(&record_path(store, key), &journal::encode_tree(&rows), 0o644).map_err(|error| error.to_string())?;
+    Ok(count)
+}
+
+fn valid(view: &TreeView<'_>, index: usize, ws: &Path, store: &Store) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let raw = std::ffi::OsStr::from_bytes(view.path(index));
+    match view.kind(index) {
+        KIND_FILE => fs::read(ws.join(raw)).is_ok_and(|bytes| nanorust::sha256::digest(&bytes) == view.digest(index)),
+        KIND_DIRECTORY => ws.join(raw).is_dir() && listing(&ws.join(raw)) == view.digest(index),
+        KIND_ABSENT => !ws.join(raw).exists(),
+        KIND_EXTERNAL => {
+            let path = Path::new(raw);
+            let recorded = view.stamp(index);
+            let current = stamp(path);
+            recorded.unchanged(current)
+                || (current != Stamp::ABSENT && path.is_file() && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index)))
+        }
+        KIND_OUTPUT | KIND_EXECUTABLE => store.has_blob(&view.digest(index)),
+        _ => false,
+    }
+}
+
+pub fn restore(plan: &Plan, store: &Store, ws: &Path, key: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let clock = Instant::now();
+    let bytes = fs::read(record_path(store, key)).ok()?;
+    let view = TreeView::open(&bytes)?;
+    let count = view.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, THREADS_MAX);
+    let chunk = count.div_ceil(threads).max(1);
+    let stale = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for part in 0..threads {
+            let (view, stale) = (&view, &stale);
+            scope.spawn(move || {
+                for index in part * chunk..((part + 1) * chunk).min(count) {
+                    if stale.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    if !valid(view, index, ws, store) {
+                        if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
+                            eprintln!(
+                                "nanorust: debug: worktree record stale at {} (kind {})",
+                                String::from_utf8_lossy(view.path(index)),
+                                view.kind(index)
+                            );
+                        }
+                        stale.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if stale.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut restored = 0usize;
+    for index in 0..count {
+        let kind = view.kind(index);
+        if kind != KIND_OUTPUT && kind != KIND_EXECUTABLE {
+            continue;
+        }
+        let path = ws.join(std::ffi::OsStr::from_bytes(view.path(index)));
+        let blob = store.layout.blob(&view.digest(index));
+        fs::create_dir_all(path.parent()?).ok()?;
+        let _ = fs::remove_file(&path);
+        if fs::hard_link(&blob, &path).is_err() {
+            fs::copy(&blob, &path).ok()?;
+            let mode = if kind == KIND_EXECUTABLE { 0o755 } else { 0o644 };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).ok()?;
+        }
+        restored += 1;
+    }
+    let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(count);
+    for index in 0..count {
+        let raw = std::ffi::OsStr::from_bytes(view.path(index));
+        let kind = view.kind(index);
+        let path = if kind == KIND_EXTERNAL { PathBuf::from(raw) } else { ws.join(raw) };
+        let mut current = stamp(&path);
+        if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
+            current.ctime = journal::CTIME_ANY;
+        }
+        entries.push((path.to_string_lossy().into_owned(), current));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup_by(|left, right| left.0 == right.0);
+    let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    Some(format!(
+        "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",
+        clock.elapsed().as_secs_f64() * 1000.0
+    ))
+}
