@@ -171,6 +171,29 @@ impl<'tcx> ModuleCx<'tcx> {
         let sig = crate::abi::signature(self.tcx, fn_abi)?;
         let id = self.declare_func(&name, sig, linkage, visibility)?;
         self.instances.insert(instance, id);
+        if linkage != Linkage::Import {
+            let attrs = self.tcx.codegen_instance_attrs(instance.def);
+            let mut bits = 0u64;
+            for feature in self
+                .tcx
+                .sess
+                .internal_target_features
+                .iter()
+                .copied()
+                .chain(attrs.target_features.iter().map(|feature| feature.name))
+            {
+                bits |= feature_bit(feature.as_str());
+            }
+            let function = &mut self.module.funcs[id.index()];
+            function.target_features = bits;
+            function.inline = match attrs.inline {
+                rustc_attr_ir::InlineAttr::None => nanorust_ir::InlineHint::None,
+                rustc_attr_ir::InlineAttr::Hint => nanorust_ir::InlineHint::Hint,
+                rustc_attr_ir::InlineAttr::Never => nanorust_ir::InlineHint::Never,
+                _ => nanorust_ir::InlineHint::Always,
+            };
+            function.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
+        }
         Ok(id)
     }
 
@@ -234,5 +257,27 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn is_thread_local(&self, def_id: DefId) -> bool {
         self.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
+    }
+}
+
+pub fn feature_bit(name: &str) -> u64 {
+    use nanorust_ir::features::*;
+    match name {
+        "sse3" => SSE3,
+        "ssse3" => SSSE3,
+        "sse4.1" => SSE41,
+        "sse4.2" => SSE42,
+        "popcnt" => POPCNT,
+        "avx" => AVX,
+        "avx2" => AVX2,
+        "bmi1" => BMI1,
+        "bmi2" => BMI2,
+        "lzcnt" => LZCNT,
+        "sha" => SHA,
+        "aes" => AES,
+        "pclmulqdq" => PCLMULQDQ,
+        "fma" => FMA,
+        "neon" => NEON,
+        _ => 0,
     }
 }

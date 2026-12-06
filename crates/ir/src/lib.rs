@@ -16,7 +16,7 @@ pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData,
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 pub use link::{LinkError, link_modules};
 pub use module::{
-    AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
+    AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
 };
 pub use parse::{ParseError, ParseReason, parse_module};
 pub use print::{print_function, print_module};

@@ -7,6 +7,13 @@ named_enum!(CallConv {
     PreserveMost = "preserve_most",
 });
 
+named_enum!(InlineHint {
+    None = "inline_none",
+    Hint = "inline",
+    Always = "inline_always",
+    Never = "inline_never",
+});
+
 named_enum!(Linkage {
     Import = "import",
     Export = "export",
@@ -79,6 +86,8 @@ pub struct Function {
     pub linkage: Linkage,
     pub visibility: Visibility,
     pub target_features: u64,
+    pub inline: InlineHint,
+    pub cold: bool,
     pub body: Option<Body>,
 }
 
@@ -169,6 +178,8 @@ impl Module {
             linkage,
             visibility,
             target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
             body: None,
         });
         id

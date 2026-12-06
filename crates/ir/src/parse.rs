@@ -616,6 +616,17 @@ impl Parser {
             let bits = self.uint()?;
             target_features = u64::try_from(bits).or_else(|_| self.error(ParseReason::BadNumber { text: bits.to_string() }))?;
         }
+        let mut inline = crate::module::InlineHint::None;
+        if let Some(Token::Ident(text)) = self.peek()
+            && let Some(hint) = crate::module::InlineHint::from_name(text)
+        {
+            inline = hint;
+            self.at += 1;
+        }
+        let cold = self.is_keyword("cold");
+        if cold {
+            self.at += 1;
+        }
         let mut body_start = None;
         if self.is_punct('{') {
             body_start = Some(self.at);
@@ -640,6 +651,8 @@ impl Parser {
                 linkage,
                 visibility,
                 target_features,
+                inline,
+                cold,
                 body: None,
             },
             body_start,

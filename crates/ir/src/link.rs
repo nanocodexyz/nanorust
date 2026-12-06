@@ -71,6 +71,8 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
                     linkage: Linkage::Local,
                     visibility: function.visibility,
                     target_features: function.target_features,
+                    inline: function.inline,
+                    cold: function.cold,
                     body: None,
                 });
                 names.insert(name, SymbolRef::Func(id));
@@ -88,6 +90,9 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
                             slot.linkage = function.linkage;
                             slot.visibility = function.visibility;
                             slot.sig = function.sig.clone();
+                            slot.target_features = function.target_features;
+                            slot.inline = function.inline;
+                            slot.cold = function.cold;
                             func_source[id.index()] = Some((module_index, index));
                         }
                         Some(false) => {}
@@ -112,6 +117,8 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
                         linkage: function.linkage,
                         visibility: function.visibility,
                         target_features: function.target_features,
+                        inline: function.inline,
+                        cold: function.cold,
                         body: None,
                     });
                     names.insert(function.name.clone(), SymbolRef::Func(id));

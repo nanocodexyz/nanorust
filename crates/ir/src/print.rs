@@ -116,6 +116,12 @@ pub fn print_function(module: &Module, func: FuncId) -> String {
     if function.target_features != 0 {
         let _ = write!(out, " features 0x{:x}", function.target_features);
     }
+    if function.inline != crate::module::InlineHint::None {
+        let _ = write!(out, " {}", function.inline);
+    }
+    if function.cold {
+        out.push_str(" cold");
+    }
     let Some(body) = &function.body else {
         out.push('\n');
         return out;
