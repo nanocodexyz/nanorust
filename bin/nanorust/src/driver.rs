@@ -154,6 +154,40 @@ pub fn summarize(log: &Path) -> Option<String> {
     Some(line)
 }
 
+fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, ws: &str, cargo_args: &[String]) -> Option<String> {
+    let lock = fs::read(Path::new(ws).join("Cargo.lock")).ok()?;
+    let mut hasher = nanorust::sha256::Sha256::new();
+    hasher.field("ws", ws.as_bytes());
+    hasher.field("toolchain", toolchain.as_bytes());
+    hasher.field("lock", &lock);
+    let cached = config.home.join("hostsets").join(hasher.finish().hex());
+    if let Ok(text) = fs::read_to_string(&cached) {
+        return Some(text.trim().to_string());
+    }
+    let mut command = Command::new(cargo);
+    command
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(Path::new(ws).join("Cargo.toml"))
+        .args(
+            cargo_args
+                .iter()
+                .filter(|arg| matches!(arg.as_str(), "--locked" | "--offline" | "--frozen")),
+        )
+        .env("RUSTUP_TOOLCHAIN", toolchain)
+        .env("RUSTC", rustc)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let output = command.output().ok().filter(|output| output.status.success())?;
+    let names = nanorust::hostset::host_crates(&String::from_utf8_lossy(&output.stdout))
+        .ok()?
+        .join(",");
+    let _ = fs::create_dir_all(cached.parent()?);
+    let _ = crate::store::write_atomic(&cached, format!("{names}\n").as_bytes(), 0o644);
+    Some(names)
+}
+
 pub struct Prepared {
     pub command: Command,
     pub log: PathBuf,
@@ -241,6 +275,28 @@ pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Resul
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
     if let Some(ws) = &ws {
         command.env("NANORUST_WS", ws);
+    }
+    let host_opt = std::env::var("NANORUST_HOST_OPT").map_or(true, |value| value != "0");
+    if let Some(ws) = &ws
+        && host_opt
+        && !llvm
+        && config.mode == nanorust::policy::Mode::Auto
+        && std::env::var_os("NANORUST_HOST_CRATES").is_none()
+    {
+        let clock = Instant::now();
+        let names = host_crates(&config, &cargo, &rustc, &environment.toolchain, ws, cargo_args);
+        if config.debug {
+            eprintln!(
+                "nanorust: debug: {} host crates built optimized ({:.2}s)",
+                names
+                    .as_deref()
+                    .map_or(0, |names| names.split(',').filter(|name| !name.is_empty()).count()),
+                clock.elapsed().as_secs_f64()
+            );
+        }
+        if let Some(names) = names {
+            command.env("NANORUST_HOST_CRATES", names);
+        }
     }
     if llvm {
         command.env("NANORUST_MODE", "llvm");

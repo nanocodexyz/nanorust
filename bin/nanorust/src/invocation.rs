@@ -378,6 +378,27 @@ pub fn parse(args: &[String]) -> Result<Invocation, Probe> {
 }
 
 impl Invocation {
+    pub fn codegen_option(&self, name: &str) -> Option<String> {
+        let mut found = None;
+        let mut index = 0usize;
+        while index < self.args.len() {
+            let arg = self.args[index].as_str();
+            let value = if arg == "-C" || arg == "--codegen" {
+                index += 1;
+                self.args.get(index).map(String::as_str)
+            } else {
+                arg.strip_prefix("-C").or_else(|| arg.strip_prefix("--codegen="))
+            };
+            if let Some((key, setting)) = value.and_then(|value| value.split_once('='))
+                && key.replace('_', "-") == name
+            {
+                found = Some(setting.to_string());
+            }
+            index += 1;
+        }
+        found
+    }
+
     pub fn is_build_script(&self) -> bool {
         self.crate_name.starts_with("build_script_")
     }

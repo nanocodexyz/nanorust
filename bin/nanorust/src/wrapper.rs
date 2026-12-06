@@ -869,7 +869,40 @@ fn log_event(
     }
 }
 
+pub const HOST_OPT_LEVEL: &str = "2";
+
+fn host_speed(args: &[String]) -> Option<Vec<String>> {
+    let crates = std::env::var("NANORUST_HOST_CRATES").ok()?;
+    let invocation = invocation::parse(args).ok()?;
+    let listed = crates.split(',').any(|name| name == invocation.crate_name);
+    if !listed || invocation.test || invocation.is_build_script() || invocation.is_proc_macro() || !invocation.generates_code() {
+        return None;
+    }
+    let config = Config::from_env();
+    let llvm_listed = config.llvm_crates.iter().any(|name| name == &invocation.crate_name || name == "*");
+    if invocation.codegen_backend.is_some() || config.mode == policy::Mode::Llvm || llvm_listed {
+        return None;
+    }
+    let unoptimized = invocation.codegen_option("opt-level").is_none_or(|level| level == "0");
+    let undebugged = invocation
+        .codegen_option("debuginfo")
+        .is_none_or(|level| matches!(level.as_str(), "0" | "none" | "false" | "no" | "n"));
+    if !unoptimized || !undebugged {
+        return None;
+    }
+    let mut rewritten = args.to_vec();
+    rewritten.push("-C".to_string());
+    rewritten.push(format!("opt-level={HOST_OPT_LEVEL}"));
+    if invocation.codegen_option("debug-assertions").is_none() {
+        rewritten.push("-C".to_string());
+        rewritten.push("debug-assertions=on".to_string());
+    }
+    Some(rewritten)
+}
+
 pub fn run(rustc: &str, args: &[String]) -> i32 {
+    let host_args = host_speed(args);
+    let args = host_args.as_deref().unwrap_or(args);
     let invocation = match invocation::parse(args) {
         Ok(invocation) => invocation,
         Err(_) if args.iter().any(|arg| arg == "-vV") => return version_with_backend(rustc, args),

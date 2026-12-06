@@ -11,6 +11,13 @@ crates whose profile wants LLVM bitcode (LTO), crates listed in `NANORUST_LLVM_C
 crate when no backend is installed for the toolchain being wrapped. Everything else gets
 `-Zcodegen-backend=<librustc_codegen_nanorust.so>`.
 
+Build scripts and proc macros run during the build, so the crates they link are on its critical path.
+Before cargo starts, the driver reads `cargo metadata` (cached per workspace and `Cargo.lock`) and
+lists every library reachable from a build-dependency edge or a proc macro in `NANORUST_HOST_CRATES`.
+A listed crate compiled without optimization and without debuginfo gets `-C opt-level=2` (and
+`-C debug-assertions=on` unless the profile set it, so `cfg(debug_assertions)` and overflow checks
+stay as they were). `NANORUST_HOST_OPT=0` turns this off.
+
 `-Zcodegen-backend` is a tracked option: it changes the crate's SVH. A nanorust attempt is therefore
 buffered (cargo sees neither diagnostics nor the rmeta notification until it succeeded). On a
 refusal (`nanorust: unsupported: <construct>` in rustc's stderr), a panic, a signal or a failed link the
@@ -81,7 +88,8 @@ thread ids masked. One AGREE/DISAGREE line names the crates nanorust compiled an
     nanorust store stats|gc|verify    contents and hit rate; LRU eviction to --max-size; rehash everything
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
-`NANORUST_TOOLCHAIN`, `NANORUST_DEBUG=1` (one line per crate), `NANORUST_QUIET=1` (no summary).
+`NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),
+`NANORUST_QUIET=1` (no summary).
 
 ## For the simulator
 
