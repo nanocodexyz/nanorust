@@ -778,7 +778,19 @@ fn main() -> ExitCode {
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }
     if let Some(repo) = &options.incr_corpus {
-        return incr_corpus::run(repo, options.seeds, &options.nanorust, options.keep);
+        let settings = match settings(&options) {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!("nanorust-sim: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let driver = incr_corpus::Driver {
+            nanorust: settings.driver.clone(),
+            backend: settings.toolchain.nanorust.clone(),
+            toolchain: incr::toolchain_name(&settings.toolchain.rustc),
+        };
+        return incr_corpus::run(repo, options.seeds, &driver, options.keep);
     }
     if let Some(corpus) = &options.corpus {
         return run_corpus(&options, corpus);

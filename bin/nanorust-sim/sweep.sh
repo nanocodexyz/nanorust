@@ -19,4 +19,10 @@ SIM=target/release/nanorust-sim
 "$SIM" --seeds "0..$RUST_SEEDS" --check syntax "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$RUST_SEEDS" --check export "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$(( RUST_SEEDS * 3 ))" --check front "${SCOREBOARD[@]}"
+for repo in ${SIM_INCR_CORPUS:-$HOME/corpus/nanoversion $HOME/work/nanoversion}; do
+  if [ -f "$repo/Cargo.toml" ]; then
+    "$SIM" --incr-corpus "$repo" --seeds "0..${INCR_CORPUS_SEEDS:-2}"
+    break
+  fi
+done
 "$SIM" --canaries

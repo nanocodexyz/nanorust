@@ -186,9 +186,19 @@ enum Outcome {
     NotBuilt(String),
 }
 
-fn probe_build(nanorust: &Path, ws: &Path, package: &str, home: &Path, target: &Path) -> Result<Outcome, String> {
-    let mut command = Command::new(nanorust);
+pub struct Driver {
+    pub nanorust: PathBuf,
+    pub backend: Option<PathBuf>,
+    pub toolchain: String,
+}
+
+fn probe_build(driver: &Driver, ws: &Path, package: &str, home: &Path, target: &Path) -> Result<Outcome, String> {
+    let mut command = Command::new(&driver.nanorust);
+    if let Some(backend) = &driver.backend {
+        command.env("NANORUST_BACKEND", backend).env("NANORUST_BACKEND_BY_PATH", "1");
+    }
     command
+        .env("NANORUST_TOOLCHAIN", &driver.toolchain)
         .current_dir(ws)
         .args(["test", "--offline", "-p", package, "--lib", "--", "sim_probe::probe", "--exact"])
         .env("NANORUST_HOME", home)
@@ -255,8 +265,7 @@ fn neutral_edit(edit: Edit, file: &Path, prng: &mut Prng, step: u64) -> Result<(
     std::fs::write(file, new).map_err(|error| format!("write: {error}"))
 }
 
-pub fn run(repo: &Path, seeds: (u64, u64), nanorust: &Path, keep: bool) -> ExitCode {
-    let nanorust = std::fs::canonicalize(nanorust).unwrap_or_else(|_| nanorust.to_path_buf());
+pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitCode {
     let all = packages(repo);
     if all.is_empty() {
         eprintln!("nanorust-sim: no library packages under {}", repo.display());
@@ -303,7 +312,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), nanorust: &Path, keep: bool) -> ExitC
             let mut value = 0u64;
             set_value(&ws.join(&source_dir).join("src/lib.rs"), value, inline)?;
             set_test(&ws.join(&tested_dir).join("src/lib.rs"), &path)?;
-            match probe_build(&nanorust, &ws, &tested.name, &home, &target)? {
+            match probe_build(driver, &ws, &tested.name, &home, &target)? {
                 Outcome::Ran { passed: true, .. } => {}
                 Outcome::Ran { passed: false, .. } => return Err("initial probe failed".to_string()),
                 Outcome::NotBuilt(detail) => return Err(format!("initial build: {detail}")),
@@ -334,7 +343,7 @@ pub fn run(repo: &Path, seeds: (u64, u64), nanorust: &Path, keep: bool) -> ExitC
                     }
                 }
                 history.push(format!("{edit:?}"));
-                let (passed, compiled) = match probe_build(&nanorust, &ws, &tested.name, &home, &target)? {
+                let (passed, compiled) = match probe_build(driver, &ws, &tested.name, &home, &target)? {
                     Outcome::Ran { passed, compiled } => (passed, compiled),
                     Outcome::NotBuilt(detail) => {
                         let Some((file, bytes)) = undo.filter(|_| edit == Edit::Body) else {

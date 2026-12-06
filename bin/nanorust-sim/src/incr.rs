@@ -646,7 +646,7 @@ enum BuildError {
     Timeout,
 }
 
-fn toolchain_name(rustc: &Path) -> String {
+pub fn toolchain_name(rustc: &Path) -> String {
     rustc
         .parent()
         .and_then(Path::parent)
