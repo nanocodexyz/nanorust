@@ -112,6 +112,25 @@ fn prepare(config: &Config, program: &Digest) -> Result<Context, String> {
 
     let env = derive::script_env(&roots, &Machine { store: &store });
     let pre_key = key::script_key(&toolchain.version, program, &env);
+    if let Ok(directory) = std::env::var("NANORUST_DEBUG_KEYS") {
+        let mut text = format!(
+            "program {}
+",
+            program.hex()
+        );
+        for (name, value) in &env {
+            text.push_str(&format!(
+                "{name}={value}
+"
+            ));
+        }
+        let name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+        let _ = write_atomic(
+            &Path::new(&directory).join(format!("{name}-{}", std::process::id())),
+            text.as_bytes(),
+            0o644,
+        );
+    }
     Ok(Context {
         store,
         roots,

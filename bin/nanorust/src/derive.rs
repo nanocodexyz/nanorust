@@ -44,7 +44,11 @@ pub const DRIVER_VARIABLES: [&str; 36] = [
     "NANORUST_JOURNAL",
     "NANORUST_COMPONENTS",
     "NANORUST_UNITS_DIR",
+<<<<<<< HEAD
     "NANORUST_TIMING",
+=======
+    "NANORUST_DEBUG_KEYS",
+>>>>>>> a55b033 (feat(nanorust): NANORUST_DEBUG_KEYS writes each build-script run's key inputs)
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
