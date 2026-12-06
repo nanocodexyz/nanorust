@@ -21,8 +21,12 @@ pub struct Program {
 }
 
 pub fn parse_file(path: &str, source: String) -> Result<SourceFile, String> {
+    parse_edition(path, source, nanorust_syntax::Edition::E2024)
+}
+
+pub fn parse_edition(path: &str, source: String, edition: nanorust_syntax::Edition) -> Result<SourceFile, String> {
     let mut file = nanorust_syntax::File::default();
-    if let Some(error) = file.parse(&source, nanorust_syntax::Edition::E2024) {
+    if let Some(error) = file.parse(&source, edition) {
         return Err(format!("{path}: parse error {error:?}"));
     }
     Ok(SourceFile {
@@ -32,11 +36,11 @@ pub fn parse_file(path: &str, source: String) -> Result<SourceFile, String> {
     })
 }
 
-pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str) -> Option<SourceFile>, clock: &mut dyn FnMut() -> u64) -> R<Program> {
+pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>, clock: &mut dyn FnMut() -> u64) -> R<Program> {
     let mut world = World::new();
     let mut items = Items::default();
     let root_node = root.file.ast.root();
-    items.files.push(root);
+    items.push_file(root, String::new());
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
     lower_signatures(&mut world, &mut items)?;
     let mut module = Module::new();

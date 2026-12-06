@@ -32,6 +32,32 @@ pub struct Items {
     pub pending: Vec<(u32, u32)>,
     pub impl_counts: HashMap<u32, u32>,
     pub signature_errors: Vec<(u32, Error)>,
+    pub prefixes: Vec<String>,
+    pub keys: Vec<HashMap<u32, String>>,
+    pub cfg: Option<Vec<(String, Option<String>)>>,
+}
+
+impl Items {
+    pub fn push_file(&mut self, file: SourceFile, prefix: String) -> u32 {
+        let mut found = Vec::new();
+        nanorust_syntax::identity::items(&file.source, &file.file.tokens, &file.file.ast, &mut found);
+        let keys = found
+            .into_iter()
+            .filter(|item| !item.key.is_empty())
+            .map(|item| (item.node, item.key))
+            .collect();
+        let index = self.files.len() as u32;
+        self.files.push(file);
+        self.prefixes.push(prefix);
+        self.keys.push(keys);
+        index
+    }
+
+    pub fn def_key(&self, world: &World, def: u32) -> Option<String> {
+        let file = *self.def_file.get(&def)? as usize;
+        let key = self.keys[file].get(&world.def_node[def as usize])?;
+        Some(format!("{}{key}", self.prefixes[file]))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,14 +166,7 @@ fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, se
 
 pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
     let first = seg_name(src, *segs.first()?);
-    let local = world.ext.local_rec;
-    let known = matches!(first, "std" | "core" | "alloc")
-        || world
-            .ext
-            .recs
-            .iter()
-            .enumerate()
-            .any(|(index, rec)| Some(index as u16) != local && rec.krate() == first);
+    let known = matches!(first, "std" | "core" | "alloc") || world.ext.krates.contains(first);
     if !known || world.ext.recs.is_empty() {
         return None;
     }
@@ -231,7 +250,7 @@ pub fn collect(
     file: u32,
     root: u32,
     module: u32,
-    load: &mut dyn FnMut(&str, &str) -> Option<SourceFile>,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
 ) -> R<()> {
     let item_nodes = {
         let src = items.files[file as usize].src();
@@ -258,7 +277,7 @@ pub fn collect(
                 .map(|token| src.ident(token).to_string());
             (kind, name, items.files[file as usize].path.clone())
         };
-        if src_attrs_cfg_test(items, file, node) {
+        if cfg_off(&items.files[file as usize].src(), items.cfg.as_deref(), node) {
             continue;
         }
         let name = name_token.as_deref().map(|text| world.syms.intern(text));
@@ -359,12 +378,16 @@ pub fn collect(
                     collect(world, items, file, node, def, load)?;
                 } else {
                     let text = world.syms.str(name).to_string();
-                    let Some(loaded) = load(&src_path, &text) else {
+                    let declared = match items.keys[file as usize].get(&node) {
+                        Some(key) => key.clone(),
+                        None => format!("mod {text}"),
+                    };
+                    let prefix = format!("{}{declared}::", items.prefixes[file as usize]);
+                    let Some(loaded) = load(&src_path, &text, &prefix) else {
                         return unsupported("module file not found", node);
                     };
-                    let index = items.files.len() as u32;
                     let root = loaded.file.ast.root();
-                    items.files.push(loaded);
+                    let index = items.push_file(loaded, prefix);
                     collect(world, items, index, root, def, load)?;
                 }
             }
@@ -381,6 +404,7 @@ pub fn collect(
                     src.children(node)
                         .into_iter()
                         .filter(|child| matches!(src.kind(*child), N::ItemFn | N::ItemConst | N::ItemType))
+                        .filter(|child| !cfg_off(&src, items.cfg.as_deref(), *child))
                         .map(|child| {
                             let keyword = match src.kind(child) {
                                 N::ItemFn => T::KwFn,
@@ -418,22 +442,84 @@ pub fn collect(
     Ok(())
 }
 
-fn src_attrs_cfg_test(items: &Items, file: u32, node: u32) -> bool {
-    let src = items.files[file as usize].src();
+pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -> bool {
     for child in src.children(node) {
-        if src.kind(child) == N::Attr {
-            let lo = src.lo(child);
-            let hi = src.hi(child);
-            let words: Vec<&str> = (lo..hi)
-                .filter(|token| src.tok(*token) == T::Ident)
-                .map(|token| src.text(token))
-                .collect();
-            if words.first() == Some(&"cfg") && words.contains(&"test") && !words.contains(&"not") {
-                return true;
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        let lo = src.lo(child);
+        let hi = src.hi(child);
+        let Some(at) = (lo..hi).find(|token| src.tok(*token) == T::Ident) else {
+            continue;
+        };
+        if src.text(at) != "cfg" || at + 1 >= hi || src.tok(at + 1) != T::OpenParen {
+            continue;
+        }
+        let Some(close) = matching(src, at + 1, hi) else { continue };
+        let value = match cfg {
+            Some(cfg) => cfg_value(src, at + 2, close, cfg).map(|(value, _)| value),
+            None => {
+                let words: Vec<&str> = (at + 2..close)
+                    .filter(|token| src.tok(*token) == T::Ident)
+                    .map(|token| src.text(token))
+                    .collect();
+                Some(!(words.contains(&"test") && !words.contains(&"not")))
             }
+        };
+        if value == Some(false) {
+            return true;
         }
     }
     false
+}
+
+fn matching(src: &Src, open: u32, end: u32) -> Option<u32> {
+    let mut depth = 0u32;
+    for at in open..end {
+        let kind = src.tok(at);
+        if kind.is_open() {
+            depth += 1;
+        } else if kind.is_close() {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+fn cfg_value(src: &Src, at: u32, end: u32, cfg: &[(String, Option<String>)]) -> Option<(bool, u32)> {
+    if at >= end || src.tok(at) != T::Ident {
+        return None;
+    }
+    let name = src.text(at);
+    let next = at + 1;
+    if next < end && src.tok(next) == T::OpenParen && matches!(name, "all" | "any" | "not") {
+        let close = matching(src, next, end)?;
+        let mut values = Vec::new();
+        let mut inner = next + 1;
+        while inner < close {
+            let (value, after) = cfg_value(src, inner, close, cfg)?;
+            values.push(value);
+            inner = after;
+            if inner < close && src.tok(inner) == T::Comma {
+                inner += 1;
+            }
+        }
+        let value = match name {
+            "all" => values.iter().all(|value| *value),
+            "any" => values.iter().any(|value| *value),
+            _ => !*values.first()?,
+        };
+        return Some((value, close + 1));
+    }
+    if next + 1 < end && src.tok(next) == T::Eq {
+        let literal = src.text(next + 1).trim_matches('"');
+        let value = cfg.iter().any(|(key, value)| key == name && value.as_deref() == Some(literal));
+        return Some((value, next + 2));
+    }
+    Some((cfg.iter().any(|(key, value)| key == name && value.is_none()), next))
 }
 
 fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, module: u32) {

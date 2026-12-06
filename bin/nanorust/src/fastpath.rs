@@ -1,6 +1,8 @@
-use nanorust_front::collect::SourceFile;
+use nanorust_front::splice::{DiskSources, Target, compile_bodies};
 use nanorust_ir::Signature;
-use std::collections::HashMap;
+use nanorust_syntax::Edition;
+use nanorust_syntax::crate_table;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -34,26 +36,6 @@ fn leak(path: &Path) -> Result<&'static [u8], String> {
     }
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(Box::leak(bytes.into_boxed_slice()))
-}
-
-fn load(parent: &str, name: &str) -> Option<SourceFile> {
-    let parent_path = Path::new(parent);
-    let directory = parent_path.parent()?;
-    let stem = parent_path.file_stem()?.to_str()?;
-    let candidates = if matches!(stem, "lib" | "main" | "mod") {
-        vec![directory.join(format!("{name}.rs")), directory.join(name).join("mod.rs")]
-    } else {
-        vec![
-            directory.join(stem).join(format!("{name}.rs")),
-            directory.join(stem).join(name).join("mod.rs"),
-        ]
-    };
-    for candidate in candidates {
-        if let Ok(source) = fs::read_to_string(&candidate) {
-            return nanorust_front::program::parse_file(candidate.to_str()?, source).ok();
-        }
-    }
-    None
 }
 
 fn panics(session: &Path) -> Result<HashMap<String, (String, Signature)>, String> {
@@ -123,19 +105,20 @@ pub fn dry_run(session: &Path, exports: &Path, root_file: &str, changed: &[Strin
         }
     }
     let panics = panics(session)?;
-    let source = fs::read_to_string(root_file).map_err(|error| format!("{root_file}: {error}"))?;
-    let root = nanorust_front::program::parse_file(root_file, source)?;
-    let mut loader = load;
-    let splice = nanorust_front::splice::splice_crate(root, &mut loader, record, deps, panics, overflow_checks)
-        .map_err(|error| format!("crate refused: {}", error.what()))?;
+    let table = crate_table::build(root_file, Edition::E2024, "", &mut DiskSources).map_err(|error| format!("crate table: {error:?}"))?;
+    let only: HashSet<String> = changed.iter().cloned().collect();
+    let target = Target {
+        record,
+        deps,
+        panic_symbols: panics,
+        overflow_checks,
+        cfg: None,
+    };
+    let splice =
+        compile_bodies(&table, &mut DiskSources, target, Some(&only)).map_err(|error| format!("crate refused: {}", error.what()))?;
     let changed_refused: Vec<String> = splice
         .refused
         .iter()
-        .filter(|(path, _)| {
-            changed
-                .iter()
-                .any(|name| path.ends_with(&format!("::{name}")) || path.contains(&format!("::{name} ")))
-        })
         .map(|(path, error)| format!("{path}: {}", error.what()))
         .collect();
     Ok(DryRun {

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::time::Instant;
 
-fn loader(base: String) -> impl FnMut(&str, &str) -> Option<SourceFile> {
-    move |parent: &str, name: &str| {
+fn loader(base: String) -> impl FnMut(&str, &str, &str) -> Option<SourceFile> {
+    move |parent: &str, name: &str, _: &str| {
         let parent_path = std::path::Path::new(parent);
         let dir = parent_path.parent()?;
         let stem = parent_path.file_stem()?.to_str()?;
@@ -130,12 +130,34 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let source = std::fs::read_to_string(&path).expect("read");
-            let root = parse_file(&path, source).expect("parse");
             let started = Instant::now();
-            let mut load = loader(path.clone());
-            let result =
-                nanorust_front::splice::splice_crate(root, &mut load, local.expect("local record"), deps, Default::default(), true);
+            let table = nanorust_syntax::crate_table::build(&path, Edition::E2024, "", &mut nanorust_front::splice::DiskSources)
+                .expect("crate table");
+            let only: Option<std::collections::HashSet<String>> = std::env::var("NANORUST_FRONT_ONLY")
+                .ok()
+                .map(|keys| keys.split(',').map(str::to_string).collect());
+            let mut cfg: Vec<(String, Option<String>)> = ["unix", "debug_assertions", "overflow_checks"]
+                .iter()
+                .map(|name| (name.to_string(), None))
+                .collect();
+            for (name, value) in [
+                ("target_os", std::env::consts::OS),
+                ("target_family", std::env::consts::FAMILY),
+                ("target_arch", std::env::consts::ARCH),
+                ("target_pointer_width", "64"),
+                ("target_endian", "little"),
+                ("panic", "unwind"),
+            ] {
+                cfg.push((name.to_string(), Some(value.to_string())));
+            }
+            let target = nanorust_front::splice::Target {
+                record: local.expect("local record"),
+                deps,
+                panic_symbols: Default::default(),
+                overflow_checks: true,
+                cfg: Some(cfg),
+            };
+            let result = nanorust_front::splice::compile_bodies(&table, &mut nanorust_front::splice::DiskSources, target, only.as_ref());
             let elapsed = started.elapsed();
             match result {
                 Ok(splice) => {
@@ -146,6 +168,19 @@ fn main() -> ExitCode {
                         splice.stats,
                         elapsed.as_secs_f64() * 1e3
                     );
+                    let phases: Vec<String> = splice
+                        .phases
+                        .iter()
+                        .skip(1)
+                        .map(|(name, _, ms)| format!("{name} {ms:.1}"))
+                        .collect();
+                    println!("phases ms: {}", phases.join(", "));
+                    let mut keys: Vec<(&String, &String)> = splice.keys.iter().map(|(symbol, key)| (key, symbol)).collect();
+                    keys.sort();
+                    for (key, symbol) in keys {
+                        let known = table.entries.iter().any(|entry| entry.key == *key);
+                        println!("key {key} {symbol}{}", if known { "" } else { " (not in the crate table)" });
+                    }
                     let source = std::fs::read_to_string(&args[2]).expect("read");
                     let mut file = File::default();
                     file.parse(&source, Edition::E2024);

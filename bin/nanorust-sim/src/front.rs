@@ -1200,7 +1200,7 @@ fn check_source(seed: u64, settings: &Settings, dir: &std::path::Path, source: &
         stats.abnormal_exits += 1;
     }
     let root = parse_file(FILE_NAME, source.to_string()).map_err(|error| violation("FrontParse", seed, error, source))?;
-    let mut load = |_: &str, _: &str| None;
+    let mut load = |_: &str, _: &str, _: &str| None;
     let mut clock = || 0u64;
     let program = build(root, &mut load, &mut clock).map_err(|error| violation("FrontRefusesCrate", seed, format!("{error:?}"), source))?;
     for outcome in &program.outcomes {

@@ -249,4 +249,5 @@ dependencies = [
  "nanorust-lto",
  "nanorust-opt",
  "nanorust-sim-core",
+ "nanorust-syntax",
 ]

@@ -6,36 +6,98 @@ use crate::ty::Ty;
 use crate::world::{DefKind, World};
 use crate::{Error, R};
 use nanorust_ir::{Body, DataId, FuncId, InstData, Linkage, Module, Signature, Visibility};
-use std::collections::HashMap;
+use nanorust_syntax::crate_table::{FILE_KEY, Sources, Table};
+use std::collections::{HashMap, HashSet};
 
 pub struct Splice {
     pub module: Module,
     pub bodies: HashMap<String, FuncId>,
+    pub keys: HashMap<String, String>,
     pub refused: Vec<(String, Error)>,
     pub stats: ImportStats,
+    pub phases: Vec<(&'static str, std::time::Instant, f64)>,
+}
+
+fn lap(phases: &mut Vec<(&'static str, std::time::Instant, f64)>, name: &'static str) {
+    let now = std::time::Instant::now();
+    let ms = (now - phases[phases.len() - 1].1).as_secs_f64() * 1e3;
+    phases.push((name, now, ms));
+}
+
+pub struct DiskSources;
+
+impl Sources for DiskSources {
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        std::path::Path::new(path).is_file()
+    }
+}
+
+fn read_source(sources: &mut dyn Sources, path: &str, edition: nanorust_syntax::Edition) -> Option<SourceFile> {
+    let text = String::from_utf8(sources.read(path)?).ok()?;
+    crate::program::parse_edition(path, text, edition).ok()
+}
+
+pub struct Target {
+    pub record: &'static [u8],
+    pub deps: Vec<&'static [u8]>,
+    pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub overflow_checks: bool,
+    pub cfg: Option<Vec<(String, Option<String>)>>,
+}
+
+pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, only: Option<&HashSet<String>>) -> R<Splice> {
+    let mut files: HashMap<&str, &str> = HashMap::new();
+    for entry in &table.entries {
+        let Some(prefix) = entry.key.strip_suffix(FILE_KEY) else { continue };
+        let Some(file) = table.files.get(entry.file as usize).filter(|file| file.present) else {
+            continue;
+        };
+        files.entry(prefix).or_insert(&file.path);
+    }
+    let edition = table.edition;
+    let root = read_source(sources, &table.root, edition).ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
+    let mut load = |_: &str, _: &str, prefix: &str| read_source(sources, files.get(prefix)?, edition);
+    splice_crate(root, &mut load, target, only)
 }
 
 pub fn splice_crate(
     root: SourceFile,
-    load: &mut dyn FnMut(&str, &str) -> Option<SourceFile>,
-    record: &'static [u8],
-    deps: Vec<&'static [u8]>,
-    panic_symbols: HashMap<String, (String, Signature)>,
-    overflow_checks: bool,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    target: Target,
+    only: Option<&HashSet<String>>,
 ) -> R<Splice> {
+    let mut phases = vec![("start", std::time::Instant::now(), 0.0)];
     let mut world = World::new();
-    world.overflow_checks = overflow_checks;
-    world.panic_symbols = panic_symbols;
-    crate::import::load(&mut world, record, deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
-    let mut items = Items::default();
+    world.overflow_checks = target.overflow_checks;
+    world.panic_symbols = target.panic_symbols;
+    crate::import::load(&mut world, target.record, target.deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
+    lap(&mut phases, "load records");
+    let mut items = Items {
+        cfg: target.cfg,
+        ..Items::default()
+    };
     let root_node = root.file.ast.root();
-    items.files.push(root);
+    items.push_file(root, String::new());
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
+    lap(&mut phases, "collect");
     lower_signatures(&mut world, &mut items)?;
+    lap(&mut phases, "signatures");
     let stats = import_local(&mut world).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
+    lap(&mut phases, "import local");
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
+    let wanted = |world: &World, items: &Items, def: u32| match only {
+        Some(only) => items.def_key(world, def).is_some_and(|key| only.contains(&key)),
+        None => true,
+    };
     for (def, error) in std::mem::take(&mut items.signature_errors) {
+        if !wanted(&world, &items, def) {
+            continue;
+        }
         let mut label = format!("signature of {}", world.path(def));
         let file = items.def_file[&def];
         let src = items.files[file as usize].src();
@@ -49,12 +111,16 @@ pub fn splice_crate(
         refused.push((label, error));
     }
     for def in items.bodies.clone() {
+        if !wanted(&world, &items, def) {
+            continue;
+        }
         let mut cx = Cx::new(&mut world, &items, def);
         match cx.check_fn() {
             Ok(()) => checked.push(cx.t),
             Err(error) => refused.push((world.path(def), error)),
         }
     }
+    lap(&mut phases, "check");
     let mut module = Module::new();
     let mut ctx = Ctx {
         fns: HashMap::new(),
@@ -64,21 +130,18 @@ pub fn splice_crate(
         file_names: items.files.iter().map(|file| file.path.clone()).collect(),
     };
     let unit = crate::ty::Tys::UNIT;
-    let mut entries: Vec<(u32, u32)> = world
-        .monos
-        .iter()
-        .filter(|((_, args), _)| *args == unit)
-        .map(|((def, _), mono)| (*def, *mono))
-        .collect();
-    entries.sort();
-    for (def, mono) in entries {
-        if !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
+    for t in &checked {
+        if world.def_params[t.def as usize] != 0 || !matches!(world.kind(t.def), DefKind::Fn | DefKind::AssocFn) {
             continue;
         }
+        let Some(mono) = world.ext_mono(t.def, unit) else { continue };
         let mono = world.mono[mono as usize].clone();
-        let func = module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default);
+        let func = match module.func_by_name(&mono.symbol) {
+            Some(func) => func,
+            None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
+        };
         ctx.fns.insert(
-            def,
+            t.def,
             FnAbi {
                 can_unwind: mono.can_unwind,
                 func,
@@ -90,14 +153,9 @@ pub fn splice_crate(
             },
         );
     }
+    lap(&mut phases, "declare");
     let mut bodies = HashMap::new();
-    let mut instances: Vec<(u32, Ty, u32)> = world
-        .monos
-        .iter()
-        .filter(|((_, args), _)| *args != crate::ty::Tys::UNIT)
-        .map(|((def, args), mono)| (*def, *args, *mono))
-        .collect();
-    instances.sort();
+    let mut keys = HashMap::new();
     for t in &checked {
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
@@ -112,11 +170,8 @@ pub fn splice_crate(
                 }
             }
         } else {
-            for (def, args, mono) in &instances {
-                if *def != t.def || !world.mono[*mono as usize].local {
-                    continue;
-                }
-                let mono = world.mono[*mono as usize].clone();
+            for (args, mono) in world.local_instances(t.def) {
+                let mono = world.mono[mono as usize].clone();
                 let func = match module.func_by_name(&mono.symbol) {
                     Some(func) => func,
                     None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
@@ -130,7 +185,7 @@ pub fn splice_crate(
                     arg_casts: mono.arg_casts.clone(),
                     ret_cast: mono.ret_cast.clone(),
                 };
-                jobs.push((abi, world.tys.args_of(*args).to_vec()));
+                jobs.push((abi, world.tys.args_of(args).to_vec()));
             }
             if jobs.is_empty() {
                 refused.push((
@@ -145,24 +200,37 @@ pub fn splice_crate(
                 Ok(body) => {
                     module.funcs[abi.func.index()].body = Some(body);
                     module.funcs[abi.func.index()].linkage = Linkage::Export;
-                    bodies.insert(module.funcs[abi.func.index()].name.clone(), abi.func);
+                    let name = module.funcs[abi.func.index()].name.clone();
+                    if let Some(key) = items.def_key(&world, t.def) {
+                        keys.insert(name.clone(), key);
+                    }
+                    bodies.insert(name, abi.func);
                 }
                 Err(error) => refused.push((path.clone(), error)),
             }
         }
     }
+    lap(&mut phases, "lower");
     let mut verified = HashMap::new();
     for (name, func) in bodies {
         match nanorust_ir::verify_function(&module, func) {
             Ok(()) => {
                 verified.insert(name, func);
             }
-            Err(_) => refused.push((name, Error::Unsupported("front end produced IR that does not verify", u32::MAX))),
+            Err(_) => {
+                keys.remove(&name);
+                refused.push((name, Error::Unsupported("front end produced IR that does not verify", u32::MAX)))
+            }
         }
+    }
+    lap(&mut phases, "verify");
+    let mut by_path: HashMap<String, u32> = HashMap::new();
+    for def in items.bodies.iter().rev() {
+        by_path.insert(world.path(*def), *def);
     }
     for (path, error) in refused.iter_mut() {
         let node = error.node();
-        let Some(def) = items.bodies.iter().copied().find(|def| world.path(*def) == *path) else {
+        let Some(&def) = by_path.get(path.as_str()) else {
             continue;
         };
         let file = items.def_file[&def];
@@ -178,11 +246,14 @@ pub fn splice_crate(
             path.push_str(&format!(" [{snippet}]"));
         }
     }
+    lap(&mut phases, "refusals");
     refused.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Splice {
         module,
         bodies: verified,
+        keys,
         refused,
+        phases,
         stats,
     })
 }

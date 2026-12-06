@@ -11,6 +11,7 @@ pub struct ImportStats {
     pub layouts: u32,
     pub monos: u32,
     pub signatures_differ: u32,
+    pub ambiguous: u32,
     pub layout_failures: Vec<String>,
 }
 
@@ -261,11 +262,25 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         }
     }
     let mut matched: Vec<(u32, u32)> = Vec::new();
+    let mut local_paths: Vec<(u32, String, bool)> = Vec::new();
+    let mut seen: HashMap<String, u32> = HashMap::new();
     for def in 1..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def) {
             continue;
         }
         let path = local_path(world, def, &krate);
+        let value = matches!(
+            world.kind(def),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Const | DefKind::AssocConst | DefKind::Static
+        );
+        *seen.entry(format!("{path}#{value}")).or_default() += 1;
+        local_paths.push((def, path, value));
+    }
+    for (def, path, value) in local_paths {
+        if seen[&format!("{path}#{value}")] > 1 {
+            stats.ambiguous += 1;
+            continue;
+        }
         if let Some(found) = by_path.get(&path) {
             let hash = rec.def_hash(*found);
             world.ext.def_of_hash.insert(hash, def);
@@ -303,36 +318,7 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         world.layout_of.insert(ty, id);
         stats.layouts += 1;
     }
-    for row in 0..rec.rows(S::MonoDef) {
-        let drop_glue = rec.u8(S::MonoKind, row) == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
-        if rec.u8(S::MonoKind, row) != schema::MONO_ITEM && !drop_glue {
-            continue;
-        }
-        let Some(def) = world.def_for_hash(rec.def_hash(rec.u32(S::MonoDef, row))) else {
-            continue;
-        };
-        let list: Vec<u32> = rec.list(rec.u32(S::MonoList, row)).collect();
-        let mut args = Vec::new();
-        let mut ok = true;
-        for item in list {
-            let (tag, id) = schema::untag(item);
-            match tag {
-                schema::TAG_TY => match world.rec_ty(local, id) {
-                    Some(ty) => args.push(ty),
-                    None => ok = false,
-                },
-                schema::TAG_REGION => args.push(crate::ty::Tys::REGION),
-                _ => ok = false,
-            }
-        }
-        if !ok {
-            continue;
-        }
-        let Some(mono) = mono_row(world, local, row as u32) else { continue };
-        let tuple = world.tys.tuple(&args);
-        world.add_mono(def, tuple, mono);
-        stats.monos += 1;
-    }
+    stats.monos = rec.rows(S::MonoDef) as u32;
     world.exported = true;
     Ok(stats)
 }

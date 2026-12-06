@@ -15,6 +15,7 @@ nanorust-opt = { path = "../opt" }
 nanorust-fncache = { path = "../fncache" }
 nanorust-export = { path = "../export" }
 nanorust-front = { path = "../front" }
+nanorust-syntax = { path = "../syntax" }
 nanorust-lto = { path = "../lto" }
 nanorust-asm = { path = "../asm" }
 

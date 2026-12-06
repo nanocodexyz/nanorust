@@ -20,6 +20,10 @@ pub struct Ext {
     pub drop_memo: HashMap<Ty, bool>,
     pub prelude: HashMap<(u32, bool), u32>,
     pub local_rec: Option<u16>,
+    pub krates: std::collections::HashSet<String>,
+    pub scope_traits: HashMap<u32, Vec<u32>>,
+    pub inherent: HashMap<u128, Vec<(u16, u32)>>,
+    pub mono_index: HashMap<u128, HashMap<Ty, (u16, u32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +171,8 @@ impl World {
             let id = self.ext.recs.len() as u16;
             if Some(index) == local {
                 self.ext.local_rec = Some(id);
+            } else {
+                self.ext.krates.insert(rec.krate().to_string());
             }
             for row in 0..rec.rows(S::MonoDef) {
                 let def = rec.u32(S::MonoDef, row);
@@ -192,7 +198,10 @@ impl World {
         Some((found.record as u16, found.def))
     }
 
-    pub fn inherent_rows(&self, simple: u128) -> Vec<(u16, u32)> {
+    pub fn inherent_rows(&mut self, simple: u128) -> Vec<(u16, u32)> {
+        if let Some(found) = self.ext.inherent.get(&simple) {
+            return found.clone();
+        }
         let mut out = Vec::new();
         for (id, rec) in self.ext.recs.iter().enumerate() {
             for order in rec.inherent_impls(simple) {
@@ -202,6 +211,7 @@ impl World {
                 }
             }
         }
+        self.ext.inherent.insert(simple, out.clone());
         out
     }
 
@@ -1090,24 +1100,49 @@ impl World {
             return Some(*mono);
         }
         let hash = *self.def_hash.get(&def)?;
-        let rows = self.ext.monos_by_def.get(&hash).cloned()?;
-        for (rec_id, row) in rows {
-            let rec = self.ext.recs[rec_id as usize];
-            let drop_glue = rec.u8(S::MonoKind, row as usize) == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
-            if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM && !drop_glue {
-                continue;
+        if !self.ext.mono_index.contains_key(&hash) {
+            let mut rows = self.ext.monos_by_def.get(&hash).cloned().unwrap_or_default();
+            let local = self.ext.local_rec;
+            rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local);
+            let mut index: HashMap<Ty, (u16, u32)> = HashMap::new();
+            for (rec_id, row) in rows {
+                let rec = self.ext.recs[rec_id as usize];
+                let drop_glue = rec.u8(S::MonoKind, row as usize) == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
+                if rec.u8(S::MonoKind, row as usize) != schema::MONO_ITEM && !drop_glue {
+                    continue;
+                }
+                let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
+                    continue;
+                };
+                let tuple = self.tys.tuple(&list);
+                index.entry(tuple).or_insert((rec_id, row));
             }
-            let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
-                continue;
-            };
-            let tuple = self.tys.tuple(&list);
-            if tuple != args {
-                continue;
-            }
-            let mono = crate::import::mono_row(self, rec_id, row)?;
-            return Some(self.add_mono(def, args, mono));
+            self.ext.mono_index.insert(hash, index);
         }
-        None
+        let (rec_id, row) = *self.ext.mono_index.get(&hash)?.get(&args)?;
+        let mono = crate::import::mono_row(self, rec_id, row)?;
+        Some(self.add_mono(def, args, mono))
+    }
+
+    pub fn local_instances(&mut self, def: u32) -> Vec<(Ty, u32)> {
+        let Some(&hash) = self.def_hash.get(&def) else {
+            return Vec::new();
+        };
+        let _ = self.ext_mono(def, Tys::UNIT);
+        let local = self.ext.local_rec;
+        let mut found: Vec<Ty> = match self.ext.mono_index.get(&hash) {
+            Some(index) => index
+                .iter()
+                .filter(|(args, (rec_id, _))| **args != Tys::UNIT && Some(*rec_id) == local)
+                .map(|(args, _)| *args)
+                .collect(),
+            None => Vec::new(),
+        };
+        found.sort();
+        found
+            .into_iter()
+            .filter_map(|args| Some((args, self.ext_mono(def, args)?)))
+            .collect()
     }
 
     pub fn lang_fn_symbol(&mut self, name: &str) -> Option<(String, nanorust_ir::Signature)> {

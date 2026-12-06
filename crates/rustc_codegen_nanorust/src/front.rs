@@ -1,6 +1,8 @@
 use crate::module::ModuleCx;
-use nanorust_front::splice::{Sink, Splice, splice_crate, transplant};
+use nanorust_front::splice::{DiskSources, Sink, Splice, Target, compile_bodies, transplant};
 use nanorust_ir::{Data, DataId, FuncId, Linkage, SigId, Signature, Visibility};
+use nanorust_syntax::Edition;
+use nanorust_syntax::crate_table;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::def_id::LOCAL_CRATE;
 use std::collections::HashMap;
@@ -22,23 +24,6 @@ pub const PANIC_LANG_ITEMS: &[&str] = &[
     "panic_const_rem_by_zero",
     "panic_bounds_check",
 ];
-
-fn load(parent: &str, name: &str) -> Option<nanorust_front::collect::SourceFile> {
-    let parent_path = Path::new(parent);
-    let dir = parent_path.parent()?;
-    let stem = parent_path.file_stem()?.to_str()?;
-    let candidates = if matches!(stem, "lib" | "main" | "mod") {
-        vec![dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
-    } else {
-        vec![dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
-    };
-    for candidate in candidates {
-        if let Ok(source) = std::fs::read_to_string(&candidate) {
-            return nanorust_front::program::parse_file(candidate.to_str()?, source).ok();
-        }
-    }
-    None
-}
 
 pub fn prepare(tcx: TyCtxt<'_>, dir: &Path) {
     if !crate::env_flag("NANORUST_FRONT") {
@@ -73,14 +58,32 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     }
     let root_path = tcx.sess.local_crate_source_file()?;
     let root_text = root_path.local_path()?.to_str()?.to_string();
-    let source = std::fs::read_to_string(&root_text).ok()?;
-    let root = nanorust_front::program::parse_file(&root_text, source).ok()?;
+    let edition = Edition::parse(&tcx.sess.edition().to_string()).unwrap_or(Edition::E2024);
     let panics = panic_symbols(tcx);
     let start = std::time::Instant::now();
-    let mut loader = load;
-    let overflow_checks = tcx.sess.overflow_checks();
+    let table = match crate_table::build(&root_text, edition, "", &mut DiskSources) {
+        Ok(table) => table,
+        Err(error) => {
+            eprintln!("nanorust-front: refused the crate: crate table {error:?}");
+            return None;
+        }
+    };
+    let table_ms = start.elapsed().as_secs_f64() * 1e3;
+    let cfg: Vec<(String, Option<String>)> = tcx
+        .sess
+        .config
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.map(|value| value.to_string())))
+        .collect();
+    let target = Target {
+        record,
+        deps,
+        panic_symbols: panics,
+        overflow_checks: tcx.sess.overflow_checks(),
+        cfg: Some(cfg),
+    };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        splice_crate(root, &mut loader, record, deps, panics, overflow_checks)
+        compile_bodies(&table, &mut DiskSources, target, None)
     }));
     let Ok(outcome) = outcome else {
         eprintln!("nanorust-front: the front end panicked; every body goes through rustc's MIR");
@@ -89,15 +92,23 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     match outcome {
         Ok(splice) => {
             eprintln!(
-                "nanorust-front: {} bodies ours, {} refused, {} defs matched, {} layouts, {} monos, {:.2} ms",
+                "nanorust-front: {} bodies ours, {} refused, {} defs matched, {} layouts, {} monos, {:.2} ms ({:.2} ms crate table)",
                 splice.bodies.len(),
                 splice.refused.len(),
                 splice.stats.defs_matched,
                 splice.stats.layouts,
                 splice.stats.monos,
-                start.elapsed().as_secs_f64() * 1e3
+                start.elapsed().as_secs_f64() * 1e3,
+                table_ms
             );
             if crate::env_flag("NANORUST_FRONT_VERBOSE") {
+                let phases: Vec<String> = splice
+                    .phases
+                    .iter()
+                    .skip(1)
+                    .map(|(name, _, ms)| format!("{name} {ms:.1}"))
+                    .collect();
+                eprintln!("nanorust-front: phases ms: {}", phases.join(", "));
                 for (path, error) in &splice.refused {
                     eprintln!("nanorust-front: refused {path}: {}", error.what());
                 }
@@ -140,11 +151,7 @@ pub fn write_panics(tcx: TyCtxt<'_>) {
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     let mut text = String::new();
     for (name, (symbol, sig)) in &entries {
-        text.push_str(&format!(
-            "{name}	{symbol}	{}
-",
-            crate::export::sig_text(sig)
-        ));
+        text.push_str(&format!("{name}\t{symbol}\t{}\n", crate::export::sig_text(sig)));
     }
     let path = session.new_session_directory.join(PANICS_FILE);
     let temporary = path.with_extension("tmp");

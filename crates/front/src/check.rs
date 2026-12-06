@@ -2293,16 +2293,26 @@ impl<'a> Cx<'a> {
     }
 
     fn traits_in_scope(&mut self) -> Vec<u32> {
-        let mut out = Vec::new();
+        if let Some(found) = self.world.ext.scope_traits.get(&self.tycx.module) {
+            return found.clone();
+        }
+        let mut out = match self.world.ext.scope_traits.get(&u32::MAX) {
+            Some(crate_traits) => crate_traits.clone(),
+            None => {
+                let mut crate_traits = Vec::new();
+                for def in 1..self.world.def_kind.len() as u32 {
+                    if self.world.kind(def) == DefKind::Trait && !self.is_ext(def) {
+                        crate_traits.push(def);
+                    }
+                }
+                self.world.ext.scope_traits.insert(u32::MAX, crate_traits.clone());
+                crate_traits
+            }
+        };
         for (name, _) in crate::deps::PRELUDE_TYPES {
             if let Some(def) = self.world.prelude_def(name, true)
                 && self.world.kind(def) == DefKind::Trait
             {
-                out.push(def);
-            }
-        }
-        for def in 1..self.world.def_kind.len() as u32 {
-            if self.world.kind(def) == DefKind::Trait && !self.is_ext(def) {
                 out.push(def);
             }
         }
@@ -2322,6 +2332,7 @@ impl<'a> Cx<'a> {
         }
         out.sort();
         out.dedup();
+        self.world.ext.scope_traits.insert(self.tycx.module, out.clone());
         out
     }
 
