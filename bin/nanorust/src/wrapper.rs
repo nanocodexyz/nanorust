@@ -830,6 +830,8 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
     })
 }
 
+pub const MONO_DIRECTORY: &str = "nanorust-mono";
+
 fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
     store.layout.root.join("tables").join(prepared.pre_key.hex())
 }
@@ -1472,6 +1474,14 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         }
         if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
+        }
+        if invocation.incremental.is_none()
+            && let Some(target) = prepared.roots.get(Root::Target)
+        {
+            let directory = Path::new(target).join(MONO_DIRECTORY);
+            if fs::create_dir_all(&directory).is_ok() {
+                unsafe { std::env::set_var("NANORUST_MONO_DIR", &directory) };
+            }
         }
     }
     let store_ref = store.as_ref();

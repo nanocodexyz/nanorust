@@ -14,7 +14,8 @@ use rustc_span::{AttrId, BlobDecoder, ByteSymbol, ExpnId, Span, SpanDecoder, Spa
 use std::hash::{DefaultHasher, Hasher};
 use std::path::PathBuf;
 
-pub const MAGIC: &[u8; 16] = b"nanorust-mono-v1";
+pub const MAGIC: &[u8; 16] = b"nanorust-mono-v2";
+pub const PERSISTENT_EXTENSION: &str = "nanorust-mono";
 pub const FILE_NAME: &str = "nanorust-mono.bin";
 pub const FILE_BYTES_MAX: u64 = 1 << 31;
 pub const CANARY_SKIPS_USES: &str = "mono-cache-skips-uses";
@@ -253,6 +254,7 @@ pub struct OwnerHashes {
 }
 
 pub struct Cache<'tcx> {
+    pub session: u64,
     pub upstream: Vec<(u64, u128)>,
     pub owners: FxHashMap<DefPathHash, OwnerHashes>,
     pub items: Vec<MonoItem<'tcx>>,
@@ -267,8 +269,24 @@ pub struct Unit {
     pub items: Vec<(u32, MonoItemData)>,
 }
 
-pub fn enabled(tcx: TyCtxt<'_>) -> bool {
-    tcx.incr_comp_session.is_some() && std::env::var("NANORUST_MONO_CACHE").map_or(true, |value| value != "0")
+pub fn enabled() -> bool {
+    std::env::var("NANORUST_MONO_CACHE").map_or(true, |value| value != "0")
+}
+
+pub fn session(tcx: TyCtxt<'_>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(tcx.sess.opts.dep_tracking_hash(false).as_u64());
+    hasher.write(tcx.sess.cfg_version.as_bytes());
+    hasher.write(std::env::var("NANORUST_SPLIT_CGUS").unwrap_or_default().as_bytes());
+    hasher.write_u8(u8::from(tcx.incr_comp_session.is_some()));
+    hasher.finish()
+}
+
+fn persistent_path(tcx: TyCtxt<'_>) -> Option<PathBuf> {
+    let directory = PathBuf::from(std::env::var_os("NANORUST_MONO_DIR")?);
+    let stem = tcx.output_filenames(()).with_extension(PERSISTENT_EXTENSION);
+    let name = stem.file_name()?.to_str()?;
+    Some(directory.join(format!("{:016x}-{name}", tcx.stable_crate_id(LOCAL_CRATE).as_u64())))
 }
 
 fn linkage_code(linkage: Linkage) -> u8 {
@@ -337,9 +355,13 @@ pub fn upstream(tcx: TyCtxt<'_>) -> Vec<(u64, u128)> {
     crates
 }
 
+fn full_fingerprint(info: &rustc_hir::OwnerInfo<'_>) -> Option<Fingerprint> {
+    (info.nodes.opt_hash.is_some() && info.attrs.opt_hash.is_some()).then(|| info.fingerprint())
+}
+
 pub fn owner_hashes(tcx: TyCtxt<'_>, owner: LocalDefId) -> Option<OwnerHashes> {
     let info = tcx.lower_to_hir(owner).as_owner()?;
-    let full = info.fingerprint();
+    let full = full_fingerprint(info);
     let function = matches!(tcx.def_kind(owner), DefKind::Fn | DefKind::AssocFn);
     let (interface, body) = tcx.with_stable_hashing_context(|mut hcx| {
         let mut interface = StableHasher::new();
@@ -361,7 +383,11 @@ pub fn owner_hashes(tcx: TyCtxt<'_>, owner: LocalDefId) -> Option<OwnerHashes> {
         });
         (interface.finish::<Fingerprint>(), body.finish::<Fingerprint>())
     });
-    Some(OwnerHashes { full, interface, body })
+    Some(OwnerHashes {
+        full: full.unwrap_or_else(|| interface.combine(body)),
+        interface,
+        body,
+    })
 }
 
 fn owner_of(tcx: TyCtxt<'_>, item: &MonoItem<'_>) -> Option<LocalDefId> {
@@ -405,17 +431,21 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 fn old_path(tcx: TyCtxt<'_>) -> Option<PathBuf> {
-    let session = tcx.incr_comp_session?;
-    session.old_session_directory.as_deref().map(|directory| directory.join(FILE_NAME))
+    match tcx.incr_comp_session {
+        Some(session) => session.old_session_directory.as_deref().map(|directory| directory.join(FILE_NAME)),
+        None => persistent_path(tcx),
+    }
 }
 
 fn new_path(tcx: TyCtxt<'_>) -> Option<PathBuf> {
-    let session = tcx.incr_comp_session?;
-    Some(session.new_session_directory.join(FILE_NAME))
+    match tcx.incr_comp_session {
+        Some(session) => Some(session.new_session_directory.join(FILE_NAME)),
+        None => persistent_path(tcx),
+    }
 }
 
 pub fn load<'tcx>(tcx: TyCtxt<'tcx>) -> Result<Cache<'tcx>, &'static str> {
-    if !enabled(tcx) {
+    if !enabled() {
         return Err("disabled");
     }
     let path = old_path(tcx).ok_or("no previous session")?;
@@ -437,6 +467,7 @@ fn decode<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8]) -> Result<Cache<'tcx>, &'static 
         return Err("checksum mismatch");
     }
     let mut meta = MemDecoder::new(rest, 0).map_err(|_| "short")?;
+    let session = meta.read_u64();
     let upstream_count = meta.read_usize();
     let upstream: Vec<(u64, u128)> = (0..upstream_count).map(|_| (meta.read_u64(), meta.read_u128())).collect();
     let owner_count = meta.read_usize();
@@ -504,6 +535,7 @@ fn decode<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8]) -> Result<Cache<'tcx>, &'static 
     };
     let items: Vec<MonoItem<'tcx>> = (0..item_count).map(|_| MonoItem::decode(&mut decoder)).collect();
     Ok(Cache {
+        session,
         upstream,
         owners,
         items,
@@ -514,11 +546,16 @@ fn decode<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8]) -> Result<Cache<'tcx>, &'static 
 }
 
 pub fn store<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>) {
-    if !enabled(tcx) {
+    if !enabled() {
         return;
     }
     let Some(path) = new_path(tcx) else { return };
-    let Some(bytes) = encode(tcx, cache) else { return };
+    let Some(bytes) = encode(tcx, cache) else {
+        if std::env::var_os("NANORUST_MONO_CACHE_LOG").is_some() {
+            eprintln!("nanorust: mono cache not stored: an item does not encode");
+        }
+        return;
+    };
     let temporary = path.with_extension("tmp");
     if std::fs::write(&temporary, &bytes).is_ok() {
         let _ = std::fs::rename(&temporary, &path);
@@ -540,6 +577,9 @@ fn encode<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>) -> Option<Vec<u8>> {
     for item in &cache.items {
         item.encode(&mut body);
         if body.failed {
+            if std::env::var_os("NANORUST_MONO_CACHE_LOG").is_some() {
+                eprintln!("nanorust: mono cache cannot encode {item:?}");
+            }
             return None;
         }
     }
@@ -548,6 +588,7 @@ fn encode<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>) -> Option<Vec<u8>> {
     } = body;
     let body_bytes = body_bytes.finish();
     let mut meta = MemEncoder::new();
+    meta.emit_u64(cache.session);
     meta.emit_usize(cache.upstream.len());
     for (krate, hash) in &cache.upstream {
         meta.emit_u64(*krate);
@@ -614,8 +655,8 @@ pub fn current_owners(tcx: TyCtxt<'_>, previous: Option<&FxHashMap<DefPathHash, 
         let Some(info) = tcx.lower_to_hir(owner.def_id).as_owner() else {
             continue;
         };
-        let full = info.fingerprint();
-        if let Some(seen) = previous.and_then(|previous| previous.get(&hash))
+        if let Some(full) = full_fingerprint(info)
+            && let Some(seen) = previous.and_then(|previous| previous.get(&hash))
             && seen.full == full
         {
             owners.insert(hash, *seen);
@@ -692,6 +733,7 @@ pub fn from_partitions<'tcx>(
         .map(|item| owner_of(tcx, item).map(|owner| tcx.def_path_hash(owner.to_def_id())))
         .collect();
     Cache {
+        session: session(tcx),
         upstream: upstream(tcx),
         owners,
         items,
@@ -707,6 +749,9 @@ pub enum Verdict {
 }
 
 pub fn judge<'tcx>(tcx: TyCtxt<'tcx>, cache: &Cache<'tcx>, owners: &FxHashMap<DefPathHash, OwnerHashes>) -> Verdict {
+    if cache.session != session(tcx) {
+        return Verdict::Recompute("compiler or options changed");
+    }
     if cache.upstream != upstream(tcx) {
         return Verdict::Recompute("upstream crates changed");
     }
