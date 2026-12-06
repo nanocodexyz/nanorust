@@ -1289,7 +1289,7 @@ impl<'tcx> Cx<'tcx> {
             let symbol = self.b.str(&symbol);
             match item {
                 MonoItem::Fn(instance) => {
-                    if locals {
+                    if locals && instance.def_id().is_local() {
                         let local_start = Instant::now();
                         let mir = tcx.instance_mir(instance.def);
                         let mut tys = Vec::with_capacity(mir.local_decls.len());
