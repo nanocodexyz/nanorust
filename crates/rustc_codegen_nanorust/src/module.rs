@@ -69,7 +69,7 @@ pub struct ModuleCx<'tcx> {
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
     pub unwind: bool,
-    pub precompiled: std::collections::BTreeMap<String, Vec<u8>>,
+    pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
 }
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {

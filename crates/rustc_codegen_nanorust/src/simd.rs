@@ -388,6 +388,26 @@ fn lower_simd_lanes<'tcx>(
             }
             write_scalar(fx, dest, acc)
         }
+        "simd_masked_store" => {
+            let mask = lanes_of(fx, values[0])?;
+            let pointer = values[1].load_scalar(fx)?;
+            let data = lanes_of(fx, values[2])?;
+            if mask.count != data.count {
+                return unsupported("simd_masked_store lane counts");
+            }
+            let scratch = fx.stack_slot(data.bytes, data.bytes)?;
+            for index in 0..data.count {
+                let flag = load_lane(fx, &mask, index);
+                let zero = fx.b.iconst(mask.ty, 0);
+                let active = fx.b.icmp(IntCC::Slt, flag, zero);
+                let offset = fx.b.iconst(Type::Ptr, u128::from(index * data.bytes));
+                let lane = fx.b.binary(BinaryOp::Iadd, pointer, offset);
+                let addr = fx.b.select(active, lane, scratch);
+                let value = load_lane(fx, &data, index);
+                fx.b.store(MemFlags::aligned(1), value, addr, 0);
+            }
+            Ok(())
+        }
         "simd_select" | "simd_select_bitmask" => {
             let a = lanes_of(fx, values[1])?;
             let b = lanes_of(fx, values[2])?;
@@ -814,8 +834,24 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.avx2.psllv.d"
         | "llvm.x86.avx2.psllv.d.256"
         | "llvm.x86.avx2.psllv.q"
-        | "llvm.x86.avx2.psllv.q.256" => {
-            let ty = if name.contains(".d") { Type::I32 } else { Type::I64 };
+        | "llvm.x86.avx2.psllv.q.256"
+        | "llvm.x86.avx512.psrlv.d.512"
+        | "llvm.x86.avx512.psrlv.q.512"
+        | "llvm.x86.avx512.psllv.d.512"
+        | "llvm.x86.avx512.psllv.q.512"
+        | "llvm.x86.avx512.psrlv.w.128"
+        | "llvm.x86.avx512.psrlv.w.256"
+        | "llvm.x86.avx512.psrlv.w.512"
+        | "llvm.x86.avx512.psllv.w.128"
+        | "llvm.x86.avx512.psllv.w.256"
+        | "llvm.x86.avx512.psllv.w.512" => {
+            let ty = if name.contains("v.w") {
+                Type::I16
+            } else if name.contains("v.d") {
+                Type::I32
+            } else {
+                Type::I64
+            };
             let left = name.contains("psllv");
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
@@ -831,6 +867,120 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
                 let zero = imm(fx, ty, 0);
                 let result = fx.b.select(in_range, shifted, zero);
                 st(fx, out, offset, result);
+            }
+            Ok(true)
+        }
+        "llvm.prefetch.p0" => Ok(true),
+        "llvm.x86.avx512.pternlog.d.128"
+        | "llvm.x86.avx512.pternlog.d.256"
+        | "llvm.x86.avx512.pternlog.d.512"
+        | "llvm.x86.avx512.pternlog.q.128"
+        | "llvm.x86.avx512.pternlog.q.256"
+        | "llvm.x86.avx512.pternlog.q.512" => {
+            let table = values[3].load_scalar(fx)?;
+            let table = fx.convert_int(table, Type::I64, false)?;
+            let bytes = dest.layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let c = vec_ptr(fx, values[2])?;
+            let (out, _) = dest.addr()?;
+            for chunk in 0..bytes / 8 {
+                let x = ld(fx, a, Type::I64, chunk * 8);
+                let y = ld(fx, b, Type::I64, chunk * 8);
+                let z = ld(fx, c, Type::I64, chunk * 8);
+                let inverted = [x, y, z].map(|value| fx.b.unary(UnaryOp::Bnot, value));
+                let mut acc = imm(fx, Type::I64, 0);
+                for minterm in 0..8u32 {
+                    let pick = |bit: u32, plain: Value, flipped: Value| if minterm >> bit & 1 != 0 { plain } else { flipped };
+                    let xy = fx.b.binary(BinaryOp::Band, pick(2, x, inverted[0]), pick(1, y, inverted[1]));
+                    let term = fx.b.binary(BinaryOp::Band, xy, pick(0, z, inverted[2]));
+                    let shift = imm(fx, Type::I64, u128::from(minterm));
+                    let bit = fx.b.binary(BinaryOp::Ushr, table, shift);
+                    let one = imm(fx, Type::I64, 1);
+                    let bit = fx.b.binary(BinaryOp::Band, bit, one);
+                    let mask = fx.b.unary(UnaryOp::Ineg, bit);
+                    let term = fx.b.binary(BinaryOp::Band, term, mask);
+                    acc = fx.b.binary(BinaryOp::Bor, acc, term);
+                }
+                st(fx, out, chunk * 8, acc);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx512.permvar.qi.512" | "llvm.x86.avx512.vpermi2var.qi.512" => {
+            let two_tables = name.contains("vpermi2var");
+            let a = vec_ptr(fx, values[0])?;
+            let idx = vec_ptr(fx, values[1])?;
+            let b = if two_tables { vec_ptr(fx, values[2])? } else { a };
+            let (out, _) = dest.addr()?;
+            let mut lanes = Vec::with_capacity(64);
+            for index in 0..64 {
+                let selector = ld(fx, idx, Type::I8, index);
+                let low_mask = imm(fx, Type::I8, 63);
+                let low = fx.b.binary(BinaryOp::Band, selector, low_mask);
+                let high_mask = imm(fx, Type::I8, 64);
+                let high = fx.b.binary(BinaryOp::Band, selector, high_mask);
+                let table = if two_tables { fx.b.select(high, b, a) } else { a };
+                let offset = fx.convert_int(low, Type::Ptr, false)?;
+                let addr = fx.b.binary(BinaryOp::Iadd, table, offset);
+                lanes.push(ld(fx, addr, Type::I8, 0));
+            }
+            for (index, value) in lanes.into_iter().enumerate() {
+                st(fx, out, index as u64, value);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx512.mask.compress.w.512" => {
+            let a = vec_ptr(fx, values[0])?;
+            let src = vec_ptr(fx, values[1])?;
+            let mask = values[2].load_scalar(fx)?;
+            let mask = fx.convert_int(mask, Type::I64, false)?;
+            let (out, _) = dest.addr()?;
+            let data: Vec<Value> = (0..32).map(|index| ld(fx, a, Type::I16, index * 2)).collect();
+            let fill: Vec<Value> = (0..32).map(|index| ld(fx, src, Type::I16, index * 2)).collect();
+            for (index, value) in fill.into_iter().enumerate() {
+                st(fx, out, index as u64 * 2, value);
+            }
+            let mut position = imm(fx, Type::Ptr, 0);
+            for (index, value) in data.into_iter().enumerate() {
+                let shift = imm(fx, Type::I64, index as u128);
+                let bit = fx.b.binary(BinaryOp::Ushr, mask, shift);
+                let one = imm(fx, Type::I64, 1);
+                let bit = fx.b.binary(BinaryOp::Band, bit, one);
+                let two = imm(fx, Type::Ptr, 2);
+                let offset = fx.b.binary(BinaryOp::Imul, position, two);
+                let addr = fx.b.binary(BinaryOp::Iadd, out, offset);
+                let current = ld(fx, addr, Type::I16, 0);
+                let chosen = fx.b.select(bit, value, current);
+                st(fx, addr, 0, chosen);
+                let step = fx.convert_int(bit, Type::Ptr, false)?;
+                position = fx.b.binary(BinaryOp::Iadd, position, step);
+            }
+            Ok(true)
+        }
+        "llvm.x86.avx2.gather.q.q" | "llvm.x86.avx2.gather.q.q.256" => {
+            let src = vec_ptr(fx, values[0])?;
+            let base = values[1].load_scalar(fx)?;
+            let offsets = vec_ptr(fx, values[2])?;
+            let mask = vec_ptr(fx, values[3])?;
+            let scale = values[4].load_scalar(fx)?;
+            let scale = fx.convert_int(scale, Type::I64, true)?;
+            let (out, _) = dest.addr()?;
+            let mut lanes = Vec::with_capacity(4);
+            for index in 0..dest.layout.size.bytes() / 8 {
+                let offset = ld(fx, offsets, Type::I64, index * 8);
+                let scaled = fx.b.binary(BinaryOp::Imul, offset, scale);
+                let scaled = fx.convert_int(scaled, Type::Ptr, false)?;
+                let gathered = fx.b.binary(BinaryOp::Iadd, base, scaled);
+                let fallback_offset = imm(fx, Type::Ptr, u128::from(index * 8));
+                let fallback = fx.b.binary(BinaryOp::Iadd, src, fallback_offset);
+                let flag = ld(fx, mask, Type::I64, index * 8);
+                let zero = imm(fx, Type::I64, 0);
+                let active = fx.b.icmp(IntCC::Slt, flag, zero);
+                let addr = fx.b.select(active, gathered, fallback);
+                lanes.push(ld(fx, addr, Type::I64, 0));
+            }
+            for (index, value) in lanes.into_iter().enumerate() {
+                st(fx, out, index as u64 * 8, value);
             }
             Ok(true)
         }

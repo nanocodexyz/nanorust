@@ -3,9 +3,9 @@ use std::fmt;
 mod x86;
 
 use x86::Asm;
-pub use x86::assemble_text;
+pub use x86::{Reloc, assemble, assemble_text};
 
-pub const OPERANDS_MAX: usize = 32;
+pub const OPERANDS_MAX: usize = 128;
 pub const CODE_BYTES_MAX: usize = 1 << 16;
 pub const LABELS_MAX: usize = 256;
 
@@ -33,9 +33,10 @@ pub enum Class {
     Reg,
     RegAbcd,
     Xmm,
+    Ymm,
 }
 
-pub const SLOT_BYTES: usize = 16;
+pub const SLOT_BYTES: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Constraint {
@@ -51,6 +52,7 @@ pub struct Operand {
     pub late: bool,
     pub clobber_only: bool,
     pub constant: Option<i128>,
+    pub symbol: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -70,6 +72,7 @@ pub struct Block {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Helper {
     pub code: Vec<u8>,
+    pub relocs: Vec<Reloc>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -159,8 +162,15 @@ fn explicit_gpr(name: &str) -> Option<Gpr> {
     gpr_by_name(name).map(|(gpr, _)| gpr)
 }
 
+fn wide(operand: &Operand) -> bool {
+    match &operand.constraint {
+        Constraint::Class(class) => *class == Class::Ymm,
+        Constraint::Explicit(name) => name.starts_with("ymm"),
+    }
+}
+
 fn xmm_by_name(name: &str) -> Option<u8> {
-    let digits = name.strip_prefix("xmm")?;
+    let digits = name.strip_prefix("xmm").or_else(|| name.strip_prefix("ymm"))?;
     let number = digits.parse::<u8>().ok()?;
     (number < 16).then_some(number)
 }
@@ -195,10 +205,10 @@ pub fn assign(block: &Block) -> Result<Vec<Option<Gpr>>, AsmError> {
         let Constraint::Class(class) = operand.constraint else {
             continue;
         };
-        if operand.constant.is_some() {
+        if operand.constant.is_some() || operand.symbol.is_some() {
             continue;
         }
-        let pick = if class == Class::Xmm {
+        let pick = if matches!(class, Class::Xmm | Class::Ymm) {
             (0..16).map(|number| Gpr(XMM_BASE + number)).find(|reg| !taken.contains(reg))
         } else {
             CLASS_ORDER
@@ -228,17 +238,24 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
                     text.push_str(&value.to_string());
                     continue;
                 }
+                if let Some(symbol) = &spec.symbol {
+                    text.push_str(symbol);
+                    continue;
+                }
                 let Some(gpr) = assigned[*operand] else {
                     return Err(AsmError::Syntax(format!("operand {operand} has no register")));
                 };
                 if is_xmm(gpr) {
-                    if !matches!(modifier, None | Some('x')) {
-                        return Err(AsmError::Unsupported(format!("xmm modifier {modifier:?}")));
-                    }
+                    let ymm = match modifier {
+                        None => wide(spec),
+                        Some('x') => false,
+                        Some('y') => true,
+                        Some(other) => return Err(AsmError::Unsupported(format!("vector modifier {other}"))),
+                    };
                     if block.att_syntax {
                         text.push('%');
                     }
-                    text.push_str(&format!("xmm{}", gpr.0 - XMM_BASE));
+                    text.push_str(&format!("{}mm{}", if ymm { 'y' } else { 'x' }, gpr.0 - XMM_BASE));
                     continue;
                 }
                 let bytes = match modifier {
@@ -261,7 +278,8 @@ pub fn render(block: &Block, assigned: &[Option<Gpr>]) -> Result<String, AsmErro
 pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
     let assigned = assign(block)?;
     let text = render(block, &assigned)?;
-    let body = assemble_text(&text, block.att_syntax)?;
+    let symbols: Vec<String> = block.operands.iter().filter_map(|operand| operand.symbol.clone()).collect();
+    let (body, body_relocs) = assemble(&text, block.att_syntax, &symbols)?;
     let mut asm = Asm::new();
     for gpr in CALLEE_SAVED {
         asm.push(gpr.0);
@@ -275,7 +293,9 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
             continue;
         }
         let reg = assigned[index].ok_or_else(|| AsmError::Registers(format!("input {index}")))?;
-        if is_xmm(reg) {
+        if is_xmm(reg) && wide(operand) {
+            asm.ymm_move(false, reg.0 - XMM_BASE, RAX.0, slot(index))?;
+        } else if is_xmm(reg) {
             asm.vec_move(0x6f, reg.0 - XMM_BASE, RAX.0, slot(index))?;
         }
     }
@@ -290,10 +310,18 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
         asm.mov_load(gpr.0, RSP.0, 0)?;
         asm.mov_load(gpr.0, gpr.0, slot(index))?;
     }
+    let body_start = asm.out.len();
     asm.out.extend_from_slice(&body);
+    let relocs: Vec<Reloc> = body_relocs
+        .into_iter()
+        .map(|reloc| Reloc {
+            offset: reloc.offset + body_start,
+            ..reloc
+        })
+        .collect();
     if block.noreturn {
         asm.out.extend_from_slice(&[0x0f, 0x0b]);
-        return Ok(Helper { code: asm.out });
+        return Ok(Helper { code: asm.out, relocs });
     }
     let outputs: Vec<(usize, Gpr)> = block
         .operands
@@ -319,12 +347,16 @@ pub fn assemble_helper(block: &Block) -> Result<Helper, AsmError> {
         asm.mov_store(RAX.0, slot(*index), RCX.0)?;
     }
     for (index, reg) in &xmm_outputs {
-        asm.vec_move(0x7f, reg.0 - XMM_BASE, RAX.0, slot(*index))?;
+        if wide(&block.operands[*index]) {
+            asm.ymm_move(true, reg.0 - XMM_BASE, RAX.0, slot(*index))?;
+        } else {
+            asm.vec_move(0x7f, reg.0 - XMM_BASE, RAX.0, slot(*index))?;
+        }
     }
     asm.add_rsp((count * 8 + 16) as i32)?;
     for gpr in CALLEE_SAVED.iter().rev() {
         asm.pop(gpr.0);
     }
     asm.out.push(0xc3);
-    Ok(Helper { code: asm.out })
+    Ok(Helper { code: asm.out, relocs })
 }

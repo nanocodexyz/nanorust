@@ -29,6 +29,20 @@ pub struct CodeReloc {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct PrecompiledReloc {
+    pub offset: u64,
+    pub symbol: String,
+    pub addend: i64,
+    pub call: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct Precompiled {
+    pub code: Vec<u8>,
+    pub relocs: Vec<PrecompiledReloc>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CompiledFunction {
     pub code: Vec<u8>,
     pub align: u64,
@@ -181,7 +195,7 @@ pub fn compile_module_precompiled(
     module: &Module,
     target: Target,
     opt: OptLevel,
-    precompiled: &BTreeMap<String, Vec<u8>>,
+    precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     let mut generator = code_generator(target);
     compile_module_inner(module, target, opt, generator.as_mut(), precompiled)
@@ -201,7 +215,7 @@ fn compile_module_inner(
     target: Target,
     opt: OptLevel,
     generator: &mut dyn CodeGenerator,
-    precompiled: &BTreeMap<String, Vec<u8>>,
+    precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     verify_module(module).map_err(BackendError::Verify)?;
     let optimized;
@@ -248,26 +262,28 @@ pub fn write_object_with(
     module: &Module,
     target: Target,
     compiled: &[Option<CompiledFunction>],
-    precompiled: &BTreeMap<String, Vec<u8>>,
+    precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let mut object = Object::new(target);
     let mut func_symbols: Vec<SymbolId> = Vec::with_capacity(module.funcs.len());
     let mut func_sections = Vec::with_capacity(module.funcs.len());
+    let mut precompiled_sections = Vec::new();
     for (function, code) in module.funcs.iter().zip(compiled) {
         let Some(code) = code else {
-            if let Some(bytes) = precompiled.get(&function.name) {
+            if let Some(helper) = precompiled.get(&function.name) {
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
                 let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, 16);
-                let offset = object.append(section, bytes, 16);
+                let offset = object.append(section, &helper.code, 16);
                 let symbol = object.define(
                     &function.name,
                     Binding::Local,
                     SymbolKind::Func,
                     section,
                     offset,
-                    bytes.len() as u64,
+                    helper.code.len() as u64,
                 );
+                precompiled_sections.push((section, offset, helper));
                 func_symbols.push(symbol);
                 func_sections.push(None);
                 continue;
@@ -353,6 +369,25 @@ pub fn write_object_with(
                 (None, None) => object.import(name, SymbolKind::Func),
             };
             externs.insert(name.clone(), symbol);
+        }
+    }
+    for (section, base, helper) in precompiled_sections {
+        for reloc in &helper.relocs {
+            assert!(reloc.offset + 4 <= helper.code.len() as u64);
+            let symbol = match (module.func_by_name(&reloc.symbol), module.data_by_name(&reloc.symbol)) {
+                (Some(func), _) => func_symbols[func.index()],
+                (None, Some(data)) => data_symbols[data.index()],
+                (None, None) => *externs
+                    .entry(reloc.symbol.clone())
+                    .or_insert_with(|| object.import(&reloc.symbol, SymbolKind::Func)),
+            };
+            let relocation = Relocation {
+                offset_bytes: base + reloc.offset,
+                symbol,
+                addend: reloc.addend,
+                kind: if reloc.call { RelocKind::X86Plt32 } else { RelocKind::Pc32 },
+            };
+            object.add_relocation(section, relocation);
         }
     }
     for (index, code) in compiled.iter().enumerate() {

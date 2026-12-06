@@ -24,7 +24,7 @@ pub struct NanoModule {
     pub dump: Option<PathBuf>,
     pub lower_only: bool,
     pub codegen: bool,
-    pub precompiled: std::collections::BTreeMap<String, Vec<u8>>,
+    pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
 }
 
 pub struct NanoBuffer(std::sync::Mutex<Option<NanoModule>>);
@@ -36,7 +36,11 @@ impl rustc_codegen_ssa::traits::ModuleBufferMethods for NanoBuffer {
     }
 }
 
-fn new_module(tcx: TyCtxt<'_>, module: Module, precompiled: std::collections::BTreeMap<String, Vec<u8>>) -> NanoModule {
+fn new_module(
+    tcx: TyCtxt<'_>,
+    module: Module,
+    precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+) -> NanoModule {
     let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
     let opt = match tcx.sess.opts.optimize {
         rustc_session::config::OptLevel::No => OptLevel::None,

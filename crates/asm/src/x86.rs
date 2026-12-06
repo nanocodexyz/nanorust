@@ -5,6 +5,16 @@ pub struct Mem {
     pub base: Option<u8>,
     pub index: Option<(u8, u8)>,
     pub disp: i32,
+    pub rip: bool,
+    pub symbol: Option<u16>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reloc {
+    pub offset: usize,
+    pub symbol: String,
+    pub addend: i64,
+    pub call: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +41,9 @@ pub struct Asm {
     pub out: Vec<u8>,
     labels: Vec<(String, usize)>,
     fixups: Vec<Fixup>,
+    symbols: Vec<String>,
+    relocs: Vec<Reloc>,
+    pending: Option<(usize, u16, i32)>,
 }
 
 const RSP: u8 = 4;
@@ -77,6 +90,9 @@ impl Asm {
             out: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            symbols: Vec::new(),
+            relocs: Vec::new(),
+            pending: None,
         }
     }
 
@@ -95,6 +111,18 @@ impl Asm {
             8 => Ok(3),
             _ => Err(AsmError::Syntax(format!("scale {scale}"))),
         };
+        if mem.rip {
+            assert!(mem.base.is_none() && mem.index.is_none());
+            self.out.push(((reg & 7) << 3) | 5);
+            match mem.symbol {
+                Some(symbol) => {
+                    self.pending = Some((self.out.len(), symbol, mem.disp));
+                    self.out.extend_from_slice(&[0; 4]);
+                }
+                None => self.out.extend_from_slice(&mem.disp.to_le_bytes()),
+            }
+            return Ok(());
+        }
         if mem.index.is_some_and(|(index, _)| index == RSP) {
             return Err(AsmError::Unsupported("rsp as index".to_string()));
         }
@@ -202,6 +230,8 @@ impl Asm {
             base: Some(base),
             index: None,
             disp,
+            rip: false,
+            symbol: None,
         };
         self.int(8, &[0x8b], dst, true, Rm::Mem(mem))
     }
@@ -211,6 +241,8 @@ impl Asm {
             base: Some(base),
             index: None,
             disp,
+            rip: false,
+            symbol: None,
         };
         self.int(8, &[0x89], src, true, Rm::Mem(mem))
     }
@@ -220,6 +252,8 @@ impl Asm {
             base: Some(base),
             index: None,
             disp,
+            rip: false,
+            symbol: None,
         };
         self.legacy(Legacy {
             osize: false,
@@ -229,6 +263,26 @@ impl Asm {
             reg: xmm,
             rm: Rm::Mem(mem),
             force_rex: false,
+        })
+    }
+
+    pub fn ymm_move(&mut self, store: bool, ymm: u8, base: u8, disp: i32) -> Result<(), AsmError> {
+        let mem = Mem {
+            base: Some(base),
+            index: None,
+            disp,
+            rip: false,
+            symbol: None,
+        };
+        self.vex(Vex {
+            pp: PF3,
+            map: M0F,
+            w: false,
+            l: true,
+            vvvv: 0,
+            opcode: if store { 0x7f } else { 0x6f },
+            reg: ymm,
+            rm: Rm::Mem(mem),
         })
     }
 
@@ -264,11 +318,14 @@ struct Vex {
 struct Lin {
     constant: i128,
     regs: Vec<(u8, u8, i128)>,
+    rip: bool,
+    symbol: Option<u16>,
 }
 
 struct Expr<'a> {
     tokens: Vec<&'a str>,
     at: usize,
+    symbols: &'a [String],
 }
 
 fn tokenize(text: &str) -> Result<Vec<&str>, AsmError> {
@@ -281,9 +338,9 @@ fn tokenize(text: &str) -> Result<Vec<&str>, AsmError> {
             i += 1;
             continue;
         }
-        if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$') {
                 i += 1;
             }
             tokens.push(&text[start..i]);
@@ -324,7 +381,7 @@ fn parse_number(text: &str) -> Option<i128> {
 fn constant(value: i128) -> Lin {
     Lin {
         constant: value,
-        regs: Vec::new(),
+        ..Lin::default()
     }
 }
 
@@ -339,8 +396,8 @@ impl<'a> Expr<'a> {
             self.at += 1;
             let right = self.product(depth)?;
             left = match op {
-                "+" => add_lin(left, right, 1),
-                "-" => add_lin(left, right, -1),
+                "+" => add_lin(left, right, 1)?,
+                "-" => add_lin(left, right, -1)?,
                 _ => {
                     let (a, b) = (constant_of(&left)?, constant_of(&right)?);
                     constant(match op {
@@ -361,10 +418,10 @@ impl<'a> Expr<'a> {
             let right = self.unary(depth)?;
             left = match op {
                 "*" => {
-                    if left.regs.is_empty() {
-                        scale_lin(right, left.constant)
-                    } else if right.regs.is_empty() {
-                        scale_lin(left, right.constant)
+                    if is_constant(&left) {
+                        scale_lin(right, left.constant)?
+                    } else if is_constant(&right) {
+                        scale_lin(left, right.constant)?
                     } else {
                         return Err(AsmError::Syntax("register times register".to_string()));
                     }
@@ -392,7 +449,7 @@ impl<'a> Expr<'a> {
         };
         self.at += 1;
         match token {
-            "-" => Ok(scale_lin(self.unary(depth + 1)?, -1)),
+            "-" => scale_lin(self.unary(depth + 1)?, -1),
             "+" => self.unary(depth + 1),
             "~" => Ok(constant(!constant_of(&self.unary(depth + 1)?)?)),
             "(" => {
@@ -410,8 +467,20 @@ impl<'a> Expr<'a> {
                 let lower = token.to_ascii_lowercase();
                 if let Some((gpr, bytes)) = crate::gpr_by_name(&lower) {
                     return Ok(Lin {
-                        constant: 0,
                         regs: vec![(gpr.0, bytes, 1)],
+                        ..Lin::default()
+                    });
+                }
+                if lower == "rip" {
+                    return Ok(Lin {
+                        rip: true,
+                        ..Lin::default()
+                    });
+                }
+                if let Some(index) = self.symbols.iter().position(|symbol| symbol == token) {
+                    return Ok(Lin {
+                        symbol: Some(index as u16),
+                        ..Lin::default()
                     });
                 }
                 Err(AsmError::Syntax(format!("term {token}")))
@@ -420,35 +489,51 @@ impl<'a> Expr<'a> {
     }
 }
 
-fn add_lin(mut left: Lin, right: Lin, sign: i128) -> Lin {
+fn is_constant(lin: &Lin) -> bool {
+    lin.regs.is_empty() && !lin.rip && lin.symbol.is_none()
+}
+
+fn add_lin(mut left: Lin, right: Lin, sign: i128) -> Result<Lin, AsmError> {
+    if sign < 0 && (right.rip || right.symbol.is_some()) {
+        return Err(AsmError::Syntax("negated symbol or rip".to_string()));
+    }
+    if (left.rip && right.rip) || (left.symbol.is_some() && right.symbol.is_some()) {
+        return Err(AsmError::Syntax("two symbols or rip in one address".to_string()));
+    }
     left.constant = left.constant.wrapping_add(right.constant.wrapping_mul(sign));
     for (reg, bytes, coeff) in right.regs {
         left.regs.push((reg, bytes, coeff * sign));
     }
-    left
+    left.rip |= right.rip;
+    left.symbol = left.symbol.or(right.symbol);
+    Ok(left)
 }
 
-fn scale_lin(mut lin: Lin, factor: i128) -> Lin {
+fn scale_lin(mut lin: Lin, factor: i128) -> Result<Lin, AsmError> {
+    if factor != 1 && (lin.rip || lin.symbol.is_some()) {
+        return Err(AsmError::Syntax("scaled symbol or rip".to_string()));
+    }
     lin.constant = lin.constant.wrapping_mul(factor);
     for entry in &mut lin.regs {
         entry.2 *= factor;
     }
     lin.regs.retain(|(_, _, coeff)| *coeff != 0);
-    lin
+    Ok(lin)
 }
 
 fn constant_of(lin: &Lin) -> Result<i128, AsmError> {
-    if lin.regs.is_empty() {
+    if is_constant(lin) {
         Ok(lin.constant)
     } else {
-        Err(AsmError::Syntax("register in constant expression".to_string()))
+        Err(AsmError::Syntax("register or symbol in constant expression".to_string()))
     }
 }
 
-fn eval(text: &str) -> Result<Lin, AsmError> {
+fn eval(text: &str, symbols: &[String]) -> Result<Lin, AsmError> {
     let mut expr = Expr {
         tokens: tokenize(text)?,
         at: 0,
+        symbols,
     };
     let lin = expr.sum(0)?;
     if expr.at != expr.tokens.len() {
@@ -467,19 +552,30 @@ fn wrap_i64(value: i128) -> Result<i64, AsmError> {
     Ok(value as i64)
 }
 
-fn parse_mem(inner: &str, outer: &str, size: Option<u8>) -> Result<Arg, AsmError> {
+fn parse_mem(inner: &str, outer: &str, size: Option<u8>, symbols: &[String]) -> Result<Arg, AsmError> {
     let text = if outer.trim().is_empty() {
         inner.to_string()
     } else {
         format!("({outer}) + {inner}")
     };
-    let lin = eval(&text)?;
+    let lin = eval(&text, symbols)?;
     let disp = i32::try_from(wrap_i64(lin.constant)?).map_err(|_| AsmError::Syntax(format!("displacement in [{inner}]")))?;
     let mut mem = Mem {
         base: None,
         index: None,
         disp,
+        rip: lin.rip,
+        symbol: lin.symbol,
     };
+    if lin.rip {
+        if !lin.regs.is_empty() {
+            return Err(AsmError::Syntax(format!("rip with registers in [{inner}]")));
+        }
+        return Ok(Arg::Mem(mem, size));
+    }
+    if lin.symbol.is_some() {
+        return Err(AsmError::Unsupported(format!("absolute symbol address [{inner}]")));
+    }
     let mut ones: Vec<u8> = Vec::new();
     for (reg, bytes, coeff) in &lin.regs {
         if *bytes != 8 {
@@ -518,7 +614,7 @@ fn vec_by_name(name: &str) -> Option<(u8, u16)> {
     (number < 16).then_some((number, bits))
 }
 
-fn parse_arg(text: &str) -> Result<Arg, AsmError> {
+fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
     let lower = text.trim().to_ascii_lowercase();
     let sizes = [
         ("byte", 1u8),
@@ -552,7 +648,8 @@ fn parse_arg(text: &str) -> Result<Arg, AsmError> {
         if close < open || !rest[close + 1..].trim().is_empty() {
             return Err(AsmError::Syntax(format!("operand {text}")));
         }
-        return parse_mem(&rest[open + 1..close], &rest[..open], size);
+        let original = &text.trim()[lower.len() - rest.len()..];
+        return parse_mem(&original[open + 1..close], &rest[..open], size, symbols);
     }
     if let Some((gpr, bytes)) = crate::gpr_by_name(rest) {
         return Ok(Arg::Reg(gpr.0, bytes));
@@ -560,7 +657,7 @@ fn parse_arg(text: &str) -> Result<Arg, AsmError> {
     if let Some((number, bits)) = vec_by_name(rest) {
         return Ok(Arg::Vec(number, bits));
     }
-    let lin = eval(rest)?;
+    let lin = eval(rest, symbols)?;
     Ok(Arg::Imm(wrap_i64(constant_of(&lin)?)?))
 }
 
@@ -1729,11 +1826,25 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     if jump(asm, &mnemonic, &rest)? {
         return Ok(());
     }
-    let args: Vec<Arg> = split_args(&rest).iter().map(|arg| parse_arg(arg)).collect::<Result<_, _>>()?;
-    if vector(asm, &mnemonic, &args, line)? || bmi(asm, &mnemonic, &args, line)? {
-        return Ok(());
+    let symbols = std::mem::take(&mut asm.symbols);
+    let parsed: Result<Vec<Arg>, AsmError> = split_args(&rest).iter().map(|arg| parse_arg(arg, &symbols)).collect();
+    asm.symbols = symbols;
+    let args = parsed?;
+    let done = vector(asm, &mnemonic, &args, line)? || bmi(asm, &mnemonic, &args, line)?;
+    if !done {
+        integer(asm, &mnemonic, &args, line)?;
     }
-    integer(asm, &mnemonic, &args, line)
+    if let Some((at, symbol, disp)) = asm.pending.take() {
+        let symbol = asm.symbols[usize::from(symbol)].clone();
+        let addend = i64::from(disp) - (asm.out.len() - at) as i64;
+        asm.relocs.push(Reloc {
+            offset: at,
+            symbol,
+            addend,
+            call: false,
+        });
+    }
+    Ok(())
 }
 
 fn att_to_intel(line: &str) -> Result<String, AsmError> {
@@ -1783,7 +1894,14 @@ fn resolve(labels: &[(String, usize)], fixup: &Fixup) -> Option<usize> {
 }
 
 pub fn assemble_text(text: &str, att_syntax: bool) -> Result<Vec<u8>, AsmError> {
+    let (code, relocs) = assemble(text, att_syntax, &[])?;
+    assert!(relocs.is_empty());
+    Ok(code)
+}
+
+pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec<u8>, Vec<Reloc>), AsmError> {
     let mut asm = Asm::new();
+    asm.symbols = symbols.to_vec();
     for raw in text.split(['\n', ';']) {
         let line = if att_syntax { att_to_intel(raw)? } else { raw.trim().to_string() };
         instruction(&mut asm, &line)?;
@@ -1791,9 +1909,26 @@ pub fn assemble_text(text: &str, att_syntax: bool) -> Result<Vec<u8>, AsmError> 
             return Err(AsmError::Unsupported("block too large".to_string()));
         }
     }
-    let Asm { mut out, labels, fixups } = asm;
+    let Asm {
+        mut out,
+        labels,
+        fixups,
+        symbols,
+        mut relocs,
+        pending,
+    } = asm;
+    assert!(pending.is_none());
     for fixup in &fixups {
         let Some(target) = resolve(&labels, fixup) else {
+            if symbols.contains(&fixup.label) {
+                relocs.push(Reloc {
+                    offset: fixup.at,
+                    symbol: fixup.label.clone(),
+                    addend: -4,
+                    call: true,
+                });
+                continue;
+            }
             return Err(AsmError::Unsupported(format!("jump to {}", fixup.label)));
         };
         assert!(fixup.at + 4 <= out.len());
@@ -1801,5 +1936,5 @@ pub fn assemble_text(text: &str, att_syntax: bool) -> Result<Vec<u8>, AsmError> 
         let relative = i32::try_from(relative).map_err(|_| AsmError::Unsupported("jump too far".to_string()))?;
         out[fixup.at..fixup.at + 4].copy_from_slice(&relative.to_le_bytes());
     }
-    Ok(out)
+    Ok((out, relocs))
 }
