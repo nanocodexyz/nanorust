@@ -284,10 +284,6 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool, ir_libraries: bool) -
     Some(link)
 }
 
-pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Result<Prepared, String> {
-    cargo_command_with(cargo_args, llvm, no_store, None, true)
-}
-
 pub fn cargo_command_with(
     cargo_args: &[String],
     llvm: bool,
@@ -437,6 +433,19 @@ fn run_collecting(command: &mut Command) -> std::io::Result<(std::process::ExitS
     Ok((child.wait()?, units))
 }
 
+fn ir_marker(cargo_args: &[String], llvm: bool) -> Option<PathBuf> {
+    let config = Config::from_env();
+    let backend = config.backend.as_ref()?;
+    let mut hasher = nanorust::sha256::Sha256::new();
+    hasher.field("cwd", std::env::current_dir().ok()?.as_os_str().as_encoded_bytes());
+    for arg in cargo_args {
+        hasher.field("arg", arg.as_bytes());
+    }
+    hasher.field("llvm", &[u8::from(llvm)]);
+    hasher.field("backend", backend.as_os_str().as_encoded_bytes());
+    Some(config.home.join("ir-libraries-off").join(&hasher.finish().hex()[..32]))
+}
+
 pub fn cargo(args: &[String]) -> i32 {
     let mut cargo_args = Vec::with_capacity(args.len());
     let mut llvm = false;
@@ -475,7 +484,9 @@ pub fn cargo(args: &[String]) -> i32 {
             }
         }
     }
-    let mut prepared = match cargo_command(&cargo_args, llvm, no_store) {
+    let ir_marker = ir_marker(&cargo_args, llvm);
+    let ir_off = ir_marker.as_ref().is_some_and(|marker| marker.is_file());
+    let mut prepared = match cargo_command_with(&cargo_args, llvm, no_store, None, !ir_off) {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("nanorust: {error}\nnanorust: run 'nanorust doctor'");
@@ -529,6 +540,9 @@ pub fn cargo(args: &[String]) -> i32 {
                 .command
                 .arg("--message-format=json-render-diagnostics")
                 .stdout(std::process::Stdio::piped());
+            if let Some(directory) = &units_dir {
+                prepared.command.env("NANORUST_UNITS_DIR", directory);
+            }
         }
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,
@@ -537,6 +551,11 @@ pub fn cargo(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        if status.success()
+            && let Some(marker) = &ir_marker
+        {
+            let _ = crate::store::write_atomic(marker, b"an LTO crate of this build links through LLVM\n", 0o644);
+        }
     }
     if let Some(plan) = &journal
         && status.success()
