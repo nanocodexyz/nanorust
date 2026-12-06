@@ -39,14 +39,34 @@ pub fn rustc_like(program: &str) -> bool {
         .is_some_and(|name| name == "rustc" || name.starts_with("rustc-"))
 }
 
+pub static WORKSPACE_WRAPPER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn real_rustc(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "rustc")
+}
+
+fn rustc_command(rustc: &str) -> Command {
+    match WORKSPACE_WRAPPER.get() {
+        Some(wrapper) => {
+            let mut command = Command::new(wrapper);
+            command.arg(rustc);
+            command
+        }
+        None => Command::new(rustc),
+    }
+}
+
 fn exec_plain(rustc: &str, args: &[String]) -> i32 {
-    let error = Command::new(rustc).args(args).exec();
+    let error = rustc_command(rustc).args(args).exec();
     eprintln!("nanorust: cannot run {rustc}: {error}");
     1
 }
 
 fn version_with_backend(rustc: &str, args: &[String]) -> i32 {
-    let output = match Command::new(rustc).args(args).output() {
+    let output = match rustc_command(rustc).args(args).output() {
         Ok(output) => output,
         Err(error) => {
             eprintln!("nanorust: cannot run {rustc}: {error}");
@@ -157,7 +177,7 @@ fn attempt_limit() -> std::time::Duration {
 
 fn run_buffered(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<Result<Buffered, u64>> {
     let limit = attempt_limit();
-    let mut child = Command::new(rustc)
+    let mut child = rustc_command(rustc)
         .args(args)
         .args(extra)
         .stdin(Stdio::null())
@@ -225,7 +245,7 @@ fn run_streaming_with(
     limit: Option<std::time::Duration>,
     hold_errors: bool,
 ) -> std::io::Result<Streamed> {
-    let mut command = Command::new(rustc);
+    let mut command = rustc_command(rustc);
     command.args(args).args(extra).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (name, value) in env {
         command.env(name, value);
@@ -690,6 +710,15 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         }
         Choice::Llvm(_) if plan.strip_lto => "llvm without lto".to_string(),
         Choice::Llvm(_) => "llvm".to_string(),
+    };
+    let backend_identity = match WORKSPACE_WRAPPER.get() {
+        Some(wrapper) => {
+            let digest = store
+                .file_digest(Path::new(wrapper))
+                .map_err(|error| format!("workspace wrapper: {error}"))?;
+            format!("{backend_identity} through {digest}")
+        }
+        None => backend_identity,
     };
     let identity = Identity {
         toolchain: &toolchain.version,

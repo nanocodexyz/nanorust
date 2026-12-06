@@ -84,6 +84,11 @@ fn run(args: &[String]) -> i32 {
     {
         return wrapper::run_rustdoc(first, &args[1..]);
     }
+    if args.len() >= 2 && !wrapper::real_rustc(&args[0]) && wrapper::real_rustc(&args[1]) && std::env::var_os("NANORUST_WRAPPER").is_some()
+    {
+        let _ = wrapper::WORKSPACE_WRAPPER.set(args[0].clone());
+        return wrapper::run(&args[1], &args[2..]);
+    }
     if let Some(first) = args.first()
         && (wrapper::rustc_like(first) || (std::env::var_os("NANORUST_WRAPPER").is_some() && first.contains('/')))
     {
