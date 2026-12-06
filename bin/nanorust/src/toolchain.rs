@@ -1,4 +1,4 @@
-use crate::store::{Store, io_at, write_atomic};
+use crate::store::{Store, io_at, temporary_name, write_atomic};
 use nanorust::sha256::Sha256;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -75,6 +75,72 @@ pub fn identify(store_home: &Path, rustc: &Path) -> Result<Toolchain, ToolchainE
         let _ = write_atomic(record, format!("{sysroot}\n{version}").as_bytes(), 0o644);
     }
     Ok(Toolchain { version, sysroot })
+}
+
+pub const BACKEND_NAME_HEX_CHARS: usize = 16;
+
+pub fn host_of(version: &str) -> Option<&str> {
+    version.lines().find_map(|line| line.strip_prefix("host: ")).map(str::trim)
+}
+
+pub fn backend_argument(store: Option<&Store>, toolchain: Option<&Toolchain>, backend: &Path) -> String {
+    let by_path = backend.display().to_string();
+    let (Some(store), Some(toolchain)) = (store, toolchain) else {
+        return by_path;
+    };
+    if std::env::var("NANORUST_BACKEND_BY_PATH").is_ok_and(|value| value == "1") {
+        return by_path;
+    }
+    let (Some(host), Ok(digest)) = (host_of(&toolchain.version), store.file_digest(backend)) else {
+        return by_path;
+    };
+    let name = format!("nanorust_{}", &digest.hex()[..BACKEND_NAME_HEX_CHARS]);
+    let directory = Path::new(&toolchain.sysroot)
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("codegen-backends");
+    let file = format!(
+        "{}rustc_codegen_{name}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let installed = directory.join(file);
+    if installed.is_file() || install_backend(backend, &directory, &installed).is_ok() {
+        name
+    } else {
+        by_path
+    }
+}
+
+pub const INSTALLED_BACKEND_AGE_MAX: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+fn prune_backends(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else { return };
+    let prefix = format!("{}rustc_codegen_nanorust_", std::env::consts::DLL_PREFIX);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= INSTALLED_BACKEND_AGE_MAX);
+        if name.starts_with(&prefix) && name.ends_with(std::env::consts::DLL_SUFFIX) && stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn install_backend(backend: &Path, directory: &Path, installed: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(directory)?;
+    prune_backends(directory);
+    let temporary = directory.join(temporary_name("backend"));
+    let copied = fs::copy(backend, &temporary).and_then(|_| fs::rename(&temporary, installed));
+    if copied.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    copied
 }
 
 pub fn resolve_program(program: &str) -> Option<PathBuf> {

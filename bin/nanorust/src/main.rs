@@ -48,6 +48,8 @@ environment:
                          size the background store gc keeps the store under (default 20G)
   NANORUST_LINKER=default
                          link with rustc's default linker instead of mold when ld.mold is on PATH
+  NANORUST_BACKEND_BY_PATH=1
+                         pass the backend to rustc by its path, not installed under a content name
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {

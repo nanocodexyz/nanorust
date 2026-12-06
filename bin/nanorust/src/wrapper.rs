@@ -300,9 +300,9 @@ fn in_process_fallback(stderr: &[u8], crate_name: &str) -> Option<String> {
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_string))
 }
 
-fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &Path, crate_name: &str) -> Compiled {
+fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &str, crate_name: &str) -> Compiled {
     let mut with_backend = extra.to_vec();
-    with_backend.push(format!("-Zcodegen-backend={}", backend.display()));
+    with_backend.push(format!("-Zcodegen-backend={backend}"));
     let empty = std::collections::BTreeSet::new();
     let attempt = match run_streaming_with(rustc, args, &with_backend, &[], &empty, Some(attempt_limit()), true) {
         Ok(attempt) => attempt,
@@ -392,7 +392,7 @@ fn compile(
     llvm_args: &[String],
     extra: &[String],
     choice: &Choice,
-    backend: Option<&Path>,
+    backend: Option<&str>,
     crate_name: &str,
     remembered: Option<&str>,
     pipelined: bool,
@@ -427,7 +427,7 @@ fn compile(
     if *choice == Choice::Nanorust {
         let backend = backend.expect("nanorust choice has a backend");
         let mut with_backend = extra.to_vec();
-        with_backend.push(format!("-Zcodegen-backend={}", backend.display()));
+        with_backend.push(format!("-Zcodegen-backend={backend}"));
         let reason = match run_buffered(rustc, args, &with_backend).and_then(|ran| {
             ran.map_err(|seconds| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("backend took over {seconds}s")))
         }) {
@@ -1009,6 +1009,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         }
     }
     let store_ref = store.as_ref();
+    let backend_argument = if choice == Choice::Nanorust {
+        backend.map(|path| toolchain::backend_argument(store_ref, toolchain.as_ref().ok(), path))
+    } else {
+        None
+    };
     let fallback_memo = match (&choice, store_ref, backend) {
         (Choice::Nanorust, Some(store), Some(path)) => store.file_digest(path).ok().map(|digest| {
             let args = match &prepared {
@@ -1110,7 +1115,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 &llvm_args,
                 &extra,
                 &choice,
-                backend,
+                backend_argument.as_deref(),
                 &invocation.crate_name,
                 remembered.as_deref(),
                 pipelined,
@@ -1166,7 +1171,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 &llvm_args,
                 &extra,
                 &choice,
-                backend,
+                backend_argument.as_deref(),
                 &invocation.crate_name,
                 remembered.as_deref(),
                 pipelined,
