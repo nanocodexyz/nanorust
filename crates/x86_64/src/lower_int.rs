@@ -39,6 +39,19 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
+        if let Some((base, index, scale)) = self.scaled_add(inst) {
+            let base = self.get_one(base)?;
+            let index = self.get_one(index)?;
+            self.push(MInst::Lea {
+                dst: virt(dst),
+                src: Amode::Base {
+                    base: virt(base),
+                    index: Some((virt(index), scale)),
+                    disp: 0,
+                },
+            });
+            return Ok(());
+        }
         if let Some(alu) = alu_of(op) {
             let commutative = alu != AluOp::Sub;
             let folded_left = commutative && self.folded_load_of(args[0]).is_some();
@@ -104,6 +117,19 @@ impl Lower<'_> {
             unreachable!("only adds sink to the terminator");
         };
         let dst = self.result(inst, 0).one();
+        if let Some((base, index, scale)) = self.scaled_add(inst) {
+            let base = self.get_one(base)?;
+            let index = self.get_one(index)?;
+            self.push(MInst::Lea {
+                dst: virt(dst),
+                src: Amode::Base {
+                    base: virt(base),
+                    index: Some((virt(index), scale)),
+                    disp: 0,
+                },
+            });
+            return Ok(());
+        }
         let (left, right) = if self.imm32_of(args[0]).is_some() {
             (args[1], args[0])
         } else {

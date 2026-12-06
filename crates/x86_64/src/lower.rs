@@ -300,6 +300,7 @@ pub struct Lower<'a> {
     absorbed: Vec<bool>,
     folded_loads: Vec<bool>,
     plan_operands: Vec<bool>,
+    scaled_adds: Vec<Option<(Value, Value, Scale)>>,
     block_insts: Vec<Inst>,
     inst_index: usize,
     address_uses: Vec<u32>,
@@ -342,6 +343,7 @@ impl<'a> Lower<'a> {
             absorbed: vec![false; body.insts.len()],
             folded_loads: vec![false; body.insts.len()],
             plan_operands: vec![false; body.values.len()],
+            scaled_adds: vec![None; body.insts.len()],
             block_insts: Vec::new(),
             inst_index: 0,
             address_uses: vec![0; body.values.len()],
@@ -409,6 +411,14 @@ impl<'a> Lower<'a> {
             }
             for inst in plan.absorbed {
                 lower.absorbed[inst.index()] = true;
+            }
+        }
+        for block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                if let Some((base, index, scale, shift)) = lower.scaled_add_of(inst) {
+                    lower.scaled_adds[inst.index()] = Some((base, index, scale));
+                    lower.absorbed[shift.index()] = true;
+                }
             }
         }
         Ok(lower)
@@ -1031,6 +1041,58 @@ impl<'a> Lower<'a> {
             return false;
         };
         self.folded_load_of(other).is_none() && self.imm32_of(other).is_none()
+    }
+
+    fn scaled_add_of(&self, inst: Inst) -> Option<(Value, Value, Scale, Inst)> {
+        let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args,
+        } = self.body.insts[inst.index()]
+        else {
+            return None;
+        };
+        let ty = self.value_type(args[0]);
+        if !ty.is_int() || ty == Type::I128 || self.absorbed[inst.index()] {
+            return None;
+        }
+        let loaded = |value: Value| matches!(self.defining(value), Some(InstData::Load { .. }));
+        for (shifted, other) in [(args[1], args[0]), (args[0], args[1])] {
+            let shifted = self.body.resolve(shifted);
+            let other = self.body.resolve(other);
+            let Some((
+                shift,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Ishl,
+                    args: operands,
+                },
+                _,
+            )) = self.def_of(shifted)
+            else {
+                continue;
+            };
+            let Some(amount) = self.const_of(operands[1]) else {
+                continue;
+            };
+            if !(1..=3).contains(&amount)
+                || self.use_count(shifted) != 1
+                || self.absorbed[shift.index()]
+                || self.plan_operands[shifted.index()]
+                || self.const_of(operands[0]).is_some()
+                || self.const_of(other).is_some()
+                || shifted == other
+                || loaded(other)
+                || loaded(operands[0])
+            {
+                continue;
+            }
+            let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
+            return Some((other, self.body.resolve(operands[0]), scale, shift));
+        }
+        None
+    }
+
+    pub fn scaled_add(&self, inst: Inst) -> Option<(Value, Value, Scale)> {
+        self.scaled_adds[inst.index()]
     }
 
     fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
