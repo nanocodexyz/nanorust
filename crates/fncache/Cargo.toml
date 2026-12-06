@@ -1,0 +1,15 @@
+[package]
+name = "nanorust-fncache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_fncache"
+
+[dependencies]
+nanorust-backend = { path = "../backend" }
+nanorust-ir = { path = "../ir" }
+nanorust-object = { path = "../object" }
+nanorust-opt = { path = "../opt" }
+nanorust-sim-core = { path = "../sim-core" }

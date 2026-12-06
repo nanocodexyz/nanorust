@@ -1,0 +1,103 @@
+use crate::key::{Key, KeyContext, Keyer};
+use crate::record::{decode, encode};
+use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
+use nanorust_ir::{FuncId, Module, verify_module};
+use std::collections::BTreeMap;
+
+pub trait RecordStore {
+    fn get(&self, key: Key, out: &mut Vec<u8>) -> bool;
+    fn put(&self, key: Key, bytes: &[u8]);
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Stats {
+    pub functions: u32,
+    pub hits: u32,
+    pub misses: u32,
+    pub rejected: u32,
+    pub unencodable: u32,
+}
+
+impl Stats {
+    pub fn add(&mut self, other: Stats) {
+        self.functions += other.functions;
+        self.hits += other.hits;
+        self.misses += other.misses;
+        self.rejected += other.rejected;
+        self.unencodable += other.unencodable;
+    }
+}
+
+fn check(function_name: &str, code: &CompiledFunction) -> Result<(), BackendError> {
+    if !code.align.is_power_of_two() || code.align > FUNCTION_ALIGN_BYTES_MAX {
+        return Err(BackendError::BadCode {
+            symbol: function_name.to_string(),
+            what: format!("alignment {}", code.align),
+        });
+    }
+    for reloc in &code.relocs {
+        if reloc.offset >= code.code.len() as u64 {
+            return Err(BackendError::BadCode {
+                symbol: function_name.to_string(),
+                what: format!("relocation at {}", reloc.offset),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub fn compile_module(
+    module: &Module,
+    context: &KeyContext,
+    precompiled: &BTreeMap<String, Precompiled>,
+    store: &dyn RecordStore,
+    stats: &mut Stats,
+) -> Result<Vec<u8>, BackendError> {
+    verify_module(module).map_err(BackendError::Verify)?;
+    let optimized;
+    let module = if context.opt == OptLevel::Speed {
+        let mut copy = module.clone();
+        nanorust_opt::optimize(&mut copy);
+        verify_module(&copy).map_err(BackendError::Verify)?;
+        optimized = copy;
+        &optimized
+    } else {
+        module
+    };
+    let target: Target = context.target;
+    let mut generator: Option<Box<dyn CodeGenerator>> = None;
+    let mut keyer = Keyer::new();
+    let mut record: Vec<u8> = Vec::new();
+    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+    for (index, function) in module.funcs.iter().enumerate() {
+        if function.body.is_none() {
+            compiled.push(None);
+            continue;
+        }
+        stats.functions += 1;
+        let func = FuncId::new(index);
+        let key = keyer.key(module, func, context);
+        if store.get(key, &mut record) {
+            match decode(key, &record, keyer.refs()) {
+                Ok(code) => {
+                    check(&function.name, &code)?;
+                    stats.hits += 1;
+                    compiled.push(Some(code));
+                    continue;
+                }
+                Err(_) => stats.rejected += 1,
+            }
+        }
+        stats.misses += 1;
+        let generator = generator.get_or_insert_with(|| nanorust_backend::code_generator(target));
+        let code = generator.compile_function(module, func, context.opt)?;
+        check(&function.name, &code)?;
+        if encode(key, &code, |symbol| keyer.ref_index(symbol), &mut record) {
+            store.put(key, &record);
+        } else {
+            stats.unencodable += 1;
+        }
+        compiled.push(Some(code));
+    }
+    nanorust_backend::write_object_with(module, target, &compiled, precompiled)
+}

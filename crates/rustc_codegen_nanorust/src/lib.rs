@@ -24,6 +24,7 @@ mod abi;
 mod asm;
 mod constant;
 mod driver;
+mod fncache;
 mod intrinsics;
 mod lower;
 mod module;

@@ -12,6 +12,7 @@ pub enum Check {
     StoreKeys,
     Opt,
     Incremental,
+    FunctionCache,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +68,7 @@ pub enum Canary {
     GcIgnoresIncremental,
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
+    FncacheIgnoresCalleeDecl,
 }
 
 impl Check {
@@ -81,6 +83,7 @@ impl Check {
         Check::StoreKeys,
         Check::Opt,
         Check::Incremental,
+        Check::FunctionCache,
     ];
 
     pub fn name(self) -> &'static str {
@@ -95,6 +98,7 @@ impl Check {
             Check::StoreKeys => "keys",
             Check::Opt => "opt",
             Check::Incremental => "incr",
+            Check::FunctionCache => "fncache",
         }
     }
 
@@ -155,6 +159,7 @@ impl Canary {
         Canary::GcIgnoresIncremental,
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
+        Canary::FncacheIgnoresCalleeDecl,
     ];
 
     pub fn name(self) -> &'static str {
@@ -210,6 +215,7 @@ impl Canary {
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
             Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
+            Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
         }
     }
 
@@ -243,6 +249,7 @@ impl Canary {
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
             Canary::ObjectElfSymbolValue => Check::Objects,
+            Canary::FncacheIgnoresCalleeDecl => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset

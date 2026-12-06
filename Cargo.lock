@@ -55,6 +55,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-fncache"
+version = "0.1.0"
+dependencies = [
+ "nanorust-backend",
+ "nanorust-ir",
+ "nanorust-object",
+ "nanorust-opt",
+ "nanorust-sim-core",
+]
+
+[[package]]
 name = "nanorust-interp"
 version = "0.1.0"
 dependencies = [
@@ -88,6 +99,7 @@ dependencies = [
  "nanorust-aarch64",
  "nanorust-asm",
  "nanorust-backend",
+ "nanorust-fncache",
  "nanorust-interp",
  "nanorust-ir",
  "nanorust-object",
@@ -116,5 +128,6 @@ version = "0.1.0"
 dependencies = [
  "nanorust-asm",
  "nanorust-backend",
+ "nanorust-fncache",
  "nanorust-ir",
 ]

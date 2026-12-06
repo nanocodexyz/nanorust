@@ -83,7 +83,13 @@ fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name
     } else if !module.codegen {
         return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
-        match nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled) {
+        let compiled = match crate::fncache::open() {
+            Some((store, salt)) => {
+                crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
+            }
+            None => nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled),
+        };
+        match compiled {
             Ok(bytes) => bytes,
             Err(nanorust_backend::BackendError::Unsupported { symbol, what }) => {
                 return Err(format!("{UNSUPPORTED_PREFIX} {what} (in {symbol})"));
