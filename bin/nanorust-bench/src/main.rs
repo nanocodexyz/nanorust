@@ -25,7 +25,7 @@ pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
        nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
   [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--release-scenarios cold] [--runs 3]
-  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--markdown]";
+  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--env NAME=VALUE]... [--markdown]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -74,6 +74,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut forge_home = None;
     let mut nanorust = None;
     let mut jobs = None;
+    let mut env = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -100,6 +101,11 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--forge-home" => forge_home = Some(PathBuf::from(value()?)),
             "--nanorust" => nanorust = Some(PathBuf::from(value()?)),
             "--jobs" => jobs = Some(number(&value()?)?),
+            "--env" => {
+                let pair = value()?;
+                let (name, setting) = pair.split_once('=').ok_or_else(|| format!("--env {pair:?} is not NAME=VALUE"))?;
+                env.push((name.to_string(), setting.to_string()));
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ => return Err(format!("unknown argument {flag:?}\n{USAGE}")),
         }
@@ -123,7 +129,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     release_scenarios.sort();
     release_scenarios.dedup();
     let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
-    let tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs)?;
+    let tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs, env)?;
     Ok(Options {
         mode,
         corpus,

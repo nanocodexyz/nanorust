@@ -104,6 +104,7 @@ pub struct Tools {
     pub forge_home: PathBuf,
     pub nanorust: Option<Nanorust>,
     pub jobs: Option<u64>,
+    pub env: Vec<(String, String)>,
 }
 
 fn home() -> Fallible<PathBuf> {
@@ -153,6 +154,7 @@ impl Tools {
         forge_home: Option<PathBuf>,
         nanorust: Option<PathBuf>,
         jobs: Option<u64>,
+        env: Vec<(String, String)>,
     ) -> Fallible<Tools> {
         let forge_home = match forge_home {
             Some(dir) => dir,
@@ -190,6 +192,7 @@ impl Tools {
             forge_home,
             nanorust,
             jobs,
+            env,
         })
     }
 
@@ -280,6 +283,9 @@ pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
         .env("CARGO_TARGET_DIR", dirs.target)
         .env("CARGO_TERM_COLOR", "never")
         .env("XDG_CACHE_HOME", dirs.cache);
+    for (name, value) in &tools.env {
+        command.env(name, value);
+    }
     if let Some(jobs) = tools.jobs {
         command
             .env("CARGO_BUILD_JOBS", jobs.to_string())
