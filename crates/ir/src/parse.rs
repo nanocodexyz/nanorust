@@ -3,7 +3,7 @@ use crate::function::{BlockCallData, Body, JumpTableData, StackSlotData, ValueDa
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 use crate::module::{AbiParam, CallConv, Data, DataInit, Function, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility};
 use crate::types::Type;
-use crate::vector::{Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
 use std::fmt;
 
 pub const PARSE_TOKENS_MAX: usize = 1 << 28;
@@ -1219,6 +1219,20 @@ impl Parser {
             self.punct(']')?;
             let mask = state.body.make_shuffle(mask);
             return Ok(Some((InstData::Shuffle { args, mask }, vec![Type::V128])));
+        }
+        if name == "arm" {
+            let Some(op) = ArmOp::from_name(suffix) else {
+                return self.error(ParseReason::UnknownOpcode { name: opcode.to_string() });
+            };
+            let mut values = Vec::with_capacity(op.arity());
+            for index in 0..op.arity() {
+                if index > 0 {
+                    self.punct(',')?;
+                }
+                values.push(self.value(state)?);
+            }
+            let args = state.body.make_list(&values);
+            return Ok(Some((InstData::Arm { op, args }, vec![op.result_type()])));
         }
         if name == "x86" {
             let Some(op) = X86Op::from_name(suffix) else {

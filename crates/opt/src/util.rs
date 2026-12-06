@@ -49,7 +49,9 @@ impl Repl {
         body.insts[inst.index()] = data;
         match data {
             InstData::Call { args, .. } | InstData::Return { args } => self.rewrite_list(body, args.range()),
-            InstData::Invoke { args, .. } | InstData::X86 { args, .. } => self.rewrite_list(body, args.range()),
+            InstData::Invoke { args, .. } | InstData::X86 { args, .. } | InstData::Arm { args, .. } => {
+                self.rewrite_list(body, args.range())
+            }
             _ => {}
         }
         match data {

@@ -697,6 +697,9 @@ pub fn lower_llvm_intrinsic<'tcx>(
     if try_x86(fx, name, args, &values, dest)? {
         return Ok(true);
     }
+    if crate::neon::lower_arm_intrinsic(fx, name, &values, dest)? {
+        return Ok(true);
+    }
     if name.starts_with(crate::neon::NEON_PREFIX) {
         return crate::neon::lower_neon(fx, name, &values, dest);
     }
@@ -1459,7 +1462,7 @@ fn vlanes_for<'tcx>(fx: &FunctionCx<'_, 'tcx>, ty: Ty<'tcx>) -> Option<VLanes> {
     }
 }
 
-fn v128<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
+pub(crate) fn v128<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
     let scalar = value.load_scalar(fx)?;
     fx.convert(scalar, Type::V128)
 }

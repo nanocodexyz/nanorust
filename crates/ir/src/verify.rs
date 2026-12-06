@@ -918,6 +918,23 @@ impl<'a> Checker<'a> {
                 self.expect_type(inst, arg, Type::V128)?;
                 self.expect_results(inst, &[Type::I32])
             }
+            InstData::Arm { op, args } => {
+                let values = body.list(args);
+                if values.len() != op.arity() {
+                    return fail(
+                        location,
+                        VerifyReason::ArgCount {
+                            expected: op.arity(),
+                            found: values.len(),
+                        },
+                    );
+                }
+                let types = op.operand_types();
+                for (value, ty) in values.iter().zip(types.iter()) {
+                    self.expect_type(inst, *value, *ty)?;
+                }
+                self.expect_results(inst, &[op.result_type()])
+            }
             InstData::X86 { op, imm, args } => {
                 let values = body.list(args);
                 if values.len() != op.arity() {

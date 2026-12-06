@@ -1,6 +1,6 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, is_simd128};
-use nanorust_ir::{BinaryOp, CastOp, IntCC, Lanes, MemFlags, Type, Value, VectorOp};
+use nanorust_ir::{ArmOp, BinaryOp, CastOp, IntCC, Lanes, MemFlags, Type, Value, VectorOp};
 
 pub const NEON_PREFIX: &str = "llvm.aarch64.neon.";
 
@@ -276,6 +276,61 @@ fn shape_any(text: &str) -> Option<Shape> {
         _ => return None,
     };
     (count > 0 && count * u64::from(ty.bytes()) <= 32).then_some(Shape { count, ty })
+}
+
+fn arm_op(name: &str) -> Option<ArmOp> {
+    Some(match name {
+        "llvm.aarch64.crypto.aese" => ArmOp::Aese,
+        "llvm.aarch64.crypto.aesd" => ArmOp::Aesd,
+        "llvm.aarch64.crypto.aesmc" => ArmOp::Aesmc,
+        "llvm.aarch64.crypto.aesimc" => ArmOp::Aesimc,
+        "llvm.aarch64.crypto.sha256h" => ArmOp::Sha256h,
+        "llvm.aarch64.crypto.sha256h2" => ArmOp::Sha256h2,
+        "llvm.aarch64.crypto.sha256su0" => ArmOp::Sha256su0,
+        "llvm.aarch64.crypto.sha256su1" => ArmOp::Sha256su1,
+        "llvm.aarch64.neon.pmull64" => ArmOp::Pmull64,
+        "llvm.aarch64.crc32b" => ArmOp::Crc32b,
+        "llvm.aarch64.crc32h" => ArmOp::Crc32h,
+        "llvm.aarch64.crc32w" => ArmOp::Crc32w,
+        "llvm.aarch64.crc32x" => ArmOp::Crc32x,
+        "llvm.aarch64.crc32cb" => ArmOp::Crc32cb,
+        "llvm.aarch64.crc32ch" => ArmOp::Crc32ch,
+        "llvm.aarch64.crc32cw" => ArmOp::Crc32cw,
+        "llvm.aarch64.crc32cx" => ArmOp::Crc32cx,
+        _ => return None,
+    })
+}
+
+pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    let Some(op) = arm_op(name) else {
+        return Ok(false);
+    };
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || values.len() != op.arity() {
+        return Ok(false);
+    }
+    let types = op.operand_types();
+    let mut operands = Vec::with_capacity(values.len());
+    for (value, ty) in values.iter().zip(types) {
+        if ty == Type::V128 {
+            if !is_simd128(fx.tcx, value.layout) {
+                return Ok(false);
+            }
+            operands.push(crate::simd::v128(fx, *value)?);
+        } else {
+            let scalar = value.load_scalar(fx)?;
+            operands.push(fx.convert_int(scalar, ty, false)?);
+        }
+    }
+    if op.result_type() == Type::V128 && !is_simd128(fx.tcx, dest.layout) {
+        return Ok(false);
+    }
+    let result = fx.b.arm(op, &operands);
+    if op.result_type() == Type::V128 {
+        dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+    } else {
+        crate::simd::write_scalar(fx, dest, result)?;
+    }
+    Ok(true)
 }
 
 pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {

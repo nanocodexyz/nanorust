@@ -1,6 +1,6 @@
 use crate::entity::{BlockCall, DataId, FuncId, JumpTable, SigId, StackSlot, Value};
 use crate::types::{Type, named_enum};
-use crate::vector::{Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct ValueList {
@@ -361,6 +361,10 @@ pub enum InstData {
         imm: u8,
         args: ValueList,
     },
+    Arm {
+        op: ArmOp,
+        args: ValueList,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<InstData>() <= 32);
@@ -437,6 +441,7 @@ impl InstData {
             InstData::Shuffle { .. } => "shuffle",
             InstData::Movemask { .. } => "movemask",
             InstData::X86 { .. } => "x86",
+            InstData::Arm { .. } => "arm",
         }
     }
 }

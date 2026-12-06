@@ -370,6 +370,13 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Bl
                     args: body.make_list(&values),
                 }
             }
+            InstData::Arm { op, args } => {
+                let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
+                InstData::Arm {
+                    op,
+                    args: body.make_list(&values),
+                }
+            }
             InstData::X86 { op, imm, args } => {
                 let values: Vec<Value> = body.list(args).iter().map(|value| map(*value)).collect();
                 InstData::X86 {

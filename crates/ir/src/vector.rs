@@ -276,6 +276,146 @@ impl VectorShiftOp {
     }
 }
 
+named_enum!(ArmOp {
+    Aese = "aese",
+    Aesd = "aesd",
+    Aesmc = "aesmc",
+    Aesimc = "aesimc",
+    Sha256h = "sha256h",
+    Sha256h2 = "sha256h2",
+    Sha256su0 = "sha256su0",
+    Sha256su1 = "sha256su1",
+    Pmull64 = "pmull64",
+    Crc32b = "crc32b",
+    Crc32h = "crc32h",
+    Crc32w = "crc32w",
+    Crc32x = "crc32x",
+    Crc32cb = "crc32cb",
+    Crc32ch = "crc32ch",
+    Crc32cw = "crc32cw",
+    Crc32cx = "crc32cx",
+});
+
+impl ArmOp {
+    pub fn arity(self) -> usize {
+        match self {
+            ArmOp::Aesmc | ArmOp::Aesimc => 1,
+            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn operand_types(self) -> [Type; 3] {
+        match self {
+            ArmOp::Pmull64 => [Type::I64, Type::I64, Type::I64],
+            ArmOp::Crc32x | ArmOp::Crc32cx => [Type::I32, Type::I64, Type::I32],
+            ArmOp::Crc32b | ArmOp::Crc32h | ArmOp::Crc32w | ArmOp::Crc32cb | ArmOp::Crc32ch | ArmOp::Crc32cw => {
+                [Type::I32, Type::I32, Type::I32]
+            }
+            _ => [Type::V128, Type::V128, Type::V128],
+        }
+    }
+
+    pub fn result_type(self) -> Type {
+        if self.crc_bytes().is_some() { Type::I32 } else { Type::V128 }
+    }
+
+    pub fn crc_bytes(self) -> Option<(u32, bool)> {
+        Some(match self {
+            ArmOp::Crc32b => (1, false),
+            ArmOp::Crc32h => (2, false),
+            ArmOp::Crc32w => (4, false),
+            ArmOp::Crc32x => (8, false),
+            ArmOp::Crc32cb => (1, true),
+            ArmOp::Crc32ch => (2, true),
+            ArmOp::Crc32cw => (4, true),
+            ArmOp::Crc32cx => (8, true),
+            _ => return None,
+        })
+    }
+
+    pub fn eval(self, args: &[u128]) -> u128 {
+        assert!(args.len() == self.arity());
+        let a = args[0];
+        let b = args.get(1).copied().unwrap_or(0);
+        let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
+        let words = |out: [u32; 4]| {
+            out.iter().enumerate().fold(0u128, |vector, (index, value)| {
+                Lanes::I32x4.set(vector, index as u32, u128::from(*value))
+            })
+        };
+        if let Some((bytes, castagnoli)) = self.crc_bytes() {
+            let polynomial = if castagnoli { 0x82f6_3b78u32 } else { 0xedb8_8320 };
+            let mut crc = a as u32;
+            for index in 0..bytes {
+                crc ^= ((b >> (8 * index)) & 0xff) as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ polynomial } else { crc >> 1 };
+                }
+            }
+            return u128::from(crc);
+        }
+        match self {
+            ArmOp::Aese => sub_bytes(shift_rows(a ^ b), false),
+            ArmOp::Aesd => sub_bytes(inv_shift_rows(a ^ b), true),
+            ArmOp::Aesmc => mix_columns(a, false),
+            ArmOp::Aesimc => mix_columns(a, true),
+            ArmOp::Sha256h => sha256_hash(a, b, args[2]).0,
+            ArmOp::Sha256h2 => sha256_hash(b, a, args[2]).1,
+            ArmOp::Sha256su0 => {
+                let sigma0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+                let t = [dword(a, 1), dword(a, 2), dword(a, 3), dword(b, 0)];
+                words(std::array::from_fn(|index| sigma0(t[index]).wrapping_add(dword(a, index as u32))))
+            }
+            ArmOp::Sha256su1 => {
+                let c = args[2];
+                let sigma1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+                let t0 = [dword(b, 1), dword(b, 2), dword(b, 3), dword(c, 0)];
+                let mut out = [0u32; 4];
+                for index in 0..2 {
+                    out[index] = sigma1(dword(c, 2 + index as u32))
+                        .wrapping_add(dword(a, index as u32))
+                        .wrapping_add(t0[index]);
+                }
+                for index in 2..4 {
+                    out[index] = sigma1(out[index - 2]).wrapping_add(dword(a, index as u32)).wrapping_add(t0[index]);
+                }
+                words(out)
+            }
+            ArmOp::Pmull64 => {
+                let (x, y) = (a as u64, b as u64);
+                (0..64)
+                    .filter(|bit| y >> bit & 1 != 0)
+                    .fold(0u128, |acc, bit| acc ^ (u128::from(x) << bit))
+            }
+            _ => unreachable!("crc operations return above"),
+        }
+    }
+}
+
+fn sha256_hash(abcd: u128, efgh: u128, wk: u128) -> (u128, u128) {
+    let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
+    let mut x = [dword(abcd, 0), dword(abcd, 1), dword(abcd, 2), dword(abcd, 3)];
+    let mut y = [dword(efgh, 0), dword(efgh, 1), dword(efgh, 2), dword(efgh, 3)];
+    for round in 0..4 {
+        let choose = (y[0] & y[1]) ^ (!y[0] & y[2]);
+        let majority = (x[0] & x[1]) ^ (x[0] & x[2]) ^ (x[1] & x[2]);
+        let sum1 = y[0].rotate_right(6) ^ y[0].rotate_right(11) ^ y[0].rotate_right(25);
+        let sum0 = x[0].rotate_right(2) ^ x[0].rotate_right(13) ^ x[0].rotate_right(22);
+        let t = y[3].wrapping_add(sum1).wrapping_add(choose).wrapping_add(dword(wk, round));
+        let new_e = t.wrapping_add(x[3]);
+        let new_a = t.wrapping_add(sum0).wrapping_add(majority);
+        x = [new_a, x[0], x[1], x[2]];
+        y = [new_e, y[0], y[1], y[2]];
+    }
+    let pack = |lanes: [u32; 4]| {
+        lanes.iter().enumerate().fold(0u128, |vector, (index, value)| {
+            Lanes::I32x4.set(vector, index as u32, u128::from(*value))
+        })
+    };
+    (pack(x), pack(y))
+}
+
 named_enum!(X86Op {
     Sha256Rnds2 = "sha256rnds2",
     Sha256Msg1 = "sha256msg1",

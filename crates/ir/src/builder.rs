@@ -399,6 +399,11 @@ impl FunctionBuilder {
         self.ins1(InstData::X86 { op, imm, args }, op.result_type())
     }
 
+    pub fn arm(&mut self, op: crate::vector::ArmOp, args: &[Value]) -> Value {
+        let args = self.body.make_list(args);
+        self.ins1(InstData::Arm { op, args }, op.result_type())
+    }
+
     pub fn cast(&mut self, op: CastOp, to: Type, arg: Value) -> Value {
         self.ins1(InstData::Cast { op, to, arg }, to)
     }

@@ -512,6 +512,49 @@ pub enum Neon {
         rd: Reg,
         imm8: u8,
     },
+    Aes {
+        op: AesOp,
+        rd: Reg,
+        rn: Reg,
+    },
+    Sha256 {
+        op: ShaOp,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Sha256su0 {
+        rd: Reg,
+        rn: Reg,
+    },
+    Pmull {
+        high: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Crc32 {
+        bytes: u8,
+        castagnoli: bool,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum AesOp {
+    Aese,
+    Aesd,
+    Aesmc,
+    Aesimc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum ShaOp {
+    Sha256h,
+    Sha256h2,
+    Sha256su1,
 }
 
 fn vr(reg: Reg, what: &'static str) -> Encoded {
@@ -600,6 +643,51 @@ impl Neon {
                 let imm4 = u32::from(from) << elem.size();
                 Ok(0x6e00_0400 | (elem.imm5(index)? << 16) | (imm4 << 11) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
             }
+            Neon::Aes { op, rd, rn } => {
+                let opcode = match op {
+                    AesOp::Aese => 0x4e28_4800,
+                    AesOp::Aesd => 0x4e28_5800,
+                    AesOp::Aesmc => 0x4e28_6800,
+                    AesOp::Aesimc => 0x4e28_7800,
+                };
+                Ok(opcode | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Sha256 { op, rd, rn, rm } => {
+                let opcode = match op {
+                    ShaOp::Sha256h => 0x5e00_4000,
+                    ShaOp::Sha256h2 => 0x5e00_5000,
+                    ShaOp::Sha256su1 => 0x5e00_6000,
+                };
+                Ok(opcode | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Sha256su0 { rd, rn } => Ok(0x5e28_2800 | (vr(rn, "source")? << 5) | vr(rd, "destination")?),
+            Neon::Pmull { high, rd, rn, rm } => {
+                let q = u32::from(high) << 30;
+                Ok(0x0ee0_e000 | q | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Crc32 {
+                bytes,
+                castagnoli,
+                rd,
+                rn,
+                rm,
+            } => {
+                let size = match bytes {
+                    1 => 0,
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    other => return out_of_range("crc32 width", u32::from(other)),
+                };
+                let sf = u32::from(bytes == 8) << 31;
+                Ok(0x1ac0_4000
+                    | sf
+                    | (gz(rm, "data")? << 16)
+                    | (u32::from(castagnoli != nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CrcPolynomial)) << 12)
+                    | (size << 10)
+                    | (gz(rn, "accumulator")? << 5)
+                    | gz(rd, "destination")?)
+            }
             Neon::Movi { rd, imm8 } => {
                 let imm8 = u32::from(imm8);
                 Ok(0x6f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
@@ -632,6 +720,65 @@ impl Neon {
             Neon::Umov { elem, rd, rn, index } => format!("umov {}, {}", gpr_name(rd, elem), lane(rn, elem, index)),
             Neon::InsGpr { elem, rd, index, rn } => format!("mov {}, {}", lane(rd, elem, index), gpr_name(rn, elem)),
             Neon::InsElem { elem, rd, index, rn, from } => format!("mov {}, {}", lane(rd, elem, index), lane(rn, elem, from)),
+            Neon::Aes { op, rd, rn } => {
+                let name = match op {
+                    AesOp::Aese => "aese",
+                    AesOp::Aesd => "aesd",
+                    AesOp::Aesmc => "aesmc",
+                    AesOp::Aesimc => "aesimc",
+                };
+                format!("{name} {}.16b, {}.16b", rd.vector_name('v'), rn.vector_name('v'))
+            }
+            Neon::Sha256 { op, rd, rn, rm } => match op {
+                ShaOp::Sha256h | ShaOp::Sha256h2 => format!(
+                    "{} {}, {}, {}.4s",
+                    if op == ShaOp::Sha256h { "sha256h" } else { "sha256h2" },
+                    rd.vector_name('q'),
+                    rn.vector_name('q'),
+                    rm.vector_name('v')
+                ),
+                ShaOp::Sha256su1 => format!(
+                    "sha256su1 {}.4s, {}.4s, {}.4s",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                ),
+            },
+            Neon::Sha256su0 { rd, rn } => format!("sha256su0 {}.4s, {}.4s", rd.vector_name('v'), rn.vector_name('v')),
+            Neon::Pmull { high, rd, rn, rm } => {
+                let (name, source) = if high { ("pmull2", "2d") } else { ("pmull", "1d") };
+                format!(
+                    "{name} {}.1q, {}.{source}, {}.{source}",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                )
+            }
+            Neon::Crc32 {
+                bytes,
+                castagnoli,
+                rd,
+                rn,
+                rm,
+            } => {
+                let suffix = match bytes {
+                    1 => "b",
+                    2 => "h",
+                    4 => "w",
+                    _ => "x",
+                };
+                let data = if bytes == 8 {
+                    rm.gpr_name(crate::regs::Size::X)
+                } else {
+                    rm.gpr_name(crate::regs::Size::W)
+                };
+                format!(
+                    "crc32{}{suffix} {}, {}, {data}",
+                    if castagnoli { "c" } else { "" },
+                    rd.gpr_name(crate::regs::Size::W),
+                    rn.gpr_name(crate::regs::Size::W)
+                )
+            }
             Neon::Movi { rd, imm8 } => {
                 let mut value = 0u64;
                 for byte in 0..8 {
@@ -706,6 +853,33 @@ impl Neon {
                 from,
             },
             Neon::Movi { rd, imm8 } => Neon::Movi { rd: g(rd), imm8 },
+            Neon::Aes { op, rd, rn } => Neon::Aes { op, rd: g(rd), rn: g(rn) },
+            Neon::Sha256 { op, rd, rn, rm } => Neon::Sha256 {
+                op,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Sha256su0 { rd, rn } => Neon::Sha256su0 { rd: g(rd), rn: g(rn) },
+            Neon::Pmull { high, rd, rn, rm } => Neon::Pmull {
+                high,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Crc32 {
+                bytes,
+                castagnoli,
+                rd,
+                rn,
+                rm,
+            } => Neon::Crc32 {
+                bytes,
+                castagnoli,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
         }
     }
 
@@ -714,7 +888,34 @@ impl Neon {
         let g = |rng: &mut Rng| if rng.chance(1, 8) { Reg::ZR } else { Reg::x(rng.below(31) as u8) };
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
-        match rng.below(10) {
+        match rng.below(12) {
+            10 => match rng.below(4) {
+                0 => Neon::Aes {
+                    op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
+                    rd: v(rng),
+                    rn: v(rng),
+                },
+                1 => Neon::Sha256 {
+                    op: rng.pick(&[ShaOp::Sha256h, ShaOp::Sha256h2, ShaOp::Sha256su1]),
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                },
+                2 => Neon::Sha256su0 { rd: v(rng), rn: v(rng) },
+                _ => Neon::Pmull {
+                    high: rng.chance(1, 2),
+                    rd: v(rng),
+                    rn: v(rng),
+                    rm: v(rng),
+                },
+            },
+            11 => Neon::Crc32 {
+                bytes: rng.pick(&[1u8, 2, 4, 8]),
+                castagnoli: rng.chance(1, 2),
+                rd: g(rng),
+                rn: g(rng),
+                rm: g(rng),
+            },
             0 | 1 => {
                 let op = rng.pick(&OPS3);
                 let arr = rng.pick(op.arrangements());

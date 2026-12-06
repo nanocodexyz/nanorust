@@ -55,6 +55,7 @@ pub enum Canary {
     X86StencilHoleOffset,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
+    Aarch64CrcPolynomial,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -146,6 +147,7 @@ impl Canary {
         Canary::X86StencilHoleOffset,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
+        Canary::Aarch64CrcPolynomial,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -202,6 +204,7 @@ impl Canary {
             Canary::X86StencilHoleOffset => "x86-stencil-hole-offset",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
+            Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -255,6 +258,7 @@ impl Canary {
             | Canary::X86StencilHoleOffset
             | Canary::Aarch64NeonQBit
             | Canary::Aarch64PairRegisters
+            | Canary::Aarch64CrcPolynomial
             | Canary::AsmSibScale
             | Canary::AsmA64PairScale => Check::Encodings,
             Canary::AllocatorIgnoresClobbers

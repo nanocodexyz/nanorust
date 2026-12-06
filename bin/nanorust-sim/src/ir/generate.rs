@@ -1,11 +1,13 @@
 use nanorust_ir::{
-    AbiParam, AtomicOrdering, BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Lanes, Linkage,
-    MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp, VectorShiftOp, Visibility,
-    X86Op,
+    AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Lanes,
+    Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp, VectorShiftOp,
+    Visibility, X86Op,
 };
 use nanorust_sim_core::Prng;
 
 pub const FUNCTIONS_MAX: u64 = 5;
+pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
+pub const ARM_PER_MILLE: u64 = 500;
 pub const PARAMS_MAX: u64 = 9;
 pub const DATAS_MAX: u64 = 2;
 pub const DATA_BYTES: u32 = 64;
@@ -81,6 +83,7 @@ struct FunctionGen<'a> {
     features: Features,
     scalars: Vec<Type>,
     prng: &'a mut Prng,
+    arm_prng: &'a mut Prng,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
     callees: &'a [(FuncId, Signature, u64, SigId)],
@@ -96,6 +99,7 @@ struct FunctionGen<'a> {
 
 pub fn generate(seed: u64) -> Generated {
     let mut prng = Prng::new(seed);
+    let mut arm_prng = Prng::new(seed ^ ARM_SEED_SALT);
     let features = Features {
         wide: prng.chance(500),
         floats: prng.chance(700),
@@ -173,6 +177,7 @@ pub fn generate(seed: u64) -> Generated {
             features,
             scalars: scalars.clone(),
             prng: &mut prng,
+            arm_prng: &mut arm_prng,
             pool,
             slots: Vec::new(),
             callees: &declared,
@@ -622,6 +627,28 @@ impl FunctionGen<'_> {
             6 => {
                 let lanes = if lanes == Lanes::I16x8 { Lanes::I8x16 } else { lanes };
                 builder.movemask(lanes, a)
+            }
+            _ if self.arm_prng.chance(ARM_PER_MILLE) => {
+                let op = *self.prng.pick(ArmOp::ALL);
+                let types = op.operand_types();
+                let mut operands = vec![a];
+                for ty in &types[1..op.arity()] {
+                    let operand = if *ty == Type::V128 {
+                        self.vector_value(builder)
+                    } else {
+                        self.value(builder, *ty)
+                    };
+                    operands.push(operand);
+                }
+                if types[0] != Type::V128 {
+                    operands[0] = self.value(builder, types[0]);
+                }
+                let result = builder.arm(op, &operands);
+                if op.result_type() == Type::V128 {
+                    result
+                } else {
+                    builder.splat(Lanes::I32x4, result)
+                }
             }
             _ => {
                 let op = *self.prng.pick(&[X86Op::Pmaddwd, X86Op::Psadbw]);

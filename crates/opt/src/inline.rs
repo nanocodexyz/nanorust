@@ -503,6 +503,10 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
                 normal: cloner.call(body, normal),
                 cleanup: cloner.call(body, cleanup),
             },
+            InstData::Arm { op, args } => InstData::Arm {
+                op,
+                args: cloner.list(body, args),
+            },
             InstData::X86 { op, imm, args } => InstData::X86 {
                 op,
                 imm,

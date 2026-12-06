@@ -919,6 +919,10 @@ impl<'m, H: Host> Interp<'m, H> {
                         }
                         set1(&mut values, out);
                     }
+                    InstData::Arm { op, args } => {
+                        let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
+                        set1(&mut values, op.eval(&operands));
+                    }
                     InstData::X86 { op, imm, args } => {
                         let operands: Vec<u128> = body.list(args).iter().map(|value| get(&values, *value)).collect();
                         set1(&mut values, op.eval(&operands, imm));

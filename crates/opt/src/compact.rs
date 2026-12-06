@@ -95,6 +95,10 @@ pub fn run(body: &mut Body) -> bool {
                 InstData::Return { args } => InstData::Return {
                     args: list(&mut out, args),
                 },
+                InstData::Arm { op, args } => InstData::Arm {
+                    op,
+                    args: list(&mut out, args),
+                },
                 InstData::X86 { op, imm, args } => InstData::X86 {
                     op,
                     imm,

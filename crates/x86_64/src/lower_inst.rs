@@ -110,6 +110,7 @@ impl Lower<'_> {
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
             InstData::X86 { op, imm, args } => self.lower_x86(inst, op, imm, args),
+            InstData::Arm { op, .. } => unsupported(format!("arm operation {op} on x86-64")),
             InstData::Invoke {
                 callee,
                 args,

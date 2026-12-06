@@ -1,10 +1,10 @@
 use crate::inst::{CselOp, Inst, MulOp};
 use crate::lower::{Lower, Lowered, Vals, unsupported};
 use crate::minst::{def, mod_, use_, v, x};
-use crate::neon::{Arr, Elem, Neon, Op2, Op3, ShiftOp};
+use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShiftOp};
 use crate::regs::{Cond, Fp, Reg as Hw, Size};
 use nanorust_codegen::{RegClass, VReg};
-use nanorust_ir::{Inst as IrInst, Lanes, Value, VectorOp, VectorShiftOp, X86Op};
+use nanorust_ir::{ArmOp, Inst as IrInst, Lanes, Value, VectorOp, VectorShiftOp, X86Op};
 
 pub fn arr_of(lanes: Lanes) -> Arr {
     Arr::full(elem_of(lanes))
@@ -554,6 +554,99 @@ impl Lower<'_> {
         let left = self.table(a, bytes.map(|byte| if byte < 16 { byte } else { 0xff }));
         let right = self.table(b, bytes.map(|byte| if byte >= 16 { byte - 16 } else { 0xff }));
         self.v3(Op3::Orr, Arr::B16, left, right)
+    }
+
+    pub fn lower_arm(&mut self, inst: IrInst, op: ArmOp, args: &[Value]) -> Lowered<()> {
+        assert!(args.len() == op.arity());
+        let dst = self.result(inst, 0).one();
+        if let Some((bytes, castagnoli)) = op.crc_bytes() {
+            let acc = self.get_one(args[0])?;
+            let data = self.get_one(args[1])?;
+            self.neon(
+                Neon::Crc32 {
+                    bytes: bytes as u8,
+                    castagnoli,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                },
+                &[def(dst), use_(acc), use_(data)],
+            );
+            return Ok(());
+        }
+        if op == ArmOp::Pmull64 {
+            let (a, b) = (self.get_one(args[0])?, self.get_one(args[1])?);
+            let (left, right) = (self.float(), self.float());
+            self.gpr_to_low(left, a);
+            self.gpr_to_low(right, b);
+            let product = self.float();
+            self.neon(
+                Neon::Pmull {
+                    high: false,
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                },
+                &[def(product), use_(left), use_(right)],
+            );
+            self.copy(RegClass::Float, dst, product);
+            return Ok(());
+        }
+        let first = self.get_one(args[0])?;
+        let result = self.float();
+        match op {
+            ArmOp::Aesmc | ArmOp::Aesimc => {
+                let aes = if op == ArmOp::Aesmc { AesOp::Aesmc } else { AesOp::Aesimc };
+                self.neon(
+                    Neon::Aes {
+                        op: aes,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Aese | ArmOp::Aesd => {
+                let key = self.get_one(args[1])?;
+                let aes = if op == ArmOp::Aese { AesOp::Aese } else { AesOp::Aesd };
+                self.copy(RegClass::Float, result, first);
+                self.neon(
+                    Neon::Aes {
+                        op: aes,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[mod_(result), use_(key)],
+                );
+            }
+            ArmOp::Sha256su0 => {
+                let second = self.get_one(args[1])?;
+                self.copy(RegClass::Float, result, first);
+                self.neon(Neon::Sha256su0 { rd: v(0), rn: v(1) }, &[mod_(result), use_(second)]);
+            }
+            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 => {
+                let second = self.get_one(args[1])?;
+                let third = self.get_one(args[2])?;
+                let sha = match op {
+                    ArmOp::Sha256h => ShaOp::Sha256h,
+                    ArmOp::Sha256h2 => ShaOp::Sha256h2,
+                    _ => ShaOp::Sha256su1,
+                };
+                self.copy(RegClass::Float, result, first);
+                self.neon(
+                    Neon::Sha256 {
+                        op: sha,
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                    },
+                    &[mod_(result), use_(second), use_(third)],
+                );
+            }
+            _ => unreachable!("crc and pmull return above"),
+        }
+        self.copy(RegClass::Float, dst, result);
+        Ok(())
     }
 
     pub fn lower_x86(&mut self, inst: IrInst, op: X86Op, args: &[Value]) -> Lowered<()> {
