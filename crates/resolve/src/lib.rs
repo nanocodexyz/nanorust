@@ -154,6 +154,11 @@ impl Externs for World<'_> {
             .map(|(_, root)| self.res(*root))
     }
 
+    fn global(&self, name: &str) -> Option<Res> {
+        let record = self.universe.records.iter().position(|record| record.krate() == name)?;
+        self.universe.crate_root(record as u32).map(|root| self.res(root))
+    }
+
     fn child(&self, parent: u64, name: &str, ns: Ns) -> Option<Res> {
         self.public_child(unhandle(parent), name, namespace(ns)).map(|def| self.res(def))
     }

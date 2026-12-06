@@ -101,6 +101,7 @@ pub enum Canary {
     SyntaxOriginShiftsFragments,
     SyntaxMacroGlobImportIgnored,
     SyntaxResolveCtorKindIgnored,
+    SyntaxResolveIgnoresHygiene,
     ExportMirMove,
     ExportStaleRecord,
     LtoPruneIgnoresKeep,
@@ -238,6 +239,7 @@ impl Canary {
         Canary::SyntaxOriginShiftsFragments,
         Canary::SyntaxMacroGlobImportIgnored,
         Canary::SyntaxResolveCtorKindIgnored,
+        Canary::SyntaxResolveIgnoresHygiene,
         Canary::ExportMirMove,
         Canary::ExportStaleRecord,
         Canary::LtoPruneIgnoresKeep,
@@ -265,6 +267,7 @@ impl Canary {
             Canary::SyntaxOriginShiftsFragments => "syntax-origin-shifts-fragments",
             Canary::SyntaxMacroGlobImportIgnored => "syntax-macro-glob-import-ignored",
             Canary::SyntaxResolveCtorKindIgnored => "syntax-resolve-ctor-kind-ignored",
+            Canary::SyntaxResolveIgnoresHygiene => "syntax-resolve-ignores-hygiene",
             Canary::ExportMirMove => "export-mir-move",
             Canary::ExportStaleRecord => "export-stale-record",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
@@ -368,7 +371,8 @@ impl Canary {
             | Canary::SyntaxFormatArgsNlDropsNewline
             | Canary::SyntaxOriginShiftsFragments
             | Canary::SyntaxMacroGlobImportIgnored
-            | Canary::SyntaxResolveCtorKindIgnored => Check::Syntax,
+            | Canary::SyntaxResolveCtorKindIgnored
+            | Canary::SyntaxResolveIgnoresHygiene => Check::Syntax,
             Canary::ExportFieldOffset | Canary::ExportMirMove | Canary::ExportStaleRecord => Check::Export,
             Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,

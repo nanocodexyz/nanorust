@@ -756,6 +756,10 @@ fn reference(rng: &mut Prng, from: &[usize], item: &GenItem, imported: &[(String
     }
 }
 
+const RESOLUTION_MACROS: &str = "macro_rules! shadow { ($e:expr) => {{ let p = 1u32; let q = 2u32; $e + p * q }} }
+macro_rules! bind { ($v:ident, $e:expr) => { let $v = $e; } }
+";
+
 fn std_value(rng: &mut Prng, a: &str, b: &str, imports: bool) -> String {
     match rng.below(if imports { 12 } else { 10 }) {
         0 => format!("std::cmp::max({a}, {b})"),
@@ -924,7 +928,25 @@ use std::cmp::*;
                 } else {
                     value
                 };
-                let statement = match rng.below(5) {
+                let named = locals.iter().find(|name| name.as_str() != local).cloned();
+                let statement = match rng.below(12) {
+                    5 | 6 => format!("    let {local} = shadow!({value} + {});\n", operand(&mut rng, &locals)),
+                    7 => format!("    bind!({local}, {value});\n"),
+                    8 => format!(
+                        "    println!(\"{{}} {{}}\", {value}, {});\n    let {local} = {};\n",
+                        operand(&mut rng, &locals),
+                        operand(&mut rng, &locals)
+                    ),
+                    9 => match &named {
+                        Some(name) => format!("    let {local} = format!(\"{{}}{{{name}}}\", {value}).len() as u32;\n"),
+                        None => format!("    let {local} = format!(\"{{}}\", {value}).len() as u32;\n"),
+                    },
+                    10 => format!(
+                        "    assert!({} < {} || true);\n    let {local} = {value};\n",
+                        operand(&mut rng, &locals),
+                        operand(&mut rng, &locals)
+                    ),
+                    11 => format!("    let {local} = vec![{value}, {}].len() as u32;\n", operand(&mut rng, &locals)),
                     0 => format!("    let {local} = {{ let inner = {value}; inner }};\n"),
                     1 => format!("    let {local} = (|z: u32| z + {})({value});\n", operand(&mut rng, &locals)),
                     2 => format!("    fn helper{counter}(z: u32) -> u32 {{ z * 2 }}\n    let {local} = helper{counter}({value});\n"),
@@ -955,6 +977,7 @@ use std::cmp::*;
             }
         }
     }
+    out.push_str(RESOLUTION_MACROS);
     emit_module(0, &modules, &bodies, &mut out);
     out
 }
@@ -1023,6 +1046,8 @@ fn normalize_rustc_res(res: &str, bindings: &BTreeMap<String, String>) -> String
     compact
 }
 
+const MACRO_BINDING: &str = "pattern written by a macro";
+
 fn rustc_resolutions(dump: &str) -> (Vec<(String, String)>, BTreeMap<String, String>) {
     let lines: Vec<&str> = dump.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
@@ -1088,6 +1113,12 @@ fn rustc_resolutions(dump: &str) -> (Vec<(String, String)>, BTreeMap<String, Str
         {
             let id = hir.trim_start_matches("hir_id:").trim().trim_end_matches(',').to_string();
             bindings.insert(id, span.split('-').next().unwrap_or("").to_string());
+        } else if trimmed.ends_with("Pat {")
+            && let (Some(hir), Some(kind)) = (field(at, base, "hir_id"), field(at, base, "kind"))
+            && kind.starts_with("kind: Binding")
+        {
+            let id = hir.trim_start_matches("hir_id:").trim().trim_end_matches(',').to_string();
+            bindings.insert(id, MACRO_BINDING.to_string());
         }
     }
     (paths, bindings)
@@ -1159,6 +1190,11 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
             "",
         ));
     }
+    let library = standard_library(rustc);
+    if library.is_empty() {
+        stats.skipped.insert("syntax resolve: no rust-src in the sysroot".to_string());
+        return Ok(());
+    }
     let source = resolution_program(seed);
     std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
     std::fs::write(dir.join("resolve.rs"), &source).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
@@ -1180,20 +1216,74 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
         ));
     }
     let (theirs, bindings) = rustc_resolutions(&String::from_utf8_lossy(&output.stdout));
-    let parsed = parse(&source).map_err(|error| violation("SyntaxRejects", seed, error, &source))?;
+    let options = nanorust_syntax::expand::Options {
+        edition: Edition::E2024,
+        file_name: "resolve.rs",
+        crate_name: "resolve",
+        cfg: &nanorust_syntax::expand::HOST_CFG,
+        env: Some(&[]),
+        library: Some(library),
+        read: None,
+    };
+    let expansion = nanorust_syntax::expand::expand_with(&source, &options)
+        .map_err(|error| violation("SyntaxResolveExpand", seed, format!("{error:?}"), &source))?;
+    let mut file = File::default();
+    if let Some(error) = file.parse(&expansion.source, Edition::E2024) {
+        return Err(violation(
+            "SyntaxResolveExpand",
+            seed,
+            format!("expanded program does not parse: {} at token {}", error.what, error.token),
+            &source,
+        ));
+    }
+    if !expansion.unsupported.is_empty() || !expansion.origins_exact || expansion.origins.len() + 1 != file.tokens.kind.len() {
+        return Err(violation(
+            "SyntaxResolveExpand",
+            seed,
+            format!(
+                "expansion unusable for resolution: unsupported {:?}, exact origins {}, {} origins for {} tokens",
+                expansion.unsupported,
+                expansion.origins_exact,
+                expansion.origins.len(),
+                file.tokens.kind.len() - 1
+            ),
+            &source,
+        ));
+    }
+    let input = nanorust_syntax::resolve::Input {
+        source: &expansion.source,
+        tokens: &file.tokens,
+        ast: &file.ast,
+        edition: Edition::E2024,
+        contexts: &expansion.contexts,
+    };
     let mut ours = Vec::new();
-    nanorust_syntax::resolve::resolve(&source, &parsed.file.tokens, &parsed.file.ast, &world, &mut ours);
+    nanorust_syntax::resolve::resolve(&input, &world, &mut ours);
     let positions = Positions::new(&source);
     let mut mine: BTreeMap<String, String> = BTreeMap::new();
     for resolution in &ours {
-        let (lo_line, lo_col) = positions.line_col(&source, parsed.file.tokens.start[resolution.token_lo as usize]);
-        let (hi_line, hi_col) = positions.line_col(&source, parsed.file.tokens.end[resolution.token_hi as usize - 1]);
+        let lo = resolution.token_lo as usize;
+        let last = resolution.token_hi as usize - 1;
+        if expansion.contexts[lo] != 0 || expansion.contexts[last] != 0 {
+            continue;
+        }
+        let (lo_line, lo_col) = positions.line_col(&source, expansion.origins[lo]);
+        let (hi_line, hi_col) = positions.line_col(&source, expansion.origins[last] + file.tokens.end[last] - file.tokens.start[last]);
         let res = match &resolution.res {
             nanorust_syntax::resolve::Res::Def(kind, path) => format!("{kind} {path}"),
-            nanorust_syntax::resolve::Res::Local(token) => {
-                let (line, col) = positions.line_col(&source, parsed.file.tokens.start[*token as usize]);
+            nanorust_syntax::resolve::Res::Local(token)
+                if *token > 0
+                    && expansion.contexts[*token as usize] == 0
+                    && expansion.contexts[*token as usize - 1] != 0
+                    && expansion.contexts.get(*token as usize + 1).is_some_and(|context| *context != 0) =>
+            {
+                format!("local {MACRO_BINDING}")
+            }
+            nanorust_syntax::resolve::Res::Local(token) if expansion.contexts[*token as usize] == 0 => {
+                let (line, col) = positions.line_col(&source, expansion.origins[*token as usize]);
                 format!("local {line}:{col}")
             }
+            nanorust_syntax::resolve::Res::Local(_) => "local inside a macro".to_string(),
             nanorust_syntax::resolve::Res::Prim(name) => format!("prim {name}"),
             nanorust_syntax::resolve::Res::SelfTy => "self".to_string(),
             nanorust_syntax::resolve::Res::Extern(_, kind, path) => format!("{kind} {}", path.trim_end_matches("::{constructor#0}")),
@@ -1386,8 +1476,9 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
                 top = ours.context_info[top].parent as usize;
             }
             let call = &ours.context_info[top];
-            call.call_site as usize == origin
-                && source[origin..].starts_with(call.name.split("::").find(|segment| !segment.is_empty()).unwrap_or(""))
+            source[origin..].starts_with(text)
+                || call.call_site as usize == origin
+                    && source[origin..].starts_with(call.name.split("::").find(|segment| !segment.is_empty()).unwrap_or(""))
         };
         if !fine {
             return Err(violation(

@@ -418,7 +418,14 @@ fn main() -> ExitCode {
                     return;
                 }
                 let mut out = Vec::new();
-                nanorust_syntax::resolve::resolve(&source, &file.tokens, &file.ast, &nanorust_syntax::resolve::NoExterns, &mut out);
+                let input = nanorust_syntax::resolve::Input {
+                    source: &source,
+                    tokens: &file.tokens,
+                    ast: &file.ast,
+                    edition: *edition,
+                    contexts: &[],
+                };
+                nanorust_syntax::resolve::resolve(&input, &nanorust_syntax::resolve::NoExterns, &mut out);
                 paths.fetch_add(out.len(), Ordering::Relaxed);
                 unresolved.fetch_add(
                     out.iter()

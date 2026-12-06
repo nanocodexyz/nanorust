@@ -476,7 +476,13 @@ fn transcribe(
 ) -> Result<(), ExpandError> {
     for transcriber in transcribers {
         match transcriber {
-            Transcriber::Token(token) => out.push(token.clone()),
+            Transcriber::Token(token) => {
+                let mut token = token.clone();
+                if token.origin != MACRO_ORIGIN {
+                    token.ctxt = BODY_CONTEXT;
+                }
+                out.push(token);
+            }
             Transcriber::Crate => {
                 if let Some(name) = crate_path.strip_prefix("::") {
                     emit(out, T::Colon, ":", true);
@@ -830,6 +836,7 @@ pub struct Context {
 }
 
 pub const MACRO_ORIGIN: u32 = u32::MAX;
+const BODY_CONTEXT: u32 = u32::MAX;
 
 type Replacement = (usize, usize, String, Vec<(u32, u32)>);
 
@@ -985,12 +992,20 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             }
             for captured in &call.arguments {
                 out.extend(text_toks(",", edition));
+                let written = template_token
+                    .text
+                    .match_indices(&format!("{{{captured}"))
+                    .find(|(at, _)| matches!(template_token.text.as_bytes().get(at + 1 + captured.len()), Some(b'}' | b':')));
+                let origin = match written {
+                    Some((at, _)) if template_token.origin != MACRO_ORIGIN => template_token.origin + at as u32 + 1,
+                    _ => template_token.origin,
+                };
                 out.push(Tok {
                     kind: T::Ident,
                     text: captured.clone(),
                     joint: false,
                     adjacent: false,
-                    origin: template_token.origin,
+                    origin,
                     ctxt: template_token.ctxt,
                 });
             }
@@ -1619,6 +1634,8 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     .map(|token| {
                         if token.origin == MACRO_ORIGIN {
                             (root, context_id)
+                        } else if token.ctxt == BODY_CONTEXT {
+                            (token.origin, context_id)
                         } else {
                             (token.origin, token.ctxt)
                         }

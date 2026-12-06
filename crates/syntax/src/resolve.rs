@@ -1,6 +1,7 @@
 use crate::ast::{Ast, N};
 use crate::lex::Tokens;
-use crate::token::T;
+use crate::parse::{Fragment, fragment_end};
+use crate::token::{Edition, T};
 use nanorust_sim_core::{Canary, armed};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +20,9 @@ pub enum Res {
 
 pub trait Externs {
     fn krate(&self, name: &str) -> Option<Res>;
+    fn global(&self, name: &str) -> Option<Res> {
+        self.krate(name)
+    }
     fn child(&self, parent: u64, name: &str, ns: Ns) -> Option<Res>;
     fn prelude(&self, name: &str, ns: Ns) -> Option<Res>;
 }
@@ -68,6 +72,16 @@ struct Module {
     imports: Vec<Import>,
 }
 
+pub struct Input<'a> {
+    pub source: &'a str,
+    pub tokens: &'a Tokens,
+    pub ast: &'a Ast,
+    pub edition: Edition,
+    pub contexts: &'a [u32],
+}
+
+pub const FORMAT_MACROS: [&str; 3] = ["format_args", "format_args_nl", "const_format_args"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolution {
     pub token_lo: u32,
@@ -82,6 +96,9 @@ struct Resolver<'a> {
     source: &'a str,
     tokens: &'a Tokens,
     ast: &'a Ast,
+    contexts: &'a [u32],
+    subs: &'a [Ast],
+    format_args: &'a BTreeMap<u32, Vec<usize>>,
     externs: &'a dyn Externs,
     modules: Vec<Module>,
     module_of_def: BTreeMap<String, usize>,
@@ -445,11 +462,24 @@ impl<'a> Resolver<'a> {
         Some(res)
     }
 
-    fn lexical(&self, name: &str, ns: Ns) -> Option<Res> {
+    fn context(&self, token: u32) -> u32 {
+        self.contexts.get(token as usize).copied().unwrap_or(0)
+    }
+
+    fn lexical(&self, name: &str, ns: Ns, token: u32) -> Option<Res> {
         if name == "Self" && ns == Ns::Type && self.self_allowed > 0 {
             return Some(Res::SelfTy);
         }
-        let matches = |(rib_ns, rib_name, _): &&(Ns, String, Res)| *rib_ns == ns && rib_name == name;
+        let context = self.context(token);
+        let hygienic = !armed(Canary::SyntaxResolveIgnoresHygiene);
+        let matches = |(rib_ns, rib_name, res): &&(Ns, String, Res)| {
+            *rib_ns == ns
+                && rib_name == name
+                && match res {
+                    Res::Local(binding) => !hygienic || self.context(*binding) == context,
+                    _ => true,
+                }
+        };
         if armed(Canary::SyntaxResolveOldestLocal) {
             return self.ribs.iter().find(matches).map(|(_, _, res)| res.clone());
         }
@@ -474,9 +504,9 @@ impl<'a> Resolver<'a> {
         let mut visited = BTreeSet::new();
         let first_ns = if single { ns } else { Ns::Type };
         let mut res = if global {
-            self.externs.krate(&names[0])
+            self.externs.global(&names[0])
         } else {
-            self.lexical(&names[0], first_ns)
+            self.lexical(&names[0], first_ns, self.ast.lo[segments[0] as usize])
                 .or_else(|| self.first_segment(module, &names[0], first_ns, single, &mut visited))
         }
         .unwrap_or(Res::Err);
@@ -526,7 +556,7 @@ impl<'a> Resolver<'a> {
                 if plain {
                     let mut visited = BTreeSet::new();
                     let found = self
-                        .lexical(&name, Ns::Value)
+                        .lexical(&name, Ns::Value, name_token)
                         .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited));
                     if let Some(res @ (Res::Def(kind, _) | Res::Extern(_, kind, _))) = found
                         && matches!(kind, "Ctor(Struct,Const)" | "Ctor(Variant,Const)" | "Const" | "AssocConst")
@@ -789,7 +819,7 @@ impl<'a> Resolver<'a> {
                     let name = self.text(token).to_string();
                     let mut visited = BTreeSet::new();
                     let res = self
-                        .lexical(&name, Ns::Value)
+                        .lexical(&name, Ns::Value, token)
                         .or_else(|| self.first_segment(module, &name, Ns::Value, true, &mut visited))
                         .unwrap_or(Res::Err);
                     self.out.push(Resolution {
@@ -887,7 +917,18 @@ impl<'a> Resolver<'a> {
                 self.ribs.truncate(mark);
             }
             N::ExprLet => self.walk_let(node, module),
-            N::ExprMac | N::StmtMac | N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => {}
+            N::ExprMac | N::StmtMac => {
+                let Some(arguments) = self.format_args.get(&self.ast.lo[node as usize]) else {
+                    return;
+                };
+                let saved = self.ast;
+                for &sub in arguments {
+                    self.ast = &self.subs[sub];
+                    self.walk(self.ast.root(), module);
+                }
+                self.ast = saved;
+            }
+            N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => {}
             k if k.is_item() => {
                 let owner = self.modules[module].path.clone();
                 self.item(node, module, &owner);
@@ -929,13 +970,67 @@ impl<'a> Resolver<'a> {
     }
 }
 
-pub fn resolve(source: &str, tokens: &Tokens, ast: &Ast, externs: &dyn Externs, out: &mut Vec<Resolution>) {
+fn format_arguments(input: &Input, subs: &mut Vec<Ast>, starts: &mut BTreeMap<u32, Vec<usize>>) {
+    let tokens = input.tokens;
+    let count = tokens.kind.len();
+    let text = |at: usize| &input.source[tokens.start[at] as usize..tokens.end[at] as usize];
+    for at in 0..count.saturating_sub(2) {
+        if tokens.kind[at] != T::Ident
+            || tokens.kind[at + 1] != T::Bang
+            || tokens.kind[at + 2] != T::OpenParen
+            || !FORMAT_MACROS.contains(&text(at))
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut cursor = at + 2;
+        let mut list = Vec::new();
+        while cursor < count {
+            let kind = tokens.kind[cursor];
+            if kind.is_open() {
+                depth += 1;
+            } else if kind.is_close() {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            } else if kind == T::Comma && depth == 1 {
+                let mut start = cursor + 1;
+                if tokens.kind[start].is_ident_like() && tokens.kind[start + 1] == T::Eq {
+                    start += 2;
+                }
+                if tokens.kind[start].is_close() {
+                    break;
+                }
+                let mut ast = Ast::default();
+                let Some(end) = fragment_end(tokens, input.source, input.edition, start, Fragment::Expr, &mut ast) else {
+                    break;
+                };
+                list.push(subs.len());
+                subs.push(ast);
+                cursor = end;
+                continue;
+            }
+            cursor += 1;
+        }
+        starts.insert(at as u32, list);
+    }
+}
+
+pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) {
     out.clear();
+    let ast = input.ast;
     assert!(ast.error.is_none());
+    let mut subs = Vec::new();
+    let mut format_args = BTreeMap::new();
+    format_arguments(input, &mut subs, &mut format_args);
     let mut resolver = Resolver {
-        source,
-        tokens,
+        source: input.source,
+        tokens: input.tokens,
         ast,
+        contexts: input.contexts,
+        subs: &subs,
+        format_args: &format_args,
         externs,
         modules: Vec::new(),
         module_of_def: BTreeMap::new(),
