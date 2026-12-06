@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 pub const DIRECTORY: &str = "functions";
 pub const USED_STAMP: &str = "used";
 pub const ENV_ROOT: &str = "NANORUST_FNCACHE";
+pub const ENV_IDENTITIES: &str = "NANORUST_FNIDS";
 pub const SALT_AGE_MAX: Duration = Duration::from_secs(3 * 24 * 3600);
 
 pub fn root(store_root: &Path) -> PathBuf {
