@@ -108,6 +108,7 @@ pub struct EmitScratch {
     edges: Vec<u32>,
     saved: Vec<(u32, Mirrors)>,
     pub calls: Vec<(u32, u32, u32)>,
+    pub stencil: bool,
 }
 
 fn refill<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
@@ -375,6 +376,7 @@ pub struct Emitter<'a> {
     pub encoder: &'a mut Encoder,
     pub frame: &'a Frame,
     pub calls: &'a mut Vec<(u32, u32, u32)>,
+    pub stencil: bool,
 }
 
 impl Emitter<'_> {
@@ -852,7 +854,11 @@ impl Emitter<'_> {
                 let end = self.encoder.offset();
                 self.calls.push((start, end, landing_pad));
             }
-            MInst::Ret { .. } => self.epilogue(),
+            MInst::Ret { .. } => {
+                if !self.stencil {
+                    self.epilogue();
+                }
+            }
             MInst::Trap => self.put(Inst::Ud2),
             _ => self.float_inst(inst),
         }
@@ -1114,12 +1120,15 @@ pub fn emit_function(
     let mut calls = std::mem::take(&mut scratch.calls);
     calls.clear();
     let mut emitter = Emitter {
+        stencil: scratch.stencil,
         blocks: func.blocks.len() as u32,
         encoder,
         frame,
         calls: &mut calls,
     };
-    emitter.prologue(cfi);
+    if !scratch.stencil {
+        emitter.prologue(cfi);
+    }
     forwarding_targets(func, allocation, scratch);
     block_order(func, scratch);
     refill(&mut scratch.position, func.blocks.len(), 0);

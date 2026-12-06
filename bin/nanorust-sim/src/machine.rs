@@ -89,6 +89,7 @@ fn with_input(program: &Path, arguments: &[&str], input: &str) -> Result<(String
 }
 
 pub fn check_encodings(seed: u64, tools: &Tools, stats: &mut Stats) -> Result<(), Violation> {
+    check_stencils(seed, stats)?;
     let Some(llvm_mc) = &tools.llvm_mc else {
         stats.skipped.insert("encodings: no llvm-mc found".to_string());
         return Ok(());
@@ -310,6 +311,116 @@ fn check_with_readers(seed: u64, tools: &Tools, dir: &Path) -> Result<(), Violat
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+pub const STENCILS_PER_SEED: u64 = 6;
+
+fn stencil_shapes() -> Vec<nanorust_x86_64::stencil::Shape> {
+    use nanorust_ir::{BinaryOp, CastOp, IntCC, Type, UnaryOp};
+    use nanorust_x86_64::stencil::Shape;
+    let mut shapes = Vec::new();
+    let ints = [Type::I8, Type::I16, Type::I32, Type::I64, Type::Ptr];
+    let binary = [
+        BinaryOp::Iadd,
+        BinaryOp::Isub,
+        BinaryOp::Imul,
+        BinaryOp::Band,
+        BinaryOp::Bor,
+        BinaryOp::Bxor,
+        BinaryOp::Ishl,
+        BinaryOp::Ushr,
+        BinaryOp::Sshr,
+        BinaryOp::Udiv,
+        BinaryOp::Sdiv,
+        BinaryOp::Urem,
+        BinaryOp::Srem,
+    ];
+    for ty in ints {
+        for op in binary {
+            shapes.push(Shape::Binary { op, ty });
+        }
+        for cond in [IntCC::Eq, IntCC::Ne, IntCC::Slt, IntCC::Ult, IntCC::Sge, IntCC::Ugt] {
+            shapes.push(Shape::Icmp { cond, ty });
+        }
+        shapes.push(Shape::Unary { op: UnaryOp::Ineg, ty });
+        shapes.push(Shape::Unary { op: UnaryOp::Bnot, ty });
+        shapes.push(Shape::Select { ty });
+        shapes.push(Shape::Copy { ty });
+        if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+            shapes.push(Shape::Const { ty, wide: false });
+        }
+        shapes.push(Shape::Load { ty, offset: 8 });
+        shapes.push(Shape::Store { ty, offset: 16 });
+    }
+    shapes.push(Shape::Const { ty: Type::I64, wide: true });
+    for (op, from, to) in [
+        (CastOp::Zext, Type::I8, Type::I64),
+        (CastOp::Sext, Type::I32, Type::I64),
+        (CastOp::Trunc, Type::I64, Type::I16),
+        (CastOp::Zext, Type::I16, Type::I32),
+    ] {
+        shapes.push(Shape::Cast { op, from, to });
+    }
+    for op in [BinaryOp::Fadd, BinaryOp::Fsub, BinaryOp::Fmul, BinaryOp::Fdiv] {
+        shapes.push(Shape::Binary { op, ty: Type::F64 });
+        shapes.push(Shape::Binary { op, ty: Type::F32 });
+    }
+    shapes.push(Shape::Call {
+        params: vec![Type::I64, Type::I32, Type::Ptr],
+        ret: Some(Type::I64),
+    });
+    shapes.push(Shape::Call {
+        params: Vec::new(),
+        ret: None,
+    });
+    shapes
+}
+
+pub fn check_stencils(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    use nanorust_x86_64::stencil::{Shape, compile, module_for, patch};
+    let shapes = stencil_shapes();
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..STENCILS_PER_SEED {
+        let shape = &shapes[(next() % shapes.len() as u64) as usize];
+        let stencil =
+            compile(shape).map_err(|error| violation(Check::Encodings, "StencilRejected", seed, format!("{shape:?}: {}", error.what)))?;
+        let slots: Vec<u32> = (0..nanorust_x86_64::stencil::STENCIL_OPERANDS_MAX)
+            .map(|_| 0x100 + 8 * (next() % 0x10_0000) as u32)
+            .collect();
+        let imm = match shape {
+            Shape::Const { wide: true, .. } => (next() | (1 << 40)) as i64,
+            _ => 0x1000_0000 + (next() % 0x1000_0000) as i64,
+        };
+        let module = module_for(shape, imm).map_err(|error| violation(Check::Encodings, "StencilRejected", seed, error.what))?;
+        let body_slots = module
+            .func(nanorust_ir::FuncId::new(0))
+            .body
+            .as_ref()
+            .map_or(0, |body| body.slots.len());
+        let reference = nanorust_x86_64::Compiler::new()
+            .compile_stencil(&module, nanorust_ir::FuncId::new(0), &slots[..body_slots])
+            .map_err(|error| violation(Check::Encodings, "StencilRejected", seed, error.what))?;
+        let patched = patch(&stencil, &slots, imm);
+        if patched != reference.code {
+            return Err(violation(
+                Check::Encodings,
+                "StencilMismatch",
+                seed,
+                format!(
+                    "{shape:?}: patched {patched:02x?}, compiled {:02x?}, holes {:?}",
+                    reference.code, stencil.holes
+                ),
+            ));
+        }
+        stats.encoded += 1;
     }
     Ok(())
 }

@@ -13,6 +13,7 @@ pub mod minst;
 pub mod packed;
 pub mod regs;
 pub mod sample;
+pub mod stencil;
 
 pub use asm::normalize_disassembly;
 pub use compile::{CodeReloc, CompiledCode, Compiler, Phase, compile_function, machine_env, object_reloc_kind};

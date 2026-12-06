@@ -108,6 +108,20 @@ impl Compiler {
     }
 
     pub fn compile_function_observed(&mut self, module: &Module, func: FuncId, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
+        self.compile_inner(module, func, observe, None)
+    }
+
+    pub fn compile_stencil(&mut self, module: &Module, func: FuncId, slot_markers: &[u32]) -> Lowered<CompiledCode> {
+        self.compile_inner(module, func, &mut |_| {}, Some(slot_markers))
+    }
+
+    fn compile_inner(
+        &mut self,
+        module: &Module,
+        func: FuncId,
+        observe: &mut dyn FnMut(Phase),
+        slot_markers: Option<&[u32]>,
+    ) -> Lowered<CompiledCode> {
         let lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
         observe(Phase::Lowered);
         let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
@@ -118,7 +132,7 @@ impl Compiler {
         };
         self.allocator.allocate(&lowered.func, env, &mut self.allocation);
         observe(Phase::Allocated);
-        let Some(frame) = Frame::layout(
+        let Some(mut frame) = Frame::layout(
             &lowered.slots,
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
@@ -132,6 +146,15 @@ impl Compiler {
         ) else {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         };
+        if let Some(markers) = slot_markers {
+            if self.allocation.spill_slots > 0 || !frame.saved.is_empty() || lowered.outgoing_bytes > 0 || frame.frame_pointer {
+                return unsupported("stencil needs spill slots, callee-saved registers or stack arguments");
+            }
+            assert!(markers.len() == frame.slot_offsets.len(), "one marker per stencil slot");
+            frame.slot_offsets.copy_from_slice(markers);
+            frame.frame_bytes = 0;
+        }
+        self.emit_scratch.stencil = slot_markers.is_some();
         self.encoder.clear();
         let mut cfi = Vec::with_capacity(3 + frame.saved.len());
         emit_function(
