@@ -51,6 +51,7 @@ pub enum Exit {
     Code(i32),
     Signal(i32),
     TimedOut,
+    LlvmOnly,
 }
 
 impl Exit {
@@ -63,6 +64,7 @@ impl Exit {
             Exit::Code(code) => code.to_string(),
             Exit::Signal(signal) => format!("signal{signal}"),
             Exit::TimedOut => "timeout".to_string(),
+            Exit::LlvmOnly => "llvm-only".to_string(),
         }
     }
 }

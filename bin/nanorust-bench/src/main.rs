@@ -25,7 +25,7 @@ pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
        nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
   [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--release-scenarios cold] [--runs 3]
-  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--env NAME=VALUE]... [--markdown]";
+  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--env NAME=VALUE]... [--markdown]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -75,6 +75,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut nanorust = None;
     let mut jobs = None;
     let mut env = Vec::new();
+    let mut nanorust_backend = None;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -100,6 +101,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--forge" => forge = Some(PathBuf::from(value()?)),
             "--forge-home" => forge_home = Some(PathBuf::from(value()?)),
             "--nanorust" => nanorust = Some(PathBuf::from(value()?)),
+            "--nanorust-backend" => nanorust_backend = Some(PathBuf::from(value()?)),
             "--jobs" => jobs = Some(number(&value()?)?),
             "--env" => {
                 let pair = value()?;
@@ -129,7 +131,10 @@ fn parse(args: &[String]) -> Fallible<Options> {
     release_scenarios.sort();
     release_scenarios.dedup();
     let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
-    let tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs, env)?;
+    let mut tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs, env, nanorust_backend)?;
+    if compilers.contains(&Compiler::Nanorust) {
+        tools.check_nanorust_backend();
+    }
     Ok(Options {
         mode,
         corpus,

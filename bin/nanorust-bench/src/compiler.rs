@@ -105,6 +105,8 @@ pub struct Tools {
     pub nanorust: Option<Nanorust>,
     pub jobs: Option<u64>,
     pub env: Vec<(String, String)>,
+    pub nanorust_env: Vec<(String, PathBuf)>,
+    pub nanorust_refused: Option<String>,
 }
 
 fn home() -> Fallible<PathBuf> {
@@ -155,6 +157,7 @@ impl Tools {
         nanorust: Option<PathBuf>,
         jobs: Option<u64>,
         env: Vec<(String, String)>,
+        nanorust_backend: Option<PathBuf>,
     ) -> Fallible<Tools> {
         let forge_home = match forge_home {
             Some(dir) => dir,
@@ -182,6 +185,20 @@ impl Tools {
                 .and_then(|path| std::path::absolute(path).ok())
                 .map(Nanorust::Driver),
         };
+        let mut nanorust_env = Vec::new();
+        for name in ["NANORUST_HOME", "NANORUST_BACKEND"] {
+            if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+                nanorust_env.push((name.to_string(), PathBuf::from(value)));
+            }
+        }
+        if let Some(path) = nanorust_backend {
+            let path = std::path::absolute(&path).map_err(|error| format!("nanorust backend {}: {error}", path.display()))?;
+            if !path.is_file() {
+                return Err(format!("nanorust backend {} is not a file", path.display()));
+            }
+            nanorust_env.retain(|(name, _)| name != "NANORUST_BACKEND");
+            nanorust_env.push(("NANORUST_BACKEND".to_string(), path));
+        }
         let cargo = toolchain_tool(&toolchain, "cargo");
         let rustc = toolchain_tool(&toolchain, "rustc");
         Ok(Tools {
@@ -193,16 +210,57 @@ impl Tools {
             nanorust,
             jobs,
             env,
+            nanorust_env,
+            nanorust_refused: None,
         })
     }
 
-    pub fn available(&self, compiler: Compiler) -> Result<(), &'static str> {
+    pub fn available(&self, compiler: Compiler) -> Result<(), String> {
         match compiler {
             Compiler::Llvm => Ok(()),
             Compiler::Forge if self.forge.is_some() => Ok(()),
-            Compiler::Forge => Err("forge not found (install it or pass --forge PATH)"),
-            Compiler::Nanorust if self.nanorust.is_some() => Ok(()),
-            Compiler::Nanorust => Err("pass --nanorust PATH (the bin/nanorust driver or librustc_codegen_nanorust.so)"),
+            Compiler::Forge => Err("forge not found (install it or pass --forge PATH)".to_string()),
+            Compiler::Nanorust if self.nanorust.is_none() => {
+                Err("pass --nanorust PATH (the bin/nanorust driver or librustc_codegen_nanorust.so)".to_string())
+            }
+            Compiler::Nanorust => match &self.nanorust_refused {
+                Some(reason) => Err(reason.clone()),
+                None => Ok(()),
+            },
+        }
+    }
+
+    pub fn check_nanorust_backend(&mut self) {
+        let Some(Nanorust::Driver(driver)) = &self.nanorust else { return };
+        let mut doctor = Command::new(driver);
+        for name in removed_env_names() {
+            doctor.env_remove(name);
+        }
+        doctor
+            .env("RUSTUP_TOOLCHAIN", &self.toolchain)
+            .env("NANORUST_TOOLCHAIN", &self.toolchain)
+            .env("NANORUST_REMOTE", "off");
+        for (name, value) in &self.nanorust_env {
+            doctor.env(name, value);
+        }
+        for (name, value) in &self.env {
+            doctor.env(name, value);
+        }
+        let output = match doctor.arg("doctor").output() {
+            Ok(output) => output,
+            Err(error) => {
+                self.nanorust_refused = Some(format!("{} doctor: {error}", driver.display()));
+                return;
+            }
+        };
+        let text = String::from_utf8_lossy(&output.stdout).to_string() + &String::from_utf8_lossy(&output.stderr);
+        let backend_line = text.lines().find(|line| line.split_whitespace().nth(1) == Some("backend"));
+        match backend_line {
+            Some(line) if line.trim_start().starts_with("pass") => {}
+            Some(line) => {
+                self.nanorust_refused = Some(format!("nanorust doctor says {:?}: every crate would build with LLVM", line.trim()))
+            }
+            None => self.nanorust_refused = Some("nanorust doctor printed no backend line".to_string()),
         }
     }
 
@@ -332,6 +390,7 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
         Compiler::Nanorust => match &tools.nanorust {
             Some(Nanorust::Driver(_)) => {
                 command
+                    .envs(tools.nanorust_env.iter().map(|(name, value)| (name.as_str(), value.as_os_str())))
                     .env(NANORUST_STORE_ENV, dirs.store)
                     .env("NANORUST_REMOTE", "off")
                     .env("NANORUST_TOOLCHAIN", &tools.toolchain);

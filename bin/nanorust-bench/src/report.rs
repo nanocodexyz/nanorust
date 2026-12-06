@@ -21,6 +21,7 @@ pub struct Cell {
     pub fallbacks: u64,
     pub cold_failures: u64,
     pub components: Vec<Vec<(String, u64, u64)>>,
+    pub backend_units: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +95,9 @@ pub fn line(key: &Key, cell: &Cell) -> String {
             " artifacts={} artifact_bytes={} fallbacks={}",
             cell.artifacts, cell.bytes, cell.fallbacks
         ));
+        if let Some((nanorust, llvm)) = cell.backend_units {
+            text.push_str(&format!(" nanorust_units={nanorust} llvm_units={llvm}"));
+        }
     }
     text
 }

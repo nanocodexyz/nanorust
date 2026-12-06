@@ -191,7 +191,52 @@ fn reset(options: &Options, config: &Config, paths: &Paths) -> Fallible<()> {
     Ok(())
 }
 
-fn record(results: &mut BTreeMap<Key, Cell>, key: Key, sample: Sample, round: u64, log: &Path) {
+pub fn backend_units(log: &Path) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(log).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("nanorust: ") && line.contains(" crates: "))?;
+    let mut nanorust = 0;
+    let mut llvm = 0;
+    if let Some((_, rest)) = line.split_once("; compiled: ") {
+        let list = rest.split(" (").next().unwrap_or("");
+        for entry in list.split(", ") {
+            let mut parts = entry.split_whitespace();
+            let count = parts.next().and_then(|count| count.parse::<u64>().ok()).unwrap_or(0);
+            match parts.next() {
+                Some("nanorust") => nanorust += count,
+                Some("llvm") => llvm += count,
+                _ => {}
+            }
+        }
+    }
+    Some((nanorust, llvm))
+}
+
+fn assert_backend(key: &Key, sample: &mut Sample, log: &Path, results: &mut BTreeMap<Key, Cell>) {
+    if key.compiler != Compiler::Nanorust || !sample.exit.ok() || !matches!(key.scenario, Scenario::Cold | Scenario::Edit) {
+        return;
+    }
+    let units = backend_units(log);
+    let built_by_nanorust = matches!(units, Some((nanorust, _)) if nanorust > 0);
+    if key.scenario == Scenario::Cold {
+        results.entry(key.clone()).or_default().backend_units = units;
+    }
+    if !built_by_nanorust {
+        eprintln!(
+            "failure repo={} compiler=nanorust profile={} scenario={} no crate was compiled by the nanorust backend (summary {:?}); the sample does not count",
+            key.repo,
+            key.profile.name(),
+            key.scenario.name(),
+            units
+        );
+        sample.exit = measure::Exit::LlvmOnly;
+    }
+}
+
+fn record(results: &mut BTreeMap<Key, Cell>, key: Key, mut sample: Sample, round: u64, log: &Path) {
+    assert_backend(&key, &mut sample, log, results);
     let components = bound::components(log);
     eprintln!(
         "sample repo={} compiler={} profile={} scenario={} round={round} wall_ms={} cpu_ms={} exit={}",
