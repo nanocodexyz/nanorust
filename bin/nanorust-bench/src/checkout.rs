@@ -4,6 +4,7 @@ use crate::measure::quiet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const COMMENT_LINE: &str = "// nanorust-bench comment edit";
 pub const EDIT_STATEMENT: &str = "    let _nanorust_bench_edit = 1u64;";
 pub const FN_PREFIXES: [&str; 6] = ["pub ", "pub(crate) ", "pub(super) ", "const ", "async ", "unsafe "];
 
@@ -166,6 +167,19 @@ impl Edit {
             Some(_) => Ok(()),
             None => Err(format!("edit file {} has no single-line fn header ending in {{", path.display())),
         }
+    }
+
+    pub fn comment(source: &Path, relative: &str) -> Fallible<Edit> {
+        let path = source.join(relative);
+        let original = std::fs::read(&path).map_err(|error| format!("edit {}: {error}", path.display()))?;
+        let mut edited = original.clone();
+        if !edited.ends_with(b"\n") {
+            edited.push(b'\n');
+        }
+        edited.extend_from_slice(COMMENT_LINE.as_bytes());
+        edited.push(b'\n');
+        std::fs::write(&path, &edited).map_err(|error| format!("edit {}: {error}", path.display()))?;
+        Ok(Edit { path, original })
     }
 
     pub fn apply(source: &Path, relative: &str) -> Fallible<Edit> {

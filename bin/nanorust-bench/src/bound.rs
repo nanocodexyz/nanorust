@@ -32,6 +32,7 @@ impl Bounds {
             Scenario::Noop => self.noop_us,
             Scenario::Worktree => self.worktree_us,
             Scenario::Edit => EDIT_BOUND_US,
+            Scenario::Comment => self.noop_us,
             Scenario::Cold => self.cold_us(),
         }
     }
@@ -41,6 +42,7 @@ impl Bounds {
             Scenario::Noop => format!("stat of {} inputs", self.inputs),
             Scenario::Worktree => format!("hardlink of {} outputs", self.outputs),
             Scenario::Edit => "plan floor: check, lower, generate and patch one body".to_string(),
+            Scenario::Comment => format!("as no-op, only a comment changed: stat of {} inputs", self.inputs),
             Scenario::Cold => format!(
                 "max(front end {} ms over {} units / {} jobs, largest front end {} {} ms)",
                 self.frontend_sum_us / 1000,

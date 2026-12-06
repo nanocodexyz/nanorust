@@ -14,6 +14,7 @@ pub enum Scenario {
     Cold,
     Noop,
     Edit,
+    Comment,
     Worktree,
 }
 
@@ -23,8 +24,9 @@ impl Scenario {
             "cold" => Ok(Scenario::Cold),
             "noop" => Ok(Scenario::Noop),
             "edit" => Ok(Scenario::Edit),
+            "comment" => Ok(Scenario::Comment),
             "worktree" => Ok(Scenario::Worktree),
-            _ => Err(format!("scenario {name:?} is not cold, noop, edit or worktree")),
+            _ => Err(format!("scenario {name:?} is not cold, noop, edit, comment or worktree")),
         }
     }
 
@@ -33,6 +35,7 @@ impl Scenario {
             Scenario::Cold => "cold",
             Scenario::Noop => "noop",
             Scenario::Edit => "edit",
+            Scenario::Comment => "comment",
             Scenario::Worktree => "worktree",
         }
     }
@@ -330,6 +333,18 @@ fn sequence(
             edit.revert()?;
             checkout::clean(&prepared.checkout.source)?;
             record(results, key(Scenario::Edit), sample?, round, &edit_log);
+        }
+        if wants(Scenario::Comment) {
+            if wants(Scenario::Edit) {
+                let settle_log = logs.join(format!("{}-{}-settle-{round}.log", config.compiler.name(), config.profile.name()));
+                measure::run(build(&main), &settle_log, options.timeout)?;
+            }
+            let comment_log = log(Scenario::Comment);
+            let edit = Edit::comment(&prepared.checkout.source, &repo.edit)?;
+            let sample = measure::run(build(&main), &comment_log, options.timeout);
+            edit.revert()?;
+            checkout::clean(&prepared.checkout.source)?;
+            record(results, key(Scenario::Comment), sample?, round, &comment_log);
         }
         if wants(Scenario::Worktree) {
             checkout::remove(&paths.target)?;

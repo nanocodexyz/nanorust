@@ -203,7 +203,13 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
         println!();
     }
     for ((repo, profile), bound) in bounds {
-        for scenario in [Scenario::Noop, Scenario::Worktree, Scenario::Edit, Scenario::Cold] {
+        for scenario in [
+            Scenario::Noop,
+            Scenario::Worktree,
+            Scenario::Edit,
+            Scenario::Comment,
+            Scenario::Cold,
+        ] {
             println!(
                 "bound repo={repo} profile={} scenario={} bound_us={} basis={:?}",
                 profile.name(),
