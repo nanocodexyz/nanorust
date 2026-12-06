@@ -285,6 +285,10 @@ named_enum!(ArmOp {
     Sha256h2 = "sha256h2",
     Sha256su0 = "sha256su0",
     Sha256su1 = "sha256su1",
+    Sha512h = "sha512h",
+    Sha512h2 = "sha512h2",
+    Sha512su0 = "sha512su0",
+    Sha512su1 = "sha512su1",
     Pmull64 = "pmull64",
     Crc32b = "crc32b",
     Crc32h = "crc32h",
@@ -300,7 +304,7 @@ impl ArmOp {
     pub fn arity(self) -> usize {
         match self {
             ArmOp::Aesmc | ArmOp::Aesimc => 1,
-            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 => 3,
+            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 | ArmOp::Sha512h | ArmOp::Sha512h2 | ArmOp::Sha512su1 => 3,
             _ => 2,
         }
     }
@@ -382,6 +386,12 @@ impl ArmOp {
                 }
                 words(out)
             }
+            ArmOp::Sha512h | ArmOp::Sha512h2 | ArmOp::Sha512su0 | ArmOp::Sha512su1 => {
+                let c = args.get(2).copied().unwrap_or(0);
+                let [w0, w1, x0, x1, y0, y1] = [a as u64, (a >> 64) as u64, b as u64, (b >> 64) as u64, c as u64, (c >> 64) as u64];
+                let (high, low) = sha512(self, [w0, w1], [x0, x1], [y0, y1]);
+                (u128::from(high) << 64) | u128::from(low)
+            }
             ArmOp::Pmull64 => {
                 let (x, y) = (a as u64, b as u64);
                 (0..64)
@@ -390,6 +400,40 @@ impl ArmOp {
             }
             _ => unreachable!("crc operations return above"),
         }
+    }
+}
+
+fn sha512(op: ArmOp, w: [u64; 2], x: [u64; 2], y: [u64; 2]) -> (u64, u64) {
+    let sum1 = |v: u64| v.rotate_right(14) ^ v.rotate_right(18) ^ v.rotate_right(41);
+    let sum0 = |v: u64| v.rotate_right(28) ^ v.rotate_right(34) ^ v.rotate_right(39);
+    match op {
+        ArmOp::Sha512h => {
+            let high = ((y[1] & x[0]) ^ (!y[1] & x[1])).wrapping_add(sum1(y[1])).wrapping_add(w[1]);
+            let t = high.wrapping_add(y[0]);
+            let low = ((t & y[1]) ^ (!t & x[0])).wrapping_add(sum1(t)).wrapping_add(w[0]);
+            (high, low)
+        }
+        ArmOp::Sha512h2 => {
+            let high = ((x[0] & y[1]) ^ (x[0] & y[0]) ^ (y[1] & y[0]))
+                .wrapping_add(sum0(y[0]))
+                .wrapping_add(w[1]);
+            let low = ((high & y[0]) ^ (high & y[1]) ^ (y[1] & y[0]))
+                .wrapping_add(sum0(high))
+                .wrapping_add(w[0]);
+            (high, low)
+        }
+        ArmOp::Sha512su0 => {
+            let sigma0 = |v: u64| v.rotate_right(1) ^ v.rotate_right(8) ^ (v >> 7);
+            (w[1].wrapping_add(sigma0(x[0])), w[0].wrapping_add(sigma0(w[1])))
+        }
+        ArmOp::Sha512su1 => {
+            let sigma1 = |v: u64| v.rotate_right(19) ^ v.rotate_right(61) ^ (v >> 6);
+            (
+                w[1].wrapping_add(sigma1(x[1])).wrapping_add(y[1]),
+                w[0].wrapping_add(sigma1(x[0])).wrapping_add(y[0]),
+            )
+        }
+        _ => unreachable!("only sha512 operations"),
     }
 }
 

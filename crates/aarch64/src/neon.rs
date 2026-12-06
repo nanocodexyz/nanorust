@@ -517,13 +517,14 @@ pub enum Neon {
         rd: Reg,
         rn: Reg,
     },
-    Sha256 {
+    Sha {
         op: ShaOp,
         rd: Reg,
         rn: Reg,
         rm: Reg,
     },
-    Sha256su0 {
+    ShaSu0 {
+        wide: bool,
         rd: Reg,
         rn: Reg,
     },
@@ -555,6 +556,9 @@ pub enum ShaOp {
     Sha256h,
     Sha256h2,
     Sha256su1,
+    Sha512h,
+    Sha512h2,
+    Sha512su1,
 }
 
 fn vr(reg: Reg, what: &'static str) -> Encoded {
@@ -652,15 +656,21 @@ impl Neon {
                 };
                 Ok(opcode | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
             }
-            Neon::Sha256 { op, rd, rn, rm } => {
+            Neon::Sha { op, rd, rn, rm } => {
                 let opcode = match op {
                     ShaOp::Sha256h => 0x5e00_4000,
                     ShaOp::Sha256h2 => 0x5e00_5000,
                     ShaOp::Sha256su1 => 0x5e00_6000,
+                    ShaOp::Sha512h => 0xce60_8000,
+                    ShaOp::Sha512h2 => 0xce60_8400,
+                    ShaOp::Sha512su1 => 0xce60_8800,
                 };
                 Ok(opcode | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
             }
-            Neon::Sha256su0 { rd, rn } => Ok(0x5e28_2800 | (vr(rn, "source")? << 5) | vr(rd, "destination")?),
+            Neon::ShaSu0 { wide, rd, rn } => {
+                let opcode = if wide { 0xcec0_8000 } else { 0x5e28_2800 };
+                Ok(opcode | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
             Neon::Pmull { high, rd, rn, rm } => {
                 let q = u32::from(high) << 30;
                 Ok(0x0ee0_e000 | q | (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?)
@@ -729,22 +739,39 @@ impl Neon {
                 };
                 format!("{name} {}.16b, {}.16b", rd.vector_name('v'), rn.vector_name('v'))
             }
-            Neon::Sha256 { op, rd, rn, rm } => match op {
-                ShaOp::Sha256h | ShaOp::Sha256h2 => format!(
-                    "{} {}, {}, {}.4s",
-                    if op == ShaOp::Sha256h { "sha256h" } else { "sha256h2" },
-                    rd.vector_name('q'),
-                    rn.vector_name('q'),
-                    rm.vector_name('v')
-                ),
-                ShaOp::Sha256su1 => format!(
-                    "sha256su1 {}.4s, {}.4s, {}.4s",
+            Neon::Sha { op, rd, rn, rm } => {
+                let (name, arrangement, scalar) = match op {
+                    ShaOp::Sha256h => ("sha256h", "4s", true),
+                    ShaOp::Sha256h2 => ("sha256h2", "4s", true),
+                    ShaOp::Sha256su1 => ("sha256su1", "4s", false),
+                    ShaOp::Sha512h => ("sha512h", "2d", true),
+                    ShaOp::Sha512h2 => ("sha512h2", "2d", true),
+                    ShaOp::Sha512su1 => ("sha512su1", "2d", false),
+                };
+                if scalar {
+                    format!(
+                        "{name} {}, {}, {}.{arrangement}",
+                        rd.vector_name('q'),
+                        rn.vector_name('q'),
+                        rm.vector_name('v')
+                    )
+                } else {
+                    format!(
+                        "{name} {}.{arrangement}, {}.{arrangement}, {}.{arrangement}",
+                        rd.vector_name('v'),
+                        rn.vector_name('v'),
+                        rm.vector_name('v')
+                    )
+                }
+            }
+            Neon::ShaSu0 { wide, rd, rn } => {
+                let (name, arrangement) = if wide { ("sha512su0", "2d") } else { ("sha256su0", "4s") };
+                format!(
+                    "{name} {}.{arrangement}, {}.{arrangement}",
                     rd.vector_name('v'),
-                    rn.vector_name('v'),
-                    rm.vector_name('v')
-                ),
-            },
-            Neon::Sha256su0 { rd, rn } => format!("sha256su0 {}.4s, {}.4s", rd.vector_name('v'), rn.vector_name('v')),
+                    rn.vector_name('v')
+                )
+            }
             Neon::Pmull { high, rd, rn, rm } => {
                 let (name, source) = if high { ("pmull2", "2d") } else { ("pmull", "1d") };
                 format!(
@@ -854,13 +881,17 @@ impl Neon {
             },
             Neon::Movi { rd, imm8 } => Neon::Movi { rd: g(rd), imm8 },
             Neon::Aes { op, rd, rn } => Neon::Aes { op, rd: g(rd), rn: g(rn) },
-            Neon::Sha256 { op, rd, rn, rm } => Neon::Sha256 {
+            Neon::Sha { op, rd, rn, rm } => Neon::Sha {
                 op,
                 rd: g(rd),
                 rn: g(rn),
                 rm: g(rm),
             },
-            Neon::Sha256su0 { rd, rn } => Neon::Sha256su0 { rd: g(rd), rn: g(rn) },
+            Neon::ShaSu0 { wide, rd, rn } => Neon::ShaSu0 {
+                wide,
+                rd: g(rd),
+                rn: g(rn),
+            },
             Neon::Pmull { high, rd, rn, rm } => Neon::Pmull {
                 high,
                 rd: g(rd),
@@ -895,13 +926,24 @@ impl Neon {
                     rd: v(rng),
                     rn: v(rng),
                 },
-                1 => Neon::Sha256 {
-                    op: rng.pick(&[ShaOp::Sha256h, ShaOp::Sha256h2, ShaOp::Sha256su1]),
+                1 => Neon::Sha {
+                    op: rng.pick(&[
+                        ShaOp::Sha256h,
+                        ShaOp::Sha256h2,
+                        ShaOp::Sha256su1,
+                        ShaOp::Sha512h,
+                        ShaOp::Sha512h2,
+                        ShaOp::Sha512su1,
+                    ]),
                     rd: v(rng),
                     rn: v(rng),
                     rm: v(rng),
                 },
-                2 => Neon::Sha256su0 { rd: v(rng), rn: v(rng) },
+                2 => Neon::ShaSu0 {
+                    wide: rng.chance(1, 2),
+                    rd: v(rng),
+                    rn: v(rng),
+                },
                 _ => Neon::Pmull {
                     high: rng.chance(1, 2),
                     rd: v(rng),

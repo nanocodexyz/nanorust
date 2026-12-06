@@ -8,7 +8,7 @@ use crate::regs::{CONDS, Fp, Reg, Size};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
 pub const SAMPLE_INSTRUCTION_KINDS: u64 = 56;
-pub const LLVM_MC_ARGS: [&str; 3] = ["-triple=aarch64", "-mattr=+lse,+fullfp16,+aes,+sha2,+crc", "-show-encoding"];
+pub const LLVM_MC_ARGS: [&str; 3] = ["-triple=aarch64", "-mattr=+lse,+fullfp16,+aes,+sha2,+sha3,+crc", "-show-encoding"];
 
 pub struct Rng(u64);
 

@@ -619,22 +619,32 @@ impl Lower<'_> {
                     &[mod_(result), use_(key)],
                 );
             }
-            ArmOp::Sha256su0 => {
+            ArmOp::Sha256su0 | ArmOp::Sha512su0 => {
                 let second = self.get_one(args[1])?;
                 self.copy(RegClass::Float, result, first);
-                self.neon(Neon::Sha256su0 { rd: v(0), rn: v(1) }, &[mod_(result), use_(second)]);
+                self.neon(
+                    Neon::ShaSu0 {
+                        wide: op == ArmOp::Sha512su0,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[mod_(result), use_(second)],
+                );
             }
-            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 => {
+            ArmOp::Sha256h | ArmOp::Sha256h2 | ArmOp::Sha256su1 | ArmOp::Sha512h | ArmOp::Sha512h2 | ArmOp::Sha512su1 => {
                 let second = self.get_one(args[1])?;
                 let third = self.get_one(args[2])?;
                 let sha = match op {
                     ArmOp::Sha256h => ShaOp::Sha256h,
                     ArmOp::Sha256h2 => ShaOp::Sha256h2,
-                    _ => ShaOp::Sha256su1,
+                    ArmOp::Sha256su1 => ShaOp::Sha256su1,
+                    ArmOp::Sha512h => ShaOp::Sha512h,
+                    ArmOp::Sha512h2 => ShaOp::Sha512h2,
+                    _ => ShaOp::Sha512su1,
                 };
                 self.copy(RegClass::Float, result, first);
                 self.neon(
-                    Neon::Sha256 {
+                    Neon::Sha {
                         op: sha,
                         rd: v(0),
                         rn: v(1),
