@@ -13,5 +13,5 @@ SIM=target/release/nanorust-sim
 "$SIM" --seeds "0..$SEEDS" --check reducer,ir,opt,encodings,objects,keys --no-reduce "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$NATIVE_SEEDS" --check native --no-reduce "${SCOREBOARD[@]}"
 "$SIM" --seeds "0..$RUST_SEEDS" --check rust $FORGE_FLAG "${SCOREBOARD[@]}"
-"$SIM" --seeds "0..$RUST_SEEDS" --check crates --crates-opt "${CRATES_OPT:-O3}" "${SCOREBOARD[@]}"
+"$SIM" --seeds "0..$RUST_SEEDS" --check crates --crates-opt "${CRATES_OPT:-seed}" "${SCOREBOARD[@]}"
 "$SIM" --canaries
