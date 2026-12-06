@@ -152,6 +152,9 @@ pub fn digest_of(source: &[u8]) -> Option<Digest> {
         scanned = until;
     };
     for index in 0..tokens.kind.len() {
+        if tokens.kind[index] == nanorust_syntax::T::Eof {
+            continue;
+        }
         let start = tokens.start[index] as usize;
         let end = tokens.end[index] as usize;
         assert!(start <= end && end <= source.len());
