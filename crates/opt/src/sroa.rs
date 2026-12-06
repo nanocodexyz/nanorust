@@ -13,6 +13,7 @@ struct Field {
     offset: u32,
     size: u32,
     ty: Type,
+    stored: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +69,7 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                 }
                 InstData::Load { ty, flags, offset, addr } => {
                     if let Some((slot, off)) = a.addr[addr.index()] {
-                        a.access(body, slot, off + i64::from(offset), ty, flags.volatile);
+                        a.access(body, slot, off + i64::from(offset), ty, flags.volatile, false);
                     }
                 }
                 InstData::Store { flags, offset, args } => {
@@ -77,7 +78,7 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                     }
                     if let Some((slot, off)) = a.addr[args[1].index()] {
                         let ty = body.value_type(args[0]);
-                        a.access(body, slot, off + i64::from(offset), ty, flags.volatile);
+                        a.access(body, slot, off + i64::from(offset), ty, flags.volatile, true);
                     }
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
@@ -125,7 +126,7 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
 }
 
 impl Analysis {
-    fn access(&mut self, body: &Body, slot: u32, offset: i64, ty: Type, volatile: bool) {
+    fn access(&mut self, body: &Body, slot: u32, offset: i64, ty: Type, volatile: bool, stored: bool) {
         let size = body.slots[slot as usize].size;
         if volatile || offset < 0 || offset + i64::from(ty.bytes()) > i64::from(size) {
             self.escaped[slot as usize] = true;
@@ -135,6 +136,7 @@ impl Analysis {
             offset: offset as u32,
             size: ty.bytes(),
             ty,
+            stored,
         });
     }
 
@@ -152,8 +154,9 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
     fields.sort();
     let mut out: Vec<Field> = Vec::with_capacity(fields.len());
     for field in fields.iter() {
-        if let Some(last) = out.last() {
+        if let Some(last) = out.last_mut() {
             if last.offset == field.offset && last.size == field.size {
+                last.stored |= field.stored;
                 continue;
             }
             if field.offset < last.offset + last.size {
@@ -192,6 +195,7 @@ fn fill(fields: &mut Vec<Field>, start: u32, len: u32) {
                 offset: from,
                 size,
                 ty: int_of_size(size).expect("power of two up to 8"),
+                stored: false,
             });
             from += size;
         }
@@ -211,8 +215,7 @@ fn tiles(fields: &[Field], start: u32, len: u32) -> Option<Vec<Field>> {
         }
         out.push(Field {
             offset: field.offset - start,
-            size: field.size,
-            ty: field.ty,
+            ..*field
         });
     }
     Some(out)
@@ -234,6 +237,7 @@ pub fn run(body: &mut Body) -> bool {
             a.escaped[slot] = true;
         }
     }
+    unify(body, &mut a);
     for _ in 0..FIELDS_PER_SLOT_MAX {
         let mut demoted = false;
         for memop in a.memops.clone() {
@@ -277,6 +281,7 @@ pub fn run(body: &mut Body) -> bool {
     if var_count == 0 || var_count > VARS_MAX {
         return false;
     }
+    mark_stored(body, &mut a, &promotable);
     expand_memops(body, &a, &promotable);
     let a2 = analyze(body, &cfg.rpo);
     let mut vars: BTreeMap<(u32, u32), usize> = BTreeMap::new();
@@ -342,6 +347,7 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     }
                 }
                 MemOp::Copy { .. } => {
+                    let source = promoted_range(args[1], len);
                     let tiles = match promoted_range(args[0], len) {
                         Some(tiles) => tiles,
                         None => match promoted_range(args[1], len) {
@@ -352,6 +358,11 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                             }
                         },
                     };
+                    let keep: Vec<bool> = match &source {
+                        Some(source) => source.iter().map(|tile| tile.stored != armed(Canary::OptSroaCopy)).collect(),
+                        _ => vec![true; tiles.len()],
+                    };
+                    let tiles: Vec<Field> = tiles.iter().zip(&keep).filter(|(_, keep)| **keep).map(|(tile, _)| *tile).collect();
                     let mut loaded = Vec::with_capacity(tiles.len());
                     for tile in &tiles {
                         let offset = i32::try_from(tile.offset).expect("small offset");
@@ -652,4 +663,112 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &BTreeMap<(u32, u32), 
         }
     }
     repl.apply(body);
+}
+
+fn unify(body: &Body, a: &mut Analysis) {
+    for _ in 0..FIELDS_PER_SLOT_MAX {
+        let mut grew = false;
+        for index in 0..a.memops.len() {
+            let MemOp::Copy { inst } = a.memops[index] else {
+                continue;
+            };
+            let args = body.inst_args(inst);
+            let len = iconst_of(body, args[2]).expect("memop length is constant");
+            let (Some((s1, d, n)), Some((s2, s, _))) = (a.range(body, args[0], len), a.range(body, args[1], len)) else {
+                continue;
+            };
+            if s1 == s2 {
+                continue;
+            }
+            grew |= adopt(body, a, s1, d, s2, s, n);
+            grew |= adopt(body, a, s2, s, s1, d, n);
+        }
+        if !grew {
+            break;
+        }
+    }
+}
+
+fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32, len: u32) -> bool {
+    let fits = |slot: u32, offset: u32| u64::from(offset) + u64::from(len) <= u64::from(body.slots[slot as usize].size);
+    if a.escaped[to as usize] || !fits(to, at) || !fits(from, start) {
+        return false;
+    }
+    let end = start + len;
+    let incoming: Vec<Field> = a.fields[from as usize]
+        .iter()
+        .filter(|field| field.offset >= start && field.offset + field.size <= end)
+        .map(|field| Field {
+            offset: field.offset - start + at,
+            stored: false,
+            ..*field
+        })
+        .collect();
+    let fields = &mut a.fields[to as usize];
+    let before = fields.len();
+    for field in incoming {
+        if !fields.iter().any(|known| known.offset == field.offset && known.size == field.size) {
+            fields.push(field);
+        }
+    }
+    if fields.len() == before {
+        return false;
+    }
+    if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {
+        a.escaped[to as usize] = true;
+    }
+    true
+}
+
+fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
+    let promoted = |a: &Analysis, pointer: Value| -> Option<(u32, u32)> {
+        let (slot, off) = a.addr[pointer.index()]?;
+        promotable[slot as usize].then_some((slot, off as u32))
+    };
+    for index in 0..a.memops.len() {
+        let (inst, from_memory) = match a.memops[index] {
+            MemOp::Set { inst } => (inst, true),
+            MemOp::Copy { inst } => (inst, promoted(a, body.inst_args(inst)[1]).is_none()),
+        };
+        let args = body.inst_args(inst);
+        if !from_memory {
+            continue;
+        }
+        let len = iconst_of(body, args[2]).expect("memop length is constant") as u32;
+        if let Some((slot, start)) = promoted(a, args[0]) {
+            for field in a.fields[slot as usize].iter_mut() {
+                if field.offset >= start && field.offset + field.size <= start + len {
+                    field.stored = true;
+                }
+            }
+        }
+    }
+    for _ in 0..VARS_MAX {
+        let mut grew = false;
+        for index in 0..a.memops.len() {
+            let MemOp::Copy { inst } = a.memops[index] else {
+                continue;
+            };
+            let args = body.inst_args(inst);
+            let (Some((s1, d)), Some((s2, s))) = (promoted(a, args[0]), promoted(a, args[1])) else {
+                continue;
+            };
+            let len = iconst_of(body, args[2]).expect("memop length is constant") as u32;
+            for source in a.fields[s2 as usize].clone() {
+                if !source.stored || source.offset < s || source.offset + source.size > s + len {
+                    continue;
+                }
+                let offset = source.offset - s + d;
+                for field in a.fields[s1 as usize].iter_mut() {
+                    if field.offset == offset && field.size == source.size && !field.stored {
+                        field.stored = true;
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
 }

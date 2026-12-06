@@ -13,6 +13,7 @@ pub const INSTS_PER_REGION_MAX: u64 = 12;
 pub const LOOP_ITERATIONS_MAX: u64 = 6;
 pub const SLOTS_MAX: u64 = 3;
 pub const SLOT_BYTES: u32 = 64;
+pub const RECORD_BYTES: u32 = 32;
 pub const MERGE_PARAMS_MAX: u64 = 3;
 pub const CALLS_PER_FUNCTION_MAX: u32 = 3;
 pub const LOOP_MULTIPLIER_MAX: u64 = 64;
@@ -590,7 +591,7 @@ impl FunctionGen<'_> {
             2
         };
         let made = match self.prng.weighted(&[
-            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors,
+            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2,
         ]) {
             0 => self.binary(builder, ty),
             1 => self.unary(builder, ty),
@@ -698,9 +699,42 @@ impl FunctionGen<'_> {
                 None => return,
             },
             15 => self.vector(builder),
+            16 => match self.record(builder, ty) {
+                Some(value) => value,
+                None => return,
+            },
             _ => self.constant(builder, ty),
         };
         self.pool.push(made);
+    }
+
+    fn record(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Option<Value> {
+        let fields: [(Type, i32); 7] = [
+            (Type::I8, 0),
+            (Type::I8, 1),
+            (Type::I16, 2),
+            (Type::I32, 4),
+            (Type::I64, 8),
+            (Type::I64, 16),
+            (Type::I64, 24),
+        ];
+        let first = builder.create_slot(RECORD_BYTES, 8);
+        let second = builder.create_slot(RECORD_BYTES, 8);
+        let source = builder.stack_addr(first, 0);
+        for (field_ty, offset) in fields {
+            let value = self.value(builder, field_ty);
+            builder.store(MemFlags::aligned(field_ty.bytes()), value, source, offset);
+        }
+        let len = builder.iconst(Type::I64, u128::from(RECORD_BYTES));
+        let copy = builder.stack_addr(second, 0);
+        builder.memcpy(copy, source, len);
+        if self.region_count() > 0 && self.prng.chance(500) {
+            let region = self.prng.index(self.region_count());
+            let dst = self.region_addr(builder, region, 0);
+            builder.memcpy(dst, copy, len);
+        }
+        let (field_ty, offset) = *fields.iter().find(|(field_ty, _)| *field_ty == ty)?;
+        Some(builder.load(field_ty, MemFlags::aligned(field_ty.bytes()), copy, offset))
     }
 
     fn binary(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Value {
