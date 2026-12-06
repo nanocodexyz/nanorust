@@ -14,3 +14,4 @@ nanorust-syntax = { path = "../../crates/syntax" }
 nanorust-ir = { path = "../../crates/ir" }
 nanorust-interp = { path = "../../crates/interp" }
 nanorust-export = { path = "../../crates/export" }
+nanorust-backend = { path = "../../crates/backend" }

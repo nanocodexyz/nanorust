@@ -1,3 +1,5 @@
+mod patch;
+
 use nanorust_front::program::{build, parse_file};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
@@ -72,6 +74,163 @@ fn main() -> ExitCode {
             let mut out = String::new();
             nanorust_front::dump::tree(&source, &file.tokens, &file.ast, &mut out);
             print!("{out}");
+            ExitCode::SUCCESS
+        }
+        "patch" => {
+            if args.len() < 8 {
+                eprintln!("usage: nanorust-front patch ROOT.rs SESSION_DIR EXPORTS_DIR CHANGED_CSV OVERFLOW(0|1) BINARY");
+                return ExitCode::from(2);
+            }
+            let total = Instant::now();
+            let root_path = &args[2];
+            let session_dir = std::path::Path::new(&args[3]);
+            let exports_dir = std::path::Path::new(&args[4]);
+            let changed_csv = &args[5];
+            let overflow_checks = args[6] == "1" || args[6] == "true";
+            let binary_path = std::path::Path::new(&args[7]);
+            let record_path = session_dir.join("nanorust-export.bin");
+            let record_bytes = match std::fs::read(&record_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("nanorust-front patch: {}: {e}", record_path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            let record: &'static [u8] = Box::leak(record_bytes.into_boxed_slice());
+            let local_id = match nanorust_export::Record::parse(record) {
+                Ok(rec) => rec.stable_crate_id(),
+                Err(e) => {
+                    eprintln!("nanorust-front patch: bad session record: {e:?}");
+                    return ExitCode::from(1);
+                }
+            };
+            let mut dep_paths: Vec<std::path::PathBuf> = match std::fs::read_dir(exports_dir) {
+                Ok(rd) => rd
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "nrx"))
+                    .collect(),
+                Err(e) => {
+                    eprintln!("nanorust-front patch: {}: {e}", exports_dir.display());
+                    return ExitCode::from(1);
+                }
+            };
+            dep_paths.sort();
+            let mut deps: Vec<&'static [u8]> = Vec::with_capacity(dep_paths.len());
+            for dp in dep_paths {
+                if let Ok(b) = std::fs::read(&dp) {
+                    let leaked: &'static [u8] = Box::leak(b.into_boxed_slice());
+                    if nanorust_export::Record::parse(leaked).is_ok_and(|r| r.stable_crate_id() != local_id) {
+                        deps.push(leaked);
+                    }
+                }
+            }
+            let panics_path = session_dir.join("nanorust-panics.txt");
+            let mut panic_symbols = std::collections::HashMap::new();
+            if let Ok(text) = std::fs::read_to_string(&panics_path) {
+                for line in text.lines() {
+                    let mut parts = line.splitn(3, '\t');
+                    if let (Some(n), Some(sym), Some(sig_s)) = (parts.next(), parts.next(), parts.next())
+                        && let Some(sig) = nanorust_front::import::parse_sig(sig_s)
+                    {
+                        panic_symbols.insert(n.to_string(), (sym.to_string(), sig));
+                    }
+                }
+            }
+            let table = match nanorust_syntax::crate_table::build(root_path, Edition::E2024, "", &mut nanorust_front::splice::DiskSources) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("nanorust-front patch: crate table: {e:?}");
+                    return ExitCode::from(1);
+                }
+            };
+            let wanted: Vec<&str> = changed_csv.split(',').filter(|s| !s.is_empty()).collect();
+            let mut only = std::collections::HashSet::new();
+            for entry in &table.entries {
+                let tail = entry.key.rsplit("::").next().unwrap_or(&entry.key);
+                let fn_name = tail.strip_prefix("fn ").unwrap_or(tail);
+                if wanted.iter().any(|&w| w == entry.key || w == fn_name) {
+                    only.insert(entry.key.clone());
+                }
+            }
+            if only.is_empty() {
+                eprintln!("nanorust-front patch: no matching changed entries for {changed_csv}");
+                return ExitCode::from(1);
+            }
+            let mut cfg: Vec<(String, Option<String>)> = ["unix"].iter().map(|name| (name.to_string(), None)).collect();
+            if overflow_checks {
+                cfg.push(("debug_assertions".to_string(), None));
+                cfg.push(("overflow_checks".to_string(), None));
+            }
+            for (name, value) in [
+                ("target_os", std::env::consts::OS),
+                ("target_family", std::env::consts::FAMILY),
+                ("target_arch", std::env::consts::ARCH),
+                ("target_env", "gnu"),
+                ("target_endian", "little"),
+                ("target_pointer_width", "64"),
+            ] {
+                cfg.push((name.to_string(), Some(value.to_string())));
+            }
+            let target = nanorust_front::splice::Target {
+                record,
+                deps,
+                panic_symbols,
+                overflow_checks,
+                cfg: Some(cfg),
+            };
+            let t_front = Instant::now();
+            let splice = match nanorust_front::splice::compile_bodies(&table, &mut nanorust_front::splice::DiskSources, target, Some(&only))
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("nanorust-front patch: front refused: {}", e.what());
+                    return ExitCode::from(1);
+                }
+            };
+            let front_ms = t_front.elapsed().as_secs_f64() * 1e3;
+            if !splice.refused.is_empty() || splice.bodies.is_empty() {
+                for (path, err) in &splice.refused {
+                    eprintln!("nanorust-front patch: refused {path}: {}", err.what());
+                }
+                return ExitCode::from(1);
+            }
+            let t_cg = Instant::now();
+            let obj = match nanorust_backend::compile_module(
+                &splice.module,
+                if cfg!(target_arch = "aarch64") {
+                    nanorust_backend::Target::Aarch64Linux
+                } else {
+                    nanorust_backend::Target::X86_64Linux
+                },
+                nanorust_backend::OptLevel::None,
+            ) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("nanorust-front patch: codegen error: {e:?}");
+                    return ExitCode::from(1);
+                }
+            };
+            let cg_ms = t_cg.elapsed().as_secs_f64() * 1e3;
+            let t_link = Instant::now();
+            let report = match patch::patch_binary(&obj, binary_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("nanorust-front patch: link patch failed: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let link_ms = t_link.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "patched {} symbols ({} bytes) in {:.2} ms (front {:.2} ms, codegen {:.2} ms, link {:.2} ms) -> {}",
+                report.patched_symbols,
+                report.bytes_written,
+                total.elapsed().as_secs_f64() * 1e3,
+                front_ms,
+                cg_ms,
+                link_ms,
+                report.image_path,
+            );
             ExitCode::SUCCESS
         }
         "splice" => {

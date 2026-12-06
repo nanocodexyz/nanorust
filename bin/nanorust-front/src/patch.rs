@@ -1,0 +1,933 @@
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::hash::Hasher;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+
+const MAGIC: &[u8; 8] = b"NRLINK06";
+const NONE: u32 = u32::MAX;
+const IDENTITY_BYTES: usize = 24;
+const HEADER_WORDS: usize = 40;
+const COUNTS_FIRST: usize = 28;
+const COUNT_FIELDS: usize = 10;
+const INPUT_BYTES: usize = 40;
+const OBJECT_BYTES: usize = 80;
+const PLACED_BYTES: usize = 24;
+const DYNAMIC_BYTES: usize = 20;
+const GROUP_BYTES: usize = 8;
+const SYMBOL_BYTES: usize = 64;
+const FUNCTION_BYTES: usize = 48;
+const ADDRESS_BYTES: usize = 32;
+const DIGEST_BYTES: usize = 20;
+const GOT_ENTRY_BYTES: u64 = 8;
+const RELA_BYTES: usize = 24;
+const OPCODE_JUMP: u8 = 0xe9;
+
+const SYMBOL_DEFINED: u8 = 0;
+const SYMBOL_SHARED: u8 = 1;
+const SYMBOL_ABSOLUTE: u8 = 2;
+const SYMBOL_UNDEFINED: u8 = 3;
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+const STB_GLOBAL: u8 = 1;
+const STB_WEAK: u8 = 2;
+const STT_FUNC: u8 = 2;
+
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_64: u32 = 1;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_GOT32: u32 = 3;
+const R_X86_64_PLT32: u32 = 4;
+const R_X86_64_GLOB_DAT: u32 = 6;
+const R_X86_64_RELATIVE: u32 = 8;
+const R_X86_64_GOTPCREL: u32 = 9;
+const R_X86_64_32: u32 = 10;
+const R_X86_64_32S: u32 = 11;
+const R_X86_64_DTPOFF64: u32 = 17;
+const R_X86_64_TLSGD: u32 = 19;
+const R_X86_64_TLSLD: u32 = 20;
+const R_X86_64_DTPOFF32: u32 = 21;
+const R_X86_64_GOTTPOFF: u32 = 22;
+const R_X86_64_TPOFF32: u32 = 23;
+const R_X86_64_PC64: u32 = 24;
+const R_X86_64_GOTOFF64: u32 = 25;
+const R_X86_64_GOTPC32: u32 = 26;
+const R_X86_64_GOTPC64: u32 = 29;
+const R_X86_64_GOTPCRELX: u32 = 41;
+const R_X86_64_REX_GOTPCRELX: u32 = 42;
+
+const HASH_MULTIPLIER: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+const CHECK_SEED: &[u8] = b"nanorust-link symbol check";
+
+pub struct PatchReport {
+    pub patched_symbols: usize,
+    pub bytes_written: usize,
+    pub image_path: String,
+}
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_MULTIPLIER);
+        }
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            hash = (hash.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(HASH_MULTIPLIER);
+        }
+        self.0 = hash;
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(HASH_MULTIPLIER);
+    }
+}
+
+fn hash_bytes(parts: &[&[u8]]) -> u64 {
+    let mut hasher = FastHasher::default();
+    for part in parts {
+        hasher.write_u64(part.len() as u64);
+        hasher.write(part);
+    }
+    hasher.finish()
+}
+
+fn symbol_key(name: &[u8], version: &[u8]) -> u64 {
+    hash_bytes(&[name, version])
+}
+
+fn symbol_check(name: &[u8], version: &[u8]) -> u64 {
+    hash_bytes(&[CHECK_SEED, version, name, CHECK_SEED])
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(bytes[at..at + 2].try_into().expect("u16"))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("u32"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("u64"))
+}
+
+fn i64_at(bytes: &[u8], at: usize) -> i64 {
+    i64::from_le_bytes(bytes[at..at + 8].try_into().expect("i64"))
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    let align = align.max(1);
+    (value + align - 1) & !(align - 1)
+}
+
+fn stable_directory(path: &str) -> std::path::PathBuf {
+    let path = Path::new(path);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match parent.file_name() {
+        Some(name) if name == "out" => parent.parent().unwrap_or(parent).to_path_buf(),
+        _ => parent.to_path_buf(),
+    }
+}
+
+fn stable_path(path: &str, suffix: &str) -> String {
+    let name = Path::new(path)
+        .file_name()
+        .map_or_else(|| "a.out".into(), |name| name.to_string_lossy().into_owned());
+    stable_directory(path)
+        .join(format!("{name}.{suffix}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn identity_of(path: &str) -> Option<[u64; 3]> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mtime = (metadata.mtime() as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(metadata.mtime_nsec() as u64);
+    Some([metadata.len(), mtime, metadata.ino()])
+}
+
+fn find_state_for_binary(binary: &Path) -> Result<(String, String), String> {
+    let bin_str = binary.to_string_lossy().into_owned();
+    let direct_state = stable_path(&bin_str, "nanorust-link");
+    let direct_image = stable_path(&bin_str, "nanorust-image");
+    if Path::new(&direct_state).is_file() && Path::new(&direct_image).is_file() {
+        return Ok((direct_state, direct_image));
+    }
+    let meta = std::fs::metadata(binary).map_err(|e| format!("{}: {e}", binary.display()))?;
+    let ino = meta.ino();
+    let stem = binary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid binary name: {}", binary.display()))?;
+    let parent = binary.parent().unwrap_or(Path::new("."));
+    let build_dir = parent.join("build");
+    if build_dir.is_dir() {
+        let mut build_candidates: Vec<(String, String)> = Vec::new();
+        if let Ok(pkgs) = std::fs::read_dir(&build_dir) {
+            for pkg in pkgs.filter_map(Result::ok) {
+                let Ok(hashes) = std::fs::read_dir(pkg.path()) else { continue };
+                for hash in hashes.filter_map(Result::ok) {
+                    let Ok(files) = std::fs::read_dir(hash.path()) else { continue };
+                    for entry in files.filter_map(Result::ok) {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(base) = name.strip_suffix(".nanorust-link") {
+                            let img = hash.path().join(format!("{base}.nanorust-image"));
+                            if let Ok(im) = std::fs::metadata(&img) {
+                                if im.ino() == ino {
+                                    return Ok((entry.path().to_string_lossy().into_owned(), img.to_string_lossy().into_owned()));
+                                }
+                                if base == stem || base == stem.replace('-', "_") {
+                                    build_candidates
+                                        .push((entry.path().to_string_lossy().into_owned(), img.to_string_lossy().into_owned()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if build_candidates.len() == 1 {
+            return Ok(build_candidates.remove(0));
+        }
+    }
+    let deps_dir = parent.join("deps");
+    if deps_dir.is_dir() {
+        let prefix = format!("{stem}-");
+        let alt = format!("{}-", stem.replace('-', "_"));
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(base) = name.strip_suffix(".nanorust-link")
+                    && (base == stem || base.starts_with(&prefix) || base.starts_with(&alt))
+                {
+                    let img = deps_dir.join(format!("{base}.nanorust-image"));
+                    if let Ok(im) = std::fs::metadata(&img) {
+                        if im.ino() == ino {
+                            return Ok((entry.path().to_string_lossy().into_owned(), img.to_string_lossy().into_owned()));
+                        }
+                        candidates.push((entry.path().to_string_lossy().into_owned(), img.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+        if candidates.len() == 1 {
+            return Ok(candidates.remove(0));
+        }
+    }
+    Err(format!(
+        "no nanorust-ld state found for {} (link with nanorust-ld first)",
+        binary.display()
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    output_bytes: u64,
+    tls_start: u64,
+    tp_base: u64,
+    got_start: u64,
+    got_slots: u32,
+    tls_ld: u32,
+    rela_dyn: u64,
+    grow_text: [u64; 3],
+    grow_rodata: [u64; 3],
+    grow_data: [u64; 3],
+    rela_used: u64,
+    rela_capacity: u64,
+    relasz_address: u64,
+    got_capacity: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SymbolRecord {
+    hash: u64,
+    check: u64,
+    kind: u8,
+    value: u64,
+    plt: u64,
+    dynsym: u32,
+    got: u32,
+    tls_gd: u32,
+    tp_off: u32,
+    got_offset: u64,
+}
+
+struct LinkState<'a> {
+    bytes: &'a [u8],
+    header: Header,
+    output_identity: [u64; 3],
+    symbols_at: usize,
+    symbol_count: usize,
+    addresses_at: usize,
+    address_count: usize,
+}
+
+impl<'a> LinkState<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let header_end = MAGIC.len() + HEADER_WORDS * 8;
+        if bytes.len() < header_end + IDENTITY_BYTES || &bytes[..MAGIC.len()] != MAGIC {
+            return None;
+        }
+        let body = bytes.len() - IDENTITY_BYTES;
+        let output_identity = [u64_at(bytes, body), u64_at(bytes, body + 8), u64_at(bytes, body + 16)];
+        let field = |index: usize| u64_at(bytes, MAGIC.len() + index * 8);
+        let triple = |first: usize| [field(first), field(first + 1), field(first + 2)];
+        let header = Header {
+            output_bytes: field(1),
+            tls_start: field(2),
+            tp_base: field(3),
+            got_start: field(4),
+            got_slots: u32::try_from(field(5)).ok()?,
+            tls_ld: u32::try_from(field(6)).ok()?,
+            rela_dyn: field(9),
+            grow_text: triple(11),
+            grow_rodata: triple(14),
+            grow_data: triple(17),
+            rela_used: field(23),
+            rela_capacity: field(24),
+            relasz_address: field(25),
+            got_capacity: u32::try_from(field(26)).ok()?,
+        };
+        let counts: Vec<usize> = (0..COUNT_FIELDS)
+            .map(|slot| usize::try_from(field(COUNTS_FIRST + slot)).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let mut at = header_end;
+        let mut region = |count: usize, size: usize| -> Option<usize> {
+            let start = at;
+            at = at.checked_add(count.checked_mul(size)?)?;
+            Some(start)
+        };
+        let _ = region(counts[0], INPUT_BYTES)?;
+        let _ = region(counts[1], OBJECT_BYTES)?;
+        let _ = region(counts[2], PLACED_BYTES)?;
+        let _ = region(counts[3], DYNAMIC_BYTES)?;
+        let _ = region(counts[4], GROUP_BYTES)?;
+        let symbols_at = region(counts[5], SYMBOL_BYTES)?;
+        let _ = region(counts[6], 1)?;
+        let _ = region(counts[7], FUNCTION_BYTES)?;
+        let addresses_at = region(counts[8], ADDRESS_BYTES)?;
+        let _ = region(counts[9], DIGEST_BYTES)?;
+        if at != body {
+            return None;
+        }
+        Some(LinkState {
+            bytes,
+            header,
+            output_identity,
+            symbols_at,
+            symbol_count: counts[5],
+            addresses_at,
+            address_count: counts[8],
+        })
+    }
+
+    fn symbol_at(&self, index: usize) -> SymbolRecord {
+        let at = self.symbols_at + index * SYMBOL_BYTES;
+        SymbolRecord {
+            hash: u64_at(self.bytes, at),
+            check: u64_at(self.bytes, at + 8),
+            kind: u64_at(self.bytes, at + 16) as u8,
+            value: u64_at(self.bytes, at + 24),
+            plt: u64_at(self.bytes, at + 32),
+            dynsym: u32_at(self.bytes, at + 40),
+            got: u32_at(self.bytes, at + 44),
+            tls_gd: u32_at(self.bytes, at + 48),
+            tp_off: u32_at(self.bytes, at + 52),
+            got_offset: (at + 44) as u64,
+        }
+    }
+
+    fn symbol(&self, name: &[u8], version: &[u8]) -> Option<SymbolRecord> {
+        let hash = symbol_key(name, version);
+        let check = symbol_check(name, version);
+        let (mut low, mut high) = (0usize, self.symbol_count);
+        while low < high {
+            let middle = (low + high) / 2;
+            if self.symbol_at(middle).hash < hash {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        (low..self.symbol_count)
+            .take_while(|&index| self.symbol_at(index).hash == hash)
+            .find(|&index| self.symbol_at(index).check == check)
+            .map(|index| self.symbol_at(index))
+    }
+
+    fn address(&self, name: &[u8], version: &[u8]) -> Option<(u64, u32, u64)> {
+        let hash = symbol_key(name, version);
+        let check = symbol_check(name, version);
+        let entry = |index: usize| {
+            let at = self.addresses_at + index * ADDRESS_BYTES;
+            (
+                u64_at(self.bytes, at),
+                u64_at(self.bytes, at + 8),
+                u64_at(self.bytes, at + 16),
+                u64_at(self.bytes, at + 24) as u32,
+                (at + 24) as u64,
+            )
+        };
+        let (mut low, mut high) = (0usize, self.address_count);
+        while low < high {
+            let middle = (low + high) / 2;
+            let e = entry(middle);
+            if (e.0, e.1) < (hash, check) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        if low < self.address_count {
+            let e = entry(low);
+            if e.0 == hash && e.1 == check {
+                return Some((e.2, e.3, e.4));
+            }
+        }
+        None
+    }
+}
+
+struct ElfSection {
+    kind: u32,
+    flags: u64,
+    offset: usize,
+    size: usize,
+    link: usize,
+    info: usize,
+    align: u64,
+}
+
+struct ElfSym<'a> {
+    name: &'a [u8],
+    bind: u8,
+    kind: u8,
+    shndx: u16,
+    value: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Resolved {
+    Address(u64),
+    Absolute(u64),
+    Shared { plt: u64, dynsym: u32 },
+    Zero,
+}
+
+fn cstr(table: &[u8], off: usize) -> &[u8] {
+    if off >= table.len() {
+        return b"";
+    }
+    let end = table[off..].iter().position(|&b| b == 0).unwrap_or(table.len() - off);
+    &table[off..off + end]
+}
+
+fn split_version(name: &[u8]) -> (&[u8], &[u8]) {
+    match name.iter().position(|&b| b == b'@') {
+        Some(at) => {
+            let ver = &name[at + 1..];
+            (&name[..at], ver.strip_prefix(b"@").unwrap_or(ver))
+        }
+        None => (name, b""),
+    }
+}
+
+fn write_i32(bytes: &mut [u8], at: usize, value: i64) -> Result<(), String> {
+    if value < i32::MIN as i64 || value > i32::MAX as i64 {
+        return Err(format!("relocation overflow: {value}"));
+    }
+    bytes[at..at + 4].copy_from_slice(&(value as i32).to_le_bytes());
+    Ok(())
+}
+
+fn grow(header: &mut Header, flags: u64, size: u64, align: u64) -> Result<u64, String> {
+    let region = if flags & SHF_EXECINSTR != 0 {
+        &mut header.grow_text
+    } else if flags & SHF_WRITE == 0 {
+        &mut header.grow_rodata
+    } else {
+        &mut header.grow_data
+    };
+    let offset = align_up(region[2], align.max(1));
+    if offset + size > region[1] {
+        return Err(format!(
+            "patch arena full ({} of {} bytes used, {size} more requested)",
+            region[2], region[1]
+        ));
+    }
+    region[2] = offset + size;
+    Ok(region[0] + offset)
+}
+
+pub fn patch_binary(delta_obj: &[u8], binary: &Path) -> Result<PatchReport, String> {
+    if delta_obj.len() < 64 || &delta_obj[0..4] != b"\x7fELF" || delta_obj[4] != 2 || delta_obj[5] != 1 {
+        return Err("delta object is not ELF64 little-endian".to_string());
+    }
+    let (state_path, image_path) = find_state_for_binary(binary)?;
+    let state_bytes = std::fs::read(&state_path).map_err(|e| format!("{state_path}: {e}"))?;
+    let state = LinkState::parse(&state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK06 state"))?;
+    let current_id = identity_of(&image_path).ok_or_else(|| format!("{image_path}: missing image"))?;
+    if current_id[0] != state.header.output_bytes {
+        return Err(format!(
+            "{image_path}: size {} != expected {}",
+            current_id[0], state.header.output_bytes
+        ));
+    }
+    let mut header = state.header;
+    let _ = state.output_identity;
+
+    let shoff = u64_at(delta_obj, 40) as usize;
+    let shentsize = u16_at(delta_obj, 58) as usize;
+    let shnum = u16_at(delta_obj, 60) as usize;
+    if shentsize < 64 || shoff + shnum * shentsize > delta_obj.len() {
+        return Err("truncated ELF section headers".to_string());
+    }
+    let mut sections = Vec::with_capacity(shnum);
+    for i in 0..shnum {
+        let base = shoff + i * shentsize;
+        sections.push(ElfSection {
+            kind: u32_at(delta_obj, base + 4),
+            flags: u64_at(delta_obj, base + 8),
+            offset: u64_at(delta_obj, base + 24) as usize,
+            size: u64_at(delta_obj, base + 32) as usize,
+            link: u32_at(delta_obj, base + 40) as usize,
+            info: u32_at(delta_obj, base + 44) as usize,
+            align: u64_at(delta_obj, base + 48),
+        });
+    }
+    let symtab_idx = sections
+        .iter()
+        .position(|s| s.kind == SHT_SYMTAB)
+        .ok_or("delta object has no symbol table")?;
+    let strtab_idx = sections[symtab_idx].link;
+    let strtab = &delta_obj[sections[strtab_idx].offset..sections[strtab_idx].offset + sections[strtab_idx].size];
+    let sym_bytes = &delta_obj[sections[symtab_idx].offset..sections[symtab_idx].offset + sections[symtab_idx].size];
+    let sym_count = sym_bytes.len() / 24;
+    let mut syms = Vec::with_capacity(sym_count);
+    for i in 0..sym_count {
+        let b = i * 24;
+        let name_off = u32_at(sym_bytes, b) as usize;
+        let info = sym_bytes[b + 4];
+        let shndx = u16_at(sym_bytes, b + 6);
+        let value = u64_at(sym_bytes, b + 8);
+        syms.push(ElfSym {
+            name: cstr(strtab, name_off),
+            bind: info >> 4,
+            kind: info & 0xf,
+            shndx,
+            value,
+        });
+    }
+
+    let mut sec_addrs: Vec<Option<u64>> = vec![None; shnum];
+    let mut sec_data: Vec<Option<Vec<u8>>> = vec![None; shnum];
+    for (idx, sec) in sections.iter().enumerate() {
+        if sec.flags & SHF_ALLOC == 0 || sec.size == 0 {
+            continue;
+        }
+        let addr = grow(&mut header, sec.flags, sec.size as u64, sec.align)?;
+        let bytes = if sec.kind == SHT_NOBITS {
+            vec![0u8; sec.size]
+        } else {
+            delta_obj[sec.offset..sec.offset + sec.size].to_vec()
+        };
+        sec_addrs[idx] = Some(addr);
+        sec_data[idx] = Some(bytes);
+    }
+
+    let mut local_defs: HashMap<&[u8], u64> = HashMap::new();
+    let mut patched_funcs: Vec<(&[u8], u64)> = Vec::new();
+    for sym in &syms {
+        if sym.shndx != 0
+            && (sym.shndx as usize) < shnum
+            && let Some(base) = sec_addrs[sym.shndx as usize]
+        {
+            let addr = base + sym.value;
+            if !sym.name.is_empty() && matches!(sym.bind, STB_GLOBAL | STB_WEAK) {
+                local_defs.insert(sym.name, addr);
+                if sym.kind == STT_FUNC || (sections[sym.shndx as usize].flags & SHF_EXECINSTR != 0) {
+                    patched_funcs.push((sym.name, addr));
+                }
+            }
+        }
+    }
+    if patched_funcs.is_empty() {
+        return Err("delta object defines no functions to patch".to_string());
+    }
+
+    let mut got_assigned: HashMap<(u64, u64), u32> = HashMap::new();
+    let mut new_got_slots: Vec<(u32, Resolved, u64)> = Vec::new();
+    let mut dyn_relative: Vec<(u64, u64, i64)> = Vec::new();
+    let mut dyn_symbolic: Vec<(u64, u64, i64)> = Vec::new();
+    let mut state_edits: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    for rela_sec in &sections {
+        if rela_sec.kind != SHT_RELA {
+            continue;
+        }
+        let target_idx = rela_sec.info;
+        let Some(target_base) = sec_addrs.get(target_idx).copied().flatten() else {
+            continue;
+        };
+        let writable = sections[target_idx].flags & SHF_WRITE != 0;
+        let bytes = sec_data[target_idx].as_mut().expect("target section data");
+        let rbytes = &delta_obj[rela_sec.offset..rela_sec.offset + rela_sec.size];
+        let count = rbytes.len() / RELA_BYTES;
+        for i in 0..count {
+            let b = i * RELA_BYTES;
+            let r_offset = u64_at(rbytes, b) as usize;
+            let r_info = u64_at(rbytes, b + 8);
+            let r_addend = i64_at(rbytes, b + 16);
+            let sym_idx = (r_info >> 32) as usize;
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            let sym = &syms[sym_idx];
+            let (resolved, record): (Resolved, Option<SymbolRecord>) = if sym.shndx != 0 && (sym.shndx as usize) < shnum {
+                let base = sec_addrs[sym.shndx as usize].ok_or("reloc targets unallocated section")?;
+                (Resolved::Address(base + sym.value), None)
+            } else if let Some(&addr) = local_defs.get(sym.name) {
+                (Resolved::Address(addr), None)
+            } else {
+                let (name, ver) = split_version(sym.name);
+                if let Some(rec) = state.symbol(name, ver) {
+                    match rec.kind {
+                        SYMBOL_DEFINED => (Resolved::Address(rec.value), Some(rec)),
+                        SYMBOL_ABSOLUTE => (Resolved::Absolute(rec.value), Some(rec)),
+                        SYMBOL_SHARED => (
+                            Resolved::Shared {
+                                plt: rec.plt,
+                                dynsym: rec.dynsym,
+                            },
+                            Some(rec),
+                        ),
+                        SYMBOL_UNDEFINED => (Resolved::Zero, Some(rec)),
+                        _ => {
+                            if let Some((addr, got, got_off)) = state.address(name, ver) {
+                                let synth = SymbolRecord {
+                                    hash: symbol_key(name, ver),
+                                    check: symbol_check(name, ver),
+                                    kind: SYMBOL_DEFINED,
+                                    value: addr,
+                                    plt: 0,
+                                    dynsym: NONE,
+                                    got,
+                                    tls_gd: NONE,
+                                    tp_off: NONE,
+                                    got_offset: got_off,
+                                };
+                                (Resolved::Address(addr), Some(synth))
+                            } else {
+                                return Err(format!("unplaced symbol: {}", String::from_utf8_lossy(sym.name)));
+                            }
+                        }
+                    }
+                } else if let Some((addr, got, got_off)) = state.address(name, ver) {
+                    let synth = SymbolRecord {
+                        hash: symbol_key(name, ver),
+                        check: symbol_check(name, ver),
+                        kind: SYMBOL_DEFINED,
+                        value: addr,
+                        plt: 0,
+                        dynsym: NONE,
+                        got,
+                        tls_gd: NONE,
+                        tp_off: NONE,
+                        got_offset: got_off,
+                    };
+                    (Resolved::Address(addr), Some(synth))
+                } else {
+                    return Err(format!("undefined symbol in binary: {}", String::from_utf8_lossy(sym.name)));
+                }
+            };
+            let s = match resolved {
+                Resolved::Address(v) | Resolved::Absolute(v) => v,
+                Resolved::Shared { plt, .. } => plt,
+                Resolved::Zero => 0,
+            } as i64;
+            let place = target_base + r_offset as u64;
+            let p = place as i64;
+            let a = r_addend;
+            match r_type {
+                R_X86_64_NONE => {}
+                R_X86_64_64 => match resolved {
+                    Resolved::Address(_) => {
+                        if !writable {
+                            return Err("R_X86_64_64 in read-only section".to_string());
+                        }
+                        dyn_relative.push((place, R_X86_64_RELATIVE as u64, s.wrapping_add(a)));
+                        bytes[r_offset..r_offset + 8].copy_from_slice(&(s.wrapping_add(a) as u64).to_le_bytes());
+                    }
+                    Resolved::Shared { dynsym, .. } => {
+                        if !writable || dynsym == NONE {
+                            return Err("R_X86_64_64 shared in read-only section".to_string());
+                        }
+                        dyn_symbolic.push((place, ((dynsym as u64) << 32) | R_X86_64_64 as u64, a));
+                        bytes[r_offset..r_offset + 8].copy_from_slice(&0u64.to_le_bytes());
+                    }
+                    _ => {
+                        bytes[r_offset..r_offset + 8].copy_from_slice(&(s.wrapping_add(a) as u64).to_le_bytes());
+                    }
+                },
+                R_X86_64_PC32 | R_X86_64_PLT32 => {
+                    if matches!(resolved, Resolved::Shared { .. }) && s == 0 {
+                        return Err(format!("shared symbol without PLT: {}", String::from_utf8_lossy(sym.name)));
+                    }
+                    write_i32(bytes, r_offset, s.wrapping_add(a).wrapping_sub(p))?;
+                }
+                R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                    let rec = match record {
+                        Some(r) => r,
+                        None => {
+                            let h = symbol_key(sym.name, b"");
+                            let c = symbol_check(sym.name, b"");
+                            SymbolRecord {
+                                hash: h,
+                                check: c,
+                                kind: SYMBOL_DEFINED,
+                                value: s as u64,
+                                plt: 0,
+                                dynsym: NONE,
+                                got: NONE,
+                                tls_gd: NONE,
+                                tp_off: NONE,
+                                got_offset: 0,
+                            }
+                        }
+                    };
+                    let slot = if rec.got != NONE && rec.got < header.got_slots {
+                        rec.got
+                    } else {
+                        let key = (rec.hash, rec.check);
+                        if let Some(&existing) = got_assigned.get(&key) {
+                            existing
+                        } else {
+                            if header.got_slots >= header.got_capacity {
+                                return Err("GOT capacity exhausted".to_string());
+                            }
+                            let next = header.got_slots;
+                            header.got_slots += 1;
+                            got_assigned.insert(key, next);
+                            new_got_slots.push((next, resolved, rec.got_offset));
+                            next
+                        }
+                    };
+                    let got_addr = (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64;
+                    write_i32(bytes, r_offset, got_addr.wrapping_add(a).wrapping_sub(p))?;
+                }
+                R_X86_64_32 => {
+                    let v = u32::try_from(s.wrapping_add(a)).map_err(|_| "R_X86_64_32 overflow")?;
+                    bytes[r_offset..r_offset + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                R_X86_64_32S => {
+                    write_i32(bytes, r_offset, s.wrapping_add(a))?;
+                }
+                R_X86_64_PC64 => {
+                    bytes[r_offset..r_offset + 8].copy_from_slice(&(s.wrapping_add(a).wrapping_sub(p) as u64).to_le_bytes());
+                }
+                R_X86_64_TLSGD => {
+                    let slot = record.ok_or("TLSGD record")?.tls_gd;
+                    if slot == NONE || slot >= header.got_slots {
+                        return Err("TLSGD slot missing".to_string());
+                    }
+                    let got = (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64;
+                    write_i32(bytes, r_offset, got.wrapping_add(a).wrapping_sub(p))?;
+                }
+                R_X86_64_TLSLD => {
+                    if header.tls_ld == NONE || header.tls_ld >= header.got_slots {
+                        return Err("TLSLD slot missing".to_string());
+                    }
+                    let got = (header.got_start + header.tls_ld as u64 * GOT_ENTRY_BYTES) as i64;
+                    write_i32(bytes, r_offset, got.wrapping_add(a).wrapping_sub(p))?;
+                }
+                R_X86_64_GOTTPOFF => {
+                    let slot = record.ok_or("GOTTPOFF record")?.tp_off;
+                    if slot == NONE || slot >= header.got_slots {
+                        return Err("GOTTPOFF slot missing".to_string());
+                    }
+                    let got = (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64;
+                    write_i32(bytes, r_offset, got.wrapping_add(a).wrapping_sub(p))?;
+                }
+                R_X86_64_DTPOFF32 => write_i32(bytes, r_offset, s.wrapping_add(a).wrapping_sub(header.tls_start as i64))?,
+                R_X86_64_DTPOFF64 => {
+                    bytes[r_offset..r_offset + 8]
+                        .copy_from_slice(&(s.wrapping_add(a).wrapping_sub(header.tls_start as i64) as u64).to_le_bytes());
+                }
+                R_X86_64_TPOFF32 => write_i32(bytes, r_offset, s.wrapping_add(a).wrapping_sub(header.tp_base as i64))?,
+                R_X86_64_GOTOFF64 => {
+                    bytes[r_offset..r_offset + 8]
+                        .copy_from_slice(&(s.wrapping_add(a).wrapping_sub(header.got_start as i64) as u64).to_le_bytes());
+                }
+                R_X86_64_GOTPC32 => write_i32(bytes, r_offset, (header.got_start as i64).wrapping_add(a).wrapping_sub(p))?,
+                R_X86_64_GOTPC64 => {
+                    bytes[r_offset..r_offset + 8]
+                        .copy_from_slice(&((header.got_start as i64).wrapping_add(a).wrapping_sub(p) as u64).to_le_bytes());
+                }
+                R_X86_64_GOT32 => return Err("unsupported R_X86_64_GOT32".to_string()),
+                _ => return Err(format!("unsupported x86-64 relocation type {r_type}")),
+            }
+        }
+    }
+
+    let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+    for (addr, data) in sec_addrs.into_iter().zip(sec_data) {
+        if let (Some(addr), Some(bytes)) = (addr, data) {
+            writes.push((addr, bytes));
+        }
+    }
+    for (slot, resolved, got_offset) in new_got_slots {
+        let at = header.got_start + slot as u64 * GOT_ENTRY_BYTES;
+        let val = match resolved {
+            Resolved::Address(v) => {
+                dyn_relative.push((at, R_X86_64_RELATIVE as u64, v as i64));
+                v
+            }
+            Resolved::Shared { dynsym, .. } => {
+                dyn_symbolic.push((at, ((dynsym as u64) << 32) | R_X86_64_GLOB_DAT as u64, 0));
+                0
+            }
+            Resolved::Absolute(v) => v,
+            Resolved::Zero => 0,
+        };
+        writes.push((at, val.to_le_bytes().to_vec()));
+        if got_offset != 0 {
+            state_edits.push((got_offset, slot.to_le_bytes().to_vec()));
+        }
+    }
+
+    let mut patched_count = 0usize;
+    for (name, new_addr) in patched_funcs {
+        let old_addr = if let Some(rec) = state.symbol(name, b"")
+            && rec.kind == SYMBOL_DEFINED
+        {
+            rec.value
+        } else if let Some((addr, _, _)) = state.address(name, b"") {
+            addr
+        } else {
+            return Err(format!(
+                "patched function symbol not found in binary: {}",
+                String::from_utf8_lossy(name)
+            ));
+        };
+        let delta = (new_addr as i64) - (old_addr as i64 + 5);
+        if delta < i32::MIN as i64 || delta > i32::MAX as i64 {
+            return Err(format!("trampoline out of range for {}", String::from_utf8_lossy(name)));
+        }
+        let mut jump = [0u8; 5];
+        jump[0] = OPCODE_JUMP;
+        jump[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+        writes.push((old_addr, jump.to_vec()));
+        patched_count += 1;
+    }
+
+    let new_dyn = dyn_relative.len() + dyn_symbolic.len();
+    if header.rela_used + new_dyn as u64 > header.rela_capacity {
+        return Err("no room for new dynamic relocations".to_string());
+    }
+    for (offset, info, addend) in dyn_relative.into_iter().chain(dyn_symbolic) {
+        let at = header.rela_dyn + header.rela_used * RELA_BYTES as u64;
+        let mut entry = [0u8; RELA_BYTES];
+        entry[0..8].copy_from_slice(&offset.to_le_bytes());
+        entry[8..16].copy_from_slice(&info.to_le_bytes());
+        entry[16..24].copy_from_slice(&(addend as u64).to_le_bytes());
+        writes.push((at, entry.to_vec()));
+        header.rela_used += 1;
+    }
+    if new_dyn > 0 && header.relasz_address != 0 {
+        writes.push((header.relasz_address, (header.rela_used * RELA_BYTES as u64).to_le_bytes().to_vec()));
+    }
+
+    for (addr, bytes) in &writes {
+        if addr.checked_add(bytes.len() as u64).is_none_or(|end| end > header.output_bytes) {
+            return Err("patch write falls outside binary".to_string());
+        }
+    }
+
+    let bytes_written: usize = writes.iter().map(|(_, b)| b.len()).sum();
+    let img_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&image_path)
+        .map_err(|e| format!("{image_path}: {e}"))?;
+    for (addr, bytes) in &writes {
+        img_file
+            .write_all_at(bytes, *addr)
+            .map_err(|e| format!("{image_path}: write at {addr:#x}: {e}"))?;
+    }
+    let img_ino = img_file.metadata().map(|m| m.ino()).unwrap_or(0);
+    drop(img_file);
+
+    if let Ok(bm) = std::fs::metadata(binary)
+        && bm.ino() != img_ino
+        && bm.len() == header.output_bytes
+    {
+        let bin_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(binary)
+            .map_err(|e| format!("{}: {e}", binary.display()))?;
+        for (addr, bytes) in &writes {
+            bin_file
+                .write_all_at(bytes, *addr)
+                .map_err(|e| format!("{}: write at {addr:#x}: {e}", binary.display()))?;
+        }
+    }
+
+    let new_id = identity_of(&image_path).ok_or_else(|| format!("{image_path}: stat after patch"))?;
+    let state_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&state_path)
+        .map_err(|e| format!("{state_path}: {e}"))?;
+    let write_word = |slot: usize, val: u64| -> Result<(), String> {
+        let off = (MAGIC.len() + slot * 8) as u64;
+        state_file
+            .write_all_at(&val.to_le_bytes(), off)
+            .map_err(|e| format!("{state_path}: {e}"))
+    };
+    write_word(5, header.got_slots as u64)?;
+    for (i, &w) in header.grow_text.iter().enumerate() {
+        write_word(11 + i, w)?;
+    }
+    for (i, &w) in header.grow_rodata.iter().enumerate() {
+        write_word(14 + i, w)?;
+    }
+    for (i, &w) in header.grow_data.iter().enumerate() {
+        write_word(17 + i, w)?;
+    }
+    write_word(23, header.rela_used)?;
+    for (off, bytes) in &state_edits {
+        state_file.write_all_at(bytes, *off).map_err(|e| format!("{state_path}: {e}"))?;
+    }
+    let trailer: Vec<u8> = new_id.iter().flat_map(|v| v.to_le_bytes()).collect();
+    state_file
+        .write_all_at(&trailer, (state_bytes.len() - IDENTITY_BYTES) as u64)
+        .map_err(|e| format!("{state_path}: {e}"))?;
+
+    Ok(PatchReport {
+        patched_symbols: patched_count,
+        bytes_written,
+        image_path,
+    })
+}

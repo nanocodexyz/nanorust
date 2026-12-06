@@ -5,6 +5,7 @@ use nanorust_syntax::crate_table;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 pub const EXPORT_DIRECTORY: &str = "nanorust-export";
@@ -26,6 +27,11 @@ pub struct DryRun {
     pub refused: usize,
     pub changed: usize,
     pub changed_refused: Vec<String>,
+    pub millis: u128,
+}
+
+pub struct LivePatch {
+    pub summary: String,
     pub millis: u128,
 }
 
@@ -84,8 +90,80 @@ pub fn latest_session(incremental: &Path, crate_name: &str) -> Option<PathBuf> {
     newest.map(|(_, path)| path)
 }
 
+fn resolve_changed_keys(table: &crate_table::Table, changed: &[String]) -> HashSet<String> {
+    let mut only = HashSet::new();
+    for entry in &table.entries {
+        let tail = entry.key.rsplit("::").next().unwrap_or(&entry.key);
+        let fn_name = tail.strip_prefix("fn ").unwrap_or(tail);
+        if changed.iter().any(|w| w == &entry.key || w == fn_name) {
+            only.insert(entry.key.clone());
+        }
+    }
+    only
+}
+
+fn front_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let sibling = exe.parent()?.join("nanorust-front");
+    sibling.is_file().then_some(sibling)
+}
+
+pub fn live_patch(
+    session: &Path,
+    exports: &Path,
+    root_file: &str,
+    changed: &[String],
+    overflow_checks: bool,
+    binary: &Path,
+) -> Result<LivePatch, String> {
+    let clock = Instant::now();
+    let front = front_binary().ok_or("nanorust-front binary not found beside nanorust")?;
+    let csv = changed.join(",");
+    let output = Command::new(front)
+        .arg("patch")
+        .arg(root_file)
+        .arg(session)
+        .arg(exports)
+        .arg(&csv)
+        .arg(if overflow_checks { "1" } else { "0" })
+        .arg(binary)
+        .output()
+        .map_err(|error| format!("launch nanorust-front: {error}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("nanorust-front exited with {}", output.status)
+        } else {
+            err
+        });
+    }
+    Ok(LivePatch {
+        summary: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        millis: clock.elapsed().as_millis(),
+    })
+}
+
 pub fn dry_run(session: &Path, exports: &Path, root_file: &str, changed: &[String], overflow_checks: bool) -> Result<DryRun, String> {
     let clock = Instant::now();
+    if let Ok(binary) = std::env::var("NANORUST_FASTPATH_BINARY")
+        && !binary.is_empty()
+    {
+        match live_patch(session, exports, root_file, changed, overflow_checks, Path::new(&binary)) {
+            Ok(patch) => {
+                eprintln!("nanorust: fastpath live: {} ({} ms)", patch.summary, patch.millis);
+                return Ok(DryRun {
+                    accepted: changed.len(),
+                    refused: 0,
+                    changed: changed.len(),
+                    changed_refused: Vec::new(),
+                    millis: patch.millis,
+                });
+            }
+            Err(error) => {
+                eprintln!("nanorust: fastpath live fallback: {error}");
+            }
+        }
+    }
     let record = leak(&session.join(SESSION_RECORD))?;
     let local = nanorust_export::Record::parse(record)
         .map_err(|error| format!("session record: {error:?}"))?
@@ -106,7 +184,7 @@ pub fn dry_run(session: &Path, exports: &Path, root_file: &str, changed: &[Strin
     }
     let panics = panics(session)?;
     let table = crate_table::build(root_file, Edition::E2024, "", &mut DiskSources).map_err(|error| format!("crate table: {error:?}"))?;
-    let only: HashSet<String> = changed.iter().cloned().collect();
+    let only = resolve_changed_keys(&table, changed);
     let target = Target {
         record,
         deps,

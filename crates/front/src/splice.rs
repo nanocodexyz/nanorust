@@ -36,6 +36,11 @@ impl Sources for DiskSources {
     }
 }
 
+fn read_raw(sources: &mut dyn Sources, path: &str, edition: nanorust_syntax::Edition) -> Option<SourceFile> {
+    let text = String::from_utf8(sources.read(path)?).ok()?;
+    crate::program::parse_edition(path, text, edition).ok()
+}
+
 fn read_source(
     sources: &mut dyn Sources,
     path: &str,
@@ -72,9 +77,37 @@ pub fn compile_bodies(table: &Table, sources: &mut dyn Sources, target: Target, 
     let edition = table.edition;
     let overflow = target.overflow_checks;
     let cfg = target.cfg.clone();
-    let root = read_source(sources, &table.root, edition, overflow, cfg.as_deref())
-        .ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
-    let mut load = |_: &str, _: &str, prefix: &str| read_source(sources, files.get(prefix)?, edition, overflow, cfg.as_deref());
+    let expand_prefixes: Option<HashSet<String>> = only.map(|set| {
+        let mut out = HashSet::new();
+        for entry in &table.entries {
+            if set.contains(&entry.key) {
+                let prefix = entry.key.rsplit_once("::").map_or("", |(p, _)| p);
+                out.insert(prefix.to_string());
+                if let Some((parent, _)) = prefix.rsplit_once("::") {
+                    out.insert(parent.to_string());
+                }
+            }
+        }
+        out
+    });
+    let root_expand = expand_prefixes.as_ref().is_none_or(|p| p.contains(""));
+    let root = if root_expand {
+        read_source(sources, &table.root, edition, overflow, cfg.as_deref())
+    } else {
+        read_raw(sources, &table.root, edition)
+    }
+    .ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
+    let mut load = |_: &str, _: &str, prefix: &str| {
+        let path = files.get(prefix)?;
+        let do_expand = expand_prefixes
+            .as_ref()
+            .is_none_or(|p| p.iter().any(|k| k == prefix || k.starts_with(&format!("{prefix}::"))));
+        if do_expand {
+            read_source(sources, path, edition, overflow, cfg.as_deref())
+        } else {
+            read_raw(sources, path, edition)
+        }
+    };
     splice_crate(root, &mut load, target, only)
 }
 
