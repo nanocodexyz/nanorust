@@ -23,7 +23,7 @@ pub const BACKEND_NAME_PREFIX: &str = "nanorust_";
 pub const NULL_ROOT: &str = "null";
 pub const USED_STAMP: &str = "used";
 pub const SALT_DIRECTORY_BYTES: usize = 8;
-const WRITER_THREADS: usize = 1;
+const WRITER_THREADS: usize = 4;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -498,12 +498,12 @@ pub fn compile_owned(
             }
             let code = generator.compile_function(module, func, opt)?;
             check_code(&function.name, &code)?;
-            if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                if !store.null {
+            if !store.null {
+                if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
                     pending_puts.push((key, record.clone()));
+                } else {
+                    stats.unencodable += 1;
                 }
-            } else {
-                stats.unencodable += 1;
             }
             compiled.push(Some(code));
         }
@@ -574,12 +574,12 @@ pub fn compile_owned(
                                             done.push((index, Err(err), fnid));
                                             continue;
                                         }
-                                        if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                                            if !store.null {
+                                        if !store.null {
+                                            if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
                                                 local_puts.push((key, record.clone()));
+                                            } else {
+                                                local_stats.unencodable += 1;
                                             }
-                                        } else {
-                                            local_stats.unencodable += 1;
                                         }
                                         done.push((index, Ok(code), fnid));
                                     }
@@ -628,9 +628,9 @@ pub fn compile_owned(
     let result = if with_ids && !ids.is_empty() {
         let mut fnid_bytes = Vec::new();
         encode_fnids(module, &mut ids, &mut fnid_bytes);
-        nanorust_backend::write_object_extra(module, target, &compiled, precompiled, false, &[(FNID_SECTION, &fnid_bytes)])
+        nanorust_backend::write_object_owned_extra(module, target, compiled, precompiled, false, &[(FNID_SECTION, &fnid_bytes)])
     } else {
-        nanorust_backend::write_object_with(module, target, &compiled, precompiled)
+        nanorust_backend::write_object_owned_with(module, target, compiled, precompiled)
     };
     if let Some(clock) = clock
         && let Some(Some(config)) = CONFIG.get()

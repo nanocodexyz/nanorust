@@ -409,7 +409,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let bytes = nanorust_backend::write_object_sections(&ir, target, &compiled, &precompiled, true);
+                let bytes = nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, true);
                 timing("write object", start);
                 if let Ok(bytes) = &bytes {
                     component("object", start, object_bound_ns(bytes));
@@ -424,17 +424,25 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 _ => BOUND_NS_PER_INST_GENERATE + BOUND_NS_PER_INST_OPTIMIZE,
             };
             let verify = crate::lower::verify_ir_enabled();
-            let cgu_threads = if module.opt == OptLevel::Speed {
+            let cgu_threads = {
                 let defined = module.module.funcs.iter().filter(|f| f.body.is_some()).count();
-                if defined >= 512 {
+                if module.opt == OptLevel::Speed {
+                    if defined >= 1024 {
+                        8
+                    } else if defined >= 512 {
+                        4
+                    } else if defined >= 128 {
+                        2
+                    } else {
+                        1
+                    }
+                } else if defined >= 512 {
                     4
                 } else if defined >= 256 {
                     2
                 } else {
                     1
                 }
-            } else {
-                1
             };
             let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
                 Some((store, salt)) => crate::fncache::compile_owned(
@@ -620,16 +628,18 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     }
     let incremental = tcx.dep_graph.is_fully_enabled();
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
-    let pending: Vec<Symbol> = units
+    let mut pending: Vec<(usize, Symbol)> = units
         .iter()
         .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
-        .map(|cgu| cgu.name())
+        .map(|cgu| (cgu.size_estimate(), cgu.name()))
         .collect();
     if pending.len() < 2 {
         return;
     }
+    pending.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let pending: Vec<Symbol> = pending.into_iter().map(|(_, name)| name).collect();
     let start = std::time::Instant::now();
-    let pool = CachePool::new();
+    let pool = CachePool::new(tcx);
     let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
         rustc_data_structures::sync::par_map(pending, |name| {
             (

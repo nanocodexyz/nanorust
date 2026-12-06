@@ -43,6 +43,8 @@ pub struct FunctionCx<'m, 'tcx> {
     pub call_args: Vec<Value>,
     pub call_values: Vec<(CValue<'tcx>, bool)>,
     pub switch_cases: Vec<(u128, Block)>,
+    pub entry_params: Vec<Value>,
+    pub call_results: Vec<Value>,
 }
 
 const MONO_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_PARAM
@@ -68,80 +70,25 @@ fn can_be_var<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> bool {
         && (matches!(layout.backend_repr, BackendRepr::Scalar(_) | BackendRepr::ScalarPair { .. }) || crate::place::is_simd128(tcx, layout))
 }
 
-struct ConstLocals<'tcx> {
+const CONST_LOCAL_BYTES_MIN: u64 = 32;
+
+struct BodyScan<'a, 'tcx> {
+    mir: &'tcx Body<'tcx>,
+    mcx: &'a ModuleCx<'tcx>,
+    lcx: LayoutCx<'tcx>,
+    layouts: &'a IndexVec<Local, TyAndLayout<'tcx>>,
+    needs_addr: IndexVec<Local, bool>,
+    track_const: bool,
     stores: IndexVec<Local, u32>,
     constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
     disqualified: IndexVec<Local, bool>,
 }
 
-impl<'tcx> ConstLocals<'tcx> {
-    fn scan(mir: &'tcx Body<'tcx>) -> ConstLocals<'tcx> {
-        let mut scan = ConstLocals {
-            stores: IndexVec::from_elem(0, &mir.local_decls),
-            constants: IndexVec::from_elem(None, &mir.local_decls),
-            disqualified: IndexVec::from_elem(false, &mir.local_decls),
-        };
-        for data in mir.basic_blocks.iter() {
-            for statement in &data.statements {
-                if let StatementKind::Assign(assign) = &statement.kind
-                    && let (place, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
-                    && place.projection.is_empty()
-                {
-                    scan.stores[place.local] += 1;
-                    scan.constants[place.local] = Some(&**constant);
-                }
-            }
-        }
-        scan.visit_body(mir);
-        scan
-    }
-}
-
-impl<'tcx> Visitor<'tcx> for ConstLocals<'tcx> {
-    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
-        if place.projection.is_empty() && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
-            return;
-        }
-        self.super_assign(place, rvalue, location);
-    }
-
-    fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
-        if let Operand::Move(place) = operand {
-            self.disqualified[place.local] = true;
-        }
-        self.super_operand(operand, location);
-    }
-
-    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
-        let raw = matches!(
-            context,
-            PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
-        );
-        if raw && place.projection.first() != Some(&PlaceElem::Deref) {
-            self.disqualified[place.local] = true;
-        }
-        self.super_place(place, context, location);
-    }
-}
-
-const CONST_LOCAL_BYTES_MIN: u64 = 32;
-
-struct LocalUses<'a, 'tcx> {
-    mcx: &'a ModuleCx<'tcx>,
-    lcx: LayoutCx<'tcx>,
-    layouts: &'a IndexVec<Local, TyAndLayout<'tcx>>,
-    needs_addr: IndexVec<Local, bool>,
-}
-
-impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
-    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, _location: Location) {
+impl<'tcx> BodyScan<'_, 'tcx> {
+    #[inline]
+    fn check_local_use(&mut self, place: &Place<'tcx>, context: PlaceContext) {
         let local = place.local;
         if self.needs_addr[local] {
-            return;
-        }
-        let layout = self.layouts[local];
-        if !can_be_var(self.mcx.tcx, layout) {
-            self.needs_addr[local] = true;
             return;
         }
         if place.projection.first() == Some(&PlaceElem::Deref) {
@@ -160,6 +107,7 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
         if place.projection.is_empty() {
             return;
         }
+        let layout = self.layouts[local];
         let allowed = match place.projection.as_slice() {
             [PlaceElem::Field(field, _)] => {
                 let field_layout = self.mcx.field_layout(layout, field.index());
@@ -182,6 +130,45 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
     }
 }
 
+impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        if self.track_const
+            && place.projection.is_empty()
+            && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _))
+            && let StatementKind::Assign(assign) = &self.mir.basic_blocks[location.block].statements[location.statement_index].kind
+            && let (_, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
+        {
+            self.stores[place.local] += 1;
+            self.constants[place.local] = Some(&**constant);
+            return;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
+    fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
+        if self.track_const
+            && let Operand::Move(place) = operand
+        {
+            self.disqualified[place.local] = true;
+        }
+        self.super_operand(operand, location);
+    }
+
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
+        self.check_local_use(place, context);
+        if self.track_const {
+            let raw = matches!(
+                context,
+                PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
+            );
+            if raw && place.projection.first() != Some(&PlaceElem::Deref) {
+                self.disqualified[place.local] = true;
+            }
+        }
+        self.super_place(place, context, location);
+    }
+}
+
 pub const CANARY_ASSERT_IGNORES_UNWIND: &str = "assert-ignores-unwind";
 
 pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
@@ -195,8 +182,9 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     if fn_abi.c_variadic {
         return unsupported("definition of a C-variadic function");
     }
-    let mut b = FunctionBuilder::new(&mcx.module.func(func).sig);
     let mut scratch = std::mem::take(&mut mcx.lower_scratch);
+    let mut b = FunctionBuilder::new_with_scratch(&mcx.module.func(func).sig, scratch.builder);
+    b.reserve_blocks(mir.basic_blocks.len() + 1);
     scratch.blocks.clear();
     scratch.blocks.reserve(mir.basic_blocks.len());
     for _ in mir.basic_blocks.indices() {
@@ -210,6 +198,13 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     scratch.call_args.clear();
     scratch.call_values.clear();
     scratch.switch_cases.clear();
+    scratch.entry_params.clear();
+    scratch.call_results.clear();
+    let mut layouts = std::mem::take(&mut scratch.layouts);
+    let mut needs_addr = std::mem::take(&mut scratch.needs_addr);
+    let mut const_stores = std::mem::take(&mut scratch.const_stores);
+    let mut const_operands = std::mem::take(&mut scratch.const_operands);
+    let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
     let lcx = mcx.lcx;
     let mut fx = FunctionCx {
         mcx,
@@ -231,8 +226,16 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         call_args: scratch.call_args,
         call_values: scratch.call_values,
         switch_cases: scratch.switch_cases,
+        entry_params: scratch.entry_params,
+        call_results: scratch.call_results,
     };
-    let result = fx.lower_body();
+    let result = fx.lower_body(
+        &mut layouts,
+        &mut needs_addr,
+        &mut const_stores,
+        &mut const_operands,
+        &mut const_disqualified,
+    );
     let FunctionCx {
         mcx,
         b,
@@ -244,11 +247,27 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         call_args,
         call_values,
         switch_cases,
+        entry_params,
+        call_results,
         ..
     } = fx;
+    let (body, builder) = if result.is_ok() {
+        let (body, builder) = b.finish_with_scratch();
+        (Some(body), builder)
+    } else {
+        (None, b.into_scratch())
+    };
     mcx.lower_scratch = crate::module::LowerScratch {
+        builder,
         blocks: blocks.raw,
         locals: locals.raw,
+        layouts,
+        needs_addr,
+        const_stores,
+        const_operands,
+        const_disqualified,
+        entry_params,
+        call_results,
         pads,
         const_locals,
         mono_tys,
@@ -257,8 +276,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         switch_cases,
     };
     result?;
-    let body = b.finish();
-    mcx_define(mcx, func, body)
+    mcx_define(mcx, func, body.expect("ok result produced body"))
 }
 
 pub(crate) fn verify_ir_enabled() -> bool {
@@ -374,10 +392,22 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         self.blocks[bb]
     }
 
-    fn lower_body(&mut self) -> R<()> {
+    fn lower_body(
+        &mut self,
+        layouts_buf: &mut Vec<TyAndLayout<'tcx>>,
+        needs_addr_buf: &mut Vec<bool>,
+        const_stores_buf: &mut Vec<u32>,
+        const_operands_buf: &mut Vec<Option<&'tcx ConstOperand<'tcx>>>,
+        const_disqualified_buf: &mut Vec<bool>,
+    ) -> R<()> {
         let mir = self.mir;
+        let local_count = mir.local_decls.len();
         let mut has_const_candidate = false;
-        let mut layouts: IndexVec<Local, TyAndLayout<'tcx>> = IndexVec::with_capacity(mir.local_decls.len());
+        let mut any_var = false;
+        layouts_buf.clear();
+        layouts_buf.reserve(local_count);
+        needs_addr_buf.clear();
+        needs_addr_buf.reserve(local_count);
         for (local, decl) in mir.local_decls.iter_enumerated() {
             let layout = if local == RETURN_PLACE {
                 self.fn_abi.ret.layout
@@ -388,39 +418,74 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             if matches!(layout.backend_repr, BackendRepr::Memory { .. }) && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN {
                 has_const_candidate = true;
             }
-            layouts.push(layout);
+            let var = can_be_var(self.tcx, layout);
+            any_var |= var;
+            needs_addr_buf.push(!var);
+            layouts_buf.push(layout);
         }
-        let mut uses = LocalUses {
-            mcx: self.mcx,
-            lcx: self.lcx,
-            layouts: &layouts,
-            needs_addr: IndexVec::from_elem(false, &mir.local_decls),
-        };
-        uses.visit_body(mir);
-        let needs_addr = uses.needs_addr;
-        if has_const_candidate {
-            let scan = ConstLocals::scan(mir);
-            for local in mir.vars_and_temps_iter() {
-                let layout = layouts[local];
-                let ty = layout.ty;
-                if scan.stores[local] == 1
-                    && !scan.disqualified[local]
-                    && matches!(layout.backend_repr, BackendRepr::Memory { .. })
-                    && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
-                    && self.mcx.type_const_flags(ty) == 1
-                    && let Some(constant) = scan.constants[local]
-                {
-                    self.const_locals.insert(local, constant);
+        let layouts = IndexVec::from_raw(std::mem::take(layouts_buf));
+        let needs_addr = if any_var || has_const_candidate {
+            if has_const_candidate {
+                const_stores_buf.clear();
+                const_stores_buf.resize(local_count, 0);
+                const_operands_buf.clear();
+                const_operands_buf.resize(local_count, None);
+                const_disqualified_buf.clear();
+                const_disqualified_buf.resize(local_count, false);
+            }
+            let mut scan = BodyScan {
+                mir,
+                mcx: self.mcx,
+                lcx: self.lcx,
+                layouts: &layouts,
+                needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
+                track_const: has_const_candidate,
+                stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
+                constants: IndexVec::from_raw(std::mem::take(const_operands_buf)),
+                disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
+            };
+            scan.visit_body(mir);
+            let BodyScan {
+                needs_addr,
+                stores,
+                constants,
+                disqualified,
+                ..
+            } = scan;
+            if has_const_candidate {
+                for local in mir.vars_and_temps_iter() {
+                    let layout = layouts[local];
+                    let ty = layout.ty;
+                    if stores[local] == 1
+                        && !disqualified[local]
+                        && matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                        && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
+                        && self.mcx.type_const_flags(ty) == 1
+                        && let Some(constant) = constants[local]
+                    {
+                        self.const_locals.insert(local, constant);
+                    }
                 }
             }
-        }
+            *const_stores_buf = stores.raw;
+            *const_operands_buf = constants.raw;
+            *const_disqualified_buf = disqualified.raw;
+            needs_addr
+        } else {
+            IndexVec::from_raw(std::mem::take(needs_addr_buf))
+        };
         for local in mir.args_iter() {
             if layouts[local].is_uninhabited() {
+                *layouts_buf = layouts.raw;
+                *needs_addr_buf = needs_addr.raw;
                 self.b.trap();
                 return self.terminate_all_blocks();
             }
         }
-        crate::abi::prelude(self, &layouts, &needs_addr)?;
+        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr);
+        *layouts_buf = layouts.raw;
+        *needs_addr_buf = needs_addr.raw;
+        prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
         let reachable = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);

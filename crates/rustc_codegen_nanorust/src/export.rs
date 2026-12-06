@@ -22,6 +22,7 @@ pub fn requested() -> Option<PathBuf> {
 
 pub fn skip_fastpath_crate(tcx: TyCtxt<'_>) -> bool {
     tcx.crate_name(LOCAL_CRATE).as_str() == "build_script_build"
+        || tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
         || tcx
             .crate_types()
             .iter()
@@ -357,7 +358,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
     let extern_mode = std::env::var("NANORUST_EXPORT_EXTERN").unwrap_or_default();
     let missing_mode = extern_mode == "missing";
-    if missing_mode && !check && skip_fastpath_crate(tcx) {
+    if missing_mode && !check && !crate::env_flag("NANORUST_FRONT") && skip_fastpath_crate(tcx) {
         return;
     }
     let mut crates = vec![LOCAL_CRATE];
@@ -1760,6 +1761,7 @@ impl<'tcx> Cx<'tcx> {
 
     fn prefetch_layouts(&mut self, roots: Vec<Ty<'tcx>>) {
         let tcx = self.tcx;
+        let freeze = crate::env_flag("NANORUST_EXPORT_FREEZE");
         let mut queued: HashSet<Ty<'tcx>> = HashSet::default();
         let mut frontier: Vec<Ty<'tcx>> = roots
             .into_iter()
@@ -1767,7 +1769,7 @@ impl<'tcx> Cx<'tcx> {
             .collect();
         while !frontier.is_empty() {
             let infos: Vec<(Ty<'tcx>, Option<LayoutInfo<'tcx>>)> =
-                rustc_data_structures::sync::par_map(std::mem::take(&mut frontier), |ty| (ty, layout_info(tcx, ty)));
+                rustc_data_structures::sync::par_map(std::mem::take(&mut frontier), |ty| (ty, layout_info(tcx, ty, freeze)));
             for (ty, info) in infos {
                 if let Some(info) = &info {
                     for &child in &info.children {
@@ -1785,9 +1787,9 @@ impl<'tcx> Cx<'tcx> {
         if let Some(&id) = self.layouts.get(&ty) {
             return id;
         }
-        let info = match self.layout_infos.get(&ty) {
-            Some(info) => info.clone(),
-            None => layout_info(self.tcx, ty),
+        let info = match self.layout_infos.remove(&ty) {
+            Some(info) => info,
+            None => layout_info(self.tcx, ty, crate::env_flag("NANORUST_EXPORT_FREEZE")),
         };
         self.layouts.insert(ty, NONE);
         let Some(info) = info else {
@@ -1998,7 +2000,7 @@ impl<'tcx> Cx<'tcx> {
             .into_iter()
             .filter(|item| !matches!(item, MonoItem::GlobalAsm(_)))
             .collect();
-        let mut items: Vec<Prepared<'tcx>> = rustc_data_structures::sync::par_map(mono_items, |item| prepare(tcx, item, locals));
+        let mut items: Vec<Prepared<'tcx>> = rustc_data_structures::sync::par_map(mono_items, |item| prepare(tcx, item, locals, timing));
         items.sort_by(|a, b| a.symbol.cmp(b.symbol));
         let mut roots: Vec<Ty<'tcx>> = Vec::new();
         for prepared in &items {
@@ -2148,7 +2150,7 @@ pub struct LayoutInfo<'tcx> {
     children: Vec<Ty<'tcx>>,
 }
 
-fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LayoutInfo<'tcx>> {
+fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, freeze: bool) -> Option<LayoutInfo<'tcx>> {
     let typing_env = TypingEnv::fully_monomorphized();
     let cx = LayoutCx::new(tcx, typing_env);
     let layout = cx.layout_of(ty).ok()?;
@@ -2171,7 +2173,7 @@ fn layout_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LayoutInfo<'tcx>
     if tcx.type_is_copy_modulo_regions(typing_env, ty) {
         flags |= schema::LAYOUT_COPY;
     }
-    if crate::env_flag("NANORUST_EXPORT_FREEZE") {
+    if freeze {
         if ty.is_freeze(tcx, typing_env) {
             flags |= schema::LAYOUT_FREEZE;
         }
@@ -2192,12 +2194,11 @@ pub struct Prepared<'tcx> {
     locals: Vec<Ty<'tcx>>,
 }
 
-fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool) -> Prepared<'tcx> {
+fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool, timing: bool) -> Prepared<'tcx> {
     use rustc_middle::ty::layout::FnAbiOf;
     let typing_env = TypingEnv::fully_monomorphized();
     match item {
         MonoItem::Fn(instance) => {
-            let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
             let clock = timing.then(Instant::now);
             let symbol = tcx.symbol_name(instance).name;
             let after_symbol = clock.map(|c| c.elapsed());

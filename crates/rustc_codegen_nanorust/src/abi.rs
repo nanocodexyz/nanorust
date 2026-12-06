@@ -262,7 +262,9 @@ pub fn prelude<'tcx>(
     needs_addr: &IndexVec<Local, bool>,
 ) -> R<()> {
     let entry = fx.b.entry_block();
-    let params: Vec<Value> = fx.b.block_params(entry).to_vec();
+    let mut params = std::mem::take(&mut fx.entry_params);
+    params.clear();
+    params.extend_from_slice(fx.b.block_params(entry));
     let mut next = 0usize;
     let fn_abi = fx.fn_abi;
     let ret_place = match fn_abi.ret.mode {
@@ -319,7 +321,9 @@ pub fn prelude<'tcx>(
         };
         fx.caller_location = param_value(fx, arg, &params, &mut next)?;
     }
-    if args.next().is_some() || next != params.len() {
+    let leftover = args.next().is_some() || next != params.len();
+    fx.entry_params = params;
+    if leftover {
         return unsupported("parameters left over after the prelude");
     }
     for local in fx.mir.vars_and_temps_iter() {
@@ -441,14 +445,15 @@ fn emit_call_returns<'tcx>(
     returns: &[Type],
     args: &[Value],
     can_unwind: bool,
-) -> R<Vec<Value>> {
+    out: &mut Vec<Value>,
+) {
     if let (Some(pad), true) = (fx.unwind_to, can_unwind) {
         let next = fx.b.create_block();
-        let results = fx.b.invoke(callee, args, returns, (next, &[]), (pad, &[]));
+        fx.b.invoke_into(callee, args, returns, (next, &[]), (pad, &[]), out);
         fx.b.switch_to_block(next);
-        return Ok(results);
+        return;
     }
-    Ok(fx.b.call_with(callee, args, returns))
+    fx.b.call_with_into(callee, args, returns, out);
 }
 
 fn return_types_inline(params: &[AbiParam]) -> ([Type; 4], usize, Option<Vec<Type>>) {
@@ -745,9 +750,9 @@ pub fn lower_call<'tcx>(
         Some(v) => v.as_slice(),
         None => &ret_inline[..ret_len],
     };
-    let results = emit_call_returns(fx, callee, ret_slice, &call_args, fn_abi.can_unwind);
+    let mut results = std::mem::take(&mut fx.call_results);
+    emit_call_returns(fx, callee, ret_slice, &call_args, fn_abi.can_unwind, &mut results);
     fx.call_args = call_args;
-    let results = results?;
     match &ret_abi.mode {
         PassMode::Ignore => {}
         PassMode::Direct(_) if matches!(ret_abi.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
@@ -776,6 +781,7 @@ pub fn lower_call<'tcx>(
         }
         PassMode::IndirectUnsized { .. } => return unsupported("unsized return"),
     }
+    fx.call_results = results;
     finish_call(fx, target);
     Ok(())
 }
@@ -845,7 +851,9 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
             let fn_abi = fx.fn_abi_of_instance(virtual_drop, ty::List::empty());
             let sig = fx.mcx.signature_of(fn_abi)?;
             let sig_id = fx.mcx.module.add_sig(sig);
-            emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind)?;
+            let mut results = std::mem::take(&mut fx.call_results);
+            emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind, &mut results);
+            fx.call_results = results;
             fx.b.jump(target, &[]);
             Ok(())
         }
@@ -879,9 +887,10 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                     return Err(e);
                 }
             };
-            let res = emit_call_returns(fx, Callee::Direct(func), &[], &call_args, fn_abi.can_unwind);
+            let mut results = std::mem::take(&mut fx.call_results);
+            emit_call_returns(fx, Callee::Direct(func), &[], &call_args, fn_abi.can_unwind, &mut results);
             fx.call_args = call_args;
-            res?;
+            fx.call_results = results;
             fx.b.jump(target, &[]);
             Ok(())
         }

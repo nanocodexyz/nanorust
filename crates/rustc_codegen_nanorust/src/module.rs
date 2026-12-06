@@ -84,7 +84,7 @@ pub enum TodoItem {
 pub type FieldLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 pub type VariantLayouts<'tcx> = FxHashMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, VariantIdx), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>;
 
-const CACHE_SHARDS: usize = 16;
+const CACHE_SHARDS: usize = 64;
 
 pub struct ShardedMap<K, V> {
     shards: [std::sync::Mutex<FxHashMap<K, V>>; CACHE_SHARDS],
@@ -120,8 +120,65 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
     }
 }
 
+const PRIM_LAYOUTS_LEN: usize = 18;
+
+#[inline]
+fn prim_layout_index<'tcx>(ty: Ty<'tcx>) -> Option<usize> {
+    match ty.kind() {
+        ty::Bool => Some(0),
+        ty::Char => Some(1),
+        ty::Int(ty::IntTy::Isize) => Some(2),
+        ty::Int(ty::IntTy::I8) => Some(3),
+        ty::Int(ty::IntTy::I16) => Some(4),
+        ty::Int(ty::IntTy::I32) => Some(5),
+        ty::Int(ty::IntTy::I64) => Some(6),
+        ty::Int(ty::IntTy::I128) => Some(7),
+        ty::Uint(ty::UintTy::Usize) => Some(8),
+        ty::Uint(ty::UintTy::U8) => Some(9),
+        ty::Uint(ty::UintTy::U16) => Some(10),
+        ty::Uint(ty::UintTy::U32) => Some(11),
+        ty::Uint(ty::UintTy::U64) => Some(12),
+        ty::Uint(ty::UintTy::U128) => Some(13),
+        ty::Float(ty::FloatTy::F32) => Some(14),
+        ty::Float(ty::FloatTy::F64) => Some(15),
+        ty::Never => Some(16),
+        ty::Tuple(fields) if fields.is_empty() => Some(17),
+        _ => None,
+    }
+}
+
+fn build_prim_layouts<'tcx>(tcx: TyCtxt<'tcx>) -> [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN] {
+    let lcx = LayoutCx(tcx);
+    let prims = [
+        tcx.types.bool,
+        tcx.types.char,
+        tcx.types.isize,
+        tcx.types.i8,
+        tcx.types.i16,
+        tcx.types.i32,
+        tcx.types.i64,
+        tcx.types.i128,
+        tcx.types.usize,
+        tcx.types.u8,
+        tcx.types.u16,
+        tcx.types.u32,
+        tcx.types.u64,
+        tcx.types.u128,
+        tcx.types.f32,
+        tcx.types.f64,
+        tcx.types.never,
+        tcx.types.unit,
+    ];
+    let mut out = [None; PRIM_LAYOUTS_LEN];
+    for (index, ty) in prims.into_iter().enumerate() {
+        out[index] = Some(rustc_middle::ty::layout::LayoutOf::layout_of(&lcx, ty));
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct SharedQueryCache<'tcx> {
+    pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
     pub layouts: ShardedMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub fn_abis: ShardedMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fn_abi_extra: ShardedMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
@@ -133,6 +190,7 @@ pub struct SharedQueryCache<'tcx> {
     pub drop_glues: ShardedMap<Ty<'tcx>, Instance<'tcx>>,
     pub has_meta: ShardedMap<Ty<'tcx>, bool>,
     pub vtables: ShardedMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
+    pub signatures: ShardedMap<usize, Signature>,
     pub attrs: ShardedMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
     pub fn_attrs: ShardedMap<DefId, &'tcx CodegenFnAttrs>,
     pub fn_sig_info: ShardedMap<DefId, (bool, bool, usize)>,
@@ -187,10 +245,14 @@ pub struct CachePool<'tcx> {
 }
 
 impl<'tcx> CachePool<'tcx> {
-    pub fn new() -> Self {
+    pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let shared = SharedQueryCache {
+            prim_layouts: build_prim_layouts(tcx),
+            ..Default::default()
+        };
         Self {
             caches: std::sync::Mutex::new(Vec::new()),
-            shared: std::sync::Arc::new(SharedQueryCache::default()),
+            shared: std::sync::Arc::new(shared),
         }
     }
 
@@ -213,8 +275,16 @@ impl<'tcx> CachePool<'tcx> {
 
 #[derive(Default)]
 pub struct LowerScratch<'tcx> {
+    pub builder: nanorust_ir::FunctionBuilderScratch,
     pub blocks: Vec<Block>,
     pub locals: Vec<crate::place::CPlace<'tcx>>,
+    pub layouts: Vec<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub needs_addr: Vec<bool>,
+    pub const_stores: Vec<u32>,
+    pub const_operands: Vec<Option<&'tcx rustc_middle::mir::ConstOperand<'tcx>>>,
+    pub const_disqualified: Vec<bool>,
+    pub entry_params: Vec<Value>,
+    pub call_results: Vec<Value>,
     pub pads: FxHashMap<BasicBlock, Block>,
     pub const_locals: FxHashMap<rustc_middle::mir::Local, &'tcx rustc_middle::mir::ConstOperand<'tcx>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
@@ -239,6 +309,7 @@ pub struct ModuleCx<'tcx> {
     pub local_prefix: String,
     pub verify: nanorust_ir::VerifyScratch,
     pub lower_scratch: LowerScratch<'tcx>,
+    pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
     pub cache: std::cell::RefCell<QueryCache<'tcx>>,
     pub shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
 }
@@ -309,6 +380,10 @@ impl<'tcx> ModuleCx<'tcx> {
             local_prefix: String::new(),
             verify: nanorust_ir::VerifyScratch::default(),
             lower_scratch: LowerScratch::default(),
+            prim_layouts: match shared.as_ref() {
+                Some(s) => s.prim_layouts,
+                None => build_prim_layouts(tcx),
+            },
             cache: std::cell::RefCell::new(cache),
             shared,
         }
@@ -420,6 +495,11 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn layout_of(&self, ty: Ty<'tcx>) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
+        if let Some(index) = prim_layout_index(ty)
+            && let Some(layout) = self.prim_layouts[index]
+        {
+            return layout;
+        }
         if let Some(&layout) = self.cache.borrow().layouts.get(&ty) {
             return layout;
         }
@@ -731,6 +811,21 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn type_const_flags(&self, ty: Ty<'tcx>) -> u8 {
+        if matches!(
+            ty.kind(),
+            ty::Bool
+                | ty::Char
+                | ty::Int(_)
+                | ty::Uint(_)
+                | ty::Float(_)
+                | ty::RawPtr(..)
+                | ty::FnPtr(..)
+                | ty::FnDef(..)
+                | ty::Never
+                | ty::Ref(_, _, rustc_ast::Mutability::Not)
+        ) {
+            return 1;
+        }
         if let Some(&flags) = self.cache.borrow().type_flags.get(&ty) {
             return flags;
         }
@@ -840,7 +935,16 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(sig) = self.cache.borrow().signatures.get(&key) {
             return Ok(sig.clone());
         }
+        if let Some(shared) = &self.shared
+            && let Some(sig) = shared.signatures.get(&key)
+        {
+            self.cache.borrow_mut().signatures.insert(key, sig.clone());
+            return Ok(sig);
+        }
         let sig = crate::abi::signature(self.tcx, fn_abi)?;
+        if let Some(shared) = &self.shared {
+            shared.signatures.insert(key, sig.clone());
+        }
         self.cache.borrow_mut().signatures.insert(key, sig.clone());
         Ok(sig)
     }
