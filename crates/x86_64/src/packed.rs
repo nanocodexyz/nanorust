@@ -92,9 +92,14 @@ pub enum PackedOp {
     Sha256msg2,
     Sha256rnds2,
     Pblendvb,
+    Aesenc,
+    Aesenclast,
+    Aesdec,
+    Aesdeclast,
+    Aesimc,
 }
 
-pub const PACKED_OPS: [PackedOp; 90] = [
+pub const PACKED_OPS: [PackedOp; 95] = [
     PackedOp::Paddb,
     PackedOp::Paddw,
     PackedOp::Paddd,
@@ -185,6 +190,11 @@ pub const PACKED_OPS: [PackedOp; 90] = [
     PackedOp::Sha256msg2,
     PackedOp::Sha256rnds2,
     PackedOp::Pblendvb,
+    PackedOp::Aesenc,
+    PackedOp::Aesenclast,
+    PackedOp::Aesdec,
+    PackedOp::Aesdeclast,
+    PackedOp::Aesimc,
 ];
 
 impl PackedOp {
@@ -280,6 +290,11 @@ impl PackedOp {
             PackedOp::Sha256msg2 => (&[], &[0x0f, 0x38, 0xcd]),
             PackedOp::Sha256rnds2 => (&[], &[0x0f, 0x38, 0xcb]),
             PackedOp::Pblendvb => (&[0x66], &[0x0f, 0x38, 0x10]),
+            PackedOp::Aesenc => (&[0x66], &[0x0f, 0x38, 0xdc]),
+            PackedOp::Aesenclast => (&[0x66], &[0x0f, 0x38, 0xdd]),
+            PackedOp::Aesdec => (&[0x66], &[0x0f, 0x38, 0xde]),
+            PackedOp::Aesdeclast => (&[0x66], &[0x0f, 0x38, 0xdf]),
+            PackedOp::Aesimc => (&[0x66], &[0x0f, 0x38, 0xdb]),
         }
     }
 
@@ -375,6 +390,11 @@ impl PackedOp {
             PackedOp::Sha256msg2 => "sha256msg2",
             PackedOp::Sha256rnds2 => "sha256rnds2",
             PackedOp::Pblendvb => "pblendvb",
+            PackedOp::Aesenc => "aesenc",
+            PackedOp::Aesenclast => "aesenclast",
+            PackedOp::Aesdec => "aesdec",
+            PackedOp::Aesdeclast => "aesdeclast",
+            PackedOp::Aesimc => "aesimc",
         }
     }
 
@@ -394,9 +414,11 @@ pub enum PackedImmOp {
     Pblendw,
     Cmpps,
     Cmppd,
+    Aeskeygenassist,
+    Pclmulqdq,
 }
 
-pub const PACKED_IMM_OPS: [PackedImmOp; 9] = [
+pub const PACKED_IMM_OPS: [PackedImmOp; 11] = [
     PackedImmOp::Pshufd,
     PackedImmOp::Pshuflw,
     PackedImmOp::Pshufhw,
@@ -406,6 +428,8 @@ pub const PACKED_IMM_OPS: [PackedImmOp; 9] = [
     PackedImmOp::Pblendw,
     PackedImmOp::Cmpps,
     PackedImmOp::Cmppd,
+    PackedImmOp::Aeskeygenassist,
+    PackedImmOp::Pclmulqdq,
 ];
 
 impl PackedImmOp {
@@ -420,6 +444,8 @@ impl PackedImmOp {
             PackedImmOp::Pblendw => (&[0x66], &[0x0f, 0x3a, 0x0e]),
             PackedImmOp::Cmpps => (&[], &[0x0f, 0xc2]),
             PackedImmOp::Cmppd => (&[0x66], &[0x0f, 0xc2]),
+            PackedImmOp::Aeskeygenassist => (&[0x66], &[0x0f, 0x3a, 0xdf]),
+            PackedImmOp::Pclmulqdq => (&[0x66], &[0x0f, 0x3a, 0x44]),
         }
     }
 
@@ -434,6 +460,8 @@ impl PackedImmOp {
             PackedImmOp::Pblendw => "pblendw",
             PackedImmOp::Cmpps => "cmpps",
             PackedImmOp::Cmppd => "cmppd",
+            PackedImmOp::Aeskeygenassist => "aeskeygenassist",
+            PackedImmOp::Pclmulqdq => "pclmulqdq",
         }
     }
 }

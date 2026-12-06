@@ -290,18 +290,26 @@ named_enum!(X86Op {
     Crc32U16 = "crc32_u16",
     Crc32U32 = "crc32_u32",
     Crc32U64 = "crc32_u64",
+    Aesenc = "aesenc",
+    Aesenclast = "aesenclast",
+    Aesdec = "aesdec",
+    Aesdeclast = "aesdeclast",
+    Aesimc = "aesimc",
+    Aeskeygenassist = "aeskeygenassist",
+    Pclmulqdq = "pclmulqdq",
 });
 
 impl X86Op {
     pub fn arity(self) -> usize {
         match self {
             X86Op::Sha256Rnds2 | X86Op::Pblendvb => 3,
+            X86Op::Aesimc | X86Op::Aeskeygenassist => 1,
             _ => 2,
         }
     }
 
     pub fn takes_imm(self) -> bool {
-        matches!(self, X86Op::Palignr | X86Op::Pblendw)
+        matches!(self, X86Op::Palignr | X86Op::Pblendw | X86Op::Aeskeygenassist | X86Op::Pclmulqdq)
     }
 
     pub fn operand_types(self) -> [Type; 3] {
@@ -329,12 +337,14 @@ impl X86Op {
             X86Op::Pblendw | X86Op::Pblendvb => features::SSE41,
             X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => features::SSE42,
             X86Op::Pmaddwd | X86Op::Psadbw => 0,
+            X86Op::Aesenc | X86Op::Aesenclast | X86Op::Aesdec | X86Op::Aesdeclast | X86Op::Aesimc | X86Op::Aeskeygenassist => features::AES,
+            X86Op::Pclmulqdq => features::PCLMULQDQ,
         }
     }
 
     pub fn eval(self, args: &[u128], imm: u8) -> u128 {
         assert!(args.len() == self.arity());
-        let (a, b) = (args[0], args[1]);
+        let (a, b) = (args[0], args.get(1).copied().unwrap_or(0));
         let dword = |value: u128, index: u32| Lanes::I32x4.get(value, index) as u32;
         match self {
             X86Op::Sha256Rnds2 => sha256_rounds(a, b, args[2]),
@@ -429,6 +439,28 @@ impl X86Op {
                 }
                 out
             }
+            X86Op::Aesenc => mix_columns(sub_bytes(shift_rows(a), false), false) ^ b,
+            X86Op::Aesenclast => sub_bytes(shift_rows(a), false) ^ b,
+            X86Op::Aesdec => mix_columns(sub_bytes(inv_shift_rows(a), true), true) ^ b,
+            X86Op::Aesdeclast => sub_bytes(inv_shift_rows(a), true) ^ b,
+            X86Op::Aesimc => mix_columns(a, true),
+            X86Op::Aeskeygenassist => {
+                let x1 = sub_word(dword(a, 1));
+                let x3 = sub_word(dword(a, 3));
+                let rcon = u32::from(imm);
+                let words = [x1, x1.rotate_right(8) ^ rcon, x3, x3.rotate_right(8) ^ rcon];
+                words
+                    .iter()
+                    .enumerate()
+                    .fold(0u128, |out, (index, value)| Lanes::I32x4.set(out, index as u32, u128::from(*value)))
+            }
+            X86Op::Pclmulqdq => {
+                let x = if imm & 0x01 != 0 { a >> 64 } else { a } as u64;
+                let y = if imm & 0x10 != 0 { b >> 64 } else { b } as u64;
+                (0..64)
+                    .filter(|bit| y >> bit & 1 != 0)
+                    .fold(0u128, |out, bit| out ^ (u128::from(x) << bit))
+            }
             X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => {
                 let bytes = match self {
                     X86Op::Crc32U8 => 1,
@@ -447,6 +479,78 @@ impl X86Op {
             }
         }
     }
+}
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut out = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            out ^= a;
+        }
+        let carry = a & 0x80 != 0;
+        a <<= 1;
+        if carry {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    out
+}
+
+fn gf_inverse(value: u8) -> u8 {
+    let mut out = 1u8;
+    for _ in 0..254 {
+        out = gf_mul(out, value);
+    }
+    if value == 0 { 0 } else { out }
+}
+
+fn sbox(value: u8, inverse: bool) -> u8 {
+    if inverse {
+        return gf_inverse(value.rotate_left(1) ^ value.rotate_left(3) ^ value.rotate_left(6) ^ 0x05);
+    }
+    let b = gf_inverse(value);
+    b ^ b.rotate_left(1) ^ b.rotate_left(2) ^ b.rotate_left(3) ^ b.rotate_left(4) ^ 0x63
+}
+
+fn sub_word(word: u32) -> u32 {
+    u32::from_le_bytes(word.to_le_bytes().map(|byte| sbox(byte, false)))
+}
+
+fn sub_bytes(state: u128, inverse: bool) -> u128 {
+    u128::from_le_bytes(state.to_le_bytes().map(|byte| sbox(byte, inverse)))
+}
+
+fn shift_rows(state: u128) -> u128 {
+    let bytes = state.to_le_bytes();
+    let mut out = [0u8; 16];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let (row, column) = (index % 4, index / 4);
+        *byte = bytes[row + 4 * ((column + row) % 4)];
+    }
+    u128::from_le_bytes(out)
+}
+
+fn inv_shift_rows(state: u128) -> u128 {
+    let bytes = state.to_le_bytes();
+    let mut out = [0u8; 16];
+    for (index, byte) in bytes.iter().enumerate() {
+        let (row, column) = (index % 4, index / 4);
+        out[row + 4 * ((column + row) % 4)] = *byte;
+    }
+    u128::from_le_bytes(out)
+}
+
+fn mix_columns(state: u128, inverse: bool) -> u128 {
+    let bytes = state.to_le_bytes();
+    let factors: [u8; 4] = if inverse { [14, 11, 13, 9] } else { [2, 3, 1, 1] };
+    let mut out = [0u8; 16];
+    for column in 0..4 {
+        for row in 0..4 {
+            out[4 * column + row] = (0..4).fold(0u8, |sum, k| sum ^ gf_mul(factors[(k + 4 - row) % 4], bytes[4 * column + k]));
+        }
+    }
+    u128::from_le_bytes(out)
 }
 
 fn sha256_rounds(state_cdgh: u128, state_abef: u128, words: u128) -> u128 {

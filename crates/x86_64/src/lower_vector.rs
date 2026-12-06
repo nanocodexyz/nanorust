@@ -740,6 +740,13 @@ impl Lower<'_> {
             X86Op::Psadbw => self.packed(PackedOp::Psadbw, regs[0], regs[1]),
             X86Op::Palignr => self.packed_imm(PackedImmOp::Palignr, regs[0], regs[1], imm),
             X86Op::Pblendw => self.packed_imm(PackedImmOp::Pblendw, regs[0], regs[1], imm),
+            X86Op::Aesenc => self.packed(PackedOp::Aesenc, regs[0], regs[1]),
+            X86Op::Aesenclast => self.packed(PackedOp::Aesenclast, regs[0], regs[1]),
+            X86Op::Aesdec => self.packed(PackedOp::Aesdec, regs[0], regs[1]),
+            X86Op::Aesdeclast => self.packed(PackedOp::Aesdeclast, regs[0], regs[1]),
+            X86Op::Aesimc => self.packed(PackedOp::Aesimc, regs[0], regs[0]),
+            X86Op::Aeskeygenassist => self.packed_imm(PackedImmOp::Aeskeygenassist, regs[0], regs[0], imm),
+            X86Op::Pclmulqdq => self.packed_imm(PackedImmOp::Pclmulqdq, regs[0], regs[1], imm),
             _ => unreachable!("crc32 handled above"),
         };
         self.copy(RegClass::Float, dst, result);

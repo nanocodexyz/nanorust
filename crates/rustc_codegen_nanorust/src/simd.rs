@@ -674,7 +674,7 @@ pub fn lower_llvm_intrinsic<'tcx>(
     for arg in args {
         values.push(fx.lower_operand(&arg.node)?);
     }
-    if try_x86(fx, name, &values, dest)? {
+    if try_x86(fx, name, args, &values, dest)? {
         return Ok(true);
     }
     if dest.is_vars() && crate::place::is_simd128(fx.tcx, dest.layout) {
@@ -1305,6 +1305,40 @@ fn const_index<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> 
     }
 }
 
+fn const_imm<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Option<u128> {
+    if let Some(value) = const_index(fx, operand) {
+        return Some(value);
+    }
+    let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+        return None;
+    };
+    if !place.projection.is_empty() {
+        return None;
+    }
+    let mut found: Option<&'tcx Operand<'tcx>> = None;
+    for block in fx.mir.basic_blocks.iter() {
+        for statement in &block.statements {
+            let rustc_middle::mir::StatementKind::Assign(assign) = &statement.kind else {
+                continue;
+            };
+            let (target, rvalue) = &**assign;
+            if target.local != place.local {
+                continue;
+            }
+            let source = match rvalue {
+                rustc_middle::mir::Rvalue::Use(source @ Operand::Constant(_), _)
+                | rustc_middle::mir::Rvalue::Cast(rustc_middle::mir::CastKind::IntToInt, source @ Operand::Constant(_), _) => source,
+                _ => return None,
+            };
+            if found.is_some() || !target.projection.is_empty() {
+                return None;
+            }
+            found = Some(source);
+        }
+    }
+    const_index(fx, found?)
+}
+
 fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
     match fx.mcx.instances.get(&fx.instance) {
         Some(id) => fx.mcx.module.funcs[id.index()].target_features,
@@ -1522,27 +1556,99 @@ fn try_v128<'tcx>(
     Ok(true)
 }
 
-fn try_x86<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
-    if !crate::place::is_simd128(fx.tcx, dest.layout) || !values.iter().all(|value| crate::place::is_simd128(fx.tcx, value.layout)) {
+fn try_x86<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    values: &[CValue<'tcx>],
+    dest: CPlace<'tcx>,
+) -> R<bool> {
+    if let Some((op, chunks)) = wide_x86_op(name) {
+        return lower_x86_chunks(fx, op, chunks, values, dest);
+    }
+    let Some(op) = x86_op(name) else {
+        return Ok(false);
+    };
+    let (vectors, imm) = if op.takes_imm() {
+        let Some((_, rest)) = values.split_last() else {
+            return Ok(false);
+        };
+        let Some(imm) = args.last().and_then(|arg| const_imm(fx, &arg.node)) else {
+            return Ok(false);
+        };
+        (rest, imm as u8)
+    } else {
+        (values, 0)
+    };
+    if !crate::place::is_simd128(fx.tcx, dest.layout) || !vectors.iter().all(|value| crate::place::is_simd128(fx.tcx, value.layout)) {
         return Ok(false);
     }
-    let op = match name {
+    if vectors.len() != op.arity() || function_features(fx) & op.feature() != op.feature() {
+        return Ok(false);
+    }
+    let mut operands = Vec::with_capacity(vectors.len());
+    for value in vectors {
+        operands.push(v128(fx, *value)?);
+    }
+    let result = fx.b.x86(op, &operands, imm);
+    dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
+    Ok(true)
+}
+
+fn wide_x86_op(name: &str) -> Option<(X86Op, u64)> {
+    let (base, chunks) = if let Some(base) = name.strip_suffix(".256") {
+        (base, 2)
+    } else {
+        (name.strip_suffix(".512")?, 4)
+    };
+    let op = match base {
+        "llvm.x86.aesni.aesenc" => X86Op::Aesenc,
+        "llvm.x86.aesni.aesenclast" => X86Op::Aesenclast,
+        "llvm.x86.aesni.aesdec" => X86Op::Aesdec,
+        "llvm.x86.aesni.aesdeclast" => X86Op::Aesdeclast,
+        _ => return None,
+    };
+    Some((op, chunks))
+}
+
+fn lower_x86_chunks<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: X86Op, chunks: u64, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 || function_features(fx) & op.feature() != op.feature() {
+        return Ok(false);
+    }
+    if values.len() != op.arity() || dest.layout.size.bytes() != chunks * 16 || dest.is_vars() {
+        return Ok(false);
+    }
+    let mut pointers = Vec::with_capacity(values.len());
+    for value in values {
+        if value.layout.size.bytes() != chunks * 16 {
+            return Ok(false);
+        }
+        pointers.push(vec_ptr(fx, *value)?);
+    }
+    let (out, _) = dest.addr()?;
+    for chunk in 0..chunks {
+        let operands: Vec<Value> = pointers.iter().map(|pointer| ld(fx, *pointer, Type::V128, chunk * 16)).collect();
+        let result = fx.b.x86(op, &operands, 0);
+        st(fx, out, chunk * 16, result);
+    }
+    Ok(true)
+}
+
+fn x86_op(name: &str) -> Option<X86Op> {
+    Some(match name {
         "llvm.x86.sha256rnds2" => X86Op::Sha256Rnds2,
         "llvm.x86.sha256msg1" => X86Op::Sha256Msg1,
         "llvm.x86.sha256msg2" => X86Op::Sha256Msg2,
         "llvm.x86.ssse3.pshuf.b.128" => X86Op::Pshufb,
         "llvm.x86.sse2.pmadd.wd" => X86Op::Pmaddwd,
         "llvm.x86.sse2.psad.bw" => X86Op::Psadbw,
-        _ => return Ok(false),
-    };
-    if values.len() != op.arity() || function_features(fx) & op.feature() != op.feature() {
-        return Ok(false);
-    }
-    let mut operands = Vec::with_capacity(values.len());
-    for value in values {
-        operands.push(v128(fx, *value)?);
-    }
-    let result = fx.b.x86(op, &operands, 0);
-    dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
-    Ok(true)
+        "llvm.x86.aesni.aesenc" => X86Op::Aesenc,
+        "llvm.x86.aesni.aesenclast" => X86Op::Aesenclast,
+        "llvm.x86.aesni.aesdec" => X86Op::Aesdec,
+        "llvm.x86.aesni.aesdeclast" => X86Op::Aesdeclast,
+        "llvm.x86.aesni.aesimc" => X86Op::Aesimc,
+        "llvm.x86.aesni.aeskeygenassist" => X86Op::Aeskeygenassist,
+        "llvm.x86.pclmulqdq" => X86Op::Pclmulqdq,
+        _ => return None,
+    })
 }
