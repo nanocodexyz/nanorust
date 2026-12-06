@@ -170,8 +170,7 @@ struct Frame {
     bytes: u64,
 }
 
-fn layout(body: &Body) -> Result<Frame> {
-    let values = 8 * body.values.len() as u64;
+fn layout(body: &Body, values: u64) -> Result<Frame> {
     let mut cursor = values;
     let mut slots = Vec::with_capacity(body.slots.len());
     for slot in &body.slots {
@@ -202,10 +201,6 @@ fn layout(body: &Body) -> Result<Frame> {
     })
 }
 
-fn slot(value: Value) -> i32 {
-    -(8 * (value.index() as i64 + 1)) as i32
-}
-
 struct Emitter {
     table: Table,
     code: Vec<u8>,
@@ -218,13 +213,29 @@ struct Emitter {
     locs: Vec<Loc>,
     outgoing: usize,
     rax: Option<i32>,
+    pending: Option<i32>,
+    keep: Option<i32>,
+    uses: Vec<u32>,
     defs: Vec<Def>,
     def_stamps: Vec<u32>,
     stored: Vec<u32>,
     epoch: u32,
     serial: u32,
     fuse: Option<i32>,
+    lone: bool,
     flags: Option<u8>,
+    slots: Vec<i32>,
+    order: Vec<Value>,
+    starts: Vec<(u32, u32)>,
+    stacks: Vec<(Value, usize, i32)>,
+    home: Vec<u32>,
+    shared: Vec<u32>,
+    born: Vec<u32>,
+    last: Vec<u32>,
+    dies: Vec<i32>,
+    link: Vec<i32>,
+    free: Vec<i32>,
+    block_serial: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -255,13 +266,29 @@ impl Emitter {
             locs: Vec::new(),
             outgoing: 0,
             rax: None,
+            pending: None,
+            keep: None,
+            uses: Vec::new(),
             defs: Vec::new(),
             def_stamps: Vec::new(),
             stored: Vec::new(),
             epoch: 0,
             serial: 0,
             fuse: None,
+            lone: false,
             flags: None,
+            slots: Vec::new(),
+            order: Vec::new(),
+            starts: Vec::new(),
+            stacks: Vec::new(),
+            home: Vec::new(),
+            shared: Vec::new(),
+            born: Vec::new(),
+            last: Vec::new(),
+            dies: Vec::new(),
+            link: Vec::new(),
+            free: Vec::new(),
+            block_serial: 0,
         }
     }
 
@@ -272,7 +299,17 @@ impl Emitter {
         };
         let chain = if shape == Shape::Store { disps[1] } else { disps[0] };
         let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
-        let variant = usize::from(take) * stencil::IN_RAX;
+        if let Some(pending) = self.pending.take()
+            && !(take && pending == chain)
+        {
+            self.spill(pending);
+        }
+        let keep = self.keep == Some(disps[2]) && stencil::chain_keep(shape, a);
+        if keep {
+            self.pending = Some(disps[2]);
+        }
+        let narrow = disps.iter().all(|disp| (-128..128).contains(disp));
+        let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP + usize::from(narrow) * stencil::DISP8;
         self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
         let stencil: Stencil = self.table.get(shape, a, b, variant);
         let base = self.code.len();
@@ -283,6 +320,7 @@ impl Emitter {
             let at = base + hole.at as usize;
             match hole.kind {
                 HoleKind::Disp(k) => self.code[at..at + 4].copy_from_slice(&disps[k as usize].to_le_bytes()),
+                HoleKind::Disp8(k) => self.code[at] = disps[k as usize] as u8,
                 HoleKind::Imm32 => self.code[at..at + 4].copy_from_slice(&(imm as i32).to_le_bytes()),
                 HoleKind::Imm64 => self.code[at..at + 8].copy_from_slice(&imm.to_le_bytes()),
                 HoleKind::Imm8 => self.code[at] = imm as u8,
@@ -300,6 +338,16 @@ impl Emitter {
         }
     }
 
+    fn spill(&mut self, disp: i32) {
+        self.put(Shape::RegStore, STORE_RAX, 0, [0, 0, disp, 0], 0, None);
+    }
+
+    fn settle(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.spill(pending);
+        }
+    }
+
     fn def_of(&self, value: Value) -> Def {
         if self.def_stamps[value.index()] == self.serial {
             self.defs[value.index()]
@@ -309,6 +357,7 @@ impl Emitter {
     }
 
     fn jump(&mut self, cond: Option<u8>) -> u32 {
+        self.settle();
         match cond {
             None => self.code.push(0xe9),
             Some(cond) => self.code.extend_from_slice(&[0x0f, 0x80 + cond]),
@@ -340,11 +389,16 @@ struct Function<'a> {
     frame: Frame,
     sret: Option<Value>,
     next: Option<Block>,
+    slots: Vec<i32>,
 }
 
 impl Function<'_> {
+    fn slot(&self, value: Value) -> i32 {
+        self.slots[value.index()]
+    }
+
     fn v(&self, value: Value) -> i32 {
-        slot(self.body.resolve(value))
+        self.slot(self.body.resolve(value))
     }
 
     fn ty(&self, value: Value) -> Type {
@@ -361,11 +415,11 @@ impl Function<'_> {
                 self.move_value(e, *arg, -(self.frame.scratch + 8 * (index as i64 + 1)) as i32);
             }
             for (index, param) in params.iter().enumerate() {
-                e.copy(-(self.frame.scratch + 8 * (index as i64 + 1)) as i32, slot(*param));
+                e.copy(-(self.frame.scratch + 8 * (index as i64 + 1)) as i32, self.slot(*param));
             }
         } else {
             for (param, arg) in params.iter().zip(args) {
-                self.move_value(e, *arg, slot(*param));
+                self.move_value(e, *arg, self.slot(*param));
             }
         }
         if !fall || Some(data.block) != self.next {
@@ -385,7 +439,7 @@ impl Function<'_> {
         }
         match e.def_of(value) {
             Def::None => return,
-            def => self.put_def(e, def, slot(value)),
+            def => self.put_def(e, def, self.slot(value)),
         }
         e.stored[value.index()] = e.epoch;
     }
@@ -402,7 +456,7 @@ impl Function<'_> {
             Def::Stack(disp) => e.put(Shape::StackAddr, 0, 0, [disp, 0, to, 0], 0, None),
             Def::Add(base, delta) => {
                 self.materialize(e, base);
-                e.put(Shape::BinImm, 0, 1, [slot(base), 0, to, 0], i64::from(delta), None);
+                e.put(Shape::BinImm, 0, 1, [self.slot(base), 0, to, 0], i64::from(delta), None);
             }
             Def::None => unreachable!("only deferred values are put"),
         }
@@ -618,11 +672,11 @@ impl Function<'_> {
                     Shape::RegStore,
                     if r == 0 { STORE_RAX } else { STORE_RDX },
                     0,
-                    [0, 0, slot(*result), 0],
+                    [0, 0, self.slot(*result), 0],
                     0,
                     None,
                 ),
-                Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, slot(*result), 0], 0, None),
+                Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, self.slot(*result), 0], 0, None),
                 Loc::Stack(_) => unreachable!("two returns fit registers"),
             }
         }
@@ -643,7 +697,7 @@ impl Function<'_> {
     fn inst(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
         let data = self.body.insts[inst.index()];
         let results = self.body.inst_results(inst);
-        let result = results.first().map_or(0, |value| slot(*value));
+        let result = results.first().map_or(0, |value| self.slot(*value));
         match data {
             InstData::Iconst { .. } | InstData::Fconst { .. } => {}
             InstData::Binary { op, args } if op.is_float() => {
@@ -703,7 +757,15 @@ impl Function<'_> {
             }
             InstData::Binary { op, args } => {
                 let w = width(self.ty(args[0]))?;
-                let (a, b) = (self.v(args[0]), self.v(args[1]));
+                let (mut a, mut b) = (self.v(args[0]), self.v(args[1]));
+                if matches!(
+                    op,
+                    BinaryOp::Iadd | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
+                ) && e.rax == Some(b)
+                    && a != b
+                {
+                    (a, b) = (b, a);
+                }
                 let disps = [a, b, result, 0];
                 let bin = |index: usize| (Shape::Bin, index, usize::from(w == 3));
                 let (shape, x, y) = match op {
@@ -742,7 +804,7 @@ impl Function<'_> {
                     Shape::Overflow,
                     index,
                     w,
-                    [self.v(args[0]), self.v(args[1]), result, slot(results[1])],
+                    [self.v(args[0]), self.v(args[1]), result, self.slot(results[1])],
                     0,
                     None,
                 );
@@ -752,18 +814,26 @@ impl Function<'_> {
                 let fused = e.fuse == Some(result);
                 let (cond, args) = self.icmp_order(e, cond, args);
                 let index = cond_index(cond);
+                let only = fused && e.lone;
                 match self.cmp_imm(e, w, index, args[1]) {
                     Some(imm) => {
-                        let shape = Shape::IcmpImm;
+                        let shape = if only { Shape::IcmpImmFlags } else { Shape::IcmpImm };
                         e.put(shape, index, w, [self.v(args[0]), 0, result, 0], imm, None);
+                        if fused {
+                            e.flags = Some(stencil::CONDS[index].code());
+                        }
                     }
                     None => {
-                        let shape = Shape::Icmp;
-                        e.put(shape, index, w, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
+                        let shape = if only { Shape::IcmpFlags } else { Shape::Icmp };
+                        let (mut a, mut b, mut index) = (self.v(args[0]), self.v(args[1]), index);
+                        if e.rax == Some(b) && a != b {
+                            (a, b, index) = (b, a, cond_index(swap_cond(cond)));
+                        }
+                        e.put(shape, index, w, [a, b, result, 0], 0, None);
+                        if fused {
+                            e.flags = Some(stencil::CONDS[index].code());
+                        }
                     }
-                }
-                if fused {
-                    e.flags = Some(stencil::CONDS[index].code());
                 }
             }
             InstData::Select { args } => {
@@ -813,7 +883,7 @@ impl Function<'_> {
                 let w = width(ty)?;
                 match self.addr(e, addr, offset) {
                     Addr::Slot(disp) => e.put(Shape::LoadSlot, 0, w, [disp, 0, result, 0], 0, None),
-                    Addr::Base(base, offset) => e.put(Shape::Load, 0, w, [slot(base), 0, result, offset], 0, None),
+                    Addr::Base(base, offset) => e.put(Shape::Load, 0, w, [self.slot(base), 0, result, offset], 0, None),
                 }
             }
             InstData::Store { offset, args, .. } => {
@@ -825,8 +895,10 @@ impl Function<'_> {
                 match (self.addr(e, args[1], offset), value) {
                     (Addr::Slot(disp), Some(imm)) => e.put(Shape::StoreSlotImm, 0, w, [disp, 0, 0, 0], i64::from(imm), None),
                     (Addr::Slot(disp), None) => e.put(Shape::StoreSlot, 0, w, [disp, self.v(args[0]), 0, 0], 0, None),
-                    (Addr::Base(base, offset), Some(imm)) => e.put(Shape::StoreImm, 0, w, [slot(base), 0, 0, offset], i64::from(imm), None),
-                    (Addr::Base(base, offset), None) => e.put(Shape::Store, 0, w, [slot(base), self.v(args[0]), 0, offset], 0, None),
+                    (Addr::Base(base, offset), Some(imm)) => {
+                        e.put(Shape::StoreImm, 0, w, [self.slot(base), 0, 0, offset], i64::from(imm), None)
+                    }
+                    (Addr::Base(base, offset), None) => e.put(Shape::Store, 0, w, [self.slot(base), self.v(args[0]), 0, offset], 0, None),
                 }
             }
             InstData::StackAddr { slot: stack, offset } => {
@@ -945,7 +1017,7 @@ impl Function<'_> {
                 }
                 e.locs = locs;
                 if let Some(sret) = self.sret {
-                    e.put(Shape::ArgLoad, REG_RAX, 3, [slot(sret), 0, 0, 0], 0, None);
+                    e.put(Shape::ArgLoad, REG_RAX, 3, [self.slot(sret), 0, 0, 0], 0, None);
                 }
                 e.put(Shape::Epilogue, 0, 0, [0; 4], 0, None);
             }
@@ -982,7 +1054,7 @@ impl Function<'_> {
                     0,
                     w,
                     [self.v(args[0]), self.v(args[1]), result, self.v(args[2])],
-                    i64::from(slot(results[1])),
+                    i64::from(self.slot(results[1])),
                     None,
                 );
             }
@@ -1026,7 +1098,143 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     if body.values.iter().any(|value| width_of(value.ty).is_none()) {
         return unsupported("a value wider than 64 bits");
     }
-    let frame = layout(body)?;
+    e.serial = e.serial.wrapping_add(1).max(1);
+    if e.defs.len() < body.values.len() {
+        e.defs.resize(body.values.len(), Def::None);
+        e.def_stamps.resize(body.values.len(), 0);
+        e.stored.resize(body.values.len(), 0);
+    }
+    if e.home.len() < body.values.len() {
+        e.home.resize(body.values.len(), 0);
+        e.shared.resize(body.values.len(), 0);
+        e.born.resize(body.values.len(), 0);
+        e.uses.resize(body.values.len(), 0);
+        e.last.resize(body.values.len(), 0);
+    }
+    let mut slots = std::mem::take(&mut e.slots);
+    slots.clear();
+    slots.resize(body.values.len(), 0);
+    e.order.clear();
+    e.starts.clear();
+    e.stacks.clear();
+    let serial = e.serial;
+    let mut pos = 0u32;
+    for block in &body.layout {
+        e.block_serial = e.block_serial.wrapping_add(1).max(1);
+        e.starts.push((e.order.len() as u32, pos + 1));
+        let here = e.block_serial;
+        for param in &body.blocks[block.index()].params {
+            e.shared[param.index()] = serial;
+            e.order.push(*param);
+        }
+        for inst in &body.blocks[block.index()].insts {
+            pos += 1;
+            body.for_each_arg(*inst, |value| {
+                let value = body.resolve(value);
+                if e.home[value.index()] != here {
+                    e.shared[value.index()] = serial;
+                }
+                e.last[value.index()] = pos;
+                e.uses[value.index()] += 1;
+            });
+            let results = body.inst_results(*inst);
+            let def = match body.insts[inst.index()] {
+                InstData::Iconst { ty, imm } => Def::Const(signed_bits(ty, imm as u64)),
+                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                    e.stacks.push((results[0], stack.index(), offset));
+                    Def::Stack(0)
+                }
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, delta],
+                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => match e.def_of(body.resolve(delta)) {
+                    Def::Const(imm) => imm32(imm).map_or(Def::None, |small| {
+                        e.shared[body.resolve(base).index()] = serial;
+                        Def::Add(body.resolve(base), small)
+                    }),
+                    _ => Def::None,
+                },
+                _ => Def::None,
+            };
+            if def != Def::None {
+                e.defs[results[0].index()] = def;
+                e.def_stamps[results[0].index()] = serial;
+            }
+            for result in results {
+                e.home[result.index()] = here;
+                e.born[result.index()] = pos;
+                e.uses[result.index()] = 0;
+                e.last[result.index()] = pos;
+                e.order.push(*result);
+            }
+        }
+    }
+    e.starts.push((e.order.len() as u32, pos + 1));
+    if e.dies.len() < pos as usize + 2 {
+        e.dies.resize(pos as usize + 2, 0);
+    }
+    let early = u32::from(nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateSlotEarlyReuse));
+    let mut locals_max = 0i32;
+    let mut globals = 0i32;
+    for window in 0..e.starts.len() - 1 {
+        let mut locals = 0i32;
+        e.free.clear();
+        let (first, mut cursor) = e.starts[window];
+        let (end, stop) = e.starts[window + 1];
+        for index in first as usize..end as usize {
+            let value = e.order[index];
+            if e.shared[value.index()] == serial {
+                if e.def_stamps[value.index()] != serial {
+                    globals += 1;
+                    slots[value.index()] = globals;
+                }
+                continue;
+            }
+            let born = e.born[value.index()];
+            while cursor < born {
+                let mut slot = std::mem::take(&mut e.dies[cursor as usize]);
+                while slot != 0 {
+                    e.free.push(slot);
+                    slot = e.link[slot as usize];
+                }
+                cursor += 1;
+            }
+            let slot = match e.free.pop() {
+                Some(slot) => slot,
+                None => {
+                    locals += 1;
+                    if e.link.len() <= locals as usize {
+                        e.link.resize(locals as usize + 1, 0);
+                    }
+                    locals
+                }
+            };
+            let last = e.last[value.index()].saturating_sub(early).max(born) as usize;
+            e.link[slot as usize] = e.dies[last];
+            e.dies[last] = slot;
+            slots[value.index()] = -8 * slot;
+        }
+        e.dies[cursor as usize..stop as usize].fill(0);
+        locals_max = locals_max.max(locals);
+    }
+    for value in &e.order {
+        if e.shared[value.index()] == serial && e.def_stamps[value.index()] == serial {
+            globals += 1;
+            slots[value.index()] = globals;
+        }
+    }
+    for value in &e.order {
+        let slot = &mut slots[value.index()];
+        if *slot > 0 {
+            *slot = -8 * (locals_max + *slot);
+        }
+    }
+    let count = locals_max + globals;
+    let frame = layout(body, 8 * count as u64)?;
+    for &(value, stack, offset) in &e.stacks {
+        e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
+    }
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
@@ -1038,6 +1246,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         frame,
         sret,
         next: None,
+        slots,
     };
     e.code.clear();
     e.relocs.clear();
@@ -1049,49 +1258,25 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.block_offsets.resize(body.blocks.len(), u32::MAX);
     e.outgoing = 0;
     e.rax = None;
+    e.pending = None;
+    e.keep = None;
     e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
     let frame_hole = e.code.len() - 4;
     let mut locs = std::mem::take(&mut e.locs);
     classify(&function.sig.params, INT_ARG_REGS, FLOAT_ARG_REGS, &mut locs);
     for (param, loc) in params.iter().zip(&locs) {
         match *loc {
-            Loc::Int(r) => e.put(Shape::RegStore, r, 0, [0, 0, slot(*param), 0], 0, None),
-            Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, slot(*param), 0], 0, None),
-            Loc::Stack(k) => e.copy(16 + 8 * k as i32, slot(*param)),
+            Loc::Int(r) => e.put(Shape::RegStore, r, 0, [0, 0, f.slot(*param), 0], 0, None),
+            Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, f.slot(*param), 0], 0, None),
+            Loc::Stack(k) => e.copy(16 + 8 * k as i32, f.slot(*param)),
         }
     }
     e.locs = locs;
-    e.serial = e.serial.wrapping_add(1).max(1);
-    if e.defs.len() < body.values.len() {
-        e.defs.resize(body.values.len(), Def::None);
-        e.def_stamps.resize(body.values.len(), 0);
-        e.stored.resize(body.values.len(), 0);
-    }
-    for block in &body.layout {
-        for inst in &body.blocks[block.index()].insts {
-            let def = match body.insts[inst.index()] {
-                InstData::Iconst { ty, imm } => Def::Const(signed_bits(ty, imm as u64)),
-                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } => match f.frame.slots[stack.index()] {
-                    (disp, 0) => Def::Stack(disp + offset),
-                    _ => Def::None,
-                },
-                InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    args: [base, delta],
-                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => match e.def_of(body.resolve(delta)) {
-                    Def::Const(imm) => imm32(imm).map_or(Def::None, |small| Def::Add(body.resolve(base), small)),
-                    _ => Def::None,
-                },
-                _ => Def::None,
-            };
-            if def != Def::None {
-                let result = body.inst_results(*inst)[0];
-                e.defs[result.index()] = def;
-                e.def_stamps[result.index()] = e.serial;
-            }
-        }
-    }
+    let multi = if nanorust_sim_core::armed(nanorust_sim_core::Canary::TemplateKeepMultiUse) {
+        2
+    } else {
+        1
+    };
     for (position, block) in body.layout.iter().enumerate() {
         e.rax = None;
         e.flags = None;
@@ -1100,17 +1285,30 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         f.next = body.layout.get(position + 1).copied();
         let insts = &body.blocks[block.index()].insts;
         for (index, inst) in insts.iter().enumerate() {
+            let results = body.inst_results(*inst);
+            let single = match results {
+                [result] => {
+                    (1..=multi).contains(&e.uses[result.index()])
+                        && e.shared[result.index()] != serial
+                        && e.def_stamps[result.index()] != serial
+                }
+                _ => false,
+            };
+            e.keep = single.then(|| f.slot(results[0]));
             e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
                 (InstData::Icmp { .. }, Some(InstData::Brif { cond, .. })) => {
-                    let result = body.inst_results(*inst)[0];
-                    (body.resolve(cond) == result).then_some(slot(result))
+                    let result = results[0];
+                    (body.resolve(cond) == result).then_some(f.slot(result))
                 }
                 _ => None,
             };
+            e.lone = single;
             f.prepare(e, *inst)?;
             f.inst(e, *inst)?;
+            e.keep = None;
             e.fuse = None;
         }
+        e.settle();
     }
     e.rax = None;
     f.next = None;
@@ -1122,9 +1320,10 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         let exception = body.blocks[target.index()].params[0];
         e.rax = None;
         e.epoch += 1;
-        e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, slot(exception), 0], 0, None);
+        e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);
         f.edge(e, call, 1, false);
     }
+    e.slots = std::mem::take(&mut f.slots);
     let bytes = (f.frame.bytes + 8 * e.outgoing as u64).div_ceil(16) * 16;
     if bytes > FRAME_BYTES_MAX {
         return unsupported("frame too large");

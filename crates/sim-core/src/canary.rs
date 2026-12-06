@@ -38,6 +38,8 @@ pub enum Canary {
     OptNoAlias,
     OptFill,
     TemplateConstOffByOne,
+    TemplateSlotEarlyReuse,
+    TemplateKeepMultiUse,
     StoreKeyIgnoresInput,
     RootPrefixOfLongerDir,
     ManifestDropsEnv,
@@ -182,6 +184,8 @@ impl Canary {
         Canary::OptNoAlias,
         Canary::OptFill,
         Canary::TemplateConstOffByOne,
+        Canary::TemplateSlotEarlyReuse,
+        Canary::TemplateKeepMultiUse,
         Canary::StoreKeyIgnoresInput,
         Canary::RootPrefixOfLongerDir,
         Canary::ManifestDropsEnv,
@@ -301,6 +305,8 @@ impl Canary {
             Canary::OptNoAlias => "opt-noalias",
             Canary::OptFill => "opt-fill",
             Canary::TemplateConstOffByOne => "template-const-off-by-one",
+            Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
+            Canary::TemplateKeepMultiUse => "template-keep-multi-use",
             Canary::StoreKeyIgnoresInput => "store-key-ignores-input",
             Canary::RootPrefixOfLongerDir => "root-prefix-of-longer-dir",
             Canary::ManifestDropsEnv => "manifest-drops-env",
@@ -445,6 +451,8 @@ impl Canary {
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough
             | Canary::TemplateConstOffByOne
+            | Canary::TemplateSlotEarlyReuse
+            | Canary::TemplateKeepMultiUse
             | Canary::X86FramelessIncoming
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore

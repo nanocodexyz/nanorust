@@ -5,14 +5,25 @@ use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Precision, RelocKind, Symbo
 pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4a5b_0404];
 pub const IMM32_SENTINEL: i32 = 0x4a5b_0505;
 pub const IMM64_SENTINEL: i64 = 0x4a5b_0606_4a5b_0707;
-pub const KEYS_MAX: usize = 1 << 18;
+pub const DISP8_SENTINELS: [[i32; 4]; 2] = [[0x11, 0x22, 0x33, 0x44], [0x55, 0x66, 0x77, 0x08]];
+pub const KEYS_MAX: usize = 1 << 20;
 pub const IN_RAX: usize = 1;
 pub const KEEP: usize = 2;
+pub const DISP8: usize = 4;
+
+thread_local! {
+    static DISPS: std::cell::Cell<[i32; 4]> = const { std::cell::Cell::new(DISP_SENTINELS) };
+}
+
+fn disp(k: usize) -> i32 {
+    DISPS.with(|disps| disps.get()[k])
+}
 pub const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HoleKind {
     Disp(u8),
+    Disp8(u8),
     Imm32,
     Imm64,
     Imm8,
@@ -132,8 +143,8 @@ pub const CONDS: [Cond; 10] = [
 ];
 
 pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
-    assert!(a < 32 && b < 32 && variant < 4, "stencil parameters are small");
-    ((shape as usize) << 12) | (a << 7) | (b << 2) | variant
+    assert!(a < 32 && b < 32 && variant < 8, "stencil parameters are small");
+    ((shape as usize) << 13) | (a << 8) | (b << 3) | variant
 }
 
 pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
@@ -188,7 +199,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
 }
 
 fn slot(index: usize) -> Mem {
-    Mem::base(Gpr::Rbp, DISP_SENTINELS[index])
+    Mem::base(Gpr::Rbp, disp(index))
 }
 
 fn reg_width(width: usize) -> Width {
@@ -513,7 +524,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         ],
         Shape::Load => vec![
             load_plain(Gpr::Rax, 3, slot(0)),
-            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, DISP_SENTINELS[3])),
+            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, disp(3))),
             store(2, Gpr::Rax),
         ],
         Shape::Store => vec![
@@ -819,7 +830,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             Inst::Lea {
                 width: Width::W64,
                 dst: Gpr::Rax,
-                src: Mem::base(Gpr::Rax, DISP_SENTINELS[1]),
+                src: Mem::base(Gpr::Rax, disp(1)),
             },
             store(2, Gpr::Rax),
         ],
@@ -1073,7 +1084,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         }
         Shape::RspStore => vec![Inst::Store {
             width: Width::W64,
-            dst: Mem::base(Gpr::Rsp, DISP_SENTINELS[2]),
+            dst: Mem::base(Gpr::Rsp, disp(2)),
             src: Gpr::Rax,
         }],
         Shape::FloatLoad => vec![Inst::LoadScalar {
@@ -1117,7 +1128,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
 }
 
 fn slot_rcx() -> Mem {
-    Mem::base(Gpr::Rcx, DISP_SENTINELS[3])
+    Mem::base(Gpr::Rcx, disp(3))
 }
 
 pub struct Table {
@@ -1151,10 +1162,78 @@ impl Table {
         if id != NONE {
             return self.stencils[id as usize];
         }
-        let stencil = self.build(shape, a, b, variant);
+        let stencil = if variant & DISP8 != 0 {
+            self.narrow(shape, a, b, variant & !DISP8)
+        } else {
+            self.build(shape, a, b, variant)
+        };
         self.index[key] = self.stencils.len() as u32;
         self.stencils.push(stencil);
         stencil
+    }
+
+    fn narrow(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
+        let wide = self.get(shape, a, b, variant);
+        let wide_holes = &self.holes[wide.holes_start as usize..wide.holes_start as usize + wide.holes_len as usize];
+        let mut wanted = [0usize; 4];
+        for hole in wide_holes {
+            if let HoleKind::Disp(k) = hole.kind {
+                wanted[k as usize] += 1;
+            }
+        }
+        let holes_wide: usize = wanted.iter().sum();
+        if holes_wide == 0 {
+            return wide;
+        }
+        let bytes_mark = self.bytes.len();
+        let holes_mark = self.holes.len();
+        DISPS.with(|disps| disps.set(DISP8_SENTINELS[1]));
+        let other = self.build(shape, a, b, variant);
+        DISPS.with(|disps| disps.set(DISP8_SENTINELS[0]));
+        let narrow = self.build(shape, a, b, variant);
+        DISPS.with(|disps| disps.set(DISP_SENTINELS));
+        let other_code = other.start as usize..other.start as usize + other.len as usize;
+        let narrow_code = narrow.start as usize..narrow.start as usize + narrow.len as usize;
+        let mut found = [0usize; 4];
+        let mut disp_holes = Vec::new();
+        let mut viable = narrow.len == other.len && narrow.len as usize + 3 * holes_wide == wide.len as usize;
+        if viable {
+            for (at, (x, y)) in self.bytes[narrow_code].iter().zip(&self.bytes[other_code]).enumerate() {
+                if x == y {
+                    continue;
+                }
+                match (0..4).find(|&k| i32::from(*x) == DISP8_SENTINELS[0][k] && i32::from(*y) == DISP8_SENTINELS[1][k]) {
+                    Some(k) => {
+                        found[k] += 1;
+                        disp_holes.push(Hole {
+                            at: at as u16,
+                            kind: HoleKind::Disp8(k as u8),
+                        });
+                    }
+                    None => viable = false,
+                }
+            }
+        }
+        if !viable || found != wanted {
+            self.bytes.truncate(bytes_mark);
+            self.holes.truncate(holes_mark);
+            return wide;
+        }
+        let narrow_holes = self.holes[narrow.holes_start as usize..narrow.holes_start as usize + narrow.holes_len as usize].to_vec();
+        let narrow_bytes = self.bytes[narrow.start as usize..narrow.start as usize + narrow.len as usize].to_vec();
+        self.bytes.truncate(bytes_mark);
+        self.holes.truncate(holes_mark);
+        let start = self.bytes.len() as u32;
+        let holes_start = self.holes.len() as u32;
+        self.bytes.extend_from_slice(&narrow_bytes);
+        self.holes.extend_from_slice(&narrow_holes);
+        self.holes.extend_from_slice(&disp_holes);
+        Stencil {
+            start,
+            len: narrow.len,
+            holes_start,
+            holes_len: (self.holes.len() as u32 - holes_start) as u16,
+        }
     }
 
     fn build(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
