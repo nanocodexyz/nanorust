@@ -1,4 +1,4 @@
-use crate::{AsmError, CODE_BYTES_MAX, LABELS_MAX};
+use crate::{AsmError, CODE_BYTES_MAX, LABELS_MAX, Reloc, RelocKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mem {
@@ -7,14 +7,6 @@ pub struct Mem {
     pub disp: i32,
     pub rip: bool,
     pub symbol: Option<u16>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Reloc {
-    pub offset: usize,
-    pub symbol: String,
-    pub addend: i64,
-    pub call: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -544,6 +536,11 @@ fn eval(text: &str, symbols: &[String]) -> Result<Lin, AsmError> {
         return Err(AsmError::Syntax(format!("too many registers in '{text}'")));
     }
     Ok(lin)
+}
+
+pub(crate) fn const_expr(text: &str) -> Result<i64, AsmError> {
+    let lin = eval(text, &[])?;
+    wrap_i64(constant_of(&lin)?)
 }
 
 fn wrap_i64(value: i128) -> Result<i64, AsmError> {
@@ -1849,7 +1846,7 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
             offset: at,
             symbol,
             addend,
-            call: false,
+            kind: RelocKind::X86Pc32,
         });
     }
     Ok(())
@@ -1933,7 +1930,7 @@ pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec
                     offset: fixup.at,
                     symbol: fixup.label.clone(),
                     addend: -4,
-                    call: true,
+                    kind: RelocKind::X86Plt32,
                 });
                 continue;
             }

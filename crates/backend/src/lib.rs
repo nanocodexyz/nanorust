@@ -4,6 +4,7 @@ use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, Secti
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use nanorust_object::RelocKind as ObjectRelocKind;
 pub use nanorust_object::Target;
 
 pub const FUNCTION_ALIGN_BYTES_MAX: u64 = 4096;
@@ -33,7 +34,7 @@ pub struct PrecompiledReloc {
     pub offset: u64,
     pub symbol: String,
     pub addend: i64,
-    pub call: bool,
+    pub kind: RelocKind,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -389,7 +390,7 @@ pub fn write_object_with(
                 offset_bytes: base + reloc.offset,
                 symbol,
                 addend: reloc.addend,
-                kind: if reloc.call { RelocKind::X86Plt32 } else { RelocKind::Pc32 },
+                kind: reloc.kind,
             };
             object.add_relocation(section, relocation);
         }

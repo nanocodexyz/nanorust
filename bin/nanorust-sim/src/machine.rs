@@ -178,6 +178,64 @@ fn check_asm(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violati
         }
     }
     stats.encoded += lines.len() as u64;
+    check_asm_a64(seed, llvm_mc, stats)
+}
+
+fn check_asm_a64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let lines = nanorust_asm::sample::sample_a64_lines(seed, ASM_LINES);
+    let mut ours = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let (bytes, _) = nanorust_asm::aarch64::assemble(line, &[])
+            .map_err(|error| violation(Check::Encodings, "AsmA64Rejects", seed, format!("'{line}': {error}")))?;
+        ours.push(bytes);
+    }
+    let input = format!(
+        "{}
+",
+        lines.join(
+            "
+"
+        )
+    );
+    let (stdout, stderr, success) = with_input(llvm_mc, &["-triple=aarch64", "-mattr=+neon,+sha3,+aes", "-show-encoding"], &input)
+        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    if !success || stderr.contains("error") {
+        return Err(violation(
+            Check::Encodings,
+            "AsmA64LlvmMcRejects",
+            seed,
+            format!("llvm-mc: {}", stderr.lines().take(6).collect::<Vec<_>>().join(" | ")),
+        ));
+    }
+    let expected: Vec<Vec<u8>> = stdout
+        .lines()
+        .filter_map(|line| line.split_once("encoding: [").map(|(_, rest)| rest.trim_end_matches(']')))
+        .map(|bytes| {
+            bytes
+                .split(',')
+                .filter_map(|byte| u8::from_str_radix(byte.trim().trim_start_matches("0x"), 16).ok())
+                .collect()
+        })
+        .collect();
+    if expected.len() != lines.len() {
+        return Err(violation(
+            Check::Encodings,
+            "AsmA64EncodingMismatch",
+            seed,
+            format!("{} lines, llvm-mc encoded {}", lines.len(), expected.len()),
+        ));
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if ours[index] != expected[index] {
+            return Err(violation(
+                Check::Encodings,
+                "AsmA64EncodingMismatch",
+                seed,
+                format!("'{line}': ours {:02x?}, llvm-mc {:02x?}", ours[index], expected[index]),
+            ));
+        }
+    }
+    stats.encoded += lines.len() as u64;
     Ok(())
 }
 

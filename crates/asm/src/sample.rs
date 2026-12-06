@@ -319,3 +319,363 @@ pub fn encode_lines(lines: &[String]) -> Result<Vec<Vec<u8>>, String> {
         .map(|line| assemble_text(line, false).map_err(|error| format!("'{line}': {error}")))
         .collect()
 }
+
+const A64_TEMPLATES: &[&str] = &[
+    "add X, X, X",
+    "add X, X, X, lsl #S6",
+    "adds W, W, W, lsr #S5",
+    "add XS, XS, #I12",
+    "sub XS, XS, #I12, lsl #12",
+    "subs X, X, #I12",
+    "cmp X, #I12",
+    "cmn W, #I12",
+    "cmp X, X, asr #S6",
+    "neg X, X",
+    "negs W, W",
+    "adc X, X, X",
+    "adcs W, W, W",
+    "sbc X, X, X",
+    "sbcs X, X, X",
+    "ngc X, X",
+    "ngcs W, W",
+    "and X, X, X",
+    "orr W, W, W, ror #S5",
+    "eor X, X, X, lsl #S6",
+    "ands X, X, X",
+    "bic X, X, X",
+    "orn W, W, W",
+    "eon X, X, X",
+    "bics X, X, X",
+    "and X, X, #BM",
+    "orr W, W, #BMW",
+    "eor X, X, #BM",
+    "tst X, X",
+    "tst X, #BM",
+    "mvn X, X",
+    "mov X, X",
+    "mov XS, XS",
+    "mov X, #MOV",
+    "mov W, #MOVW",
+    "movk X, #I16, lsl #H64",
+    "movz W, #I16, lsl #H32",
+    "movn X, #I16",
+    "mul X, X, X",
+    "madd X, X, X, X",
+    "msub W, W, W, W",
+    "mneg X, X, X",
+    "umulh X, X, X",
+    "smulh X, X, X",
+    "umull X, W, W",
+    "smaddl X, W, W, X",
+    "udiv X, X, X",
+    "sdiv W, W, W",
+    "lsl X, X, #S6",
+    "lsr W, W, #S5",
+    "asr X, X, #S6",
+    "ror X, X, #S6",
+    "lsl X, X, X",
+    "asr W, W, W",
+    "extr X, X, X, #S6",
+    "sbfx X, X, #FIELD",
+    "ubfx W, W, #FIELDW",
+    "csel X, X, X, CC",
+    "csinc W, W, W, CC",
+    "csinv X, X, X, CC",
+    "csneg X, X, X, CC",
+    "cset X, CS",
+    "csetm W, CS",
+    "cinc X, X, CS",
+    "cinv X, X, CS",
+    "cneg W, W, CS",
+    "ccmp X, X, #NZCV, CC",
+    "ccmn W, #I5, #NZCV, CC",
+    "clz X, X",
+    "rbit W, W",
+    "rev X, X",
+    "rev16 W, W",
+    "ldr X, [B, #O8]",
+    "ldr W, [B, #O4]",
+    "str X, [B, #O8]",
+    "ldur X, [B, #SIMM9]",
+    "stur W, [B, #SIMM9]",
+    "ldr X, [B, #SIMM9]",
+    "ldr T, [B, #SIMM9]!",
+    "str T, [B], #SIMM9",
+    "ldrb TW, [B, #O1]",
+    "strb TW, [B], #SIMM9",
+    "ldrh W, [B, #O2]",
+    "ldrsw X, [B, #O4]",
+    "ldr X, [B, X, lsl #3]",
+    "ldr Q, [B, #O16]",
+    "str D, [B, #O8]",
+    "ldr S, [B, #O4]",
+    "ldur Q, [B, #SIMM9]",
+    "ldp X, X, [B, #P8]",
+    "stp T, T, [B, #P8]!",
+    "ldp T, T, [B], #P8",
+    "stp W, W, [B, #P4]",
+    "ldp Q, Q, [B, #P16]",
+    "stp D, D, [B, #P8]!",
+    "prfm pldl1keep, [B, #O8]",
+    "fmov X, D",
+    "fmov D, X",
+    "fmov W, S",
+    "fmov S, W",
+    "fmov X, VE1D",
+    "fmov VE1D, X",
+    "add V, V, V",
+    "sub V, V, V",
+    "mul VBHS, VBHS, VBHS",
+    "and V16B, V16B, V16B",
+    "orr V8B, V8B, V8B",
+    "eor V16B, V16B, V16B",
+    "bic V16B, V16B, V16B",
+    "bit V16B, V16B, V16B",
+    "bsl V8B, V8B, V8B",
+    "cmhi V, V, V",
+    "cmeq V, V, V",
+    "sqrdmulh VHS, VHS, VHS",
+    "sqdmulh VHS, VHS, VHS",
+    "umax VBHS, VBHS, VBHS",
+    "urhadd VBHS, VBHS, VBHS",
+    "addp V, V, V",
+    "umull V2D, V2S, V2S",
+    "umull2 V2D, V4S, V4S",
+    "smlal V4S, V4H, V4H",
+    "smlal2 V4S, V8H, V8H",
+    "umlal V8H, V8B, V8B",
+    "smull V2D, V2S, V2S",
+    "pmull V8H, V8B, V8B",
+    "mls V8H, V8H, VLOWH",
+    "mul V4S, V4S, VELS",
+    "sqrdmulh V8H, V8H, VLOWH",
+    "sqdmulh V4S, V4S, VELS",
+    "umull V2D, V2S, VELS",
+    "rev64 V4S, V4S",
+    "rev64 V16B, V16B",
+    "cnt V16B, V16B",
+    "not V8B, V8B",
+    "neg V, V",
+    "abs V, V",
+    "uaddlp V2D, V4S",
+    "saddlp V8H, V16B",
+    "xtn V2S, V2D",
+    "xtn V8B, V8H",
+    "xtn2 V8H, V4S",
+    "sqxtun V8B, V8H",
+    "uqxtn V4H, V4S",
+    "uaddlv H, V16B",
+    "uaddlv S, V8H",
+    "addv S, V4S",
+    "umaxv B, V16B",
+    "shl V2D, V2D, #S6",
+    "shl V4S, V4S, #S5",
+    "sli V8B, V8B, #S3",
+    "ushr V2D, V2D, #R64",
+    "sshr V8H, V8H, #R16",
+    "usra V2D, V2D, #R64",
+    "srshr V8H, V8H, #R16",
+    "sri V4S, V4S, #R32",
+    "shrn V2S, V2D, #R32",
+    "shrn V8B, V8H, #R8",
+    "ushll V2D, V2S, #S5",
+    "zip1 V, V, V",
+    "zip2 V4S, V4S, V4S",
+    "uzp1 V8H, V8H, V8H",
+    "uzp2 V, V, V",
+    "trn1 V2D, V2D, V2D",
+    "trn2 V16B, V16B, V16B",
+    "ext V16B, V16B, V16B, #I4",
+    "tbl V16B, L1:16b, V16B",
+    "tbl V8B, L2:16b, V8B",
+    "dup V2D, X",
+    "dup V8H, W",
+    "dup V4S, VELS",
+    "mov VE1D, X",
+    "mov VELH, W",
+    "mov X, VE1D",
+    "umov W, VELS",
+    "mov V16B, V16B",
+    "movi V2D, #BYTES",
+    "movi V16B, #I8",
+    "movi V4S, #I8, lsl #L32",
+    "movi V8H, #I8, lsl #L16",
+    "mvni V4S, #I8",
+    "bic V8H, #I8, lsl #L16",
+    "orr V4S, #I8, lsl #L32",
+    "eor3 V16B, V16B, V16B, V16B",
+    "bcax V16B, V16B, V16B, V16B",
+    "rax1 V2D, V2D, V2D",
+    "xar V2D, V2D, V2D, #S6",
+    "ld1 L1:16b, [B]",
+    "ld1 L2:8h, [B], #32",
+    "st1 L3:4s, [B], #48",
+    "ld3 L3:16b, [B], #48",
+    "st3 L3:8b, [B], #24",
+    "ld1r L1:2d, [B], #8",
+    "ld1r L1:4s, [B]",
+];
+
+pub fn sample_a64_lines(seed: u64, count: u32) -> Vec<String> {
+    let mut rng = Rng::new(seed ^ 0xa64);
+    let mut lines = Vec::with_capacity(count as usize);
+    while lines.len() < count as usize {
+        let template = rng.pick(A64_TEMPLATES);
+        let line = fill_a64(&mut rng, template);
+        if crate::aarch64::assemble(&line, &[]).is_ok() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+fn bitmask_value(rng: &mut Rng, width: u64) -> u64 {
+    let sizes: &[u64] = if width == 64 { &[2, 4, 8, 16, 32, 64] } else { &[2, 4, 8, 16, 32] };
+    let size = sizes[rng.below(sizes.len() as u64) as usize];
+    let ones = 1 + rng.below(size - 1);
+    let mask = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let run = (1u64 << ones) - 1;
+    let rotation = rng.below(size);
+    let element = if rotation == 0 {
+        run
+    } else {
+        ((run >> rotation) | (run << (size - rotation))) & mask
+    };
+    let mut value = 0u64;
+    let mut shift = 0;
+    while shift < width {
+        value |= element << shift;
+        shift += size;
+    }
+    value
+}
+
+fn fill_a64(rng: &mut Rng, template: &str) -> String {
+    let arrangements = ["8b", "16b", "4h", "8h", "2s", "4s", "2d"];
+    let bhs = ["8b", "16b", "4h", "8h", "2s", "4s"];
+    let hs = ["4h", "8h", "2s", "4s"];
+    let conds = [
+        "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le",
+    ];
+    let base = rng.below(9);
+    let base_name = if base == 8 { "sp".to_string() } else { format!("x{base}") };
+    let mut vector_arr: Option<&str> = None;
+    let mut out = String::new();
+    for token in template.split_inclusive([' ', ',', ']']) {
+        let trimmed = token.trim_end_matches([' ', ',', ']', '!']);
+        let tail = &token[trimmed.len()..];
+        let (prefix, key) = match trimmed.strip_prefix('#') {
+            Some(key) => ("#", key),
+            None => match trimmed.strip_prefix('[') {
+                Some(key) => ("[", key),
+                None => ("", trimmed),
+            },
+        };
+        let gpr = |rng: &mut Rng, wide: bool| match (rng.below(32), wide) {
+            (31, true) => "xzr".to_string(),
+            (31, false) => "wzr".to_string(),
+            (n, true) => format!("x{n}"),
+            (n, false) => format!("w{n}"),
+        };
+        let field = |rng: &mut Rng, width: u64| {
+            let lsb = rng.below(width);
+            let size = 1 + rng.below(width - lsb);
+            format!("{lsb}, #{size}")
+        };
+        let mov_value = |rng: &mut Rng, wide: bool| -> u64 {
+            let width = if wide { 64 } else { 32 };
+            let mask = if wide { u64::MAX } else { 0xffff_ffff };
+            match rng.below(3) {
+                0 => rng.below(0x10000) << (16 * rng.below(width / 16)),
+                1 => !(rng.below(0x10000) << (16 * rng.below(width / 16))) & mask,
+                _ => bitmask_value(rng, width),
+            }
+        };
+        let replacement = match key {
+            "X" => gpr(rng, true),
+            "W" => gpr(rng, false),
+            "XS" => match rng.below(32) {
+                31 => "sp".to_string(),
+                n => format!("x{n}"),
+            },
+            "T" => format!("x{}", 9 + rng.below(20)),
+            "TW" => format!("w{}", 9 + rng.below(20)),
+            "B" => base_name.clone(),
+            "Q" => format!("q{}", rng.below(32)),
+            "D" => format!("d{}", rng.below(32)),
+            "S" => format!("s{}", rng.below(32)),
+            "H" => format!("h{}", rng.below(32)),
+            "I12" => rng.below(4096).to_string(),
+            "I16" => rng.below(0x10000).to_string(),
+            "I5" => rng.below(32).to_string(),
+            "I4" => rng.below(16).to_string(),
+            "I8" => rng.below(256).to_string(),
+            "NZCV" => rng.below(16).to_string(),
+            "S6" => rng.below(64).to_string(),
+            "S5" => rng.below(32).to_string(),
+            "S3" => rng.below(8).to_string(),
+            "R64" => (1 + rng.below(64)).to_string(),
+            "R32" => (1 + rng.below(32)).to_string(),
+            "R16" => (1 + rng.below(16)).to_string(),
+            "R8" => (1 + rng.below(8)).to_string(),
+            "H64" => (16 * rng.below(4)).to_string(),
+            "H32" => (16 * rng.below(2)).to_string(),
+            "L32" => (8 * rng.below(4)).to_string(),
+            "L16" => (8 * rng.below(2)).to_string(),
+            "FIELD" => field(rng, 64),
+            "FIELDW" => field(rng, 32),
+            "MOV" => format!("0x{:x}", mov_value(rng, true)),
+            "MOVW" => format!("0x{:x}", mov_value(rng, false)),
+            "BM" => format!("0x{:x}", bitmask_value(rng, 64)),
+            "BMW" => format!("0x{:x}", bitmask_value(rng, 32)),
+            "BYTES" => {
+                let mut value = 0u64;
+                for byte in 0..8 {
+                    if rng.below(2) == 1 {
+                        value |= 0xff << (8 * byte);
+                    }
+                }
+                format!("0x{value:x}")
+            }
+            "SIMM9" => (rng.below(512) as i64 - 256).to_string(),
+            "O8" => (8 * rng.below(4096)).to_string(),
+            "O4" => (4 * rng.below(4096)).to_string(),
+            "O2" => (2 * rng.below(4096)).to_string(),
+            "O1" => rng.below(4096).to_string(),
+            "O16" => (16 * rng.below(4096)).to_string(),
+            "P8" => (8 * (rng.below(128) as i64 - 64)).to_string(),
+            "P4" => (4 * (rng.below(128) as i64 - 64)).to_string(),
+            "P16" => (16 * (rng.below(128) as i64 - 64)).to_string(),
+            "CC" => conds[rng.below(16) as usize].to_string(),
+            "CS" => conds[rng.below(14) as usize].to_string(),
+            "VE1D" => format!("v{}.d[1]", rng.below(32)),
+            "VELS" => format!("v{}.s[{}]", rng.below(32), rng.below(4)),
+            "VELH" => format!("v{}.h[{}]", rng.below(32), rng.below(8)),
+            "VLOWH" => format!("v{}.h[{}]", rng.below(16), rng.below(8)),
+            "V" | "VBHS" | "VHS" => {
+                let pool: &[&str] = match key {
+                    "V" => &arrangements,
+                    "VBHS" => &bhs,
+                    _ => &hs,
+                };
+                let arr = *vector_arr.get_or_insert_with(|| pool[rng.below(pool.len() as u64) as usize]);
+                format!("v{}.{arr}", rng.below(32))
+            }
+            list if list.starts_with('L') && list.contains(':') => {
+                let (count, arr) = list[1..].split_once(':').expect("list key");
+                let count: u64 = count.parse().expect("list count");
+                let first = rng.below(32);
+                let regs: Vec<String> = (0..count).map(|i| format!("v{}.{arr}", (first + i) % 32)).collect();
+                format!("{{ {} }}", regs.join(", "))
+            }
+            other if other.starts_with('V') && other[1..].starts_with(|c: char| c.is_ascii_digit()) => {
+                format!("v{}.{}", rng.below(32), other[1..].to_ascii_lowercase())
+            }
+            _ => key.to_string(),
+        };
+        out.push_str(prefix);
+        out.push_str(&replacement);
+        out.push_str(tail);
+    }
+    out
+}

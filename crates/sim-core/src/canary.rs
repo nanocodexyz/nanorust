@@ -53,6 +53,7 @@ pub enum Canary {
     AsmSibScale,
     X86FrameRealign,
     X86MagicDivide,
+    AsmA64PairScale,
 }
 
 impl Check {
@@ -126,6 +127,7 @@ impl Canary {
         Canary::AsmSibScale,
         Canary::X86FrameRealign,
         Canary::X86MagicDivide,
+        Canary::AsmA64PairScale,
     ];
 
     pub fn name(self) -> &'static str {
@@ -168,6 +170,7 @@ impl Canary {
             Canary::AsmSibScale => "asm-sib-scale",
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
+            Canary::AsmA64PairScale => "asm-a64-pair-scale",
         }
     }
 
@@ -200,7 +203,8 @@ impl Canary {
             | Canary::X86EncodeRexBase
             | Canary::Aarch64NeonQBit
             | Canary::Aarch64PairRegisters
-            | Canary::AsmSibScale => Check::Encodings,
+            | Canary::AsmSibScale
+            | Canary::AsmA64PairScale => Check::Encodings,
             Canary::AllocatorIgnoresClobbers
             | Canary::AllocatorBackEdgeLiveness
             | Canary::AllocatorIgnoresInactive

@@ -100,7 +100,7 @@ fn operand_kind<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layou
             }
             Ok(if ty.is_float() { Kind::Float(ty) } else { Kind::Int(ty) })
         }
-        BackendRepr::SimdVector { .. } if matches!(layout.size.bytes(), 16 | 32) => Ok(Kind::Vector(layout.size.bytes())),
+        BackendRepr::SimdVector { .. } if matches!(layout.size.bytes(), 8 | 16 | 32) => Ok(Kind::Vector(layout.size.bytes())),
         _ => unsupported(format!("inline assembly operand of type {}", layout.ty)),
     }
 }
@@ -161,6 +161,8 @@ fn constraint(reg: &InlineAsmRegOrRegClass) -> R<nanorust_asm::Constraint> {
         InlineAsmRegOrRegClass::Reg(reg) => Ok(nanorust_asm::Constraint::Explicit(reg.name().to_string())),
         InlineAsmRegOrRegClass::RegClass(class) => match class.name().as_str() {
             "reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg)),
+            "vreg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::VReg)),
+            "vreg_low16" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::VRegLow16)),
             "reg_abcd" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegAbcd)),
             "reg_byte" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::RegByte)),
             "xmm_reg" => Ok(nanorust_asm::Constraint::Class(nanorust_asm::Class::Xmm)),
@@ -177,7 +179,8 @@ pub fn lower_naked<'tcx>(
     visibility: Visibility,
 ) -> R<()> {
     let tcx = mcx.tcx;
-    if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
+    let aarch64 = tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+    if tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 && !aarch64 {
         return unsupported("naked function on this architecture");
     }
     let mir = tcx.instance_mir(instance.def);
@@ -262,7 +265,12 @@ pub fn lower_naked<'tcx>(
         att_syntax: options.contains(InlineAsmOptions::ATT_SYNTAX),
         noreturn: true,
     };
-    let helper = nanorust_asm::assemble_naked(&block).map_err(|error| crate::lower::Unsupported(error.to_string()))?;
+    let helper = if aarch64 {
+        nanorust_asm::aarch64::assemble_naked(&block)
+    } else {
+        nanorust_asm::assemble_naked(&block)
+    }
+    .map_err(|error| crate::lower::Unsupported(error.to_string()))?;
     let relocs = helper
         .relocs
         .into_iter()
@@ -270,7 +278,7 @@ pub fn lower_naked<'tcx>(
             offset: reloc.offset as u64,
             symbol: reloc.symbol,
             addend: reloc.addend,
-            call: reloc.call,
+            kind: reloc_kind(reloc.kind),
         })
         .collect();
     let name = mcx.symbol_name(instance);
@@ -309,6 +317,23 @@ fn anchor(mcx: &mut crate::module::ModuleCx<'_>, func: nanorust_ir::FuncId) -> R
     Ok(())
 }
 
+fn reloc_kind(kind: nanorust_asm::RelocKind) -> nanorust_backend::ObjectRelocKind {
+    use nanorust_asm::RelocKind as A;
+    use nanorust_backend::ObjectRelocKind as O;
+    match kind {
+        A::X86Pc32 => O::Pc32,
+        A::X86Plt32 => O::X86Plt32,
+        A::A64Call26 => O::A64Call26,
+        A::A64AdrPage21 => O::A64AdrPage21,
+        A::A64AddLo12 => O::A64AddLo12,
+        A::A64Ldst8Lo12 => O::A64Ldst8Lo12,
+        A::A64Ldst16Lo12 => O::A64Ldst16Lo12,
+        A::A64Ldst32Lo12 => O::A64Ldst32Lo12,
+        A::A64Ldst64Lo12 => O::A64Ldst64Lo12,
+        A::A64Ldst128Lo12 => O::A64Ldst128Lo12,
+    }
+}
+
 fn sym_operand(name: String) -> nanorust_asm::Operand {
     nanorust_asm::Operand {
         constraint: nanorust_asm::Constraint::Class(nanorust_asm::Class::Reg),
@@ -328,7 +353,8 @@ fn lower_assembled<'tcx>(
     options: InlineAsmOptions,
     targets: &[BasicBlock],
 ) -> R<()> {
-    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 {
+    let aarch64 = fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64;
+    if fx.tcx.sess.target.arch != rustc_target::spec::Arch::X86_64 && !aarch64 {
         return unsupported("inline assembly on this architecture");
     }
     let mut specs = Vec::with_capacity(operands.len());
@@ -464,7 +490,12 @@ fn lower_assembled<'tcx>(
         att_syntax: options.contains(InlineAsmOptions::ATT_SYNTAX),
         noreturn: options.contains(InlineAsmOptions::NORETURN),
     };
-    let helper = match nanorust_asm::assemble_helper(&block) {
+    let assembled = if aarch64 {
+        nanorust_asm::aarch64::assemble_helper(&block)
+    } else {
+        nanorust_asm::assemble_helper(&block)
+    };
+    let helper = match assembled {
         Ok(helper) => helper,
         Err(error) => return unsupported(error.to_string()),
     };
@@ -479,7 +510,7 @@ fn lower_assembled<'tcx>(
             offset: reloc.offset as u64,
             symbol: reloc.symbol,
             addend: reloc.addend,
-            call: reloc.call,
+            kind: reloc_kind(reloc.kind),
         })
         .collect();
     fx.mcx.precompiled.insert(

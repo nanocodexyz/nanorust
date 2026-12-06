@@ -4,7 +4,31 @@ pub mod sample;
 mod x86;
 
 use x86::Asm;
-pub use x86::{Reloc, assemble, assemble_text};
+pub use x86::{assemble, assemble_text};
+
+pub mod aarch64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RelocKind {
+    X86Pc32,
+    X86Plt32,
+    A64Call26,
+    A64AdrPage21,
+    A64AddLo12,
+    A64Ldst8Lo12,
+    A64Ldst16Lo12,
+    A64Ldst32Lo12,
+    A64Ldst64Lo12,
+    A64Ldst128Lo12,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Reloc {
+    pub offset: usize,
+    pub symbol: String,
+    pub addend: i64,
+    pub kind: RelocKind,
+}
 
 pub const OPERANDS_MAX: usize = 128;
 pub const CODE_BYTES_MAX: usize = 1 << 16;
@@ -36,6 +60,8 @@ pub enum Class {
     RegByte,
     Xmm,
     Ymm,
+    VReg,
+    VRegLow16,
 }
 
 pub const SLOT_BYTES: usize = 32;
