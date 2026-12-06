@@ -373,14 +373,14 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
         }
     }
     for line in &skips {
-        println!("{line}");
+        eprintln!("{line}");
     }
     for repo in repos {
         let prepared = match prepare(options, repo) {
             Ok(prepared) => prepared,
             Err(reason) => {
                 let line = format!("skip repo={} reason={reason:?}", repo.name);
-                println!("{line}");
+                eprintln!("{line}");
                 skips.push(line);
                 continue;
             }
@@ -389,7 +389,15 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
             let count = configs.len();
             for offset in 0..count {
                 let config = &configs[(offset + round as usize) % count];
-                sequence(options, repo, &prepared, config, round, &mut results, &mut bounds)?;
+                if let Err(error) = sequence(options, repo, &prepared, config, round, &mut results, &mut bounds) {
+                    eprintln!(
+                        "failure repo={} compiler={} profile={} round={round} sequence stopped: {error}",
+                        repo.name,
+                        config.compiler.name(),
+                        config.profile.name()
+                    );
+                    checkout::clean(&prepared.checkout.source)?;
+                }
             }
         }
     }

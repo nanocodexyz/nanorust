@@ -77,15 +77,40 @@ fn worktree(source: &Path, dir: &Path, commit: &str) -> Fallible<()> {
     clean(dir)
 }
 
-pub fn clean(dir: &Path) -> Fallible<()> {
+pub const CLEAN_ATTEMPTS: u64 = 5;
+pub const CLEAN_RETRY_MS: u64 = 200;
+
+fn status(dir: &Path) -> Result<String, String> {
     let output = git(dir)
         .args(["status", "--porcelain", "--untracked-files=no"])
         .output()
         .map_err(|error| format!("git status: {error}"))?;
-    if !output.status.success() || !output.stdout.is_empty() {
-        return Err(format!("{} is not a clean checkout", dir.display()));
+    if !output.status.success() {
+        return Err(format!(
+            "git status in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+pub fn clean(dir: &Path) -> Fallible<()> {
+    let mut last = String::new();
+    for attempt in 0..CLEAN_ATTEMPTS {
+        match status(dir) {
+            Ok(changes) if changes.is_empty() => return Ok(()),
+            Ok(changes) => {
+                last = changes.lines().next().unwrap_or("").to_string();
+                if attempt + 1 == CLEAN_ATTEMPTS - 1 {
+                    let _ = git(dir).args(["checkout", "--quiet", "--force", "HEAD"]).output();
+                }
+            }
+            Err(error) => last = error,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(CLEAN_RETRY_MS));
+    }
+    Err(format!("{} is not a clean checkout: {last}", dir.display()))
 }
 
 fn sibling_dirs(root: &Path, siblings: &[Sibling]) -> Vec<(PathBuf, Sibling)> {
