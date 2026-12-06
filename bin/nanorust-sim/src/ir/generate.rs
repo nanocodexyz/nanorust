@@ -126,7 +126,11 @@ pub fn generate(seed: u64) -> Generated {
         let returns: Vec<Type> = if export {
             vec![*prng.pick(palette)]
         } else {
-            (0..prng.between(1, 2)).map(|_| *prng.pick(palette)).collect()
+            let mut returns: Vec<Type> = (0..prng.between(1, 2)).map(|_| *prng.pick(palette)).collect();
+            if returns.len() > 1 && returns.contains(&Type::I128) {
+                returns.truncate(1);
+            }
+            returns
         };
         let sig = Signature::new(&params, &returns);
         let linkage = if export { Linkage::Export } else { Linkage::Local };
@@ -434,7 +438,7 @@ impl FunctionGen<'_> {
 
     fn atomic(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {
         let region = self.prng.index(self.region_count());
-        let ty = if self.features.wide && self.prng.chance(60) {
+        let ty = if self.features.wide && self.prng.chance(15) {
             Type::I128
         } else {
             *self.prng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64])
