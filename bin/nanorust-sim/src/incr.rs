@@ -412,7 +412,10 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
             true
         }
         Edit::Rename => {
-            let names = function_names(&workspace.library);
+            let names: Vec<String> = function_names(&workspace.library)
+                .into_iter()
+                .filter(|name| name != "f32" && name != "f64")
+                .collect();
             if names.is_empty() {
                 return false;
             }
