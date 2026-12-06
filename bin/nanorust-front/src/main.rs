@@ -115,6 +115,20 @@ fn main() -> ExitCode {
                     started.elapsed().as_secs_f64() * 1e3
                 );
                 println!("prelude {:?}", world.prelude_def("Option", true));
+                if let Some(local_rec) = world.ext.local_rec {
+                    let rec = world.ext.recs[local_rec as usize];
+                    for row in 0..rec.rows(nanorust_export::S::LayTy) {
+                        let ty_id = rec.u32(nanorust_export::S::LayTy, row);
+                        if ty_id == u32::MAX {
+                            continue;
+                        }
+                        let name = match world.rec_ty(local_rec, ty_id) {
+                            Some(ty) => world.ty_name(ty),
+                            None => "?".to_string(),
+                        };
+                        println!("layout {row} {name}");
+                    }
+                }
             }
             let source = std::fs::read_to_string(&path).expect("read");
             let root = parse_file(&path, source).expect("parse");
@@ -194,6 +208,7 @@ fn main() -> ExitCode {
                             let key = match error {
                                 Error::Unsupported(what, _) => format!("unsupported: {what}"),
                                 Error::Type(_, _) => "type error".to_string(),
+                                Error::Missing(_) => "missing from the export".to_string(),
                             };
                             *reasons.entry(key).or_default() += 1;
                             if verbose {

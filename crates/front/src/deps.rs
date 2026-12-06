@@ -612,6 +612,31 @@ impl World {
         None
     }
 
+    pub fn lang_def(&mut self, name: &str) -> Option<u32> {
+        let hash = *self.ext.lang.get(name)?;
+        self.def_for_hash(hash)
+    }
+
+    pub fn try_parts(&mut self, ty: Ty) -> Option<(Ty, Ty)> {
+        if self.tys.kind(ty) != K::Adt {
+            return None;
+        }
+        let def = self.tys.a(ty);
+        let args = self.tys.args_of(ty).to_vec();
+        let option = self.prelude_def("Option", true)?;
+        let result = self.prelude_def("Result", true)?;
+        let never = Tys::NEVER;
+        if def == option && args.len() == 1 {
+            let residual = self.tys.adt(option, &[never]);
+            return Some((args[0], residual));
+        }
+        if def == result && args.len() == 2 {
+            let residual = self.tys.adt(result, &[never, args[1]]);
+            return Some((args[0], residual));
+        }
+        None
+    }
+
     pub fn trait_method(&mut self, trait_def: u32, name: &str) -> Option<u32> {
         let sym = self.syms.intern(name);
         if let Some(item) = self.impl_items.get(&(trait_def, sym)) {

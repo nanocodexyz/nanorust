@@ -7,7 +7,10 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
         return Ok(*id);
     }
     if world.exported && !exact_without_export(world, ty) {
-        return unsupported("layout missing from the export", NONE);
+        return Err(crate::Error::Missing(format!(
+            "layout missing from the export: {}",
+            world.ty_name(ty)
+        )));
     }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;

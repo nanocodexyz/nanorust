@@ -15,6 +15,7 @@ pub mod world;
 pub enum Error {
     Unsupported(&'static str, u32),
     Type(String, u32),
+    Missing(String),
 }
 
 impl Error {
@@ -22,12 +23,14 @@ impl Error {
         match self {
             Error::Unsupported(what, _) => what,
             Error::Type(what, _) => what,
+            Error::Missing(what) => what,
         }
     }
 
     pub fn node(&self) -> u32 {
         match self {
             Error::Unsupported(_, node) | Error::Type(_, node) => *node,
+            Error::Missing(_) => u32::MAX,
         }
     }
 }

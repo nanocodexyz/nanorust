@@ -82,11 +82,12 @@ struct Function {
     by_option: bool,
     by_result: bool,
     ret_o: bool,
+    ret_r: bool,
 }
 
 impl Function {
     fn plain(&self) -> bool {
-        !self.ret_s && !self.by_struct && !self.by_enum && !self.by_option && !self.by_result && !self.ret_o
+        !self.ret_s && !self.by_struct && !self.by_enum && !self.by_option && !self.by_result && !self.ret_o && !self.ret_r
     }
 }
 
@@ -106,6 +107,8 @@ struct Gen {
     has_r: bool,
     s_mut: bool,
     s_value: bool,
+    try_o: bool,
+    try_r: bool,
     arrays: Vec<(String, Ty, u64)>,
 }
 
@@ -226,7 +229,7 @@ impl Gen {
             let callable: Vec<usize> = (0..self.functions.len())
                 .filter(|index| {
                     let f = &self.functions[*index];
-                    f.ret_o && f.ret == ty && !f.ret_s && !f.by_struct && !f.by_enum && !f.by_option && !f.by_result
+                    f.ret_o && f.ret == ty && !f.ret_s && !f.by_struct && !f.by_enum && !f.by_option && !f.by_result && !f.ret_r
                 })
                 .collect();
             if !callable.is_empty() {
@@ -512,6 +515,13 @@ impl Gen {
                     let value = self.expr(ty);
                     let _ = writeln!(out, "{pad}{name}[{index} % {len}] = {value};");
                 }
+                7 if (self.try_o || self.try_r) && self.rng.chance(400) => {
+                    let ty = self.variant_ty;
+                    let name = self.fresh();
+                    let source = if self.try_o { "o" } else { "r" };
+                    let _ = writeln!(out, "{pad}let {name}: {} = {source}?;", ty.name());
+                    self.vars.push(Var { name, ty, mutable: false });
+                }
                 7 if self.has_o && self.rng.chance(500) => {
                     let ty = self.variant_ty;
                     let name = self.fresh();
@@ -620,6 +630,8 @@ pub fn generate(seed: u64) -> String {
         has_r: false,
         s_mut: false,
         s_value: false,
+        try_o: false,
+        try_r: false,
         arrays: Vec::new(),
     };
     g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
@@ -668,6 +680,7 @@ pub fn generate(seed: u64) -> String {
         let by_option = g.rng.chance(350);
         let by_result = g.rng.chance(250);
         let ret_o = !ret_s && g.rng.chance(250);
+        let ret_r = !ret_s && !ret_o && g.rng.chance(250);
         let ret = if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) };
         g.vars = params
             .iter()
@@ -700,13 +713,18 @@ pub fn generate(seed: u64) -> String {
         }
         let name = format!("f{index}");
         let ret_text = format!("Option<{}>", ret.name());
+        let ret_result = format!("Result<{}, u8>", ret.name());
         let ret_name = if ret_s {
             "S"
         } else if ret_o {
             ret_text.as_str()
+        } else if ret_r {
+            ret_result.as_str()
         } else {
             ret.name()
         };
+        g.try_o = ret_o && by_option;
+        g.try_r = ret_r && by_result;
         let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));
         g.has_s = by_struct;
         g.s_mut = struct_mode == 3;
@@ -724,11 +742,18 @@ pub fn generate(seed: u64) -> String {
             let cond = g.expr(Ty::Bool);
             let value = g.expr(ret);
             format!("if {cond} {{ Some({value}) }} else {{ None }}")
+        } else if ret_r {
+            let cond = g.expr(Ty::Bool);
+            let value = g.expr(ret);
+            let code = g.literal(Ty::U8);
+            format!("if {cond} {{ Ok({value}) }} else {{ Err({code}) }}")
         } else {
             g.expr(ret)
         };
         g.has_o = false;
         g.has_r = false;
+        g.try_o = false;
+        g.try_r = false;
         g.s_mut = false;
         g.s_value = false;
         g.has_s = false;
@@ -745,6 +770,7 @@ pub fn generate(seed: u64) -> String {
             by_option,
             by_result,
             ret_o,
+            ret_r,
         });
     }
     g.out.push_str("fn run() {\n");
@@ -792,6 +818,15 @@ pub fn generate(seed: u64) -> String {
                     format!("Err({})", g.literal(Ty::U8))
                 };
                 args.push(value);
+            }
+            if g.functions[index].ret_r {
+                let _ = writeln!(
+                    g.out,
+                    "    out(match {}({}) {{ Ok(v) => v as u64, Err(e) => 90000 + e as u64 }});",
+                    g.functions[index].name,
+                    args.join(", ")
+                );
+                continue;
             }
             if g.functions[index].ret_o {
                 let _ = writeln!(

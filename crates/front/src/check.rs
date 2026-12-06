@@ -1421,7 +1421,26 @@ impl<'a> Cx<'a> {
             }
             N::ExprStruct => self.check_struct_expr(expr),
             N::ExprRange => unsupported("range expression (needs core::ops from the exports)", expr),
-            N::ExprTry => unsupported("? operator (needs Try from the exports)", expr),
+            N::ExprTry => {
+                let inner = self.src.children(expr)[0];
+                let ty = self.check_expr(inner, Expect::None)?;
+                let s = self.shallow(ty);
+                let s = self.zonk(s);
+                let Some((output, _)) = self.world.try_parts(s) else {
+                    return unsupported("? on a type other than Option or Result", expr);
+                };
+                let ret = self.shallow(self.t.ret);
+                if self.world.try_parts(ret).is_none() {
+                    return unsupported("? in a fn that does not return Option or Result", expr);
+                }
+                let Some(branch) = self.world.lang_def("branch") else {
+                    return unsupported("Try::branch lang item", expr);
+                };
+                self.set_res(expr, Res::Def(branch));
+                let args = self.world.tys.tuple(&[s]);
+                self.set_args(expr, args);
+                Ok(output)
+            }
             N::ExprClosure => unsupported("closure", expr),
             N::ExprMac => unsupported("macro call", expr),
             N::ExprUnderscore => unsupported("underscore expression", expr),

@@ -1022,6 +1022,7 @@ impl<'a> Lower<'a> {
                 Ok(V::Zst)
             }
             N::ExprCast => self.cast(expr, ty),
+            N::ExprTry => self.lower_try(expr, ty),
             N::ExprRef => {
                 let inner = self.src.children(expr)[0];
                 let (place, inner_ty) = self.adjusted_place(inner)?;
@@ -1979,6 +1980,65 @@ impl<'a> Lower<'a> {
             values.push((V::Scalar(location), location_ty));
         }
         self.call_args(&abi, &values, ty)
+    }
+
+    fn lower_try(&mut self, expr: u32, output: Ty) -> R<V> {
+        let inner = self.src.children(expr)[0];
+        let operand_ty = self.node_ty(inner);
+        let value = self.operand(inner)?;
+        if self.dead() {
+            return Ok(V::Zst);
+        }
+        let Some((_, residual)) = self.world.try_parts(operand_ty) else {
+            return unsupported("? operand", expr);
+        };
+        let (Some(branch), Some(from_residual), Some(continue_variant), Some(break_variant)) = (
+            self.world.lang_def("branch"),
+            self.world.lang_def("from_residual"),
+            self.world.lang_def("Continue"),
+            self.world.lang_def("Break"),
+        ) else {
+            return unsupported("Try lang items", expr);
+        };
+        let control_flow = self.world.def_parent[continue_variant as usize];
+        if !self.world.load_adt(control_flow) {
+            return unsupported("ControlFlow from the records", expr);
+        }
+        let flow_ty = self.world.tys.adt(control_flow, &[residual, output]);
+        let branch_args = self.world.tys.tuple(&[operand_ty]);
+        let branch_abi = self.abi_for(branch, branch_args, expr)?;
+        let flow = self.call_args(&branch_abi, &[(value, operand_ty)], flow_ty)?;
+        if self.dead() {
+            return Ok(V::Zst);
+        }
+        let place = self.spill(flow, flow_ty)?;
+        let continue_block = self.b.create_block();
+        let break_block = self.b.create_block();
+        match self.variant_test(place, flow_ty, continue_variant)? {
+            Some(test) => self.b.brif(test, continue_block, &[], break_block, &[]),
+            None => return unsupported("ControlFlow layout without a tag", expr),
+        }
+        self.b.switch_to_block(break_block);
+        self.b.set_cold(break_block);
+        let residual_place = self.project_field_any(place, flow_ty, break_variant, 0, expr)?;
+        let residual_value = self.read(residual_place, residual)?;
+        let ret_ty = self.ret_ty;
+        let from_args = self.world.tys.tuple(&[ret_ty, residual]);
+        let from_abi = self.abi_for(from_residual, from_args, expr)?;
+        let mut values = vec![(residual_value, residual)];
+        if from_abi.args.len() == 2 {
+            let token = self.src.hi(expr) - 1;
+            let location = self.location_token(token)?;
+            let location_ty = self.world.tys.ptr(Tys::UNIT, false);
+            values.push((V::Scalar(location), location_ty));
+        }
+        let result = self.call_args(&from_abi, &values, ret_ty)?;
+        if !self.dead() {
+            self.emit_return(result)?;
+        }
+        self.b.switch_to_block(continue_block);
+        let output_place = self.project_field_any(place, flow_ty, continue_variant, 0, expr)?;
+        self.read(output_place, output)
     }
 
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {
