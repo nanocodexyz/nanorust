@@ -83,6 +83,19 @@ impl Lower<'_> {
         Ok(())
     }
 
+    pub fn lower_sunk_add(&mut self, inst: Inst) -> Lowered<()> {
+        let InstData::Binary { op: BinaryOp::Iadd, args } = self.body.insts[inst.index()] else {
+            unreachable!("only adds sink to the terminator");
+        };
+        let dst = self.result(inst, 0).one();
+        let (left, right) = if self.imm32_of(args[0]).is_some() {
+            (args[1], args[0])
+        } else {
+            (args[0], args[1])
+        };
+        self.add_three_address(dst, left, right)
+    }
+
     fn add_three_address(&mut self, dst: VReg, left: Value, right: Value) -> Lowered<()> {
         let base = self.get_one(left)?;
         let src = match self.imm32_of(right) {

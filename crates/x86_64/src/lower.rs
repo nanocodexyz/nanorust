@@ -33,6 +33,7 @@ pub struct AddressPlan {
     pub index: Option<(Value, Scale)>,
     pub disp: i32,
     pub absorbed: Vec<Inst>,
+    pub overflowed: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -295,6 +296,8 @@ pub struct Lower<'a> {
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     absorbed: Vec<bool>,
+    address_uses: Vec<u32>,
+    address_overflow: Vec<bool>,
     current_block: u32,
     next_inst: Option<Inst>,
     prev_inst: Option<Inst>,
@@ -331,6 +334,8 @@ impl<'a> Lower<'a> {
             catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
             absorbed: vec![false; body.insts.len()],
+            address_uses: vec![0; body.values.len()],
+            address_overflow: vec![false; body.values.len()],
             current_block: BLOCK_NONE,
             next_inst: None,
             prev_inst: None,
@@ -377,6 +382,14 @@ impl<'a> Lower<'a> {
                     _ => {}
                 }
             }
+        }
+        for &(addr, offset) in &addresses {
+            if lower.fold_plan(addr, offset).overflowed {
+                lower.address_overflow[body.resolve(addr).index()] = true;
+            }
+        }
+        for &(addr, _) in &addresses {
+            lower.address_uses[body.resolve(addr).index()] += 1;
         }
         for (addr, offset) in addresses {
             for inst in lower.fold_plan(addr, offset).absorbed {
@@ -627,7 +640,11 @@ impl<'a> Lower<'a> {
     fn def_of(&self, value: Value) -> Option<(Inst, InstData, bool)> {
         let value = self.body.resolve(value);
         match self.body.values[value.index()].def {
-            ValueDef::Result(inst, 0) => Some((inst, self.body.insts[inst.index()], self.use_counts[value.index()] == 1)),
+            ValueDef::Result(inst, 0) => {
+                let uses = self.use_counts[value.index()];
+                let only_addresses = uses == self.address_uses[value.index()] && !self.address_overflow[value.index()];
+                Some((inst, self.body.insts[inst.index()], uses == 1 || only_addresses))
+            }
             _ => None,
         }
     }
@@ -712,12 +729,14 @@ impl<'a> Lower<'a> {
                 index,
                 disp,
                 absorbed,
+                overflowed: false,
             },
             Err(_) => AddressPlan {
                 base: self.body.resolve(addr),
                 index: None,
                 disp: offset,
                 absorbed: Vec::new(),
+                overflowed: true,
             },
         }
     }
@@ -873,12 +892,49 @@ impl<'a> Lower<'a> {
             self.copy_params_in(call)?;
         }
         let insts = self.body.blocks[block.index()].insts.clone();
+        let mut sunk: Vec<Inst> = Vec::new();
         for (index, inst) in insts.iter().enumerate() {
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
+            if index + 1 == insts.len() {
+                for deferred in std::mem::take(&mut sunk) {
+                    self.lower_sunk_add(deferred)?;
+                }
+            } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
+                sunk.push(*inst);
+                continue;
+            }
             self.lower_inst(*inst)?;
         }
+        assert!(sunk.is_empty(), "sunk instructions are lowered before the terminator");
         Ok(())
+    }
+
+    fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
+        let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args,
+        } = self.body.insts[inst.index()]
+        else {
+            return false;
+        };
+        let ty = self.value_type(args[0]);
+        if !ty.is_int() || ty == Type::I128 || (self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_some()) {
+            return false;
+        }
+        let result = self.body.inst_results(inst)[0];
+        if self.use_count(result) != 1 {
+            return false;
+        }
+        let calls: Vec<nanorust_ir::BlockCall> = match self.body.insts[terminator.index()] {
+            InstData::Jump { dest } => vec![dest],
+            InstData::Brif { then_dest, else_dest, .. } => vec![then_dest, else_dest],
+            _ => return false,
+        };
+        calls.iter().any(|call| {
+            let data = self.body.block_call(*call);
+            self.body.list(data.args).iter().any(|arg| self.body.resolve(*arg) == result)
+        })
     }
 
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
