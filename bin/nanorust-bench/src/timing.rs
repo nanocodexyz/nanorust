@@ -1,5 +1,6 @@
 use crate::Fallible;
 use crate::Options;
+use crate::bound::{self, Bounds};
 use crate::checkout::{self, Edit};
 use crate::compiler::{self, Compiler, Dirs, Profile, Verb};
 use crate::corpus::{Access, Repo};
@@ -113,6 +114,7 @@ pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
     for need in &repo.needs {
         missing(options, need)?;
     }
+    Edit::check(&checkout.source, &repo.edit)?;
     Ok(Prepared { checkout })
 }
 
@@ -190,6 +192,7 @@ fn reset(options: &Options, config: &Config, paths: &Paths) -> Fallible<()> {
 }
 
 fn record(results: &mut BTreeMap<Key, Cell>, key: Key, sample: Sample, round: u64, log: &Path) {
+    let components = bound::components(log);
     eprintln!(
         "sample repo={} compiler={} profile={} scenario={} round={round} wall_ms={} cpu_ms={} exit={}",
         key.repo,
@@ -203,7 +206,11 @@ fn record(results: &mut BTreeMap<Key, Cell>, key: Key, sample: Sample, round: u6
     if !sample.exit.ok() {
         eprintln!("failure log={} error={:?}", log.display(), last_error(log));
     }
-    results.entry(key).or_default().samples.push(sample);
+    let cell = results.entry(key).or_default();
+    cell.samples.push(sample);
+    if !components.is_empty() {
+        cell.components.push(components);
+    }
 }
 
 fn sequence(
@@ -213,6 +220,7 @@ fn sequence(
     config: &Config,
     round: u64,
     results: &mut BTreeMap<Key, Cell>,
+    bounds: &mut BTreeMap<(String, Profile), Bounds>,
 ) -> Fallible<()> {
     let paths = paths(&options.work, repo, config);
     reset(options, config, &paths)?;
@@ -238,9 +246,22 @@ fn sequence(
         cache: &paths.cache,
     };
     let build = |dirs: &Dirs| compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, dirs, &repo.build);
-    let wants = |scenario| options.scenarios.contains(&scenario);
+    let wants = |scenario| match config.profile {
+        Profile::Debug => options.scenarios.contains(&scenario),
+        Profile::Release => options.release_scenarios.contains(&scenario),
+    };
+    let mut cold_args = repo.build.clone();
+    if config.compiler == Compiler::Llvm {
+        cold_args.push("--timings".to_string());
+    }
+    let cold_command = compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, &main, &cold_args);
     let cold_log = log(Scenario::Cold);
-    let cold = measure::run(build(&main), &cold_log, options.timeout)?;
+    let cold = measure::run(cold_command, &cold_log, options.timeout)?;
+    if cold.exit.ok() && config.compiler == Compiler::Llvm {
+        let jobs = options.tools.jobs.unwrap_or(compiler::cpus() as u64);
+        let measured = bound::measure(&paths.target, config.profile, jobs)?;
+        bounds.entry((repo.name.clone(), config.profile)).or_default().merge_min(&measured);
+    }
     let (artifacts, bytes) = artifact_bytes(&paths.target, config.profile);
     let fallbacks = count_fallbacks(&cold_log, config.compiler);
     let cell = results.entry(key(Scenario::Cold)).or_default();
@@ -294,6 +315,7 @@ fn sequence(
 
 pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
     let mut results: BTreeMap<Key, Cell> = BTreeMap::new();
+    let mut bounds: BTreeMap<(String, Profile), Bounds> = BTreeMap::new();
     let mut skips: Vec<String> = Vec::new();
     let mut configs = Vec::new();
     for &compiler in &options.compilers {
@@ -322,10 +344,10 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
             let count = configs.len();
             for offset in 0..count {
                 let config = &configs[(offset + round as usize) % count];
-                sequence(options, repo, &prepared, config, round, &mut results)?;
+                sequence(options, repo, &prepared, config, round, &mut results, &mut bounds)?;
             }
         }
     }
-    report::timing(options, &results, &skips);
+    report::timing(options, &results, &bounds, &skips);
     Ok(())
 }

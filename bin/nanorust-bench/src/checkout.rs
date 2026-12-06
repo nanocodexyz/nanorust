@@ -4,7 +4,8 @@ use crate::measure::quiet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const EDIT_LINE: &str = "#[allow(dead_code)] fn nanorust_bench_edit() -> u64 { 1 }";
+pub const EDIT_STATEMENT: &str = "    let _nanorust_bench_edit = 1u64;";
+pub const FN_PREFIXES: [&str; 6] = ["pub ", "pub(crate) ", "pub(super) ", "const ", "async ", "unsafe "];
 
 pub struct Checkout {
     pub source: PathBuf,
@@ -117,17 +118,49 @@ pub struct Edit {
     original: Vec<u8>,
 }
 
+fn fn_header(line: &str) -> bool {
+    let mut rest = line.trim();
+    if !rest.ends_with('{') || rest.contains(';') || rest.contains('$') {
+        return false;
+    }
+    while let Some(prefix) = FN_PREFIXES.iter().find(|prefix| rest.starts_with(**prefix)) {
+        rest = &rest[prefix.len()..];
+    }
+    rest.starts_with("fn ")
+}
+
+fn body_line(text: &str) -> Option<usize> {
+    text.lines().position(fn_header)
+}
+
 impl Edit {
+    pub fn check(source: &Path, relative: &str) -> Fallible<()> {
+        let path = source.join(relative);
+        let text = std::fs::read_to_string(&path).map_err(|error| format!("edit {}: {error}", path.display()))?;
+        match body_line(&text) {
+            Some(_) => Ok(()),
+            None => Err(format!("edit file {} has no single-line fn header ending in {{", path.display())),
+        }
+    }
+
     pub fn apply(source: &Path, relative: &str) -> Fallible<Edit> {
         let path = source.join(relative);
         let original = std::fs::read(&path).map_err(|error| format!("edit {}: {error}", path.display()))?;
-        let mut edited = original.clone();
-        if !edited.ends_with(b"\n") {
-            edited.push(b'\n');
+        let text = String::from_utf8(original.clone()).map_err(|_| format!("edit {} is not UTF-8", path.display()))?;
+        let line = body_line(&text).ok_or_else(|| format!("edit {} has no fn body line", path.display()))?;
+        let mut edited = String::with_capacity(text.len() + EDIT_STATEMENT.len() + 1);
+        for (index, piece) in text.split_inclusive('\n').enumerate() {
+            edited.push_str(piece);
+            if index == line {
+                if !piece.ends_with('\n') {
+                    edited.push('\n');
+                }
+                edited.push_str(EDIT_STATEMENT);
+                edited.push('\n');
+            }
         }
-        edited.extend_from_slice(EDIT_LINE.as_bytes());
-        edited.push(b'\n');
-        std::fs::write(&path, &edited).map_err(|error| format!("edit {}: {error}", path.display()))?;
+        assert!(edited.len() > text.len());
+        std::fs::write(&path, edited.as_bytes()).map_err(|error| format!("edit {}: {error}", path.display()))?;
         Ok(Edit { path, original })
     }
 

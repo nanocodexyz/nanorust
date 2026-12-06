@@ -54,8 +54,8 @@ impl Compiler {
     pub fn fallback_marker(self) -> Option<&'static str> {
         match self {
             Compiler::Llvm => None,
-            Compiler::Forge => Some("forge: warning:"),
-            Compiler::Nanorust => Some("nanorust: warning:"),
+            Compiler::Forge => Some("forge: warning: the Forge backend cannot compile"),
+            Compiler::Nanorust => Some(" built with LLVM"),
         }
     }
 }

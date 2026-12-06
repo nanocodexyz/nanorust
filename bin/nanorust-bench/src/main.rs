@@ -1,4 +1,5 @@
 mod backend;
+mod bound;
 mod census;
 mod checkout;
 mod compiler;
@@ -23,7 +24,7 @@ pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
        nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
-  [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--runs 3]
+  [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,worktree] [--release-scenarios cold] [--runs 3]
   [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--markdown]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct Options {
     pub compilers: Vec<Compiler>,
     pub profiles: Vec<Profile>,
     pub scenarios: Vec<Scenario>,
+    pub release_scenarios: Vec<Scenario>,
     pub runs: u64,
     pub timeout: Duration,
     pub markdown: bool,
@@ -63,6 +65,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut compilers = vec![Compiler::Llvm, Compiler::Forge, Compiler::Nanorust];
     let mut profiles = vec![Profile::Debug, Profile::Release];
     let mut scenarios = vec![Scenario::Cold, Scenario::Noop, Scenario::Edit, Scenario::Worktree];
+    let mut release_scenarios = vec![Scenario::Cold];
     let mut runs = RUNS_DEFAULT;
     let mut timeout_seconds = TIMEOUT_SECONDS_DEFAULT;
     let mut markdown = false;
@@ -87,6 +90,9 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--compilers" => compilers = list(&value()?).iter().map(|name| Compiler::parse(name)).collect::<Fallible<_>>()?,
             "--profiles" => profiles = list(&value()?).iter().map(|name| Profile::parse(name)).collect::<Fallible<_>>()?,
             "--scenarios" => scenarios = list(&value()?).iter().map(|name| Scenario::parse(name)).collect::<Fallible<_>>()?,
+            "--release-scenarios" => {
+                release_scenarios = list(&value()?).iter().map(|name| Scenario::parse(name)).collect::<Fallible<_>>()?
+            }
             "--runs" => runs = number(&value()?)?,
             "--timeout-seconds" => timeout_seconds = number(&value()?)?,
             "--toolchain" => toolchain = value()?,
@@ -114,6 +120,8 @@ fn parse(args: &[String]) -> Fallible<Options> {
     profiles.dedup();
     scenarios.sort();
     scenarios.dedup();
+    release_scenarios.sort();
+    release_scenarios.dedup();
     let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
     let tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs)?;
     Ok(Options {
@@ -124,6 +132,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
         compilers,
         profiles,
         scenarios,
+        release_scenarios,
         runs,
         timeout: Duration::from_secs(timeout_seconds),
         markdown,

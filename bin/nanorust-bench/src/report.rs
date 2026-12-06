@@ -1,4 +1,5 @@
 use crate::Options;
+use crate::bound::Bounds;
 use crate::compiler::{Compiler, Profile};
 use crate::measure::Sample;
 use crate::timing::Scenario;
@@ -19,6 +20,7 @@ pub struct Cell {
     pub bytes: u64,
     pub fallbacks: u64,
     pub cold_failures: u64,
+    pub components: Vec<Vec<(String, u64, u64)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +54,9 @@ fn milliseconds(microseconds: u64) -> u64 {
 }
 
 fn seconds(microseconds: u64) -> String {
+    if microseconds < 1000 {
+        return format!("{microseconds} µs");
+    }
     let milliseconds = microseconds / 1000;
     if milliseconds < 1000 {
         format!("{milliseconds} ms")
@@ -107,7 +112,157 @@ fn time_cell(cell: Option<&Cell>, pick: fn(&Sample) -> u64) -> String {
     format!("{} ({}–{})", seconds(spread.median), seconds(spread.min), seconds(spread.max))
 }
 
-pub fn timing(options: &Options, results: &BTreeMap<Key, Cell>, skips: &[String]) {
+fn median_us(cell: Option<&Cell>) -> Option<u64> {
+    let samples = ok_samples(cell?);
+    spread(&samples.iter().map(|sample| sample.wall_us).collect::<Vec<_>>()).map(|spread| spread.median)
+}
+
+fn ratio(numerator: u64, denominator: u64) -> String {
+    if denominator == 0 {
+        return "-".to_string();
+    }
+    let tenths = numerator * 10 / denominator;
+    format!("{}.{}x", tenths / 10, tenths % 10)
+}
+
+pub const TARGET_SPEEDUP: u64 = 10;
+
+fn shown(value: Option<u64>, ran: bool) -> String {
+    match (value, ran) {
+        (Some(value), _) => seconds(value),
+        (None, true) => "fail".to_string(),
+        (None, false) => "-".to_string(),
+    }
+}
+
+fn scenario_rows(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profile), Bounds>) -> Vec<(String, Profile, Scenario)> {
+    let mut rows: Vec<(String, Profile, Scenario)> = results.keys().map(|key| (key.repo.clone(), key.profile, key.scenario)).collect();
+    rows.dedup();
+    rows.retain(|(repo, profile, scenario)| {
+        bounds.contains_key(&(repo.clone(), *profile))
+            && results
+                .iter()
+                .any(|(key, cell)| &key.repo == repo && key.profile == *profile && key.scenario == *scenario && !cell.samples.is_empty())
+    });
+    rows
+}
+
+pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profile), Bounds>, markdown: bool) {
+    let rows = scenario_rows(results, bounds);
+    let wall = |repo: &str, profile: Profile, scenario: Scenario, compiler: Compiler| {
+        median_us(results.get(&Key {
+            repo: repo.to_string(),
+            profile,
+            scenario,
+            compiler,
+        }))
+    };
+    let ran = |repo: &str, profile: Profile, scenario: Scenario, compiler: Compiler| {
+        results
+            .get(&Key {
+                repo: repo.to_string(),
+                profile,
+                scenario,
+                compiler,
+            })
+            .is_some_and(|cell| !cell.samples.is_empty())
+    };
+    if markdown {
+        println!();
+        println!("| repo | scenario | llvm | forge | nanorust | bound | nanorust / bound | llvm / nanorust | 10x |");
+        println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
+        for (repo, profile, scenario) in &rows {
+            let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
+            let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
+            let forge = wall(repo, *profile, *scenario, Compiler::Forge);
+            let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
+            let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
+            let speedup = match (llvm, nanorust) {
+                (Some(llvm), Some(nanorust)) => ratio(llvm, nanorust.max(1)),
+                _ => "-".to_string(),
+            };
+            let met = match (llvm, nanorust) {
+                (Some(llvm), Some(nanorust)) if nanorust * TARGET_SPEEDUP <= llvm => "yes",
+                (Some(_), Some(_)) => "no",
+                _ => "-",
+            };
+            println!(
+                "| {repo} | {} {} | {} | {} | {} | {} | {over} | {speedup} | {met} |",
+                scenario.name(),
+                profile.name(),
+                shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
+                shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
+                shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
+                seconds(bound)
+            );
+        }
+        println!();
+    }
+    for ((repo, profile), bound) in bounds {
+        for scenario in [Scenario::Noop, Scenario::Worktree, Scenario::Edit, Scenario::Cold] {
+            println!(
+                "bound repo={repo} profile={} scenario={} bound_us={} basis={:?}",
+                profile.name(),
+                scenario.name(),
+                bound.scenario_us(scenario),
+                bound.basis(scenario)
+            );
+        }
+    }
+}
+
+pub fn components(results: &BTreeMap<Key, Cell>, markdown: bool) {
+    let mut lines = Vec::new();
+    for (key, cell) in results {
+        let mut names: Vec<&String> = cell.components.iter().flatten().map(|(name, _, _)| name).collect();
+        names.sort();
+        names.dedup();
+        for name in names {
+            let walls: Vec<u64> = cell
+                .components
+                .iter()
+                .filter_map(|run| run.iter().find(|(n, _, _)| n == name).map(|(_, wall, _)| *wall))
+                .collect();
+            let bounds: Vec<u64> = cell
+                .components
+                .iter()
+                .filter_map(|run| run.iter().find(|(n, _, _)| n == name).map(|(_, _, bound)| *bound))
+                .collect();
+            let (Some(wall), Some(bound)) = (spread(&walls), spread(&bounds)) else {
+                continue;
+            };
+            lines.push((key.clone(), name.clone(), wall.median, bound.median));
+        }
+    }
+    if markdown && !lines.is_empty() {
+        println!("| repo | scenario | compiler | component | wall | bound | wall / bound |");
+        println!("|---|---|---|---|---:|---:|---:|");
+        for (key, name, wall, bound) in &lines {
+            println!(
+                "| {} | {} {} | {} | {name} | {} | {} | {} |",
+                key.repo,
+                key.scenario.name(),
+                key.profile.name(),
+                key.compiler.name(),
+                seconds(*wall),
+                seconds(*bound),
+                ratio(*wall, (*bound).max(1))
+            );
+        }
+        println!();
+    }
+    for (key, name, wall, bound) in &lines {
+        println!(
+            "component repo={} profile={} scenario={} compiler={} name={name} wall_us={wall} bound_us={bound}",
+            key.repo,
+            key.profile.name(),
+            key.scenario.name(),
+            key.compiler.name()
+        );
+    }
+}
+
+pub fn timing(options: &Options, results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profile), Bounds>, skips: &[String]) {
     let compilers: Vec<Compiler> = options
         .compilers
         .iter()
@@ -173,6 +328,8 @@ pub fn timing(options: &Options, results: &BTreeMap<Key, Cell>, skips: &[String]
         }
         println!();
     }
+    scenarios(results, bounds, options.markdown);
+    components(results, options.markdown);
     for line in skips {
         println!("{line}");
     }

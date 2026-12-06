@@ -11,7 +11,7 @@ target/release/nanorust-bench test                             # cargo test with
 target/release/nanorust-bench census --markdown                # MIR feature census of every crate the corpus compiles
 ```
 
-Flags: `--repos a,b`, `--compilers llvm,forge,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,worktree`, `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--forge PATH`, `--forge-home DIR`, `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so`, which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`, `--jobs N` (cargo, Forge and test-harness parallelism, for shared machines).
+Flags: `--repos a,b`, `--compilers llvm,forge,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,worktree` (debug), `--release-scenarios cold` (release, default cold only), `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--forge PATH`, `--forge-home DIR`, `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so`, which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`, `--jobs N` (cargo, Forge and test-harness parallelism, for shared machines).
 
 A compiler that is not installed is skipped with a `skip compiler=` line. Forge installs with `curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh`. libkrun needs `rustup target add --toolchain nightly-2026-11-13 x86_64-unknown-linux-musl` and libclang, nanofactory needs clang; a repository whose `needs` are missing is skipped with what is missing.
 
@@ -25,10 +25,31 @@ Each round runs every compiler and profile in turn, rotating the order each roun
 
 - `cold`: empty target dir, empty store (`FORGE_STORE`, `NANORUST_STORE`), empty Forge native cache, empty `XDG_CACHE_HOME`.
 - `noop`: the same build again.
-- `edit`: one line appended to the corpus `edit` file, then reverted.
+- `edit`: one statement (`let _nanorust_bench_edit = 1u64;`) inserted at the top of the first single-line `fn` body of the corpus `edit` file, then reverted: a body edit, not an interface change.
 - `worktree`: a second git worktree of the same commit with an empty target dir and the store the cold build filled.
 
 Registry sources are fetched before timing. Every command runs with `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_RUSTC_WRAPPER` set empty (overriding wrappers in `.cargo/config.toml`), and without `RUSTFLAGS`, `CARGO_INCREMENTAL`, `SCCACHE*`, `*SHIPPY*`, `FORGE_*`, `NANORUST_*`, `CARGO_BUILD_*`, `CARGO_TARGET_*` or `CARGO_PROFILE_*`; the `env removed=` line names what was dropped. CPU time is user plus system time of every waited-for descendant (`getrusage(RUSAGE_CHILDREN)`). Size is the sum of the executables and `.so`/`.a` files in `target/<profile>/`.
+
+## Bounds
+
+Every scenario has a floor, the least it could cost, measured on the LLVM cold build of the same round (the minimum over rounds is kept):
+
+- `noop`: one `stat` of every input the build read (the union of the dep-info files in `target/<profile>`), timed.
+- `worktree`: one hardlink per final output (executables, `.so`, `.a`, `.rlib` in `target/<profile>`), timed.
+- `edit`: 50 ms, the plan's floor for checking, lowering, generating and patching one body.
+- `cold`: max(sum of every unit's front end / jobs, the largest unit's front end), from the `frontend` sections of `cargo build --timings` (only the LLVM cold build gets `--timings`).
+
+`--markdown` prints one row per repository and scenario with LLVM, Forge, nanorust, the bound, nanorust / bound, LLVM / nanorust and whether nanorust is 10x faster than LLVM; `bound` lines give each floor in microseconds with its basis.
+
+## Component bounds
+
+A component reports its own time and floor by printing, anywhere in the build's output, one line per piece of work:
+
+```
+nanorust-component name=<frontend|lowering|codegen|link|store> wall_us=<time spent> bound_us=<its floor for that work>
+```
+
+The bench sums those lines per component in each build's log, takes the median over rounds and prints a `component` line (and with `--markdown` a table) with wall, bound and wall / bound per repository, scenario and compiler.
 
 ## Output
 
