@@ -297,12 +297,14 @@ named_enum!(X86Op {
     Aesimc = "aesimc",
     Aeskeygenassist = "aeskeygenassist",
     Pclmulqdq = "pclmulqdq",
+    Fmadd64 = "fmadd_f64",
+    Fmadd32 = "fmadd_f32",
 });
 
 impl X86Op {
     pub fn arity(self) -> usize {
         match self {
-            X86Op::Sha256Rnds2 | X86Op::Pblendvb => 3,
+            X86Op::Sha256Rnds2 | X86Op::Pblendvb | X86Op::Fmadd64 | X86Op::Fmadd32 => 3,
             X86Op::Aesimc | X86Op::Aeskeygenassist => 1,
             _ => 2,
         }
@@ -318,6 +320,8 @@ impl X86Op {
             X86Op::Crc32U16 => [Type::I32, Type::I16, Type::I32],
             X86Op::Crc32U32 => [Type::I32, Type::I32, Type::I32],
             X86Op::Crc32U64 => [Type::I32, Type::I64, Type::I32],
+            X86Op::Fmadd64 => [Type::F64, Type::F64, Type::F64],
+            X86Op::Fmadd32 => [Type::F32, Type::F32, Type::F32],
             _ => [Type::V128, Type::V128, Type::V128],
         }
     }
@@ -325,6 +329,8 @@ impl X86Op {
     pub fn result_type(self) -> Type {
         match self {
             X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => Type::I32,
+            X86Op::Fmadd64 => Type::F64,
+            X86Op::Fmadd32 => Type::F32,
             _ => Type::V128,
         }
     }
@@ -339,6 +345,7 @@ impl X86Op {
             X86Op::Pmaddwd | X86Op::Psadbw => 0,
             X86Op::Aesenc | X86Op::Aesenclast | X86Op::Aesdec | X86Op::Aesdeclast | X86Op::Aesimc | X86Op::Aeskeygenassist => features::AES,
             X86Op::Pclmulqdq => features::PCLMULQDQ,
+            X86Op::Fmadd64 | X86Op::Fmadd32 => features::FMA,
         }
     }
 
@@ -453,6 +460,14 @@ impl X86Op {
                     .iter()
                     .enumerate()
                     .fold(0u128, |out, (index, value)| Lanes::I32x4.set(out, index as u32, u128::from(*value)))
+            }
+            X86Op::Fmadd64 => {
+                let [x, y, z] = [a, b, args[2]].map(|bits| f64::from_bits(bits as u64));
+                u128::from(x.mul_add(y, z).to_bits())
+            }
+            X86Op::Fmadd32 => {
+                let [x, y, z] = [a, b, args[2]].map(|bits| f32::from_bits(bits as u32));
+                u128::from(x.mul_add(y, z).to_bits())
             }
             X86Op::Pclmulqdq => {
                 let x = if imm & 0x01 != 0 { a >> 64 } else { a } as u64;
