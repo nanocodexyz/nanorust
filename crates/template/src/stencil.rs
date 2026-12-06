@@ -1,5 +1,5 @@
 use nanorust_x86_64::inst::SseOp;
-use nanorust_x86_64::inst::{AluOp, BitCountOp, ExtendFrom, ShiftOp, UnaryOp};
+use nanorust_x86_64::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, ShiftOp, UnaryOp};
 use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Precision, RelocKind, Symbol, SymbolAccess, Width, Xmm};
 
 pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4a5b_0404];
@@ -110,6 +110,17 @@ pub enum Shape {
     SetSmall,
     ShiftImm,
     Popcnt,
+    UtoF64,
+    FloatToIntSat,
+    Bitrev,
+    Sext128,
+    WideAddSub,
+    WideMul,
+    WideShift,
+    WideOverflow,
+    WideIcmp,
+    WideSelect,
+    WideUnary,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -147,7 +158,7 @@ pub const CONDS: [Cond; 10] = [
     Cond::Ae,
 ];
 
-pub const SLOTS_MAX: usize = 1 << 18;
+pub const SLOTS_MAX: usize = 1 << 19;
 
 pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
     assert!(a < 32 && b < 16 && variant < 8, "stencil parameters are small");
@@ -1242,7 +1253,1382 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 src: Gpr::Rcx,
             },
         ],
+        Shape::UtoF64 => unreachable!("UtoF64 is emitted directly in encode"),
+        Shape::FloatToIntSat => {
+            let signed = (a >> 3) != 0;
+            let src_prec = PRECISIONS[(a >> 2) & 1];
+            let dst_w = a & 3;
+            let mut insts = vec![Inst::LoadScalar {
+                precision: src_prec,
+                dst: Xmm::new(0),
+                src: slot(0),
+            }];
+            if src_prec == Precision::F32 {
+                insts.push(Inst::CvtFloatToFloat {
+                    from: Precision::F32,
+                    dst: Xmm::new(0),
+                    src: Xmm::new(0),
+                });
+            }
+            if dst_w < 3 {
+                let bits = 8i32 << dst_w;
+                let (low, high) = if signed {
+                    (-(2f64.powi(bits - 1)), 2f64.powi(bits - 1) - 1.0)
+                } else {
+                    (0.0, 2f64.powi(bits) - 1.0)
+                };
+                insts.extend([
+                    Inst::MovapsRR {
+                        dst: Xmm::new(3),
+                        src: Xmm::new(0),
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rcx,
+                        imm: low.to_bits() as i64,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(1),
+                        src: Gpr::Rcx,
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rdx,
+                        imm: high.to_bits() as i64,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(2),
+                        src: Gpr::Rdx,
+                    },
+                    Inst::SseRR {
+                        op: SseOp::Max,
+                        precision: Precision::F64,
+                        dst: Xmm::new(0),
+                        src: Xmm::new(1),
+                    },
+                    Inst::SseRR {
+                        op: SseOp::Min,
+                        precision: Precision::F64,
+                        dst: Xmm::new(0),
+                        src: Xmm::new(2),
+                    },
+                    Inst::CvtFloatToInt {
+                        width: Width::W64,
+                        precision: Precision::F64,
+                        dst: Gpr::Rax,
+                        src: Xmm::new(0),
+                    },
+                    Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: Gpr::Rcx,
+                        src: Gpr::Rcx,
+                    },
+                    Inst::Ucomi {
+                        precision: Precision::F64,
+                        left: Xmm::new(3),
+                        right: Xmm::new(3),
+                    },
+                    Inst::CmovRR {
+                        cond: Cond::P,
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rcx,
+                    },
+                    store(2, Gpr::Rax),
+                ]);
+            } else if signed {
+                insts.extend([
+                    Inst::CvtFloatToInt {
+                        width: Width::W64,
+                        precision: Precision::F64,
+                        dst: Gpr::Rax,
+                        src: Xmm::new(0),
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rcx,
+                        imm: 2f64.powi(63).to_bits() as i64,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(1),
+                        src: Gpr::Rcx,
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rdx,
+                        imm: i64::MAX,
+                    },
+                    Inst::Ucomi {
+                        precision: Precision::F64,
+                        left: Xmm::new(0),
+                        right: Xmm::new(1),
+                    },
+                    Inst::CmovRR {
+                        cond: Cond::Ae,
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rdx,
+                    },
+                    Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: Gpr::Rcx,
+                        src: Gpr::Rcx,
+                    },
+                    Inst::Ucomi {
+                        precision: Precision::F64,
+                        left: Xmm::new(0),
+                        right: Xmm::new(0),
+                    },
+                    Inst::CmovRR {
+                        cond: Cond::P,
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rcx,
+                    },
+                    store(2, Gpr::Rax),
+                ]);
+            } else {
+                insts.extend([
+                    Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: Gpr::Rcx,
+                        src: Gpr::Rcx,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(1),
+                        src: Gpr::Rcx,
+                    },
+                    Inst::SseRR {
+                        op: SseOp::Max,
+                        precision: Precision::F64,
+                        dst: Xmm::new(0),
+                        src: Xmm::new(1),
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rcx,
+                        imm: 2f64.powi(63).to_bits() as i64,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(1),
+                        src: Gpr::Rcx,
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rdx,
+                        imm: 2f64.powi(64).to_bits() as i64,
+                    },
+                    Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(2),
+                        src: Gpr::Rdx,
+                    },
+                    Inst::MovapsRR {
+                        dst: Xmm::new(3),
+                        src: Xmm::new(0),
+                    },
+                    Inst::SseRR {
+                        op: SseOp::Sub,
+                        precision: Precision::F64,
+                        dst: Xmm::new(3),
+                        src: Xmm::new(1),
+                    },
+                    Inst::CvtFloatToInt {
+                        width: Width::W64,
+                        precision: Precision::F64,
+                        dst: Gpr::Rcx,
+                        src: Xmm::new(3),
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::R8,
+                        imm: i64::MIN,
+                    },
+                    Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W64,
+                        dst: Gpr::Rcx,
+                        src: Gpr::R8,
+                    },
+                    Inst::CvtFloatToInt {
+                        width: Width::W64,
+                        precision: Precision::F64,
+                        dst: Gpr::Rax,
+                        src: Xmm::new(0),
+                    },
+                    Inst::Ucomi {
+                        precision: Precision::F64,
+                        left: Xmm::new(0),
+                        right: Xmm::new(1),
+                    },
+                    Inst::CmovRR {
+                        cond: Cond::Ae,
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rcx,
+                    },
+                    Inst::MovRI {
+                        width: Width::W64,
+                        dst: Gpr::Rdx,
+                        imm: -1,
+                    },
+                    Inst::Ucomi {
+                        precision: Precision::F64,
+                        left: Xmm::new(0),
+                        right: Xmm::new(2),
+                    },
+                    Inst::CmovRR {
+                        cond: Cond::Ae,
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rdx,
+                    },
+                    store(2, Gpr::Rax),
+                ]);
+            }
+            insts
+        }
+        Shape::Bitrev => {
+            let mut insts = vec![load_plain(Gpr::Rax, b, slot(0))];
+            emit_bitrev64(&mut insts, Gpr::Rax);
+            let bits = 8u8 << b;
+            if bits < 64 {
+                insts.push(Inst::ShiftRI {
+                    op: ShiftOp::Shr,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    amount: 64 - bits,
+                });
+            }
+            insts.push(store(2, Gpr::Rax));
+            insts
+        }
+        Shape::Sext128 => {
+            let load = if b < 3 {
+                load_signed(Gpr::Rax, b, slot(0))
+            } else {
+                load_plain(Gpr::Rax, 3, slot(0))
+            };
+            vec![
+                load,
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R10,
+                    src: slot(2),
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 0),
+                    src: Gpr::Rax,
+                },
+                Inst::ShiftRI {
+                    op: ShiftOp::Sar,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    amount: 63,
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 8),
+                    src: Gpr::Rax,
+                },
+            ]
+        }
+        Shape::WideAddSub => {
+            let (lo_op, hi_op) = if a == 0 {
+                (AluOp::Add, AluOp::Adc)
+            } else {
+                (AluOp::Sub, AluOp::Sbb)
+            };
+            vec![
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R8,
+                    src: slot(0),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R9,
+                    src: slot(1),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R10,
+                    src: slot(2),
+                },
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Mem::base(Gpr::R8, 0),
+                },
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    src: Mem::base(Gpr::R8, 8),
+                },
+                Inst::AluRM {
+                    op: lo_op,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Mem::base(Gpr::R9, 0),
+                },
+                Inst::AluRM {
+                    op: hi_op,
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    src: Mem::base(Gpr::R9, 8),
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 0),
+                    src: Gpr::Rax,
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 8),
+                    src: Gpr::Rdx,
+                },
+            ]
+        }
+        Shape::WideMul => vec![
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R8,
+                src: slot(0),
+            },
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R9,
+                src: slot(1),
+            },
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R10,
+                src: slot(2),
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Mem::base(Gpr::R8, 0),
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::R11,
+                src: Mem::base(Gpr::R9, 0),
+            },
+            Inst::Unary {
+                op: UnaryOp::Mul,
+                width: Width::W64,
+                dst: Gpr::R11,
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Mem::base(Gpr::R8, 8),
+            },
+            Inst::ImulRM {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Mem::base(Gpr::R9, 0),
+            },
+            Inst::AluRR {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                src: Gpr::Rcx,
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Mem::base(Gpr::R8, 0),
+            },
+            Inst::ImulRM {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Mem::base(Gpr::R9, 8),
+            },
+            Inst::AluRR {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                src: Gpr::Rcx,
+            },
+            Inst::Store {
+                width: Width::W64,
+                dst: Mem::base(Gpr::R10, 0),
+                src: Gpr::Rax,
+            },
+            Inst::Store {
+                width: Width::W64,
+                dst: Mem::base(Gpr::R10, 8),
+                src: Gpr::Rdx,
+            },
+        ],
+        Shape::WideShift => {
+            let mut insts = vec![
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R8,
+                    src: slot(0),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R10,
+                    src: slot(2),
+                },
+                load_plain(Gpr::Rcx, 0, slot(3)),
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Mem::base(Gpr::R8, 0),
+                },
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    src: Mem::base(Gpr::R8, 8),
+                },
+            ];
+            match a {
+                0 => {
+                    insts.extend([
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shld,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rax,
+                        },
+                        Inst::ShiftRCl {
+                            op: ShiftOp::Shl,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        },
+                        Inst::TestRI {
+                            width: Width::W8,
+                            dst: Gpr::Rcx,
+                            imm: 64,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rax,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R9,
+                        },
+                    ]);
+                }
+                1 | 2 => {
+                    let shift = if a == 2 { ShiftOp::Sar } else { ShiftOp::Shr };
+                    if a == 2 {
+                        insts.extend([
+                            Inst::MovRR {
+                                width: Width::W64,
+                                dst: Gpr::R9,
+                                src: Gpr::Rdx,
+                            },
+                            Inst::ShiftRI {
+                                op: ShiftOp::Sar,
+                                width: Width::W64,
+                                dst: Gpr::R9,
+                                amount: 63,
+                            },
+                        ]);
+                    } else {
+                        insts.push(Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        });
+                    }
+                    insts.extend([
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shrd,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::ShiftRCl {
+                            op: shift,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                        },
+                        Inst::TestRI {
+                            width: Width::W8,
+                            dst: Gpr::Rcx,
+                            imm: 64,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::R9,
+                        },
+                    ]);
+                }
+                3 => {
+                    insts.extend([
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::Rax,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R11,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shld,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rax,
+                        },
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shld,
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::R11,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R9,
+                        },
+                        Inst::TestRI {
+                            width: Width::W8,
+                            dst: Gpr::Rcx,
+                            imm: 64,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::Rax,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::R9,
+                        },
+                    ]);
+                }
+                _ => {
+                    insts.extend([
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::Rax,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R11,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shrd,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::DoubleShiftRCl {
+                            op: DoubleShiftOp::Shrd,
+                            width: Width::W64,
+                            dst: Gpr::R11,
+                            src: Gpr::R9,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::R11,
+                        },
+                        Inst::TestRI {
+                            width: Width::W8,
+                            dst: Gpr::Rcx,
+                            imm: 64,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::Rax,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::R9,
+                        },
+                    ]);
+                }
+            }
+            insts.extend([
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 0),
+                    src: Gpr::Rax,
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 8),
+                    src: Gpr::Rdx,
+                },
+            ]);
+            insts
+        }
+        Shape::WideOverflow => {
+            let (lo_op, hi_op, cond) = match a {
+                0 => (AluOp::Add, AluOp::Adc, Cond::B),
+                1 => (AluOp::Add, AluOp::Adc, Cond::O),
+                2 => (AluOp::Sub, AluOp::Sbb, Cond::B),
+                _ => (AluOp::Sub, AluOp::Sbb, Cond::O),
+            };
+            vec![
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R8,
+                    src: slot(0),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R9,
+                    src: slot(1),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R10,
+                    src: slot(2),
+                },
+                Inst::AluRR {
+                    op: AluOp::Xor,
+                    width: Width::W32,
+                    dst: Gpr::Rcx,
+                    src: Gpr::Rcx,
+                },
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Mem::base(Gpr::R8, 0),
+                },
+                Inst::Load {
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    src: Mem::base(Gpr::R8, 8),
+                },
+                Inst::AluRM {
+                    op: lo_op,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Mem::base(Gpr::R9, 0),
+                },
+                Inst::AluRM {
+                    op: hi_op,
+                    width: Width::W64,
+                    dst: Gpr::Rdx,
+                    src: Mem::base(Gpr::R9, 8),
+                },
+                Inst::Setcc { cond, dst: Gpr::Rcx },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 0),
+                    src: Gpr::Rax,
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 8),
+                    src: Gpr::Rdx,
+                },
+                store(3, Gpr::Rcx),
+            ]
+        }
+        Shape::WideIcmp => {
+            let mut insts = vec![
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R8,
+                    src: slot(0),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R9,
+                    src: slot(1),
+                },
+                Inst::AluRR {
+                    op: AluOp::Xor,
+                    width: Width::W32,
+                    dst: Gpr::Rcx,
+                    src: Gpr::Rcx,
+                },
+            ];
+            match a {
+                0 | 1 => {
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Xor,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R9, 0),
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Xor,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R9, 8),
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Or,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::Setcc {
+                            cond: if a == 0 { Cond::E } else { Cond::Ne },
+                            dst: Gpr::Rcx,
+                        },
+                    ]);
+                }
+                _ => {
+                    let cond = match a {
+                        2 => Cond::L,
+                        3 => Cond::Ge,
+                        4 => Cond::B,
+                        _ => Cond::Ae,
+                    };
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Cmp,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R9, 0),
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Sbb,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R9, 8),
+                        },
+                        Inst::Setcc { cond, dst: Gpr::Rcx },
+                    ]);
+                }
+            }
+            insts.push(store(2, Gpr::Rcx));
+            insts
+        }
+        Shape::WideSelect => vec![
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R8,
+                src: slot(0),
+            },
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R9,
+                src: slot(1),
+            },
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::R10,
+                src: slot(2),
+            },
+            load_plain(Gpr::Rcx, b, slot(3)),
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Mem::base(Gpr::R9, 0),
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                src: Mem::base(Gpr::R9, 8),
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rsi,
+                src: Mem::base(Gpr::R8, 0),
+            },
+            Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rdi,
+                src: Mem::base(Gpr::R8, 8),
+            },
+            Inst::TestRR {
+                width: w,
+                dst: Gpr::Rcx,
+                src: Gpr::Rcx,
+            },
+            Inst::CmovRR {
+                cond: Cond::Ne,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rsi,
+            },
+            Inst::CmovRR {
+                cond: Cond::Ne,
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                src: Gpr::Rdi,
+            },
+            Inst::Store {
+                width: Width::W64,
+                dst: Mem::base(Gpr::R10, 0),
+                src: Gpr::Rax,
+            },
+            Inst::Store {
+                width: Width::W64,
+                dst: Mem::base(Gpr::R10, 8),
+                src: Gpr::Rdx,
+            },
+        ],
+        Shape::WideUnary => {
+            let mut insts = vec![
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R8,
+                    src: slot(0),
+                },
+                Inst::Lea {
+                    width: Width::W64,
+                    dst: Gpr::R10,
+                    src: slot(2),
+                },
+            ];
+            match a {
+                0 => {
+                    insts.extend([
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rax,
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Sub,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::AluRM {
+                            op: AluOp::Sbb,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                    ]);
+                }
+                1 => {
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::Unary {
+                            op: UnaryOp::Not,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                        },
+                        Inst::Unary {
+                            op: UnaryOp::Not,
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                        },
+                    ]);
+                }
+                2 => {
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::Bswap {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                        },
+                        Inst::Bswap {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                        },
+                    ]);
+                }
+                3 => {
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::BitCount {
+                            op: BitCountOp::Bsr,
+                            width: Width::W64,
+                            dst: Gpr::Rcx,
+                            src: Gpr::R9,
+                        },
+                        Inst::AluRI {
+                            op: AluOp::Xor,
+                            width: Width::W64,
+                            dst: Gpr::Rcx,
+                            imm: 63,
+                        },
+                        Inst::MovRI {
+                            width: Width::W64,
+                            dst: Gpr::R11,
+                            imm: 64,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::E,
+                            width: Width::W64,
+                            dst: Gpr::Rcx,
+                            src: Gpr::R11,
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::BitCount {
+                            op: BitCountOp::Bsr,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::AluRI {
+                            op: AluOp::Xor,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            imm: 63,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::E,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R11,
+                        },
+                        Inst::AluRI {
+                            op: AluOp::Add,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            imm: 64,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                    ]);
+                }
+                4 => {
+                    insts.extend([
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Mem::base(Gpr::R8, 0),
+                        },
+                        Inst::BitCount {
+                            op: BitCountOp::Bsf,
+                            width: Width::W64,
+                            dst: Gpr::Rcx,
+                            src: Gpr::R9,
+                        },
+                        Inst::MovRI {
+                            width: Width::W64,
+                            dst: Gpr::R11,
+                            imm: 64,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::E,
+                            width: Width::W64,
+                            dst: Gpr::Rcx,
+                            src: Gpr::R11,
+                        },
+                        Inst::Load {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Mem::base(Gpr::R8, 8),
+                        },
+                        Inst::BitCount {
+                            op: BitCountOp::Bsf,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::E,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R11,
+                        },
+                        Inst::AluRI {
+                            op: AluOp::Add,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            imm: 64,
+                        },
+                        Inst::TestRR {
+                            width: Width::W64,
+                            dst: Gpr::R9,
+                            src: Gpr::R9,
+                        },
+                        Inst::CmovRR {
+                            cond: Cond::Ne,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::Rcx,
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                    ]);
+                }
+                5 => {
+                    insts.push(Inst::Load {
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Mem::base(Gpr::R8, 0),
+                    });
+                    emit_popcnt64(&mut insts, Gpr::Rax);
+                    insts.push(Inst::MovRR {
+                        width: Width::W64,
+                        dst: Gpr::R9,
+                        src: Gpr::Rax,
+                    });
+                    insts.push(Inst::Load {
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Mem::base(Gpr::R8, 8),
+                    });
+                    emit_popcnt64(&mut insts, Gpr::Rax);
+                    insts.extend([
+                        Inst::AluRR {
+                            op: AluOp::Add,
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R9,
+                        },
+                        Inst::AluRR {
+                            op: AluOp::Xor,
+                            width: Width::W32,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rdx,
+                        },
+                    ]);
+                }
+                _ => {
+                    insts.push(Inst::Load {
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Mem::base(Gpr::R8, 8),
+                    });
+                    emit_bitrev64(&mut insts, Gpr::Rax);
+                    insts.push(Inst::MovRR {
+                        width: Width::W64,
+                        dst: Gpr::R9,
+                        src: Gpr::Rax,
+                    });
+                    insts.push(Inst::Load {
+                        width: Width::W64,
+                        dst: Gpr::Rax,
+                        src: Mem::base(Gpr::R8, 0),
+                    });
+                    emit_bitrev64(&mut insts, Gpr::Rax);
+                    insts.extend([
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::Rdx,
+                            src: Gpr::Rax,
+                        },
+                        Inst::MovRR {
+                            width: Width::W64,
+                            dst: Gpr::Rax,
+                            src: Gpr::R9,
+                        },
+                    ]);
+                }
+            }
+            insts.extend([
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 0),
+                    src: Gpr::Rax,
+                },
+                Inst::Store {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::R10, 8),
+                    src: Gpr::Rdx,
+                },
+            ]);
+            insts
+        }
     }
+}
+
+fn emit_bitrev64(insts: &mut Vec<Inst>, reg: Gpr) {
+    let steps: [(u8, i64); 3] = [(1, 0x5555_5555_5555_5555), (2, 0x3333_3333_3333_3333), (4, 0x0f0f_0f0f_0f0f_0f0f)];
+    for (shift, mask) in steps {
+        insts.extend([
+            Inst::MovRI {
+                width: Width::W64,
+                dst: Gpr::Rdx,
+                imm: mask,
+            },
+            Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: reg,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                amount: shift,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rdx,
+            },
+            Inst::AluRR {
+                op: AluOp::And,
+                width: Width::W64,
+                dst: reg,
+                src: Gpr::Rdx,
+            },
+            Inst::ShiftRI {
+                op: ShiftOp::Shl,
+                width: Width::W64,
+                dst: reg,
+                amount: shift,
+            },
+            Inst::AluRR {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: reg,
+                src: Gpr::Rcx,
+            },
+        ]);
+    }
+    insts.push(Inst::Bswap {
+        width: Width::W64,
+        dst: reg,
+    });
+}
+
+fn emit_popcnt64(insts: &mut Vec<Inst>, reg: Gpr) {
+    insts.extend([
+        Inst::MovRR {
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            src: reg,
+        },
+        Inst::ShiftRI {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            amount: 1,
+        },
+        Inst::MovRI {
+            width: Width::W64,
+            dst: Gpr::Rdx,
+            imm: 0x5555_5555_5555_5555,
+        },
+        Inst::AluRR {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            src: Gpr::Rdx,
+        },
+        Inst::AluRR {
+            op: AluOp::Sub,
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rcx,
+        },
+        Inst::MovRR {
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            src: reg,
+        },
+        Inst::ShiftRI {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            amount: 2,
+        },
+        Inst::MovRI {
+            width: Width::W64,
+            dst: Gpr::Rdx,
+            imm: 0x3333_3333_3333_3333,
+        },
+        Inst::AluRR {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rdx,
+        },
+        Inst::AluRR {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            src: Gpr::Rdx,
+        },
+        Inst::AluRR {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rcx,
+        },
+        Inst::MovRR {
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            src: reg,
+        },
+        Inst::ShiftRI {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: Gpr::Rcx,
+            amount: 4,
+        },
+        Inst::AluRR {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rcx,
+        },
+        Inst::MovRI {
+            width: Width::W64,
+            dst: Gpr::Rdx,
+            imm: 0x0f0f_0f0f_0f0f_0f0f,
+        },
+        Inst::AluRR {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rdx,
+        },
+        Inst::MovRI {
+            width: Width::W64,
+            dst: Gpr::Rdx,
+            imm: 0x0101_0101_0101_0101,
+        },
+        Inst::ImulRR {
+            width: Width::W64,
+            dst: reg,
+            src: Gpr::Rdx,
+        },
+        Inst::ShiftRI {
+            op: ShiftOp::Shr,
+            width: Width::W64,
+            dst: reg,
+            amount: 56,
+        },
+    ]);
 }
 
 fn slot_rcx() -> Mem {
@@ -1429,36 +2815,101 @@ impl Table {
 
     fn encode(&mut self, shape: Shape, a: usize, b: usize, variant: usize) -> Stencil {
         self.encoder.clear();
-        let (mut insts, loop_start) = shape_insts(shape, a, b);
-        if variant & KEEP != 0 {
-            assert!(
-                chain_keep(shape, a) && insts.last() == Some(&store(2, Gpr::Rax)),
-                "kept stencils end by storing rax"
-            );
-            insts.pop();
-        }
-        if variant & IN_RAX != 0 {
-            assert!(chain_in(shape, a, b), "stencil reads its first operand from rax");
-            assert!(matches!(
-                insts.first(),
-                Some(Inst::Load { dst: Gpr::Rax, .. } | Inst::MovzxRM { dst: Gpr::Rax, .. } | Inst::MovsxRM { dst: Gpr::Rax, .. })
-            ));
-            insts.remove(0);
-        }
-        let label = loop_start.map(|_| self.encoder.label());
-        for (index, inst) in insts.iter().enumerate() {
-            if let (Some((start, end)), Some(label)) = (loop_start, label) {
-                if index == start {
-                    self.encoder.bind(label);
-                }
-                if index == end {
-                    self.encoder.emit(&Inst::Jcc {
-                        cond: Cond::Ne,
-                        target: label,
-                    });
-                }
+        if shape == Shape::UtoF64 {
+            let precision = PRECISIONS[b];
+            let large = self.encoder.label();
+            let done = self.encoder.label();
+            self.encoder.emit(&load_plain(Gpr::Rax, 3, slot(0)));
+            self.encoder.emit(&Inst::TestRR {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rax,
+            });
+            self.encoder.emit(&Inst::Jcc {
+                cond: Cond::S,
+                target: large,
+            });
+            self.encoder.emit(&Inst::CvtIntToFloat {
+                width: Width::W64,
+                precision,
+                dst: Xmm::new(0),
+                src: Gpr::Rax,
+            });
+            self.encoder.emit(&Inst::Jmp { target: done });
+            self.encoder.bind(large);
+            self.encoder.emit(&Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rcx,
+                src: Gpr::Rax,
+            });
+            self.encoder.emit(&Inst::ShiftRI {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                amount: 1,
+            });
+            self.encoder.emit(&Inst::AluRI {
+                op: AluOp::And,
+                width: Width::W32,
+                dst: Gpr::Rcx,
+                imm: 1,
+            });
+            self.encoder.emit(&Inst::AluRR {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            });
+            self.encoder.emit(&Inst::CvtIntToFloat {
+                width: Width::W64,
+                precision,
+                dst: Xmm::new(0),
+                src: Gpr::Rax,
+            });
+            self.encoder.emit(&Inst::SseRR {
+                op: SseOp::Add,
+                precision,
+                dst: Xmm::new(0),
+                src: Xmm::new(0),
+            });
+            self.encoder.bind(done);
+            self.encoder.emit(&Inst::StoreScalar {
+                precision: Precision::F64,
+                dst: slot(2),
+                src: Xmm::new(0),
+            });
+        } else {
+            let (mut insts, loop_start) = shape_insts(shape, a, b);
+            if variant & KEEP != 0 {
+                assert!(
+                    chain_keep(shape, a) && insts.last() == Some(&store(2, Gpr::Rax)),
+                    "kept stencils end by storing rax"
+                );
+                insts.pop();
             }
-            self.encoder.emit(inst);
+            if variant & IN_RAX != 0 {
+                assert!(chain_in(shape, a, b), "stencil reads its first operand from rax");
+                assert!(matches!(
+                    insts.first(),
+                    Some(Inst::Load { dst: Gpr::Rax, .. } | Inst::MovzxRM { dst: Gpr::Rax, .. } | Inst::MovsxRM { dst: Gpr::Rax, .. })
+                ));
+                insts.remove(0);
+            }
+            let label = loop_start.map(|_| self.encoder.label());
+            for (index, inst) in insts.iter().enumerate() {
+                if let (Some((start, end)), Some(label)) = (loop_start, label) {
+                    if index == start {
+                        self.encoder.bind(label);
+                    }
+                    if index == end {
+                        self.encoder.emit(&Inst::Jcc {
+                            cond: Cond::Ne,
+                            target: label,
+                        });
+                    }
+                }
+                self.encoder.emit(inst);
+            }
         }
         self.encoder.finish().expect("stencils are small");
         let mut imm8: Option<usize> = None;
