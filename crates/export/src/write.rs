@@ -230,6 +230,9 @@ impl Builder {
         self.push(S::DefGenerics, NONE as u128);
         self.push(S::DefType, NONE as u128);
         self.push(S::DefExtra, NONE as u128);
+        self.push(S::DefSpanFile, NONE as u128);
+        self.push(S::DefSpanLo, 0);
+        self.push(S::DefSpanHi, 0);
         self.defs.insert(hash, id);
         self.def_hashes.push(hash);
         id

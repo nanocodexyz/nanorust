@@ -155,15 +155,18 @@ pub enum S {
     MonoShim,
     LayFlags,
     Meta,
+    DefSpanFile,
+    DefSpanLo,
+    DefSpanHi,
 }
 
-pub const SECTION_COUNT: usize = 154;
+pub const SECTION_COUNT: usize = 157;
 
 pub const WIDTH_BYTES: [u8; SECTION_COUNT] = [
     1, 4, 16, 4, 4, 1, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 16, 1, 4, 4, 4, 16, 16, 4, 1, 4, 4, 4, 1, 4, 4, 4, 1, 4, 4, 4,
     4, 16, 4, 1, 4, 4, 4, 4, 16, 1, 4, 4, 4, 4, 1, 4, 4, 4, 4, 4, 4, 4, 4, 16, 4, 4, 1, 4, 4, 4, 1, 4, 4, 1, 1, 16, 16, 4, 8, 1, 1, 4, 4,
     1, 4, 8, 4, 1, 4, 4, 4, 4, 4, 16, 4, 4, 4, 8, 4, 4, 4, 1, 4, 4, 4, 1, 1, 4, 1, 4, 4, 4, 8, 1, 4, 4, 4, 4, 4, 1, 4, 4, 1, 4, 1, 4, 4, 4,
-    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4, 4, 4, 4, 4, 1, 1, 4, 4, 1, 1, 16,
+    16, 1, 4, 4, 1, 1, 4, 1, 4, 8, 4, 4, 4, 4, 4, 4, 1, 1, 4, 4, 1, 1, 16, 4, 4, 4,
 ];
 
 pub const NAMES: [&str; SECTION_COUNT] = [
@@ -321,6 +324,9 @@ pub const NAMES: [&str; SECTION_COUNT] = [
     "MonoShim",
     "LayFlags",
     "Meta",
+    "DefSpanFile",
+    "DefSpanLo",
+    "DefSpanHi",
 ];
 
 pub const ALL: [S; SECTION_COUNT] = [
@@ -478,4 +484,7 @@ pub const ALL: [S; SECTION_COUNT] = [
     S::MonoShim,
     S::LayFlags,
     S::Meta,
+    S::DefSpanFile,
+    S::DefSpanLo,
+    S::DefSpanHi,
 ];

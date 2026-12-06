@@ -20,6 +20,48 @@ pub fn requested() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub fn session(tcx: TyCtxt<'_>) {
+    if !crate::env_flag("NANORUST_EXPORT_SESSION") && !crate::env_flag("NANORUST_FASTPATH") {
+        return;
+    }
+    let Some(incremental) = tcx.incr_comp_session else {
+        return;
+    };
+    let start = Instant::now();
+    let path = incremental.new_session_directory.join(SESSION_RECORD);
+    let exporter = exporter_key(tcx);
+    let crate_hash = if tcx.needs_hir_hash() {
+        tcx.crate_hash(LOCAL_CRATE).as_u128()
+    } else {
+        0
+    };
+    if let Some(old) = incremental.old_session_directory.as_deref() {
+        let previous = old.join(SESSION_RECORD);
+        if crate_hash != 0
+            && unchanged(&previous, crate_hash, exporter)
+            && (std::fs::hard_link(&previous, &path).is_ok() || std::fs::copy(&previous, &path).is_ok())
+        {
+            return;
+        }
+    }
+    let mut out = Vec::new();
+    let (defs, _) = export_crate(tcx, LOCAL_CRATE, crate_hash, exporter, &mut out);
+    let temporary = incremental
+        .new_session_directory
+        .join(format!(".{SESSION_RECORD}.{}", std::process::id()));
+    if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
+        tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
+    }
+    eprintln!(
+        "nanorust-export: session {} defs={defs} bytes={} ms={:.1}",
+        tcx.crate_name(LOCAL_CRATE),
+        out.len(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+const SESSION_RECORD: &str = "nanorust-export.bin";
+
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let mut crates = vec![LOCAL_CRATE];
     match std::env::var("NANORUST_EXPORT_EXTERN") {
@@ -115,6 +157,24 @@ fn all_monos() -> bool {
         Ok("exported") => false,
         _ => std::env::var_os("CARGO_PKG_NAME").is_none() || std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some(),
     }
+}
+
+pub fn def_span(tcx: TyCtxt<'_>, def: DefId) -> Option<(String, u32, u32)> {
+    let span = match def.as_local() {
+        Some(local) => tcx.source_span(local),
+        None => tcx.def_span(def),
+    };
+    let span = span.source_callsite();
+    if span.is_dummy() {
+        return None;
+    }
+    let map = tcx.sess.source_map();
+    let lo = map.lookup_byte_offset(span.lo());
+    let hi = map.lookup_byte_offset(span.hi());
+    if !std::sync::Arc::ptr_eq(&lo.sf, &hi.sf) {
+        return None;
+    }
+    Some((lo.sf.name.prefer_local_unconditionally().to_string(), lo.pos.0, hi.pos.0))
 }
 
 fn record_name(tcx: TyCtxt<'_>, cnum: CrateNum) -> String {
@@ -394,11 +454,18 @@ impl<'tcx> Cx<'tcx> {
                 | DefKind::AssocConst
                 | DefKind::Impl { .. }
                 | DefKind::OpaqueTy
+                | DefKind::Macro(_)
         );
         if !exported {
             return false;
         }
         let id = self.def(def);
+        if let Some((file, lo, hi)) = def_span(tcx, def) {
+            let file = self.b.str(&file);
+            self.b.set(S::DefSpanFile, id, file as u128);
+            self.b.set(S::DefSpanLo, id, lo as u128);
+            self.b.set(S::DefSpanHi, id, hi as u128);
+        }
         if !matches!(kind, DefKind::Impl { .. } | DefKind::Ctor(..) | DefKind::OpaqueTy) && tcx.visibility(def).is_public() {
             self.flag(id, schema::DEF_PUBLIC);
         }

@@ -453,6 +453,22 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             format!("{:?}", Some(def)),
         );
         if record.def_flags(def) & schema::DEF_FOREIGN == 0 {
+            if let Some((file, lo, hi)) = record.def_span(def)
+                && let Some(local) = def_id.as_local()
+            {
+                let span = tcx.source_span(local).source_callsite();
+                let expected = tcx.sess.source_map().span_to_snippet(span).unwrap_or_default();
+                let actual = std::fs::read(file)
+                    .ok()
+                    .and_then(|bytes| {
+                        bytes
+                            .get(lo as usize..hi as usize)
+                            .map(|slice| String::from_utf8_lossy(slice).into_owned())
+                    })
+                    .unwrap_or_default();
+                push(format!("span {}", record.def_path_string(def)), actual, expected);
+                compared += 1;
+            }
             let generics = record.def_generics(def);
             if generics != NONE {
                 let mut from_record = String::new();
