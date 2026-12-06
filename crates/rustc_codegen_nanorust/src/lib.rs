@@ -151,9 +151,7 @@ impl CodegenBackend for NanorustBackend {
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
-        let staticlib_rlibs = upstream_rlibs(sess, &crate_info, Some(rustc_structures::CrateType::StaticLib));
-        let crate_name = crate_info.local_crate_name;
-        relink_upstream_objects(sess, &mut crate_info);
+        keep_upstream_objects(sess, &mut crate_info);
         let start = std::time::Instant::now();
         rustc_codegen_ssa::back::link::link_binary(
             sess,
@@ -166,9 +164,6 @@ impl CodegenBackend for NanorustBackend {
         );
         if sess.lto() != rustc_session::config::Lto::No {
             driver::timing("link", start);
-        }
-        if !staticlib_rlibs.is_empty() {
-            restore_staticlib_objects(sess, outputs, crate_name, &staticlib_rlibs);
         }
     }
 }
@@ -187,21 +182,17 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
     Box::new(NanorustBackend)
 }
 
-fn upstream_rlibs(sess: &Session, info: &CrateInfo, only: Option<rustc_structures::CrateType>) -> Vec<std::path::PathBuf> {
+fn keep_upstream_objects(sess: &Session, info: &mut CrateInfo) {
     use rustc_middle::middle::dependency_format::Linkage;
     use rustc_structures::CrateType;
     let lto = sess.lto();
     let dropped =
         lto == rustc_session::config::Lto::Fat || (lto == rustc_session::config::Lto::Thin && !sess.opts.cg.linker_plugin_lto.enabled());
     if !dropped {
-        return Vec::new();
+        return;
     }
-    let mut rlibs: Vec<std::path::PathBuf> = Vec::new();
-    for ty in info
-        .crate_types
-        .iter()
-        .filter(|ty| **ty != CrateType::Rlib && only.is_none_or(|only| only == **ty))
-    {
+    let mut kept = Vec::new();
+    for ty in info.crate_types.iter().filter(|ty| **ty != CrateType::Rlib) {
         let Some(list) = info.dependency_formats.get(ty) else {
             continue;
         };
@@ -209,67 +200,13 @@ fn upstream_rlibs(sess: &Session, info: &CrateInfo, only: Option<rustc_structure
             if list.get(cnum) != Some(&Linkage::Static) || info.compiler_builtins == Some(cnum) || info.is_no_builtins.contains(&cnum) {
                 continue;
             }
-            let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|source| source.rlib.clone()) else {
+            let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|source| source.rlib.as_ref()) else {
                 continue;
             };
-            if !rlibs.contains(&rlib) && !crate::lto::rlib_has_ir(&rlib) {
-                rlibs.push(rlib);
+            if !kept.contains(&cnum) && !crate::lto::rlib_has_ir(rlib) {
+                kept.push(cnum);
             }
         }
     }
-    rlibs
-}
-
-fn restore_staticlib_objects(sess: &Session, outputs: &OutputFilenames, crate_name: Symbol, rlibs: &[std::path::PathBuf]) {
-    use rustc_codegen_ssa::back::archive::{AddArchiveKind, ArchiveBuilderBuilder, ArchiveEntryKind};
-    let rustc_session::config::OutFileName::Real(path) =
-        rustc_session::output::out_filename(sess, rustc_structures::CrateType::StaticLib, outputs, crate_name)
-    else {
-        return;
-    };
-    let staged = path.with_extension("nanorust-lto.a");
-    let mut builder = rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder.new_archive_builder(sess);
-    if let Err(error) = builder.add_archive(&path, AddArchiveKind::Other) {
-        sess.dcx()
-            .fatal(format!("nanorust: reading {} to add upstream objects: {error}", path.display()));
-    }
-    let mut cache = rustc_codegen_ssa::back::rmeta_link::RmetaLinkCache::default();
-    for rlib in rlibs {
-        let keep_rust_objects = |_: &str, kind: ArchiveEntryKind| kind != ArchiveEntryKind::RustObj;
-        if let Err(error) = builder.add_archive(rlib, AddArchiveKind::Rlib(&mut cache, &keep_rust_objects)) {
-            sess.dcx()
-                .fatal(format!("nanorust: adding {} to the staticlib: {error}", rlib.display()));
-        }
-    }
-    if !builder.build(&staged, None) {
-        sess.dcx().fatal(format!("nanorust: writing {}", staged.display()));
-    }
-    if let Err(error) = std::fs::rename(&staged, &path) {
-        sess.dcx().fatal(format!("nanorust: replacing {}: {error}", path.display()));
-    }
-}
-
-fn relink_upstream_objects(sess: &Session, info: &mut CrateInfo) {
-    use rustc_structures::NativeLibKind;
-    let rlibs = upstream_rlibs(sess, info, None);
-    if rlibs.is_empty() {
-        return;
-    }
-    let group = sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf;
-    let arg = |text: &str| rustc_codegen_ssa::NativeLib {
-        kind: NativeLibKind::LinkArg,
-        name: Symbol::intern(text),
-        cfg: None,
-        verbatim: false,
-        dll_imports: Vec::new(),
-    };
-    if group {
-        info.used_libraries.push(arg("--start-group"));
-    }
-    for rlib in &rlibs {
-        info.used_libraries.push(arg(&rlib.to_string_lossy()));
-    }
-    if group {
-        info.used_libraries.push(arg("--end-group"));
-    }
+    info.is_no_builtins.extend(kept);
 }
