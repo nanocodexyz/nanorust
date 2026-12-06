@@ -198,6 +198,57 @@ fn resolve_all(module: &mut Module) {
     }
 }
 
+pub const PARALLEL_CHUNK_FUNCTIONS: usize = 16;
+
+pub fn optimize_threads(module: &mut Module, threads: usize) {
+    optimize_threads_marked(module, threads, &mut || {});
+}
+
+pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline: &mut dyn FnMut()) {
+    assert!(threads >= 1);
+    if threads == 1 {
+        return optimize(module);
+    }
+    resolve_all(module);
+    inline::run_parallel(module, threads, &|module: &Module, func: FuncId, body: &mut Body| {
+        let noalias = noalias_params(module, func);
+        early(module, body, &mut Quiet, &noalias);
+    });
+    inline::strip_dead_locals(module);
+    after_inline();
+    let mut bodies: Vec<Option<Body>> = module.funcs.iter_mut().map(|function| function.body.take()).collect();
+    {
+        let shared: &Module = module;
+        let chunks: Vec<std::sync::Mutex<&mut [Option<Body>]>> =
+            bodies.chunks_mut(PARALLEL_CHUNK_FUNCTIONS).map(std::sync::Mutex::new).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(chunks.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(chunk) = chunks.get(index) else {
+                            break;
+                        };
+                        let mut chunk = chunk.lock().expect("each chunk has one owner");
+                        for (offset, body) in chunk.iter_mut().enumerate() {
+                            let Some(body) = body else {
+                                continue;
+                            };
+                            let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
+                            let noalias = noalias_params(shared, func);
+                            late(shared, body, &mut Quiet, &noalias);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    for (function, body) in module.funcs.iter_mut().zip(bodies) {
+        function.body = body;
+    }
+}
+
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
     inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {

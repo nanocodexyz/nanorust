@@ -203,16 +203,21 @@ fn tokenize(text: &str) -> Result<Vec<(Token, u32)>, ParseError> {
     Ok(tokens)
 }
 
-struct Parser {
-    tokens: Vec<(Token, u32)>,
+struct Parser<'a> {
+    tokens: &'a [(Token, u32)],
     at: usize,
 }
 
 pub fn parse_module(text: &str) -> Result<Module, ParseError> {
-    let mut parser = Parser {
-        tokens: tokenize(text)?,
-        at: 0,
-    };
+    parse_module_threads(text, 1)
+}
+
+pub const PARALLEL_BODIES_MIN: usize = 256;
+
+pub fn parse_module_threads(text: &str, threads: usize) -> Result<Module, ParseError> {
+    assert!(threads >= 1);
+    let tokens = tokenize(text)?;
+    let mut parser = Parser { tokens: &tokens, at: 0 };
     let mut module = Module::new();
     let mut bodies: Vec<(FuncId, usize)> = Vec::new();
     while !parser.done() {
@@ -249,10 +254,60 @@ pub fn parse_module(text: &str) -> Result<Module, ParseError> {
             }
         }
     }
-    for (func, start) in bodies {
-        parser.at = start;
-        let body = parser.parse_body(&module)?;
-        module.funcs[func.index()].body = Some(body);
+    if threads == 1 || bodies.len() < PARALLEL_BODIES_MIN {
+        for (func, start) in bodies {
+            parser.at = start;
+            let body = parser.parse_body(&module)?;
+            module.funcs[func.index()].body = Some(body);
+        }
+        return Ok(module);
+    }
+    let chunk = bodies.len().div_ceil(threads * 4);
+    let mut results: Vec<Vec<Result<(FuncId, Body), ParseError>>> = Vec::new();
+    {
+        let shared: &Module = &module;
+        let tokens: &[(Token, u32)] = &tokens;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let chunks: Vec<&[(FuncId, usize)]> = bodies.chunks(chunk).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(chunks.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(items) = chunks.get(index) else {
+                                break;
+                            };
+                            for (func, start) in items.iter() {
+                                let mut parser = Parser { tokens, at: *start };
+                                done.push(parser.parse_body(shared).map(|body| (*func, body)));
+                            }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                results.push(worker.join().expect("body parser panicked"));
+            }
+        });
+    }
+    let mut first_error: Option<(usize, ParseError)> = None;
+    for (index, result) in results.into_iter().flatten().enumerate() {
+        match result {
+            Ok((func, body)) => module.funcs[func.index()].body = Some(body),
+            Err(error) => {
+                let _ = index;
+                let position = error.line as usize;
+                if first_error.as_ref().is_none_or(|(at, _)| position < *at) {
+                    first_error = Some((position, error));
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = first_error {
+        return Err(error);
     }
     Ok(module)
 }
@@ -293,7 +348,7 @@ impl BodyState {
     }
 }
 
-impl Parser {
+impl Parser<'_> {
     fn done(&self) -> bool {
         self.at >= self.tokens.len()
     }

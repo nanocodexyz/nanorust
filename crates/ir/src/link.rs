@@ -50,6 +50,10 @@ fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
 }
 
 pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
+    link_modules_owned(modules.to_vec())
+}
+
+pub fn link_modules_owned(mut modules: Vec<Module>) -> Result<Module, LinkError> {
     if modules.len() > LINK_MODULES_MAX {
         return Err(LinkError::TooManyModules { count: modules.len() });
     }
@@ -173,20 +177,29 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
         data_map.push(datas);
     }
     let mut sig_map: Vec<Vec<SigId>> = Vec::with_capacity(modules.len());
-    for module in modules {
-        sig_map.push(module.sigs.iter().map(|sig| out.add_sig(sig.clone())).collect());
+    let mut sig_ids: std::collections::HashMap<crate::module::Signature, SigId> = std::collections::HashMap::new();
+    for module in &modules {
+        let mut ids = Vec::with_capacity(module.sigs.len());
+        for sig in &module.sigs {
+            let id = *sig_ids.entry(sig.clone()).or_insert_with(|| {
+                let id = SigId::new(out.sigs.len());
+                out.sigs.push(sig.clone());
+                id
+            });
+            ids.push(id);
+        }
+        sig_map.push(ids);
     }
     for (id, source) in func_source.iter().enumerate() {
         let Some((module_index, index)) = source else {
             continue;
         };
-        let Some(body) = &modules[*module_index].funcs[*index].body else {
+        let Some(mut body) = modules[*module_index].funcs[*index].body.take() else {
             continue;
         };
         let funcs = &func_map[*module_index];
         let datas = &data_map[*module_index];
         let sigs = &sig_map[*module_index];
-        let mut body = body.clone();
         for inst in body.insts.iter_mut() {
             match inst {
                 InstData::FuncAddr { func } => *func = funcs[func.index()],
@@ -206,7 +219,7 @@ pub fn link_modules(modules: &[Module]) -> Result<Module, LinkError> {
         let Some((module_index, index)) = source else {
             continue;
         };
-        let mut init = modules[*module_index].datas[*index].init.clone();
+        let mut init = modules[*module_index].datas[*index].init.take();
         if let Some(crate::module::DataInit::Bytes { relocs, .. }) = &mut init {
             for reloc in relocs.iter_mut() {
                 reloc.target = match reloc.target {

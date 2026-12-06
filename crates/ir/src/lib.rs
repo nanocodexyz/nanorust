@@ -6,6 +6,7 @@ mod link;
 mod module;
 mod parse;
 mod print;
+mod prune;
 mod types;
 mod vector;
 mod verify;
@@ -14,12 +15,13 @@ pub use builder::{FunctionBuilder, Variable};
 pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
-pub use link::{LinkError, link_modules};
+pub use link::{LinkError, link_modules, link_modules_owned};
 pub use module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
 };
-pub use parse::{ParseError, ParseReason, parse_module};
+pub use parse::{ParseError, ParseReason, parse_module, parse_module_threads};
 pub use print::{print_function, print_module};
+pub use prune::{PruneStats, internalize_and_prune};
 pub use types::Type;
 pub use vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
 pub use verify::{Location, VerifyError, VerifyReason, verify_decls, verify_function, verify_module};

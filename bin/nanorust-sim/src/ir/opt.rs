@@ -52,6 +52,8 @@ fn compare(
     Ok(())
 }
 
+pub const PARALLEL_THREADS: usize = 3;
+
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let generated = generate(seed);
     let module = &generated.module;
@@ -68,6 +70,24 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     compare(seed, "pipeline", module, &optimized, &calls, &expected)?;
+    let mut threaded = module.clone();
+    nanorust_opt::optimize_threads(&mut threaded, PARALLEL_THREADS);
+    if threaded != optimized {
+        return Err(violation(
+            "OptThreadsDiffer",
+            seed,
+            format!(
+                "optimizing on {PARALLEL_THREADS} threads differs from one thread
+{}",
+                print_module(&threaded)
+            ),
+            module,
+        ));
+    }
+    let kept: std::collections::BTreeSet<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
+    let mut pruned = module.clone();
+    nanorust_ir::internalize_and_prune(&mut pruned, &|name: &str| kept.contains(name), &[]);
+    compare(seed, "lto-prune", module, &pruned, &calls, &expected)?;
     let mut again = module.clone();
     nanorust_opt::optimize(&mut again);
     if again != optimized {

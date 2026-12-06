@@ -1,6 +1,6 @@
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
-use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionKind, SymbolId, SymbolKind};
+use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -213,6 +213,136 @@ pub fn compile_module_precompiled(
     compile_module_inner(module, target, opt, generator.as_mut(), precompiled)
 }
 
+pub fn write_ir_object(target: Target, section_name: &str, payload: &[u8]) -> Result<Vec<u8>, BackendError> {
+    let mut object = Object::new(target);
+    let section = object.add_section(section_name, SectionKind::Unallocated, 1);
+    object.append(section, payload, 1);
+    object.validate().map_err(BackendError::Object)?;
+    object.write().map_err(BackendError::Object)
+}
+
+pub fn compile_module_threads(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    assert!(threads >= 1);
+    if threads == 1 {
+        return compile_module_precompiled(module, target, opt, precompiled);
+    }
+    let mut owned = module.clone();
+    optimize_module_threads(&mut owned, opt, threads)?;
+    generate_module_threads(&owned, target, opt, precompiled, threads)
+}
+
+pub fn optimize_module_threads(module: &mut Module, opt: OptLevel, threads: usize) -> Result<(), BackendError> {
+    optimize_module_marked(module, opt, threads, &mut || {})
+}
+
+pub fn optimize_module_marked(
+    module: &mut Module,
+    opt: OptLevel,
+    threads: usize,
+    after_inline: &mut dyn FnMut(),
+) -> Result<(), BackendError> {
+    verify_module(module).map_err(BackendError::Verify)?;
+    if opt == OptLevel::Speed {
+        nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+        verify_module(module).map_err(BackendError::Verify)?;
+    }
+    Ok(())
+}
+
+pub fn generate_module_threads(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let compiled = generate_functions_threads(module, target, opt, threads)?;
+    write_object_with(module, target, &compiled, precompiled)
+}
+
+pub fn generate_functions_threads(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    threads: usize,
+) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
+    assert!(threads >= 1);
+    let count = module.funcs.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut parts: Vec<Vec<(usize, Result<CompiledFunction, BackendError>)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads.min(count.max(1)))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut generator = code_generator(target);
+                    let mut done = Vec::new();
+                    loop {
+                        let start = next.fetch_add(CODEGEN_CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
+                        if start >= count {
+                            break;
+                        }
+                        for index in start..(start + CODEGEN_CHUNK_FUNCTIONS).min(count) {
+                            if module.funcs[index].body.is_none() {
+                                continue;
+                            }
+                            done.push((index, generator.compile_function(module, FuncId::new(index), opt)));
+                        }
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            parts.push(worker.join().expect("codegen worker panicked"));
+        }
+    });
+    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
+    let mut first_error: Option<(usize, BackendError)> = None;
+    for (index, result) in parts.into_iter().flatten() {
+        match result {
+            Ok(code) => {
+                check_code(&module.funcs[index].name, &code)?;
+                compiled[index] = Some(code);
+            }
+            Err(error) => {
+                if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
+                    first_error = Some((index, error));
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    Ok(compiled)
+}
+
+pub const CODEGEN_CHUNK_FUNCTIONS: usize = 8;
+
+fn check_code(symbol: &str, code: &CompiledFunction) -> Result<(), BackendError> {
+    if !code.align.is_power_of_two() || code.align > FUNCTION_ALIGN_BYTES_MAX {
+        return Err(BackendError::BadCode {
+            symbol: symbol.to_string(),
+            what: format!("alignment {}", code.align),
+        });
+    }
+    for reloc in &code.relocs {
+        if reloc.offset >= code.code.len() as u64 {
+            return Err(BackendError::BadCode {
+                symbol: symbol.to_string(),
+                what: format!("relocation at {}", reloc.offset),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn compile_module_with(
     module: &Module,
     target: Target,
@@ -276,8 +406,43 @@ pub fn write_object_with(
     compiled: &[Option<CompiledFunction>],
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
+    write_object_sections(module, target, compiled, precompiled, false)
+}
+
+struct Sections {
+    merged: bool,
+    shared: BTreeMap<String, SectionId>,
+}
+
+impl Sections {
+    fn get(&mut self, object: &mut Object, merged_name: &str, own_name: String, kind: SectionKind, align: u64) -> SectionId {
+        if !self.merged {
+            return object.add_section(&own_name, kind, align);
+        }
+        if let Some(id) = self.shared.get(merged_name) {
+            let section = object.section_mut(*id);
+            section.align_bytes = section.align_bytes.max(align);
+            return *id;
+        }
+        let id = object.add_section(merged_name, kind, align);
+        self.shared.insert(merged_name.to_string(), id);
+        id
+    }
+}
+
+pub fn write_object_sections(
+    module: &Module,
+    target: Target,
+    compiled: &[Option<CompiledFunction>],
+    precompiled: &BTreeMap<String, Precompiled>,
+    merged: bool,
+) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let mut object = Object::new(target);
+    let mut sections = Sections {
+        merged,
+        shared: BTreeMap::new(),
+    };
     let mut func_symbols: Vec<SymbolId> = Vec::with_capacity(module.funcs.len());
     let mut func_sections = Vec::with_capacity(module.funcs.len());
     let mut precompiled_sections = Vec::new();
@@ -285,7 +450,7 @@ pub fn write_object_with(
         let Some(code) = code else {
             if let Some(helper) = precompiled.get(&function.name) {
                 assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, 16);
+                let section = sections.get(&mut object, ".text", format!(".text.{}", function.name), SectionKind::Text, 16);
                 let offset = object.append(section, &helper.code, 16);
                 assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                 let symbol = object.define(
@@ -306,7 +471,13 @@ pub fn write_object_with(
             func_sections.push(None);
             continue;
         };
-        let section = object.add_section(&format!(".text.{}", function.name), SectionKind::Text, code.align);
+        let section = sections.get(
+            &mut object,
+            ".text",
+            format!(".text.{}", function.name),
+            SectionKind::Text,
+            code.align,
+        );
         let offset = object.append(section, &code.code, code.align);
         let symbol = object.define(
             &function.name,
@@ -353,7 +524,12 @@ pub fn write_object_with(
             }
             Some(name) => (name.to_string(), section_kind),
         };
-        let section = object.add_section(&section_name, section_kind, align);
+        let merged_name = if data.section.is_some() {
+            section_name.clone()
+        } else {
+            prefix.to_string()
+        };
+        let section = sections.get(&mut object, &merged_name, section_name, section_kind, align);
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append(section, &vec![0u8; *size as usize], align),
@@ -368,6 +544,22 @@ pub fn write_object_with(
         SymbolRef::Func(func) => func_symbols[func.index()],
         SymbolRef::Data(data) => data_symbols[data.index()],
     };
+    let mut by_name: std::collections::HashMap<&str, SymbolRef> =
+        std::collections::HashMap::with_capacity(module.funcs.len() + module.datas.len());
+    for (index, data) in module.datas.iter().enumerate().rev() {
+        by_name.insert(data.name.as_str(), SymbolRef::Data(nanorust_ir::DataId::new(index)));
+    }
+    for (index, function) in module.funcs.iter().enumerate().rev() {
+        by_name.insert(function.name.as_str(), SymbolRef::Func(FuncId::new(index)));
+    }
+    let as_func = |symbol: SymbolRef| match symbol {
+        SymbolRef::Func(func) => Some(func),
+        SymbolRef::Data(_) => None,
+    };
+    let as_data = |symbol: SymbolRef| match symbol {
+        SymbolRef::Data(data) => Some(data),
+        SymbolRef::Func(_) => None,
+    };
     let mut externs: BTreeMap<String, SymbolId> = BTreeMap::new();
     for code in compiled.iter().flatten() {
         for target in code.relocs.iter().map(|reloc| &reloc.target).chain(code.personality.iter()) {
@@ -377,7 +569,10 @@ pub fn write_object_with(
             if externs.contains_key(name) {
                 continue;
             }
-            let symbol = match (module.func_by_name(name), module.data_by_name(name)) {
+            let symbol = match (
+                by_name.get(name.as_str()).copied().and_then(as_func),
+                by_name.get(name.as_str()).copied().and_then(as_data),
+            ) {
                 (Some(func), _) => func_symbols[func.index()],
                 (None, Some(data)) => data_symbols[data.index()],
                 (None, None) => object.import(name, SymbolKind::Func),
@@ -388,7 +583,10 @@ pub fn write_object_with(
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
             assert!(reloc.offset + 4 <= helper.code.len() as u64);
-            let symbol = match (module.func_by_name(&reloc.symbol), module.data_by_name(&reloc.symbol)) {
+            let symbol = match (
+                by_name.get(reloc.symbol.as_str()).copied().and_then(as_func),
+                by_name.get(reloc.symbol.as_str()).copied().and_then(as_data),
+            ) {
                 (Some(func), _) => func_symbols[func.index()],
                 (None, Some(data)) => data_symbols[data.index()],
                 (None, None) => *externs
@@ -438,7 +636,13 @@ pub fn write_object_with(
         } else {
             let bytes = nanorust_object::unwind::lsda(&code.call_sites);
             let name = &module.funcs[index].name;
-            let section = object.add_section(&format!(".gcc_except_table.{name}"), SectionKind::ReadOnly, 4);
+            let section = sections.get(
+                &mut object,
+                ".gcc_except_table",
+                format!(".gcc_except_table.{name}"),
+                SectionKind::ReadOnly,
+                4,
+            );
             let offset = object.append(section, &bytes, 4);
             Some(object.define(
                 &format!("__nanorust_lsda.{index}"),

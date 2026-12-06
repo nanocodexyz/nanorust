@@ -76,6 +76,8 @@ pub enum Canary {
     LinkRelativeAddend,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
+    LtoPruneIgnoresKeep,
+    OptParallelStaleCost,
 }
 
 impl Check {
@@ -175,6 +177,8 @@ impl Canary {
         Canary::LinkRelativeAddend,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
+        Canary::LtoPruneIgnoresKeep,
+        Canary::OptParallelStaleCost,
     ];
 
     pub fn name(self) -> &'static str {
@@ -237,6 +241,8 @@ impl Canary {
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
             Canary::LinkRelativeAddend => "link-relative-addend",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
+            Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
+            Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
         }
     }
 
@@ -258,6 +264,8 @@ impl Canary {
             | Canary::OptLicm
             | Canary::OptUnroll
             | Canary::OptThread
+            | Canary::LtoPruneIgnoresKeep
+            | Canary::OptParallelStaleCost
             | Canary::OptSroaCopy
             | Canary::OptNoAlias
             | Canary::OptFill => Check::Opt,

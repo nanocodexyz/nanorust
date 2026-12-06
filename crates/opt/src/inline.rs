@@ -243,10 +243,43 @@ impl Tarjan<'_> {
     }
 }
 
-pub fn inlinable(module: &Module, callee: FuncId) -> bool {
+trait Source {
+    fn body(&self, func: FuncId) -> Option<&Body>;
+    fn cost(&self, func: FuncId) -> u32;
+}
+
+struct InModule<'a> {
+    module: &'a Module,
+    costs: &'a [u32],
+}
+
+impl Source for InModule<'_> {
+    fn body(&self, func: FuncId) -> Option<&Body> {
+        self.module.func(func).body.as_ref()
+    }
+
+    fn cost(&self, func: FuncId) -> u32 {
+        self.costs[func.index()]
+    }
+}
+
+struct Finished<'a> {
+    done: &'a [std::sync::OnceLock<(Body, u32)>],
+}
+
+impl Source for Finished<'_> {
+    fn body(&self, func: FuncId) -> Option<&Body> {
+        self.done[func.index()].get().map(|(body, _)| body)
+    }
+
+    fn cost(&self, func: FuncId) -> u32 {
+        self.done[func.index()].get().map_or(u32::MAX, |(_, cost)| *cost)
+    }
+}
+
+fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
     let function = module.func(callee);
-    function.body.is_some()
-        && matches!(function.linkage, Linkage::Local | Linkage::Export)
+    matches!(function.linkage, Linkage::Local | Linkage::Export)
         && function.sig.variadic.is_none()
         && function.sig.call_conv == nanorust_ir::CallConv::C
         && function
@@ -268,7 +301,7 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
             let Some(mut body) = module.funcs[func.index()].body.take() else {
                 continue;
             };
-            inline_into(module, &graph, &costs, func, &mut body);
+            inline_into(module, &graph, &InModule { module, costs: &costs }, func, &mut body);
             early(module, func, &mut body);
             costs[func.index()] = cost(&body);
             module.funcs[func.index()].body = Some(body);
@@ -276,7 +309,120 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
     }
 }
 
-fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId, body: &mut Body) {
+type SccMembers = Vec<(FuncId, Option<Body>)>;
+
+pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module, FuncId, &mut Body) + Sync)) {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    assert!(threads >= 1);
+    let graph = call_graph(module);
+    let scc_count = graph.order.len();
+    let pending: Vec<AtomicU32> = (0..scc_count).map(|_| AtomicU32::new(0)).collect();
+    let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); scc_count];
+    for (scc, members) in graph.order.iter().enumerate() {
+        let mut callees: Vec<u32> = Vec::new();
+        for func in members {
+            let Some(body) = &module.funcs[func.index()].body else {
+                continue;
+            };
+            for callee in direct_callees(body) {
+                let other = graph.scc[callee.index()];
+                if other as usize != scc {
+                    callees.push(other);
+                }
+            }
+        }
+        callees.sort_unstable();
+        callees.dedup();
+        pending[scc].store(callees.len() as u32, Ordering::Relaxed);
+        for other in callees {
+            dependents[other as usize].push(scc as u32);
+        }
+    }
+    let tasks: Vec<std::sync::Mutex<SccMembers>> = graph
+        .order
+        .iter()
+        .map(|members| std::sync::Mutex::new(members.iter().map(|func| (*func, module.funcs[func.index()].body.take())).collect()))
+        .collect();
+    let done: Vec<std::sync::OnceLock<(Body, u32)>> = (0..module.funcs.len()).map(|_| std::sync::OnceLock::new()).collect();
+    let ready: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(
+        (0..scc_count as u32)
+            .rev()
+            .filter(|scc| pending[*scc as usize].load(Ordering::Relaxed) == 0)
+            .collect(),
+    );
+    let wake = std::sync::Condvar::new();
+    let remaining = AtomicUsize::new(scc_count);
+    {
+        let shared: &Module = module;
+        let source = Finished { done: &done };
+        let graph_ref = &graph;
+        let run = || loop {
+            let scc = {
+                let mut queue = ready.lock().expect("ready queue");
+                loop {
+                    if let Some(scc) = queue.pop() {
+                        break Some(scc);
+                    }
+                    if remaining.load(Ordering::Acquire) == 0 {
+                        break None;
+                    }
+                    queue = wake.wait(queue).expect("ready queue");
+                }
+            };
+            let Some(scc) = scc else {
+                wake.notify_all();
+                return;
+            };
+            let mut members = std::mem::take(&mut *tasks[scc as usize].lock().expect("each task has one owner"));
+            for (func, body) in members.iter_mut() {
+                let Some(body) = body else {
+                    continue;
+                };
+                inline_into(shared, graph_ref, &source, *func, body);
+                early(shared, *func, body);
+            }
+            for (func, body) in members {
+                if let Some(body) = body {
+                    let body_cost = if nanorust_sim_core::armed(nanorust_sim_core::Canary::OptParallelStaleCost) {
+                        0
+                    } else {
+                        cost(&body)
+                    };
+                    assert!(done[func.index()].set((body, body_cost)).is_ok(), "each function finishes once");
+                }
+            }
+            let mut newly = Vec::new();
+            for dependent in &dependents[scc as usize] {
+                if pending[*dependent as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    newly.push(*dependent);
+                }
+            }
+            let left = remaining.fetch_sub(1, Ordering::AcqRel) - 1;
+            assert!(left < scc_count);
+            let mut queue = ready.lock().expect("ready queue");
+            queue.extend(newly);
+            drop(queue);
+            let _ = left;
+            wake.notify_all();
+        };
+        if threads == 1 {
+            run();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 0..threads.min(scc_count.max(1)) {
+                    scope.spawn(run);
+                }
+            });
+        }
+    }
+    for (index, slot) in done.into_iter().enumerate() {
+        if let Some((body, _)) = slot.into_inner() {
+            module.funcs[index].body = Some(body);
+        }
+    }
+}
+
+fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller: FuncId, body: &mut Body) {
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -307,7 +453,7 @@ fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId
             if !should_inline(
                 module,
                 graph,
-                costs,
+                source,
                 caller,
                 callee,
                 is_invoke,
@@ -318,7 +464,7 @@ fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId
                 position += 1;
                 continue;
             }
-            let callee_body = module.func(callee).body.as_ref().expect("inlinable callee has a body");
+            let callee_body = source.body(callee).expect("inlinable callee has a body");
             let added = crate::util::placed_insts(callee_body);
             if size + added > budget {
                 position += 1;
@@ -336,7 +482,7 @@ fn inline_into(module: &Module, graph: &CallGraph, costs: &[u32], caller: FuncId
 fn should_inline(
     module: &Module,
     graph: &CallGraph,
-    costs: &[u32],
+    source: &impl Source,
     caller: FuncId,
     callee: FuncId,
     is_invoke: bool,
@@ -344,18 +490,20 @@ fn should_inline(
     caller_body: &Body,
     args: &[Value],
 ) -> bool {
-    if callee == caller || graph.scc[callee.index()] == graph.scc[caller.index()] || !inlinable(module, callee) {
+    if callee == caller || graph.scc[callee.index()] == graph.scc[caller.index()] || !signature_inlinable(module, callee) {
         return false;
     }
+    let Some(callee_body) = source.body(callee) else {
+        return false;
+    };
     let (caller_function, callee_function) = (module.func(caller), module.func(callee));
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
-    let callee_body = module.func(callee).body.as_ref().expect("checked");
     if is_invoke && calls_anything(callee_body) {
         return false;
     }
-    let cost = costs[callee.index()];
+    let cost = source.cost(callee);
     if cold {
         return cost <= INLINE_COLD_COST_MAX;
     }

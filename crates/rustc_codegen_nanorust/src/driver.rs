@@ -25,6 +25,41 @@ pub struct NanoModule {
     pub lower_only: bool,
     pub codegen: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub threads: usize,
+    pub optimized: bool,
+}
+
+pub const LTO_THREADS_MAX: usize = 64;
+pub const LIBRARY_THREADS_MAX: usize = 8;
+
+fn library_threads() -> usize {
+    lto_threads().min(LIBRARY_THREADS_MAX)
+}
+
+pub fn lto_threads() -> usize {
+    if let Some(value) = std::env::var("NANORUST_BACKEND_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return value.clamp(1, LTO_THREADS_MAX);
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, LTO_THREADS_MAX)
+}
+
+pub static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn since_start(what: &str) {
+    if let Some(start) = STARTED.get() {
+        timing(&format!("{what} (since rustc start)"), *start);
+    }
+}
+
+pub fn timing(what: &str, start: std::time::Instant) {
+    if env_flag("NANORUST_TIMING") {
+        eprintln!("nanorust: timing: {what} {:.3}s", start.elapsed().as_secs_f64());
+    }
 }
 
 pub struct NanoBuffer(std::sync::Mutex<Option<NanoModule>>);
@@ -54,6 +89,8 @@ fn new_module(
         lower_only: env_flag("NANORUST_LOWER_ONLY"),
         codegen: std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"),
         precompiled,
+        threads: 1,
+        optimized: false,
     }
 }
 
@@ -65,7 +102,7 @@ fn lower_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> NanoModule {
     new_module(tcx, mcx.module, mcx.precompiled)
 }
 
-fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
+fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
     if let Some(dir) = &module.dump {
         let _ = std::fs::create_dir_all(dir);
         let path = dir.join(format!("{name}.nir"));
@@ -80,16 +117,63 @@ fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name
             function.linkage = nanorust_ir::Linkage::Import;
         }
         nanorust_backend::write_object(&imports, module.target, &compiled).map_err(|error| error.to_string())?
+    } else if ir_only(cgcx, module.target) {
+        let start = std::time::Instant::now();
+        if !module.optimized {
+            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, library_threads())
+                .map_err(|error| error.to_string())?;
+        }
+        let payload = crate::lto::serialize(&module.module, &module.precompiled);
+        let bytes =
+            nanorust_backend::write_ir_object(module.target, crate::lto::IR_SECTION, &payload).map_err(|error| error.to_string())?;
+        if start.elapsed().as_millis() > 200 {
+            timing(&format!("ir-only {name} ({} bytes)", payload.len()), start);
+        }
+        bytes
     } else if !module.codegen {
         return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
-        let compiled = match crate::fncache::open() {
-            Some((store, salt)) => {
-                crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
+        let module_optimized = module.optimized;
+        let result = if module.threads > 1 {
+            let NanoModule {
+                module: mut ir,
+                target,
+                opt,
+                precompiled,
+                threads,
+                ..
+            } = module;
+            let start = std::time::Instant::now();
+            let functions = ir.funcs.len();
+            let mut inline_done = start;
+            let optimized = if module_optimized {
+                Ok(())
+            } else {
+                nanorust_backend::optimize_module_marked(&mut ir, opt, threads, &mut || {
+                    timing("inline and early passes", start);
+                    inline_done = std::time::Instant::now();
+                })
+            };
+            optimized.and_then(|()| {
+                timing("late passes", inline_done);
+                timing(&format!("optimize {name} ({functions} functions, {threads} threads)"), start);
+                let start = std::time::Instant::now();
+                let compiled = nanorust_backend::generate_functions_threads(&ir, target, opt, threads)?;
+                timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
+                let start = std::time::Instant::now();
+                let bytes = nanorust_backend::write_object_sections(&ir, target, &compiled, &precompiled, true);
+                timing("write object", start);
+                bytes
+            })
+        } else {
+            match crate::fncache::open() {
+                Some((store, salt)) => {
+                    crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
+                }
+                None => nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled),
             }
-            None => nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled),
         };
-        match compiled {
+        match result {
             Ok(bytes) => bytes,
             Err(nanorust_backend::BackendError::Unsupported { symbol, what }) => {
                 return Err(format!("{UNSUPPORTED_PREFIX} {what} (in {symbol})"));
@@ -108,6 +192,84 @@ fn emit_module(cgcx: &CodegenContext, module: NanoModule, kind: ModuleKind, name
         bytecode: None,
         assembly: None,
         llvm_ir: None,
+    })
+}
+
+fn ir_only(cgcx: &CodegenContext, target: Target) -> bool {
+    cgcx.use_linker_plugin_lto
+        && target != Target::Aarch64Darwin
+        && !cgcx.crate_types.is_empty()
+        && cgcx.crate_types.iter().all(|kind| *kind == rustc_structures::CrateType::Rlib)
+        && std::env::var("NANORUST_IR_LIBRARIES").map_or(true, |value| value != "0")
+}
+
+fn merge_for_lto(
+    parts: Vec<NanoModule>,
+    exported_symbols_for_lto: &[String],
+    each_linked_rlib_for_lto: &[PathBuf],
+) -> Result<NanoModule, String> {
+    let Some(first) = parts.first() else {
+        return Err("nanorust: -C lto without modules".to_string());
+    };
+    let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
+    let threads = lto_threads();
+    since_start("crate modules lowered");
+    let start = std::time::Instant::now();
+    let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
+    timing(&format!("load {} upstream IR units", upstream.units.len()), start);
+    let mut precompiled = std::collections::BTreeMap::new();
+    let mut own: Vec<Module> = Vec::with_capacity(parts.len());
+    for part in parts {
+        own.push(part.module);
+        precompiled.extend(part.precompiled);
+    }
+    let start = std::time::Instant::now();
+    let mut own =
+        nanorust_ir::link_modules_owned(own).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
+    nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+    timing(&format!("optimize own modules ({} functions)", own.funcs.len()), start);
+    let mut ir: Vec<Module> = Vec::with_capacity(1 + upstream.units.len());
+    ir.push(own);
+    let merged_upstream = !upstream.units.is_empty();
+    for (module, helpers) in upstream.units {
+        ir.push(module);
+        precompiled.extend(helpers);
+    }
+    let start = std::time::Instant::now();
+    let mut linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
+    timing(&format!("link {} functions", linked.funcs.len()), start);
+    let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
+    if merged_upstream && !foreign && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+        let start = std::time::Instant::now();
+        let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
+        let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
+        let roots: Vec<String> = precompiled
+            .iter()
+            .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let stats = nanorust_ir::internalize_and_prune(&mut linked, &keep, &roots);
+        timing(
+            &format!(
+                "prune: {} internalized, {} functions and {} data removed, {} functions left",
+                stats.internalized,
+                stats.removed_funcs,
+                stats.removed_datas,
+                linked.funcs.len()
+            ),
+            start,
+        );
+    }
+    Ok(NanoModule {
+        module: linked,
+        target,
+        opt,
+        dump,
+        lower_only,
+        codegen,
+        precompiled,
+        threads,
+        optimized: true,
     })
 }
 
@@ -151,8 +313,8 @@ impl WriteBackendMethods for Driver {
         cgcx: &CodegenContext,
         shared_emitter: &SharedEmitter,
         _tm_factory: TargetMachineFactoryFn<Self>,
-        _exported_symbols_for_lto: &[String],
-        _each_linked_rlib_for_lto: &[PathBuf],
+        exported_symbols_for_lto: &[String],
+        each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<FatLtoInput<Self>>,
     ) -> CompiledModule {
         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
@@ -169,30 +331,8 @@ impl WriteBackendMethods for Driver {
                 )),
             }
         }
-        let Some(first) = parts.first() else {
-            dcx.handle().fatal("nanorust: -C lto without modules");
-        };
-        let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
-        let ir: Vec<Module> = parts.iter().map(|part| part.module.clone()).collect();
-        let linked = match nanorust_ir::link_modules(&ir) {
-            Ok(linked) => linked,
-            Err(error) => dcx
-                .handle()
-                .fatal(format!("nanorust: linking the crate's modules for -C lto: {error}")),
-        };
-        let mut precompiled = std::collections::BTreeMap::new();
-        for part in parts {
-            precompiled.extend(part.precompiled);
-        }
-        let module = NanoModule {
-            module: linked,
-            target,
-            opt,
-            dump,
-            lower_only,
-            codegen,
-            precompiled,
-        };
+        let module =
+            merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).unwrap_or_else(|error| dcx.handle().fatal(error));
         let name = name.unwrap_or_else(|| "lto".to_string());
         emit_module(cgcx, module, ModuleKind::Regular, format!("{name}.lto")).unwrap_or_else(|error| dcx.handle().fatal(error))
     }
@@ -202,8 +342,8 @@ impl WriteBackendMethods for Driver {
         _prof: &SelfProfilerRef,
         _incr_comp_session: Option<&BorrowedIncrCompSession>,
         dcx: rustc_errors::DiagCtxtHandle<'_>,
-        _exported_symbols_for_lto: &[String],
-        _each_linked_rlib_for_lto: &[PathBuf],
+        exported_symbols_for_lto: &[String],
+        each_linked_rlib_for_lto: &[PathBuf],
         modules: Vec<ThinLtoInput<Self>>,
     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
         let mut parts: Vec<NanoModule> = Vec::with_capacity(modules.len());
@@ -224,28 +364,7 @@ impl WriteBackendMethods for Driver {
             };
             parts.push(module);
         }
-        let Some(first) = parts.first() else {
-            dcx.fatal("nanorust: thin LTO without modules");
-        };
-        let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
-        let ir: Vec<Module> = parts.iter().map(|part| part.module.clone()).collect();
-        let linked = match nanorust_ir::link_modules(&ir) {
-            Ok(linked) => linked,
-            Err(error) => dcx.fatal(format!("nanorust: linking the crate's modules for thin LTO: {error}")),
-        };
-        let mut precompiled = std::collections::BTreeMap::new();
-        for part in parts {
-            precompiled.extend(part.precompiled);
-        }
-        let merged = NanoModule {
-            module: linked,
-            target,
-            opt,
-            dump,
-            lower_only,
-            codegen,
-            precompiled,
-        };
+        let merged = merge_for_lto(parts, exported_symbols_for_lto, each_linked_rlib_for_lto).unwrap_or_else(|error| dcx.fatal(error));
         let name = std::ffi::CString::new(format!("{}.lto", name.unwrap_or_else(|| "thin".to_string()))).expect("module names have no NUL");
         let shared = Arc::new(ThinShared {
             data: (),

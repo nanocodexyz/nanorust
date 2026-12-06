@@ -29,6 +29,7 @@ mod driver;
 mod fncache;
 mod intrinsics;
 mod lower;
+mod lto;
 mod module;
 mod monocache;
 mod neon;
@@ -75,6 +76,7 @@ impl CodegenBackend for NanorustBackend {
     }
 
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+        driver::STARTED.get_or_init(std::time::Instant::now);
         if target_of(&sess.target.llvm_target).is_none() {
             sess.dcx().fatal(format!("{UNSUPPORTED_PREFIX} target {}", sess.target.llvm_target));
         }
@@ -114,6 +116,9 @@ impl CodegenBackend for NanorustBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if tcx.sess.lto() != rustc_session::config::Lto::No {
+            driver::since_start("front end done");
+        }
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
     }
 
@@ -142,6 +147,7 @@ impl CodegenBackend for NanorustBackend {
         let staticlib_rlibs = upstream_rlibs(sess, &crate_info, Some(rustc_structures::CrateType::StaticLib));
         let crate_name = crate_info.local_crate_name;
         relink_upstream_objects(sess, &mut crate_info);
+        let start = std::time::Instant::now();
         rustc_codegen_ssa::back::link::link_binary(
             sess,
             &rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder,
@@ -151,6 +157,9 @@ impl CodegenBackend for NanorustBackend {
             outputs,
             self.name(),
         );
+        if sess.lto() != rustc_session::config::Lto::No {
+            driver::timing("link", start);
+        }
         if !staticlib_rlibs.is_empty() {
             restore_staticlib_objects(sess, outputs, crate_name, &staticlib_rlibs);
         }
@@ -190,7 +199,7 @@ fn upstream_rlibs(sess: &Session, info: &CrateInfo, only: Option<rustc_structure
             let Some(rlib) = info.used_crate_source.get(&cnum).and_then(|source| source.rlib.clone()) else {
                 continue;
             };
-            if !rlibs.contains(&rlib) {
+            if !rlibs.contains(&rlib) && !crate::lto::rlib_has_ir(&rlib) {
                 rlibs.push(rlib);
             }
         }

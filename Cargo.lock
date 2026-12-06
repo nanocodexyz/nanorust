@@ -76,6 +76,9 @@ dependencies = [
 [[package]]
 name = "nanorust-ir"
 version = "0.1.0"
+dependencies = [
+ "nanorust-sim-core",
+]
 
 [[package]]
 name = "nanorust-ld"
