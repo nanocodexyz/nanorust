@@ -3,12 +3,14 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::{Canary, armed};
 
-pub const INLINE_COST_MAX: u32 = 40;
-pub const INLINE_HINT_COST_MAX: u32 = 60;
+pub const INLINE_COST_MAX: u32 = 80;
+pub const INLINE_HINT_COST_MAX: u32 = 150;
+pub const INLINE_ALWAYS_COST_MAX: u32 = 400;
 pub const INLINE_SITE_COST_FACTOR: u32 = 4;
 pub const INLINE_SLOT_ARG_BONUS: u32 = 8;
-pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 400;
+pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 600;
 pub const INLINE_COLD_COST_MAX: u32 = 4;
+pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 50_000;
 pub const CALLER_GROWTH_FACTOR: usize = 4;
 pub const CALLER_GROWTH_SLACK: usize = 2000;
@@ -22,11 +24,26 @@ fn inst_cost(body: &Body, inst: Inst) -> u32 {
     }
 }
 
+fn is_cold_block(body: &Body, block: Block) -> bool {
+    if body.blocks[block.index()].cold {
+        return true;
+    }
+    matches!(
+        body.terminator(block).map(|inst| body.insts[inst.index()]),
+        Some(InstData::Trap | InstData::Unreachable)
+    )
+}
+
 fn block_cost(body: &Body, block: Block) -> u32 {
-    body.blocks[block.index()]
+    let raw = body.blocks[block.index()]
         .insts
         .iter()
-        .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)))
+        .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)));
+    if is_cold_block(body, block) {
+        raw.min(INLINE_COLD_BLOCK_COST_MAX)
+    } else {
+        raw
+    }
 }
 
 pub fn cost(body: &Body) -> u32 {
@@ -104,13 +121,35 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
     total.saturating_sub(INLINE_SLOT_ARG_BONUS.saturating_mul(slot_args))
 }
 
-fn calls_anything(body: &Body) -> bool {
+fn has_unwind(body: &Body) -> bool {
     body.layout.iter().any(|block| {
-        body.blocks[block.index()]
-            .insts
-            .iter()
-            .any(|inst| matches!(body.insts[inst.index()], InstData::Call { .. } | InstData::Invoke { .. }))
+        body.blocks[block.index()].catch
+            || body.blocks[block.index()]
+                .insts
+                .iter()
+                .any(|inst| matches!(body.insts[inst.index()], InstData::Invoke { .. }))
     })
+}
+
+fn reachable_blocks(body: &Body) -> Vec<bool> {
+    let mut seen = vec![false; body.blocks.len()];
+    if body.layout.is_empty() {
+        return seen;
+    }
+    let entry = body.entry();
+    let mut stack = vec![entry];
+    seen[entry.index()] = true;
+    while let Some(block) = stack.pop() {
+        let Some(term) = body.terminator(block) else { continue };
+        crate::cfg::for_each_successor(body, term, &mut |call: BlockCall| {
+            let target = body.block_calls[call.index()].block;
+            if !seen[target.index()] {
+                seen[target.index()] = true;
+                stack.push(target);
+            }
+        });
+    }
+    seen
 }
 
 pub struct CallGraph {
@@ -428,9 +467,13 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
         .max(original + CALLER_GROWTH_SLACK)
         .min(CALLER_INSTS_MAX);
     let mut size = original;
+    let mut reachable = reachable_blocks(body);
     let mut work: Vec<Block> = body.layout.clone();
     work.reverse();
     while let Some(block) = work.pop() {
+        if !reachable.get(block.index()).copied().unwrap_or(false) {
+            continue;
+        }
         let mut position = 0;
         while position < body.blocks[block.index()].insts.len() {
             let inst = body.blocks[block.index()].insts[position];
@@ -471,8 +514,14 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
                 continue;
             }
             size += added;
-            let cont = inline_site(body, block, position, callee_body);
-            work.push(cont);
+            let (cont, cont_reachable) = inline_site(body, block, position, callee_body);
+            if cont_reachable {
+                if cont.index() >= reachable.len() {
+                    reachable.resize(cont.index() + 1, false);
+                }
+                reachable[cont.index()] = true;
+                work.push(cont);
+            }
             break;
         }
     }
@@ -500,17 +549,18 @@ fn should_inline(
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
-    if is_invoke && calls_anything(callee_body) {
+    if is_invoke && has_unwind(callee_body) {
         return false;
     }
     let cost = source.cost(callee);
     if cold {
         return cost <= INLINE_COLD_COST_MAX;
     }
-    let limit = if callee_function.inline == nanorust_ir::InlineHint::Hint {
-        INLINE_HINT_COST_MAX
-    } else {
-        INLINE_COST_MAX
+    let limit = match callee_function.inline {
+        nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
+        nanorust_ir::InlineHint::Hint => INLINE_HINT_COST_MAX,
+        nanorust_ir::InlineHint::None => INLINE_COST_MAX,
+        nanorust_ir::InlineHint::Never => return false,
     };
     if cost <= limit {
         return true;
@@ -555,12 +605,16 @@ impl Cloner<'_> {
     }
 }
 
-fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) -> Block {
+fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) -> (Block, bool) {
     let call_inst = body.blocks[block.index()].insts[position];
     let call_data = body.insts[call_inst.index()];
-    let (args, normal) = match call_data {
-        InstData::Call { args, .. } => (body.list(args).to_vec(), None),
-        InstData::Invoke { args, normal, .. } => (body.list(args).to_vec(), Some(normal)),
+    let (args, normal, cleanup_info) = match call_data {
+        InstData::Call { args, .. } => (body.list(args).to_vec(), None, None),
+        InstData::Invoke { args, normal, cleanup, .. } => {
+            let target = body.block_call(cleanup).block;
+            let cargs = body.block_call_args(cleanup).to_vec();
+            (body.list(args).to_vec(), Some(normal), Some((target, cargs)))
+        }
         _ => unreachable!("inline site is a call"),
     };
     let results = body.inst_results(call_inst).to_vec();
@@ -597,8 +651,12 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
     for (param, arg) in callee.block_params(entry).iter().zip(&args) {
         cloner.values[param.index()] = *arg;
     }
+    let callee_reachable = reachable_blocks(callee);
     let mut new_blocks = Vec::with_capacity(callee.layout.len());
     for src_block in &callee.layout {
+        if !callee_reachable[src_block.index()] {
+            continue;
+        }
         let dst_block = body.make_block();
         body.blocks[dst_block.index()].cold = callee.blocks[src_block.index()].cold;
         body.blocks[dst_block.index()].catch = callee.blocks[src_block.index()].catch;
@@ -612,7 +670,11 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
         }
     }
     let mut pending: Vec<(Inst, Inst)> = Vec::new();
+    let mut has_return = false;
     for src_block in &callee.layout {
+        if !callee_reachable[src_block.index()] {
+            continue;
+        }
         let dst_block = cloner.blocks[src_block.index()];
         for src_inst in &callee.blocks[src_block.index()].insts {
             let types: Vec<nanorust_ir::Type> = callee
@@ -681,6 +743,7 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
                 table: cloner.table(body, table),
             },
             InstData::Return { args } => {
+                has_return = true;
                 let values: Vec<Value> = callee.list(args).iter().map(|value| cloner.value(*value)).collect();
                 InstData::Jump {
                     dest: body.make_block_call(cont, &values),
@@ -694,6 +757,48 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
         };
         body.insts[dst_inst.index()] = data;
     }
+    let inserted = if let Some((cleanup_target, cleanup_args)) = cleanup_info {
+        let mut expanded = Vec::with_capacity(new_blocks.len() + 1);
+        for dst_block in new_blocks {
+            let has_call = body.blocks[dst_block.index()]
+                .insts
+                .iter()
+                .any(|inst| matches!(body.insts[inst.index()], InstData::Call { .. }));
+            if !has_call {
+                expanded.push(dst_block);
+                continue;
+            }
+            let insts = std::mem::take(&mut body.blocks[dst_block.index()].insts);
+            let cold = body.blocks[dst_block.index()].cold;
+            let mut cur = dst_block;
+            expanded.push(cur);
+            for inst in insts {
+                if let InstData::Call { callee, args } = body.insts[inst.index()] {
+                    let after = body.make_block();
+                    body.blocks[after.index()].cold = cold;
+                    let normal = body.make_block_call(after, &[]);
+                    let cleanup = body.make_block_call(cleanup_target, &cleanup_args);
+                    body.insts[inst.index()] = InstData::Invoke {
+                        callee,
+                        args,
+                        normal,
+                        cleanup,
+                    };
+                    body.blocks[cur.index()].insts.push(inst);
+                    cur = after;
+                    expanded.push(cur);
+                } else {
+                    body.blocks[cur.index()].insts.push(inst);
+                }
+            }
+        }
+        expanded.push(cont);
+        expanded
+    } else {
+        let mut inserted = new_blocks;
+        inserted.push(cont);
+        inserted
+    };
     let dest = body.make_block_call(cloner.blocks[entry.index()], &[]);
     let jump = body.make_inst(InstData::Jump { dest }, &[]);
     body.blocks[block.index()].insts.push(jump);
@@ -702,10 +807,8 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
         .iter()
         .position(|candidate| *candidate == block)
         .expect("caller block in layout");
-    let mut inserted = new_blocks;
-    inserted.push(cont);
     body.layout.splice(at + 1..at + 1, inserted);
-    cont
+    (cont, has_return)
 }
 
 pub fn is_stub(body: &Body) -> bool {
