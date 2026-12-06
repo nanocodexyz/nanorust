@@ -425,9 +425,84 @@ pub fn run(real: &str, program: &str, args: &[String]) -> i32 {
         log(&config, Some(&context), "failed", elapsed, "");
         return code;
     }
+    if has_pending(Path::new(&context.out_dir)) {
+        defer_record(&context, &program, &stdout, &stderr, started);
+        return 0;
+    }
     match record(&context, &stdout, &stderr, started) {
         Ok(detail) => log(&config, Some(&context), "miss", elapsed, &detail),
         Err(reason) => log(&config, Some(&context), "unstored", elapsed, &reason),
+    }
+    0
+}
+
+fn has_pending(directory: &Path) -> bool {
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(crate::native::PENDING) || name.ends_with(crate::native::COMPILING) {
+                return true;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+fn defer_record(context: &Context, program: &Digest, stdout: &[u8], stderr: &[u8], started: SystemTime) {
+    use std::os::unix::process::CommandExt;
+    let temporary = context.store.layout.tmp().join(temporary_name("script-output"));
+    let mut bytes = (stdout.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(stdout);
+    bytes.extend_from_slice(stderr);
+    if write_atomic(&temporary, &bytes, 0o644).is_err() {
+        return;
+    }
+    let nanos = started
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = Command::new(exe)
+        .args(["__record-script", &program.hex(), &nanos.to_string(), &temporary.to_string_lossy()])
+        .env_remove("NANORUST_WRAPPER")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+pub fn run_deferred(program: &str, nanos: &str, rest: &[String]) -> i32 {
+    let (Some(program), Ok(nanos), Some(temporary)) = (Digest::from_hex(program), nanos.parse::<u128>(), rest.first()) else {
+        return 2;
+    };
+    let config = Config::from_env();
+    let Ok(context) = prepare(&config, &program) else { return 1 };
+    let Ok(bytes) = fs::read(temporary) else { return 1 };
+    let _ = fs::remove_file(temporary);
+    if bytes.len() < 8 {
+        return 1;
+    }
+    let split = 8 + usize::try_from(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
+        .unwrap_or(usize::MAX)
+        .min(bytes.len() - 8);
+    let (stdout, stderr) = (&bytes[8..split], &bytes[split..]);
+    let clock = std::time::Instant::now();
+    while has_pending(Path::new(&context.out_dir)) {
+        if clock.elapsed().as_secs() >= crate::native::WAIT_SECONDS_DEFAULT {
+            return 1;
+        }
+        std::thread::sleep(crate::native::POLL);
+    }
+    let started = SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+    match record(&context, stdout, stderr, started) {
+        Ok(detail) => log(&config, Some(&context), "miss", 0, &format!("deferred {detail}")),
+        Err(reason) => log(&config, Some(&context), "unstored", 0, &format!("deferred {reason}")),
     }
     0
 }

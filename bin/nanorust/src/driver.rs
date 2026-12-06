@@ -219,13 +219,30 @@ fn backend_delegates(config: &Config, backend: &Path) -> bool {
 }
 
 fn rustdoc_link(exe: &Path) -> Option<PathBuf> {
+    named_link(exe, "rustdoc")
+}
+
+fn native_link(home: &Path, exe: &Path, name: &str) -> Option<PathBuf> {
+    let directory = home.join("native");
+    fs::create_dir_all(&directory).ok()?;
+    let link = directory.join(name);
+    if fs::read_link(&link).ok().as_deref() == Some(exe) {
+        return Some(link);
+    }
+    let temporary = directory.join(crate::store::temporary_name(name));
+    std::os::unix::fs::symlink(exe, &temporary).ok()?;
+    fs::rename(&temporary, &link).ok()?;
+    Some(link)
+}
+
+fn named_link(exe: &Path, name: &str) -> Option<PathBuf> {
     let directory = exe.parent()?;
-    let link = directory.join("rustdoc");
+    let link = directory.join(name);
     let target = fs::read_link(exe).unwrap_or_else(|_| exe.to_path_buf());
     if fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
         return Some(link);
     }
-    let temporary = directory.join(crate::store::temporary_name("rustdoc"));
+    let temporary = directory.join(crate::store::temporary_name(name));
     std::os::unix::fs::symlink(&target, &temporary).ok()?;
     fs::rename(&temporary, &link).ok()?;
     Some(link)
@@ -341,6 +358,36 @@ pub fn cargo_command_with(
         && let Some(link) = rustdoc_link(&exe)
     {
         command.env("RUSTDOC", link).env("NANORUST_RUSTDOC", &rustdoc);
+    }
+    let native_variables = [
+        "CC",
+        "CXX",
+        "AR",
+        "TARGET_CC",
+        "TARGET_CXX",
+        "TARGET_AR",
+        "HOST_CC",
+        "HOST_CXX",
+        "HOST_AR",
+    ];
+    let custom_native = std::env::vars().any(|(name, _)| {
+        native_variables.contains(&name.as_str()) || name.starts_with("CC_") || name.starts_with("CXX_") || name.starts_with("AR_")
+    });
+    if !llvm
+        && cfg!(target_os = "linux")
+        && !custom_native
+        && std::env::var("NANORUST_NATIVE_PIPELINE").map_or(true, |value| value != "0")
+        && let (Some(cc), Some(cxx), Some(ar)) = (
+            native_link(&config.home, &real_exe, "nanorust-cc"),
+            native_link(&config.home, &real_exe, "nanorust-c++"),
+            native_link(&config.home, &real_exe, "nanorust-ar"),
+        )
+    {
+        command
+            .env("CC", cc)
+            .env("CXX", cxx)
+            .env("AR", ar)
+            .env("NANORUST_NATIVE_PENDING", "1");
     }
     let host_opt = std::env::var("NANORUST_HOST_OPT").map_or(true, |value| value != "0");
     if let Some(ws) = &ws

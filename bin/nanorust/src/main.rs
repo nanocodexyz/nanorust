@@ -7,6 +7,7 @@ mod fnstore;
 mod http;
 mod incremental;
 mod mirror;
+mod native;
 mod neutral;
 mod noop;
 mod setup;
@@ -90,6 +91,20 @@ fn run(args: &[String]) -> i32 {
     if invoked_as_rustdoc && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC") {
         return wrapper::run_rustdoc(&rustdoc, args);
     }
+    let invoked = std::env::args_os()
+        .next()
+        .and_then(|argv0| {
+            std::path::Path::new(&argv0)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if invoked == "nanorust-cc" || invoked == "nanorust-c++" {
+        return native::cc(&invoked, args);
+    }
+    if invoked == "nanorust-ar" {
+        return native::ar(args);
+    }
     if let Some(first) = args.first()
         && std::env::var_os("NANORUST_WRAPPER").is_some()
         && wrapper::rustdoc_like(first)
@@ -123,6 +138,9 @@ fn run(args: &[String]) -> i32 {
         }
         Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
         Some("__push") => mirror::run_push(&args[1..]),
+        Some("__native-cc") => native::run_cc(&args[1..]),
+        Some("__native-ar") => native::run_ar(&args[1..]),
+        Some("__record-script") if args.len() >= 3 => buildscript::run_deferred(&args[1], &args[2], &args[3..]),
         Some("__incremental-snapshot") => incremental::run_snapshot(&args[1..]),
         Some("__record") => wrapper::run_record(&args[1..]),
         Some("setup") => setup::run(&args[1..]),

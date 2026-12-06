@@ -342,7 +342,34 @@ fn run_streaming_with(
     })
 }
 
+fn native_dirs(args: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let value = if args[index] == "-L" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("-L")
+        };
+        if let Some(path) = value.and_then(|value| value.strip_prefix("native=").or_else(|| value.strip_prefix("all="))) {
+            out.push(PathBuf::from(path));
+        }
+        index += 1;
+    }
+    out
+}
+
+fn wait_native(args: &[String]) {
+    if std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|value| value == "1")
+        && let Err(reason) = crate::native::wait_for(&native_dirs(args))
+    {
+        eprintln!("nanorust: warning: {reason}");
+    }
+}
+
 fn run_streaming(rustc: &str, args: &[String], extra: &[String]) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
+    wait_native(args);
     let streamed = run_streaming_with(rustc, args, extra, &[], &std::collections::BTreeSet::new(), None, false)?;
     Ok((streamed.code, streamed.stdout, streamed.stderr))
 }
@@ -424,6 +451,7 @@ fn compile_pipelined(rustc: &str, args: &[String], extra: &[String], backend: &s
         };
     }
     let shown: std::collections::BTreeSet<Vec<u8>> = attempt.stderr.split_inclusive(|byte| *byte == b'\n').map(<[u8]>::to_vec).collect();
+    wait_native(args);
     match run_streaming_with(rustc, args, &with_backend, &[("NANORUST_DELEGATE_LLVM", "1")], &shown, None, false) {
         Ok(rerun) => Compiled {
             code: rerun.code,
