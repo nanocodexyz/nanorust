@@ -976,8 +976,13 @@ pub fn emit_function(
         } else {
             order.get(at + 1).copied()
         };
+        let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < block.insts_start);
         for inst in block.insts_start..block.insts_end {
-            let inst_edits = allocation.inst_edits(inst);
+            let edit_first = edit_cursor;
+            while edit_cursor < allocation.edits.len() && allocation.edits[edit_cursor].inst == inst {
+                edit_cursor += 1;
+            }
+            let inst_edits = &allocation.edits[edit_first..edit_cursor];
             for edit in inst_edits.iter().filter(|edit| !edit.after) {
                 emitter.edit_move(edit.class, edit.from, edit.to, &mut mirrors);
             }

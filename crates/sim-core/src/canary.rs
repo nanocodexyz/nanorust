@@ -38,6 +38,7 @@ pub enum Canary {
     X86EncodeRexBase,
     AllocatorIgnoresClobbers,
     AllocatorBackEdgeLiveness,
+    AllocatorIgnoresInactive,
     VerifyKeepsDurations,
     VerifyIgnoresStdout,
     X86MirrorKeepsDefs,
@@ -101,6 +102,7 @@ impl Canary {
         Canary::X86EncodeRexBase,
         Canary::AllocatorIgnoresClobbers,
         Canary::AllocatorBackEdgeLiveness,
+        Canary::AllocatorIgnoresInactive,
         Canary::VerifyKeepsDurations,
         Canary::VerifyIgnoresStdout,
         Canary::X86MirrorKeepsDefs,
@@ -133,6 +135,7 @@ impl Canary {
             Canary::X86EncodeRexBase => "x86-encode-rex-base",
             Canary::AllocatorIgnoresClobbers => "allocator-ignores-clobbers",
             Canary::AllocatorBackEdgeLiveness => "allocator-back-edge-liveness",
+            Canary::AllocatorIgnoresInactive => "allocator-ignores-inactive",
             Canary::VerifyKeepsDurations => "verify-keeps-durations",
             Canary::VerifyIgnoresStdout => "verify-ignores-stdout",
             Canary::X86MirrorKeepsDefs => "x86-mirror-keeps-defs",
@@ -166,6 +169,7 @@ impl Canary {
             Canary::Aarch64ExtendOption | Canary::X86EncodeRexBase | Canary::Aarch64NeonQBit => Check::Encodings,
             Canary::AllocatorIgnoresClobbers
             | Canary::AllocatorBackEdgeLiveness
+            | Canary::AllocatorIgnoresInactive
             | Canary::X86MirrorKeepsDefs
             | Canary::X86LayoutFallthrough => Check::Native,
         }
