@@ -1,8 +1,10 @@
 use crate::Fallible;
 use crate::Options;
+use crate::checkout;
 use crate::compiler::{self, Compiler, Dirs, Profile, Verb};
 use crate::corpus::Repo;
 use crate::measure;
+use crate::report::{self, RUNTIME_TARGET_DENOMINATOR, RUNTIME_TARGET_NUMERATOR, RuntimeRow};
 use crate::timing;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -319,6 +321,263 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
     }
     for line in &lines {
         println!("{line}");
+    }
+    Ok(())
+}
+
+fn split_run_spec(spec: &[String]) -> (Vec<String>, Vec<String>, Option<String>) {
+    let split = spec.iter().position(|arg| arg == "--").unwrap_or(spec.len());
+    let cargo_args = spec[..split].to_vec();
+    let bin_args = if split < spec.len() {
+        spec[split + 1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut bin_name = None;
+    let mut index = 0;
+    while index < cargo_args.len() {
+        if cargo_args[index] == "--bin" {
+            bin_name = cargo_args.get(index + 1).cloned();
+            break;
+        }
+        if let Some(name) = cargo_args[index].strip_prefix("--bin=") {
+            bin_name = Some(name.to_string());
+            break;
+        }
+        index += 1;
+    }
+    (cargo_args, bin_args, bin_name)
+}
+
+fn median_us(samples: &[u128]) -> u128 {
+    assert!(!samples.is_empty());
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+fn run_binary_timed(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    log_dir: &Path,
+    runs: u64,
+    timeout: std::time::Duration,
+) -> Fallible<(u128, u128, u64)> {
+    assert!(runs > 0);
+    let stderr_log = log_dir.join("run.stderr");
+    let stdout_log = log_dir.join("run.stdout");
+    if runs > 1 {
+        let mut warmup = std::process::Command::new(binary);
+        warmup.args(args).current_dir(cwd);
+        let out = measure::run_split(warmup, &stderr_log, Some(&stdout_log), timeout)?;
+        if out.exit != measure::Exit::Code(0) {
+            return Err(format!("{} warmup exited {:?}", binary.display(), out.exit));
+        }
+    }
+    let mut samples = Vec::with_capacity(runs as usize);
+    let mut expected_hash: Option<u64> = None;
+    for _ in 0..runs {
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(args).current_dir(cwd);
+        let out = measure::run_split(cmd, &stderr_log, Some(&stdout_log), timeout)?;
+        if out.exit != measure::Exit::Code(0) {
+            return Err(format!("{} exited {:?}", binary.display(), out.exit));
+        }
+        let stdout_bytes = std::fs::read(&stdout_log).map_err(|error| format!("{}: {error}", stdout_log.display()))?;
+        let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+        let masked = mask_durations(&stdout_text);
+        let hash = fnv(masked.as_bytes());
+        if let Some(previous) = expected_hash {
+            if hash != previous {
+                return Err(format!(
+                    "{} stdout hash drifted across runs ({previous:016x} vs {hash:016x})",
+                    binary.display()
+                ));
+            }
+        } else {
+            expected_hash = Some(hash);
+        }
+        samples.push(u128::from(out.wall_us));
+    }
+    let median = median_us(&samples);
+    let min = *samples.iter().min().expect("non-empty samples");
+    Ok((median, min, expected_hash.expect("non-empty runs")))
+}
+
+pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
+    let mut ordered_compilers = options.compilers.clone();
+    if let Some(pos) = ordered_compilers.iter().position(|&c| c == Compiler::Llvm) {
+        ordered_compilers.remove(pos);
+        ordered_compilers.insert(0, Compiler::Llvm);
+    }
+    let mut rows = Vec::new();
+    let mut failures = 0usize;
+    for repo in repos {
+        if repo.runs.is_empty() {
+            continue;
+        }
+        let checkout = match checkout::prepare(&options.work, repo, options.corpus_root.as_deref()) {
+            Ok(checkout) => checkout,
+            Err(error) => {
+                println!("skip repo={} reason={error:?}", repo.name);
+                continue;
+            }
+        };
+        let locked = repo.build.iter().any(|arg| arg == "--locked");
+        for &profile in &options.profiles {
+            type BuiltBinary = Result<(std::path::PathBuf, std::path::PathBuf, u128), String>;
+            let mut built: BTreeMap<(Compiler, String), BuiltBinary> = BTreeMap::new();
+            for spec in &repo.runs {
+                let (cargo_args, bin_args, parsed_bin) = split_run_spec(spec);
+                let bin_name = parsed_bin.unwrap_or_else(|| repo.name.clone());
+                let spec_label = if bin_args.is_empty() {
+                    bin_name.clone()
+                } else {
+                    format!("{bin_name} {}", bin_args.join(" "))
+                };
+                let mut row = RuntimeRow {
+                    repo: repo.name.clone(),
+                    profile,
+                    spec: spec_label.clone(),
+                    llvm_us: None,
+                    forge_us: None,
+                    nanorust_us: None,
+                    llvm_hash: None,
+                    forge_hash: None,
+                    nanorust_hash: None,
+                };
+                for &compiler in &ordered_compilers {
+                    if let Err(reason) = options.tools.available(compiler) {
+                        println!("skip repo={} compiler={} reason={reason:?}", repo.name, compiler.name());
+                        continue;
+                    }
+                    let key = (compiler, bin_name.clone());
+                    let build_result = built.entry(key).or_insert_with(|| {
+                        let base = options
+                            .work
+                            .join("runtime")
+                            .join(&repo.name)
+                            .join(format!("{}-{}", compiler.name(), profile.name()));
+                        let target = base.join("target");
+                        let store = base.join("store");
+                        let cache = base.join("cache");
+                        for dir in [&target, &store, &cache] {
+                            std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+                        }
+                        let dirs = Dirs {
+                            source: &checkout.source,
+                            target: &target,
+                            store: &store,
+                            cache: &cache,
+                        };
+                        let mut build_args = cargo_args.clone();
+                        if locked && !build_args.iter().any(|arg| arg == "--locked") {
+                            build_args.push("--locked".to_string());
+                        }
+                        let log = base.join("build.log");
+                        let cmd = compiler::command(&options.tools, compiler, profile, Verb::Build, &dirs, &build_args);
+                        let out = measure::run_split(cmd, &log, None, options.timeout)?;
+                        if out.exit != measure::Exit::Code(0) {
+                            let stderr = std::fs::read_to_string(&log).unwrap_or_default();
+                            let tail: Vec<&str> = stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+                            return Err(format!("build {:?}: {}", out.exit, tail.join(" | ")));
+                        }
+                        let profile_dir = match profile {
+                            Profile::Debug => "debug",
+                            Profile::Release => "release",
+                        };
+                        let binary = target.join(profile_dir).join(&bin_name);
+                        if !binary.is_file() {
+                            return Err(format!("binary missing at {}", binary.display()));
+                        }
+                        Ok((binary, base, u128::from(out.wall_us)))
+                    });
+                    let (binary, log_dir, build_us) = match build_result {
+                        Ok((binary, log_dir, build_us)) => (binary.clone(), log_dir.clone(), *build_us),
+                        Err(reason) => {
+                            println!(
+                                "runtime repo={} profile={} spec={:?} compiler={} status=build_failed reason={reason:?}",
+                                repo.name,
+                                profile.name(),
+                                spec_label,
+                                compiler.name(),
+                            );
+                            failures += 1;
+                            continue;
+                        }
+                    };
+                    let (med_us, min_us, hash) =
+                        match run_binary_timed(&binary, &bin_args, &checkout.source, &log_dir, options.runs, options.timeout) {
+                            Ok(values) => values,
+                            Err(reason) => {
+                                println!(
+                                    "runtime repo={} profile={} spec={:?} compiler={} status=run_failed reason={reason:?}",
+                                    repo.name,
+                                    profile.name(),
+                                    spec_label,
+                                    compiler.name(),
+                                );
+                                failures += 1;
+                                continue;
+                            }
+                        };
+                    match compiler {
+                        Compiler::Llvm => {
+                            row.llvm_us = Some(med_us);
+                            row.llvm_hash = Some(hash);
+                        }
+                        Compiler::Forge => {
+                            row.forge_us = Some(med_us);
+                            row.forge_hash = Some(hash);
+                        }
+                        Compiler::Nanorust => {
+                            row.nanorust_us = Some(med_us);
+                            row.nanorust_hash = Some(hash);
+                        }
+                    }
+                    let hash_match = match row.llvm_hash {
+                        Some(expected) => {
+                            if hash == expected {
+                                "yes"
+                            } else {
+                                failures += 1;
+                                "NO"
+                            }
+                        }
+                        None => "base",
+                    };
+                    let (vs_llvm, target_status) = match (compiler, row.llvm_us) {
+                        (Compiler::Llvm, _) => ("1.00x".to_string(), "base"),
+                        (_, Some(lv)) if lv > 0 => {
+                            let ratio = format!("{:.2}x", med_us as f64 / lv as f64);
+                            let hit = if med_us * RUNTIME_TARGET_DENOMINATOR <= lv * RUNTIME_TARGET_NUMERATOR {
+                                "pass"
+                            } else {
+                                "fail"
+                            };
+                            (ratio, hit)
+                        }
+                        _ => ("-".to_string(), "-"),
+                    };
+                    println!(
+                        "runtime repo={} profile={} spec={:?} compiler={} build_ms={:.1} median_ms={:.1} min_ms={:.1} hash={hash:016x} hash_match={hash_match} vs_llvm={vs_llvm} target_1_10x={target_status}",
+                        repo.name,
+                        profile.name(),
+                        spec_label,
+                        compiler.name(),
+                        build_us as f64 / 1000.0,
+                        med_us as f64 / 1000.0,
+                        min_us as f64 / 1000.0,
+                    );
+                }
+                rows.push(row);
+            }
+        }
+    }
+    println!("\n{}", report::runtime_markdown(&rows));
+    if failures > 0 {
+        return Err(format!("{failures} runtime check(s) failed"));
     }
     Ok(())
 }

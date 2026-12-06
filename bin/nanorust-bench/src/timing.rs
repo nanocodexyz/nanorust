@@ -96,7 +96,7 @@ fn missing(options: &Options, need: &str) -> Fallible<()> {
 }
 
 pub fn prepare(options: &Options, repo: &Repo) -> Result<Prepared, String> {
-    let checkout = match checkout::prepare(&options.work, repo) {
+    let checkout = match checkout::prepare(&options.work, repo, options.corpus_root.as_deref()) {
         Ok(checkout) => checkout,
         Err(error) => {
             let why = match skip_reason(repo) {

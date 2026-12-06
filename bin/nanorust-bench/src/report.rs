@@ -347,3 +347,106 @@ pub fn timing(options: &Options, results: &BTreeMap<Key, Cell>, bounds: &BTreeMa
         println!("{}", line(key, cell));
     }
 }
+
+pub const RUNTIME_TARGET_NUMERATOR: u128 = 110;
+pub const RUNTIME_TARGET_DENOMINATOR: u128 = 100;
+
+pub struct RuntimeRow {
+    pub repo: String,
+    pub profile: Profile,
+    pub spec: String,
+    pub llvm_us: Option<u128>,
+    pub forge_us: Option<u128>,
+    pub nanorust_us: Option<u128>,
+    pub llvm_hash: Option<u64>,
+    pub forge_hash: Option<u64>,
+    pub nanorust_hash: Option<u64>,
+}
+
+fn runtime_ms(us: Option<u128>) -> String {
+    match us {
+        Some(us) => format!("{:.1} ms", us as f64 / 1000.0),
+        None => "-".to_string(),
+    }
+}
+
+pub fn runtime_markdown(rows: &[RuntimeRow]) -> String {
+    let mut out = String::new();
+    let multi_profile = rows.iter().map(|row| row.profile).collect::<std::collections::BTreeSet<_>>().len() > 1;
+    if multi_profile {
+        out.push_str("| repo | profile | spec | llvm_ms | forge_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
+        out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n");
+    } else {
+        out.push_str("| repo | spec | llvm_ms | forge_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
+        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n");
+    }
+    for row in rows {
+        let ratio = match (row.nanorust_us, row.llvm_us) {
+            (Some(nr), Some(lv)) if lv > 0 => format!("{:.2}x", nr as f64 / lv as f64),
+            _ => "-".to_string(),
+        };
+        let target = match (row.nanorust_us, row.llvm_us) {
+            (Some(nr), Some(lv)) if lv > 0 => {
+                if nr * RUNTIME_TARGET_DENOMINATOR <= lv * RUNTIME_TARGET_NUMERATOR {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+            }
+            _ => "-",
+        };
+        let hash_match = match (row.llvm_hash, row.nanorust_hash, row.forge_hash) {
+            (Some(lv), Some(nr), Some(fg)) => {
+                if nr == lv && fg == lv {
+                    "yes"
+                } else if nr == lv {
+                    "nr=yes,forge=NO"
+                } else {
+                    "NO"
+                }
+            }
+            (Some(lv), Some(nr), None) => {
+                if nr == lv {
+                    "yes"
+                } else {
+                    "NO"
+                }
+            }
+            (Some(lv), None, Some(fg)) => {
+                if fg == lv {
+                    "forge=yes"
+                } else {
+                    "forge=NO"
+                }
+            }
+            _ => "-",
+        };
+        if multi_profile {
+            out.push_str(&format!(
+                "| {} | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+                row.repo,
+                row.profile.name(),
+                row.spec,
+                runtime_ms(row.llvm_us),
+                runtime_ms(row.forge_us),
+                runtime_ms(row.nanorust_us),
+                ratio,
+                target,
+                hash_match,
+            ));
+        } else {
+            out.push_str(&format!(
+                "| {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+                row.repo,
+                row.spec,
+                runtime_ms(row.llvm_us),
+                runtime_ms(row.forge_us),
+                runtime_ms(row.nanorust_us),
+                ratio,
+                target,
+                hash_match,
+            ));
+        }
+    }
+    out
+}

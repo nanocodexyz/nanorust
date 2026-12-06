@@ -23,7 +23,7 @@ pub const TIMEOUT_SECONDS_DEFAULT: u64 = 3600;
 pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
-       nanorust-bench [build|test|census] [--corpus bench/corpus.txt] [--work DIR] [--repos a,b]
+       nanorust-bench [build|test|census|runtime] [--corpus bench/corpus.txt] [--corpus-root DIR] [--work DIR] [--repos a,b]
   [--compilers llvm,forge,nanorust] [--profiles debug,release] [--scenarios cold,noop,edit,comment,worktree] [--release-scenarios cold] [--runs 3]
   [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--env NAME=VALUE]... [--markdown]";
 
@@ -32,11 +32,13 @@ enum Mode {
     Build,
     Test,
     Census,
+    Runtime,
 }
 
 pub struct Options {
     mode: Mode,
     pub corpus: PathBuf,
+    pub corpus_root: Option<PathBuf>,
     pub work: PathBuf,
     pub repos: Vec<String>,
     pub compilers: Vec<Compiler>,
@@ -60,10 +62,12 @@ fn number(text: &str) -> Fallible<u64> {
 fn parse(args: &[String]) -> Fallible<Options> {
     let mut mode = Mode::Build;
     let mut corpus = PathBuf::from("bench/corpus.txt");
+    let mut corpus_root = None;
     let mut work = PathBuf::from("target/nanorust-bench");
     let mut repos = Vec::new();
     let mut compilers = vec![Compiler::Llvm, Compiler::Forge, Compiler::Nanorust];
     let mut profiles = vec![Profile::Debug, Profile::Release];
+    let mut profiles_explicit = false;
     let mut scenarios = vec![
         Scenario::Cold,
         Scenario::Noop,
@@ -91,12 +95,17 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "build" => (mode, consumed) = (Mode::Build, 1),
             "test" => (mode, consumed) = (Mode::Test, 1),
             "census" => (mode, consumed) = (Mode::Census, 1),
+            "runtime" => (mode, consumed) = (Mode::Runtime, 1),
             "--markdown" => (markdown, consumed) = (true, 1),
             "--corpus" => corpus = PathBuf::from(value()?),
+            "--corpus-root" => corpus_root = Some(PathBuf::from(value()?)),
             "--work" => work = PathBuf::from(value()?),
             "--repos" => repos = list(&value()?),
             "--compilers" => compilers = list(&value()?).iter().map(|name| Compiler::parse(name)).collect::<Fallible<_>>()?,
-            "--profiles" => profiles = list(&value()?).iter().map(|name| Profile::parse(name)).collect::<Fallible<_>>()?,
+            "--profiles" => {
+                profiles = list(&value()?).iter().map(|name| Profile::parse(name)).collect::<Fallible<_>>()?;
+                profiles_explicit = true;
+            }
             "--scenarios" => scenarios = list(&value()?).iter().map(|name| Scenario::parse(name)).collect::<Fallible<_>>()?,
             "--release-scenarios" => {
                 release_scenarios = list(&value()?).iter().map(|name| Scenario::parse(name)).collect::<Fallible<_>>()?
@@ -128,6 +137,9 @@ fn parse(args: &[String]) -> Fallible<Options> {
     if timeout_seconds == 0 {
         return Err("--timeout-seconds must be positive".to_string());
     }
+    if mode == Mode::Runtime && !profiles_explicit {
+        profiles = vec![Profile::Release];
+    }
     compilers.sort();
     compilers.dedup();
     profiles.sort();
@@ -144,6 +156,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     Ok(Options {
         mode,
         corpus,
+        corpus_root,
         work,
         repos,
         compilers,
@@ -178,6 +191,7 @@ fn bench(args: &[String]) -> Fallible<()> {
         Mode::Build => timing::run(&options, &repos),
         Mode::Test => suite::run(&options, &repos),
         Mode::Census => census::run(&options, &repos),
+        Mode::Runtime => suite::run_runtime(&options, &repos),
     }
 }
 

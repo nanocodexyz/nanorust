@@ -118,15 +118,25 @@ fn sibling_dirs(root: &Path, siblings: &[Sibling]) -> Vec<(PathBuf, Sibling)> {
     siblings.iter().map(|sibling| (root.join(&sibling.dir), sibling.clone())).collect()
 }
 
-pub fn prepare(work: &Path, repo: &Repo) -> Fallible<Checkout> {
+fn clone_source(corpus_root: Option<&Path>, name: &str, url: &str) -> String {
+    corpus_root
+        .map(|root| root.join(name))
+        .filter(|local| local.exists())
+        .map(|local| local.to_string_lossy().into_owned())
+        .unwrap_or_else(|| url.to_string())
+}
+
+pub fn prepare(work: &Path, repo: &Repo, corpus_root: Option<&Path>) -> Fallible<Checkout> {
     let sources = work.join("src");
     let worktrees = work.join("wt");
     let source = sources.join(&repo.name);
     let worktree_dir = worktrees.join(&repo.name);
-    pinned(&source, &repo.url, &repo.commit)?;
+    let repo_source = clone_source(corpus_root, &repo.name, &repo.url);
+    pinned(&source, &repo_source, &repo.commit)?;
     worktree(&source, &worktree_dir, &repo.commit)?;
     for (dir, sibling) in sibling_dirs(&sources, &repo.siblings) {
-        pinned(&dir, &sibling.url, &sibling.commit)?;
+        let sibling_source = clone_source(corpus_root, &sibling.dir, &sibling.url);
+        pinned(&dir, &sibling_source, &sibling.commit)?;
         worktree(&dir, &worktrees.join(&sibling.dir), &sibling.commit)?;
     }
     let edit = source.join(&repo.edit);
