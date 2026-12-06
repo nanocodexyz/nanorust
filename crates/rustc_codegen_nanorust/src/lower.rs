@@ -36,7 +36,66 @@ pub struct FunctionCx<'m, 'tcx> {
     pub exception: Option<Variable>,
     pub pads: FxHashMap<BasicBlock, Block>,
     pub unwind_to: Option<Block>,
+    pub const_locals: FxHashMap<Local, &'tcx ConstOperand<'tcx>>,
 }
+
+struct ConstLocals<'tcx> {
+    stores: IndexVec<Local, u32>,
+    constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
+    disqualified: IndexVec<Local, bool>,
+}
+
+impl<'tcx> ConstLocals<'tcx> {
+    fn scan(mir: &'tcx Body<'tcx>) -> ConstLocals<'tcx> {
+        let mut scan = ConstLocals {
+            stores: IndexVec::from_elem(0, &mir.local_decls),
+            constants: IndexVec::from_elem(None, &mir.local_decls),
+            disqualified: IndexVec::from_elem(false, &mir.local_decls),
+        };
+        for data in mir.basic_blocks.iter() {
+            for statement in &data.statements {
+                if let StatementKind::Assign(assign) = &statement.kind
+                    && let (place, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
+                    && place.projection.is_empty()
+                {
+                    scan.stores[place.local] += 1;
+                    scan.constants[place.local] = Some(&**constant);
+                }
+            }
+        }
+        scan.visit_body(mir);
+        scan
+    }
+}
+
+impl<'tcx> Visitor<'tcx> for ConstLocals<'tcx> {
+    fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
+        if place.projection.is_empty() && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
+            return;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
+    fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
+        if let Operand::Move(place) = operand {
+            self.disqualified[place.local] = true;
+        }
+        self.super_operand(operand, location);
+    }
+
+    fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
+        let raw = matches!(
+            context,
+            PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
+        );
+        if raw && place.projection.first() != Some(&PlaceElem::Deref) {
+            self.disqualified[place.local] = true;
+        }
+        self.super_place(place, context, location);
+    }
+}
+
+const CONST_LOCAL_BYTES_MIN: u64 = 32;
 
 struct LocalUses<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -119,6 +178,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         exception: None,
         pads: FxHashMap::default(),
         unwind_to: None,
+        const_locals: FxHashMap::default(),
     };
     fx.lower_body()?;
     let FunctionCx { mcx, b, .. } = fx;
@@ -213,6 +273,21 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         };
         uses.visit_body(mir);
         let needs_addr = uses.needs_addr;
+        let scan = ConstLocals::scan(mir);
+        for local in mir.vars_and_temps_iter() {
+            let layout = layouts[local];
+            let ty = layout.ty;
+            if scan.stores[local] == 1
+                && !scan.disqualified[local]
+                && matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
+                && ty.is_freeze(self.tcx, ty::TypingEnv::fully_monomorphized())
+                && !ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized())
+                && let Some(constant) = scan.constants[local]
+            {
+                self.const_locals.insert(local, constant);
+            }
+        }
         for local in mir.args_iter() {
             if layouts[local].is_uninhabited() {
                 self.b.trap();
@@ -273,6 +348,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         match &statement.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
+                if place.projection.is_empty() && self.const_locals.contains_key(&place.local) {
+                    return Ok(());
+                }
                 let dest = self.lower_place(*place)?;
                 self.lower_rvalue(dest, rvalue)
             }

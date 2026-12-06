@@ -306,6 +306,17 @@ pub fn prelude<'tcx>(
         return unsupported("parameters left over after the prelude");
     }
     for local in fx.mir.vars_and_temps_iter() {
+        if let Some(constant) = fx.const_locals.get(&local).copied() {
+            let value = crate::constant::lower_constant(fx, constant)?;
+            if let CValueInner::Ref(ptr, None) = value.inner {
+                fx.locals.push(CPlace::for_ptr(ptr, layouts[local]));
+                continue;
+            }
+            let place = fx.make_local(layouts[local], true)?;
+            place.write_cvalue(fx, value)?;
+            fx.locals.push(place);
+            continue;
+        }
         let place = fx.make_local(layouts[local], needs_addr[local])?;
         fx.locals.push(place);
     }
