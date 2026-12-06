@@ -25,6 +25,9 @@ impl Lower<'_> {
     }
 
     pub fn lower_inst(&mut self, inst: Inst) -> Lowered<()> {
+        if self.is_absorbed(inst) {
+            return Ok(());
+        }
         let data = self.body.insts[inst.index()];
         match data {
             InstData::Iconst { .. }
@@ -659,6 +662,17 @@ impl Lower<'_> {
             Amode::Slot { slot, offset } => Amode::Slot {
                 slot,
                 offset: offset + delta,
+            },
+            Amode::SlotIndexed {
+                slot,
+                offset,
+                index,
+                scale,
+            } => Amode::SlotIndexed {
+                slot,
+                offset: offset + delta,
+                index,
+                scale,
             },
             Amode::Incoming { offset } => Amode::Incoming { offset: offset + delta },
             Amode::Outgoing { offset } => Amode::Outgoing { offset: offset + delta },

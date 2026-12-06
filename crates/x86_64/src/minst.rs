@@ -24,6 +24,7 @@ pub fn xmm_reg(number: u8) -> Reg {
 pub enum Amode {
     Base { base: Reg, index: Option<(Reg, Scale)>, disp: i32 },
     Slot { slot: u32, offset: i32 },
+    SlotIndexed { slot: u32, offset: i32, index: Reg, scale: Scale },
     Incoming { offset: i32 },
     Outgoing { offset: i32 },
     Symbol { symbol: Symbol, addend: i32, access: SymbolAccess },
@@ -36,6 +37,9 @@ impl Amode {
     }
 
     fn visit(&mut self, f: &mut impl FnMut(&mut Reg, OperandKind)) {
+        if let Amode::SlotIndexed { index, .. } = self {
+            f(index, OperandKind::Use);
+        }
         if let Amode::Base { base, index, .. } = self {
             f(base, OperandKind::Use);
             if let Some((index, _)) = index {

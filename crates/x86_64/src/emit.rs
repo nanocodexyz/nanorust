@@ -117,6 +117,21 @@ impl Emitter<'_> {
                 disp,
             },
             Amode::Slot { slot, offset } => self.frame.slot_mem(slot, offset),
+            Amode::SlotIndexed {
+                slot,
+                offset,
+                index,
+                scale,
+            } => {
+                let Mem::Base { base, disp, .. } = self.frame.slot_mem(slot, offset) else {
+                    unreachable!("slots are rsp-relative");
+                };
+                Mem::Base {
+                    base,
+                    index: Some((gpr(index), scale)),
+                    disp,
+                }
+            }
             Amode::Incoming { offset } => Mem::base(Gpr::Rbp, 16 + offset),
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },

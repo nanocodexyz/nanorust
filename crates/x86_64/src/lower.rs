@@ -26,6 +26,14 @@ pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
 pub const XMM_COUNT: u8 = 16;
 pub const BLOCK_NONE: u32 = u32::MAX;
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
+pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
+
+pub struct AddressPlan {
+    pub base: Value,
+    pub index: Option<(Value, Scale)>,
+    pub disp: i32,
+    pub absorbed: Vec<Inst>,
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsupported {
@@ -271,6 +279,7 @@ pub struct Lower<'a> {
     pub features: u64,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
+    absorbed: Vec<bool>,
     current_block: u32,
     next_inst: Option<Inst>,
     prev_inst: Option<Inst>,
@@ -306,6 +315,7 @@ impl<'a> Lower<'a> {
             features: function.target_features,
             catch_pads: Vec::new(),
             incoming_call: vec![None; body.blocks.len()],
+            absorbed: vec![false; body.insts.len()],
             current_block: BLOCK_NONE,
             next_inst: None,
             prev_inst: None,
@@ -337,6 +347,25 @@ impl<'a> Lower<'a> {
                     let target = body.block_call(cleanup).block;
                     lower.cleanup_targets[target.index()] = true;
                 }
+            }
+        }
+        let mut addresses: Vec<(Value, i32)> = Vec::new();
+        for block in &body.layout {
+            for inst in &body.blocks[block.index()].insts {
+                match body.insts[inst.index()] {
+                    InstData::Load { offset, addr, .. } => addresses.push((addr, offset)),
+                    InstData::Store { offset, args, .. } => addresses.push((args[1], offset)),
+                    InstData::AtomicLoad { addr, .. } => addresses.push((addr, 0)),
+                    InstData::AtomicStore { args, .. } => addresses.push((args[1], 0)),
+                    InstData::AtomicRmw { args, .. } => addresses.push((args[0], 0)),
+                    InstData::AtomicCas { args, .. } => addresses.push((args[0], 0)),
+                    _ => {}
+                }
+            }
+        }
+        for (addr, offset) in addresses {
+            for inst in lower.fold_plan(addr, offset).absorbed {
+                lower.absorbed[inst.index()] = true;
             }
         }
         Ok(lower)
@@ -580,18 +609,130 @@ impl<'a> Lower<'a> {
         }
     }
 
-    pub fn amode(&mut self, addr: Value, offset: i32) -> Lowered<Amode> {
-        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(addr).copied()
-            && let Some(total) = base.checked_add(offset)
+    fn def_of(&self, value: Value) -> Option<(Inst, InstData, bool)> {
+        let value = self.body.resolve(value);
+        match self.body.values[value.index()].def {
+            ValueDef::Result(inst, 0) => Some((inst, self.body.insts[inst.index()], self.use_counts[value.index()] == 1)),
+            _ => None,
+        }
+    }
+
+    pub fn fold_plan(&self, addr: Value, offset: i32) -> AddressPlan {
+        let mut current = self.body.resolve(addr);
+        let mut disp = i64::from(offset);
+        let mut absorbed: Vec<Inst> = Vec::new();
+        let mut chain = true;
+        for _ in 0..ADDRESS_FOLD_DEPTH_MAX {
+            let Some((
+                inst,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args,
+                },
+                single,
+            )) = self.def_of(current)
+            else {
+                break;
+            };
+            let Some(imm) = self.imm32_of(args[1]) else {
+                break;
+            };
+            chain &= single;
+            if chain {
+                absorbed.push(inst);
+            }
+            disp += i64::from(imm);
+            current = self.body.resolve(args[0]);
+        }
+        let mut base = current;
+        let mut index: Option<(Value, Scale)> = None;
+        if let Some((
+            inst,
+            InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd,
+                args,
+            },
+            single,
+        )) = self.def_of(current)
+            && self.const_of(args[0]).is_none()
+            && self.const_of(args[1]).is_none()
         {
-            return Ok(Amode::Slot {
-                slot: slot.0,
-                offset: total,
+            chain &= single;
+            if chain {
+                absorbed.push(inst);
+            }
+            let stack_first = matches!(self.defining(args[1]), Some(InstData::StackAddr { .. }));
+            let mut chosen = if stack_first {
+                (args[1], args[0], Scale::S1)
+            } else {
+                (args[0], args[1], Scale::S1)
+            };
+            for (left, right) in [(args[0], args[1]), (args[1], args[0])] {
+                if let Some((
+                    shift,
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Ishl,
+                        args: shifted,
+                    },
+                    single,
+                )) = self.def_of(right)
+                    && let Some(amount) = self.const_of(shifted[1])
+                    && (1..=3).contains(&amount)
+                    && self.const_of(shifted[0]).is_none()
+                {
+                    if chain && single {
+                        absorbed.push(shift);
+                    }
+                    let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
+                    chosen = (left, shifted[0], scale);
+                    break;
+                }
+            }
+            base = self.body.resolve(chosen.0);
+            index = Some((self.body.resolve(chosen.1), chosen.2));
+        }
+        match i32::try_from(disp) {
+            Ok(disp) => AddressPlan {
+                base,
+                index,
+                disp,
+                absorbed,
+            },
+            Err(_) => AddressPlan {
+                base: self.body.resolve(addr),
+                index: None,
+                disp: offset,
+                absorbed: Vec::new(),
+            },
+        }
+    }
+
+    pub fn amode(&mut self, addr: Value, offset: i32) -> Lowered<Amode> {
+        let plan = self.fold_plan(addr, offset);
+        let index = match plan.index {
+            Some((value, scale)) => Some((Reg::Virtual(self.get_one(value)?), scale)),
+            None => None,
+        };
+        if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(plan.base).copied()
+            && let Some(total) = base.checked_add(plan.disp)
+        {
+            return Ok(match index {
+                Some((index, scale)) => Amode::SlotIndexed {
+                    slot: slot.0,
+                    offset: total,
+                    index,
+                    scale,
+                },
+                None => Amode::Slot {
+                    slot: slot.0,
+                    offset: total,
+                },
             });
         }
-        if let Some(InstData::DataAddr { data, offset: base }) = self.defining(addr).copied()
+        if index.is_none()
+            && let Some(InstData::DataAddr { data, offset: base }) = self.defining(plan.base).copied()
             && self.symbol_is_local(SymbolRef::Data(data))
-            && let Some(total) = base.checked_add(offset)
+            && let Some(total) = base.checked_add(plan.disp)
         {
             let symbol = self.symbol(RelocTarget::Symbol(SymbolRef::Data(data)));
             return Ok(Amode::Symbol {
@@ -600,20 +741,12 @@ impl<'a> Lower<'a> {
                 access: SymbolAccess::Direct,
             });
         }
-        if let Some(InstData::Binary {
-            op: nanorust_ir::BinaryOp::Iadd,
-            args,
-        }) = self.defining(addr).copied()
-            && self.use_counts[self.body.resolve(addr).index()] == 1
-            && let Some(imm) = self.imm32_of(args[1])
-            && let Some(total) = imm.checked_add(offset)
-            && !self.is_remat(args[0])
-        {
-            let base = self.get_one(args[0])?;
-            return Ok(Amode::base(Reg::Virtual(base), total));
-        }
-        let base = self.get_one(addr)?;
-        Ok(Amode::base(Reg::Virtual(base), offset))
+        let base = self.get_one(plan.base)?;
+        Ok(Amode::Base {
+            base: Reg::Virtual(base),
+            index,
+            disp: plan.disp,
+        })
     }
 
     pub fn copy(&mut self, class: RegClass, dst: VReg, src: VReg) {
@@ -897,6 +1030,10 @@ impl<'a> Lower<'a> {
         self.push(MInst::Jmp { target });
         self.end();
         Ok(())
+    }
+
+    pub fn is_absorbed(&self, inst: Inst) -> bool {
+        self.absorbed[inst.index()]
     }
 
     pub fn next_inst(&self) -> Option<Inst> {
