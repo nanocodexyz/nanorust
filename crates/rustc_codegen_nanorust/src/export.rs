@@ -808,6 +808,12 @@ impl<'tcx> Cx<'tcx> {
         if adt.is_variant_list_non_exhaustive() {
             flags |= schema::REPR_NON_EXHAUSTIVE;
         }
+        if adt.is_fundamental() {
+            flags |= schema::REPR_FUNDAMENTAL;
+        }
+        if adt.is_box() {
+            flags |= schema::REPR_BOX;
+        }
         let kind = if adt.is_enum() {
             schema::ADT_ENUM
         } else if adt.is_union() {
@@ -942,6 +948,29 @@ impl<'tcx> Cx<'tcx> {
         if trait_def.is_fundamental {
             flags |= schema::TRAIT_FUNDAMENTAL;
         }
+        if trait_def.paren_sugar {
+            flags |= schema::TRAIT_PAREN_SUGAR;
+        }
+        if trait_def.is_coinductive {
+            flags |= schema::TRAIT_COINDUCTIVE;
+        }
+        if trait_def.skip_array_during_method_dispatch {
+            flags |= schema::TRAIT_SKIP_ARRAY_DISPATCH;
+        }
+        if trait_def.skip_boxed_slice_during_method_dispatch {
+            flags |= schema::TRAIT_SKIP_BOXED_SLICE_DISPATCH;
+        }
+        if matches!(trait_def.constness, rustc_hir::Constness::Const { .. }) {
+            flags |= schema::TRAIT_CONST;
+        }
+        if trait_def.deny_explicit_impl {
+            flags |= schema::TRAIT_DENY_EXPLICIT_IMPL;
+        }
+        match trait_def.specialization_kind {
+            ty::trait_def::TraitSpecializationKind::Marker => flags |= schema::TRAIT_SPECIALIZATION_MARKER,
+            ty::trait_def::TraitSpecializationKind::AlwaysApplicable => flags |= schema::TRAIT_ALWAYS_APPLICABLE,
+            ty::trait_def::TraitSpecializationKind::None => {}
+        }
         let rows = self.assoc_rows(def);
         let vtable: Vec<u32> = if flags & schema::TRAIT_DYN_COMPATIBLE != 0 {
             tcx.own_existential_vtable_entries(def)
@@ -977,6 +1006,9 @@ impl<'tcx> Cx<'tcx> {
             }
             None => (NONE, 0),
         };
+        if trait_def != NONE && tcx.defaultness(def).is_default() {
+            flags |= schema::IMPL_DEFAULT;
+        }
         let simple = self.simple(tcx.type_of(def).instantiate_identity().skip_normalization());
         let rows = self.assoc_rows(def);
         let id = self.b.rows(S::ImplDef);

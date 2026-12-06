@@ -594,6 +594,31 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
             from_record.join(", "),
             from_rustc.join(", "),
         );
+        let trait_def = tcx.trait_def(def_id);
+        let flags = record.u32(S::TraitFlags, row);
+        let expected = [
+            tcx.trait_is_auto(def_id),
+            trait_def.is_marker,
+            trait_def.safety.is_unsafe(),
+            tcx.is_dyn_compatible(def_id),
+            trait_def.is_fundamental,
+            trait_def.paren_sugar,
+            trait_def.is_coinductive,
+            trait_def.skip_array_during_method_dispatch,
+            trait_def.skip_boxed_slice_during_method_dispatch,
+            matches!(trait_def.constness, rustc_hir::Constness::Const { .. }),
+            trait_def.deny_explicit_impl,
+            matches!(trait_def.specialization_kind, ty::trait_def::TraitSpecializationKind::Marker),
+            matches!(
+                trait_def.specialization_kind,
+                ty::trait_def::TraitSpecializationKind::AlwaysApplicable
+            ),
+        ];
+        let rustc_flags: String = expected.iter().map(|&bit| if bit { '1' } else { '0' }).collect();
+        let record_flags: String = (0..expected.len())
+            .map(|bit| if flags & (1 << bit) != 0 { '1' } else { '0' })
+            .collect();
+        push(format!("trait flags {}", record.def_path_string(def)), record_flags, rustc_flags);
         compared += 1;
     }
     for def in 0..record.defs() as u32 {
