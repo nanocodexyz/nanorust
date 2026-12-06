@@ -163,7 +163,7 @@ impl CodegenBackend for NanorustBackend {
         outputs: &OutputFilenames,
     ) {
         keep_upstream_objects(sess, &mut crate_info);
-        wait_for_native_archives(sess);
+        wait_for_native_archives(sess, &crate_info);
         let start = std::time::Instant::now();
         rustc_codegen_ssa::back::link::link_binary(
             sess,
@@ -200,7 +200,30 @@ pub const NATIVE_FAILED_BYTES_MAX: u64 = 64 * 1024;
 pub const NATIVE_PENDING_POLL_MS: u64 = 20;
 pub const NATIVE_PENDING_SECONDS_DEFAULT: u64 = 1800;
 
-fn pending_markers(sess: &Session) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+fn bundled_archives(sess: &Session, info: &CrateInfo) -> Option<Vec<String>> {
+    use rustc_structures::{CrateType, NativeLibKind};
+    if info.crate_types.iter().any(|kind| *kind != CrateType::Rlib) {
+        return None;
+    }
+    let mut names: Vec<String> = sess
+        .opts
+        .libs
+        .iter()
+        .filter(|lib| matches!(lib.kind, NativeLibKind::Static { .. }))
+        .map(|lib| format!("lib{}.a", lib.name))
+        .collect();
+    names.extend(
+        info.used_libraries
+            .iter()
+            .filter(|lib| matches!(lib.kind, NativeLibKind::Static { .. }))
+            .map(|lib| format!("lib{}.a", lib.name)),
+    );
+    names.sort();
+    names.dedup();
+    Some(names)
+}
+
+fn pending_markers(sess: &Session, wanted: Option<&[String]>) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     use rustc_session::search_paths::PathKind;
     let mut pending = Vec::new();
     let mut failed = Vec::new();
@@ -214,6 +237,15 @@ fn pending_markers(sess: &Session) -> (Vec<std::path::PathBuf>, Vec<std::path::P
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
+            let relevant = wanted.is_none_or(|archives| {
+                archives.iter().any(|archive| {
+                    name.strip_prefix(archive.as_str())
+                        .is_some_and(|rest| rest.starts_with(".nanorust-"))
+                })
+            });
+            if !relevant {
+                continue;
+            }
             if name.ends_with(NATIVE_PENDING_SUFFIX) {
                 pending.push(entry.path());
             } else if name.ends_with(NATIVE_FAILED_SUFFIX) {
@@ -226,8 +258,12 @@ fn pending_markers(sess: &Session) -> (Vec<std::path::PathBuf>, Vec<std::path::P
     (pending, failed)
 }
 
-fn wait_for_native_archives(sess: &Session) {
+fn wait_for_native_archives(sess: &Session, info: &CrateInfo) {
     if !env_flag("NANORUST_NATIVE_PENDING") {
+        return;
+    }
+    let wanted = bundled_archives(sess, info);
+    if wanted.as_ref().is_some_and(|archives| archives.is_empty()) {
         return;
     }
     let seconds = std::env::var("NANORUST_NATIVE_PENDING_SECONDS")
@@ -236,7 +272,7 @@ fn wait_for_native_archives(sess: &Session) {
         .unwrap_or(NATIVE_PENDING_SECONDS_DEFAULT);
     let start = std::time::Instant::now();
     loop {
-        let (pending, failed) = pending_markers(sess);
+        let (pending, failed) = pending_markers(sess, wanted.as_deref());
         if let Some(path) = failed.first() {
             let mut detail = String::new();
             if let Ok(file) = std::fs::File::open(path) {
