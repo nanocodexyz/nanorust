@@ -383,7 +383,7 @@ impl<'l, 'a> Image<'l, 'a> {
         self.scan()?;
         mark("scan");
         self.dynamic_symbols();
-        self.layout()?;
+        self.layout(mark)?;
         mark("layout");
         let bytes = self.file_bytes;
         let out = output.buffer(&self.linker.options.output, bytes).map_err(LinkError::Output)?;
@@ -482,7 +482,7 @@ impl<'l, 'a> Image<'l, 'a> {
         } else {
             file.symbol_name(&sym)
         };
-        format!("{} in {}", String::from_utf8_lossy(name), self.linker.names[file.file as usize])
+        format!("{} in {}", String::from_utf8_lossy(name), self.linker.name(file.file))
     }
 
     fn shared_kind(&self, id: u32) -> u8 {
@@ -496,7 +496,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if out.undefined.len() < UNDEFINED_REPORTED_MAX {
             let name = String::from_utf8_lossy(self.linker.symbols[id as usize].name).into_owned();
             if !out.undefined.iter().any(|(seen, _)| *seen == name) {
-                let from = self.linker.names[self.linker.objects[object as usize].file as usize].clone();
+                let from = self.linker.name(self.linker.objects[object as usize].file);
                 out.undefined.push((name, from));
             }
         }
@@ -590,7 +590,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let rela = elf::rela_at(table, index);
                 if rela.symbol >= count {
                     return Err(LinkError::Malformed {
-                        file: linker.names[object.file as usize].clone(),
+                        file: linker.name(object.file),
                         what: "relocation symbol out of range".to_string(),
                     });
                 }
@@ -891,8 +891,9 @@ impl<'l, 'a> Image<'l, 'a> {
 }
 
 impl<'l, 'a> Image<'l, 'a> {
-    fn layout(&mut self) -> Result<(), LinkError> {
+    fn layout(&mut self, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
         self.collect();
+        mark("layout_collect");
         let linker = self.linker;
         let options = linker.options;
         let interpreter = options.dynamic_linker.clone().unwrap_or_else(|| DEFAULT_INTERPRETER.to_string());
@@ -1012,7 +1013,9 @@ impl<'l, 'a> Image<'l, 'a> {
             sorted.push(taken[index as usize].take().expect("each output section is placed once"));
         }
         self.outputs = sorted;
+        mark("layout_synthetic");
         self.place_members();
+        mark("layout_members");
         self.assign_addresses();
         self.synthetic_symbols();
         Ok(())
@@ -1583,7 +1586,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 if base == u64::MAX {
                     let file = &self.linker.objects[object as usize];
                     return Err(LinkError::Malformed {
-                        file: self.linker.names[file.file as usize].clone(),
+                        file: self.linker.name(file.file),
                         what: format!(
                             "relocation against discarded or unallocated section {}",
                             String::from_utf8_lossy(file.section_name(section))
@@ -1916,7 +1919,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 .is_none_or(|end| end > header.size)
             {
                 return Err(LinkError::Malformed {
-                    file: linker.names[file.file as usize].clone(),
+                    file: linker.name(file.file),
                     what: format!("relocation offset {:#x} outside its section", rela.offset),
                 });
             }
@@ -2052,7 +2055,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let delta = (rela.offset - record.input as u64) as usize;
                 if delta + relocation_bytes(rela.kind) > record.size as usize {
                     return Err(LinkError::Malformed {
-                        file: self.linker.names[file.file as usize].clone(),
+                        file: self.linker.name(file.file),
                         what: ".eh_frame relocation crosses its record".to_string(),
                     });
                 }

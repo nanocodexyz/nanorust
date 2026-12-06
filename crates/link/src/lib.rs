@@ -170,12 +170,12 @@ pub fn link(
         Err(why) => notes.push(format!("full link: {why}")),
     }
     let mut linker = resolve::Linker::new(&options, files);
-    linker.load()?;
+    linker.load(mark)?;
     mark("load");
     if let Some(object) = linker.objects.iter().find(|object| object.machine != elf::EM_X86_64) {
         return Err(LinkError::Unsupported(format!(
             "{} is not an x86-64 object",
-            linker.names[object.file as usize]
+            linker.name(object.file)
         )));
     }
     linker.define_synthetic();
@@ -187,7 +187,7 @@ pub fn link(
         for section in 0..object.sections.len() as u32 {
             if object.state[section as usize] == input::STATE_EH_FRAME {
                 let frame = ehframe::EhFrame::parse(index as u32, object, section).map_err(|what| LinkError::Malformed {
-                    file: linker.names[object.file as usize].clone(),
+                    file: linker.name(object.file),
                     what: what.to_string(),
                 })?;
                 frames.push(frame);

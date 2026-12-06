@@ -3,7 +3,7 @@ use crate::args::{InputKind, Options};
 use crate::elf;
 use crate::input::{Object, STATE_DISCARDED, Shared};
 use crate::script::{self, ScriptInput};
-use crate::{FastHasher, FastMap, FastSet, Files, LinkError};
+use crate::{FastHasher, FastSet, Files, LinkError};
 use std::hash::Hasher;
 
 pub const STRONG_REF: u8 = 1;
@@ -211,7 +211,8 @@ pub struct LookupShard<'a> {
 pub struct Linker<'a> {
     pub options: &'a Options,
     pub files: &'a dyn Files,
-    pub names: Vec<String>,
+    pub names: Vec<Name<'a>>,
+    archive_paths: Vec<String>,
     pub objects: Vec<Object<'a>>,
     pub shared: Vec<Shared<'a>>,
     pub symbols: Vec<Symbol<'a>>,
@@ -221,6 +222,11 @@ pub struct Linker<'a> {
     loaded_shared: FastSet<String>,
     pub resolved: Vec<ResolvedInput>,
     pub resolve_only: bool,
+}
+
+pub enum Name<'a> {
+    Path(String),
+    Member(u32, &'a [u8]),
 }
 
 pub struct ResolvedInput {
@@ -336,6 +342,7 @@ impl<'a> Linker<'a> {
             options,
             files,
             names: Vec::new(),
+            archive_paths: Vec::new(),
             objects: Vec::new(),
             shared: Vec::new(),
             symbols: Vec::new(),
@@ -345,6 +352,13 @@ impl<'a> Linker<'a> {
             loaded_shared: FastSet::default(),
             resolved: Vec::new(),
             resolve_only: false,
+        }
+    }
+
+    pub fn name(&self, file: u32) -> String {
+        match &self.names[file as usize] {
+            Name::Path(path) => path.clone(),
+            Name::Member(archive, member) => format!("{}({})", self.archive_paths[*archive as usize], String::from_utf8_lossy(member)),
         }
     }
 
@@ -434,7 +448,7 @@ impl<'a> Linker<'a> {
         if elf::is_elf(bytes) {
             if elf::kind(bytes) == Some(elf::ET_DYN) {
                 if self.loaded_shared.insert(path.to_string()) {
-                    self.names.push(path.to_string());
+                    self.names.push(Name::Path(path.to_string()));
                     self.sources.push(Source::Shared {
                         bytes,
                         path: path.to_string(),
@@ -442,24 +456,21 @@ impl<'a> Linker<'a> {
                     });
                 }
             } else {
-                self.names.push(path.to_string());
+                self.names.push(Name::Path(path.to_string()));
                 self.sources.push(Source::Object { bytes, member: false });
             }
         } else if archive::is_archive(bytes) {
-            let archive = Archive::parse(bytes).map_err(|what| Self::malformed(path, what))?;
-            let mut members: Vec<u32> = if whole_archive || !archive.has_index {
-                archive.object_members().map_err(|what| Self::malformed(path, what))?
-            } else {
-                archive.symbols.iter().map(|&(_, member)| member).collect()
-            };
-            members.sort_unstable();
-            members.dedup();
-            for member in members {
-                let entry = archive.member_at(member as usize).map_err(|what| Self::malformed(path, what))?;
+            let archive = Archive::parse_headers(bytes).map_err(|what| Self::malformed(path, what))?;
+            let archive_index = self.archive_paths.len() as u32;
+            self.archive_paths.push(path.to_string());
+            let mut at = archive.first_member();
+            while at < bytes.len() {
+                let entry = archive.member_at(at).map_err(|what| Self::malformed(path, what))?;
+                at = entry.next;
                 if !elf::is_elf(entry.data) {
                     continue;
                 }
-                self.names.push(format!("{path}({})", String::from_utf8_lossy(entry.name)));
+                self.names.push(Name::Member(archive_index, entry.name));
                 self.sources.push(Source::Object {
                     bytes: entry.data,
                     member: !whole_archive,
@@ -529,7 +540,7 @@ impl<'a> Linker<'a> {
             let result = match &self.sources[index] {
                 Source::Object { bytes, .. } => match Object::parse(index as u32, bytes) {
                     Ok(object) => object_entries(&object).inspect(|_| parsed.object = Some(object)),
-                    Err(what) => Err(Self::malformed(&self.names[index], what)),
+                    Err(what) => Err(Self::malformed(&self.name(index as u32), what)),
                 },
                 Source::Shared { bytes, path, as_needed } => match Shared::parse(path, bytes, *as_needed) {
                     Ok(shared) => {
@@ -537,7 +548,7 @@ impl<'a> Linker<'a> {
                         parsed.shared = Some(shared);
                         Ok(entries)
                     }
-                    Err(what) => Err(Self::malformed(&self.names[index], what)),
+                    Err(what) => Err(Self::malformed(&self.name(index as u32), what)),
                 },
             };
             match result {
@@ -570,9 +581,11 @@ impl<'a> Linker<'a> {
         Ok(())
     }
 
-    pub fn load(&mut self) -> Result<(), LinkError> {
+    pub fn load(&mut self, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
         self.expand_inputs()?;
+        mark("load_expand");
         let mut parsed = self.parse_sources();
+        mark("load_parse");
         for (index, source) in self.sources.iter().enumerate() {
             if let Source::Object { member: false, .. } | Source::Shared { .. } = source
                 && let Some(error) = parsed[index].error.take()
@@ -582,6 +595,7 @@ impl<'a> Linker<'a> {
         }
         let mut ids: Vec<Vec<u32>> = parsed.iter().map(|file| vec![0u32; file.entries.len()]).collect();
         let mut shards = self.intern(&parsed, &mut ids);
+        mark("load_intern");
         let mut live = vec![false; self.sources.len()];
         let mut frontier: Vec<u32> = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
@@ -591,6 +605,7 @@ impl<'a> Linker<'a> {
             }
         }
         self.fetch_members(&parsed, &ids, &mut shards, &mut live, frontier);
+        mark("load_fetch");
         for (index, file) in parsed.iter_mut().enumerate() {
             if live[index]
                 && let Some(error) = file.error.take()
@@ -599,6 +614,7 @@ impl<'a> Linker<'a> {
             }
         }
         self.discard_groups(&mut parsed, &live)?;
+        mark("load_groups");
         self.finish(parsed, ids, shards, &live)
     }
 }
@@ -724,39 +740,49 @@ impl<'a> Linker<'a> {
         }
     }
 
-    fn discard_groups(&self, parsed: &mut [Parsed<'a>], live: &[bool]) -> Result<(), LinkError> {
-        let mut winners: FastMap<&'a [u8], u32> = FastMap::default();
-        for (index, file) in parsed.iter_mut().enumerate() {
-            if !live[index] {
+    fn group_records(&self, index: usize, object: &Object<'a>) -> Result<Vec<(&'a [u8], u32)>, LinkError> {
+        let mut records = Vec::new();
+        for section in 0..object.sections.len() as u32 {
+            if object.sections[section as usize].kind != elf::SHT_GROUP {
                 continue;
             }
-            let Some(object) = file.object.as_mut() else { continue };
-            for section in 0..object.sections.len() as u32 {
-                if object.sections[section as usize].kind != elf::SHT_GROUP {
+            let data = object.data(section);
+            if data.len() < 4 || data.len() % 4 != 0 {
+                return Err(Self::malformed(&self.name(index as u32), "group section size"));
+            }
+            if elf::u32_at(data, 0) & elf::GRP_COMDAT == 0 {
+                continue;
+            }
+            let signature_index = object.sections[section as usize].info;
+            if signature_index >= object.symbol_count() {
+                return Err(Self::malformed(&self.name(index as u32), "group signature index out of range"));
+            }
+            for at in (4..data.len()).step_by(4) {
+                if elf::u32_at(data, at) as usize >= object.sections.len() {
+                    return Err(Self::malformed(&self.name(index as u32), "group member index out of range"));
+                }
+            }
+            records.push((object.symbol_name(&object.symbol(signature_index)), section));
+        }
+        Ok(records)
+    }
+
+    fn discard_groups(&self, parsed: &mut [Parsed<'a>], live: &[bool]) -> Result<(), LinkError> {
+        let records = crate::par::map(parsed.len(), |index| match &parsed[index].object {
+            Some(object) if live[index] => self.group_records(index, object),
+            _ => Ok(Vec::new()),
+        });
+        let mut winners: FastSet<&'a [u8]> = FastSet::default();
+        for (index, groups) in records.into_iter().enumerate() {
+            let groups = groups?;
+            let Some(object) = parsed[index].object.as_mut() else { continue };
+            for (signature, section) in groups {
+                if winners.insert(signature) {
                     continue;
                 }
                 let data = object.data(section);
-                if data.len() < 4 || data.len() % 4 != 0 {
-                    return Err(Self::malformed(&self.names[index], "group section size"));
-                }
-                if elf::u32_at(data, 0) & elf::GRP_COMDAT == 0 {
-                    continue;
-                }
-                let signature_index = object.sections[section as usize].info;
-                if signature_index >= object.symbol_count() {
-                    return Err(Self::malformed(&self.names[index], "group signature index out of range"));
-                }
-                let signature = object.symbol_name(&object.symbol(signature_index));
-                if winners.contains_key(signature) {
-                    for at in (4..data.len()).step_by(4) {
-                        let member = elf::u32_at(data, at) as usize;
-                        if member >= object.sections.len() {
-                            return Err(Self::malformed(&self.names[index], "group member index out of range"));
-                        }
-                        object.state[member] = STATE_DISCARDED;
-                    }
-                } else {
-                    winners.insert(signature, index as u32);
+                for at in (4..data.len()).step_by(4) {
+                    object.state[elf::u32_at(data, at) as usize] = STATE_DISCARDED;
                 }
             }
         }
@@ -843,8 +869,8 @@ impl<'a> Linker<'a> {
             return Err(LinkError::Duplicate(format!(
                 "{} in {} and {}",
                 String::from_utf8_lossy(id),
-                self.names[first as usize],
-                self.names[second as usize]
+                self.name(first),
+                self.name(second)
             )));
         }
         for shard in &shards {

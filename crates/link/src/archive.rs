@@ -1,14 +1,10 @@
-use crate::elf;
-
 const MAGIC: &[u8] = b"!<arch>\n";
 const THIN_MAGIC: &[u8] = b"!<thin>\n";
 const MEMBER_HEADER_BYTES: usize = 60;
 
 pub struct Archive<'a> {
     pub bytes: &'a [u8],
-    pub symbols: Vec<(&'a [u8], u32)>,
     long_names: &'a [u8],
-    pub has_index: bool,
 }
 
 pub fn is_archive(bytes: &[u8]) -> bool {
@@ -20,7 +16,6 @@ pub fn is_thin(bytes: &[u8]) -> bool {
 }
 
 pub struct Member<'a> {
-    pub offset: u32,
     pub name: &'a [u8],
     pub data: &'a [u8],
     pub next: usize,
@@ -32,25 +27,13 @@ fn decimal(field: &[u8]) -> Option<u64> {
 }
 
 impl<'a> Archive<'a> {
-    pub fn parse(bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
-        let mut archive = Archive {
-            bytes,
-            symbols: Vec::new(),
-            long_names: &[],
-            has_index: false,
-        };
+    pub fn parse_headers(bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
+        let mut archive = Archive { bytes, long_names: &[] };
         let mut at = MAGIC.len();
         while at < bytes.len() {
             let member = archive.member_at(at)?;
             match member.name {
-                b"/" => {
-                    archive.symbols = gnu_index(member.data, 4)?;
-                    archive.has_index = true;
-                }
-                b"/SYM64/" => {
-                    archive.symbols = gnu_index(member.data, 8)?;
-                    archive.has_index = true;
-                }
+                b"/" | b"/SYM64/" => {}
                 b"//" => archive.long_names = member.data,
                 _ => break,
             }
@@ -95,47 +78,9 @@ impl<'a> Archive<'a> {
         };
         let next = start + size + (size & 1);
         Ok(Member {
-            offset: at as u32,
             name,
             data: &bytes[start..start + size],
             next,
         })
     }
-
-    pub fn object_members(&self) -> Result<Vec<u32>, &'static str> {
-        let mut offsets = Vec::new();
-        let mut at = self.first_member();
-        while at < self.bytes.len() {
-            let member = self.member_at(at)?;
-            if elf::is_elf(member.data) {
-                offsets.push(member.offset);
-            }
-            at = member.next;
-        }
-        Ok(offsets)
-    }
-}
-
-fn gnu_index(data: &[u8], word_bytes: usize) -> Result<Vec<(&[u8], u32)>, &'static str> {
-    let read = |at: usize| -> Option<u64> {
-        let field = data.get(at..at + word_bytes)?;
-        Some(field.iter().fold(0u64, |value, &byte| (value << 8) | byte as u64))
-    };
-    let count = read(0).ok_or("archive index truncated")? as usize;
-    let names_start = count
-        .checked_add(1)
-        .and_then(|words| words.checked_mul(word_bytes))
-        .ok_or("archive index count overflows")?;
-    if names_start > data.len() {
-        return Err("archive index truncated");
-    }
-    let mut symbols = Vec::with_capacity(count);
-    let mut at = names_start;
-    for index in 0..count {
-        let offset = read((index + 1) * word_bytes).ok_or("archive index truncated")?;
-        let name = elf::cstr(data, at).ok_or("archive index name out of range")?;
-        at += name.len() + 1;
-        symbols.push((name, u32::try_from(offset).map_err(|_| "archive member offset exceeds 4 GiB")?));
-    }
-    Ok(symbols)
 }

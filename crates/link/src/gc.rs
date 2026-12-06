@@ -130,7 +130,7 @@ impl Marker<'_, '_> {
             let rela = elf::rela_at(table, index);
             if rela.symbol >= count {
                 return Err(LinkError::Malformed {
-                    file: self.linker.names[file.file as usize].clone(),
+                    file: self.linker.name(file.file),
                     what: "relocation symbol out of range".to_string(),
                 });
             }
