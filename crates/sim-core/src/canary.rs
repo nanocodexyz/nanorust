@@ -55,6 +55,7 @@ pub enum Canary {
     X86FrameRealign,
     X86MagicDivide,
     AsmA64PairScale,
+    CguSplitKeepsInternal,
 }
 
 impl Check {
@@ -130,6 +131,7 @@ impl Canary {
         Canary::X86FrameRealign,
         Canary::X86MagicDivide,
         Canary::AsmA64PairScale,
+        Canary::CguSplitKeepsInternal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -174,13 +176,14 @@ impl Canary {
             Canary::X86FrameRealign => "x86-frame-realign",
             Canary::X86MagicDivide => "x86-magic-divide",
             Canary::AsmA64PairScale => "asm-a64-pair-scale",
+            Canary::CguSplitKeepsInternal => "cgu-split-keeps-internal",
         }
     }
 
     pub fn check(self) -> Check {
         match self {
             Canary::None => unreachable!("no planted bug"),
-            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust => Check::RustPrograms,
+            Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal => Check::RustPrograms,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

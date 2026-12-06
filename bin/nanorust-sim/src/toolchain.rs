@@ -238,6 +238,12 @@ impl Toolchain {
                 command
                     .arg(format!("-Zcodegen-backend={}", nanorust.display()))
                     .env("NANORUST_CODEGEN", "1");
+                if build.codegen_units > 1 {
+                    command
+                        .arg("-C")
+                        .arg(format!("incremental={}", dir.join("incremental").display()))
+                        .env("NANORUST_SPLIT_CGUS", "force");
+                }
                 let canary = nanorust_sim_core::armed_canary();
                 if canary != Canary::None {
                     command.env("NANORUST_CANARY", canary.name());

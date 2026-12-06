@@ -29,6 +29,7 @@ mod lower;
 mod module;
 mod neon;
 mod num;
+mod partition;
 mod place;
 mod shims;
 mod simd;
@@ -38,6 +39,7 @@ use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_data_structures::unord::UnordSet;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::util::Providers;
 use rustc_session::config::OutputFilenames;
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
 use rustc_span::{Symbol, sym};
@@ -101,6 +103,10 @@ impl CodegenBackend for NanorustBackend {
             Some(ref name) => name.clone(),
             None => sess.target.cpu.as_ref().to_owned(),
         }
+    }
+
+    fn provide(&self, providers: &mut Providers) {
+        partition::provide(providers);
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
