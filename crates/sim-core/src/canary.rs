@@ -85,6 +85,7 @@ pub enum Canary {
     OptParallelStaleCost,
     NoopIgnoresTimes,
     FncacheIgnoresImmediates,
+    LowerShardKeepsLocal,
 }
 
 impl Check {
@@ -193,6 +194,7 @@ impl Canary {
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
         Canary::FncacheIgnoresImmediates,
+        Canary::LowerShardKeepsLocal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -264,6 +266,7 @@ impl Canary {
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
             Canary::DetachedRecordDropsInputs => "detached-record-drops-inputs",
+            Canary::LowerShardKeepsLocal => "lower-shard-keeps-local",
         }
     }
 
@@ -274,7 +277,8 @@ impl Canary {
             | Canary::SimMiscompilesNanorust
             | Canary::X86ForwardWrongTarget
             | Canary::CguSplitKeepsInternal
-            | Canary::LinkRelativeAddend => Check::RustPrograms,
+            | Canary::LinkRelativeAddend
+            | Canary::LowerShardKeepsLocal => Check::RustPrograms,
             Canary::SyntaxCallSpan | Canary::SyntaxLayoutIgnoresColumns | Canary::SyntaxModuleDirIgnoresParent => Check::Syntax,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold

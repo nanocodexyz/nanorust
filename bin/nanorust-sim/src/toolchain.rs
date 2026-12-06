@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub const LOWER_SHARD_SIZE: &str = "16";
 pub const COMPILE_TIMEOUT_SECONDS: u64 = 300;
 pub const OUTPUT_BYTES_MAX: usize = 1 << 20;
 pub const POLL_MILLISECONDS: u64 = 2;
@@ -265,7 +266,8 @@ impl Toolchain {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
                 command
                     .arg(format!("-Zcodegen-backend={}", nanorust.display()))
-                    .env("NANORUST_CODEGEN", "1");
+                    .env("NANORUST_CODEGEN", "1")
+                    .env("NANORUST_LOWER_SHARD_SIZE", LOWER_SHARD_SIZE);
                 if build.codegen_units > 1 {
                     command
                         .arg("-C")

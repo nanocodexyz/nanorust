@@ -107,7 +107,7 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
     if let Some(id) = mcx.allocs.get(&alloc_id) {
         return Ok(*id);
     }
-    let name = format!("__nanorust_alloc.{}", mcx.allocs.len());
+    let name = format!("__nanorust_alloc.{}{}", mcx.local_prefix, mcx.allocs.len());
     let id = mcx.declare_data(Data {
         name,
         linkage: Linkage::Local,

@@ -295,7 +295,7 @@ pub fn lower_naked<'tcx>(
 }
 
 fn anchor(mcx: &mut crate::module::ModuleCx<'_>, func: nanorust_ir::FuncId) -> R<()> {
-    let name = format!("__nanorust_asm_anchor.{}", mcx.module.datas.len());
+    let name = format!("__nanorust_asm_anchor.{}{}", mcx.local_prefix, mcx.module.datas.len());
     let reloc = nanorust_ir::Reloc {
         offset: 0,
         target: nanorust_ir::SymbolRef::Func(func),

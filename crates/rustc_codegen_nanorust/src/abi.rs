@@ -430,7 +430,9 @@ pub fn lower_call<'tcx>(
         let Some(fn_args) = fn_args.no_bound_vars() else {
             return unsupported("call with bound variables");
         };
-        let instance = Instance::expect_resolve(fx.tcx, ty::TypingEnv::fully_monomorphized(), def_id, fn_args, source_info.span);
+        let instance = crate::module::query(|| {
+            Instance::expect_resolve(fx.tcx, ty::TypingEnv::fully_monomorphized(), def_id, fn_args, source_info.span)
+        });
         match instance.def {
             InstanceKind::Intrinsic(_) => match crate::intrinsics::lower_intrinsic(fx, instance, args, dest, target, source_info)? {
                 None => return Ok(()),
@@ -627,7 +629,7 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
     } else {
         place
     };
-    let drop_instance = Instance::resolve_drop_glue(fx.tcx, ty);
+    let drop_instance = crate::module::query(|| Instance::resolve_drop_glue(fx.tcx, ty));
     if let InstanceKind::Shim(ShimKind::DropGlue(_, None)) = drop_instance.def {
         fx.b.jump(target, &[]);
         return Ok(());

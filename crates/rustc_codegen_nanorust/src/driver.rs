@@ -10,7 +10,9 @@ use rustc_codegen_ssa::{CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxt;
 use rustc_middle::dep_graph::WorkProduct;
+use rustc_middle::mono::{MonoItem, MonoItemData};
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::layout::FnAbiOf;
 use rustc_session::config::OutputType;
 use rustc_session::{BorrowedIncrCompSession, Session};
 use rustc_span::Symbol;
@@ -63,6 +65,7 @@ pub fn timing(what: &str, start: std::time::Instant) {
 }
 
 const BOUND_NS_PER_INST_LOWER: u64 = 10;
+const BOUND_NS_PER_INST_QUERY: u64 = 2;
 const BOUND_NS_PER_INST_OPTIMIZE: u64 = 10;
 const BOUND_NS_PER_INST_GENERATE: u64 = 10;
 const BOUND_NS_PER_INST_LOAD: u64 = 20;
@@ -84,8 +87,11 @@ pub fn instructions(module: &Module) -> u64 {
 }
 
 pub fn component(name: &str, start: std::time::Instant, bound_ns: u64) {
+    component_us(name, start.elapsed().as_micros() as u64, bound_ns);
+}
+
+pub fn component_us(name: &str, wall_us: u64, bound_ns: u64) {
     if components() {
-        let wall_us = start.elapsed().as_micros() as u64;
         eprintln!("nanorust-component name={name} wall_us={wall_us} bound_us={}", bound_ns / 1000);
     }
 }
@@ -127,16 +133,163 @@ fn new_module(
     }
 }
 
-fn lower_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> NanoModule {
+pub const LOWER_SHARD_SIZE: usize = 16 * 1024;
+pub const LOWER_SHARDS_MAX: usize = 64;
+pub const CANARY_SHARD_KEEPS_LOCAL: &str = "lower-shard-keeps-local";
+
+type Lowered = Result<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>, u64, u64), crate::lower::Unsupported>;
+
+fn lower_shard_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("NANORUST_LOWER_SHARD_SIZE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(LOWER_SHARD_SIZE)
+            .max(1)
+    })
+}
+
+fn shard_ranges(items: &[(MonoItem<'_>, MonoItemData)]) -> Vec<std::ops::Range<usize>> {
+    let total: usize = items.iter().map(|(_, data)| data.size_estimate.max(1)).sum();
+    let shards = total
+        .div_ceil(lower_shard_size())
+        .clamp(1, LOWER_SHARDS_MAX)
+        .min(items.len().max(1));
+    let target = total.div_ceil(shards);
+    let mut ranges = Vec::with_capacity(shards);
+    let mut begin = 0;
+    let mut weight = 0;
+    for (index, (_, data)) in items.iter().enumerate() {
+        weight += data.size_estimate.max(1);
+        if weight >= target && ranges.len() + 1 < shards {
+            ranges.push(begin..index + 1);
+            begin = index + 1;
+            weight = 0;
+        }
+    }
+    ranges.push(begin..items.len());
+    assert!(ranges.len() <= LOWER_SHARDS_MAX);
+    ranges
+}
+
+fn warm_queries<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)]) {
+    rustc_data_structures::sync::par_for_each_in(items, |(item, _)| {
+        if let MonoItem::Fn(instance) = item {
+            let _ = tcx.symbol_name(*instance);
+            let _ = tcx.codegen_instance_attrs(instance.def);
+            let _ = tcx.instance_mir(instance.def);
+            let _ = crate::module::LayoutCx(tcx).fn_abi_of_instance(*instance, rustc_middle::ty::List::empty());
+        }
+    });
+}
+
+fn lower_shard<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)], shard: usize, primary: bool) -> Lowered {
     let start = std::time::Instant::now();
+    let queries_before = crate::module::query_nanos();
     let mut mcx = ModuleCx::new(tcx);
-    if let Err(error) = mcx.lower_cgu(cgu_name) {
-        tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0));
+    if shard > 0 {
+        mcx.local_prefix = format!("s{shard}.");
     }
+    mcx.lower_items(items, primary && shard == 0)?;
+    let queries = crate::module::query_nanos().saturating_sub(queries_before);
+    Ok((mcx.module, mcx.precompiled, start.elapsed().as_nanos() as u64, queries))
+}
+
+fn merge_shards(
+    parts: Vec<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>)>,
+) -> Result<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>), String> {
+    let mut modules = Vec::with_capacity(parts.len());
+    let mut precompiled = std::collections::BTreeMap::new();
+    let mut promoted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let keeps_local = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_SHARD_KEEPS_LOCAL);
+    for (mut module, helpers) in parts {
+        if keeps_local {
+            modules.push(module);
+            precompiled.extend(helpers);
+            continue;
+        }
+        for function in module
+            .funcs
+            .iter_mut()
+            .filter(|function| function.linkage == nanorust_ir::Linkage::Local)
+        {
+            function.linkage = nanorust_ir::Linkage::Export;
+            promoted.insert(function.name.clone());
+        }
+        for data in module.datas.iter_mut().filter(|data| data.linkage == nanorust_ir::Linkage::Local) {
+            data.linkage = nanorust_ir::Linkage::Export;
+            promoted.insert(data.name.clone());
+        }
+        modules.push(module);
+        precompiled.extend(helpers);
+    }
+    let mut module = nanorust_ir::link_modules_owned(modules).map_err(|error| format!("nanorust: merging lowered shards: {error}"))?;
+    for function in module.funcs.iter_mut().filter(|function| promoted.contains(&function.name)) {
+        function.linkage = nanorust_ir::Linkage::Local;
+        function.visibility = nanorust_ir::Visibility::Default;
+    }
+    for data in module.datas.iter_mut().filter(|data| promoted.contains(&data.name)) {
+        data.linkage = nanorust_ir::Linkage::Local;
+        data.visibility = nanorust_ir::Visibility::Default;
+    }
+    Ok((module, precompiled))
+}
+
+fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
+    match tcx.sess.opts.jobs.frontend {
+        rustc_session::config::JobsMode::Parallel(threads) => threads.get(),
+        _ => 1,
+    }
+}
+
+fn lower_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> NanoModule {
+    let cgu = tcx.codegen_unit(cgu_name);
+    let primary = cgu.is_primary();
+    let items = cgu.items_in_deterministic_order(tcx);
+    let start = std::time::Instant::now();
+    warm_queries(tcx, &items);
+    let estimate: u64 = items.iter().map(|(_, data)| data.size_estimate as u64).sum();
+    let warm_us = start.elapsed().as_micros() as u64;
+    let start = std::time::Instant::now();
+    let ranges = shard_ranges(&items);
+    let lowered: Vec<Lowered> = if ranges.len() == 1 {
+        vec![lower_shard(tcx, &items, 0, primary)]
+    } else {
+        rustc_data_structures::sync::par_map(ranges.into_iter().enumerate().collect::<Vec<_>>(), |(shard, range)| {
+            lower_shard(tcx, &items[range], shard, primary)
+        })
+    };
+    let mut parts = Vec::with_capacity(lowered.len());
+    let (mut shard_nanos, mut query_nanos) = (0u64, 0u64);
+    for part in lowered {
+        match part {
+            Ok((module, precompiled, nanos, queries)) => {
+                shard_nanos += nanos;
+                query_nanos += queries.min(nanos);
+                parts.push((module, precompiled));
+            }
+            Err(error) => tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0)),
+        }
+    }
+    let shards = parts.len();
+    let (module, precompiled) = if shards == 1 {
+        parts.pop().expect("one shard")
+    } else {
+        merge_shards(parts).unwrap_or_else(|error| tcx.dcx().fatal(error))
+    };
     if components() {
-        component("lowering", start, instructions(&mcx.module) * BOUND_NS_PER_INST_LOWER);
+        let threads = shards.min(frontend_threads(tcx)).max(1) as u64;
+        let wall_us = start.elapsed().as_micros() as u64;
+        let queries_us = wall_us * query_nanos / shard_nanos.max(1);
+        component_us("rustc-queries", warm_us + queries_us, estimate * BOUND_NS_PER_INST_QUERY / threads);
+        component_us(
+            "lowering",
+            wall_us - queries_us,
+            instructions(&module) * BOUND_NS_PER_INST_LOWER / threads,
+        );
     }
-    new_module(tcx, mcx.module, mcx.precompiled)
+    new_module(tcx, module, precompiled)
 }
 
 fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {

@@ -6,10 +6,10 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::AllocId;
-use rustc_middle::mono::{MonoItem, Visibility as RVisibility};
+use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RVisibility};
 use rustc_middle::ty::layout::{FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTyCtxt, HasTypingEnv, LayoutError, LayoutOfHelpers};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
-use rustc_span::{Span, Symbol};
+use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
 
@@ -52,6 +52,25 @@ impl<'tcx> HasTargetSpec for LayoutCx<'tcx> {
     }
 }
 
+thread_local! {
+    static QUERY_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn query<T>(run: impl FnOnce() -> T) -> T {
+    if !crate::driver::components() {
+        return run();
+    }
+    let start = std::time::Instant::now();
+    let value = run();
+    let spent = start.elapsed().as_nanos() as u64;
+    QUERY_NANOS.with(|nanos| nanos.set(nanos.get() + spent));
+    value
+}
+
+pub fn query_nanos() -> u64 {
+    QUERY_NANOS.with(std::cell::Cell::get)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TodoItem {
     Alloc(AllocId),
@@ -70,6 +89,7 @@ pub struct ModuleCx<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub unwind: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub local_prefix: String,
 }
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
@@ -122,11 +142,12 @@ impl<'tcx> ModuleCx<'tcx> {
             done: FxHashSet::default(),
             unwind: tcx.sess.panic_strategy().unwinds(),
             precompiled: std::collections::BTreeMap::new(),
+            local_prefix: String::new(),
         }
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        self.lcx.fn_abi_of_instance(instance, ty::List::empty())
+        query(|| self.lcx.fn_abi_of_instance(instance, ty::List::empty()))
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
@@ -162,7 +183,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn symbol_name(&self, instance: Instance<'tcx>) -> String {
-        self.tcx.symbol_name(instance).name.to_string()
+        query(|| self.tcx.symbol_name(instance).name.to_string())
     }
 
     pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
@@ -224,10 +245,8 @@ impl<'tcx> ModuleCx<'tcx> {
         self.declare_func(name, sig, Linkage::Import, Visibility::Default)
     }
 
-    pub fn lower_cgu(&mut self, cgu_name: Symbol) -> R<()> {
+    pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
         let tcx = self.tcx;
-        let cgu = tcx.codegen_unit(cgu_name);
-        let items = cgu.items_in_deterministic_order(tcx);
         let mut naked = std::collections::BTreeSet::new();
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
@@ -272,7 +291,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(error) = first_error {
             return Err(error);
         }
-        crate::shims::maybe_create_entry_wrapper(self, cgu.is_primary())?;
+        crate::shims::maybe_create_entry_wrapper(self, primary)?;
         crate::constant::define_all(self)
     }
 

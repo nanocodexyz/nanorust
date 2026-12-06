@@ -155,7 +155,7 @@ impl<'tcx> Visitor<'tcx> for LocalUses<'_, 'tcx> {
 pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
     let tcx = mcx.tcx;
     let func = mcx.get_func(instance)?;
-    let mir = tcx.instance_mir(instance.def);
+    let mir = crate::module::query(|| tcx.instance_mir(instance.def));
     let fn_abi = mcx.fn_abi(instance);
     if fn_abi.c_variadic {
         return unsupported("definition of a C-variadic function");
@@ -199,18 +199,20 @@ fn mcx_define(mcx: &mut ModuleCx<'_>, func: nanorust_ir::FuncId, body: nanorust_
 
 impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     pub fn layout_of(&self, ty: Ty<'tcx>) -> TyAndLayout<'tcx> {
-        self.lcx.layout_of(ty)
+        crate::module::query(|| self.lcx.layout_of(ty))
     }
 
     pub fn monomorphize<T>(&self, value: T) -> T
     where
         T: Copy + TypeFoldable<TyCtxt<'tcx>>,
     {
-        self.instance.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            ty::TypingEnv::fully_monomorphized(),
-            ty::EarlyBinder::bind(self.tcx, value),
-        )
+        crate::module::query(|| {
+            self.instance.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                ty::EarlyBinder::bind(self.tcx, value),
+            )
+        })
     }
 
     pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
@@ -1258,6 +1260,6 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     }
 
     pub fn fn_abi_of_fn_ptr(&self, sig: ty::PolyFnSig<'tcx>, extra: &'tcx ty::List<Ty<'tcx>>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
-        self.lcx.fn_abi_of_fn_ptr(sig, extra)
+        crate::module::query(|| self.lcx.fn_abi_of_fn_ptr(sig, extra))
     }
 }
