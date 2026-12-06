@@ -17,8 +17,9 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --no-store         neither restore from nor add to the store
   setup [--source DIR]   build the backend and install it into ~/.nanorust
   doctor                 check the toolchain, backend and store
-  verify [--timeout S] test|run [args...]
-                         build and run with LLVM and with nanorust, compare results
+  verify [--timeout S] [--bisect] test|run [args...]
+                         build and run with LLVM and with nanorust, compare results;
+                         --bisect narrows a disagreement to one nanorust crate
   store stats            what the store holds and how builds used it
   store gc [--max-size SIZE]
                          evict the least recently used results (default 20G)

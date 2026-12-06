@@ -1,4 +1,4 @@
-use crate::driver::{cargo_command, summarize};
+use crate::driver::{cargo_command_with, summarize};
 use nanorust::compare::{self, Outcome};
 use std::collections::BTreeSet;
 use std::fs;
@@ -127,7 +127,7 @@ fn build_args(args: &[String]) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
+fn side(args: &[String], llvm: bool, llvm_crates: Option<&[String]>, target: &Path, timeout: Duration) -> Side {
     let mut side = Side {
         llvm,
         outcome: None,
@@ -145,7 +145,7 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
         let _ = fs::remove_dir_all(&directory);
     }
     if let Some(build) = build_args(args) {
-        let mut prepared = match cargo_command(&build, llvm, false) {
+        let mut prepared = match cargo_command_with(&build, llvm, false, llvm_crates) {
             Ok(prepared) => prepared,
             Err(error) => {
                 side.build_failed = Some(error);
@@ -178,7 +178,7 @@ fn side(args: &[String], llvm: bool, target: &Path, timeout: Duration) -> Side {
             }
         }
     }
-    let mut prepared = match cargo_command(args, llvm, false) {
+    let mut prepared = match cargo_command_with(args, llvm, false, llvm_crates) {
         Ok(prepared) => prepared,
         Err(error) => {
             side.build_failed = Some(error);
@@ -205,27 +205,104 @@ fn names(set: &BTreeSet<String>) -> String {
     }
 }
 
-pub fn run(args: &[String]) -> i32 {
-    let mut timeout = Duration::from_secs(TIMEOUT_DEFAULT_SECONDS);
-    let mut rest = args;
-    if rest.first().map(String::as_str) == Some("--timeout") {
-        match rest.get(1).and_then(|text| text.parse::<u64>().ok()) {
-            Some(seconds) => timeout = Duration::from_secs(seconds),
+pub const BISECT_STEPS_MAX: usize = 32;
+
+fn bisect(rest: &[String], kind: compare::Kind, reference: &Outcome, suspects: &BTreeSet<String>, target: &Path, timeout: Duration) -> i32 {
+    let user: Vec<String> = crate::config::Config::from_env().llvm_crates;
+    let all: Vec<String> = suspects.iter().cloned().collect();
+    let mut candidates = all.clone();
+    let mut steps = 0usize;
+    let mut differs = |only: &[String], steps: &mut usize| -> Option<bool> {
+        *steps += 1;
+        let mut llvm_crates: Vec<String> = all.iter().filter(|name| !only.contains(name)).cloned().collect();
+        llvm_crates.extend(user.iter().cloned());
+        let trial = side(rest, false, Some(&llvm_crates), target, timeout);
+        let outcome = trial.outcome.as_ref()?;
+        let differences = compare::compare(kind, reference, outcome);
+        println!(
+            "nanorust verify: bisect step {}: nanorust for {} ({}): {}",
+            steps,
+            only.len(),
+            only.join(","),
+            if differences.is_empty() {
+                "agree".to_string()
+            } else {
+                format!("DISAGREE ({})", differences[0])
+            }
+        );
+        Some(!differences.is_empty())
+    };
+    while candidates.len() > 1 && steps < BISECT_STEPS_MAX {
+        let (left, right) = candidates.split_at(candidates.len() / 2);
+        let (left, right) = (left.to_vec(), right.to_vec());
+        match differs(&left, &mut steps) {
             None => {
-                eprintln!("nanorust verify: --timeout needs seconds");
+                println!("nanorust verify: bisect stopped: a trial build failed");
                 return 2;
             }
+            Some(true) => {
+                candidates = left;
+                continue;
+            }
+            Some(false) => {}
         }
-        rest = &rest[2..];
+        match differs(&right, &mut steps) {
+            None => {
+                println!("nanorust verify: bisect stopped: a trial build failed");
+                return 2;
+            }
+            Some(true) => candidates = right,
+            Some(false) => {
+                println!(
+                    "nanorust verify: bisect: neither half disagrees alone; the difference needs crates from both: {}",
+                    candidates.join(",")
+                );
+                return 1;
+            }
+        }
+    }
+    if candidates.len() == 1 {
+        println!(
+            "nanorust verify: bisect: {} alone on nanorust disagrees with LLVM ({steps} trials)",
+            candidates[0]
+        );
+    } else {
+        println!("nanorust verify: bisect: narrowed to {} in {steps} trials", candidates.join(","));
+    }
+    1
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut timeout = Duration::from_secs(TIMEOUT_DEFAULT_SECONDS);
+    let mut bisecting = false;
+    let mut rest = args;
+    loop {
+        match rest.first().map(String::as_str) {
+            Some("--timeout") => {
+                match rest.get(1).and_then(|text| text.parse::<u64>().ok()) {
+                    Some(seconds) => timeout = Duration::from_secs(seconds),
+                    None => {
+                        eprintln!("nanorust verify: --timeout needs seconds");
+                        return 2;
+                    }
+                }
+                rest = &rest[2..];
+            }
+            Some("--bisect") => {
+                bisecting = true;
+                rest = &rest[1..];
+            }
+            _ => break,
+        }
     }
     let Some(subcommand) = rest.first() else {
-        eprintln!("usage: nanorust verify [--timeout SECONDS] <test|run|cargo subcommand> [args...]");
+        eprintln!("usage: nanorust verify [--timeout SECONDS] [--bisect] <test|run|cargo subcommand> [args...]");
         return 2;
     };
     let kind = compare::kind_of(subcommand);
     let target = PathBuf::from("target").join("nanorust-verify");
-    let llvm = side(rest, true, &target, timeout);
-    let nanorust = side(rest, false, &target, timeout);
+    let llvm = side(rest, true, None, &target, timeout);
+    let nanorust = side(rest, false, None, &target, timeout);
     for side in [&llvm, &nanorust] {
         let name = if side.llvm { "llvm" } else { "nanorust" };
         if let Some(error) = &side.build_failed {
@@ -261,5 +338,11 @@ pub fn run(args: &[String]) -> i32 {
             println!("  fallback {name}: {reason}");
         }
     }
-    if differences.is_empty() { 0 } else { 1 }
+    if differences.is_empty() {
+        return 0;
+    }
+    if bisecting {
+        return bisect(rest, kind, left, &nanorust.nanorust_crates, &target, timeout);
+    }
+    1
 }

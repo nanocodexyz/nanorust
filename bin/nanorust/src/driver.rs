@@ -236,6 +236,10 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool) -> Option<PathBuf> {
 }
 
 pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Result<Prepared, String> {
+    cargo_command_with(cargo_args, llvm, no_store, None)
+}
+
+pub fn cargo_command_with(cargo_args: &[String], llvm: bool, no_store: bool, llvm_crates: Option<&[String]>) -> Result<Prepared, String> {
     let environment = locate_toolchain(&chosen_toolchain())?;
     let cargo = environment.sysroot.join("bin").join("cargo");
     let rustc = environment.sysroot.join("bin").join("rustc");
@@ -246,7 +250,10 @@ pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Resul
     {
         eprintln!("nanorust: warning: RUSTC_WRAPPER={wrapper} replaced by nanorust");
     }
-    let config = Config::from_env();
+    let mut config = Config::from_env();
+    if let Some(crates) = llvm_crates {
+        config.llvm_crates = crates.to_vec();
+    }
     let exe = choice_wrapper(&config, &real_exe, llvm).unwrap_or(real_exe.clone());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let manifest_path = cargo_args
@@ -300,6 +307,9 @@ pub fn cargo_command(cargo_args: &[String], llvm: bool, no_store: bool) -> Resul
     }
     if llvm {
         command.env("NANORUST_MODE", "llvm");
+    }
+    if llvm_crates.is_some() {
+        command.env("NANORUST_LLVM_CRATES", config.llvm_crates.join(","));
     }
     if no_store {
         command.env("NANORUST_NO_STORE", "1");

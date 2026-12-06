@@ -74,12 +74,15 @@ another checkout's pinned dependency would record that dependency's SVH). `NANOR
 
 ## Verify
 
-    nanorust verify [--timeout S] test|run [cargo args] [-- program args]
+    nanorust verify [--timeout S] [--bisect] test|run [cargo args] [-- program args]
 
 builds and runs the command twice, every crate with LLVM and then with nanorust (fallbacks allowed), in
 `target/nanorust-verify/{llvm,nanorust}`, and compares exit status and timeouts; for `test` every libtest result by
 name, otherwise stdout exactly and stderr without cargo's status lines, with measured durations and panic
 thread ids masked. One AGREE/DISAGREE line names the crates nanorust compiled and the fallbacks.
+With `--bisect`, a disagreement is narrowed by halving the crates nanorust compiled, the rest going to
+LLVM through `NANORUST_LLVM_CRATES`, until one crate alone on nanorust still disagrees; the store keeps
+each trial to the crates whose backend changed.
 
 ## Commands
 
