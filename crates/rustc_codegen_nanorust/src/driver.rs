@@ -62,6 +62,38 @@ pub fn timing(what: &str, start: std::time::Instant) {
     }
 }
 
+const BOUND_NS_PER_INST_LOWER: u64 = 10;
+const BOUND_NS_PER_INST_OPTIMIZE: u64 = 10;
+const BOUND_NS_PER_INST_GENERATE: u64 = 10;
+const BOUND_NS_PER_INST_LOAD: u64 = 20;
+const BOUND_NS_PER_INST_LINK: u64 = 1;
+const BOUND_NS_PER_OBJECT_BYTE_TENTHS: u64 = 1;
+
+pub fn components() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_flag("NANORUST_COMPONENTS"))
+}
+
+pub fn instructions(module: &Module) -> u64 {
+    module
+        .funcs
+        .iter()
+        .filter_map(|function| function.body.as_ref())
+        .map(|body| body.insts.len() as u64)
+        .sum()
+}
+
+pub fn component(name: &str, start: std::time::Instant, bound_ns: u64) {
+    if components() {
+        let wall_us = start.elapsed().as_micros() as u64;
+        eprintln!("nanorust-component name={name} wall_us={wall_us} bound_us={}", bound_ns / 1000);
+    }
+}
+
+fn object_bound_ns(bytes: &[u8]) -> u64 {
+    bytes.len() as u64 * BOUND_NS_PER_OBJECT_BYTE_TENTHS / 10
+}
+
 pub struct NanoBuffer(std::sync::Mutex<Option<NanoModule>>);
 
 impl rustc_codegen_ssa::traits::ModuleBufferMethods for NanoBuffer {
@@ -95,9 +127,13 @@ fn new_module(
 }
 
 fn lower_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> NanoModule {
+    let start = std::time::Instant::now();
     let mut mcx = ModuleCx::new(tcx);
     if let Err(error) = mcx.lower_cgu(cgu_name) {
         tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0));
+    }
+    if components() {
+        component("lowering", start, instructions(&mcx.module) * BOUND_NS_PER_INST_LOWER);
     }
     new_module(tcx, mcx.module, mcx.precompiled)
 }
@@ -120,12 +156,16 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
     } else if ir_only(cgcx, module.target) {
         let start = std::time::Instant::now();
         if !module.optimized {
-            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, library_threads())
-                .map_err(|error| error.to_string())?;
+            let threads = library_threads();
+            let insts = if components() { instructions(&module.module) } else { 0 };
+            nanorust_backend::optimize_module_threads(&mut module.module, module.opt, threads).map_err(|error| error.to_string())?;
+            component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
         }
+        let write_start = std::time::Instant::now();
         let payload = crate::lto::serialize(&module.module, &module.precompiled);
         let bytes =
             nanorust_backend::write_ir_object(module.target, crate::lto::IR_SECTION, &payload).map_err(|error| error.to_string())?;
+        component("object", write_start, object_bound_ns(&payload));
         if start.elapsed().as_millis() > 200 {
             timing(&format!("ir-only {name} ({} bytes)", payload.len()), start);
         }
@@ -145,6 +185,8 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             } = module;
             let start = std::time::Instant::now();
             let functions = ir.funcs.len();
+            let insts = if components() { instructions(&ir) } else { 0 };
+            let thread_count = threads as u64;
             let mut inline_done = start;
             let optimized = if module_optimized {
                 Ok(())
@@ -157,21 +199,40 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             optimized.and_then(|()| {
                 timing("late passes", inline_done);
                 timing(&format!("optimize {name} ({functions} functions, {threads} threads)"), start);
+                if !module_optimized {
+                    component("optimize", start, insts * BOUND_NS_PER_INST_OPTIMIZE / thread_count);
+                }
                 let start = std::time::Instant::now();
                 let compiled = nanorust_backend::generate_functions_threads(&ir, target, opt, threads)?;
                 timing(&format!("generate {name} ({} functions)", ir.funcs.len()), start);
+                if components() {
+                    component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
+                }
                 let start = std::time::Instant::now();
                 let bytes = nanorust_backend::write_object_sections(&ir, target, &compiled, &precompiled, true);
                 timing("write object", start);
+                if let Ok(bytes) = &bytes {
+                    component("object", start, object_bound_ns(bytes));
+                }
                 bytes
             })
         } else {
-            match crate::fncache::open() {
+            let start = std::time::Instant::now();
+            let insts = if components() { instructions(&module.module) } else { 0 };
+            let per_inst = match module.opt {
+                OptLevel::None => BOUND_NS_PER_INST_GENERATE,
+                _ => BOUND_NS_PER_INST_GENERATE + BOUND_NS_PER_INST_OPTIMIZE,
+            };
+            let compiled = match crate::fncache::open() {
                 Some((store, salt)) => {
                     crate::fncache::compile(&store, salt, &name, &module.module, module.target, module.opt, &module.precompiled)
                 }
                 None => nanorust_backend::compile_module_precompiled(&module.module, module.target, module.opt, &module.precompiled),
+            };
+            if let Ok(bytes) = &compiled {
+                component("codegen", start, insts * per_inst + object_bound_ns(bytes));
             }
+            compiled
         };
         match result {
             Ok(bytes) => bytes,
@@ -217,6 +278,10 @@ fn merge_for_lto(
     let start = std::time::Instant::now();
     let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
     timing(&format!("load {} upstream IR units", upstream.units.len()), start);
+    if components() {
+        let insts: u64 = upstream.units.iter().map(|(module, _)| instructions(module)).sum();
+        component("lto-load", start, insts * BOUND_NS_PER_INST_LOAD / threads as u64);
+    }
     let mut precompiled = std::collections::BTreeMap::new();
     let mut own: Vec<Module> = Vec::with_capacity(parts.len());
     for part in parts {
@@ -226,8 +291,10 @@ fn merge_for_lto(
     let start = std::time::Instant::now();
     let mut own =
         nanorust_ir::link_modules_owned(own).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
+    let own_insts = if components() { instructions(&own) } else { 0 };
     nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
     timing(&format!("optimize own modules ({} functions)", own.funcs.len()), start);
+    component("optimize", start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
     let mut ir: Vec<Module> = Vec::with_capacity(1 + upstream.units.len());
     ir.push(own);
     let merged_upstream = !upstream.units.is_empty();
@@ -238,6 +305,9 @@ fn merge_for_lto(
     let start = std::time::Instant::now();
     let mut linked = nanorust_ir::link_modules_owned(ir).map_err(|error| format!("nanorust: linking modules for -C lto: {error}"))?;
     timing(&format!("link {} functions", linked.funcs.len()), start);
+    if components() {
+        component("lto-link", start, instructions(&linked) * BOUND_NS_PER_INST_LINK);
+    }
     let foreign = upstream.without_ir.iter().any(|path| !crate::lto::in_sysroot(path));
     if merged_upstream && !foreign && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
         let start = std::time::Instant::now();
@@ -248,7 +318,9 @@ fn merge_for_lto(
             .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
             .map(|(name, _)| name.clone())
             .collect();
+        let insts = if components() { instructions(&linked) } else { 0 };
         let stats = nanorust_ir::internalize_and_prune(&mut linked, &keep, &roots);
+        component("lto-prune", start, insts * BOUND_NS_PER_INST_LINK);
         timing(
             &format!(
                 "prune: {} internalized, {} functions and {} data removed, {} functions left",
