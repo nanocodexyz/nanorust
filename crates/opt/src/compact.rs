@@ -84,6 +84,11 @@ pub fn run(body: &mut Body) -> bool {
                 InstData::Return { args } => InstData::Return {
                     args: list(&mut out, args),
                 },
+                InstData::X86 { op, imm, args } => InstData::X86 {
+                    op,
+                    imm,
+                    args: list(&mut out, args),
+                },
                 InstData::Invoke {
                     callee,
                     args,
@@ -139,6 +144,7 @@ pub fn run(body: &mut Body) -> bool {
             out.blocks[new_block.index()].insts.push(new_inst);
         }
     }
+    out.shuffles = old.shuffles.clone();
     let changed = out.values.len() != old.values.len() || out.insts.len() != old.insts.len() || out.slots.len() != old.slots.len();
     *body = out;
     changed

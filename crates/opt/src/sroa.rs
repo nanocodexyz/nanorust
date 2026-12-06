@@ -386,7 +386,7 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
 }
 
 fn splat(body: &mut Body, out: &mut Vec<Inst>, byte: Value, ty: Type) -> Value {
-    let int_ty = if ty.is_float() || ty == Type::Ptr {
+    let int_ty = if ty.is_float() || ty == Type::Ptr || ty.is_vector() {
         int_of_size(ty.bytes()).expect("scalar size")
     } else {
         ty
@@ -450,6 +450,28 @@ fn convert(body: &mut Body, out: &mut Vec<Inst>, value: Value, to: Type) -> Valu
     assert!(from.bytes() == to.bytes(), "conversion between sizes");
     if from.is_int() && to.is_int() && from != Type::Ptr && to != Type::Ptr {
         return value;
+    }
+    if from.is_vector() != to.is_vector() && from != Type::I128 && to != Type::I128 {
+        let wide = new_value(
+            body,
+            out,
+            InstData::Cast {
+                op: CastOp::Bitcast,
+                to: Type::I128,
+                arg: value,
+            },
+            Type::I128,
+        );
+        return new_value(
+            body,
+            out,
+            InstData::Cast {
+                op: CastOp::Bitcast,
+                to,
+                arg: wide,
+            },
+            to,
+        );
     }
     new_value(
         body,

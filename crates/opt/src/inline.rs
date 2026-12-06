@@ -390,6 +390,15 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body) ->
                 normal: cloner.call(body, normal),
                 cleanup: cloner.call(body, cleanup),
             },
+            InstData::X86 { op, imm, args } => InstData::X86 {
+                op,
+                imm,
+                args: cloner.list(body, args),
+            },
+            InstData::Shuffle { args, mask } => InstData::Shuffle {
+                args,
+                mask: body.make_shuffle(callee.shuffles[mask as usize]),
+            },
             InstData::Jump { dest } => InstData::Jump {
                 dest: cloner.call(body, dest),
             },

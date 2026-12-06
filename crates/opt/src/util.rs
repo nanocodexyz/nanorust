@@ -46,7 +46,7 @@ impl Repl {
         body.insts[inst.index()] = data;
         match data {
             InstData::Call { args, .. } | InstData::Return { args } => self.rewrite_list(body, args.range()),
-            InstData::Invoke { args, .. } => self.rewrite_list(body, args.range()),
+            InstData::Invoke { args, .. } | InstData::X86 { args, .. } => self.rewrite_list(body, args.range()),
             _ => {}
         }
         if data.is_terminator() {
@@ -112,6 +112,13 @@ pub fn is_pure(data: &InstData) -> bool {
             | InstData::FuncAddr { .. }
             | InstData::DataAddr { .. }
             | InstData::TlsAddr { .. }
+            | InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::Shuffle { .. }
+            | InstData::Movemask { .. }
     )
 }
 
@@ -146,6 +153,9 @@ pub fn iconst(body: &mut Body, out: &mut Vec<Inst>, ty: Type, imm: u128) -> Valu
 }
 
 pub fn zero(body: &mut Body, out: &mut Vec<Inst>, ty: Type) -> Value {
+    if ty.is_vector() {
+        return new_value(body, out, InstData::Iconst { ty, imm: 0 }, ty);
+    }
     if ty.is_float() {
         new_value(body, out, InstData::Fconst { ty, bits: 0 }, ty)
     } else {
