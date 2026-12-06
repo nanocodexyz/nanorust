@@ -1,0 +1,319 @@
+use crate::ty::{K, Ty, Tys};
+use crate::world::{Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, World};
+use crate::{R, unsupported};
+
+pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
+    if let Some(id) = world.layout_of.get(&ty) {
+        return Ok(*id);
+    }
+    let computed = compute(world, ty)?;
+    let id = world.layouts.len() as u32;
+    world.layouts.push(computed);
+    world.layout_of.insert(ty, id);
+    Ok(id)
+}
+
+fn int_scalar(kind: K) -> Scalar {
+    let prim = match kind.int_bytes() {
+        1 => Prim::I8,
+        2 => Prim::I16,
+        4 => Prim::I32,
+        8 => Prim::I64,
+        _ => Prim::I128,
+    };
+    Scalar::int(prim, kind.is_signed())
+}
+
+pub fn ptr_scalar(non_null: bool) -> Scalar {
+    Scalar {
+        prim: Prim::Ptr,
+        signed: false,
+        valid_lo: if non_null { 1 } else { 0 },
+        valid_hi: u64::MAX as u128,
+    }
+}
+
+fn is_unsized(world: &World, ty: Ty) -> bool {
+    matches!(world.tys.kind(ty), K::Slice | K::Str | K::Dyn)
+}
+
+fn compute(world: &mut World, ty: Ty) -> R<Layout> {
+    let kind = world.tys.kind(ty);
+    Ok(match kind {
+        K::Bool => Layout::scalar(Scalar {
+            prim: Prim::I8,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: 1,
+        }),
+        K::Char => Layout::scalar(Scalar {
+            prim: Prim::I32,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: 0x10ffff,
+        }),
+        k if k.is_int() => Layout::scalar(int_scalar(k)),
+        K::F32 => Layout::scalar(Scalar::int(Prim::F32, false)),
+        K::F64 => Layout::scalar(Scalar::int(Prim::F64, false)),
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
+            let pointee = world.tys.inner(ty);
+            let non_null = kind.is_ref();
+            if is_unsized(world, pointee) {
+                let mut layout = Layout::scalar(ptr_scalar(non_null));
+                layout.size = 16;
+                layout.align = 8;
+                layout.repr = Repr::Pair(ptr_scalar(non_null), Scalar::int(Prim::I64, false));
+                layout.offsets = vec![0, 8];
+                layout
+            } else {
+                Layout::scalar(ptr_scalar(non_null))
+            }
+        }
+        K::Never => Layout {
+            size: 0,
+            align: 1,
+            repr: Repr::Uninhabited,
+            offsets: Vec::new(),
+            variant: NONE,
+            tag: None,
+            variants: Vec::new(),
+        },
+        K::Str | K::Slice => {
+            let elem_align = if kind == K::Str {
+                1
+            } else {
+                let elem = world.tys.inner(ty);
+                let id = layout(world, elem)?;
+                world.layouts[id as usize].align
+            };
+            Layout {
+                size: 0,
+                align: elem_align,
+                repr: Repr::Unsized,
+                offsets: Vec::new(),
+                variant: NONE,
+                tag: None,
+                variants: Vec::new(),
+            }
+        }
+        K::Array => {
+            let elem = world.tys.inner(ty);
+            let len = world.tys.b(ty) as u64;
+            let id = layout(world, elem)?;
+            let (size, align) = (world.layouts[id as usize].size, world.layouts[id as usize].align);
+            Layout {
+                size: size * len,
+                align,
+                repr: if world.layouts[id as usize].repr == Repr::Uninhabited && len > 0 {
+                    Repr::Uninhabited
+                } else {
+                    Repr::Memory
+                },
+                offsets: Vec::new(),
+                variant: NONE,
+                tag: None,
+                variants: Vec::new(),
+            }
+        }
+        K::Tuple => {
+            let elems = world.tys.args_of(ty).to_vec();
+            univariant(world, &elems, NONE, 0)?
+        }
+        K::Adt => {
+            let def = world.tys.a(ty);
+            let args = world.tys.args_of(ty).to_vec();
+            if world.def_ty[def as usize] == Tys::ERROR {
+                return unsupported("layout of a type whose fields did not lower", NONE);
+            }
+            match world.kind(def) {
+                crate::world::DefKind::Struct => {
+                    let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
+                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, &args)).collect();
+                    univariant(world, &fields, NONE, 0)?
+                }
+                crate::world::DefKind::Enum => enum_layout(world, def, &args)?,
+                _ => return unsupported("layout of a union", NONE),
+            }
+        }
+        K::FnDef => Layout {
+            size: 0,
+            align: 1,
+            repr: Repr::Memory,
+            offsets: Vec::new(),
+            variant: NONE,
+            tag: None,
+            variants: Vec::new(),
+        },
+        _ => return unsupported("layout of this type", NONE),
+    })
+}
+
+fn align_to(value: u64, align: u32) -> u64 {
+    let align = align as u64;
+    value.div_ceil(align) * align
+}
+
+fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<Layout> {
+    let mut ids = Vec::with_capacity(fields.len());
+    for field in fields {
+        ids.push(layout(world, *field)?);
+    }
+    let mut order: Vec<usize> = (0..fields.len()).collect();
+    if prefix == 0 {
+        order.sort_by_key(|index| std::cmp::Reverse(world.layouts[ids[*index] as usize].align));
+    }
+    let mut offsets = vec![0u64; fields.len()];
+    let mut offset = prefix;
+    let mut align = 1u32;
+    let mut uninhabited = false;
+    for index in order {
+        let field = &world.layouts[ids[index] as usize];
+        offset = align_to(offset, field.align);
+        offsets[index] = offset;
+        offset += field.size;
+        align = align.max(field.align);
+        uninhabited |= field.repr == Repr::Uninhabited;
+    }
+    let size = align_to(offset, align);
+    let non_zst: Vec<usize> = (0..fields.len())
+        .filter(|index| world.layouts[ids[*index] as usize].size != 0)
+        .collect();
+    let repr = if uninhabited {
+        Repr::Uninhabited
+    } else if prefix == 0
+        && non_zst.len() == 1
+        && let Repr::Scalar(scalar) = world.layouts[ids[non_zst[0]] as usize].repr
+        && world.layouts[ids[non_zst[0]] as usize].size == size
+    {
+        Repr::Scalar(scalar)
+    } else if prefix == 0 && non_zst.len() == 2 {
+        let (first, second) = if offsets[non_zst[0]] <= offsets[non_zst[1]] {
+            (non_zst[0], non_zst[1])
+        } else {
+            (non_zst[1], non_zst[0])
+        };
+        match (world.layouts[ids[first] as usize].repr, world.layouts[ids[second] as usize].repr) {
+            (Repr::Scalar(a), Repr::Scalar(b))
+                if offsets[first] == 0
+                    && offsets[second] == align_to(a.prim.bytes() as u64, b.prim.bytes())
+                    && size == align_to(offsets[second] + b.prim.bytes() as u64, align) =>
+            {
+                Repr::Pair(a, b)
+            }
+            _ => Repr::Memory,
+        }
+    } else {
+        Repr::Memory
+    };
+    Ok(Layout {
+        size,
+        align,
+        repr,
+        offsets,
+        variant,
+        tag: None,
+        variants: Vec::new(),
+    })
+}
+
+fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
+    let variants = world.def_variants[def as usize].clone();
+    if variants.is_empty() {
+        return Ok(Layout {
+            size: 0,
+            align: 1,
+            repr: Repr::Uninhabited,
+            offsets: Vec::new(),
+            variant: NONE,
+            tag: None,
+            variants: Vec::new(),
+        });
+    }
+    let discrs: Vec<i128> = variants.iter().map(|variant| world.def_discr[*variant as usize] as i128).collect();
+    let (min, max) = (*discrs.iter().min().expect("discr"), *discrs.iter().max().expect("discr"));
+    let (prim, signed) = if min < 0 {
+        if min >= i8::MIN as i128 && max <= i8::MAX as i128 {
+            (Prim::I8, true)
+        } else if min >= i16::MIN as i128 && max <= i16::MAX as i128 {
+            (Prim::I16, true)
+        } else if min >= i32::MIN as i128 && max <= i32::MAX as i128 {
+            (Prim::I32, true)
+        } else {
+            (Prim::I64, true)
+        }
+    } else if max <= u8::MAX as i128 {
+        (Prim::I8, false)
+    } else if max <= u16::MAX as i128 {
+        (Prim::I16, false)
+    } else if max <= u32::MAX as i128 {
+        (Prim::I32, false)
+    } else {
+        (Prim::I64, false)
+    };
+    let mask = if prim.bytes() == 16 {
+        u128::MAX
+    } else {
+        (1u128 << (prim.bytes() * 8)) - 1
+    };
+    let tag = Scalar {
+        prim,
+        signed,
+        valid_lo: (min as u128) & mask,
+        valid_hi: (max as u128) & mask,
+    };
+    let tag_bytes = prim.bytes() as u64;
+    let mut size = tag_bytes;
+    let mut align = prim.bytes();
+    let mut ids = Vec::new();
+    let mut all_empty = true;
+    for (index, variant) in variants.iter().enumerate() {
+        let fields: Vec<Ty> = world.def_fields[*variant as usize].iter().map(|field| field.ty).collect();
+        let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, args)).collect();
+        all_empty &= fields.is_empty();
+        let variant_layout = univariant(world, &fields, index as u32, tag_bytes)?;
+        size = size.max(variant_layout.size);
+        align = align.max(variant_layout.align);
+        let id = world.layouts.len() as u32;
+        world.layouts.push(variant_layout);
+        ids.push(id);
+    }
+    let size = align_to(size, align);
+    for id in &ids {
+        world.layouts[*id as usize].size = size;
+        world.layouts[*id as usize].align = align;
+    }
+    Ok(Layout {
+        size,
+        align,
+        repr: if all_empty && size == tag_bytes {
+            Repr::Scalar(tag)
+        } else {
+            Repr::Memory
+        },
+        offsets: vec![0],
+        variant: NONE,
+        tag: Some((tag, 0, Encoding::Direct)),
+        variants: ids,
+    })
+}
+
+pub fn pass_of(world: &World, id: u32) -> Pass {
+    let layout = &world.layouts[id as usize];
+    match layout.repr {
+        Repr::Uninhabited => Pass::Ignore,
+        _ if layout.size == 0 => Pass::Ignore,
+        Repr::Scalar(_) => Pass::Direct,
+        Repr::Pair(..) => Pass::Pair,
+        Repr::Memory => Pass::Indirect,
+        Repr::Unsized => Pass::Indirect,
+    }
+}
+
+pub fn ty_is_zst(world: &mut World, ty: Ty) -> R<bool> {
+    let id = layout(world, ty)?;
+    Ok(world.layouts[id as usize].size == 0)
+}
+
+pub fn unit() -> Ty {
+    Tys::UNIT
+}

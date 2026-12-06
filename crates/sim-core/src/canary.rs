@@ -15,6 +15,7 @@ pub enum Check {
     FunctionCache,
     Syntax,
     Export,
+    Front,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,6 +96,7 @@ pub enum Canary {
     FncacheIgnoresImmediates,
     DirectSkipsDependents,
     LowerShardKeepsLocal,
+    FrontOverflowUnchecked,
 }
 
 impl Check {
@@ -112,6 +114,7 @@ impl Check {
         Check::FunctionCache,
         Check::Syntax,
         Check::Export,
+        Check::Front,
     ];
 
     pub fn name(self) -> &'static str {
@@ -129,6 +132,7 @@ impl Check {
             Check::FunctionCache => "fncache",
             Check::Syntax => "syntax",
             Check::Export => "export",
+            Check::Front => "front",
         }
     }
 
@@ -214,11 +218,13 @@ impl Canary {
         Canary::FncacheIgnoresImmediates,
         Canary::DirectSkipsDependents,
         Canary::LowerShardKeepsLocal,
+        Canary::FrontOverflowUnchecked,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Canary::None => "none",
+            Canary::FrontOverflowUnchecked => "front-overflow-unchecked",
             Canary::SyntaxCallSpan => "syntax-call-span",
             Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
             Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
@@ -313,6 +319,7 @@ impl Canary {
             | Canary::SyntaxMacroSeparatorAfterLast
             | Canary::SyntaxResolveOldestLocal => Check::Syntax,
             Canary::ExportFieldOffset => Check::Export,
+            Canary::FrontOverflowUnchecked => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce

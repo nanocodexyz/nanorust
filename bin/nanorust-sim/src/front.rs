@@ -1,0 +1,640 @@
+use crate::programs::Settings;
+use crate::{Stats, Violation};
+use nanorust_front::program::{build, parse_file};
+use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
+use nanorust_sim_core::{Check, Prng};
+use std::fmt::Write;
+use std::process::Command;
+
+pub const FILE_NAME: &str = "front.rs";
+pub const FUNCTIONS_MAX: usize = 8;
+pub const DEPTH_MAX: u32 = 3;
+pub const FUEL_INSTRUCTIONS: u64 = 1 << 28;
+pub const LOOP_TRIPS_MAX: u64 = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ty {
+    U8,
+    U16,
+    U32,
+    U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    Usize,
+    Bool,
+}
+
+const INTS: [Ty; 9] = [Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::Usize];
+
+impl Ty {
+    fn name(self) -> &'static str {
+        match self {
+            Ty::U8 => "u8",
+            Ty::U16 => "u16",
+            Ty::U32 => "u32",
+            Ty::U64 => "u64",
+            Ty::I8 => "i8",
+            Ty::I16 => "i16",
+            Ty::I32 => "i32",
+            Ty::I64 => "i64",
+            Ty::Usize => "usize",
+            Ty::Bool => "bool",
+        }
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+    }
+
+    fn bits(self) -> u32 {
+        match self {
+            Ty::U8 | Ty::I8 => 8,
+            Ty::U16 | Ty::I16 => 16,
+            Ty::U32 | Ty::I32 => 32,
+            Ty::Bool => 1,
+            _ => 64,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Var {
+    name: String,
+    ty: Ty,
+    mutable: bool,
+}
+
+struct Field {
+    name: String,
+    ty: Ty,
+}
+
+struct Function {
+    name: String,
+    params: Vec<(String, Ty)>,
+    by_struct: bool,
+    by_enum: bool,
+    ret: Ty,
+}
+
+struct Gen {
+    rng: Prng,
+    out: String,
+    fields: Vec<Field>,
+    variant_ty: Ty,
+    functions: Vec<Function>,
+    vars: Vec<Var>,
+    next_var: u32,
+    depth: u32,
+    loop_depth: u32,
+    has_s: bool,
+    has_e: bool,
+}
+
+impl Gen {
+    fn literal(&mut self, ty: Ty) -> String {
+        match ty {
+            Ty::Bool => if self.rng.chance(500) { "true" } else { "false" }.to_string(),
+            _ => {
+                let max: u64 = if ty.signed() {
+                    (1u64 << (ty.bits() - 1)) - 1
+                } else if ty.bits() == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << ty.bits()) - 1
+                };
+                let value = match self.rng.below(16) {
+                    0..=5 => self.rng.below(4),
+                    6..=11 => self.rng.below(100),
+                    12 => max,
+                    _ => self.rng.below(max.min(1 << 12) + 1),
+                };
+                let value = value.min(max);
+                format!("{value}{}", ty.name())
+            }
+        }
+    }
+
+    fn pick_var(&mut self, ty: Ty) -> Option<String> {
+        let candidates: Vec<String> = self.vars.iter().filter(|var| var.ty == ty).map(|var| var.name.clone()).collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(self.rng.pick(&candidates).clone())
+    }
+
+    fn leaf(&mut self, ty: Ty) -> String {
+        if self.rng.chance(700)
+            && let Some(name) = self.pick_var(ty)
+        {
+            return name;
+        }
+        if ty != Ty::Bool && self.rng.chance(300) && self.has_s {
+            let candidates: Vec<String> = self
+                .fields
+                .iter()
+                .filter(|field| field.ty == ty)
+                .map(|field| field.name.clone())
+                .collect();
+            if !candidates.is_empty() {
+                return format!("s.{}", self.rng.pick(&candidates));
+            }
+        }
+        self.literal(ty)
+    }
+
+    fn expr(&mut self, ty: Ty) -> String {
+        if self.depth >= DEPTH_MAX || self.rng.chance(300) {
+            return self.leaf(ty);
+        }
+        self.depth += 1;
+        let text = if ty == Ty::Bool {
+            match self.rng.below(5) {
+                0 | 1 => {
+                    let operand = *self.rng.pick(&INTS);
+                    let op = *self.rng.pick(&["==", "!=", "<", "<=", ">", ">="]);
+                    format!("({} {op} {})", self.expr(operand), self.expr(operand))
+                }
+                2 => format!("({} && {})", self.expr(Ty::Bool), self.expr(Ty::Bool)),
+                3 => format!("({} || {})", self.expr(Ty::Bool), self.expr(Ty::Bool)),
+                _ => format!("!{}", self.expr(Ty::Bool)),
+            }
+        } else {
+            match self.rng.below(12) {
+                0..=3 => {
+                    let op = *self.rng.pick(&["+", "-", "*", "&", "|", "^", "+", "-"]);
+                    if self.rng.chance(850) && matches!(op, "+" | "-" | "*") {
+                        let mask = if ty.signed() || op == "*" { 15 } else { 63 };
+                        let lhs = if op == "-" && !ty.signed() {
+                            format!("({} | 64{t})", self.expr(ty), t = ty.name())
+                        } else {
+                            format!("({} & {mask}{t})", self.expr(ty), t = ty.name())
+                        };
+                        format!("({lhs} {op} ({} & {mask}{t}))", self.expr(ty), t = ty.name())
+                    } else {
+                        format!("({} {op} {})", self.expr(ty), self.expr(ty))
+                    }
+                }
+                4 => {
+                    let op = *self.rng.pick(&["/", "%"]);
+                    let divisor = if self.rng.chance(800) {
+                        let value = self.rng.between(1, 9);
+                        format!("{value}{}", ty.name())
+                    } else {
+                        self.expr(ty)
+                    };
+                    format!("({} {op} {divisor})", self.expr(ty))
+                }
+                5 => {
+                    let op = *self.rng.pick(&["<<", ">>"]);
+                    let amount_ty = *self.rng.pick(&INTS);
+                    let amount = if self.rng.chance(950) {
+                        format!("({} & 7{})", self.expr(amount_ty), amount_ty.name())
+                    } else {
+                        self.expr(amount_ty)
+                    };
+                    format!("({} {op} {amount})", self.expr(ty))
+                }
+                6 => {
+                    let from = *self.rng.pick(&[
+                        Ty::U8,
+                        Ty::U16,
+                        Ty::U32,
+                        Ty::U64,
+                        Ty::I8,
+                        Ty::I16,
+                        Ty::I32,
+                        Ty::I64,
+                        Ty::Usize,
+                        Ty::Bool,
+                    ]);
+                    format!("({} as {})", self.expr(from), ty.name())
+                }
+                7 if ty.signed() => format!("(-{})", self.expr(ty)),
+                8 => format!("if {} {{ {} }} else {{ {} }}", self.expr(Ty::Bool), self.expr(ty), self.expr(ty)),
+                9 => {
+                    let scrut = *self.rng.pick(&INTS);
+                    let scrutinee = self.expr(scrut);
+                    let a = self.literal(scrut);
+                    let lo = self.rng.below(50);
+                    let hi = lo + self.rng.below(50);
+                    format!(
+                        "match {scrutinee} {{ {a} => {}, {lo}{s}..={hi}{s} => {}, _ => {} }}",
+                        self.expr(ty),
+                        self.expr(ty),
+                        self.expr(ty),
+                        s = scrut.name()
+                    )
+                }
+                10 => {
+                    let callable: Vec<usize> = (0..self.functions.len())
+                        .filter(|index| {
+                            self.functions[*index].ret == ty && !self.functions[*index].by_struct && !self.functions[*index].by_enum
+                        })
+                        .collect();
+                    if callable.is_empty() {
+                        self.leaf(ty)
+                    } else {
+                        let index = *self.rng.pick(&callable);
+                        let params: Vec<Ty> = self.functions[index].params.iter().map(|(_, ty)| *ty).collect();
+                        let args: Vec<String> = params.iter().map(|param| self.expr(*param)).collect();
+                        format!("{}({})", self.functions[index].name, args.join(", "))
+                    }
+                }
+                _ => self.leaf(ty),
+            }
+        };
+        self.depth -= 1;
+        text
+    }
+
+    fn fresh(&mut self) -> String {
+        self.next_var += 1;
+        format!("v{}", self.next_var)
+    }
+
+    fn stmts(&mut self, count: u64, indent: usize) -> String {
+        let mut out = String::new();
+        let scope = self.vars.len();
+        for _ in 0..count {
+            let pad = " ".repeat(indent);
+            match self.rng.below(9) {
+                0..=2 => {
+                    let ty = if self.rng.chance(150) { Ty::Bool } else { *self.rng.pick(&INTS) };
+                    let name = self.fresh();
+                    let mutable = self.rng.chance(600);
+                    let value = self.expr(ty);
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {}{name}: {} = {value};",
+                        if mutable { "mut " } else { "" },
+                        ty.name()
+                    );
+                    self.vars.push(Var { name, ty, mutable });
+                }
+                3 => {
+                    let mutables: Vec<Var> = self.vars.iter().filter(|var| var.mutable).cloned().collect();
+                    if mutables.is_empty() {
+                        continue;
+                    }
+                    let var = self.rng.pick(&mutables).clone();
+                    if var.ty == Ty::Bool {
+                        let value = self.expr(Ty::Bool);
+                        let _ = writeln!(out, "{pad}{} = {value};", var.name);
+                    } else {
+                        let op = *self.rng.pick(&["", "+", "-", "*", "^", "|"]);
+                        let value = self.expr(var.ty);
+                        let _ = writeln!(out, "{pad}{} {op}= {value};", var.name);
+                    }
+                }
+                4 => {
+                    let cond = self.expr(Ty::Bool);
+                    let then_count = self.rng.between(1, 3);
+                    let then = self.stmts(then_count, indent + 4);
+                    let else_count = self.rng.between(0, 2);
+                    let els = self.stmts(else_count, indent + 4);
+                    let _ = write!(out, "{pad}if {cond} {{\n{then}{pad}}} else {{\n{els}{pad}}}\n");
+                }
+                5 if self.loop_depth < 2 => {
+                    let counter = self.fresh();
+                    let trips = self.rng.between(1, LOOP_TRIPS_MAX);
+                    self.loop_depth += 1;
+                    let body_count = self.rng.between(1, 3);
+                    let body = self.stmts(body_count, indent + 4);
+                    self.loop_depth -= 1;
+                    let label = if self.rng.chance(300) {
+                        format!("'l{counter}: ")
+                    } else {
+                        String::new()
+                    };
+                    let exit = if !label.is_empty() && self.rng.chance(500) {
+                        format!("{pad}    if {} {{ break '{}; }}\n", self.expr(Ty::Bool), &label[1..label.len() - 2])
+                    } else {
+                        String::new()
+                    };
+                    let _ = write!(
+                        out,
+                        "{pad}let mut {counter}: u32 = 0;\n{pad}{label}while {counter} < {trips} {{\n{pad}    {counter} += 1;\n{exit}{body}{pad}}}\n"
+                    );
+                }
+                6 => {
+                    let ty = *self.rng.pick(&INTS);
+                    let value = self.expr(ty);
+                    let _ = writeln!(out, "{pad}out({value} as u64);");
+                }
+                7 if self.has_e => {
+                    let ty = self.variant_ty;
+                    let name = self.fresh();
+                    let a = self.expr(ty);
+                    let x = self.fresh();
+                    let y = self.fresh();
+                    self.vars.push(Var {
+                        name: x.clone(),
+                        ty,
+                        mutable: false,
+                    });
+                    let b = self.expr(ty);
+                    self.vars.pop();
+                    self.vars.push(Var {
+                        name: y.clone(),
+                        ty,
+                        mutable: false,
+                    });
+                    let c = self.expr(ty);
+                    self.vars.pop();
+                    let _ = writeln!(
+                        out,
+                        "{pad}let {name}: {t} = match e {{ E::A => {a}, E::B({x}) => {b}, E::C {{ x: {y}, .. }} => {c} }};",
+                        t = ty.name()
+                    );
+                    self.vars.push(Var { name, ty, mutable: false });
+                }
+                _ => {
+                    let ty = *self.rng.pick(&INTS);
+                    let name = self.fresh();
+                    let lo = self.literal(ty);
+                    let _ = writeln!(out, "{pad}let mut {name}: {} = {lo};", ty.name());
+                    self.vars.push(Var { name, ty, mutable: true });
+                }
+            }
+        }
+        self.vars.truncate(scope);
+        out
+    }
+}
+
+pub fn generate(seed: u64) -> String {
+    let mut g = Gen {
+        rng: Prng::new(seed ^ 0xf407_7e2d_0000_0001),
+        out: String::new(),
+        fields: Vec::new(),
+        variant_ty: Ty::U32,
+        functions: Vec::new(),
+        vars: Vec::new(),
+        next_var: 0,
+        depth: 0,
+        loop_depth: 0,
+        has_s: false,
+        has_e: false,
+    };
+    g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
+    for index in 0..g.rng.between(2, 4) {
+        let ty = *g.rng.pick(&INTS);
+        g.fields.push(Field {
+            name: format!("f{index}"),
+            ty,
+        });
+    }
+    g.variant_ty = *g.rng.pick(&INTS);
+    let mut text = String::from("#[derive(Clone, Copy)]\nstruct S {\n");
+    for field in &g.fields {
+        let _ = writeln!(text, "    {}: {},", field.name, field.ty.name());
+    }
+    text.push_str("}\n\n");
+    let vt = g.variant_ty.name();
+    let _ = write!(
+        text,
+        "#[derive(Clone, Copy)]\nenum E {{\n    A,\n    B({vt}),\n    C {{ x: {vt}, y: {vt} }},\n}}\n\n"
+    );
+    g.out.push_str(&text);
+    let count = g.rng.between(2, FUNCTIONS_MAX as u64);
+    for index in 0..count {
+        let mut params = Vec::new();
+        for param in 0..g.rng.between(0, 3) {
+            params.push((format!("p{param}"), if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) }));
+        }
+        let by_struct = g.rng.chance(400);
+        let by_enum = g.rng.chance(400);
+        let ret = if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) };
+        g.vars = params
+            .iter()
+            .map(|(name, ty)| Var {
+                name: name.clone(),
+                ty: *ty,
+                mutable: false,
+            })
+            .collect();
+        let mut list: Vec<String> = params.iter().map(|(name, ty)| format!("{name}: {}", ty.name())).collect();
+        if by_struct {
+            list.push(if g.rng.chance(500) {
+                "s: &S".to_string()
+            } else {
+                "s: S".to_string()
+            });
+        }
+        if by_enum {
+            list.push("e: E".to_string());
+        }
+        let name = format!("f{index}");
+        let _ = writeln!(g.out, "fn {name}({}) -> {} {{", list.join(", "), ret.name());
+        g.has_s = by_struct;
+        g.has_e = by_enum;
+        let body_count = g.rng.between(2, 7);
+        let body = g.stmts(body_count, 4);
+        let tail = g.expr(ret);
+        g.has_s = false;
+        g.has_e = false;
+        let _ = write!(g.out, "{body}    {tail}\n}}\n\n");
+        g.functions.push(Function {
+            name,
+            params,
+            by_struct,
+            by_enum,
+            ret,
+        });
+    }
+    g.out.push_str("fn run() {\n");
+    g.vars.clear();
+    for index in 0..g.functions.len() {
+        for _ in 0..g.rng.between(1, 3) {
+            let params: Vec<Ty> = g.functions[index].params.iter().map(|(_, ty)| *ty).collect();
+            let mut args: Vec<String> = params.iter().map(|ty| g.literal(*ty)).collect();
+            if g.functions[index].by_struct {
+                let fields: Vec<Ty> = g.fields.iter().map(|field| field.ty).collect();
+                let inits: Vec<String> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| format!("f{i}: {}", g.literal(*ty)))
+                    .collect();
+                let reference = g.out.contains(&format!("fn {}(", g.functions[index].name)) && {
+                    let header = format!("fn {}(", g.functions[index].name);
+                    let start = g.out.find(&header).expect("header");
+                    g.out[start..].lines().next().expect("line").contains("s: &S")
+                };
+                args.push(format!("{}S {{ {} }}", if reference { "&" } else { "" }, inits.join(", ")));
+            }
+            if g.functions[index].by_enum {
+                let vt = g.variant_ty;
+                let variant = match g.rng.below(3) {
+                    0 => "E::A".to_string(),
+                    1 => format!("E::B({})", g.literal(vt)),
+                    _ => format!("E::C {{ x: {}, y: {} }}", g.literal(vt), g.literal(vt)),
+                };
+                args.push(variant);
+            }
+            let _ = writeln!(g.out, "    out({}({}) as u64);", g.functions[index].name, args.join(", "));
+        }
+    }
+    g.out.push_str("}\n\nfn main() {\n    run();\n}\n");
+    g.out
+}
+
+fn violation(kind: &str, seed: u64, detail: String, source: &str) -> Violation {
+    Violation {
+        check: Check::Front,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: Some(source.to_string()),
+    }
+}
+
+struct SimHost {
+    stdout: Vec<u8>,
+    panic: Option<String>,
+}
+
+fn panic_message(name: &str, args: &[u128]) -> String {
+    match name {
+        "panic_const_add_overflow" => "attempt to add with overflow".to_string(),
+        "panic_const_sub_overflow" => "attempt to subtract with overflow".to_string(),
+        "panic_const_mul_overflow" => "attempt to multiply with overflow".to_string(),
+        "panic_const_div_by_zero" => "attempt to divide by zero".to_string(),
+        "panic_const_rem_by_zero" => "attempt to calculate the remainder with a divisor of zero".to_string(),
+        "panic_const_div_overflow" => "attempt to divide with overflow".to_string(),
+        "panic_const_rem_overflow" => "attempt to calculate the remainder with overflow".to_string(),
+        "panic_const_neg_overflow" => "attempt to negate with overflow".to_string(),
+        "panic_const_shl_overflow" => "attempt to shift left with overflow".to_string(),
+        "panic_const_shr_overflow" => "attempt to shift right with overflow".to_string(),
+        "panic_bounds_check" => format!(
+            "index out of bounds: the len is {} but the index is {}",
+            args[1] as u64, args[0] as u64
+        ),
+        other => format!("unknown panic {other}"),
+    }
+}
+
+impl Host for SimHost {
+    fn call(&mut self, memory: &mut Memory, name: &str, args: &[u128]) -> Result<Vec<u128>, Trap> {
+        if name.starts_with("panic") {
+            let location = *args.last().unwrap_or(&0) as u64;
+            let ptr = memory.read_uint(location, 8)? as u64;
+            let len = memory.read_uint(location + 8, 8)? as u64;
+            let line = memory.read_uint(location + 16, 4)?;
+            let col = memory.read_uint(location + 20, 4)?;
+            let file = String::from_utf8_lossy(memory.read(ptr, len)?).into_owned();
+            self.panic = Some(format!("{file}:{line}:{col}:\n{}", panic_message(name, args)));
+            return Err(Trap::Exit { code: 101 });
+        }
+        if name == "crate::out" {
+            self.stdout.extend_from_slice(format!("{}\n", args[0] as u64).as_bytes());
+            return Ok(vec![]);
+        }
+        BasicHost::default().call(memory, name, args)
+    }
+}
+
+pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let source = generate(seed);
+    let dir = settings.work.join(format!("front-{seed}"));
+    let result = check_source(seed, settings, &dir, &source, stats);
+    if !settings.keep {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+fn check_source(seed: u64, settings: &Settings, dir: &std::path::Path, source: &str, stats: &mut Stats) -> Result<(), Violation> {
+    std::fs::create_dir_all(dir).map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    std::fs::write(dir.join(FILE_NAME), source).map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    let output = Command::new(&settings.toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "-C",
+            "overflow-checks=on",
+            "-C",
+            "debug-assertions=on",
+            "-o",
+            "program",
+            FILE_NAME,
+        ])
+        .output()
+        .map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr);
+        let first = text.lines().find(|line| line.starts_with("error")).unwrap_or("").to_string();
+        *stats.unsupported.entry(format!("front: rustc rejects: {first}")).or_default() += 1;
+        return Ok(());
+    }
+    let run = Command::new(dir.join("program"))
+        .current_dir(dir)
+        .output()
+        .map_err(|error| violation("FrontHarness", seed, error.to_string(), source))?;
+    stats.runs += 1;
+    let theirs_stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    let theirs_stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    let theirs_panic = theirs_stderr.lines().position(|line| line.contains("panicked at ")).map(|index| {
+        let lines: Vec<&str> = theirs_stderr.lines().collect();
+        let at = lines[index].split("panicked at ").nth(1).unwrap_or("");
+        format!("{at}\n{}", lines.get(index + 1).unwrap_or(&""))
+    });
+    let theirs_code = run.status.code().unwrap_or(-1);
+    if theirs_code != 0 {
+        stats.abnormal_exits += 1;
+    }
+    let root = parse_file(FILE_NAME, source.to_string()).map_err(|error| violation("FrontParse", seed, error, source))?;
+    let mut load = |_: &str, _: &str| None;
+    let mut clock = || 0u64;
+    let program = build(root, &mut load, &mut clock).map_err(|error| violation("FrontRefusesCrate", seed, format!("{error:?}"), source))?;
+    for outcome in &program.outcomes {
+        let path = program.world.path(outcome.def);
+        if let Err(error) = &outcome.result
+            && path != "crate::out"
+            && path != "crate::main"
+        {
+            if let nanorust_front::Error::Type(what, _) = error {
+                return Err(violation(
+                    "FrontTypeError",
+                    seed,
+                    format!("{path}: {what} (rustc accepts it)"),
+                    source,
+                ));
+            }
+            *stats.unsupported.entry(format!("front: {}", error.what())).or_default() += 1;
+            return Ok(());
+        }
+    }
+    nanorust_ir::verify_module(&program.module).map_err(|error| violation("FrontVerify", seed, format!("{error:?}"), source))?;
+    let host = SimHost {
+        stdout: Vec::new(),
+        panic: None,
+    };
+    let mut interp = Interp::new(&program.module, host, FUEL_INSTRUCTIONS)
+        .map_err(|trap| violation("FrontInterp", seed, format!("{trap:?}"), source))?;
+    let result = interp.call_by_name("crate::run", &[]);
+    let ours_code = match result {
+        Ok(_) => 0,
+        Err(Trap::Exit { code }) => code,
+        Err(trap) => return Err(violation("FrontTrap", seed, format!("{trap:?}"), source)),
+    };
+    let ours_stdout = String::from_utf8_lossy(&interp.host.stdout).into_owned();
+    let ours_panic = interp.host.panic.clone();
+    stats.programs += 1;
+    if ours_stdout != theirs_stdout || ours_code != theirs_code || ours_panic != theirs_panic {
+        return Err(violation(
+            "FrontDiffers",
+            seed,
+            format!(
+                "rustc: exit {theirs_code} panic {theirs_panic:?} stdout {:?}\nfront: exit {ours_code} panic {ours_panic:?} stdout {:?}",
+                theirs_stdout.lines().rev().take(3).collect::<Vec<_>>(),
+                ours_stdout.lines().rev().take(3).collect::<Vec<_>>()
+            ),
+            source,
+        ));
+    }
+    Ok(())
+}

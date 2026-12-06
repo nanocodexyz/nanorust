@@ -1,0 +1,13 @@
+[package]
+name = "nanorust-front"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_front"
+
+[dependencies]
+nanorust-syntax = { path = "../syntax" }
+nanorust-ir = { path = "../ir" }
+nanorust-sim-core = { path = "../sim-core" }

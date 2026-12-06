@@ -84,6 +84,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-front"
+version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-sim-core",
+ "nanorust-syntax",
+]
+
+[[package]]
+name = "nanorust-front-bin"
+version = "0.1.0"
+dependencies = [
+ "nanorust-front",
+ "nanorust-interp",
+ "nanorust-ir",
+ "nanorust-syntax",
+]
+
+[[package]]
 name = "nanorust-interp"
 version = "0.1.0"
 dependencies = [
@@ -148,6 +167,7 @@ dependencies = [
  "nanorust-backend",
  "nanorust-export",
  "nanorust-fncache",
+ "nanorust-front",
  "nanorust-interp",
  "nanorust-ir",
  "nanorust-lto",

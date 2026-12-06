@@ -1,0 +1,753 @@
+use crate::syn::Src;
+use crate::ty::{K, Ty, Tys};
+use crate::world::{DefKind, Field, NONE, World};
+use crate::{Error, R, unsupported};
+use nanorust_syntax::{N, T};
+use std::collections::HashMap;
+
+pub struct SourceFile {
+    pub path: String,
+    pub source: String,
+    pub file: nanorust_syntax::File,
+}
+
+impl SourceFile {
+    pub fn src(&self) -> Src<'_> {
+        Src {
+            source: &self.source,
+            tokens: &self.file.tokens,
+            ast: &self.file.ast,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Items {
+    pub files: Vec<SourceFile>,
+    pub def_file: HashMap<u32, u32>,
+    pub uses: HashMap<(u32, u32), (u32, u32)>,
+    pub globs: HashMap<u32, Vec<(u32, u32)>>,
+    pub params: HashMap<u32, Vec<u32>>,
+    pub bodies: Vec<u32>,
+    pub pending: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathRes {
+    Def(u32),
+    Prim(K),
+    Param(u32),
+    SelfTy,
+    SelfValue,
+    Module(u32),
+}
+
+pub struct Scope {
+    pub module: u32,
+    pub self_ty: Ty,
+    pub item: u32,
+}
+
+pub fn segments(src: &Src, path: u32) -> Vec<u32> {
+    src.children(path)
+        .into_iter()
+        .filter(|child| src.kind(*child) == N::PathSeg)
+        .collect()
+}
+
+pub fn seg_name<'a>(src: &Src<'a>, seg: u32) -> &'a str {
+    src.ident(src.lo(seg))
+}
+
+pub fn seg_generic_args(src: &Src, seg: u32) -> Option<u32> {
+    src.children(seg).into_iter().find(|child| src.kind(*child) == N::GenericArgs)
+}
+
+pub fn module_of(world: &World, mut def: u32) -> u32 {
+    while def != NONE && !matches!(world.kind(def), DefKind::Mod | DefKind::Crate) {
+        def = world.def_parent[def as usize];
+    }
+    def
+}
+
+pub fn lookup_in(world: &World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+    if depth > 16 {
+        return None;
+    }
+    let table = if types { &world.types_ns } else { &world.values_ns };
+    if let Some(def) = table.get(&(module, name)) {
+        return Some(*def);
+    }
+    if let Some((file, path)) = items.uses.get(&(module, name)) {
+        let src = items.files[*file as usize].src();
+        if let Some(found) = resolve_use_path(world, items, module, &src, *path, types, depth + 1) {
+            return Some(found);
+        }
+    }
+    if let Some(globs) = items.globs.get(&module) {
+        for (file, path) in globs {
+            let src = items.files[*file as usize].src();
+            if let Some(PathRes::Def(target)) = resolve_module_path(world, items, module, &src, &segments(&src, *path), depth + 1) {
+                let found = if matches!(world.kind(target), DefKind::Enum) {
+                    world.def_variants[target as usize]
+                        .iter()
+                        .copied()
+                        .find(|variant| world.def_name[*variant as usize] == name)
+                } else {
+                    lookup_in(world, items, target, name, types, depth + 1)
+                };
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_use_path(world: &World, items: &Items, module: u32, src: &Src, path: u32, types: bool, depth: u32) -> Option<u32> {
+    let segs = segments(src, path);
+    let (last, prefix) = segs.split_last()?;
+    let parent = if prefix.is_empty() {
+        PathRes::Module(module)
+    } else {
+        resolve_module_path(world, items, module, src, prefix, depth)?
+    };
+    let name = world.syms.get(seg_name(src, *last))?;
+    let parent = match parent {
+        PathRes::Module(def) | PathRes::Def(def) => def,
+        _ => return None,
+    };
+    member(world, items, parent, name, types, depth)
+}
+
+pub fn member(world: &World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
+    match world.kind(parent) {
+        DefKind::Mod | DefKind::Crate => lookup_in(world, items, parent, name, types, depth),
+        DefKind::Enum => world.def_variants[parent as usize]
+            .iter()
+            .copied()
+            .find(|variant| world.def_name[*variant as usize] == name),
+        _ => None,
+    }
+}
+
+pub fn resolve_module_path(world: &World, items: &Items, module: u32, src: &Src, segs: &[u32], depth: u32) -> Option<PathRes> {
+    let mut current: Option<u32> = None;
+    for (index, seg) in segs.iter().enumerate() {
+        let text = seg_name(src, *seg);
+        let is_last = index + 1 == segs.len();
+        let next = match (index, text) {
+            (0, "crate") => 0,
+            (0, "self") => module,
+            (_, "super") => {
+                let base = current.unwrap_or(module);
+                let parent = world.def_parent[base as usize];
+                module_of(world, parent)
+            }
+            _ => {
+                let name = world.syms.get(text)?;
+                match current {
+                    None => {
+                        let found = lookup_in(world, items, module, name, true, depth).or_else(|| {
+                            if is_last {
+                                lookup_in(world, items, module, name, false, depth)
+                            } else {
+                                None
+                            }
+                        });
+                        found?
+                    }
+                    Some(parent) => {
+                        let found = member(world, items, parent, name, true, depth).or_else(|| {
+                            if is_last {
+                                member(world, items, parent, name, false, depth)
+                            } else {
+                                None
+                            }
+                        });
+                        found?
+                    }
+                }
+            }
+        };
+        current = Some(next);
+    }
+    current.map(PathRes::Def)
+}
+
+fn add_child(world: &mut World, parent: u32, name: u32, def: u32, types: bool) {
+    let table = if types { &mut world.types_ns } else { &mut world.values_ns };
+    table.entry((parent, name)).or_insert(def);
+}
+
+pub fn collect(
+    world: &mut World,
+    items: &mut Items,
+    file: u32,
+    root: u32,
+    module: u32,
+    load: &mut dyn FnMut(&str, &str) -> Option<SourceFile>,
+) -> R<()> {
+    let item_nodes = {
+        let src = items.files[file as usize].src();
+        src.children(root)
+    };
+    for node in item_nodes {
+        let (kind, name_token, src_path) = {
+            let src = items.files[file as usize].src();
+            let kind = src.kind(node);
+            let keyword = match kind {
+                N::ItemFn => Some(T::KwFn),
+                N::ItemStruct => Some(T::KwStruct),
+                N::ItemEnum => Some(T::KwEnum),
+                N::ItemUnion => None,
+                N::ItemConst => Some(T::KwConst),
+                N::ItemStatic => Some(T::KwStatic),
+                N::ItemTrait => Some(T::KwTrait),
+                N::ItemType => Some(T::KwType),
+                N::ItemMod => Some(T::KwMod),
+                _ => None,
+            };
+            let name = keyword
+                .and_then(|keyword| src.keyword_ident(node, keyword))
+                .map(|token| src.ident(token).to_string());
+            (kind, name, items.files[file as usize].path.clone())
+        };
+        if src_attrs_cfg_test(items, file, node) {
+            continue;
+        }
+        let name = name_token.as_deref().map(|text| world.syms.intern(text));
+        match kind {
+            N::ItemFn => {
+                let name = name.ok_or(Error::Unsupported("fn without a name", node))?;
+                let def = world.add_def(DefKind::Fn, name, module, node);
+                items.def_file.insert(def, file);
+                add_child(world, module, name, def, false);
+                items.pending.push((def, file));
+                items.bodies.push(def);
+            }
+            N::ItemStruct | N::ItemEnum | N::ItemUnion | N::ItemTrait | N::ItemType => {
+                let Some(name) = name else { continue };
+                let def_kind = match kind {
+                    N::ItemStruct => DefKind::Struct,
+                    N::ItemEnum => DefKind::Enum,
+                    N::ItemUnion => DefKind::Union,
+                    N::ItemTrait => DefKind::Trait,
+                    _ => DefKind::TyAlias,
+                };
+                let def = world.add_def(def_kind, name, module, node);
+                items.def_file.insert(def, file);
+                add_child(world, module, name, def, true);
+                if kind == N::ItemStruct {
+                    let src = items.files[file as usize].src();
+                    let tuple_like = src.children(node).iter().any(|child| src.kind(*child) == N::TupleField);
+                    let unit = !src
+                        .children(node)
+                        .iter()
+                        .any(|child| matches!(src.kind(*child), N::TupleField | N::NamedField))
+                        && !src.has_token(node, T::OpenBrace, 64);
+                    if tuple_like || unit {
+                        world.def_ctor_fn[def as usize] = tuple_like;
+                        add_child(world, module, name, def, false);
+                    }
+                }
+                if kind == N::ItemEnum {
+                    let variants: Vec<(u32, String, bool)> = {
+                        let src = items.files[file as usize].src();
+                        src.children(node)
+                            .into_iter()
+                            .filter(|child| src.kind(*child) == N::Variant)
+                            .map(|variant| {
+                                let token = src.first_ident(variant).expect("variant name");
+                                let tuple_like = src.children(variant).iter().any(|child| src.kind(*child) == N::TupleField);
+                                (variant, src.ident(token).to_string(), tuple_like)
+                            })
+                            .collect()
+                    };
+                    for (variant_node, variant_name, tuple_like) in variants {
+                        let sym = world.syms.intern(&variant_name);
+                        let variant = world.add_def(DefKind::Variant, sym, def, variant_node);
+                        items.def_file.insert(variant, file);
+                        world.def_ctor_fn[variant as usize] = tuple_like;
+                        world.def_variants[def as usize].push(variant);
+                    }
+                }
+                items.pending.push((def, file));
+            }
+            N::ItemConst | N::ItemStatic => {
+                let Some(name) = name else { continue };
+                let def = world.add_def(
+                    if kind == N::ItemConst { DefKind::Const } else { DefKind::Static },
+                    name,
+                    module,
+                    node,
+                );
+                items.def_file.insert(def, file);
+                add_child(world, module, name, def, false);
+                items.pending.push((def, file));
+            }
+            N::ItemMod => {
+                let name = name.ok_or(Error::Unsupported("module without a name", node))?;
+                let def = world.add_def(DefKind::Mod, name, module, node);
+                items.def_file.insert(def, file);
+                add_child(world, module, name, def, true);
+                let inline = items.files[file as usize].src().has_token(node, T::OpenBrace, 1 << 20);
+                if inline {
+                    collect(world, items, file, node, def, load)?;
+                } else {
+                    let text = world.syms.str(name).to_string();
+                    let Some(loaded) = load(&src_path, &text) else {
+                        return unsupported("module file not found", node);
+                    };
+                    let index = items.files.len() as u32;
+                    let root = loaded.file.ast.root();
+                    items.files.push(loaded);
+                    collect(world, items, index, root, def, load)?;
+                }
+            }
+            N::ItemUse => collect_use(world, items, file, node, module),
+            N::ItemImpl => {
+                let sym = world.syms.intern("{impl}");
+                let def = world.add_def(DefKind::Impl, sym, module, node);
+                items.def_file.insert(def, file);
+                items.pending.push((def, file));
+                let members: Vec<(u32, N, Option<String>)> = {
+                    let src = items.files[file as usize].src();
+                    src.children(node)
+                        .into_iter()
+                        .filter(|child| matches!(src.kind(*child), N::ItemFn | N::ItemConst | N::ItemType))
+                        .map(|child| {
+                            let keyword = match src.kind(child) {
+                                N::ItemFn => T::KwFn,
+                                N::ItemConst => T::KwConst,
+                                _ => T::KwType,
+                            };
+                            (
+                                child,
+                                src.kind(child),
+                                src.keyword_ident(child, keyword).map(|token| src.ident(token).to_string()),
+                            )
+                        })
+                        .collect()
+                };
+                for (child, child_kind, child_name) in members {
+                    let Some(child_name) = child_name else { continue };
+                    let sym = world.syms.intern(&child_name);
+                    let member_kind = match child_kind {
+                        N::ItemFn => DefKind::AssocFn,
+                        N::ItemConst => DefKind::AssocConst,
+                        _ => DefKind::AssocTy,
+                    };
+                    let member_def = world.add_def(member_kind, sym, def, child);
+                    items.def_file.insert(member_def, file);
+                    world.impl_items.insert((def, sym), member_def);
+                    items.pending.push((member_def, file));
+                    if member_kind == DefKind::AssocFn {
+                        items.bodies.push(member_def);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn src_attrs_cfg_test(items: &Items, file: u32, node: u32) -> bool {
+    let src = items.files[file as usize].src();
+    for child in src.children(node) {
+        if src.kind(child) == N::Attr {
+            let lo = src.lo(child);
+            let hi = src.hi(child);
+            let words: Vec<&str> = (lo..hi)
+                .filter(|token| src.tok(*token) == T::Ident)
+                .map(|token| src.text(token))
+                .collect();
+            if words.first() == Some(&"cfg") && words.contains(&"test") && !words.contains(&"not") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, module: u32) {
+    let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
+    let src = items.files[file as usize].src();
+    for child in src.children(node) {
+        if src.kind(child) == N::UseTree {
+            stack.push((child, Vec::new()));
+        }
+    }
+    let mut leaves: Vec<(String, u32, bool)> = Vec::new();
+    while let Some((tree, _)) = stack.pop() {
+        let children = src.children(tree);
+        let path = children.iter().copied().find(|child| src.kind(*child) == N::Path);
+        let nested: Vec<u32> = children.iter().copied().filter(|child| src.kind(*child) == N::UseTree).collect();
+        let hi = src.hi(tree);
+        let glob = hi > 0 && src.tok(hi - 1) == T::Star;
+        if !nested.is_empty() || (hi > 0 && src.tok(hi - 1) == T::CloseBrace) {
+            if path.is_some() {
+                return;
+            }
+            for inner in nested {
+                stack.push((inner, Vec::new()));
+            }
+            continue;
+        }
+        let Some(path) = path else { continue };
+        if glob {
+            leaves.push((String::new(), path, true));
+            continue;
+        }
+        let alias = if hi >= 2 && src.tok(hi - 2) == T::KwAs {
+            src.ident(hi - 1).to_string()
+        } else {
+            let segs = segments(&src, path);
+            let last = *segs.last().expect("use path segment");
+            seg_name(&src, last).to_string()
+        };
+        leaves.push((alias, path, false));
+    }
+    for (alias, path, glob) in leaves {
+        if glob {
+            items.globs.entry(module).or_default().push((file, path));
+        } else if alias != "_" && alias != "self" {
+            let sym = world.syms.intern(&alias);
+            items.uses.insert((module, sym), (file, path));
+        }
+    }
+}
+
+pub fn generic_param_names(src: &Src, node: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for child in src.children(node) {
+        if src.kind(child) == N::Generics {
+            for param in src.children(child) {
+                if matches!(src.kind(param), N::TypeParam | N::ConstParam) {
+                    let token = if src.kind(param) == N::ConstParam {
+                        src.lo(param) + 1
+                    } else {
+                        src.lo(param)
+                    };
+                    out.push(src.ident(token).to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct TyCx<'a> {
+    pub items: &'a Items,
+    pub module: u32,
+    pub self_ty: Ty,
+    pub params: Vec<u32>,
+    pub file: u32,
+}
+
+impl TyCx<'_> {
+    pub fn resolve_path(&self, world: &World, path: u32) -> Option<(PathRes, Vec<u32>)> {
+        let src = self.items.files[self.file as usize].src();
+        let segs = segments(&src, path);
+        let first = seg_name(&src, segs[0]);
+        if segs.len() == 1 || first == "Self" {
+            if first == "Self" {
+                return Some((PathRes::SelfTy, segs));
+            }
+            if let Some(sym) = world.syms.get(first)
+                && let Some(index) = self.params.iter().position(|param| *param == sym)
+            {
+                return Some((PathRes::Param(index as u32), segs));
+            }
+        }
+        for count in (1..=segs.len()).rev() {
+            if let Some(found) = resolve_module_path(world, self.items, self.module, &src, &segs[..count], 0) {
+                return Some((found, segs));
+            }
+            if count == 1
+                && let Some(kind) = K::from_prim_name(first)
+            {
+                return Some((PathRes::Prim(kind), segs));
+            }
+        }
+        None
+    }
+
+    pub fn lower_ty(&self, world: &mut World, node: u32) -> R<Ty> {
+        let src = self.items.files[self.file as usize].src();
+        match src.kind(node) {
+            N::TyParen => self.lower_ty(world, src.children(node)[0]),
+            N::TyNever => Ok(Tys::NEVER),
+            N::TyTuple => {
+                let mut elems = Vec::new();
+                for child in src.children(node) {
+                    elems.push(self.lower_ty(world, child)?);
+                }
+                Ok(world.tys.tuple(&elems))
+            }
+            N::TyRef => {
+                let children = src.children(node);
+                let inner = self.lower_ty(world, *children.last().expect("reference pointee"))?;
+                let mutable = (src.lo(node)..src.lo(*children.last().expect("pointee"))).any(|token| src.tok(token) == T::KwMut);
+                Ok(world.tys.reference(inner, mutable))
+            }
+            N::TyPtr => {
+                let children = src.children(node);
+                let inner = self.lower_ty(world, children[0])?;
+                let mutable = src.tok(src.lo(node) + 1) == T::KwMut;
+                Ok(world.tys.ptr(inner, mutable))
+            }
+            N::TySlice => {
+                let inner = self.lower_ty(world, src.children(node)[0])?;
+                Ok(world.tys.slice(inner))
+            }
+            N::TyArray => {
+                let children = src.children(node);
+                let inner = self.lower_ty(world, children[0])?;
+                let len = children[1];
+                if src.kind(len) != N::ExprLit {
+                    return unsupported("array length that is not a literal", node);
+                }
+                let text = src.text(src.lo(len)).replace('_', "");
+                let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+                let value: u32 = digits.parse().map_err(|_| Error::Unsupported("array length", node))?;
+                Ok(world.tys.array(inner, value))
+            }
+            N::TyPath => {
+                let path = src.children(node)[0];
+                let Some((res, segs)) = self.resolve_path(world, path) else {
+                    return unsupported("unresolved type path", node);
+                };
+                let last = *segs.last().expect("segment");
+                let mut args = Vec::new();
+                if let Some(generic) = seg_generic_args(&src, last) {
+                    for arg in src.children(generic) {
+                        if src.kind(arg).category() != nanorust_syntax::Category::Ty {
+                            return unsupported("generic argument kind", arg);
+                        }
+                        args.push(self.lower_ty(world, arg)?);
+                    }
+                }
+                match res {
+                    PathRes::Prim(kind) => Ok(Tys::prim(kind)),
+                    PathRes::Param(index) => Ok(world.tys.param(index)),
+                    PathRes::SelfTy if segs.len() == 1 && !self.self_ty.is_none() => Ok(self.self_ty),
+                    PathRes::Def(def) if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) => {
+                        if args.len() as u32 != world.def_params[def as usize] {
+                            return unsupported("type with defaulted or missing generic arguments", node);
+                        }
+                        Ok(world.tys.adt(def, &args))
+                    }
+                    PathRes::Def(def) if world.kind(def) == DefKind::TyAlias && args.is_empty() => {
+                        let ty = world.def_ty[def as usize];
+                        if ty.is_none() {
+                            return unsupported("type alias used before it is lowered", node);
+                        }
+                        Ok(ty)
+                    }
+                    _ => unsupported("type path kind", node),
+                }
+            }
+            N::TyFnPtr => unsupported("fn pointer type", node),
+            N::TyImplTrait | N::TyDynTrait | N::TyBareTrait => unsupported("trait object or impl trait type", node),
+            N::TyInfer => unsupported("inferred type in an item signature", node),
+            _ => unsupported("type syntax", node),
+        }
+    }
+}
+
+pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
+    let pending = std::mem::take(&mut items.pending);
+    for (def, file) in &pending {
+        let node = world.def_node[*def as usize];
+        let names = generic_param_names(&items.files[*file as usize].src(), node);
+        let mut params: Vec<u32> = Vec::new();
+        let parent = world.def_parent[*def as usize];
+        if world.kind(*def) == DefKind::AssocFn
+            && let Some(inherited) = items.params.get(&parent)
+        {
+            params.extend(inherited);
+        }
+        for name in names {
+            params.push(world.syms.intern(&name));
+        }
+        world.def_params[*def as usize] = params.len() as u32;
+        items.params.insert(*def, params);
+    }
+    for pass in 0..2 {
+        for (def, file) in &pending {
+            let kind = world.kind(*def);
+            let alias_pass = matches!(kind, DefKind::TyAlias | DefKind::Impl);
+            if (pass == 0) != alias_pass {
+                continue;
+            }
+            if lower_signature(world, items, *def, *file).is_err() {
+                world.def_ty[*def as usize] = if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
+                    Tys::ERROR
+                } else {
+                    Ty::NONE
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<()> {
+    let node = world.def_node[def as usize];
+    let kind = world.kind(def);
+    let parent = world.def_parent[def as usize];
+    let self_ty = if kind == DefKind::AssocFn || kind == DefKind::AssocConst {
+        world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
+    } else if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union) {
+        let count = world.def_params[def as usize];
+        let args: Vec<Ty> = (0..count).map(|index| world.tys.param(index)).collect();
+        world.tys.adt(def, &args)
+    } else {
+        Ty::NONE
+    };
+    let cx = TyCx {
+        items,
+        module: module_of(world, def),
+        self_ty,
+        params: items.params.get(&def).cloned().unwrap_or_default(),
+        file,
+    };
+    let src = items.files[file as usize].src();
+    match kind {
+        DefKind::Fn | DefKind::AssocFn => {
+            let mut inputs = Vec::new();
+            let mut output = Tys::UNIT;
+            for child in src.children(node) {
+                match src.kind(child) {
+                    N::SelfParam => {
+                        if self_ty.is_none() {
+                            return unsupported("self parameter outside an impl", child);
+                        }
+                        let typed = src.children(child);
+                        let ty = if let Some(explicit) = typed.first() {
+                            cx.lower_ty(world, *explicit)?
+                        } else if src.tok(src.lo(child)) == T::And {
+                            let mutable = (src.lo(child)..src.hi(child)).any(|token| src.tok(token) == T::KwMut);
+                            world.tys.reference(self_ty, mutable)
+                        } else {
+                            self_ty
+                        };
+                        world.def_has_self[def as usize] = true;
+                        inputs.push(ty);
+                    }
+                    N::Param => {
+                        let parts = src.children(child);
+                        let ty = cx.lower_ty(world, *parts.last().expect("parameter type"))?;
+                        inputs.push(ty);
+                    }
+                    N::Variadic => return unsupported("variadic parameter", child),
+                    N::RetTy => output = cx.lower_ty(world, src.children(child)[0])?,
+                    _ => {}
+                }
+            }
+            if src.has_token(node, T::KwAsync, 8) {
+                return unsupported("async fn", node);
+            }
+            inputs.push(output);
+            world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, 0);
+        }
+        DefKind::Struct | DefKind::Union => {
+            world.def_fields[def as usize] = lower_fields(world, &cx, &src, node)?;
+        }
+        DefKind::Enum => {
+            let mut next_discr: u128 = 0;
+            for variant in world.def_variants[def as usize].clone() {
+                let variant_node = world.def_node[variant as usize];
+                let fields = lower_fields(world, &cx, &src, variant_node)?;
+                world.def_fields[variant as usize] = fields;
+                if let Some(discr) = src
+                    .children(variant_node)
+                    .into_iter()
+                    .find(|child| src.kind(*child) == N::Discriminant)
+                {
+                    let expr = src.children(discr)[0];
+                    let negative = src.kind(expr) == N::ExprUnary && src.tok(src.lo(expr)) == T::Minus;
+                    let literal = if negative { src.children(expr)[0] } else { expr };
+                    if src.kind(literal) != N::ExprLit {
+                        return unsupported("enum discriminant that is not a literal", discr);
+                    }
+                    let value = crate::check::parse_int(src.text(src.lo(literal))).ok_or(Error::Unsupported("enum discriminant", discr))?;
+                    next_discr = if negative { value.wrapping_neg() } else { value };
+                }
+                world.def_discr[variant as usize] = next_discr;
+                next_discr = next_discr.wrapping_add(1);
+            }
+        }
+        DefKind::Const | DefKind::Static | DefKind::AssocConst => {
+            let ty_node = src
+                .children(node)
+                .into_iter()
+                .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Ty);
+            let Some(ty_node) = ty_node else {
+                return unsupported("const without a type", node);
+            };
+            world.def_ty[def as usize] = cx.lower_ty(world, ty_node)?;
+            items_body_const(def);
+        }
+        DefKind::TyAlias => {
+            let ty_node = src
+                .children(node)
+                .into_iter()
+                .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Ty);
+            if let Some(ty_node) = ty_node {
+                world.def_ty[def as usize] = cx.lower_ty(world, ty_node)?;
+            }
+        }
+        DefKind::Impl => {
+            let children = src.children(node);
+            if children.iter().any(|child| src.kind(*child) == N::TraitRef) {
+                return unsupported("trait impl", node);
+            }
+            let Some(ty_node) = children
+                .iter()
+                .copied()
+                .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Ty)
+            else {
+                return unsupported("impl without a self type", node);
+            };
+            let ty = cx.lower_ty(world, ty_node)?;
+            world.impl_self.insert(def, ty);
+            if world.tys.kind(ty) == K::Adt {
+                let adt = world.tys.a(ty);
+                world.inherent.entry(adt).or_default().push(def);
+            } else {
+                return unsupported("inherent impl on a non-ADT type", node);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn items_body_const(_def: u32) {}
+
+fn lower_fields(world: &mut World, cx: &TyCx, src: &Src, node: u32) -> R<Vec<Field>> {
+    let mut fields = Vec::new();
+    for child in src.children(node) {
+        match src.kind(child) {
+            N::NamedField => {
+                let token = src.first_ident(child).ok_or(Error::Unsupported("field name", child))?;
+                let name = world.syms.intern(src.ident(token));
+                let ty_node = *src.children(child).last().expect("field type");
+                let ty = cx.lower_ty(world, ty_node)?;
+                fields.push(Field { name, ty, def: NONE });
+            }
+            N::TupleField => {
+                let name = world.syms.intern(&fields.len().to_string());
+                let ty_node = *src.children(child).last().expect("field type");
+                let ty = cx.lower_ty(world, ty_node)?;
+                fields.push(Field { name, ty, def: NONE });
+            }
+            _ => {}
+        }
+    }
+    Ok(fields)
+}

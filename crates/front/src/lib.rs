@@ -1,0 +1,40 @@
+pub mod check;
+pub mod collect;
+pub mod dump;
+pub mod layout;
+pub mod lower;
+pub mod program;
+pub mod syn;
+pub mod ty;
+pub mod world;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Unsupported(&'static str, u32),
+    Type(String, u32),
+}
+
+impl Error {
+    pub fn what(&self) -> &str {
+        match self {
+            Error::Unsupported(what, _) => what,
+            Error::Type(what, _) => what,
+        }
+    }
+
+    pub fn node(&self) -> u32 {
+        match self {
+            Error::Unsupported(_, node) | Error::Type(_, node) => *node,
+        }
+    }
+}
+
+pub type R<T> = Result<T, Error>;
+
+pub fn unsupported<T>(what: &'static str, node: u32) -> R<T> {
+    Err(Error::Unsupported(what, node))
+}
+
+pub fn type_error<T>(what: impl Into<String>, node: u32) -> R<T> {
+    Err(Error::Type(what.into(), node))
+}

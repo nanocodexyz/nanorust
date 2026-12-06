@@ -1,0 +1,15 @@
+[package]
+name = "nanorust-front-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanorust-front"
+path = "src/main.rs"
+
+[dependencies]
+nanorust-front = { path = "../../crates/front" }
+nanorust-syntax = { path = "../../crates/syntax" }
+nanorust-ir = { path = "../../crates/ir" }
+nanorust-interp = { path = "../../crates/interp" }

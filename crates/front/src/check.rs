@@ -1,0 +1,2082 @@
+use crate::collect::{Items, PathRes, TyCx, seg_generic_args, seg_name, segments};
+use crate::syn::Src;
+use crate::ty::{K, Ty, Tys};
+use crate::world::{DefKind, NONE, World};
+use crate::{Error, R, type_error, unsupported};
+use nanorust_syntax::{Category, N, T};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Res {
+    None,
+    Local(u32),
+    Def(u32),
+    Field(u32),
+    Builtin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Coerce {
+    #[default]
+    None,
+    NeverToAny,
+    Unsize,
+    MutToConst,
+    RefToPtr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Adj {
+    pub derefs: u8,
+    pub autoref: u8,
+    pub coerce: Coerce,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Local {
+    pub name: u32,
+    pub ty: Ty,
+    pub mutable: bool,
+    pub by_ref: u8,
+    pub node: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    None,
+    Has(Ty),
+    Cast(Ty),
+}
+
+impl Expect {
+    fn ty(self) -> Ty {
+        match self {
+            Expect::Has(ty) => ty,
+            _ => Ty::NONE,
+        }
+    }
+}
+
+pub struct Typeck {
+    pub def: u32,
+    pub file: u32,
+    pub base: u32,
+    pub ty: Vec<Ty>,
+    pub res: Vec<Res>,
+    pub args: Vec<Ty>,
+    pub adj: Vec<Adj>,
+    pub locals: Vec<Local>,
+    pub params: Vec<u32>,
+    pub ret: Ty,
+    pub body: u32,
+}
+
+impl Typeck {
+    pub fn ty(&self, node: u32) -> Ty {
+        self.ty[(node - self.base) as usize]
+    }
+
+    pub fn res(&self, node: u32) -> Res {
+        self.res[(node - self.base) as usize]
+    }
+
+    pub fn args(&self, node: u32) -> Ty {
+        self.args[(node - self.base) as usize]
+    }
+
+    pub fn adj(&self, node: u32) -> Adj {
+        self.adj[(node - self.base) as usize]
+    }
+}
+
+struct LoopCx {
+    label: u32,
+    ty: Ty,
+    breaks: bool,
+    is_loop: bool,
+    is_block: bool,
+}
+
+pub struct Cx<'a> {
+    pub world: &'a mut World,
+    pub items: &'a Items,
+    pub src: Src<'a>,
+    pub tycx: TyCx<'a>,
+    pub t: Typeck,
+    var_parent: Vec<u32>,
+    var_value: Vec<Ty>,
+    var_kind: Vec<K>,
+    scopes: Vec<(u32, u32)>,
+    loops: Vec<LoopCx>,
+    diverges: bool,
+}
+
+pub fn parse_int(text: &str) -> Option<u128> {
+    let text = text.replace('_', "");
+    let (digits, radix) = if let Some(rest) = text.strip_prefix("0x") {
+        (rest, 16)
+    } else if let Some(rest) = text.strip_prefix("0o") {
+        (rest, 8)
+    } else if let Some(rest) = text.strip_prefix("0b") {
+        (rest, 2)
+    } else {
+        (text.as_str(), 10)
+    };
+    let end = digits
+        .char_indices()
+        .find(|(_, c)| !c.is_digit(radix))
+        .map_or(digits.len(), |(index, _)| index);
+    u128::from_str_radix(&digits[..end], radix).ok()
+}
+
+pub fn int_suffix(text: &str) -> Option<K> {
+    if text.starts_with("0x") {
+        for suffix in [
+            "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
+        ] {
+            if text.ends_with(suffix) {
+                return K::from_prim_name(suffix);
+            }
+        }
+        return None;
+    }
+    let start = text.find(|c: char| c.is_ascii_alphabetic() && c != '_')?;
+    K::from_prim_name(&text[start..])
+}
+
+pub const BODY_NODES_MAX: usize = 1 << 24;
+
+impl<'a> Cx<'a> {
+    pub fn new(world: &'a mut World, items: &'a Items, def: u32) -> Cx<'a> {
+        let file = items.def_file[&def];
+        let node = world.def_node[def as usize];
+        let src = items.files[file as usize].src();
+        let base = src.first(node);
+        let count = (node + 1 - base) as usize;
+        assert!(count < BODY_NODES_MAX);
+        let parent = world.def_parent[def as usize];
+        let self_ty = if world.kind(def) == DefKind::AssocFn {
+            world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
+        } else {
+            Ty::NONE
+        };
+        let tycx = TyCx {
+            items,
+            module: crate::collect::module_of(world, def),
+            self_ty,
+            params: items.params.get(&def).cloned().unwrap_or_default(),
+            file,
+        };
+        Cx {
+            world,
+            items,
+            src,
+            tycx,
+            t: Typeck {
+                def,
+                file,
+                base,
+                ty: vec![Ty::NONE; count],
+                res: vec![Res::None; count],
+                args: vec![Ty::NONE; count],
+                adj: vec![Adj::default(); count],
+                locals: Vec::new(),
+                params: Vec::new(),
+                ret: Ty::NONE,
+                body: NONE,
+            },
+            var_parent: Vec::new(),
+            var_value: Vec::new(),
+            var_kind: Vec::new(),
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            diverges: false,
+        }
+    }
+
+    fn set_ty(&mut self, node: u32, ty: Ty) {
+        self.t.ty[(node - self.t.base) as usize] = ty;
+    }
+
+    fn set_res(&mut self, node: u32, res: Res) {
+        self.t.res[(node - self.t.base) as usize] = res;
+    }
+
+    fn set_args(&mut self, node: u32, args: Ty) {
+        self.t.args[(node - self.t.base) as usize] = args;
+    }
+
+    fn adj_mut(&mut self, node: u32) -> &mut Adj {
+        &mut self.t.adj[(node - self.t.base) as usize]
+    }
+
+    fn fresh(&mut self, kind: K) -> Ty {
+        let index = self.var_parent.len() as u32;
+        self.var_parent.push(index);
+        self.var_value.push(Ty::NONE);
+        self.var_kind.push(kind);
+        self.world.tys.var(kind, index)
+    }
+
+    fn root(&mut self, mut var: u32) -> u32 {
+        while self.var_parent[var as usize] != var {
+            let parent = self.var_parent[var as usize];
+            self.var_parent[var as usize] = self.var_parent[parent as usize];
+            var = parent;
+        }
+        var
+    }
+
+    pub fn shallow(&mut self, ty: Ty) -> Ty {
+        let kind = self.world.tys.kind(ty);
+        if !kind.is_infer() {
+            return ty;
+        }
+        let root = self.root(self.world.tys.a(ty));
+        let value = self.var_value[root as usize];
+        if value.is_none() {
+            let root_kind = self.var_kind[root as usize];
+            return self.world.tys.var(root_kind, root);
+        }
+        self.shallow(value)
+    }
+
+    fn kind_of(&mut self, ty: Ty) -> K {
+        let ty = self.shallow(ty);
+        self.world.tys.kind(ty)
+    }
+
+    pub fn unify(&mut self, a: Ty, b: Ty) -> bool {
+        let a = self.shallow(a);
+        let b = self.shallow(b);
+        if a == b {
+            return true;
+        }
+        let tys = &self.world.tys;
+        let (ka, kb) = (tys.kind(a), tys.kind(b));
+        if ka == K::Error || kb == K::Error {
+            return true;
+        }
+        if ka.is_infer() && kb.is_infer() {
+            let (ra, rb) = (tys.a(a), tys.a(b));
+            let kind = match (ka, kb) {
+                (K::Var, other) | (other, K::Var) => other,
+                (same_a, same_b) if same_a == same_b => same_a,
+                _ => return false,
+            };
+            self.var_parent[ra as usize] = rb;
+            self.var_kind[rb as usize] = kind;
+            return true;
+        }
+        if ka.is_infer() || kb.is_infer() {
+            let (var, var_kind, other, other_kind) = if ka.is_infer() { (a, ka, b, kb) } else { (b, kb, a, ka) };
+            let ok = match var_kind {
+                K::IntVar => other_kind.is_int(),
+                K::FloatVar => other_kind.is_float(),
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+            let index = self.world.tys.a(var);
+            self.var_value[index as usize] = other;
+            return true;
+        }
+        if ka != kb || tys.b(a) != tys.b(b) {
+            return false;
+        }
+        match ka {
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                let (ia, ib) = (tys.inner(a), tys.inner(b));
+                self.unify(ia, ib)
+            }
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => {
+                if tys.a(a) != tys.a(b) {
+                    return false;
+                }
+                let count = tys.args_of(a).len();
+                if count != tys.args_of(b).len() {
+                    return false;
+                }
+                for index in 0..count {
+                    let (x, y) = (self.world.tys.arg(a, index), self.world.tys.arg(b, index));
+                    if !self.unify(x, y) {
+                        return false;
+                    }
+                }
+                true
+            }
+            K::Param => tys.a(a) == tys.a(b),
+            _ => false,
+        }
+    }
+
+    pub fn zonk(&mut self, ty: Ty) -> Ty {
+        let ty = self.shallow(ty);
+        let kind = self.world.tys.kind(ty);
+        match kind {
+            K::Var => ty,
+            K::IntVar => Tys::I32,
+            K::FloatVar => Tys::F64,
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                let inner = self.world.tys.inner(ty);
+                let inner = self.zonk(inner);
+                let b = self.world.tys.b(ty);
+                self.world.tys.intern(kind, inner.0, b, &[])
+            }
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => {
+                let count = self.world.tys.args_of(ty).len();
+                if count == 0 {
+                    return ty;
+                }
+                let mut out = Vec::with_capacity(count);
+                for index in 0..count {
+                    let arg = self.world.tys.arg(ty, index);
+                    out.push(self.zonk(arg));
+                }
+                let (a, b) = (self.world.tys.a(ty), self.world.tys.b(ty));
+                self.world.tys.intern(kind, a, b, &out)
+            }
+            _ => ty,
+        }
+    }
+
+    fn name(&self, ty: Ty) -> String {
+        self.world.ty_name(ty)
+    }
+
+    fn mismatch<X>(&mut self, node: u32, expected: Ty, found: Ty) -> R<X> {
+        let expected = self.zonk(expected);
+        let found = self.zonk(found);
+        type_error(
+            format!("mismatched types: expected {}, found {}", self.name(expected), self.name(found)),
+            node,
+        )
+    }
+
+    fn sym(&mut self, text: &str) -> u32 {
+        self.world.syms.intern(text)
+    }
+
+    pub fn check_fn(&mut self) -> R<()> {
+        let def = self.t.def;
+        let sig = self.world.def_ty[def as usize];
+        if sig.is_none() {
+            return unsupported("fn whose signature did not lower", self.world.def_node[def as usize]);
+        }
+        if self.world.def_params[def as usize] != 0 {
+            return unsupported("generic fn body", self.world.def_node[def as usize]);
+        }
+        let node = self.world.def_node[def as usize];
+        let inputs: Vec<Ty> = self.world.tys.args_of(sig).to_vec();
+        let (ret, inputs) = inputs.split_last().expect("signature output");
+        self.t.ret = *ret;
+        let mut index = 0;
+        let mut body = None;
+        for child in self.src.children(node) {
+            match self.src.kind(child) {
+                N::SelfParam => {
+                    let name = self.sym("self");
+                    let mutable = self.src.has_token(child, T::KwMut, 3) && self.src.tok(self.src.lo(child)) != T::And;
+                    let local = self.add_local(name, inputs[index], mutable, 0, child);
+                    self.set_res(child, Res::Local(local));
+                    self.set_ty(child, inputs[index]);
+                    self.t.params.push(child);
+                    index += 1;
+                }
+                N::Param => {
+                    let pat = self.src.children(child)[0];
+                    self.check_pat(pat, inputs[index], 0)?;
+                    self.t.params.push(pat);
+                    index += 1;
+                }
+                N::Block => body = Some(child),
+                _ => {}
+            }
+        }
+        let Some(body) = body else {
+            return unsupported("fn without a body", node);
+        };
+        if self.src.has_token(node, T::KwConst, 6) && self.src.has_token(node, T::KwFn, 6) {
+            let _ = 0;
+        }
+        self.t.body = body;
+        let ret = self.t.ret;
+        let ty = self.check_block(body, Expect::Has(ret))?;
+        self.coerce(body, ty, ret)?;
+        self.finish()
+    }
+
+    fn finish(&mut self) -> R<()> {
+        for index in 0..self.t.ty.len() {
+            let ty = self.t.ty[index];
+            if !ty.is_none() {
+                let ty = self.zonk(ty);
+                if self.has_unresolved(ty) {
+                    return unsupported("type annotations needed", self.t.base + index as u32);
+                }
+                self.t.ty[index] = ty;
+            }
+            let args = self.t.args[index];
+            if !args.is_none() {
+                let args = self.zonk(args);
+                if self.has_unresolved(args) {
+                    return unsupported("generic arguments not inferred", self.t.base + index as u32);
+                }
+                self.t.args[index] = args;
+            }
+        }
+        for index in 0..self.t.locals.len() {
+            let ty = self.t.locals[index].ty;
+            let ty = self.zonk(ty);
+            if self.has_unresolved(ty) {
+                return unsupported("local type annotations needed", self.t.locals[index].node);
+            }
+            self.t.locals[index].ty = ty;
+        }
+        Ok(())
+    }
+
+    fn has_unresolved(&self, ty: Ty) -> bool {
+        let tys = &self.world.tys;
+        match tys.kind(ty) {
+            K::Var | K::IntVar | K::FloatVar | K::Error => true,
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => self.has_unresolved(tys.inner(ty)),
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => tys.args_of(ty).iter().any(|arg| self.has_unresolved(*arg)),
+            _ => false,
+        }
+    }
+
+    fn add_local(&mut self, name: u32, ty: Ty, mutable: bool, by_ref: u8, node: u32) -> u32 {
+        let id = self.t.locals.len() as u32;
+        self.t.locals.push(Local {
+            name,
+            ty,
+            mutable,
+            by_ref,
+            node,
+        });
+        self.scopes.push((name, id));
+        id
+    }
+
+    fn lookup_local(&self, name: u32) -> Option<u32> {
+        self.scopes.iter().rev().find(|(sym, _)| *sym == name).map(|(_, local)| *local)
+    }
+
+    pub fn coerce(&mut self, node: u32, actual: Ty, expected: Ty) -> R<()> {
+        if expected.is_none() {
+            return Ok(());
+        }
+        let actual_s = self.shallow(actual);
+        let expected_s = self.shallow(expected);
+        let ka = self.world.tys.kind(actual_s);
+        let ke = self.world.tys.kind(expected_s);
+        if ka == K::Never {
+            if ke != K::Never {
+                self.adj_mut(node).coerce = Coerce::NeverToAny;
+            }
+            return Ok(());
+        }
+        if ka.is_ref() && (ke.is_ref() || ke.is_ptr()) {
+            let inner_a = self.world.tys.inner(actual_s);
+            let inner_e = self.world.tys.inner(expected_s);
+            let ia = self.kind_of(inner_a);
+            let ie = self.kind_of(inner_e);
+            if ka == K::Ref && matches!(ke, K::RefMut | K::PtrMut) {
+                return self.mismatch(node, expected, actual);
+            }
+            if ia == K::Array && ie == K::Slice {
+                let sa = self.shallow(inner_a);
+                let se = self.shallow(inner_e);
+                let elem_a = self.world.tys.inner(sa);
+                let elem_e = self.world.tys.inner(se);
+                if !self.unify(elem_a, elem_e) {
+                    return self.mismatch(node, expected, actual);
+                }
+                self.adj_mut(node).coerce = Coerce::Unsize;
+                return Ok(());
+            }
+            if ke.is_ptr() {
+                if !self.unify(inner_a, inner_e) {
+                    return self.mismatch(node, expected, actual);
+                }
+                self.adj_mut(node).coerce = Coerce::RefToPtr;
+                return Ok(());
+            }
+            if ka == K::RefMut && ke == K::Ref {
+                if !self.unify(inner_a, inner_e) {
+                    return self.mismatch(node, expected, actual);
+                }
+                self.adj_mut(node).coerce = Coerce::MutToConst;
+                return Ok(());
+            }
+        }
+        if ka == K::PtrMut && ke == K::Ptr {
+            let inner_a = self.world.tys.inner(actual_s);
+            let inner_e = self.world.tys.inner(expected_s);
+            if !self.unify(inner_a, inner_e) {
+                return self.mismatch(node, expected, actual);
+            }
+            self.adj_mut(node).coerce = Coerce::MutToConst;
+            return Ok(());
+        }
+        if ka == K::FnDef && ke == K::FnPtr {
+            return unsupported("fn item to fn pointer coercion", node);
+        }
+        if !self.unify(actual, expected) {
+            return self.mismatch(node, expected, actual);
+        }
+        Ok(())
+    }
+
+    pub fn check_block(&mut self, block: u32, expect: Expect) -> R<Ty> {
+        let scope = self.scopes.len();
+        let outer_diverges = self.diverges;
+        self.diverges = false;
+        let stmts = self.src.children(block);
+        let mut tail = Tys::UNIT;
+        let mut has_tail = false;
+        for (index, stmt) in stmts.iter().enumerate() {
+            let last = index + 1 == stmts.len();
+            match self.src.kind(*stmt) {
+                N::StmtLet => self.check_let(*stmt)?,
+                N::StmtSemi => {
+                    let expr = self.src.children(*stmt)[0];
+                    self.check_expr(expr, Expect::None)?;
+                }
+                N::StmtExpr => {
+                    let expr = self.src.children(*stmt)[0];
+                    if last {
+                        tail = self.check_expr(expr, expect)?;
+                        has_tail = true;
+                    } else {
+                        let ty = self.check_expr(expr, Expect::Has(Tys::UNIT))?;
+                        self.coerce(expr, ty, Tys::UNIT)?;
+                    }
+                }
+                N::StmtEmpty => {}
+                N::StmtItem => return unsupported("item inside a body", *stmt),
+                N::StmtMac => return unsupported("macro statement", *stmt),
+                _ => return unsupported("statement kind", *stmt),
+            }
+        }
+        let ty = if has_tail {
+            tail
+        } else if self.diverges {
+            Tys::NEVER
+        } else {
+            Tys::UNIT
+        };
+        self.scopes.truncate(scope);
+        self.diverges |= outer_diverges;
+        self.set_ty(block, ty);
+        Ok(ty)
+    }
+
+    fn check_let(&mut self, stmt: u32) -> R<()> {
+        let children = self.src.children(stmt);
+        let pat = children[0];
+        let mut annotated = Ty::NONE;
+        let mut init = None;
+        for child in &children[1..] {
+            match self.src.kind(*child).category() {
+                Category::Ty => annotated = self.lower_body_ty(*child)?,
+                Category::Expr => init = Some(*child),
+                _ => {
+                    if self.src.kind(*child) == N::LetElse {
+                        return unsupported("let else", *child);
+                    }
+                }
+            }
+        }
+        let ty = if annotated.is_none() { self.fresh(K::Var) } else { annotated };
+        if let Some(init) = init {
+            let expect = if annotated.is_none() {
+                Expect::None
+            } else {
+                Expect::Has(annotated)
+            };
+            let actual = self.check_expr(init, expect)?;
+            if annotated.is_none() {
+                let actual_s = self.shallow(actual);
+                if self.world.tys.kind(actual_s) == K::Never {
+                    self.adj_mut(init).coerce = Coerce::NeverToAny;
+                } else if !self.unify(ty, actual) {
+                    return self.mismatch(init, ty, actual);
+                }
+            } else {
+                self.coerce(init, actual, ty)?;
+            }
+        }
+        self.check_pat(pat, ty, 0)?;
+        self.set_ty(stmt, ty);
+        Ok(())
+    }
+
+    pub fn lower_body_ty(&mut self, node: u32) -> R<Ty> {
+        if self.src.kind(node) == N::TyInfer {
+            return Ok(self.fresh(K::Var));
+        }
+        if contains_infer(&self.src, node) {
+            return unsupported("partially inferred type", node);
+        }
+        self.tycx.lower_ty(self.world, node)
+    }
+
+    fn check_pat(&mut self, pat: u32, expected: Ty, mode: u8) -> R<()> {
+        let kind = self.src.kind(pat);
+        let mut expected = expected;
+        let mut mode = mode;
+        if !matches!(kind, N::PatIdent | N::PatWild | N::PatRef | N::PatParen | N::PatOr)
+            || (kind == N::PatIdent && self.pat_ident_is_path(pat))
+        {
+            let mut derefs = 0u8;
+            loop {
+                let s = self.shallow(expected);
+                let k = self.world.tys.kind(s);
+                if k.is_ref() && !(kind == N::PatLit && self.pat_lit_is_str(pat)) {
+                    derefs += 1;
+                    mode = if k == K::RefMut && mode != 1 { 2 } else { 1 };
+                    expected = self.world.tys.inner(s);
+                } else {
+                    break;
+                }
+            }
+            self.adj_mut(pat).derefs = derefs;
+        }
+        self.set_ty(pat, expected);
+        match kind {
+            N::PatWild | N::PatRest => Ok(()),
+            N::PatParen => {
+                let inner = self.src.children(pat)[0];
+                self.check_pat(inner, expected, mode)
+            }
+            N::PatIdent => {
+                if self.pat_ident_is_path(pat) {
+                    return self.check_path_pat(pat, expected);
+                }
+                let token = self.src.first_ident(pat).ok_or(Error::Unsupported("binding name", pat))?;
+                let by_ref_kw = self.src.tok(self.src.lo(pat)) == T::KwRef;
+                let mutable_kw = (self.src.lo(pat)..token).any(|tok| self.src.tok(tok) == T::KwMut);
+                let name = self.sym(self.src.ident(token));
+                let (by_ref, mutable, ty) = if by_ref_kw {
+                    let by_ref = if mutable_kw { 2 } else { 1 };
+                    (by_ref, false, self.world.tys.reference(expected, mutable_kw))
+                } else if mode != 0 {
+                    if mutable_kw {
+                        return unsupported("mut binding under a default binding mode", pat);
+                    }
+                    (mode, false, self.world.tys.reference(expected, mode == 2))
+                } else {
+                    (0, mutable_kw, expected)
+                };
+                if let Some(sub) = self.src.children(pat).first().copied() {
+                    if by_ref == 0 {
+                        return unsupported("binding by move with a subpattern", pat);
+                    }
+                    self.check_pat(sub, expected, mode)?;
+                }
+                let local = self.add_local(name, ty, mutable, by_ref, pat);
+                self.set_res(pat, Res::Local(local));
+                Ok(())
+            }
+            N::PatLit => {
+                let expr = self.src.children(pat)[0];
+                let ty = self.check_expr(expr, Expect::Has(expected))?;
+                if !self.unify(ty, expected) {
+                    return self.mismatch(pat, expected, ty);
+                }
+                Ok(())
+            }
+            N::PatRange => {
+                for bound in self.src.children(pat) {
+                    let ty = self.check_expr(bound, Expect::Has(expected))?;
+                    if !self.unify(ty, expected) {
+                        return self.mismatch(bound, expected, ty);
+                    }
+                }
+                let k = self.kind_of(expected);
+                if !(k.is_int() || k == K::Char || k.is_infer()) {
+                    return unsupported("range pattern on this type", pat);
+                }
+                Ok(())
+            }
+            N::PatTuple => {
+                let elems = self.src.children(pat);
+                let rest = elems.iter().position(|elem| self.src.kind(*elem) == N::PatRest);
+                let s = self.shallow(expected);
+                let count = if rest.is_some() {
+                    if self.world.tys.kind(s) != K::Tuple {
+                        return unsupported("rest pattern on an uninferred tuple", pat);
+                    }
+                    self.world.tys.args_of(s).len()
+                } else {
+                    elems.len()
+                };
+                let field_tys: Vec<Ty> = if self.world.tys.kind(s) == K::Tuple {
+                    self.world.tys.args_of(s).to_vec()
+                } else {
+                    let vars: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
+                    let tuple = self.world.tys.tuple(&vars);
+                    if !self.unify(tuple, expected) {
+                        return self.mismatch(pat, expected, tuple);
+                    }
+                    vars
+                };
+                if field_tys.len() < elems.len() - rest.map_or(0, |_| 1) || (rest.is_none() && field_tys.len() != elems.len()) {
+                    return type_error("tuple pattern arity", pat);
+                }
+                self.check_seq_pats(&elems, &field_tys, rest, mode)
+            }
+            N::PatRef => {
+                let inner = self.src.children(pat)[0];
+                let mutable = self.src.tok(self.src.lo(pat) + 1) == T::KwMut;
+                let s = self.shallow(expected);
+                let k = self.world.tys.kind(s);
+                let pointee = if k.is_ref() {
+                    if mutable && k != K::RefMut {
+                        return type_error("mismatched &mut pattern", pat);
+                    }
+                    self.world.tys.inner(s)
+                } else {
+                    let var = self.fresh(K::Var);
+                    let reference = self.world.tys.reference(var, mutable);
+                    if !self.unify(reference, expected) {
+                        return self.mismatch(pat, expected, reference);
+                    }
+                    var
+                };
+                if mode != 0 {
+                    return unsupported("reference pattern under a default binding mode", pat);
+                }
+                self.check_pat(inner, pointee, 0)
+            }
+            N::PatOr => {
+                let alts = self.src.children(pat);
+                let scope = self.scopes.len();
+                for (index, alt) in alts.iter().enumerate() {
+                    let before = self.scopes.len();
+                    self.check_pat(*alt, expected, mode)?;
+                    if index > 0 && self.scopes.len() != before {
+                        return unsupported("bindings inside or-patterns", pat);
+                    }
+                }
+                if self.scopes.len() != scope {
+                    return unsupported("bindings inside or-patterns", pat);
+                }
+                Ok(())
+            }
+            N::PatPath => self.check_path_pat(pat, expected),
+            N::PatTupleStruct => {
+                let children = self.src.children(pat);
+                let path = children[0];
+                let variant = self.resolve_ctor_path(path, expected, pat)?;
+                let fields = self.world.def_fields[variant as usize].clone();
+                let args = self.adt_args_of(expected);
+                let field_tys: Vec<Ty> = fields.iter().map(|field| self.world.tys.subst(field.ty, &args)).collect();
+                let elems = &children[1..];
+                let rest = elems.iter().position(|elem| self.src.kind(*elem) == N::PatRest);
+                if (rest.is_none() && elems.len() != field_tys.len()) || elems.len() - rest.map_or(0, |_| 1) > field_tys.len() {
+                    return type_error("tuple struct pattern arity", pat);
+                }
+                self.set_res(pat, Res::Def(variant));
+                self.check_seq_pats(elems, &field_tys, rest, mode)
+            }
+            N::PatStruct => {
+                let children = self.src.children(pat);
+                let path = children[0];
+                let variant = self.resolve_ctor_path(path, expected, pat)?;
+                self.set_res(pat, Res::Def(variant));
+                let fields = self.world.def_fields[variant as usize].clone();
+                let args = self.adt_args_of(expected);
+                for field_pat in &children[1..] {
+                    match self.src.kind(*field_pat) {
+                        N::FieldsRest => {}
+                        N::FieldPat => {
+                            let token = self.src.lo(*field_pat);
+                            let shorthand = self.src.children(*field_pat);
+                            let name_token =
+                                if self.src.tok(token) == T::Ident || self.src.tok(token) == T::RawIdent || self.src.tok(token) == T::Int {
+                                    if self.src.tok(token + 1) == T::Colon {
+                                        token
+                                    } else {
+                                        self.src.first_ident(*field_pat).unwrap_or(token)
+                                    }
+                                } else {
+                                    self.src.first_ident(*field_pat).unwrap_or(token)
+                                };
+                            let name = self.sym(self.src.ident(name_token));
+                            let Some(index) = fields.iter().position(|field| field.name == name) else {
+                                return type_error("no such field in pattern", *field_pat);
+                            };
+                            let ty = self.world.tys.subst(fields[index].ty, &args);
+                            self.set_res(*field_pat, Res::Field(index as u32));
+                            let inner = shorthand[0];
+                            self.check_pat(inner, ty, mode)?;
+                        }
+                        _ => return unsupported("struct pattern member", *field_pat),
+                    }
+                }
+                Ok(())
+            }
+            N::PatSlice => unsupported("slice pattern", pat),
+            N::PatBox => unsupported("box pattern", pat),
+            _ => unsupported("pattern kind", pat),
+        }
+    }
+
+    fn check_seq_pats(&mut self, elems: &[u32], field_tys: &[Ty], rest: Option<usize>, mode: u8) -> R<()> {
+        for (index, elem) in elems.iter().enumerate() {
+            if Some(index) == rest {
+                continue;
+            }
+            let field = match rest {
+                Some(position) if index > position => field_tys.len() - (elems.len() - index),
+                _ => index,
+            };
+            self.check_pat(*elem, field_tys[field], mode)?;
+        }
+        Ok(())
+    }
+
+    fn pat_lit_is_str(&self, pat: u32) -> bool {
+        let expr = self.src.children(pat)[0];
+        self.src.kind(expr) == N::ExprLit && matches!(self.src.tok(self.src.lo(expr)), T::Str | T::RawStr)
+    }
+
+    fn pat_ident_is_path(&self, pat: u32) -> bool {
+        if !self.src.children(pat).is_empty() || self.src.hi(pat) != self.src.lo(pat) + 1 {
+            return false;
+        }
+        let text = self.src.ident(self.src.lo(pat));
+        let Some(sym) = self.world.syms.get(text) else {
+            return false;
+        };
+        let found = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0);
+        match found {
+            Some(def) => match self.world.kind(def) {
+                DefKind::Const | DefKind::Static => true,
+                DefKind::Struct | DefKind::Variant => !self.world.def_ctor_fn[def as usize],
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    fn adt_args_of(&mut self, ty: Ty) -> Vec<Ty> {
+        let s = self.shallow(ty);
+        if self.world.tys.kind(s) == K::Adt {
+            self.world.tys.args_of(s).to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn check_path_pat(&mut self, pat: u32, expected: Ty) -> R<()> {
+        let path = if self.src.kind(pat) == N::PatIdent {
+            None
+        } else {
+            Some(self.src.children(pat)[0])
+        };
+        let def = match path {
+            Some(path) => self.resolve_ctor_path(path, expected, pat)?,
+            None => {
+                let text = self.src.ident(self.src.lo(pat));
+                let sym = self.sym(text);
+                let def = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0).expect("path pattern");
+                if matches!(self.world.kind(def), DefKind::Const | DefKind::Static) {
+                    return unsupported("constant pattern", pat);
+                }
+                let ty = self.ctor_self_ty(def)?;
+                if !self.unify(ty, expected) {
+                    return self.mismatch(pat, expected, ty);
+                }
+                def
+            }
+        };
+        self.set_res(pat, Res::Def(def));
+        Ok(())
+    }
+
+    fn ctor_self_ty(&mut self, def: u32) -> R<Ty> {
+        let adt = if self.world.kind(def) == DefKind::Variant {
+            self.world.def_parent[def as usize]
+        } else {
+            def
+        };
+        if self.world.def_ty[adt as usize] == Tys::ERROR {
+            return unsupported("type whose fields did not lower", NONE);
+        }
+        let count = self.world.def_params[adt as usize];
+        let args: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
+        Ok(self.world.tys.adt(adt, &args))
+    }
+
+    fn resolve_ctor_path(&mut self, path: u32, expected: Ty, node: u32) -> R<u32> {
+        let def = match self.resolve_value_path(path)? {
+            ValueRes::Def(def, _) if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) => def,
+            ValueRes::TypeDef(def) if self.world.kind(def) == DefKind::Struct => def,
+            ValueRes::SelfCtor(ty) => {
+                if ty.is_none() || self.world.tys.kind(ty) != K::Adt {
+                    return unsupported("Self constructor of a non-ADT", node);
+                }
+                if self.world.def_ty[self.world.tys.a(ty) as usize] == Tys::ERROR {
+                    return unsupported("type whose fields did not lower", node);
+                }
+                if !self.unify(ty, expected) {
+                    return self.mismatch(node, expected, ty);
+                }
+                return Ok(self.world.tys.a(ty));
+            }
+            _ => return unsupported("constructor path", node),
+        };
+        let ty = self.ctor_self_ty(def)?;
+        if !self.unify(ty, expected) {
+            return self.mismatch(node, expected, ty);
+        }
+        Ok(def)
+    }
+
+    fn resolve_value_path(&mut self, path: u32) -> R<ValueRes> {
+        let segs = segments(&self.src, path);
+        if self.src.tok(self.src.lo(path)) == T::Lt {
+            return unsupported("qualified path", path);
+        }
+        if segs.len() == 1 {
+            let text = seg_name(&self.src, segs[0]);
+            if text == "self" {
+                let sym = self.sym("self");
+                if let Some(local) = self.lookup_local(sym) {
+                    return Ok(ValueRes::Local(local));
+                }
+            }
+            if text == "Self" {
+                return Ok(ValueRes::SelfCtor(self.tycx.self_ty));
+            }
+            if seg_generic_args(&self.src, segs[0]).is_none()
+                && let Some(sym) = self.world.syms.get(text)
+                && let Some(local) = self.lookup_local(sym)
+            {
+                return Ok(ValueRes::Local(local));
+            }
+            let Some(sym) = self.world.syms.get(text) else {
+                return unsupported("unresolved name", path);
+            };
+            if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0) {
+                return Ok(ValueRes::Def(def, segs[0]));
+            }
+            if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, true, 0) {
+                return Ok(ValueRes::TypeDef(def));
+            }
+            return unsupported("unresolved name", path);
+        }
+        let (last, prefix) = segs.split_last().expect("segments");
+        let prefix_text = seg_name(&self.src, prefix[0]);
+        let module_res = if prefix.len() == 1 && prefix_text == "Self" {
+            None
+        } else {
+            crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &self.src, prefix, 0)
+        };
+        let name_text = seg_name(&self.src, *last);
+        let Some(name) = self.world.syms.get(name_text) else {
+            return unsupported("unresolved path member", path);
+        };
+        let self_ty = match module_res {
+            Some(PathRes::Def(parent)) | Some(PathRes::Module(parent)) => match self.world.kind(parent) {
+                DefKind::Mod | DefKind::Crate => {
+                    if let Some(def) = crate::collect::member(self.world, self.items, parent, name, false, 0) {
+                        return Ok(ValueRes::Def(def, *last));
+                    }
+                    if let Some(def) = crate::collect::member(self.world, self.items, parent, name, true, 0) {
+                        return Ok(ValueRes::TypeDef(def));
+                    }
+                    return unsupported("unresolved path member", path);
+                }
+                DefKind::Enum => {
+                    if let Some(def) = crate::collect::member(self.world, self.items, parent, name, false, 0) {
+                        if seg_generic_args(&self.src, prefix[prefix.len() - 1]).is_some() {
+                            return unsupported("generic arguments on an enum path", path);
+                        }
+                        return Ok(ValueRes::Def(def, *last));
+                    }
+                    let count = self.world.def_params[parent as usize];
+                    if count != 0 {
+                        return unsupported("associated item of a generic type", path);
+                    }
+                    self.world.tys.adt(parent, &[])
+                }
+                DefKind::Struct | DefKind::Union => {
+                    let count = self.world.def_params[parent as usize];
+                    if count != 0 {
+                        return unsupported("associated item of a generic type", path);
+                    }
+                    self.world.tys.adt(parent, &[])
+                }
+                _ => return unsupported("path through this item kind", path),
+            },
+            Some(PathRes::Prim(_)) | Some(PathRes::Param(_)) | Some(PathRes::SelfTy) | Some(PathRes::SelfValue) => {
+                return unsupported("associated item of a primitive or parameter", path);
+            }
+            None => {
+                if prefix.len() == 1 && prefix_text == "Self" {
+                    if self.tycx.self_ty.is_none() {
+                        return unsupported("Self outside an impl", path);
+                    }
+                    self.tycx.self_ty
+                } else if prefix.len() == 1 && K::from_prim_name(prefix_text).is_some() {
+                    return unsupported("associated item of a primitive", path);
+                } else {
+                    return unsupported("unresolved path", path);
+                }
+            }
+        };
+        if self.world.tys.kind(self_ty) == K::Adt {
+            let adt = self.world.tys.a(self_ty);
+            if self.world.kind(adt) == DefKind::Enum
+                && let Some(variant) = self.world.def_variants[adt as usize]
+                    .iter()
+                    .copied()
+                    .find(|variant| self.world.def_name[*variant as usize] == name)
+            {
+                return Ok(ValueRes::Def(variant, *last));
+            }
+            for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
+                if let Some(item) = self.world.impl_items.get(&(imp, name)) {
+                    return Ok(ValueRes::Def(*item, *last));
+                }
+            }
+        }
+        unsupported("associated item not found", path)
+    }
+
+    fn explicit_args(&mut self, seg: u32, expected_count: u32) -> R<Vec<Ty>> {
+        let mut out = Vec::new();
+        if let Some(generic) = seg_generic_args(&self.src, seg) {
+            for arg in self.src.children(generic) {
+                if self.src.kind(arg).category() != Category::Ty {
+                    return unsupported("non-type generic argument", arg);
+                }
+                out.push(self.lower_body_ty(arg)?);
+            }
+            if out.len() as u32 != expected_count {
+                return unsupported("partial generic arguments", seg);
+            }
+        } else {
+            for _ in 0..expected_count {
+                out.push(self.fresh(K::Var));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn check_expr(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let ty = self.check_expr_kind(expr, expect)?;
+        let s = self.shallow(ty);
+        if self.world.tys.kind(s) == K::Never {
+            self.diverges = true;
+        }
+        self.set_ty(expr, ty);
+        Ok(ty)
+    }
+
+    fn check_expr_kind(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let src = &self.src;
+        match src.kind(expr) {
+            N::ExprLit => self.check_lit(expr, expect),
+            N::ExprParen => {
+                let inner = self.src.children(expr)[0];
+                let ty = self.check_expr(inner, expect)?;
+                Ok(ty)
+            }
+            N::ExprPath => self.check_path_expr(expr),
+            N::ExprBlock => {
+                if self.src.children(expr).iter().any(|child| self.src.kind(*child) == N::Label) {
+                    return unsupported("labeled block", expr);
+                }
+                let block = *self.src.children(expr).last().expect("block");
+                if self.src.tok(self.src.lo(expr)) == T::KwConst {
+                    return unsupported("const block", expr);
+                }
+                self.check_block(block, expect)
+            }
+            N::ExprTuple => {
+                let elems = self.src.children(expr);
+                let expected_elems: Vec<Ty> = {
+                    let e = expect.ty();
+                    if e.is_none() {
+                        Vec::new()
+                    } else {
+                        let s = self.shallow(e);
+                        if self.world.tys.kind(s) == K::Tuple {
+                            self.world.tys.args_of(s).to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                let mut tys = Vec::new();
+                for (index, elem) in elems.iter().enumerate() {
+                    let want = expected_elems.get(index).copied().unwrap_or(Ty::NONE);
+                    let ty = self.check_expr(*elem, if want.is_none() { Expect::None } else { Expect::Has(want) })?;
+                    if !want.is_none() {
+                        self.coerce(*elem, ty, want)?;
+                        tys.push(want);
+                    } else {
+                        tys.push(ty);
+                    }
+                }
+                Ok(self.world.tys.tuple(&tys))
+            }
+            N::ExprArray => {
+                let elems = self.src.children(expr);
+                let e = expect.ty();
+                let elem_ty = if !e.is_none() && self.kind_of(e) == K::Array {
+                    let s = self.shallow(e);
+                    self.world.tys.inner(s)
+                } else {
+                    self.fresh(K::Var)
+                };
+                for elem in &elems {
+                    let ty = self.check_expr(*elem, Expect::Has(elem_ty))?;
+                    self.coerce(*elem, ty, elem_ty)?;
+                }
+                Ok(self.world.tys.array(elem_ty, elems.len() as u32))
+            }
+            N::ExprRepeat => {
+                let children = self.src.children(expr);
+                let e = expect.ty();
+                let elem_ty = if !e.is_none() && self.kind_of(e) == K::Array {
+                    let s = self.shallow(e);
+                    self.world.tys.inner(s)
+                } else {
+                    self.fresh(K::Var)
+                };
+                let ty = self.check_expr(children[0], Expect::Has(elem_ty))?;
+                self.coerce(children[0], ty, elem_ty)?;
+                let count = children[1];
+                if self.src.kind(count) != N::ExprLit {
+                    return unsupported("array repeat count that is not a literal", count);
+                }
+                let len = parse_int(self.src.text(self.src.lo(count))).ok_or(Error::Unsupported("repeat count", count))?;
+                self.set_ty(count, Tys::USIZE);
+                let len = u32::try_from(len).map_err(|_| Error::Unsupported("huge array", count))?;
+                Ok(self.world.tys.array(elem_ty, len))
+            }
+            N::ExprUnary => self.check_unary(expr, expect),
+            N::ExprBinary => self.check_binary(expr, expect),
+            N::ExprAssign => {
+                let children = self.src.children(expr);
+                if matches!(
+                    self.src.kind(children[0]),
+                    N::ExprTuple | N::ExprUnderscore | N::ExprCall | N::ExprStruct | N::ExprArray
+                ) {
+                    return unsupported("destructuring assignment", expr);
+                }
+                let lhs = self.check_expr(children[0], Expect::None)?;
+                let rhs = self.check_expr(children[1], Expect::Has(lhs))?;
+                self.coerce(children[1], rhs, lhs)?;
+                Ok(Tys::UNIT)
+            }
+            N::ExprAssignOp => {
+                let children = self.src.children(expr);
+                let lhs = self.check_expr(children[0], Expect::None)?;
+                let op = self.binary_op(expr);
+                let is_shift = op == "<<" || op == ">>";
+                let rhs_expect = if is_shift { Expect::None } else { Expect::Has(lhs) };
+                let rhs = self.check_expr(children[1], rhs_expect)?;
+                let rhs = self.deref_prim_operand(children[1], rhs);
+                let kl = self.kind_of(lhs);
+                let kr = self.kind_of(rhs);
+                if !(kl.is_numeric() || kl == K::Bool || kl.is_infer()) || !(kr.is_numeric() || kr == K::Bool || kr.is_infer()) {
+                    return unsupported("compound assignment through a trait", expr);
+                }
+                if is_shift {
+                    if !(kr.is_int() || kr == K::IntVar) {
+                        return type_error("shift by a non-integer", expr);
+                    }
+                } else if !self.unify(lhs, rhs) {
+                    return self.mismatch(expr, lhs, rhs);
+                }
+                self.set_res(expr, Res::Builtin);
+                Ok(Tys::UNIT)
+            }
+            N::ExprCast => {
+                let children = self.src.children(expr);
+                let target = self.lower_body_ty(children[1])?;
+                let ty = self.check_expr(children[0], Expect::Cast(target))?;
+                self.check_cast(expr, children[0], ty, target)?;
+                Ok(target)
+            }
+            N::ExprRef => {
+                let children = self.src.children(expr);
+                let inner = children[0];
+                let lo = self.src.lo(expr);
+                let raw = self.src.tok(lo + 1) == T::Ident
+                    && self.src.text(lo + 1) == "raw"
+                    && matches!(self.src.tok(lo + 2), T::KwConst | T::KwMut);
+                if raw {
+                    return unsupported("raw borrow", expr);
+                }
+                let mutable = self.src.tok(lo + 1) == T::KwMut;
+                let inner_expect = match expect {
+                    Expect::Has(e) => {
+                        let s = self.shallow(e);
+                        let k = self.world.tys.kind(s);
+                        if k.is_ref() {
+                            let pointee = self.world.tys.inner(s);
+                            let pk = self.kind_of(pointee);
+                            if pk == K::Slice || pk == K::Str || pk == K::Dyn {
+                                Expect::None
+                            } else {
+                                Expect::Has(pointee)
+                            }
+                        } else {
+                            Expect::None
+                        }
+                    }
+                    _ => Expect::None,
+                };
+                let ty = self.check_expr(inner, inner_expect)?;
+                Ok(self.world.tys.reference(ty, mutable))
+            }
+            N::ExprIf => self.check_if(expr, expect),
+            N::ExprLet => unsupported("let expression outside an if or while condition", expr),
+            N::ExprWhile => {
+                let children = self.src.children(expr);
+                let (label, rest) = self.split_label(&children);
+                let cond = rest[0];
+                let body = rest[1];
+                let scope = self.scopes.len();
+                self.check_cond(cond)?;
+                self.loops.push(LoopCx {
+                    label,
+                    ty: Tys::UNIT,
+                    breaks: false,
+                    is_loop: false,
+                    is_block: false,
+                });
+                let saved = self.diverges;
+                let ty = self.check_block(body, Expect::Has(Tys::UNIT))?;
+                self.coerce(body, ty, Tys::UNIT)?;
+                self.diverges = saved;
+                self.loops.pop();
+                self.scopes.truncate(scope);
+                Ok(Tys::UNIT)
+            }
+            N::ExprLoop => {
+                let children = self.src.children(expr);
+                let (label, rest) = self.split_label(&children);
+                let body = rest[0];
+                let var = match expect {
+                    Expect::Has(e) => e,
+                    _ => self.fresh(K::Var),
+                };
+                self.loops.push(LoopCx {
+                    label,
+                    ty: var,
+                    breaks: false,
+                    is_loop: true,
+                    is_block: false,
+                });
+                let saved = self.diverges;
+                let ty = self.check_block(body, Expect::Has(Tys::UNIT))?;
+                self.coerce(body, ty, Tys::UNIT)?;
+                self.diverges = saved;
+                let cx = self.loops.pop().expect("loop");
+                if cx.breaks { Ok(var) } else { Ok(Tys::NEVER) }
+            }
+            N::ExprFor => unsupported("for loop (needs IntoIterator from the exports)", expr),
+            N::ExprBreak => {
+                let children = self.src.children(expr);
+                let (label, rest) = self.split_label(&children);
+                let target = self.find_loop(label, expr)?;
+                let value = rest.first().copied();
+                let (is_loop, ty) = (self.loops[target].is_loop, self.loops[target].ty);
+                if let Some(value) = value {
+                    if !is_loop {
+                        return type_error("break with a value inside a while or for loop", expr);
+                    }
+                    let actual = self.check_expr(value, Expect::Has(ty))?;
+                    self.coerce(value, actual, ty)?;
+                } else if is_loop && !self.unify(ty, Tys::UNIT) {
+                    return self.mismatch(expr, ty, Tys::UNIT);
+                }
+                self.loops[target].breaks = true;
+                self.set_res(expr, Res::Field(target as u32));
+                Ok(Tys::NEVER)
+            }
+            N::ExprContinue => {
+                let children = self.src.children(expr);
+                let (label, _) = self.split_label(&children);
+                let target = self.find_loop(label, expr)?;
+                self.set_res(expr, Res::Field(target as u32));
+                Ok(Tys::NEVER)
+            }
+            N::ExprReturn => {
+                let children = self.src.children(expr);
+                let ret = self.t.ret;
+                if let Some(value) = children.first() {
+                    let ty = self.check_expr(*value, Expect::Has(ret))?;
+                    self.coerce(*value, ty, ret)?;
+                } else if !self.unify(ret, Tys::UNIT) {
+                    return self.mismatch(expr, ret, Tys::UNIT);
+                }
+                Ok(Tys::NEVER)
+            }
+            N::ExprMatch => self.check_match(expr, expect),
+            N::ExprCall => self.check_call(expr, expect),
+            N::ExprMethod => self.check_method(expr),
+            N::ExprField => self.check_field(expr),
+            N::ExprIndex => {
+                let children = self.src.children(expr);
+                let base = self.check_expr(children[0], Expect::None)?;
+                let index = self.check_expr(children[1], Expect::Has(Tys::USIZE))?;
+                let mut derefs = 0u8;
+                let mut current = base;
+                loop {
+                    let s = self.shallow(current);
+                    let k = self.world.tys.kind(s);
+                    match k {
+                        K::Array | K::Slice => {
+                            if !self.unify(index, Tys::USIZE) {
+                                return unsupported("index by a non-usize (needs Index from the exports)", expr);
+                            }
+                            self.adj_mut(children[0]).derefs = derefs;
+                            self.set_res(expr, Res::Builtin);
+                            return Ok(self.world.tys.inner(s));
+                        }
+                        K::Ref | K::RefMut => {
+                            derefs += 1;
+                            current = self.world.tys.inner(s);
+                        }
+                        _ => return unsupported("overloaded index", expr),
+                    }
+                }
+            }
+            N::ExprStruct => self.check_struct_expr(expr),
+            N::ExprRange => unsupported("range expression (needs core::ops from the exports)", expr),
+            N::ExprTry => unsupported("? operator (needs Try from the exports)", expr),
+            N::ExprClosure => unsupported("closure", expr),
+            N::ExprMac => unsupported("macro call", expr),
+            N::ExprUnderscore => unsupported("underscore expression", expr),
+            N::ExprAwait | N::ExprAsync | N::ExprGen | N::ExprYield => unsupported("async or generator", expr),
+            _ => unsupported("expression kind", expr),
+        }
+    }
+
+    fn split_label(&self, children: &[u32]) -> (u32, Vec<u32>) {
+        if let Some(first) = children.first()
+            && self.src.kind(*first) == N::Label
+        {
+            let text = self.src.text(self.src.lo(*first)).to_string();
+            let sym = self.world.syms.get(&text).unwrap_or(NONE - 1);
+            return (sym, children[1..].to_vec());
+        }
+        (NONE, children.to_vec())
+    }
+
+    fn find_loop(&mut self, label: u32, expr: u32) -> R<usize> {
+        if label == NONE {
+            return self
+                .loops
+                .iter()
+                .rposition(|cx| !cx.is_block)
+                .ok_or(Error::Type("break outside a loop".to_string(), expr));
+        }
+        let _ = self.src.children(expr);
+        self.loops
+            .iter()
+            .rposition(|cx| cx.label == label)
+            .ok_or(Error::Type("undeclared label".to_string(), expr))
+    }
+
+    fn op_text(&self, expr: u32, lhs: u32) -> String {
+        let children = self.src.children(expr);
+        let rhs = children
+            .iter()
+            .copied()
+            .find(|child| *child != lhs && self.src.lo(*child) >= self.src.hi(lhs))
+            .unwrap_or(lhs);
+        let mut out = String::new();
+        for token in self.src.hi(lhs)..self.src.lo(rhs) {
+            out.push_str(self.src.text(token));
+        }
+        out
+    }
+
+    pub fn binary_op(&self, expr: u32) -> String {
+        let lhs = self.src.children(expr)[0];
+        let mut text = self.op_text(expr, lhs);
+        if self.src.kind(expr) == N::ExprAssignOp {
+            text.pop();
+        }
+        text
+    }
+
+    fn deref_prim_operand(&mut self, node: u32, ty: Ty) -> Ty {
+        let mut current = ty;
+        let mut derefs = 0u8;
+        loop {
+            let s = self.shallow(current);
+            let k = self.world.tys.kind(s);
+            if !k.is_ref() {
+                break;
+            }
+            let inner = self.world.tys.inner(s);
+            let ik = self.kind_of(inner);
+            if !(ik.is_numeric() || ik == K::Bool || ik == K::Char || ik.is_infer() || ik.is_ref()) {
+                break;
+            }
+            derefs += 1;
+            current = inner;
+        }
+        if derefs > 0 {
+            self.adj_mut(node).derefs = derefs;
+        }
+        current
+    }
+
+    fn check_binary(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let children = self.src.children(expr);
+        let op = self.binary_op(expr);
+        let (lhs, rhs) = (children[0], children[1]);
+        self.set_res(expr, Res::Builtin);
+        match op.as_str() {
+            "&&" | "||" => {
+                let l = self.check_expr(lhs, Expect::Has(Tys::BOOL))?;
+                self.coerce(lhs, l, Tys::BOOL)?;
+                let saved = self.diverges;
+                let r = self.check_expr(rhs, Expect::Has(Tys::BOOL))?;
+                self.coerce(rhs, r, Tys::BOOL)?;
+                self.diverges = saved;
+                Ok(Tys::BOOL)
+            }
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+                let l = self.check_expr(lhs, Expect::None)?;
+                let l = self.deref_prim_operand(lhs, l);
+                let r = self.check_expr(rhs, Expect::Has(l))?;
+                let r = self.deref_prim_operand(rhs, r);
+                let (kl, kr) = (self.kind_of(l), self.kind_of(r));
+                let prim = |k: K| k.is_numeric() || k == K::Bool || k == K::Char || k.is_infer() || k == K::Ptr || k == K::PtrMut;
+                if !prim(kl) || !prim(kr) {
+                    return unsupported("comparison through PartialEq or PartialOrd", expr);
+                }
+                if !self.unify(l, r) {
+                    return self.mismatch(expr, l, r);
+                }
+                if kl == K::Var && kr == K::Var {
+                    return unsupported("comparison of uninferred operands", expr);
+                }
+                Ok(Tys::BOOL)
+            }
+            "<<" | ">>" => {
+                let l = self.check_expr(lhs, expect_int(expect))?;
+                let l = self.deref_prim_operand(lhs, l);
+                let r = self.check_expr(rhs, Expect::None)?;
+                let r = self.deref_prim_operand(rhs, r);
+                let (kl, kr) = (self.kind_of(l), self.kind_of(r));
+                if !(kl.is_int() || kl == K::IntVar) || !(kr.is_int() || kr == K::IntVar) {
+                    return unsupported("shift through a trait", expr);
+                }
+                Ok(l)
+            }
+            "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" => {
+                let l = self.check_expr(lhs, expect_int(expect))?;
+                let l = self.deref_prim_operand(lhs, l);
+                let r = self.check_expr(rhs, Expect::Has(l))?;
+                let r = self.deref_prim_operand(rhs, r);
+                let (kl, kr) = (self.kind_of(l), self.kind_of(r));
+                let bitwise = matches!(op.as_str(), "&" | "|" | "^");
+                let ok = |k: K| k.is_numeric() || k == K::IntVar || k == K::FloatVar || (bitwise && k == K::Bool);
+                if !ok(kl) || !ok(kr) {
+                    return unsupported("arithmetic through a trait", expr);
+                }
+                if bitwise && (kl.is_float() || kl == K::FloatVar) {
+                    return type_error("bitwise operation on floats", expr);
+                }
+                if !self.unify(l, r) {
+                    return self.mismatch(expr, l, r);
+                }
+                Ok(l)
+            }
+            _ => unsupported("binary operator", expr),
+        }
+    }
+
+    fn check_unary(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let inner = self.src.children(expr)[0];
+        let op = self.src.tok(self.src.lo(expr));
+        match op {
+            T::Star => {
+                let ty = self.check_expr(inner, Expect::None)?;
+                let s = self.shallow(ty);
+                let k = self.world.tys.kind(s);
+                if k.is_ref() || k.is_ptr() {
+                    self.set_res(expr, Res::Builtin);
+                    Ok(self.world.tys.inner(s))
+                } else {
+                    unsupported("overloaded deref", expr)
+                }
+            }
+            T::Minus => {
+                let ty = self.check_expr(inner, expect_int(expect))?;
+                let ty = self.deref_prim_operand(inner, ty);
+                let k = self.kind_of(ty);
+                if k.is_signed() || k.is_float() || k == K::IntVar || k == K::FloatVar {
+                    self.set_res(expr, Res::Builtin);
+                    Ok(ty)
+                } else if k.is_int() {
+                    type_error("cannot negate an unsigned integer", expr)
+                } else {
+                    unsupported("negation through a trait", expr)
+                }
+            }
+            T::Bang => {
+                let ty = self.check_expr(inner, expect_int(expect))?;
+                let ty = self.deref_prim_operand(inner, ty);
+                let k = self.kind_of(ty);
+                if k.is_int() || k == K::Bool || k == K::IntVar {
+                    self.set_res(expr, Res::Builtin);
+                    Ok(ty)
+                } else {
+                    unsupported("not through a trait", expr)
+                }
+            }
+            _ => unsupported("unary operator", expr),
+        }
+    }
+
+    fn check_lit(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let token = self.src.lo(expr);
+        let text = self.src.text(token);
+        match self.src.tok(token) {
+            T::Int => {
+                if let Some(kind) = int_suffix(text) {
+                    if kind.is_float() {
+                        return Ok(Tys::prim(kind));
+                    }
+                    return Ok(Tys::prim(kind));
+                }
+                let hint = match expect {
+                    Expect::Has(e) | Expect::Cast(e) => {
+                        let s = self.shallow(e);
+                        let k = self.world.tys.kind(s);
+                        if k.is_int() || k == K::IntVar || (k == K::Char && false) {
+                            s
+                        } else {
+                            Ty::NONE
+                        }
+                    }
+                    Expect::None => Ty::NONE,
+                };
+                if !hint.is_none() {
+                    return Ok(hint);
+                }
+                if let Expect::Has(e) | Expect::Cast(e) = expect {
+                    let s = self.shallow(e);
+                    let k = self.world.tys.kind(s);
+                    if k.is_float() || k == K::FloatVar {
+                        return Ok(self.fresh(K::IntVar));
+                    }
+                }
+                Ok(self.fresh(K::IntVar))
+            }
+            T::Float => {
+                if text.ends_with("f32") {
+                    return Ok(Tys::prim(K::F32));
+                }
+                if text.ends_with("f64") {
+                    return Ok(Tys::F64);
+                }
+                if let Expect::Has(e) | Expect::Cast(e) = expect {
+                    let s = self.shallow(e);
+                    let k = self.world.tys.kind(s);
+                    if k.is_float() || k == K::FloatVar {
+                        return Ok(s);
+                    }
+                }
+                Ok(self.fresh(K::FloatVar))
+            }
+            T::KwTrue | T::KwFalse => Ok(Tys::BOOL),
+            T::Char => Ok(Tys::CHAR),
+            T::Byte => Ok(Tys::U8),
+            T::Str | T::RawStr => Ok(self.world.tys.reference(Tys::STR, false)),
+            T::ByteStr | T::RawByteStr => {
+                let bytes = crate::lower::unescape_bytes(text).ok_or(Error::Unsupported("byte string escape", expr))?;
+                let array = self.world.tys.array(Tys::U8, bytes.len() as u32);
+                Ok(self.world.tys.reference(array, false))
+            }
+            _ => unsupported("literal kind", expr),
+        }
+    }
+
+    fn check_path_expr(&mut self, expr: u32) -> R<Ty> {
+        let Some(path) = self.src.children(expr).first().copied() else {
+            let text = self.src.ident(self.src.lo(expr));
+            let sym = self.sym(text);
+            let Some(local) = self.lookup_local(sym) else {
+                return unsupported("shorthand field init of a non-local", expr);
+            };
+            self.set_res(expr, Res::Local(local));
+            return Ok(self.t.locals[local as usize].ty);
+        };
+        match self.resolve_value_path(path)? {
+            ValueRes::Local(local) => {
+                self.set_res(expr, Res::Local(local));
+                Ok(self.t.locals[local as usize].ty)
+            }
+            ValueRes::Def(def, seg) => {
+                self.set_res(expr, Res::Def(def));
+                match self.world.kind(def) {
+                    DefKind::Fn | DefKind::AssocFn => {
+                        let sig = self.world.def_ty[def as usize];
+                        if sig.is_none() {
+                            return unsupported("call of a fn whose signature did not lower", expr);
+                        }
+                        let count = self.world.def_params[def as usize];
+                        let args = self.explicit_args(seg, count)?;
+                        let args_tuple = self.world.tys.tuple(&args);
+                        self.set_args(expr, args_tuple);
+                        Ok(self.world.tys.fn_def(def, &args))
+                    }
+                    DefKind::Const | DefKind::Static | DefKind::AssocConst => {
+                        let ty = self.world.def_ty[def as usize];
+                        if ty.is_none() {
+                            return unsupported("constant whose type did not lower", expr);
+                        }
+                        Ok(ty)
+                    }
+                    DefKind::Struct | DefKind::Variant => {
+                        let self_ty = self.ctor_self_ty(def)?;
+                        if self.world.def_ctor_fn[def as usize] {
+                            let args = self.adt_args_of(self_ty);
+                            let args_tuple = self.world.tys.tuple(&args);
+                            self.set_args(expr, args_tuple);
+                            let mut inputs: Vec<Ty> = self.world.def_fields[def as usize].iter().map(|field| field.ty).collect();
+                            for input in inputs.iter_mut() {
+                                *input = self.world.tys.subst(*input, &args);
+                            }
+                            inputs.push(self_ty);
+                            Ok(self.world.tys.fn_ptr(&inputs, 1))
+                        } else {
+                            Ok(self_ty)
+                        }
+                    }
+                    _ => unsupported("value path kind", expr),
+                }
+            }
+            ValueRes::SelfCtor(ty) => {
+                if ty.is_none() || self.world.tys.kind(ty) != K::Adt {
+                    return unsupported("Self constructor", expr);
+                }
+                let def = self.world.tys.a(ty);
+                if self.world.kind(def) != DefKind::Struct {
+                    return unsupported("Self constructor", expr);
+                }
+                self.set_res(expr, Res::Def(def));
+                if self.world.def_ctor_fn[def as usize] {
+                    let args = self.world.tys.args_of(ty).to_vec();
+                    let args_tuple = self.world.tys.tuple(&args);
+                    self.set_args(expr, args_tuple);
+                    let mut inputs: Vec<Ty> = self.world.def_fields[def as usize].iter().map(|field| field.ty).collect();
+                    for input in inputs.iter_mut() {
+                        *input = self.world.tys.subst(*input, &args);
+                    }
+                    inputs.push(ty);
+                    Ok(self.world.tys.fn_ptr(&inputs, 1))
+                } else {
+                    Ok(ty)
+                }
+            }
+            ValueRes::TypeDef(_) => unsupported("type used as a value", expr),
+        }
+    }
+
+    fn check_args(&mut self, args: &[u32], inputs: &[Ty], node: u32) -> R<()> {
+        if args.len() != inputs.len() {
+            return type_error(format!("expected {} arguments, found {}", inputs.len(), args.len()), node);
+        }
+        for (arg, input) in args.iter().zip(inputs) {
+            let ty = self.check_expr(*arg, Expect::Has(*input))?;
+            self.coerce(*arg, ty, *input)?;
+        }
+        Ok(())
+    }
+
+    fn check_call(&mut self, expr: u32, _expect: Expect) -> R<Ty> {
+        let children = self.src.children(expr);
+        let callee = children[0];
+        let args = &children[1..];
+        let callee_ty = self.check_expr(callee, Expect::None)?;
+        let s = self.shallow(callee_ty);
+        match self.world.tys.kind(s) {
+            K::FnDef => {
+                let def = self.world.tys.a(s);
+                let generic = self.world.tys.args_of(s).to_vec();
+                let sig = self.world.def_ty[def as usize];
+                let sig = self.world.tys.subst(sig, &generic);
+                let inputs = self.world.tys.args_of(sig).to_vec();
+                let (output, inputs) = inputs.split_last().expect("output");
+                self.check_args(args, inputs, expr)?;
+                self.set_res(expr, Res::Def(def));
+                Ok(*output)
+            }
+            K::FnPtr => {
+                let inputs = self.world.tys.args_of(s).to_vec();
+                let (output, inputs) = inputs.split_last().expect("output");
+                self.check_args(args, inputs, expr)?;
+                if self.world.tys.b(s) == 1 {
+                    self.set_res(expr, Res::Builtin);
+                } else {
+                    return unsupported("call through a fn pointer", expr);
+                }
+                Ok(*output)
+            }
+            _ => unsupported("call of a non-fn value (needs Fn traits)", expr),
+        }
+    }
+
+    fn method_candidates(&mut self, ty: Ty, name: u32) -> Option<u32> {
+        let s = self.shallow(ty);
+        if self.world.tys.kind(s) != K::Adt {
+            return None;
+        }
+        let adt = self.world.tys.a(s);
+        for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
+            if let Some(item) = self.world.impl_items.get(&(imp, name))
+                && self.world.kind(*item) == DefKind::AssocFn
+                && self.world.def_has_self[*item as usize]
+            {
+                return Some(*item);
+            }
+        }
+        None
+    }
+
+    fn check_method(&mut self, expr: u32) -> R<Ty> {
+        let children = self.src.children(expr);
+        let receiver = children[0];
+        let name_token = self.src.hi(receiver) + 1;
+        if self.src.tok(name_token - 1) != T::Dot {
+            return unsupported("method call shape", expr);
+        }
+        let name_text = self.src.ident(name_token);
+        let generic_args = children[1..].iter().copied().find(|child| self.src.kind(*child) == N::GenericArgs);
+        if generic_args.is_some() {
+            return unsupported("method turbofish", expr);
+        }
+        let args: Vec<u32> = children[1..]
+            .iter()
+            .copied()
+            .filter(|child| self.src.kind(*child) != N::GenericArgs)
+            .collect();
+        let recv_ty = self.check_expr(receiver, Expect::None)?;
+        let Some(name) = self.world.syms.get(name_text) else {
+            return unsupported("method not found", expr);
+        };
+        let mut current = recv_ty;
+        let mut derefs = 0u8;
+        loop {
+            let s = self.shallow(current);
+            let k = self.world.tys.kind(s);
+            if k.is_infer() {
+                return unsupported("method call on an uninferred type", expr);
+            }
+            if let Some(method) = self.method_candidates(s, name) {
+                let impl_def = self.world.def_parent[method as usize];
+                let impl_self = self.world.impl_self[&impl_def];
+                let count = self.world.def_params[method as usize];
+                let generic: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
+                let impl_self = self.world.tys.subst(impl_self, &generic);
+                if !self.unify(impl_self, s) {
+                    return unsupported("method on a different instantiation", expr);
+                }
+                let sig = self.world.def_ty[method as usize];
+                if sig.is_none() {
+                    return unsupported("method whose signature did not lower", expr);
+                }
+                let sig = self.world.tys.subst(sig, &generic);
+                let inputs = self.world.tys.args_of(sig).to_vec();
+                let (output, inputs) = inputs.split_last().expect("output");
+                let self_param = self.shallow(inputs[0]);
+                let sk = self.world.tys.kind(self_param);
+                let autoref = if sk.is_ref() && self.world.tys.inner(self_param) == s {
+                    if sk == K::RefMut { 2 } else { 1 }
+                } else if self_param == s {
+                    0
+                } else {
+                    return unsupported("method with a custom self type", expr);
+                };
+                let adj = self.adj_mut(receiver);
+                adj.derefs = derefs;
+                adj.autoref = autoref;
+                self.check_args(&args, &inputs[1..], expr)?;
+                let tuple = self.world.tys.tuple(&generic);
+                self.set_res(expr, Res::Def(method));
+                self.set_args(expr, tuple);
+                return Ok(*output);
+            }
+            if k.is_ref() {
+                derefs += 1;
+                current = self.world.tys.inner(s);
+                continue;
+            }
+            return unsupported("method not found (trait methods need the exports)", expr);
+        }
+    }
+
+    fn check_field(&mut self, expr: u32) -> R<Ty> {
+        let base = self.src.children(expr)[0];
+        let name_token = self.src.hi(expr) - 1;
+        let name_text = self.src.text(name_token).to_string();
+        let base_ty = self.check_expr(base, Expect::None)?;
+        let mut current = base_ty;
+        let mut derefs = 0u8;
+        loop {
+            let s = self.shallow(current);
+            let k = self.world.tys.kind(s);
+            match k {
+                K::Tuple => {
+                    let Ok(index) = name_text.parse::<usize>() else {
+                        return type_error("no such field on a tuple", expr);
+                    };
+                    let elems = self.world.tys.args_of(s);
+                    if index >= elems.len() {
+                        return type_error("tuple index out of range", expr);
+                    }
+                    let ty = elems[index];
+                    self.adj_mut(base).derefs = derefs;
+                    self.set_res(expr, Res::Field(index as u32));
+                    return Ok(ty);
+                }
+                K::Adt => {
+                    let adt = self.world.tys.a(s);
+                    if self.world.def_ty[adt as usize] == Tys::ERROR {
+                        return unsupported("field of a type whose fields did not lower", expr);
+                    }
+                    if self.world.kind(adt) != DefKind::Struct {
+                        return unsupported("field of a non-struct", expr);
+                    }
+                    let sym = self.sym(&name_text);
+                    let fields = &self.world.def_fields[adt as usize];
+                    let Some(index) = fields.iter().position(|field| field.name == sym) else {
+                        return type_error(format!("no field {name_text}"), expr);
+                    };
+                    let field_ty = fields[index].ty;
+                    let args = self.world.tys.args_of(s).to_vec();
+                    let ty = self.world.tys.subst(field_ty, &args);
+                    self.adj_mut(base).derefs = derefs;
+                    self.set_res(expr, Res::Field(index as u32));
+                    return Ok(ty);
+                }
+                K::Ref | K::RefMut => {
+                    derefs += 1;
+                    current = self.world.tys.inner(s);
+                }
+                K::Var | K::IntVar | K::FloatVar => return unsupported("field access on an uninferred type", expr),
+                _ => return unsupported("field access through Deref", expr),
+            }
+        }
+    }
+
+    fn check_struct_expr(&mut self, expr: u32) -> R<Ty> {
+        let children = self.src.children(expr);
+        let path = children[0];
+        let var = self.fresh(K::Var);
+        let def = self.resolve_ctor_path(path, var, expr)?;
+        self.set_res(expr, Res::Def(def));
+        let fields = self.world.def_fields[def as usize].clone();
+        let args = self.adt_args_of(var);
+        let mut seen = vec![false; fields.len()];
+        for init in &children[1..] {
+            match self.src.kind(*init) {
+                N::FieldInit => {
+                    let token = self.src.lo(*init);
+                    let name = self.sym(self.src.ident(token));
+                    let Some(index) = fields.iter().position(|field| field.name == name) else {
+                        return type_error("no such field in struct literal", *init);
+                    };
+                    seen[index] = true;
+                    let ty = self.world.tys.subst(fields[index].ty, &args);
+                    self.set_res(*init, Res::Field(index as u32));
+                    let parts = self.src.children(*init);
+                    let value = *parts.last().expect("field value");
+                    let actual = self.check_expr(value, Expect::Has(ty))?;
+                    self.coerce(value, actual, ty)?;
+                }
+                N::StructBase => return unsupported("struct update syntax", *init),
+                _ => return unsupported("struct literal member", *init),
+            }
+        }
+        if seen.iter().any(|seen| !seen) && self.world.kind(def) != DefKind::Union {
+            return type_error("missing fields in struct literal", expr);
+        }
+        Ok(var)
+    }
+
+    fn check_cond(&mut self, cond: u32) -> R<()> {
+        if self.src.kind(cond) == N::ExprLet {
+            let children = self.src.children(cond);
+            let (pat, init) = (children[0], children[1]);
+            let ty = self.check_expr(init, Expect::None)?;
+            self.check_pat(pat, ty, 0)?;
+            self.set_ty(cond, Tys::BOOL);
+            return Ok(());
+        }
+        if self.src.kind(cond) == N::ExprBinary && self.binary_op(cond) == "&&" && self.contains_let(cond) {
+            let children = self.src.children(cond);
+            self.check_cond(children[0])?;
+            self.check_cond(children[1])?;
+            self.set_res(cond, Res::Builtin);
+            self.set_ty(cond, Tys::BOOL);
+            return Ok(());
+        }
+        let ty = self.check_expr(cond, Expect::Has(Tys::BOOL))?;
+        self.coerce(cond, ty, Tys::BOOL)
+    }
+
+    pub fn contains_let(&self, cond: u32) -> bool {
+        match self.src.kind(cond) {
+            N::ExprLet => true,
+            N::ExprBinary if self.binary_op(cond) == "&&" => self.src.children(cond).iter().any(|child| self.contains_let(*child)),
+            _ => false,
+        }
+    }
+
+    fn check_if(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let children = self.src.children(expr);
+        let cond = children[0];
+        let then = children[1];
+        let els = children.get(2).copied();
+        let scope = self.scopes.len();
+        self.check_cond(cond)?;
+        let cond_diverges = self.diverges;
+        let target = match (expect, els) {
+            (_, None) => Tys::UNIT,
+            (Expect::Has(e), _) => e,
+            _ => self.fresh(K::Var),
+        };
+        self.diverges = false;
+        let then_ty = self.check_block(then, Expect::Has(target))?;
+        let then_diverges = self.diverges;
+        self.scopes.truncate(scope);
+        self.coerce_branch(then, then_ty, target)?;
+        let Some(els) = els else {
+            self.diverges = cond_diverges;
+            return Ok(Tys::UNIT);
+        };
+        self.diverges = false;
+        let else_ty = self.check_expr(els, Expect::Has(target))?;
+        let else_diverges = self.diverges;
+        self.coerce_branch(els, else_ty, target)?;
+        self.diverges = cond_diverges || (then_diverges && else_diverges);
+        let then_never = self.kind_of(then_ty) == K::Never;
+        let else_never = self.kind_of(else_ty) == K::Never;
+        if then_never && else_never { Ok(Tys::NEVER) } else { Ok(target) }
+    }
+
+    fn coerce_branch(&mut self, node: u32, actual: Ty, target: Ty) -> R<()> {
+        self.coerce(node, actual, target)
+    }
+
+    fn check_match(&mut self, expr: u32, expect: Expect) -> R<Ty> {
+        let children = self.src.children(expr);
+        let scrutinee = children[0];
+        let scrut_ty = self.check_expr(scrutinee, Expect::None)?;
+        let scrut_diverges = self.diverges;
+        let target = match expect {
+            Expect::Has(e) => e,
+            _ => self.fresh(K::Var),
+        };
+        let mut all_diverge = true;
+        let mut all_never = true;
+        let arms = &children[1..];
+        for arm in arms {
+            let parts = self.src.children(*arm);
+            let scope = self.scopes.len();
+            self.check_pat(parts[0], scrut_ty, 0)?;
+            let mut body = parts[1];
+            if self.src.kind(body) == N::Guard {
+                let guard = self.src.children(body)[0];
+                if self.contains_let(guard) {
+                    return unsupported("if-let guard", body);
+                }
+                let ty = self.check_expr(guard, Expect::Has(Tys::BOOL))?;
+                self.coerce(guard, ty, Tys::BOOL)?;
+                body = parts[2];
+            }
+            self.diverges = false;
+            let ty = self.check_expr(body, Expect::Has(target))?;
+            all_diverge &= self.diverges;
+            if self.kind_of(ty) != K::Never {
+                all_never = false;
+            }
+            self.coerce(body, ty, target)?;
+            self.scopes.truncate(scope);
+        }
+        self.diverges = scrut_diverges || (all_diverge && !arms.is_empty());
+        if arms.is_empty() || all_never {
+            return Ok(Tys::NEVER);
+        }
+        Ok(target)
+    }
+
+    fn check_cast(&mut self, expr: u32, inner: u32, from: Ty, to: Ty) -> R<()> {
+        let fs = self.shallow(from);
+        let ts = self.shallow(to);
+        let fk = self.world.tys.kind(fs);
+        let tk = self.world.tys.kind(ts);
+        let numeric = |k: K| k.is_numeric() || k == K::IntVar || k == K::FloatVar;
+        let ok = match (fk, tk) {
+            (f, t) if numeric(f) && numeric(t) => true,
+            (K::Bool | K::Char, t) if t.is_int() => true,
+            (K::U8, K::Char) => true,
+            (K::IntVar, K::Char) => {
+                self.unify(fs, Tys::U8);
+                true
+            }
+            (f, t) if (f.is_ptr() || f.is_ref()) && t.is_ptr() => {
+                if f.is_ref() {
+                    let fi = self.world.tys.inner(fs);
+                    let ti = self.world.tys.inner(ts);
+                    if !self.unify(fi, ti) {
+                        return unsupported("reference to pointer cast with a different pointee", expr);
+                    }
+                    self.adj_mut(inner).coerce = Coerce::RefToPtr;
+                }
+                true
+            }
+            (f, t) if f.is_ptr() && (t == K::Usize || t == K::U64 || t == K::Isize) => true,
+            (f, t) if f == t => self.unify(fs, ts),
+            _ => false,
+        };
+        if !ok {
+            return unsupported("cast kind", expr);
+        }
+        if fk.is_ptr() && tk.is_ptr() {
+            let fi = self.world.tys.inner(fs);
+            let ti = self.world.tys.inner(ts);
+            let (fik, tik) = (self.kind_of(fi), self.kind_of(ti));
+            if matches!(fik, K::Slice | K::Str | K::Dyn) || matches!(tik, K::Slice | K::Str | K::Dyn) {
+                return unsupported("fat pointer cast", expr);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn expect_int(expect: Expect) -> Expect {
+    expect
+}
+
+fn contains_infer(src: &Src, node: u32) -> bool {
+    let first = src.first(node);
+    (first..=node).any(|child| src.kind(child) == N::TyInfer)
+}
+
+pub enum ValueRes {
+    Local(u32),
+    Def(u32, u32),
+    TypeDef(u32),
+    SelfCtor(Ty),
+}
