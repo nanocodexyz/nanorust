@@ -261,7 +261,11 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         if section.retain {
             flags |= SHF_GNU_RETAIN;
         }
-        let name = shstrtab.add(section.name.as_bytes());
+        let name = if section.relocations.is_empty() {
+            shstrtab.add(section.name.as_bytes())
+        } else {
+            shstrtab.add_prefixed(b".rela", section.name.as_bytes()) + 5
+        };
         let body = if section.kind.is_zero_fill() {
             Body::Empty
         } else {
@@ -295,7 +299,7 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
             body.u64((u64::from(symbol_index[relocation.symbol.index()]) << 32) | u64::from(kind));
             body.i64(relocation.addend);
         }
-        let rela_name = shstrtab.add(format!(".rela{}", section.name).as_bytes());
+        let rela_name = name - 5;
         let mut rela_flags = SHF_INFO_LINK;
         if section.group.is_some() {
             rela_flags |= SHF_GROUP;

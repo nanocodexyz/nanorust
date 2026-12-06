@@ -382,25 +382,30 @@ fn personality_pointer(object: &mut Object, personality: SymbolId, refs: &mut BT
     symbol
 }
 
-fn local_alias(object: &mut Object, symbol: SymbolId, aliases: &mut BTreeMap<SymbolId, SymbolId>) -> SymbolId {
-    let original = object.symbols[symbol.index()].clone();
+fn local_alias(object: &mut Object, symbol: SymbolId, aliases: &mut [Option<SymbolId>]) -> SymbolId {
+    let original = &object.symbols[symbol.index()];
     if object.target.format() == Format::MachO
         || original.binding == Binding::Local
         || !matches!(original.definition, Definition::Defined { .. })
     {
         return symbol;
     }
-    if let Some(&alias) = aliases.get(&symbol) {
+    if let Some(alias) = aliases[symbol.index()] {
         return alias;
     }
+    let definition = original.definition;
+    let mut name = String::with_capacity(original.name.len() + 5);
+    name.push_str(".L");
+    name.push_str(&original.name);
+    name.push_str("$eh");
     let alias = object.add_symbol(Symbol {
-        name: format!(".L{}$eh", original.name),
+        name,
         binding: Binding::Local,
         visibility: Visibility::Default,
         kind: SymbolKind::NoType,
-        definition: original.definition,
+        definition,
     });
-    aliases.insert(symbol, alias);
+    aliases[symbol.index()] = Some(alias);
     alias
 }
 
@@ -450,24 +455,29 @@ fn validate_frame(object: &Object, frame: &Frame) -> Result<(), ObjectError> {
 
 pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
     let mut object = source.clone();
-    object.frames.clear();
-    if source.frames.is_empty() {
-        return Ok(object);
+    lower_frames_in(&mut object)?;
+    Ok(object)
+}
+
+pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
+    let frames = std::mem::take(&mut object.frames);
+    if frames.is_empty() {
+        return Ok(());
     }
-    for frame in &source.frames {
-        validate_frame(source, frame)?;
+    for frame in &frames {
+        validate_frame(object, frame)?;
     }
-    let conventions = conventions(source);
-    let darwin = source.target.format() == Format::MachO;
+    let conventions = conventions(object);
+    let darwin = object.target.format() == Format::MachO;
     let mut dwarf: Vec<&Frame> = Vec::new();
     if darwin {
         let compact = object.add_section("__LD,__compact_unwind", SectionKind::Data, 8);
-        for frame in &source.frames {
+        for frame in &frames {
             let encoding = compact_encoding(frame);
             if encoding == UNWIND_ARM64_MODE_DWARF {
                 dwarf.push(frame);
             }
-            let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(source, frame, "function larger than 4 GiB"))?;
+            let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(object, frame, "function larger than 4 GiB"))?;
             let mut entry = [0u8; 32];
             entry[8..12].copy_from_slice(&size.to_le_bytes());
             entry[12..16].copy_from_slice(&encoding.to_le_bytes());
@@ -488,16 +498,17 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
             }
         }
     } else {
-        dwarf.extend(source.frames.iter());
+        dwarf.extend(frames.iter());
     }
     if dwarf.is_empty() {
-        return Ok(object);
+        return Ok(());
     }
     let eh_frame: SectionId = object.add_section(".eh_frame", SectionKind::EhFrame, 8);
     let mut refs: BTreeMap<SymbolId, SymbolId> = BTreeMap::new();
-    let mut aliases: BTreeMap<SymbolId, SymbolId> = BTreeMap::new();
+    let mut aliases: Vec<Option<SymbolId>> = vec![None; object.symbols.len()];
     let mut cies: Vec<(CieKey, u64)> = Vec::new();
     let pointer_kind = pointer_reloc(&conventions);
+    let mut entry: Vec<u8> = Vec::new();
     for frame in dwarf {
         let found = cies
             .iter()
@@ -537,12 +548,12 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
                 let data_start = entry.len();
                 entry.extend_from_slice(&data);
                 for &cfi in &conventions.initial {
-                    encode_cfi(source, frame, cfi, conventions.data_align, &mut entry)?;
+                    encode_cfi(object, frame, cfi, conventions.data_align, &mut entry)?;
                 }
                 finish_entry(&mut entry);
                 let at = object.append(eh_frame, &entry, 4);
                 if let (Some(personality), Some(field)) = (frame.personality, personality_field) {
-                    let target = personality_pointer(&mut object, personality, &mut refs);
+                    let target = personality_pointer(object, personality, &mut refs);
                     let kind = if darwin { RelocKind::PointerToGotPc32 } else { RelocKind::Pc32 };
                     let offset_bytes = at + (data_start + field) as u64;
                     object.add_relocation(
@@ -566,7 +577,8 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
             }
         };
         let fde_at = crate::align_up(object.sections[eh_frame.index()].bytes.len() as u64, 4);
-        let mut entry = vec![0u8; 4];
+        entry.clear();
+        entry.resize(4, 0);
         let cie_pointer = (fde_at + 4 - cie_at) as u32;
         entry.extend_from_slice(&cie_pointer.to_le_bytes());
         let begin_field = entry.len();
@@ -574,7 +586,7 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
         if conventions.pointer_bytes == 8 {
             entry.extend_from_slice(&frame.size_bytes.to_le_bytes());
         } else {
-            let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(source, frame, "function larger than 4 GiB"))?;
+            let size = u32::try_from(frame.size_bytes).map_err(|_| bad_frame(object, frame, "function larger than 4 GiB"))?;
             entry.extend_from_slice(&size.to_le_bytes());
         }
         let mut lsda_field = None;
@@ -589,12 +601,12 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
         for &(offset, cfi) in &frame.cfi {
             advance(offset - location, &mut entry);
             location = offset;
-            encode_cfi(source, frame, cfi, conventions.data_align, &mut entry)?;
+            encode_cfi(object, frame, cfi, conventions.data_align, &mut entry)?;
         }
         finish_entry(&mut entry);
         let at = object.append(eh_frame, &entry, 4);
         assert_eq!(at, fde_at);
-        let begin = local_alias(&mut object, frame.function, &mut aliases);
+        let begin = local_alias(object, frame.function, &mut aliases);
         object.add_relocation(
             eh_frame,
             Relocation {
@@ -605,7 +617,7 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
             },
         );
         if let (Some(lsda), Some(field)) = (frame.lsda, lsda_field) {
-            let lsda = local_alias(&mut object, lsda, &mut aliases);
+            let lsda = local_alias(object, lsda, &mut aliases);
             object.add_relocation(
                 eh_frame,
                 Relocation {
@@ -617,5 +629,5 @@ pub(crate) fn lower_frames(source: &Object) -> Result<Object, ObjectError> {
             );
         }
     }
-    Ok(object)
+    Ok(())
 }

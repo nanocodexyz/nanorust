@@ -43,6 +43,7 @@ name = "nanorust-bench"
 version = "0.1.0"
 dependencies = [
  "nanorust-aarch64",
+ "nanorust-backend",
  "nanorust-ir",
  "nanorust-opt",
  "nanorust-x86-64",

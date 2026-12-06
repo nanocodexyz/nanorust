@@ -220,7 +220,7 @@ pub fn write_ir_object(target: Target, section_name: &str, payload: &[u8]) -> Re
     let section = object.add_section(section_name, SectionKind::Unallocated, 1);
     object.append(section, payload, 1);
     object.validate().map_err(BackendError::Object)?;
-    object.write().map_err(BackendError::Object)
+    object.into_bytes().map_err(BackendError::Object)
 }
 
 pub fn compile_module_threads(
@@ -693,5 +693,5 @@ pub fn write_object_extra(
         object.append(section, bytes, EXTRA_SECTION_ALIGN_BYTES);
     }
     object.validate().map_err(BackendError::Object)?;
-    object.write().map_err(BackendError::Object)
+    object.into_bytes().map_err(BackendError::Object)
 }

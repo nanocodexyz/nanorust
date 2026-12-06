@@ -318,6 +318,52 @@ fn per_second(count: u64, nanos: u128) -> u128 {
     (u128::from(count) * 1_000_000_000).checked_div(nanos).unwrap_or(0)
 }
 
+fn object_target(target: Target) -> nanorust_backend::Target {
+    match target {
+        Target::X86_64 => nanorust_backend::Target::X86_64Linux,
+        Target::Aarch64 | Target::Aarch64Local => nanorust_backend::Target::Aarch64Linux,
+    }
+}
+
+fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt) -> (u128, u64, u64, u64) {
+    let object = object_target(target);
+    let level = if opt == Opt::Speed {
+        nanorust_backend::OptLevel::Speed
+    } else {
+        nanorust_backend::OptLevel::None
+    };
+    let mut generator = nanorust_backend::code_generator(object);
+    let compiled: Vec<Vec<Option<nanorust_backend::CompiledFunction>>> = corpus
+        .modules
+        .iter()
+        .map(|module| {
+            (0..module.funcs.len())
+                .map(|index| match module.funcs[index].body {
+                    Some(_) => generator.compile_function(module, FuncId::new(index), level).ok(),
+                    None => None,
+                })
+                .collect()
+        })
+        .collect();
+    let mut best = u128::MAX;
+    let mut bytes = 0u64;
+    let mut allocations = 0u64;
+    let functions = compiled.iter().flatten().filter(|code| code.is_some()).count() as u64;
+    for _ in 0..rounds {
+        bytes = 0;
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        let start = Instant::now();
+        for (module, code) in corpus.modules.iter().zip(&compiled) {
+            if let Ok(written) = nanorust_backend::write_object(module, object, code) {
+                bytes += written.len() as u64;
+            }
+        }
+        best = best.min(start.elapsed().as_nanos());
+        allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+    }
+    (best, functions, bytes, allocations)
+}
+
 pub fn run(args: &[String]) -> Fallible<()> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut opts = vec![Opt::None, Opt::Speed];
@@ -394,6 +440,15 @@ pub fn run(args: &[String]) -> Fallible<()> {
                     per_ir(fewest.lower_instructions),
                     per_ir(fewest.regalloc_instructions),
                     per_ir(fewest.emit_instructions),
+                );
+                let (object_ns, written_functions, object_bytes, object_allocations) = measure_objects(&corpus, rounds, target, opt);
+                println!(
+                    "bound component={}-object ir={name} opt={} functions={written_functions} object_bytes={object_bytes} object_ms={:.1} ns_per_function={:.0} allocations_per_function={:.2}",
+                    target.name(),
+                    opt.name(),
+                    object_ns as f64 / 1e6,
+                    object_ns as f64 / written_functions.max(1) as f64,
+                    object_allocations as f64 / written_functions.max(1) as f64,
                 );
             }
         }

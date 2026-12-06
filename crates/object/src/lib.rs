@@ -4,8 +4,9 @@ pub mod read;
 pub mod sim;
 pub mod unwind;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub const SECTION_COUNT_MAX: usize = 1 << 24;
 pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
@@ -433,7 +434,7 @@ pub struct Object {
     pub frames: Vec<unwind::Frame>,
     pub darwin_min_version: DarwinVersion,
     pub darwin_sdk_version: DarwinVersion,
-    imports: BTreeMap<String, SymbolId>,
+    imports: HashMap<String, SymbolId, BuildHasherDefault<FastHasher>>,
 }
 
 impl Object {
@@ -454,7 +455,7 @@ impl Object {
                 minor: 0,
                 patch: 0,
             },
-            imports: BTreeMap::new(),
+            imports: HashMap::default(),
         }
     }
 
@@ -591,7 +592,7 @@ impl Object {
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {
-        let mut defined: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut defined: HashMap<&str, usize, BuildHasherDefault<FastHasher>> = HashMap::default();
         for (index, symbol) in self.symbols.iter().enumerate() {
             if symbol.name.is_empty() {
                 return Err(ObjectError::EmptySymbolName);
@@ -671,6 +672,17 @@ impl Object {
         Ok(lowered)
     }
 
+    pub fn into_bytes(mut self) -> Result<Vec<u8>, ObjectError> {
+        if !self.frames.is_empty() {
+            unwind::lower_frames_in(&mut self)?;
+        }
+        self.validate()?;
+        match self.target.format() {
+            Format::Elf => elf::write(&self),
+            Format::MachO => macho::write(&self),
+        }
+    }
+
     pub fn write(&self) -> Result<Vec<u8>, ObjectError> {
         self.validate()?;
         let lowered;
@@ -736,28 +748,63 @@ impl Out {
 
 pub(crate) struct StringTable {
     pub bytes: Vec<u8>,
-    offsets: BTreeMap<Vec<u8>, u32>,
+    offsets: HashMap<u64, u32, BuildHasherDefault<FastHasher>>,
+}
+
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+fn name_hash(prefix: &[u8], name: &[u8]) -> u64 {
+    let mut hasher = FastHasher::default();
+    hasher.write(prefix);
+    hasher.write(name);
+    hasher.finish()
 }
 
 impl StringTable {
     pub fn new() -> StringTable {
         StringTable {
             bytes: vec![0],
-            offsets: BTreeMap::new(),
+            offsets: HashMap::default(),
         }
     }
 
     pub fn add(&mut self, name: &[u8]) -> u32 {
-        if name.is_empty() {
+        self.add_prefixed(b"", name)
+    }
+
+    pub fn add_prefixed(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
+        if prefix.is_empty() && name.is_empty() {
             return 0;
         }
-        if let Some(&offset) = self.offsets.get(name) {
-            return offset;
+        let hash = name_hash(prefix, name);
+        if let Some(&offset) = self.offsets.get(&hash) {
+            let at = offset as usize;
+            let length = prefix.len() + name.len();
+            let stored = &self.bytes[at..at + length];
+            if stored[..prefix.len()] == *prefix && stored[prefix.len()..] == *name && self.bytes[at + length] == 0 {
+                return offset;
+            }
         }
         let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(prefix);
         self.bytes.extend_from_slice(name);
         self.bytes.push(0);
-        self.offsets.insert(name.to_vec(), offset);
+        self.offsets.entry(hash).or_insert(offset);
         offset
     }
 }
