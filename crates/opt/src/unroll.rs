@@ -5,7 +5,7 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, InstData, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const TRIPS_MAX: u64 = 16;
-pub const UNROLLED_INSTS_MAX: usize = 512;
+pub const UNROLLED_INSTS_MAX: usize = 1024;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
 
@@ -15,6 +15,7 @@ struct Plan {
     exits: Vec<Block>,
     entry_call: BlockCall,
     exit_call: BlockCall,
+    latch: Option<Block>,
     trips: u64,
 }
 
@@ -60,8 +61,7 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
             continue;
         }
         if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
-            let exits: usize = plan.exits.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
-            let unrolled = (size + exits) * plan.trips as usize;
+            let unrolled = size * plan.trips as usize;
             if unrolled <= UNROLLED_INSTS_MAX {
                 plans.push(plan);
             }
@@ -79,8 +79,36 @@ fn dead_end(body: &Body, block: Block) -> bool {
             .is_some_and(|term| matches!(body.insts[term.index()], InstData::Trap | InstData::Unreachable))
 }
 
+fn latch_test(body: &Body, header: Block, latches: &[Block], in_loop: &[bool]) -> Option<(Block, BlockCall)> {
+    let [latch] = latches else { return None };
+    if *latch == header {
+        return None;
+    }
+    let term = body.terminator(*latch)?;
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+        return None;
+    };
+    let (then_block, else_block) = (body.block_call(then_dest).block, body.block_call(else_dest).block);
+    match (then_block == header, else_block == header) {
+        (true, false) if !in_loop[else_block.index()] => Some((*latch, else_dest)),
+        (false, true) if !in_loop[then_block.index()] => Some((*latch, then_dest)),
+        _ => None,
+    }
+}
+
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &[bool]) -> Option<Plan> {
     let mut exits: Vec<Block> = Vec::new();
+    let header_tests = body.terminator(header).is_some_and(|term| match body.insts[term.index()] {
+        InstData::Brif { then_dest, else_dest, .. } => {
+            in_loop[body.block_call(then_dest).block.index()] != in_loop[body.block_call(else_dest).block.index()]
+        }
+        _ => false,
+    });
+    let latch_exit = if header_tests {
+        None
+    } else {
+        latch_test(body, header, latches, in_loop)
+    };
     for block in &blocks {
         for inst in &body.blocks[block.index()].insts {
             if matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
@@ -94,7 +122,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         let mut leaves = false;
         crate::cfg::for_each_successor(body, term, |call| {
             let target = body.block_calls[call.index()].block;
-            if in_loop[target.index()] {
+            if in_loop[target.index()] || latch_exit.is_some_and(|(latch, exit)| latch == *block && exit == call) {
                 return;
             }
             if dead_end(body, target) && exits.len() < EXITS_MAX {
@@ -109,7 +137,8 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             return None;
         }
     }
-    let term = body.terminator(header)?;
+    let test_block = latch_exit.map_or(header, |(latch, _)| latch);
+    let term = body.terminator(test_block)?;
     let InstData::Brif {
         cond,
         then_dest,
@@ -184,12 +213,17 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let mut value = start;
     let mut trips: u64 = 0;
     loop {
+        if latch_exit.is_some() {
+            trips += 1;
+        }
         let holds = eval_icmp(ty, cc, value.wrapping_add(bias) & ty.mask(), limit);
         let stays = if then_in { holds } else { !holds };
         if !stays {
             break;
         }
-        trips += 1;
+        if latch_exit.is_none() {
+            trips += 1;
+        }
         if trips > TRIPS_MAX {
             return None;
         }
@@ -203,6 +237,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         exits,
         entry_call,
         exit_call,
+        latch: latch_exit.map(|(latch, _)| latch),
         trips,
     })
 }
@@ -222,8 +257,21 @@ fn apply(body: &mut Body, plan: &Plan) {
     let mut previous_back: Vec<BlockCall> = Vec::new();
     let mut first_header: Option<Block> = None;
     let mut inserted: Vec<Block> = Vec::new();
+    let mut last_values: Vec<Option<Value>> = Vec::new();
     for trip in 0..plan.trips {
-        let (copy_header, back) = clone_loop(body, &ordered, plan.header, &mut inserted);
+        let (copy_header, back, copy_latch, values) = clone_loop(body, &ordered, plan.header, plan.latch, &mut inserted);
+        if trip + 1 == plan.trips {
+            last_values = values;
+        }
+        if let Some(latch) = copy_latch {
+            let term = body.terminator(latch).expect("latch terminator");
+            if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+                let stays = body.block_call(then_dest).block == copy_header;
+                let (stay, leave) = if stays { (then_dest, else_dest) } else { (else_dest, then_dest) };
+                let dest = if trip + 1 == plan.trips { leave } else { stay };
+                body.insts[term.index()] = InstData::Jump { dest };
+            }
+        }
         if trip == 0 {
             first_header = Some(copy_header);
         }
@@ -241,13 +289,35 @@ fn apply(body: &mut Body, plan: &Plan) {
         let args = body.block_call_args(plan.entry_call).to_vec();
         set_call(body, plan.entry_call, first, &args);
     }
-    let term = body.terminator(plan.header).expect("header terminator");
-    body.insts[term.index()] = InstData::Jump { dest: plan.exit_call };
+    if plan.latch.is_none() {
+        let term = body.terminator(plan.header).expect("header terminator");
+        body.insts[term.index()] = InstData::Jump { dest: plan.exit_call };
+    } else {
+        let mut repl = crate::util::Repl::new(body);
+        for (from, to) in last_values.iter().enumerate() {
+            if let Some(to) = to
+                && from != to.index()
+            {
+                repl.set(Value::new(from), *to);
+            }
+        }
+        for block in body.layout.clone() {
+            if in_loop[block.index()] {
+                continue;
+            }
+            for index in 0..body.blocks[block.index()].insts.len() {
+                let inst = body.blocks[block.index()].insts[index];
+                repl.rewrite_inst(body, inst);
+            }
+        }
+    }
     let at = body.layout.iter().position(|block| *block == plan.header).expect("header placed");
     body.layout.splice(at..at, inserted);
 }
 
-fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, inserted: &mut Vec<Block>) -> (Block, Vec<BlockCall>) {
+type Cloned = (Block, Vec<BlockCall>, Option<Block>, Vec<Option<Value>>);
+
+fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, latch: Option<Block>, inserted: &mut Vec<Block>) -> Cloned {
     let mut block_map: Vec<Option<Block>> = vec![None; body.blocks.len()];
     let mut value_map: Vec<Option<Value>> = vec![None; body.values.len()];
     for block in blocks {
@@ -344,11 +414,14 @@ fn clone_loop(body: &mut Body, blocks: &[Block], header: Block, inserted: &mut V
         body.insts[new.index()] = data;
     }
     let copy_header = block_map[header.index()].expect("header mapped");
+    if let Some(latch) = latch {
+        return (copy_header, back, block_map[latch.index()], value_map);
+    }
     let term = body.terminator(copy_header).expect("copied header terminator");
     if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
         let inside = |call: BlockCall| inserted.contains(&body.block_call(call).block);
         let stay = if inside(then_dest) { then_dest } else { else_dest };
         body.insts[term.index()] = InstData::Jump { dest: stay };
     }
-    (copy_header, back)
+    (copy_header, back, None, Vec::new())
 }

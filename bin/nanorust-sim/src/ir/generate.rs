@@ -18,6 +18,7 @@ pub const RECORD_BYTES: u32 = 32;
 pub const NOALIAS_PER_MILLE: u64 = 300;
 pub const NOALIAS_SEED_SALT: u64 = 0x6e6f_616c_6961_7300;
 pub const FILL_PER_MILLE: u64 = 300;
+pub const ROTATE_PER_MILLE: u64 = 400;
 pub const MERGE_PARAMS_MAX: u64 = 3;
 pub const CALLS_PER_FUNCTION_MAX: u32 = 3;
 pub const LOOP_MULTIPLIER_MAX: u64 = 64;
@@ -86,6 +87,7 @@ struct FunctionGen<'a> {
     datas: Vec<(DataId, bool)>,
     noalias: Option<Value>,
     cell: DataId,
+    rotate: bool,
     calls: u32,
     multiplier: u64,
     cost: u64,
@@ -177,6 +179,7 @@ pub fn generate(seed: u64) -> Generated {
             datas: datas.clone(),
             noalias,
             cell,
+            rotate: side.chance(ROTATE_PER_MILLE),
             calls: 0,
             multiplier: 1,
             cost: 0,
@@ -1111,7 +1114,7 @@ impl FunctionGen<'_> {
         let header = builder.create_block();
         let counter = builder.append_block_param(header, Type::I32);
         let carried: Vec<Value> = types.iter().map(|ty| builder.append_block_param(header, *ty)).collect();
-        let body = builder.create_block();
+        let rotated = self.rotate && bound.is_none() && iterations > 0;
         let exit = self.open_merge(builder, &types);
         let zero = builder.iconst(Type::I32, 0);
         let mut initial = vec![zero];
@@ -1120,14 +1123,17 @@ impl FunctionGen<'_> {
         initial.push(start);
         builder.jump(header, &initial);
         builder.switch_to_block(header);
-        let limit = match bound {
-            Some(bound) => bound,
-            None => builder.iconst(Type::I32, u128::from(iterations)),
-        };
-        let more = builder.icmp(IntCC::Ult, counter, limit);
-        builder.brif(more, body, &[], exit, &carried);
-        builder.switch_to_block(body);
-        builder.seal_block(body);
+        if !rotated {
+            let body = builder.create_block();
+            let limit = match bound {
+                Some(bound) => bound,
+                None => builder.iconst(Type::I32, u128::from(iterations)),
+            };
+            let more = builder.icmp(IntCC::Ult, counter, limit);
+            builder.brif(more, body, &[], exit, &carried);
+            builder.switch_to_block(body);
+            builder.seal_block(body);
+        }
         self.pool.push(counter);
         self.pool.extend(carried.iter().copied());
         let outer = self.multiplier;
@@ -1140,7 +1146,13 @@ impl FunctionGen<'_> {
         back.extend(self.values_for(builder, &types[..types.len() - 1]));
         let created = self.pool[saved..].to_vec();
         back.push(self.fold(builder, &created));
-        builder.jump(header, &back);
+        if rotated {
+            let limit = builder.iconst(Type::I32, u128::from(iterations));
+            let more = builder.icmp(IntCC::Ult, next, limit);
+            builder.brif(more, header, &back, exit, &back[1..]);
+        } else {
+            builder.jump(header, &back);
+        }
         builder.seal_block(header);
         self.land(builder, exit, saved);
     }
