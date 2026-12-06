@@ -8,28 +8,61 @@ use crate::types::Type;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Variable(pub u32);
 
-pub struct FunctionBuilder {
-    pub body: Body,
-    current: Option<Block>,
+#[inline]
+fn def_key(block: Block, var: Variable) -> u64 {
+    (u64::from(block.0) << 32) | u64::from(var.0)
+}
+
+#[derive(Default)]
+pub struct FunctionBuilderScratch {
     variables: Vec<Type>,
-    defs: FastMap<(Block, Variable), Value>,
+    defs: FastMap<u64, Value>,
     sealed: Vec<bool>,
     preds: Vec<Vec<(Block, BlockCall, u32)>>,
     incomplete: Vec<Vec<(Variable, Value)>>,
     variable_params: Vec<u32>,
+    chain: Vec<Block>,
+    tmp_args: Vec<Value>,
+}
+
+pub struct FunctionBuilder {
+    pub body: Body,
+    current: Option<Block>,
+    blocks_used: usize,
+    variables: Vec<Type>,
+    defs: FastMap<u64, Value>,
+    sealed: Vec<bool>,
+    preds: Vec<Vec<(Block, BlockCall, u32)>>,
+    incomplete: Vec<Vec<(Variable, Value)>>,
+    variable_params: Vec<u32>,
+    chain: Vec<Block>,
+    tmp_args: Vec<Value>,
 }
 
 impl FunctionBuilder {
     pub fn new(sig: &Signature) -> FunctionBuilder {
+        Self::new_with_scratch(sig, FunctionBuilderScratch::default())
+    }
+
+    pub fn new_with_scratch(sig: &Signature, mut scratch: FunctionBuilderScratch) -> FunctionBuilder {
+        scratch.variables.clear();
+        scratch.defs.clear();
+        scratch.sealed.clear();
+        scratch.variable_params.clear();
+        scratch.chain.clear();
+        scratch.tmp_args.clear();
         let mut builder = FunctionBuilder {
             body: Body::default(),
             current: None,
-            variables: Vec::new(),
-            defs: FastMap::default(),
-            sealed: Vec::new(),
-            preds: Vec::new(),
-            incomplete: Vec::new(),
-            variable_params: Vec::new(),
+            blocks_used: 0,
+            variables: scratch.variables,
+            defs: scratch.defs,
+            sealed: scratch.sealed,
+            preds: scratch.preds,
+            incomplete: scratch.incomplete,
+            variable_params: scratch.variable_params,
+            chain: scratch.chain,
+            tmp_args: scratch.tmp_args,
         };
         let entry = builder.create_block();
         for param in &sig.params {
@@ -40,16 +73,39 @@ impl FunctionBuilder {
         builder
     }
 
+    pub fn reserve_blocks(&mut self, count: usize) {
+        self.body.blocks.reserve(count);
+        self.body.layout.reserve(count);
+        self.sealed.reserve(count);
+        self.variable_params.reserve(count);
+        if self.preds.len() < count {
+            self.preds.reserve(count - self.preds.len());
+        }
+        if self.incomplete.len() < count {
+            self.incomplete.reserve(count - self.incomplete.len());
+        }
+    }
+
     pub fn entry_block(&self) -> Block {
         Block(0)
     }
 
     pub fn create_block(&mut self) -> Block {
+        let index = self.blocks_used;
         let block = self.body.make_block();
+        self.blocks_used += 1;
         self.body.layout.push(block);
         self.sealed.push(false);
-        self.preds.push(Vec::new());
-        self.incomplete.push(Vec::new());
+        if index < self.preds.len() {
+            self.preds[index].clear();
+        } else {
+            self.preds.push(Vec::new());
+        }
+        if index < self.incomplete.len() {
+            self.incomplete[index].clear();
+        } else {
+            self.incomplete.push(Vec::new());
+        }
         self.variable_params.push(0);
         block
     }
@@ -109,7 +165,7 @@ impl FunctionBuilder {
     pub fn def_var(&mut self, var: Variable, value: Value) {
         let block = self.current.expect("def_var outside a block");
         assert!(self.body.value_type(value) == self.var_type(var), "def_var type mismatch");
-        self.defs.insert((block, var), value);
+        self.defs.insert(def_key(block, var), value);
     }
 
     pub fn use_var(&mut self, var: Variable) -> Value {
@@ -118,11 +174,14 @@ impl FunctionBuilder {
     }
 
     fn read_var(&mut self, var: Variable, block: Block) -> Value {
-        let mut chain: Vec<Block> = Vec::new();
+        if let Some(&value) = self.defs.get(&def_key(block, var)) {
+            return self.body.resolve(value);
+        }
+        let start = self.chain.len();
         let mut at = block;
         let found = loop {
-            if let Some(value) = self.defs.get(&(at, var)) {
-                break self.body.resolve(*value);
+            if let Some(&value) = self.defs.get(&def_key(at, var)) {
+                break self.body.resolve(value);
             }
             if !self.sealed[at.index()] {
                 let param = self.add_variable_param(at, var);
@@ -130,9 +189,9 @@ impl FunctionBuilder {
                 break param;
             }
             let preds = &self.preds[at.index()];
-            if preds.len() == 1 && chain.len() <= self.body.blocks.len() {
+            if preds.len() == 1 && self.chain.len() - start <= self.body.blocks.len() {
                 let pred = preds[0].0;
-                chain.push(at);
+                self.chain.push(at);
                 at = pred;
                 continue;
             }
@@ -142,9 +201,11 @@ impl FunctionBuilder {
             let param = self.add_variable_param(at, var);
             break self.add_param_operands(var, at, param);
         };
-        for visited in chain {
-            self.defs.insert((visited, var), found);
+        for index in start..self.chain.len() {
+            let visited = self.chain[index];
+            self.defs.insert(def_key(visited, var), found);
         }
+        self.chain.truncate(start);
         found
     }
 
@@ -158,7 +219,7 @@ impl FunctionBuilder {
         let inst = self.body.make_inst(data, &[ty]);
         self.body.blocks[block.index()].insts.insert(0, inst);
         let value = self.body.inst_results(inst)[0];
-        self.defs.insert((block, var), value);
+        self.defs.insert(def_key(block, var), value);
         value
     }
 
@@ -166,17 +227,18 @@ impl FunctionBuilder {
         let ty = self.var_type(var);
         let param = self.body.append_block_param(block, ty);
         self.variable_params[block.index()] += 1;
-        self.defs.insert((block, var), param);
+        self.defs.insert(def_key(block, var), param);
         param
     }
 
     fn add_param_operands(&mut self, var: Variable, block: Block, param: Value) -> Value {
-        let preds = self.preds[block.index()].clone();
+        let pred_count = self.preds[block.index()].len();
         let mut same: Option<Value> = None;
         let mut trivial = true;
-        for (pred, call, _) in &preds {
-            let value = self.read_var(var, *pred);
-            self.push_block_call_arg(*call, value);
+        for i in 0..pred_count {
+            let (pred, call, _) = self.preds[block.index()][i];
+            let value = self.read_var(var, pred);
+            self.push_block_call_arg(call, value);
             let value = self.body.resolve(value);
             if value == param || Some(value) == same {
                 continue;
@@ -198,15 +260,18 @@ impl FunctionBuilder {
 
     fn push_block_call_arg(&mut self, call: BlockCall, value: Value) {
         let data = self.body.block_calls[call.index()];
-        let mut args: Vec<Value> = self.body.list(data.args).to_vec();
         if data.args.start as usize + data.args.len() == self.body.pool.len() && !data.args.is_empty() {
             self.body.pool.push(value);
             self.body.block_calls[call.index()].args.len += 1;
             return;
         }
+        let mut args = std::mem::take(&mut self.tmp_args);
+        args.clear();
+        args.extend_from_slice(self.body.list(data.args));
         args.push(value);
         let list = self.body.make_list(&args);
         self.body.block_calls[call.index()].args = list;
+        self.tmp_args = args;
     }
 
     fn remove_param(&mut self, block: Block, param: Value, replacement: Value) {
@@ -217,16 +282,15 @@ impl FunctionBuilder {
         let index = index as usize;
         let params = &mut self.body.blocks[block.index()].params;
         params.remove(index);
-        let shifted: Vec<Value> = params[index..].to_vec();
-        for value in shifted {
+        for &value in &params[index..] {
             if let ValueDef::Param(_, position) = &mut self.body.values[value.index()].def {
                 *position -= 1;
             }
         }
         self.body.values[param.index()].def = ValueDef::Alias(replacement);
         self.variable_params[block.index()] -= 1;
-        let preds = self.preds[block.index()].clone();
-        for (_, call, skip) in preds {
+        for i in 0..self.preds[block.index()].len() {
+            let (_, call, skip) = self.preds[block.index()][i];
             assert!(index >= skip as usize, "removed param precedes the edge's arguments");
             let arg_index = index - skip as usize;
             let list = self.body.block_calls[call.index()].args;
@@ -246,13 +310,15 @@ impl FunctionBuilder {
             return;
         }
         self.sealed[block.index()] = true;
-        let pending = std::mem::take(&mut self.incomplete[block.index()]);
-        for (var, param) in pending {
+        let mut pending = std::mem::take(&mut self.incomplete[block.index()]);
+        for &(var, param) in &pending {
             if let ValueDef::Alias(_) = self.body.values[param.index()].def {
                 continue;
             }
             self.add_param_operands(var, block, param);
         }
+        pending.clear();
+        self.incomplete[block.index()] = pending;
     }
 
     pub fn seal_all_blocks(&mut self) {
@@ -261,29 +327,73 @@ impl FunctionBuilder {
         }
     }
 
-    pub fn finish(mut self) -> Body {
+    pub fn finish(self) -> Body {
+        self.finish_with_scratch().0
+    }
+
+    pub fn finish_with_scratch(mut self) -> (Body, FunctionBuilderScratch) {
         self.seal_all_blocks();
         self.body.resolve_aliases();
-        self.body
+        let scratch = FunctionBuilderScratch {
+            variables: self.variables,
+            defs: self.defs,
+            sealed: self.sealed,
+            preds: self.preds,
+            incomplete: self.incomplete,
+            variable_params: self.variable_params,
+            chain: self.chain,
+            tmp_args: self.tmp_args,
+        };
+        (self.body, scratch)
+    }
+
+    pub fn into_scratch(self) -> FunctionBuilderScratch {
+        FunctionBuilderScratch {
+            variables: self.variables,
+            defs: self.defs,
+            sealed: self.sealed,
+            preds: self.preds,
+            incomplete: self.incomplete,
+            variable_params: self.variable_params,
+            chain: self.chain,
+            tmp_args: self.tmp_args,
+        }
     }
 
     pub fn ins(&mut self, data: InstData, result_types: &[Type]) -> Inst {
         let block = self.current.expect("instruction outside a block");
         let inst = self.body.append_inst(block, data, result_types);
         if data.is_terminator() {
-            let cleanup = match data {
-                InstData::Invoke { cleanup, .. } => Some(cleanup),
-                _ => None,
-            };
-            for call in self.body.successors(inst) {
-                let target = self.body.block_calls[call.index()].block;
-                assert!(!self.sealed[target.index()], "branch to a sealed block");
-                let skip = u32::from(Some(call) == cleanup);
-                self.preds[target.index()].push((block, call, skip));
+            match data {
+                InstData::Jump { dest } => self.record_pred(block, dest, 0),
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    self.record_pred(block, then_dest, 0);
+                    self.record_pred(block, else_dest, 0);
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    self.record_pred(block, normal, 0);
+                    self.record_pred(block, cleanup, 1);
+                }
+                InstData::Switch { table, .. } => {
+                    let count = self.body.jump_tables[table.index()].cases.len();
+                    for i in 0..count {
+                        let call = self.body.jump_tables[table.index()].cases[i].1;
+                        self.record_pred(block, call, 0);
+                    }
+                    let default = self.body.jump_tables[table.index()].default;
+                    self.record_pred(block, default, 0);
+                }
+                _ => {}
             }
             self.current = None;
         }
         inst
+    }
+
+    fn record_pred(&mut self, from: Block, call: BlockCall, skip: u32) {
+        let target = self.body.block_calls[call.index()].block;
+        assert!(!self.sealed[target.index()], "branch to a sealed block");
+        self.preds[target.index()].push((from, call, skip));
     }
 
     fn ins1(&mut self, data: InstData, ty: Type) -> Value {
@@ -456,6 +566,13 @@ impl FunctionBuilder {
         self.body.inst_results(inst).to_vec()
     }
 
+    pub fn call_with_into(&mut self, callee: Callee, args: &[Value], returns: &[Type], out: &mut Vec<Value>) {
+        out.clear();
+        let args = self.body.make_list(args);
+        let inst = self.ins(InstData::Call { callee, args }, returns);
+        out.extend_from_slice(self.body.inst_results(inst));
+    }
+
     pub fn invoke(
         &mut self,
         callee: Callee,
@@ -477,6 +594,31 @@ impl FunctionBuilder {
             returns,
         );
         self.body.inst_results(inst).to_vec()
+    }
+
+    pub fn invoke_into(
+        &mut self,
+        callee: Callee,
+        args: &[Value],
+        returns: &[Type],
+        normal: (Block, &[Value]),
+        cleanup: (Block, &[Value]),
+        out: &mut Vec<Value>,
+    ) {
+        out.clear();
+        let args = self.body.make_list(args);
+        let normal = self.body.make_block_call(normal.0, normal.1);
+        let cleanup = self.body.make_block_call(cleanup.0, cleanup.1);
+        let inst = self.ins(
+            InstData::Invoke {
+                callee,
+                args,
+                normal,
+                cleanup,
+            },
+            returns,
+        );
+        out.extend_from_slice(self.body.inst_results(inst));
     }
 
     pub fn memcpy(&mut self, dst: Value, src: Value, len: Value) {

@@ -14,7 +14,7 @@ mod vector;
 mod verify;
 
 pub use binary::{DecodeError, decode_module, decode_module_threads, encode_module, encode_module_threads};
-pub use builder::{FunctionBuilder, Variable};
+pub use builder::{FunctionBuilder, FunctionBuilderScratch, Variable};
 pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 pub use hash::{FastHasher, FastMap, FastSet};

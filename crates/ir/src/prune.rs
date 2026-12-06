@@ -89,6 +89,9 @@ pub fn internalize_and_prune(module: &mut Module, keep: &dyn Fn(&str) -> bool, e
             }
         }
     }
+    if live_funcs.iter().all(|&live| live) && live_datas.iter().all(|&live| live) {
+        return stats;
+    }
     let mut func_map: Vec<Option<FuncId>> = vec![None; module.funcs.len()];
     let mut data_map: Vec<Option<DataId>> = vec![None; module.datas.len()];
     let funcs = std::mem::take(&mut module.funcs);

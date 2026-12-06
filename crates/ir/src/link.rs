@@ -88,17 +88,25 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     let mut names: FastMap<String, SymbolRef> = FastMap::with_capacity_and_hasher(symbol_count / 2, Default::default());
     let mut func_map: Vec<Vec<FuncId>> = Vec::with_capacity(modules.len());
     let mut data_map: Vec<Vec<DataId>> = Vec::with_capacity(modules.len());
-    let mut func_source: Vec<Option<(usize, usize)>> = Vec::new();
-    let mut data_source: Vec<Option<(usize, usize)>> = Vec::new();
-    for (module_index, module) in modules.iter().enumerate() {
+    let func_total: usize = modules.iter().map(|m| m.funcs.len()).sum();
+    let data_total: usize = modules.iter().map(|m| m.datas.len()).sum();
+    out.funcs.reserve(func_total / 2);
+    out.datas.reserve(data_total / 2);
+    let mut func_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(func_total / 2);
+    let mut data_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(data_total / 2);
+    for (module_index, module) in modules.iter_mut().enumerate() {
         let mut funcs = Vec::with_capacity(module.funcs.len());
-        for (index, function) in module.funcs.iter().enumerate() {
+        for (index, function) in module.funcs.iter_mut().enumerate() {
             if function.linkage == Linkage::Local {
-                let name = unique_local(&names, &function.name, module_index);
+                let name = if !names.contains_key(&function.name) {
+                    std::mem::take(&mut function.name)
+                } else {
+                    unique_local(&names, &function.name, module_index)
+                };
                 let id = FuncId::new(out.funcs.len());
                 out.funcs.push(Function {
                     name: name.clone(),
-                    sig: function.sig.clone(),
+                    sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                     linkage: Linkage::Local,
                     visibility: function.visibility,
                     target_features: function.target_features,
@@ -120,7 +128,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             let slot = &mut out.funcs[id.index()];
                             slot.linkage = function.linkage;
                             slot.visibility = function.visibility;
-                            slot.sig = function.sig.clone();
+                            slot.sig = std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[]));
                             slot.target_features = function.target_features;
                             slot.inline = function.inline;
                             slot.cold = function.cold;
@@ -129,7 +137,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                         Some(false) => {}
                         None => {
                             return Err(LinkError::DuplicateDefinition {
-                                name: function.name.clone(),
+                                name: std::mem::take(&mut function.name),
                             });
                         }
                     }
@@ -137,14 +145,15 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                 }
                 Some(SymbolRef::Data(_)) => {
                     return Err(LinkError::KindMismatch {
-                        name: function.name.clone(),
+                        name: std::mem::take(&mut function.name),
                     });
                 }
                 None => {
                     let id = FuncId::new(out.funcs.len());
+                    let name = std::mem::take(&mut function.name);
                     out.funcs.push(Function {
-                        name: function.name.clone(),
-                        sig: function.sig.clone(),
+                        name: name.clone(),
+                        sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                         linkage: function.linkage,
                         visibility: function.visibility,
                         target_features: function.target_features,
@@ -152,7 +161,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                         cold: function.cold,
                         body: None,
                     });
-                    names.insert(function.name.clone(), SymbolRef::Func(id));
+                    names.insert(name, SymbolRef::Func(id));
                     func_source.push((function.linkage != Linkage::Import).then_some((module_index, index)));
                     funcs.push(id);
                 }
@@ -160,23 +169,23 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
         }
         func_map.push(funcs);
         let mut datas = Vec::with_capacity(module.datas.len());
-        for (index, data) in module.datas.iter().enumerate() {
-            let empty = Data {
-                name: data.name.clone(),
-                linkage: data.linkage,
-                visibility: data.visibility,
-                align: data.align,
-                mutable: data.mutable,
-                tls: data.tls,
-                section: data.section.clone(),
-                init: None,
-            };
+        for (index, data) in module.datas.iter_mut().enumerate() {
             if data.linkage == Linkage::Local {
-                let name = unique_local(&names, &data.name, module_index);
+                let name = if !names.contains_key(&data.name) {
+                    std::mem::take(&mut data.name)
+                } else {
+                    unique_local(&names, &data.name, module_index)
+                };
                 let id = DataId::new(out.datas.len());
                 out.datas.push(Data {
                     name: name.clone(),
-                    ..empty
+                    linkage: Linkage::Local,
+                    visibility: data.visibility,
+                    align: data.align,
+                    mutable: data.mutable,
+                    tls: data.tls,
+                    section: data.section.take(),
+                    init: None,
                 });
                 names.insert(name, SymbolRef::Data(id));
                 data_source.push(Some((module_index, index)));
@@ -189,19 +198,44 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     let existing = out.datas[id.index()].linkage;
                     match prefer(existing, data.linkage) {
                         Some(true) => {
-                            out.datas[id.index()] = empty;
+                            let slot = &mut out.datas[id.index()];
+                            slot.linkage = data.linkage;
+                            slot.visibility = data.visibility;
+                            slot.align = data.align;
+                            slot.mutable = data.mutable;
+                            slot.tls = data.tls;
+                            slot.section = data.section.take();
+                            slot.init = None;
                             data_source[id.index()] = Some((module_index, index));
                         }
                         Some(false) => {}
-                        None => return Err(LinkError::DuplicateDefinition { name: data.name.clone() }),
+                        None => {
+                            return Err(LinkError::DuplicateDefinition {
+                                name: std::mem::take(&mut data.name),
+                            });
+                        }
                     }
                     datas.push(id);
                 }
-                Some(SymbolRef::Func(_)) => return Err(LinkError::KindMismatch { name: data.name.clone() }),
+                Some(SymbolRef::Func(_)) => {
+                    return Err(LinkError::KindMismatch {
+                        name: std::mem::take(&mut data.name),
+                    });
+                }
                 None => {
                     let id = DataId::new(out.datas.len());
-                    out.datas.push(empty);
-                    names.insert(data.name.clone(), SymbolRef::Data(id));
+                    let name = std::mem::take(&mut data.name);
+                    out.datas.push(Data {
+                        name: name.clone(),
+                        linkage: data.linkage,
+                        visibility: data.visibility,
+                        align: data.align,
+                        mutable: data.mutable,
+                        tls: data.tls,
+                        section: data.section.take(),
+                        init: None,
+                    });
+                    names.insert(name, SymbolRef::Data(id));
                     data_source.push((data.linkage != Linkage::Import).then_some((module_index, index)));
                     datas.push(id);
                 }
@@ -211,15 +245,15 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     }
     let mut sig_map: Vec<Vec<SigId>> = Vec::with_capacity(modules.len());
     let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::default();
-    for module in &modules {
+    for module in &mut modules {
         let mut ids = Vec::with_capacity(module.sigs.len());
-        for sig in &module.sigs {
-            let id = match sig_ids.get(sig) {
+        for sig in module.sigs.drain(..) {
+            let id = match sig_ids.get(&sig) {
                 Some(id) => *id,
                 None => {
                     let id = SigId::new(out.sigs.len());
                     out.sigs.push(sig.clone());
-                    sig_ids.insert(sig.clone(), id);
+                    sig_ids.insert(sig, id);
                     id
                 }
             };

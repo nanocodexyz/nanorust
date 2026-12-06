@@ -27,14 +27,28 @@ impl std::error::Error for DecodeError {}
 
 struct Writer {
     out: Vec<u8>,
+    loses_flags: bool,
 }
 
 impl Writer {
+    fn with_capacity(capacity: usize, loses_flags: bool) -> Writer {
+        Writer {
+            out: Vec::with_capacity(capacity),
+            loses_flags,
+        }
+    }
+
+    #[inline(always)]
     fn u8(&mut self, value: u8) {
         self.out.push(value);
     }
 
+    #[inline(always)]
     fn uv(&mut self, mut value: u64) {
+        if value < 0x80 {
+            self.out.push(value as u8);
+            return;
+        }
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
@@ -46,10 +60,12 @@ impl Writer {
         }
     }
 
+    #[inline(always)]
     fn u32(&mut self, value: u32) {
         self.uv(u64::from(value));
     }
 
+    #[inline(always)]
     fn iv(&mut self, value: i64) {
         self.uv(((value << 1) ^ (value >> 63)) as u64);
     }
@@ -97,9 +113,9 @@ impl Writer {
         }
     }
 
+    #[inline(always)]
     fn flags(&mut self, flags: MemFlags) {
-        let loses_flags = nanorust_sim_core::armed(nanorust_sim_core::Canary::BinaryLosesMemflags);
-        self.u8(if loses_flags { 0 } else { flags.align_log2 });
+        self.u8(if self.loses_flags { 0 } else { flags.align_log2 });
         self.bool(flags.volatile);
     }
 
@@ -474,10 +490,8 @@ impl Writer {
     }
 }
 
-fn encode_body(body: &Body) -> Vec<u8> {
-    let mut writer = Writer {
-        out: Vec::with_capacity(body.insts.len() * 6 + 64),
-    };
+fn encode_body(body: &Body, loses_flags: bool) -> Vec<u8> {
+    let mut writer = Writer::with_capacity(body.insts.len() * 8 + body.values.len() * 4 + 64, loses_flags);
     writer.body(body);
     writer.out
 }
@@ -488,13 +502,20 @@ pub fn encode_module(module: &Module) -> Vec<u8> {
 
 pub fn encode_module_threads(module: &Module, threads: usize) -> Vec<u8> {
     assert!(threads >= 1);
+    let loses_flags = nanorust_sim_core::armed(nanorust_sim_core::Canary::BinaryLosesMemflags);
     let bodies: Vec<Option<Vec<u8>>> = map_bodies(module.funcs.len(), threads, |index| {
-        module.funcs[index].body.as_ref().map(encode_body)
+        module.funcs[index].body.as_ref().map(|body| encode_body(body, loses_flags))
     });
     let total: usize = bodies.iter().flatten().map(Vec::len).sum();
-    let mut writer = Writer {
-        out: Vec::with_capacity(total + module.funcs.len() * 64 + 64),
-    };
+    let data_bytes: usize = module
+        .datas
+        .iter()
+        .map(|d| match &d.init {
+            Some(DataInit::Bytes { bytes, relocs }) => d.name.len() + bytes.len() + relocs.len() * 8 + 16,
+            _ => d.name.len() + 16,
+        })
+        .sum();
+    let mut writer = Writer::with_capacity(total + data_bytes + module.funcs.len() * 80 + 64, loses_flags);
     writer.out.extend_from_slice(BINARY_MAGIC);
     writer.uv(module.sigs.len() as u64);
     for sig in &module.sigs {
@@ -566,17 +587,26 @@ impl<'a> Reader<'a> {
         Err(DecodeError { at: self.at, what })
     }
 
+    #[inline(always)]
     fn u8(&mut self) -> Result<u8, DecodeError> {
-        let Some(byte) = self.data.get(self.at) else {
+        let Some(&byte) = self.data.get(self.at) else {
             return self.fail("truncated");
         };
         self.at += 1;
-        Ok(*byte)
+        Ok(byte)
     }
 
+    #[inline(always)]
     fn uv(&mut self) -> Result<u64, DecodeError> {
-        let mut value: u64 = 0;
-        let mut shift = 0u32;
+        let Some(&first) = self.data.get(self.at) else {
+            return self.fail("truncated");
+        };
+        self.at += 1;
+        if first < 0x80 {
+            return Ok(u64::from(first));
+        }
+        let mut value = u64::from(first & 0x7f);
+        let mut shift = 7u32;
         loop {
             let byte = self.u8()?;
             if shift >= 64 || (shift == 63 && byte > 1) {
@@ -590,6 +620,7 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline(always)]
     fn u32(&mut self) -> Result<u32, DecodeError> {
         let value = self.uv()?;
         u32::try_from(value).or_else(|_| self.fail("value exceeds u32"))
