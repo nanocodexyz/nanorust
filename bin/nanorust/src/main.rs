@@ -10,6 +10,7 @@ mod mirror;
 mod native;
 mod neutral;
 mod noop;
+mod runfast;
 mod setup;
 mod store;
 mod storecmd;
@@ -104,6 +105,9 @@ fn run(args: &[String]) -> i32 {
     }
     if invoked == "nanorust-ar" {
         return native::ar(args);
+    }
+    if invoked == runfast::RUNNER {
+        return runfast::runner(args);
     }
     if let Some(first) = args.first()
         && std::env::var_os("NANORUST_WRAPPER").is_some()

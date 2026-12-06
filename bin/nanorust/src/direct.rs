@@ -309,7 +309,11 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         }
     }
     let mut dirty: BTreeSet<usize> = BTreeSet::new();
+    let dep_infos: BTreeSet<&str> = units.units.iter().filter_map(|unit| unit.dep_info().map(String::as_str)).collect();
     for path in &changes {
+        if path.ends_with(".d") && !dep_infos.contains(path.as_str()) && !readers.contains_key(path) {
+            continue;
+        }
         let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so");
         match readers.get(path) {
             Some(list) if !artifact => dirty.extend(list.iter().copied()),

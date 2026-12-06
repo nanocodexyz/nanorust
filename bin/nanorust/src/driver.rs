@@ -514,6 +514,9 @@ pub fn cargo(args: &[String]) -> i32 {
             cargo_args.push(arg.clone());
         }
     }
+    if let Some(code) = crate::runfast::run(&cargo_args, llvm, no_store) {
+        return code;
+    }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);
     if let Some(plan) = &journal
         && let Some(line) = crate::noop::fresh(plan).or_else(|| crate::noop::restore(plan))
