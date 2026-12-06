@@ -114,6 +114,16 @@ impl<'a> Object<'a> {
         elf::cstr(self.shstrtab, self.sections[index as usize].name as usize).unwrap_or(b"")
     }
 
+    pub fn name_starts(&self, index: u32, prefix: &[u8]) -> bool {
+        let at = self.sections[index as usize].name as usize;
+        self.shstrtab.get(at..at + prefix.len()) == Some(prefix)
+    }
+
+    pub fn name_is(&self, index: u32, name: &[u8]) -> bool {
+        let at = self.sections[index as usize].name as usize;
+        self.name_starts(index, name) && self.shstrtab.get(at + name.len()) == Some(&0)
+    }
+
     pub fn data(&self, index: u32) -> &'a [u8] {
         elf::section_data(self.bytes, &self.sections[index as usize])
     }

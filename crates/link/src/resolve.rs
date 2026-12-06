@@ -475,14 +475,37 @@ impl<'a> Linker<'a> {
     }
 
     pub fn define_synthetic(&mut self) {
-        let mut section_names: FastSet<&'a [u8]> = FastSet::default();
-        for object in &self.objects {
-            for index in 0..object.sections.len() as u32 {
-                let name = object.section_name(index);
-                if c_identifier(name) && object.sections[index as usize].flags & elf::SHF_ALLOC != 0 {
-                    section_names.insert(name);
-                }
+        let mut wanted: Vec<&'a [u8]> = Vec::new();
+        for symbol in &self.symbols {
+            if matches!(symbol.state, State::Undefined | State::Lazy { .. })
+                && symbol.version.is_empty()
+                && let Some(name) = symbol
+                    .name
+                    .strip_prefix(b"__start_")
+                    .or_else(|| symbol.name.strip_prefix(b"__stop_"))
+                && c_identifier(name)
+            {
+                wanted.push(name);
             }
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut section_names: FastSet<&'a [u8]> = FastSet::default();
+        if !wanted.is_empty() {
+            let found = crate::par::map(self.objects.len(), |object_index| {
+                let object = &self.objects[object_index];
+                let mut found: Vec<&'a [u8]> = Vec::new();
+                for index in 0..object.sections.len() as u32 {
+                    if object.sections[index as usize].flags & elf::SHF_ALLOC == 0 {
+                        continue;
+                    }
+                    if let Some(&name) = wanted.iter().find(|name| object.name_is(index, name)) {
+                        found.push(name);
+                    }
+                }
+                found
+            });
+            section_names.extend(found.into_iter().flatten());
         }
         for symbol in &mut self.symbols {
             if !matches!(symbol.state, State::Undefined | State::Lazy { .. }) || !symbol.version.is_empty() {

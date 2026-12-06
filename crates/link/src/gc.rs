@@ -1,84 +1,96 @@
-use crate::ehframe::EhFrame;
+use crate::ehframe::{EhFrame, NONE};
 use crate::elf;
 use crate::input::{STATE_DEAD, STATE_DISCARDED, STATE_EH_FRAME, STATE_IGNORED, STATE_LIVE};
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastMap, LinkError};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+
+const SHF_EXCLUDE: u64 = 0x8000_0000;
+const LOCAL_WORK_MAX: usize = 64;
+const SHARE_BATCH: usize = 32;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
-    for object in &mut linker.objects {
+    crate::par::for_each_mut(&mut linker.objects, |_, object| {
         for index in 0..object.sections.len() {
             if object.state[index] == STATE_DISCARDED {
                 continue;
             }
             let section = object.sections[index];
-            let name = object.section_name(index as u32);
-            object.state[index] = if name == b".eh_frame" && section.flags & elf::SHF_ALLOC != 0 {
-                STATE_EH_FRAME
-            } else if section.flags & elf::SHF_ALLOC == 0
+            object.state[index] = if section.flags & elf::SHF_ALLOC == 0
+                || section.flags & SHF_EXCLUDE != 0
                 || matches!(
                     section.kind,
                     elf::SHT_GROUP | elf::SHT_SYMTAB | elf::SHT_STRTAB | elf::SHT_RELA | elf::SHT_REL
-                )
-                || name == b".note.gnu.property"
-                || name.starts_with(b".note.GNU-stack")
-                || section.flags & 0x8000_0000 != 0
-            {
+                ) {
+                STATE_IGNORED
+            } else if object.name_is(index as u32, b".eh_frame") {
+                STATE_EH_FRAME
+            } else if object.name_is(index as u32, b".note.gnu.property") || object.name_starts(index as u32, b".note.GNU-stack") {
                 STATE_IGNORED
             } else {
                 initial
             };
         }
-    }
+    });
 }
 
-fn root_section(name: &[u8], kind: u32, flags: u64) -> bool {
+fn root_section(object: &crate::input::Object, index: u32) -> bool {
+    let section = object.sections[index as usize];
     matches!(
-        kind,
+        section.kind,
         elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY | elf::SHT_NOTE
-    ) || flags & elf::SHF_GNU_RETAIN != 0
-        || name == b".init"
-        || name == b".fini"
-        || name == b".jcr"
-        || name.starts_with(b".ctors")
-        || name.starts_with(b".dtors")
-        || name.starts_with(b".init_array")
-        || name.starts_with(b".fini_array")
-        || name.starts_with(b".preinit_array")
+    ) || section.flags & elf::SHF_GNU_RETAIN != 0
+        || object.name_is(index, b".init")
+        || object.name_is(index, b".fini")
+        || object.name_is(index, b".jcr")
+        || object.name_starts(index, b".ctors")
+        || object.name_starts(index, b".dtors")
+        || object.name_starts(index, b".init_array")
+        || object.name_starts(index, b".fini_array")
+        || object.name_starts(index, b".preinit_array")
 }
 
 struct Marker<'l, 'a> {
-    linker: &'l mut Linker<'a>,
+    linker: &'l Linker<'a>,
     eh: &'l [EhFrame],
     eh_of: Vec<Vec<u32>>,
     named: FastMap<&'a [u8], Vec<(u32, u32)>>,
-    work: Vec<(u32, u32)>,
+    base: Vec<usize>,
+    flags: Vec<AtomicU8>,
+    queue: Mutex<Vec<(u32, u32)>>,
+    idle: AtomicUsize,
+    failed: Mutex<Option<LinkError>>,
+    stop: AtomicBool,
 }
 
 impl Marker<'_, '_> {
-    fn section(&mut self, object: u32, section: u32) {
-        let state = &mut self.linker.objects[object as usize].state[section as usize];
-        if *state == STATE_DEAD {
-            *state = STATE_LIVE;
-            self.work.push((object, section));
+    fn section(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) {
+        let flag = &self.flags[self.base[object as usize] + section as usize];
+        if flag.load(Ordering::Relaxed) == 0
+            && self.linker.objects[object as usize].state[section as usize] == STATE_DEAD
+            && flag.swap(1, Ordering::Relaxed) == 0
+        {
+            work.push((object, section));
         }
     }
 
-    fn global(&mut self, id: u32) {
+    fn global(&self, id: u32, work: &mut Vec<(u32, u32)>) {
         let symbol = &self.linker.symbols[id as usize];
         match symbol.state {
             State::Defined { object, index } => {
                 let sym = self.linker.objects[object as usize].symbol(index);
                 if sym.regular() {
-                    self.section(object, sym.shndx);
+                    self.section(object, sym.shndx, work);
                 }
             }
             State::Synthetic => {
                 let name = symbol.name;
                 let bounded = name.strip_prefix(b"__start_").or_else(|| name.strip_prefix(b"__stop_"));
                 if let Some(sections) = bounded.and_then(|bounded| self.named.get(bounded)) {
-                    for (object, section) in sections.clone() {
-                        self.section(object, section);
+                    for &(object, section) in sections {
+                        self.section(object, section, work);
                     }
                 }
             }
@@ -86,59 +98,121 @@ impl Marker<'_, '_> {
         }
     }
 
-    fn symbol(&mut self, object: u32, index: u32) {
+    fn symbol(&self, object: u32, index: u32, work: &mut Vec<(u32, u32)>) {
         let file = &self.linker.objects[object as usize];
         if let Some(id) = file.global(index)
             && id != u32::MAX
         {
-            self.global(id);
+            self.global(id, work);
             return;
         }
         let sym = file.symbol(index);
         if sym.regular() {
-            self.section(object, sym.shndx);
+            self.section(object, sym.shndx, work);
         }
     }
 
-    fn relocations(&mut self, object: u32, section: u32, first: usize, end: usize, skip: usize) -> Result<(), LinkError> {
-        let (table, count, file) = {
-            let file = &self.linker.objects[object as usize];
-            (file.relocations(section), file.symbol_count(), file.file)
-        };
-        for index in first..end {
+    fn relocations(
+        &self,
+        object: u32,
+        section: u32,
+        range: (usize, usize),
+        skip: usize,
+        work: &mut Vec<(u32, u32)>,
+    ) -> Result<(), LinkError> {
+        let file = &self.linker.objects[object as usize];
+        let table = file.relocations(section);
+        let count = file.symbol_count();
+        for index in range.0..range.1 {
             if index == skip {
                 continue;
             }
             let rela = elf::rela_at(table, index);
             if rela.symbol >= count {
                 return Err(LinkError::Malformed {
-                    file: self.linker.names[file as usize].clone(),
+                    file: self.linker.names[file.file as usize].clone(),
                     what: "relocation symbol out of range".to_string(),
                 });
             }
             if rela.symbol != 0 {
-                self.symbol(object, rela.symbol);
+                self.symbol(object, rela.symbol, work);
             }
         }
         Ok(())
     }
 
-    fn run(&mut self) -> Result<(), LinkError> {
-        while let Some((object, section)) = self.work.pop() {
-            let count = self.linker.objects[object as usize].relocations(section).len() / elf::RELA_BYTES;
-            self.relocations(object, section, 0, count, usize::MAX)?;
-            let eh = self.eh;
-            for slot in 0..self.eh_of[object as usize].len() {
-                let frame = &eh[self.eh_of[object as usize][slot] as usize];
-                for &(_, record) in frame.fdes_of(section) {
-                    let record = frame.records[record as usize];
-                    let first = record.relocation_first as usize;
-                    self.relocations(object, frame.section, first, record.relocation_end as usize, first)?;
-                }
+    fn visit(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) -> Result<(), LinkError> {
+        let count = self.linker.objects[object as usize].relocations(section).len() / elf::RELA_BYTES;
+        self.relocations(object, section, (0, count), usize::MAX, work)?;
+        for &frame_index in &self.eh_of[object as usize] {
+            let frame = &self.eh[frame_index as usize];
+            for &(_, record) in frame.fdes_of(section) {
+                let record = frame.records[record as usize];
+                let first = record.relocation_first as usize;
+                self.relocations(object, frame.section, (first, record.relocation_end as usize), first, work)?;
             }
         }
         Ok(())
     }
+
+    fn worker(&self, workers: usize) {
+        let mut work: Vec<(u32, u32)> = Vec::new();
+        loop {
+            if work.is_empty() {
+                let mut idle = false;
+                loop {
+                    {
+                        let mut queue = self.queue.lock().expect("gc queue lock");
+                        if !queue.is_empty() {
+                            let take = queue.len().min(SHARE_BATCH);
+                            let start = queue.len() - take;
+                            work.extend(queue.drain(start..));
+                            if idle {
+                                self.idle.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                        if !idle {
+                            idle = true;
+                            self.idle.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if self.idle.load(Ordering::SeqCst) == workers || self.stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            let Some((object, section)) = work.pop() else { continue };
+            if let Err(error) = self.visit(object, section, &mut work) {
+                *self.failed.lock().expect("gc error lock") = Some(error);
+                self.stop.store(true, Ordering::Relaxed);
+                work.clear();
+                continue;
+            }
+            if work.len() > LOCAL_WORK_MAX {
+                let half = work.len() / 2;
+                self.queue.lock().expect("gc queue lock").extend(work.drain(..half));
+            }
+        }
+    }
+}
+
+fn wanted_bounds<'a>(linker: &Linker<'a>) -> Vec<&'a [u8]> {
+    let mut wanted: Vec<&[u8]> = linker
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.state == State::Synthetic)
+        .filter_map(|symbol| {
+            symbol
+                .name
+                .strip_prefix(b"__start_")
+                .or_else(|| symbol.name.strip_prefix(b"__stop_"))
+        })
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted
 }
 
 pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
@@ -146,57 +220,95 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     for (index, frame) in eh.iter().enumerate() {
         eh_of[frame.object as usize].push(index as u32);
     }
-    let mut named: FastMap<&[u8], Vec<(u32, u32)>> = FastMap::default();
-    let mut work = Vec::new();
-    for (object_index, object) in linker.objects.iter().enumerate() {
-        for index in 0..object.sections.len() {
-            let name = object.section_name(index as u32);
-            let section = object.sections[index];
-            if object.state[index] == STATE_DEAD || object.state[index] == STATE_LIVE {
-                if crate::resolve::c_identifier(name) {
-                    named.entry(name).or_default().push((object_index as u32, index as u32));
-                }
-                if root_section(name, section.kind, section.flags) || object.state[index] == STATE_LIVE {
-                    work.push((object_index as u32, index as u32));
-                }
+    let wanted = wanted_bounds(linker);
+    let shared: &Linker = linker;
+    let per_object = crate::par::map(shared.objects.len(), |object_index| {
+        let object = &shared.objects[object_index];
+        let mut roots = Vec::new();
+        let mut named = Vec::new();
+        for index in 0..object.sections.len() as u32 {
+            if object.state[index as usize] != STATE_DEAD {
+                continue;
+            }
+            if root_section(object, index) {
+                roots.push(index);
+            }
+            if let Some(&name) = wanted.iter().find(|name| object.name_is(index, name)) {
+                named.push((name, index));
             }
         }
+        (roots, named)
+    });
+    let mut named: FastMap<&[u8], Vec<(u32, u32)>> = FastMap::default();
+    let mut base = Vec::with_capacity(shared.objects.len());
+    let mut total = 0usize;
+    for object in &shared.objects {
+        base.push(total);
+        total += object.sections.len();
     }
-    for &(object, section) in &work {
-        linker.objects[object as usize].state[section as usize] = STATE_LIVE;
+    let flags: Vec<AtomicU8> = (0..total).map(|_| AtomicU8::new(0)).collect();
+    let mut work = Vec::new();
+    for (object_index, (roots, names)) in per_object.iter().enumerate() {
+        for &(name, section) in names {
+            named.entry(name).or_default().push((object_index as u32, section));
+        }
+        for &section in roots {
+            flags[base[object_index] + section as usize].store(1, Ordering::Relaxed);
+            work.push((object_index as u32, section));
+        }
     }
-    let options = linker.options;
-    let mut marker = Marker {
-        linker,
+    let options = shared.options;
+    let marker = Marker {
+        linker: shared,
         eh,
         eh_of,
         named,
-        work,
+        base,
+        flags,
+        queue: Mutex::new(Vec::new()),
+        idle: AtomicUsize::new(0),
+        failed: Mutex::new(None),
+        stop: AtomicBool::new(false),
     };
-    let mut roots: Vec<u32> = Vec::new();
     for name in [options.entry.as_str(), "_init", "_fini"]
         .into_iter()
         .chain(options.undefined.iter().map(String::as_str))
     {
-        if let Some(id) = marker.linker.lookup(name.as_bytes()) {
-            roots.push(id);
+        if let Some(id) = shared.lookup(name.as_bytes()) {
+            marker.global(id, &mut work);
         }
     }
-    for (id, symbol) in marker.linker.symbols.iter().enumerate() {
+    for (id, symbol) in shared.symbols.iter().enumerate() {
         if symbol.flags & EXPORT != 0 || (options.export_dynamic && matches!(symbol.state, State::Defined { .. })) {
-            roots.push(id as u32);
+            marker.global(id as u32, &mut work);
         }
-    }
-    for id in roots {
-        marker.global(id);
     }
     for frame in eh {
         for record in &frame.records {
-            if record.cie == crate::ehframe::NONE {
-                let (first, end) = (record.relocation_first as usize, record.relocation_end as usize);
-                marker.relocations(frame.object, frame.section, first, end, usize::MAX)?;
+            if record.cie == NONE {
+                let range = (record.relocation_first as usize, record.relocation_end as usize);
+                marker.relocations(frame.object, frame.section, range, usize::MAX, &mut work)?;
             }
         }
     }
-    marker.run()
+    *marker.queue.lock().expect("gc queue lock") = work;
+    let workers = crate::par::threads();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| marker.worker(workers));
+        }
+    });
+    if let Some(error) = marker.failed.lock().expect("gc error lock").take() {
+        return Err(error);
+    }
+    let Marker { base, flags, .. } = marker;
+    crate::par::for_each_mut(&mut linker.objects, |object_index, object| {
+        let start = base[object_index];
+        for (index, state) in object.state.iter_mut().enumerate() {
+            if *state == STATE_DEAD && flags[start + index].load(Ordering::Relaxed) == 1 {
+                *state = STATE_LIVE;
+            }
+        }
+    });
+    Ok(())
 }

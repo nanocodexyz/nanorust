@@ -5,6 +5,7 @@ mod elf;
 mod gc;
 mod image;
 mod input;
+mod par;
 mod resolve;
 mod script;
 
@@ -18,6 +19,21 @@ pub trait Files: Sync {
     fn read(&self, path: &str) -> Option<&[u8]>;
 }
 
+pub trait OutputFile {
+    fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String>;
+}
+
+pub struct MemoryOutput {
+    pub bytes: Vec<u8>,
+}
+
+impl OutputFile for MemoryOutput {
+    fn buffer(&mut self, _path: &str, bytes: u64) -> Result<&mut [u8], String> {
+        self.bytes = vec![0; bytes as usize];
+        Ok(&mut self.bytes)
+    }
+}
+
 #[derive(Debug)]
 pub enum LinkError {
     Unsupported(String),
@@ -27,6 +43,7 @@ pub enum LinkError {
     Undefined(Vec<String>),
     Duplicate(String),
     Overflow(String),
+    Output(String),
 }
 
 impl fmt::Display for LinkError {
@@ -39,6 +56,7 @@ impl fmt::Display for LinkError {
             LinkError::Undefined(names) => write!(f, "undefined symbols: {}", names.join(", ")),
             LinkError::Duplicate(what) => write!(f, "duplicate symbol {what}"),
             LinkError::Overflow(what) => write!(f, "{what}"),
+            LinkError::Output(what) => write!(f, "output: {what}"),
         }
     }
 }
@@ -91,10 +109,15 @@ pub type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 pub enum Outcome {
     Version,
-    Linked { path: String, bytes: Vec<u8> },
+    Linked { path: String, bytes: u64 },
 }
 
-pub fn link(arguments: &[String], files: &dyn Files) -> Result<Outcome, LinkError> {
+pub fn link(
+    arguments: &[String],
+    files: &dyn Files,
+    output: &mut dyn OutputFile,
+    mark: &mut dyn FnMut(&'static str),
+) -> Result<Outcome, LinkError> {
     let options = args::parse(arguments, files)?;
     if options.print_version {
         return Ok(Outcome::Version);
@@ -107,6 +130,7 @@ pub fn link(arguments: &[String], files: &dyn Files) -> Result<Outcome, LinkErro
     }
     let mut linker = resolve::Linker::new(&options, files);
     linker.load()?;
+    mark("load");
     if let Some(object) = linker.objects.iter().find(|object| object.machine != elf::EM_X86_64) {
         return Err(LinkError::Unsupported(format!(
             "{} is not an x86-64 object",
@@ -115,6 +139,7 @@ pub fn link(arguments: &[String], files: &dyn Files) -> Result<Outcome, LinkErro
     }
     linker.define_synthetic();
     gc::classify(&mut linker);
+    mark("classify");
     let mut frames = Vec::new();
     for (index, object) in linker.objects.iter().enumerate() {
         for section in 0..object.sections.len() as u32 {
@@ -127,13 +152,15 @@ pub fn link(arguments: &[String], files: &dyn Files) -> Result<Outcome, LinkErro
             }
         }
     }
+    mark("eh_frame");
     if options.gc_sections {
         gc::mark(&mut linker, &frames)?;
     }
+    mark("gc");
     for frame in &mut frames {
         frame.decide(&linker.objects[frame.object as usize]);
     }
-    let bytes = image::Image::new(&linker, &mut frames).build()?;
+    let bytes = image::Image::new(&linker, &mut frames).build(output, mark)?;
     Ok(Outcome::Linked {
         path: options.output.clone(),
         bytes,
