@@ -585,6 +585,20 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     if let Some((prefix, opcode)) = sse_opcode(&mnemonic) {
         return sse(asm, prefix, opcode, &args, line);
     }
+    if let Some((map, opcode, wide)) = vex_fma_opcode(&mnemonic) {
+        return match args.as_slice() {
+            [Arg::Xmm(dst), Arg::Xmm(src1), Arg::Xmm(src2)] => {
+                vex_rr(asm, map, opcode, wide, *dst, *src1, *src2);
+                Ok(())
+            }
+            [Arg::Xmm(dst), Arg::Xmm(src1), Arg::Xmm(src2), Arg::Xmm(src3)] if map == VEX_MAP_0F3A => {
+                vex_rr(asm, map, opcode, wide, *dst, *src1, *src2);
+                asm.out.push(src3 << 4);
+                Ok(())
+            }
+            _ => Err(AsmError::Unsupported(format!("instruction '{line}'"))),
+        };
+    }
     match (mnemonic.as_str(), args.as_slice()) {
         ("pmovmskb", [Arg::Reg(dst, 4 | 8), Arg::Xmm(src)]) => {
             asm.out.push(0x66);
@@ -730,6 +744,57 @@ fn sse_opcode(mnemonic: &str) -> Option<(Option<u8>, u8)> {
         "maxsd" => (Some(0xf2), 0x5f),
         _ => return None,
     })
+}
+
+const VEX_MAP_0F38: u8 = 2;
+const VEX_MAP_0F3A: u8 = 3;
+
+fn vex_fma_opcode(mnemonic: &str) -> Option<(u8, u8, bool)> {
+    let fma4 = match mnemonic {
+        "vfmaddps" => Some(0x68),
+        "vfmaddpd" => Some(0x69),
+        "vfmaddss" => Some(0x6a),
+        "vfmaddsd" => Some(0x6b),
+        _ => None,
+    };
+    if let Some(opcode) = fma4 {
+        return Some((VEX_MAP_0F3A, opcode, false));
+    }
+    let rest = mnemonic.strip_prefix("vf")?;
+    let (kind, rest) = ["nmadd", "nmsub", "madd", "msub"]
+        .iter()
+        .find_map(|kind| rest.strip_prefix(kind).map(|rest| (*kind, rest)))?;
+    let (order, suffix) = rest.split_at_checked(3)?;
+    let base = match order {
+        "132" => 0x96,
+        "213" => 0xa6,
+        "231" => 0xb6,
+        _ => return None,
+    };
+    let kind_offset = match kind {
+        "madd" => 2,
+        "msub" => 4,
+        "nmadd" => 6,
+        _ => 8,
+    };
+    let (scalar, wide) = match suffix {
+        "ps" => (0, false),
+        "pd" => (0, true),
+        "ss" => (1, false),
+        "sd" => (1, true),
+        _ => return None,
+    };
+    Some((VEX_MAP_0F38, base + kind_offset + scalar, wide))
+}
+
+fn vex_rr(asm: &mut Asm, map: u8, opcode: u8, wide: bool, reg: u8, vvvv: u8, rm: u8) {
+    let r = if reg & 8 == 0 { 0x80 } else { 0 };
+    let b = if rm & 8 == 0 { 0x20 } else { 0 };
+    asm.out.push(0xc4);
+    asm.out.push(r | 0x40 | b | map);
+    asm.out.push(if wide { 0x80 } else { 0 } | ((!vvvv & 0xf) << 3) | 0x01);
+    asm.out.push(opcode);
+    asm.out.push(0xc0 | ((reg & 7) << 3) | (rm & 7));
 }
 
 fn sse(asm: &mut Asm, prefix: Option<u8>, opcode: u8, args: &[Arg], line: &str) -> Result<(), AsmError> {

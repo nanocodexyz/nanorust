@@ -697,7 +697,7 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             write_scalar(fx, dest, zero)?;
             Ok(true)
         }
-        "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" => {
+        "llvm.x86.ssse3.pshuf.b.128" | "llvm.x86.avx2.pshuf.b" | "llvm.x86.avx512.pshuf.b.512" => {
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
@@ -725,11 +725,15 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.sse2.packuswb.128"
         | "llvm.x86.avx2.packuswb"
         | "llvm.x86.sse41.packusdw"
-        | "llvm.x86.avx2.packusdw" => {
+        | "llvm.x86.avx2.packusdw"
+        | "llvm.x86.avx512.packssdw.512"
+        | "llvm.x86.avx512.packsswb.512"
+        | "llvm.x86.avx512.packuswb.512"
+        | "llvm.x86.avx512.packusdw.512" => {
             let (from, to, unsigned) = match name {
-                "llvm.x86.sse2.packssdw.128" | "llvm.x86.avx2.packssdw" => (Type::I32, Type::I16, false),
-                "llvm.x86.sse41.packusdw" | "llvm.x86.avx2.packusdw" => (Type::I32, Type::I16, true),
-                "llvm.x86.sse2.packsswb.128" | "llvm.x86.avx2.packsswb" => (Type::I16, Type::I8, false),
+                "llvm.x86.sse2.packssdw.128" | "llvm.x86.avx2.packssdw" | "llvm.x86.avx512.packssdw.512" => (Type::I32, Type::I16, false),
+                "llvm.x86.sse41.packusdw" | "llvm.x86.avx2.packusdw" | "llvm.x86.avx512.packusdw.512" => (Type::I32, Type::I16, true),
+                "llvm.x86.sse2.packsswb.128" | "llvm.x86.avx2.packsswb" | "llvm.x86.avx512.packsswb.512" => (Type::I16, Type::I8, false),
                 _ => (Type::I16, Type::I8, true),
             };
             let (min, max) = if unsigned {
@@ -834,7 +838,7 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             fx.b.memcpy(out, pointer, size);
             Ok(true)
         }
-        "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" => {
+        "llvm.x86.sse2.pmadd.wd" | "llvm.x86.avx2.pmadd.wd" | "llvm.x86.avx512.pmaddw.d.512" => {
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
@@ -866,7 +870,12 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             write_scalar(fx, dest, ticks)?;
             Ok(true)
         }
-        "llvm.x86.sse2.pmulhu.w" | "llvm.x86.avx2.pmulhu.w" | "llvm.x86.sse2.pmulh.w" | "llvm.x86.avx2.pmulh.w" => {
+        "llvm.x86.sse2.pmulhu.w"
+        | "llvm.x86.avx2.pmulhu.w"
+        | "llvm.x86.avx512.pmulhu.w.512"
+        | "llvm.x86.sse2.pmulh.w"
+        | "llvm.x86.avx2.pmulh.w"
+        | "llvm.x86.avx512.pmulh.w.512" => {
             let signed = !name.contains("pmulhu");
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
@@ -951,7 +960,7 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             }
             Ok(true)
         }
-        "llvm.x86.avx2.pmadd.ub.sw" | "llvm.x86.ssse3.pmadd.ub.sw.128" => {
+        "llvm.x86.avx2.pmadd.ub.sw" | "llvm.x86.ssse3.pmadd.ub.sw.128" | "llvm.x86.avx512.pmaddubs.w.512" => {
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
             let b = vec_ptr(fx, values[1])?;
@@ -971,8 +980,13 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             }
             Ok(true)
         }
-        "llvm.x86.sse2.pavg.b" | "llvm.x86.avx2.pavg.b" | "llvm.x86.sse2.pavg.w" | "llvm.x86.avx2.pavg.w" => {
-            let ty = if name.ends_with(".b") { Type::I8 } else { Type::I16 };
+        "llvm.x86.sse2.pavg.b"
+        | "llvm.x86.avx2.pavg.b"
+        | "llvm.x86.avx512.pavg.b.512"
+        | "llvm.x86.sse2.pavg.w"
+        | "llvm.x86.avx2.pavg.w"
+        | "llvm.x86.avx512.pavg.w.512" => {
+            let ty = if name.contains("pavg.b") { Type::I8 } else { Type::I16 };
             let step = u64::from(ty.bytes());
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
