@@ -275,7 +275,11 @@ fn hoist_constants(body: &mut Body) {
         let insts = &mut body.blocks[block.index()].insts;
         let before = constants.len();
         for inst in insts.iter() {
-            if matches!(body.insts[inst.index()], InstData::Iconst { .. } | InstData::Fconst { .. }) {
+            if matches!(
+                body.insts[inst.index()],
+                InstData::Iconst { ty, .. } if ty != Type::V128
+            ) || matches!(body.insts[inst.index()], InstData::Fconst { .. })
+            {
                 constants.push(*inst);
             }
         }

@@ -12,6 +12,7 @@ mod licm;
 mod sroa;
 mod unroll;
 mod util;
+mod vecopt;
 
 use nanorust_ir::{Body, FuncId, Module, ParamKind};
 

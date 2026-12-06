@@ -1,11 +1,11 @@
 use crate::cfg::Cfg;
 use crate::util::{Repl, iconst_of, incoming_edges, remove_block, remove_unreachable, set_call};
-use nanorust_ir::{Block, BlockCall, Body, InstData, IntCC, StackSlot, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, InstData, IntCC, StackSlot, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROUNDS_MAX: u32 = 8;
-pub const THREAD_INSTS_MAX: usize = 8;
-pub const THREAD_COPIES_MAX: usize = 64;
+pub const THREAD_INSTS_MAX: usize = 12;
+pub const THREAD_COPIES_MAX: usize = 128;
 pub const FACT_DEPTH_MAX: u32 = 8;
 
 pub fn run(body: &mut Body) -> bool {
@@ -46,6 +46,28 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
     changed
 }
 
+fn depends_on_param(body: &Body, block: Block, value: Value, depth: u32) -> bool {
+    if depth > FACT_DEPTH_MAX {
+        return false;
+    }
+    match body.values[value.index()].def {
+        ValueDef::Param(owner, _) => owner == block,
+        ValueDef::Result(inst, _) if body.blocks[block.index()].insts.contains(&inst) => match body.insts[inst.index()] {
+            InstData::Icmp { args, .. } | InstData::Binary { args, .. } => {
+                depends_on_param(body, block, args[0], depth + 1) || depends_on_param(body, block, args[1], depth + 1)
+            }
+            InstData::Select { args } => {
+                depends_on_param(body, block, args[0], depth + 1)
+                    || depends_on_param(body, block, args[1], depth + 1)
+                    || depends_on_param(body, block, args[2], depth + 1)
+            }
+            InstData::Cast { arg, .. } | InstData::Unary { arg, .. } => depends_on_param(body, block, arg, depth + 1),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn candidate(body: &Body, block: Block) -> bool {
     let insts = &body.blocks[block.index()].insts;
     let Some((term, rest)) = insts.split_last() else { return false };
@@ -54,16 +76,8 @@ fn candidate(body: &Body, block: Block) -> bool {
     }
     match body.insts[term.index()] {
         InstData::Jump { .. } => rest.is_empty(),
-        InstData::Brif { cond, .. } => match body.values[cond.index()].def {
-            ValueDef::Param(owner, _) => owner == block,
-            ValueDef::Result(inst, _) => match body.insts[inst.index()] {
-                InstData::Icmp { args, .. } => args
-                    .iter()
-                    .any(|arg| matches!(body.values[arg.index()].def, ValueDef::Param(owner, _) if owner == block)),
-                _ => false,
-            },
-            _ => false,
-        },
+        InstData::Brif { cond, .. } => depends_on_param(body, block, cond, 0),
+        InstData::Switch { arg, .. } => depends_on_param(body, block, arg, 0),
         _ => false,
     }
 }
@@ -203,16 +217,52 @@ fn incoming(body: &Body, cfg: Option<&Cfg>, block: Block, value: Value, edge_arg
         }
         return None;
     }
-    let Some(InstData::Icmp { cond, args }) = crate::util::def_data(body, value) else {
-        return None;
-    };
-    let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
-    let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
-    let ty = body.value_type(args[0]);
-    match (a, b, cond) {
-        (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
-        (Known::NonZero, Known::Const(0), IntCC::Eq) | (Known::Const(0), Known::NonZero, IntCC::Eq) => Some(Known::Const(0)),
-        (Known::NonZero, Known::Const(0), IntCC::Ne) | (Known::Const(0), Known::NonZero, IntCC::Ne) => Some(Known::Const(1)),
+    match crate::util::def_data(body, value)? {
+        InstData::Icmp { cond, args } => {
+            let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
+            let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
+            let ty = body.value_type(args[0]);
+            match (a, b, cond) {
+                (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
+                (Known::NonZero, Known::Const(0), IntCC::Eq) | (Known::Const(0), Known::NonZero, IntCC::Eq) => Some(Known::Const(0)),
+                (Known::NonZero, Known::Const(0), IntCC::Ne) | (Known::Const(0), Known::NonZero, IntCC::Ne) => Some(Known::Const(1)),
+                _ => None,
+            }
+        }
+        InstData::Select { args } => {
+            let c = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
+            match c {
+                Known::Const(k) => incoming(body, cfg, block, if k != 0 { args[1] } else { args[2] }, edge_args, from, depth + 1),
+                Known::NonZero => incoming(body, cfg, block, args[1], edge_args, from, depth + 1),
+            }
+        }
+        InstData::Cast { op, to, arg } => {
+            let from_ty = body.value_type(arg);
+            let inner = incoming(body, cfg, block, arg, edge_args, from, depth + 1)?;
+            match (op, inner) {
+                (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
+                (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
+                (CastOp::Trunc, Known::Const(v)) => Some(Known::Const(v & to.mask())),
+                (CastOp::Bitcast, Known::Const(v)) if from_ty.is_int() && to.is_int() => Some(Known::Const(v & to.mask())),
+                (CastOp::Zext | CastOp::Sext, Known::NonZero) => Some(Known::NonZero),
+                _ => None,
+            }
+        }
+        InstData::Binary { op, args } => {
+            let a = incoming(body, cfg, block, args[0], edge_args, from, depth + 1)?;
+            let b = incoming(body, cfg, block, args[1], edge_args, from, depth + 1)?;
+            match (a, b) {
+                (Known::Const(x), Known::Const(y)) => {
+                    crate::fold::eval_binary(body.value_type(args[0]), body.value_type(args[1]), op, x, y).map(Known::Const)
+                }
+                (Known::NonZero, _) | (_, Known::NonZero) if op == BinaryOp::Bor => Some(Known::NonZero),
+                _ => None,
+            }
+        }
+        InstData::Unary { op, arg } => match incoming(body, cfg, block, arg, edge_args, from, depth + 1)? {
+            Known::Const(x) => crate::fold::eval_unary(body.value_type(value), op, x).map(Known::Const),
+            Known::NonZero => None,
+        },
         _ => None,
     }
 }
@@ -261,6 +311,16 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                     }),
                     Some(Known::NonZero) => Some(if armed(Canary::OptThread) { else_dest } else { then_dest }),
                     None => None,
+                },
+                InstData::Switch { arg, table } => match incoming(body, cfg.as_ref(), block, arg, &edge_args, edge.from, 0) {
+                    Some(Known::Const(key)) => {
+                        let jt = &body.jump_tables[table.index()];
+                        Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {
+                            Ok(index) => jt.cases[index].1,
+                            Err(_) => jt.default,
+                        })
+                    }
+                    _ => None,
                 },
                 _ => None,
             };

@@ -431,26 +431,54 @@ impl Folder<'_> {
                 if args[1] == args[2] {
                     return self.replace(body, inst, args[1]);
                 }
-                if let Some(InstData::Icmp { cond, args: cmp }) = def_data(body, args[0])
-                    && iconst_of(body, cmp[1]).is_some()
+                if let Some(InstData::Cast {
+                    op: CastOp::Zext | CastOp::Sext,
+                    arg: inner,
+                    ..
+                }) = def_data(body, args[0])
                 {
-                    if cond == IntCC::Eq && args[1] == cmp[0] {
-                        return self.mutate(
-                            body,
-                            inst,
-                            InstData::Select {
-                                args: [args[0], cmp[1], args[2]],
-                            },
-                        );
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Select {
+                            args: [inner, args[1], args[2]],
+                        },
+                    );
+                }
+                if let Some(InstData::Icmp { cond, args: cmp }) = def_data(body, args[0])
+                    && let Some(k) = iconst_of(body, cmp[1])
+                {
+                    if cond == IntCC::Eq
+                        && iconst_of(body, args[1]).is_none()
+                        && let Some(val) = eval_under_eq(body, args[1], cmp[0], k, 0)
+                    {
+                        let ty = body.value_type(args[1]);
+                        if ty.is_int() {
+                            let folded = iconst(body, out, ty, val);
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Select {
+                                    args: [args[0], folded, args[2]],
+                                },
+                            );
+                        }
                     }
-                    if cond == IntCC::Ne && args[2] == cmp[0] {
-                        return self.mutate(
-                            body,
-                            inst,
-                            InstData::Select {
-                                args: [args[0], args[1], cmp[1]],
-                            },
-                        );
+                    if cond == IntCC::Ne
+                        && iconst_of(body, args[2]).is_none()
+                        && let Some(val) = eval_under_eq(body, args[2], cmp[0], k, 0)
+                    {
+                        let ty = body.value_type(args[2]);
+                        if ty.is_int() {
+                            let folded = iconst(body, out, ty, val);
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Select {
+                                    args: [args[0], args[1], folded],
+                                },
+                            );
+                        }
                     }
                 }
                 let ty = body.value_type(args[1]);
@@ -467,6 +495,28 @@ impl Folder<'_> {
                                 op: CastOp::Zext,
                                 to: ty,
                                 arg: args[0],
+                            },
+                        );
+                    }
+                }
+                if let Some(InstData::Icmp { cond, args: cmp }) = def_data(body, args[0])
+                    && ty.is_int()
+                    && iconst_of(body, args[1]) == Some(0)
+                    && iconst_of(body, args[2]) == Some(1)
+                {
+                    let inv = invert_cond(cond);
+                    if ty == Type::I8 {
+                        return self.mutate(body, inst, InstData::Icmp { cond: inv, args: cmp });
+                    }
+                    if ty != Type::Ptr {
+                        let flag = crate::util::new_value(body, out, InstData::Icmp { cond: inv, args: cmp }, Type::I8);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: ty,
+                                arg: flag,
                             },
                         );
                     }
@@ -997,6 +1047,125 @@ impl Folder<'_> {
                 _ => {}
             }
         }
+        if let Some(k) = cb {
+            if let Some(InstData::Select { args: picks }) = def_data(body, args[0])
+                && let (Some(k1), Some(k2)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
+            {
+                let t = eval_icmp(ty, cond, k1, k);
+                let f = eval_icmp(ty, cond, k2, k);
+                match (t, f) {
+                    (true, true) => return self.const_result(body, inst, Type::I8, 1),
+                    (false, false) => return self.const_result(body, inst, Type::I8, 0),
+                    (true, false) => {
+                        if matches!(def_data(body, picks[0]), Some(InstData::Icmp { .. } | InstData::Fcmp { .. })) {
+                            return self.replace(body, inst, picks[0]);
+                        }
+                        let cty = body.value_type(picks[0]);
+                        let zero = iconst(body, out, cty, 0);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Ne,
+                                args: [picks[0], zero],
+                            },
+                        );
+                    }
+                    (false, true) => {
+                        if let Some(InstData::Icmp { cond: cc, args: inner }) = def_data(body, picks[0]) {
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Icmp {
+                                    cond: invert_cond(cc),
+                                    args: inner,
+                                },
+                            );
+                        }
+                        let cty = body.value_type(picks[0]);
+                        let zero = iconst(body, out, cty, 0);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond: IntCC::Eq,
+                                args: [picks[0], zero],
+                            },
+                        );
+                    }
+                }
+            }
+            if matches!(cond, IntCC::Eq | IntCC::Ne)
+                && let Some(InstData::Binary { op, args: inner }) = def_data(body, args[0])
+            {
+                let mask = ty.mask();
+                match (op, iconst_of(body, inner[0]), iconst_of(body, inner[1])) {
+                    (BinaryOp::Iadd, _, Some(k1)) => {
+                        let rhs = iconst(body, out, ty, k.wrapping_sub(k1) & mask);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond,
+                                args: [inner[0], rhs],
+                            },
+                        );
+                    }
+                    (BinaryOp::Isub, _, Some(k1)) => {
+                        let rhs = iconst(body, out, ty, k.wrapping_add(k1) & mask);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond,
+                                args: [inner[0], rhs],
+                            },
+                        );
+                    }
+                    (BinaryOp::Isub, Some(k1), None) => {
+                        let rhs = iconst(body, out, ty, k1.wrapping_sub(k) & mask);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond,
+                                args: [inner[1], rhs],
+                            },
+                        );
+                    }
+                    (BinaryOp::Bxor, _, Some(k1)) => {
+                        let rhs = iconst(body, out, ty, (k ^ k1) & mask);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Icmp {
+                                cond,
+                                args: [inner[0], rhs],
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(cond, IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
+                && let Some(InstData::Cast {
+                    op: CastOp::Zext,
+                    arg: inner,
+                    ..
+                }) = def_data(body, args[0])
+            {
+                let from_ty = body.value_type(inner);
+                if from_ty.is_int() && from_ty != Type::Ptr {
+                    let from_mask = from_ty.mask();
+                    if k > from_mask {
+                        let res = matches!(cond, IntCC::Ne | IntCC::Ult | IntCC::Ule);
+                        return self.const_result(body, inst, Type::I8, u128::from(res));
+                    }
+                    let rhs = iconst(body, out, from_ty, k);
+                    return self.mutate(body, inst, InstData::Icmp { cond, args: [inner, rhs] });
+                }
+            }
+        }
         Action::Keep
     }
 
@@ -1183,7 +1352,11 @@ impl Folder<'_> {
                     else_dest: then_dest,
                 },
             ),
-            Some(InstData::Cast { op: CastOp::Zext, arg, .. }) => self.mutate(
+            Some(InstData::Cast {
+                op: CastOp::Zext | CastOp::Sext,
+                arg,
+                ..
+            }) => self.mutate(
                 body,
                 inst,
                 InstData::Brif {
@@ -1194,6 +1367,38 @@ impl Folder<'_> {
             ),
             _ => Action::Keep,
         }
+    }
+}
+
+fn eval_under_eq(body: &Body, value: Value, var: Value, var_const: u128, depth: u32) -> Option<u128> {
+    if depth > 4 {
+        return None;
+    }
+    let value = body.resolve(value);
+    if value == var {
+        return Some(var_const);
+    }
+    if let Some(k) = iconst_of(body, value) {
+        return Some(k);
+    }
+    match def_data(body, value)? {
+        InstData::Cast { op, to, arg } if matches!(op, CastOp::Zext | CastOp::Sext | CastOp::Trunc) => {
+            let inner = eval_under_eq(body, arg, var, var_const, depth + 1)?;
+            match eval_cast(op, body.value_type(arg), to, inner)? {
+                Folded::Int(v) => Some(v),
+                Folded::Float(_) => None,
+            }
+        }
+        InstData::Unary { op, arg } => {
+            let inner = eval_under_eq(body, arg, var, var_const, depth + 1)?;
+            eval_unary(body.value_type(value), op, inner)
+        }
+        InstData::Binary { op, args } => {
+            let a = eval_under_eq(body, args[0], var, var_const, depth + 1)?;
+            let b = eval_under_eq(body, args[1], var, var_const, depth + 1)?;
+            eval_binary(body.value_type(args[0]), body.value_type(args[1]), op, a, b)
+        }
+        _ => None,
     }
 }
 

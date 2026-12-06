@@ -229,6 +229,7 @@ pub fn run(body: &mut Body) -> bool {
     if body.slots.is_empty() {
         return false;
     }
+    let vec_changed = crate::vecopt::run(body);
     remove_unreachable(body);
     let cfg = Cfg::new(body);
     let mut a = analyze(body, &cfg.rpo);
@@ -279,7 +280,7 @@ pub fn run(body: &mut Body) -> bool {
         .map(|slot| a.fields[slot].len())
         .sum();
     if var_count == 0 || var_count > VARS_MAX {
-        return false;
+        return vec_changed;
     }
     mark_stored(body, &mut a, &promotable);
     expand_memops(body, &a, &promotable);
