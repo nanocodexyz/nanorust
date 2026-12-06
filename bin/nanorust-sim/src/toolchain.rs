@@ -100,6 +100,14 @@ pub struct Toolchain {
     pub linker: Option<PathBuf>,
 }
 
+const MAIN_OPENING: &str = "fn main() {";
+const EARLIER_STATEMENT: &str = r#"println!("nanorust-ld earlier version");"#;
+
+fn earlier_version(source: &str) -> Option<String> {
+    let at = source.find(MAIN_OPENING)? + MAIN_OPENING.len();
+    Some(format!("{}{EARLIER_STATEMENT}{}", &source[..at], &source[at..]))
+}
+
 fn linker_directory() -> Option<PathBuf> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return None;
@@ -309,6 +317,18 @@ impl Toolchain {
         let source = self.mutated(config.backend, config.optimize, source);
         let dir = dir.join(config.name());
         std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
+        if config.backend == Backend::NanorustLinked
+            && let Some(earlier) = earlier_version(&source)
+        {
+            std::fs::write(dir.join("main.rs"), earlier).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+            self.invoke(
+                config.backend,
+                config.optimize,
+                build,
+                &dir,
+                &["--crate-name", "main", "-o", "main", "main.rs"],
+            )?;
+        }
         std::fs::write(dir.join("main.rs"), source).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
         self.invoke(
             config.backend,

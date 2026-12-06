@@ -80,6 +80,7 @@ pub enum Canary {
     FncacheIgnoresCalleeDecl,
     FnidIgnoresNames,
     LinkRelativeAddend,
+    LinkPatchSkipsTrampolines,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
     SyntaxModuleDirIgnoresParent,
@@ -193,6 +194,7 @@ impl Canary {
         Canary::FncacheIgnoresCalleeDecl,
         Canary::FnidIgnoresNames,
         Canary::LinkRelativeAddend,
+        Canary::LinkPatchSkipsTrampolines,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
         Canary::SyntaxModuleDirIgnoresParent,
@@ -273,6 +275,7 @@ impl Canary {
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
             Canary::FnidIgnoresNames => "fnid-ignores-names",
             Canary::LinkRelativeAddend => "link-relative-addend",
+            Canary::LinkPatchSkipsTrampolines => "link-patch-skips-trampolines",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
@@ -290,6 +293,7 @@ impl Canary {
             | Canary::X86ForwardWrongTarget
             | Canary::CguSplitKeepsInternal
             | Canary::LinkRelativeAddend
+            | Canary::LinkPatchSkipsTrampolines
             | Canary::LowerShardKeepsLocal => Check::RustPrograms,
             Canary::SyntaxCallSpan
             | Canary::SyntaxLayoutIgnoresColumns

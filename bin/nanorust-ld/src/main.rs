@@ -51,7 +51,23 @@ fn map_file(path: &str) -> Option<Mapping> {
     })
 }
 
+fn identity_of(path: &str) -> Option<[u64; 3]> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let mtime = (metadata.mtime() as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(metadata.mtime_nsec() as u64);
+    Some([metadata.len(), mtime, metadata.ino()])
+}
+
 impl Files for Disk {
+    fn identity(&self, path: &str) -> Option<[u64; 3]> {
+        identity_of(path)
+    }
+
     fn read(&self, path: &str) -> Option<&[u8]> {
         let mut maps = self.maps.lock().expect("file map lock");
         let mapping = match maps.get(path) {
@@ -73,6 +89,7 @@ struct MappedOutput {
     created: Option<String>,
     file: Option<File>,
     mapping: Option<Mapping>,
+    retiring: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MappedOutput {
@@ -88,7 +105,39 @@ impl MappedOutput {
 }
 
 impl OutputFile for MappedOutput {
+    fn existing(&mut self, path: &str, bytes: u64) -> Option<&mut [u8]> {
+        if std::env::var("NANORUST_LD_INCREMENTAL").is_ok_and(|value| value == "0") {
+            return None;
+        }
+        let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+        if file.metadata().ok()?.len() != bytes || bytes == 0 {
+            return None;
+        }
+        let length = bytes as usize;
+        let address = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                length,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address as usize == MAP_FAILED {
+            return None;
+        }
+        self.file = Some(file);
+        self.mapping = Some(Mapping {
+            address: address as usize,
+            length,
+        });
+        Some(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
+    }
+
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String> {
+        self.retiring = retire_output(path);
+        let _ = std::fs::remove_file(nanorust_link::state_path(path));
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -156,20 +205,23 @@ fn fallback(arguments: &[String], reason: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn output_argument(arguments: &[String]) -> Option<&str> {
-    let mut found = None;
-    for (index, argument) in arguments.iter().enumerate() {
-        if argument == "-o" || argument == "--output" || argument == "-output" {
-            found = arguments.get(index + 1).map(String::as_str);
-        } else if let Some(path) = argument.strip_prefix("--output=").or_else(|| argument.strip_prefix("-output=")) {
-            found = Some(path);
-        }
+fn save_state(path: &str, mut state: Vec<u8>) {
+    let state_path = nanorust_link::state_path(path);
+    let Some(identity) = identity_of(path) else {
+        let _ = std::fs::remove_file(&state_path);
+        return;
+    };
+    for value in identity {
+        state.extend_from_slice(&value.to_le_bytes());
     }
-    found
+    let staged = format!("{state_path}.{}", std::process::id());
+    if std::fs::write(&staged, &state).is_err() || std::fs::rename(&staged, &state_path).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        let _ = std::fs::remove_file(&state_path);
+    }
 }
 
-fn retire_output(arguments: &[String]) -> Option<std::thread::JoinHandle<()>> {
-    let path = output_argument(arguments)?;
+fn retire_output(path: &str) -> Option<std::thread::JoinHandle<()>> {
     if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
@@ -182,7 +234,7 @@ fn retire_output(arguments: &[String]) -> Option<std::thread::JoinHandle<()>> {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let retiring = retire_output(&arguments);
+
     let strict = std::env::var("NANORUST_LD_STRICT").is_ok_and(|value| value == "1");
     if let Ok(name) = std::env::var("NANORUST_CANARY")
         && let Some(canary) = nanorust_sim_core::Canary::from_name(&name)
@@ -196,6 +248,7 @@ fn main() -> ExitCode {
         created: None,
         file: None,
         mapping: None,
+        retiring: None,
     };
     let start = std::time::Instant::now();
     let stats = std::env::var("NANORUST_LD_STATS").is_ok_and(|value| value == "1");
@@ -207,13 +260,19 @@ fn main() -> ExitCode {
             last = now;
         }
     };
-    let result = nanorust_link::link(&arguments, &disk, &mut output, &mut mark);
+    let mut notes = Vec::new();
+    let result = nanorust_link::link(&arguments, &disk, &mut output, &mut mark, &mut notes);
+    if stats {
+        for note in &notes {
+            eprintln!("nanorust-ld {note}");
+        }
+    }
     if result.is_err()
         && let Some(path) = &output.created
     {
         let _ = std::fs::remove_file(path);
     }
-    if let Some(handle) = retiring {
+    if let Some(handle) = output.retiring.take() {
         let _ = handle.join();
     }
     match result {
@@ -221,15 +280,31 @@ fn main() -> ExitCode {
             println!("nanorust-ld 0.1 (compatible with GNU linkers)");
             ExitCode::SUCCESS
         }
-        Ok(Outcome::Linked { path, bytes }) => {
+        Ok(Outcome::Linked { path, bytes, state }) => {
             if let Err(error) = output.finish() {
                 eprintln!("nanorust-ld: {error}");
                 return ExitCode::FAILURE;
             }
+            save_state(&path, state);
             if stats {
                 eprintln!("nanorust-ld total_ms={:.1}", start.elapsed().as_secs_f64() * 1e3);
             }
             log(&format!("linked {path} bytes={bytes} us={}", start.elapsed().as_micros()));
+            ExitCode::SUCCESS
+        }
+        Ok(Outcome::Patched { path, changed, state }) => {
+            if let Err(error) = output.finish() {
+                eprintln!("nanorust-ld: {error}");
+                return ExitCode::FAILURE;
+            }
+            save_state(&path, state);
+            if stats {
+                eprintln!(
+                    "nanorust-ld patched objects={changed} total_ms={:.1}",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            log(&format!("patched {path} objects={changed} us={}", start.elapsed().as_micros()));
             ExitCode::SUCCESS
         }
         Err(LinkError::Unsupported(what)) if !strict => fallback(&arguments, &format!("unsupported {what}")),

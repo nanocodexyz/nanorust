@@ -219,6 +219,14 @@ pub struct Linker<'a> {
     bases: Vec<u32>,
     sources: Vec<Source<'a>>,
     loaded_shared: FastSet<String>,
+    pub resolved: Vec<ResolvedInput>,
+    pub resolve_only: bool,
+}
+
+pub struct ResolvedInput {
+    pub path: String,
+    pub kind: u8,
+    pub source: u32,
 }
 
 fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> {
@@ -335,6 +343,8 @@ impl<'a> Linker<'a> {
             bases: Vec::new(),
             sources: Vec::new(),
             loaded_shared: FastSet::default(),
+            resolved: Vec::new(),
+            resolve_only: false,
         }
     }
 
@@ -406,8 +416,21 @@ impl<'a> Linker<'a> {
     }
 
     fn expand(&mut self, path: &str, as_needed: bool, whole_archive: bool, depth: u32) -> Result<(), LinkError> {
+        if self.resolve_only && !path.is_empty() {
+            return self.expand_paths(path, depth);
+        }
         let files = self.files;
         let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
+        let command_line_object = elf::is_elf(bytes) && elf::header(bytes).is_ok_and(|header| header.kind == elf::ET_REL);
+        self.resolved.push(ResolvedInput {
+            path: path.to_string(),
+            kind: if command_line_object {
+                crate::state::INPUT_OBJECT
+            } else {
+                crate::state::INPUT_OTHER
+            },
+            source: if command_line_object { self.sources.len() as u32 } else { NONE },
+        });
         if elf::is_elf(bytes) {
             let header = elf::header(bytes).map_err(|what| Self::malformed(path, what))?;
             if header.kind == elf::ET_DYN {
@@ -464,6 +487,37 @@ impl<'a> Linker<'a> {
         Ok(())
     }
 
+    fn expand_paths(&mut self, path: &str, depth: u32) -> Result<(), LinkError> {
+        let files = self.files;
+        let bytes: &'a [u8] = files.read(path).ok_or_else(|| LinkError::Missing(path.to_string()))?;
+        let elf_file = elf::is_elf(bytes);
+        let object = elf_file && elf::header(bytes).is_ok_and(|header| header.kind == elf::ET_REL);
+        self.resolved.push(ResolvedInput {
+            path: path.to_string(),
+            kind: if object {
+                crate::state::INPUT_OBJECT
+            } else {
+                crate::state::INPUT_OTHER
+            },
+            source: NONE,
+        });
+        if elf_file || archive::is_archive(bytes) || archive::is_thin(bytes) {
+            return Ok(());
+        }
+        if depth == SCRIPT_DEPTH_MAX {
+            return Err(LinkError::Usage(format!("linker scripts nested deeper than {SCRIPT_DEPTH_MAX}")));
+        }
+        let script = script::parse(bytes).map_err(|what| LinkError::Unsupported(format!("{path}: {what}")))?;
+        for item in &script.items {
+            let resolved = match &item.input {
+                ScriptInput::Path(name) => self.script_path(name, &script.search)?,
+                ScriptInput::Library(library) => self.find_library(library, false, &script.search)?,
+            };
+            self.expand_paths(&resolved, depth + 1)?;
+        }
+        Ok(())
+    }
+
     fn parse_sources(&self) -> Vec<Parsed<'a>> {
         crate::par::map(self.sources.len(), |index| {
             let mut parsed = Parsed {
@@ -503,7 +557,7 @@ impl<'a> Linker<'a> {
         matches!(self.sources[index as usize], Source::Object { member: true, .. })
     }
 
-    pub fn load(&mut self) -> Result<(), LinkError> {
+    pub fn expand_inputs(&mut self) -> Result<(), LinkError> {
         let options = self.options;
         for input in &options.inputs {
             match &input.kind {
@@ -514,6 +568,11 @@ impl<'a> Linker<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn load(&mut self) -> Result<(), LinkError> {
+        self.expand_inputs()?;
         let mut parsed = self.parse_sources();
         for (index, source) in self.sources.iter().enumerate() {
             if let Source::Object { member: false, .. } | Source::Shared { .. } = source

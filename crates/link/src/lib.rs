@@ -6,8 +6,13 @@ mod gc;
 mod image;
 mod input;
 mod par;
+mod patch;
 mod resolve;
 mod script;
+mod state;
+
+pub use patch::state_path;
+pub use state::IDENTITY_BYTES;
 
 pub use args::{Machine, Options};
 
@@ -17,10 +22,18 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub trait Files: Sync {
     fn read(&self, path: &str) -> Option<&[u8]>;
+
+    fn identity(&self, _path: &str) -> Option<[u64; 3]> {
+        None
+    }
 }
 
 pub trait OutputFile {
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String>;
+
+    fn existing(&mut self, _path: &str, _bytes: u64) -> Option<&mut [u8]> {
+        None
+    }
 }
 
 pub struct MemoryOutput {
@@ -109,7 +122,8 @@ pub type FastSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
 
 pub enum Outcome {
     Version,
-    Linked { path: String, bytes: u64 },
+    Linked { path: String, bytes: u64, state: Vec<u8> },
+    Patched { path: String, changed: usize, state: Vec<u8> },
 }
 
 pub fn link(
@@ -117,6 +131,7 @@ pub fn link(
     files: &dyn Files,
     output: &mut dyn OutputFile,
     mark: &mut dyn FnMut(&'static str),
+    notes: &mut Vec<String>,
 ) -> Result<Outcome, LinkError> {
     let options = args::parse(arguments, files)?;
     if options.print_version {
@@ -127,6 +142,13 @@ pub fn link(
     }
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
+    }
+    match patch::try_patch(arguments, &options, files, output) {
+        Ok(outcome) => {
+            mark("patch");
+            return Ok(outcome);
+        }
+        Err(why) => notes.push(format!("full link: {why}")),
     }
     let mut linker = resolve::Linker::new(&options, files);
     linker.load()?;
@@ -166,9 +188,10 @@ pub fn link(
     for frame in &mut frames {
         frame.decide(&linker.objects[frame.object as usize]);
     }
-    let bytes = image::Image::new(&linker, &mut frames).build(output, mark)?;
+    let (bytes, state) = image::Image::new(&linker, &mut frames).build(output, mark, state::fingerprint(arguments))?;
     Ok(Outcome::Linked {
         path: options.output.clone(),
         bytes,
+        state,
     })
 }
