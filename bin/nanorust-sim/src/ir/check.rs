@@ -156,6 +156,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
 
 pub enum NativeOutcome {
     Ran(usize),
+    RanPartly(usize, String),
     Invalid(String),
     InterpTrap(String),
     Unsupported(String),
@@ -168,7 +169,7 @@ pub enum NativeOutcome {
 impl NativeOutcome {
     pub fn class(&self) -> String {
         match self {
-            NativeOutcome::Ran(_) => "ok".to_string(),
+            NativeOutcome::Ran(_) | NativeOutcome::RanPartly(..) => "ok".to_string(),
             NativeOutcome::Invalid(_) => "invalid".to_string(),
             NativeOutcome::InterpTrap(_) => "trap".to_string(),
             NativeOutcome::Unsupported(_) => "unsupported".to_string(),
@@ -182,6 +183,7 @@ impl NativeOutcome {
     pub fn detail(&self) -> String {
         match self {
             NativeOutcome::Ran(calls) => format!("{calls} calls agree"),
+            NativeOutcome::RanPartly(calls, skipped) => format!("{calls} calls agree; {skipped}"),
             NativeOutcome::Invalid(detail)
             | NativeOutcome::InterpTrap(detail)
             | NativeOutcome::Unsupported(detail)
@@ -208,8 +210,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
             let object = match native::compile_for(module, target, opt) {
                 Ok(object) => object,
                 Err(native::NativeError::Unsupported(what)) if ran > 0 => {
-                    let _ = what;
-                    return NativeOutcome::Ran(ran);
+                    return NativeOutcome::RanPartly(ran, format!("{}: {what}", target.name()));
                 }
                 Err(native::NativeError::Unsupported(what)) => return NativeOutcome::Unsupported(what),
                 Err(native::NativeError::Failed(detail)) => {
@@ -321,6 +322,9 @@ pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut
     let (class, detail) = super::reduce::classify(&text, &settings.work, &format!("seed-{seed}"));
     let kind = match class.split_whitespace().next().unwrap_or("") {
         "ok" => {
+            if let Some((_, skipped)) = detail.split_once("; ") {
+                *stats.unsupported.entry(skipped.to_string()).or_insert(0) += 1;
+            }
             stats.native_calls += detail
                 .split_whitespace()
                 .next()
@@ -384,5 +388,5 @@ pub fn run_nir_file(path: &std::path::Path, work: &std::path::Path, machine: boo
     } else {
         println!("{}: {}", outcome.class(), outcome.detail());
     }
-    matches!(outcome, NativeOutcome::Ran(_))
+    matches!(outcome, NativeOutcome::Ran(_) | NativeOutcome::RanPartly(..))
 }
