@@ -169,7 +169,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             instances: Vec::new(),
         },
     };
-    let defs: Vec<DefId> = if cnum == LOCAL_CRATE {
+    let mut defs: Vec<DefId> = if cnum == LOCAL_CRATE {
         tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
     } else {
         (0..tcx.num_extern_def_ids(cnum))
@@ -179,6 +179,7 @@ fn export_crate<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, out: &mut Vec<u8>) -> (
             })
             .collect()
     };
+    defs.sort_by_cached_key(|&def| tcx.def_path_hash(def));
     let root = cx.def(DefId {
         krate: cnum,
         index: rustc_hir::def_id::CRATE_DEF_INDEX,

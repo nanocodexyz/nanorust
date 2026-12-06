@@ -9,6 +9,7 @@ use std::time::Duration;
 const EXTERN_EVERY_SEEDS: u64 = 8;
 const DETERMINISM_EVERY_SEEDS: u64 = 4;
 const SPLIT_EVERY_SEEDS: u64 = 2;
+const DETERMINISM_THREADS: u32 = 8;
 const COMPILE_TIMEOUT_SECONDS: u64 = 300;
 const FIXTURE: &str = r#"
 #[allow(dead_code)]
@@ -72,9 +73,10 @@ fn violation(kind: &str, seed: u64, detail: String, source: &str) -> Violation {
     }
 }
 
-fn export(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, externs: bool) -> Result<String, String> {
+fn export(plugin: &Path, rustc: &Path, dir: &Path, out: &Path, externs: bool, threads: u32) -> Result<String, String> {
     let _ = std::fs::remove_dir_all(out);
-    let arguments = ["--crate-type", "bin", "main.rs", "-o", "main"];
+    let threads = format!("-Zthreads={threads}");
+    let arguments = ["--crate-type", "bin", "main.rs", "-o", "main", threads.as_str()];
     compile(plugin, rustc, dir, out, &arguments, if externs { "1" } else { "" })
 }
 
@@ -143,7 +145,7 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
         .map_err(|error| violation("ExportSetup", seed, format!("write main.rs: {error}"), source))?;
     let externs = seed.is_multiple_of(EXTERN_EVERY_SEEDS);
     let first = dir.join("first");
-    let log = export(plugin, rustc, dir, &first, externs).map_err(|error| violation("ExportMismatch", seed, error, source))?;
+    let log = export(plugin, rustc, dir, &first, externs, 1).map_err(|error| violation("ExportMismatch", seed, error, source))?;
     if !log.contains("nanorust-export: check") {
         return Err(violation(
             "ExportUnchecked",
@@ -159,14 +161,18 @@ fn check_in(seed: u64, plugin: &Path, rustc: &Path, dir: &Path, source: &str, st
     }
     if seed.is_multiple_of(DETERMINISM_EVERY_SEEDS) {
         let second = dir.join("second");
-        export(plugin, rustc, dir, &second, externs).map_err(|error| violation("ExportMismatch", seed, error, source))?;
+        export(plugin, rustc, dir, &second, externs, DETERMINISM_THREADS)
+            .map_err(|error| violation("ExportMismatch", seed, error, source))?;
         let second_records = records(&second).map_err(|error| violation("ExportSetup", seed, error, source))?;
         if first_records != second_records {
             let names: Vec<&str> = first_records.iter().map(|(name, _)| name.as_str()).collect();
             return Err(violation(
                 "ExportNondeterministic",
                 seed,
-                format!("two exports of the same program differ: {}", names.join(", ")),
+                format!(
+                    "exports with -Zthreads=1 and -Zthreads={DETERMINISM_THREADS} differ: {}",
+                    names.join(", ")
+                ),
                 source,
             ));
         }
