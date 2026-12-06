@@ -563,6 +563,68 @@ pub fn check<'tcx>(tcx: TyCtxt<'tcx>, bytes: &[u8], side: &Side<'tcx>, out: &mut
         );
         compared += 1;
     }
+    for row in 0..record.rows(S::TraitDef) {
+        let def = record.u32(S::TraitDef, row);
+        let hash = record.def_hash(def);
+        let path_hash = DefPathHash(rustc_data_structures::fingerprint::Fingerprint::new(
+            (hash >> 64) as u64,
+            hash as u64,
+        ));
+        let Some(def_id) = tcx.def_path_hash_to_def_id(path_hash) else {
+            continue;
+        };
+        let from_record: Vec<String> = record
+            .list(record.u32(S::TraitVtable, row))
+            .map(|entry| record.def_path_string(entry))
+            .collect();
+        let from_rustc: Vec<String> = if tcx.is_dyn_compatible(def_id) {
+            tcx.own_existential_vtable_entries(def_id)
+                .iter()
+                .map(|&entry| {
+                    let mut path = String::new();
+                    printer.path(&mut path, entry);
+                    path
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        push(
+            format!("vtable {}", record.def_path_string(def)),
+            from_record.join(", "),
+            from_rustc.join(", "),
+        );
+        compared += 1;
+    }
+    for def in 0..record.defs() as u32 {
+        if record.def_flags(def) & schema::DEF_FOREIGN != 0 {
+            continue;
+        }
+        let hash = record.def_hash(def);
+        let path_hash = DefPathHash(rustc_data_structures::fingerprint::Fingerprint::new(
+            (hash >> 64) as u64,
+            hash as u64,
+        ));
+        let Some(def_id) = tcx.def_path_hash_to_def_id(path_hash) else {
+            continue;
+        };
+        if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn) {
+            continue;
+        }
+        let flags = record.def_flags(def);
+        let from_record = format!(
+            "track_caller={} intrinsic={}",
+            flags & schema::DEF_TRACK_CALLER != 0,
+            flags & schema::DEF_INTRINSIC != 0
+        );
+        let track = tcx
+            .codegen_fn_attrs(def_id)
+            .flags
+            .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER);
+        let from_rustc = format!("track_caller={track} intrinsic={}", tcx.intrinsic(def_id).is_some());
+        push(format!("flags {}", record.def_path_string(def)), from_record, from_rustc);
+        compared += 1;
+    }
     for row in 0..record.rows(S::ImplDef) {
         let trait_def = record.u32(S::ImplTrait, row);
         let hash = if trait_def == NONE { 0 } else { record.def_hash(trait_def) };

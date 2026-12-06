@@ -341,6 +341,16 @@ impl<'tcx> Cx<'tcx> {
                 if !matches!(kind, DefKind::Ctor(..)) && tcx.cross_crate_inlinable(def) {
                     self.flag(id, schema::DEF_INLINE);
                 }
+                if tcx
+                    .codegen_fn_attrs(def)
+                    .flags
+                    .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER)
+                {
+                    self.flag(id, schema::DEF_TRACK_CALLER);
+                }
+                if tcx.intrinsic(def).is_some() {
+                    self.flag(id, schema::DEF_INTRINSIC);
+                }
             }
             DefKind::Const | DefKind::AssocConst | DefKind::Static { .. } | DefKind::TyAlias => {
                 if !matches!(kind, DefKind::Static { .. }) {
@@ -911,10 +921,20 @@ impl<'tcx> Cx<'tcx> {
             flags |= schema::TRAIT_FUNDAMENTAL;
         }
         let rows = self.assoc_rows(def);
+        let vtable: Vec<u32> = if flags & schema::TRAIT_DYN_COMPATIBLE != 0 {
+            tcx.own_existential_vtable_entries(def)
+                .iter()
+                .map(|&entry| self.def(entry))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let vtable = self.b.list(&vtable);
         let id = self.b.rows(S::TraitDef);
         let trait_id = self.def(def);
         self.b.push(S::TraitDef, trait_id as u128);
         self.b.push(S::TraitFlags, flags as u128);
+        self.b.push(S::TraitVtable, vtable as u128);
         let assoc = self.push_assoc(rows);
         self.b.push(S::TraitAssoc, assoc as u128);
         id

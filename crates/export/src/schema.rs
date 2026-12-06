@@ -251,6 +251,8 @@ pub const DEF_MIR: u8 = 4;
 pub const DEF_INLINE: u8 = 8;
 pub const DEF_CONST_FN: u8 = 16;
 pub const DEF_UNSAFE: u8 = 32;
+pub const DEF_TRACK_CALLER: u8 = 64;
+pub const DEF_INTRINSIC: u8 = 128;
 
 pub const PARAM_LIFETIME: u8 = 0;
 pub const PARAM_TYPE: u8 = 1;
