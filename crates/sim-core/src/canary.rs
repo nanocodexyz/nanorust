@@ -99,6 +99,7 @@ pub enum Canary {
     LinkPatchKeepsChangedFunction,
     LinkPatchKeepsStaleRelocations,
     LinkPatchStaleBuildId,
+    LinkPatchNeutralizesNobits,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
     SyntaxModuleDirIgnoresParent,
@@ -253,6 +254,7 @@ impl Canary {
         Canary::LinkPatchKeepsChangedFunction,
         Canary::LinkPatchKeepsStaleRelocations,
         Canary::LinkPatchStaleBuildId,
+        Canary::LinkPatchNeutralizesNobits,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
         Canary::SyntaxModuleDirIgnoresParent,
@@ -388,6 +390,7 @@ impl Canary {
             Canary::LinkPatchKeepsChangedFunction => "link-patch-keeps-changed-function",
             Canary::LinkPatchKeepsStaleRelocations => "link-patch-keeps-stale-relocations",
             Canary::LinkPatchStaleBuildId => "link-patch-stale-build-id",
+            Canary::LinkPatchNeutralizesNobits => "link-patch-neutralizes-nobits",
             Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
             Canary::LtoPruneIgnoresKeep => "lto-prune-ignores-keep",
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
@@ -411,6 +414,7 @@ impl Canary {
             | Canary::LinkPatchKeepsChangedFunction
             | Canary::LinkPatchKeepsStaleRelocations
             | Canary::LinkPatchStaleBuildId
+            | Canary::LinkPatchNeutralizesNobits
             | Canary::LowerShardKeepsLocal => Check::RustPrograms,
             Canary::SyntaxCallSpan
             | Canary::SyntaxLayoutIgnoresColumns

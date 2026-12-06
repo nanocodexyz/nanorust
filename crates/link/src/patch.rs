@@ -463,7 +463,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             }
             anchored[sym.shndx as usize] = true;
             addresses[sym.shndx as usize] = start;
-            entry.reused.push((start, record.slot as u64 + sym.value));
+            if header.kind != elf::SHT_NOBITS || nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits) {
+                entry.reused.push((start, record.slot as u64 + sym.value));
+            }
         }
         let mut reused = anchored.clone();
         let old_placed: FastMap<u64, state::Placed> = (entry.record.placed_first..entry.record.placed_first + entry.record.placed_count)
@@ -482,7 +484,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             if let Some(old) = old {
                 addresses[section] = old.address;
                 reused[section] = true;
-                entry.reused.push((old.address, old.slot));
+                if header.kind != elf::SHT_NOBITS || nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchNeutralizesNobits) {
+                    entry.reused.push((old.address, old.slot));
+                }
             } else if header.flags & elf::SHF_TLS != 0 {
                 return Err("a thread-local section is new or grew".to_string());
             } else {

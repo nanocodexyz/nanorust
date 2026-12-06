@@ -103,7 +103,8 @@ pub struct Toolchain {
 const MAIN_OPENING: &str = "fn main() {";
 const EARLIER_STATEMENT: &str = r#"println!("nanorust-ld earlier version");"#;
 
-const SLOT_READ: &str = r#"if let Some(text) = std::hint::black_box(&NANORUST_LD_SLOT).0 { println!("{text}"); }"#;
+const SLOT_READ: &str = r#"if let Some(text) = std::hint::black_box(&NANORUST_LD_SLOT).0 { println!("{text}"); } NANORUST_LD_TLS.with(|cell| cell.set(std::hint::black_box(cell.get()) + 1));"#;
+const SLOT_TLS: &str = "thread_local! { static NANORUST_LD_TLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }";
 const SLOT_EARLIER: &str = r#"static NANORUST_LD_SLOT: (Option<&str>, Option<&str>) = (Some("nanorust-ld earlier slot"), None);"#;
 const SLOT_LATER: &str = r#"static NANORUST_LD_SLOT: (Option<&str>, Option<&str>) = (None, Some("nanorust-ld later slot"));"#;
 
@@ -111,16 +112,8 @@ fn linked_versions(source: &str) -> Option<(String, String)> {
     let at = source.find(MAIN_OPENING)? + MAIN_OPENING.len();
     let (head, tail) = source.split_at(at);
     Some((
-        format!(
-            "{head}{EARLIER_STATEMENT}{SLOT_READ}{tail}
-{SLOT_EARLIER}
-"
-        ),
-        format!(
-            "{head}{SLOT_READ}{tail}
-{SLOT_LATER}
-"
-        ),
+        format!("{head}{EARLIER_STATEMENT}{SLOT_READ}{tail}\n{SLOT_EARLIER}\n{SLOT_TLS}\n"),
+        format!("{head}{SLOT_READ}{tail}\n{SLOT_LATER}\n{SLOT_TLS}\n"),
     ))
 }
 
