@@ -62,6 +62,67 @@ fn roots(cgu: &CodegenUnit<'_>) -> usize {
 }
 
 fn partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
+    if !crate::monocache::enabled(tcx) {
+        return split_partition(tcx, key);
+    }
+    let clock = std::time::Instant::now();
+    let log = std::env::var_os("NANORUST_MONO_CACHE_LOG").is_some();
+    let cache = match crate::monocache::load(tcx) {
+        Ok(cache) => Some(cache),
+        Err(reason) => {
+            if log {
+                eprintln!("nanorust: mono cache not loaded: {reason}");
+            }
+            None
+        }
+    };
+    let loaded = clock.elapsed();
+    let owners = crate::monocache::current_owners(tcx, cache.as_ref().map(|cache| &cache.owners));
+    let hashed = clock.elapsed();
+    if let Some(cache) = cache {
+        let verdict = crate::monocache::judge(tcx, &cache, &owners);
+        let decided = clock.elapsed();
+        match verdict {
+            crate::monocache::Verdict::Reuse(edited) => {
+                let partitions = crate::monocache::partitions(tcx, &cache, &edited);
+                let judged = clock.elapsed();
+                let next = crate::monocache::refreshed(tcx, cache, owners, &edited);
+                crate::monocache::store(tcx, &next);
+                if log {
+                    eprintln!(
+                        "nanorust: mono cache reused ({} edited functions): loaded {}ms, owners {}ms, judged {}ms, built {}ms, stored {}ms",
+                        edited.len(),
+                        loaded.as_millis(),
+                        hashed.as_millis(),
+                        decided.as_millis(),
+                        judged.as_millis(),
+                        clock.elapsed().as_millis()
+                    );
+                }
+                return partitions;
+            }
+            crate::monocache::Verdict::Recompute(reason) => {
+                if log {
+                    eprintln!("nanorust: mono cache recomputed: {reason}");
+                }
+            }
+        }
+    }
+    let partitions = split_partition(tcx, key);
+    let collected = clock.elapsed();
+    let next = crate::monocache::from_partitions(tcx, &partitions, owners);
+    crate::monocache::store(tcx, &next);
+    if log {
+        eprintln!(
+            "nanorust: mono cache filled: collected in {}ms, stored in {}ms",
+            collected.as_millis(),
+            clock.elapsed().as_millis()
+        );
+    }
+    partitions
+}
+
+fn split_partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
     let rustc_partition = RUSTC_PARTITION.get().expect("rustc's partitioning saved by provide");
     let partitions = rustc_partition(tcx, key);
     let Some(mode) = Mode::of(tcx) else {

@@ -69,6 +69,7 @@ pub enum Canary {
     AsmA64PairScale,
     CguSplitKeepsInternal,
     GcIgnoresIncremental,
+    MonoCacheSkipsUses,
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
@@ -167,6 +168,7 @@ impl Canary {
         Canary::AsmA64PairScale,
         Canary::CguSplitKeepsInternal,
         Canary::GcIgnoresIncremental,
+        Canary::MonoCacheSkipsUses,
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
@@ -234,6 +236,7 @@ impl Canary {
             Canary::GcIgnoresIncremental => "gc-ignores-incremental",
             Canary::FncacheIgnoresCalleeDecl => "fncache-ignores-callee-decl",
             Canary::LinkRelativeAddend => "link-relative-addend",
+            Canary::MonoCacheSkipsUses => "mono-cache-skips-uses",
         }
     }
 
@@ -292,7 +295,7 @@ impl Canary {
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
             | Canary::X86MagicDivide => Check::Native,
-            Canary::StoreKeyIgnoresExterns | Canary::ManifestIgnoresEnv => Check::Incremental,
+            Canary::StoreKeyIgnoresExterns | Canary::ManifestIgnoresEnv | Canary::MonoCacheSkipsUses => Check::Incremental,
         }
     }
 
