@@ -41,10 +41,11 @@ enum Edit {
     NewBin,
     DeleteBin,
     RenameBack,
+    TrailingComment,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 23] = [
+    const RANDOM: [Edit; 24] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -68,15 +69,19 @@ impl Edit {
         Edit::NewBin,
         Edit::DeleteBin,
         Edit::RenameBack,
+        Edit::TrailingComment,
     ];
 
     fn neutral(self) -> bool {
-        matches!(self, Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack)
+        matches!(
+            self,
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment
+        )
     }
 
     fn needed(self) -> u64 {
         match self {
-            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack => 0,
+            Edit::Touch | Edit::Comment | Edit::Blank | Edit::Worktree | Edit::RenameBack | Edit::TrailingComment => 0,
             Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
             Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
@@ -411,6 +416,24 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
             text.insert_str(at, &inserted);
             true
         }
+        Edit::TrailingComment => {
+            let in_binary = prng.chance(300);
+            let text = if in_binary { &mut workspace.binary } else { &mut workspace.library };
+            let starts: Vec<usize> = if in_binary {
+                text.find("fn main() {").into_iter().collect()
+            } else {
+                item_starts(text)
+            };
+            let Some(at) = starts.get(prng.index(starts.len().max(1))).copied() else {
+                return false;
+            };
+            let end = text[at..].find('\n').map_or(text.len(), |offset| at + offset);
+            if text[at..end].contains("//") {
+                return false;
+            }
+            text.insert_str(end, &format!(" // sim trailing {step}"));
+            true
+        }
         Edit::Rename => {
             let names: Vec<String> = function_names(&workspace.library)
                 .into_iter()
@@ -669,6 +692,7 @@ fn run_steps(
         *prng.pick(&[Edit::Env, Edit::BuildEnv]),
         Edit::SameSize,
         Edit::Instantiation,
+        Edit::TrailingComment,
     ];
     edits.extend((4..steps).map(|_| *prng.pick(&Edit::RANDOM)));
     for index in 0..edits.len() {

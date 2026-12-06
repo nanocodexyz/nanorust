@@ -74,6 +74,7 @@ pub enum Canary {
     GcIgnoresIncremental,
     MonoCacheSkipsUses,
     DetachedRecordDropsInputs,
+    NeutralDigestIgnoresText,
     StoreKeyIgnoresExterns,
     ManifestIgnoresEnv,
     FncacheIgnoresCalleeDecl,
@@ -185,6 +186,7 @@ impl Canary {
         Canary::GcIgnoresIncremental,
         Canary::MonoCacheSkipsUses,
         Canary::DetachedRecordDropsInputs,
+        Canary::NeutralDigestIgnoresText,
         Canary::StoreKeyIgnoresExterns,
         Canary::ManifestIgnoresEnv,
         Canary::FncacheIgnoresCalleeDecl,
@@ -273,6 +275,7 @@ impl Canary {
             Canary::OptParallelStaleCost => "opt-parallel-stale-cost",
             Canary::DetachedRecordDropsInputs => "detached-record-drops-inputs",
             Canary::LowerShardKeepsLocal => "lower-shard-keeps-local",
+            Canary::NeutralDigestIgnoresText => "neutral-digest-ignores-text",
         }
     }
 
@@ -345,6 +348,7 @@ impl Canary {
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
             | Canary::DetachedRecordDropsInputs
+            | Canary::NeutralDigestIgnoresText
             | Canary::NoopIgnoresTimes
             | Canary::FncacheIgnoresImmediates => Check::Incremental,
         }

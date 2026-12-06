@@ -7,6 +7,7 @@ mod fnstore;
 mod http;
 mod incremental;
 mod mirror;
+mod neutral;
 mod noop;
 mod setup;
 mod store;

@@ -7,6 +7,7 @@ name = "nanorust"
 version = "0.1.0"
 dependencies = [
  "nanorust-sim-core",
+ "nanorust-syntax",
 ]
 
 [[package]]

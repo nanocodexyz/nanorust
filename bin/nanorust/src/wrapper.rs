@@ -558,6 +558,7 @@ fn compile(
 }
 
 struct Prepared {
+    neutral: std::collections::BTreeSet<String>,
     args: Vec<String>,
     roots: Roots,
     cwd: String,
@@ -760,7 +761,13 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         linker: &linker,
     };
     let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine { store })?;
+    let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
+    let neutral = match roots.get(Root::Ws) {
+        Some(ws) if under(&root_file, ws) => crate::neutral::eligible(&root_file, crate::neutral::edition_of(&invocation.args), ws),
+        _ => std::collections::BTreeSet::new(),
+    };
     Ok(Prepared {
+        neutral,
         args: derived.args,
         roots,
         cwd: cwd.to_string(),
@@ -773,12 +780,14 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
 fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
-        if manifest.digest() != manifest_digest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &Machine { store }) {
+        let machine = Machine { store };
+        let facts = crate::neutral::Neutral::new(&machine, &prepared.neutral);
+        if manifest.digest() != manifest_digest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &facts) {
             continue;
         }
         let action_key = key::action_key(&prepared.pre_key, &manifest_digest);
         if let Ok(Some(action)) = store.read_action(&action_key) {
-            let program = derive::program(&prepared.relocatable, &manifest, &Machine { store });
+            let program = derive::program(&prepared.relocatable, &manifest, &facts);
             note_identities(store, &program, &action);
             return Some((action_key, action, program));
         }
@@ -836,6 +845,7 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
 }
 
 struct Recording {
+    neutral: std::collections::BTreeSet<String>,
     roots: Roots,
     cwd: String,
     pre_key: Digest,
@@ -850,6 +860,7 @@ struct Recording {
 
 fn recording(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Recording {
     Recording {
+        neutral: prepared.neutral.clone(),
         roots: prepared.roots.clone(),
         cwd: prepared.cwd.clone(),
         pre_key: prepared.pre_key,
@@ -915,13 +926,15 @@ fn conclude(
     if recording.hold_all {
         held = [true; 4];
     }
+    let machine = Machine { store };
+    let facts = crate::neutral::Neutral::new(&machine, &recording.neutral);
     let manifest = derive::manifest(
         dep_info_text,
         &recording.roots,
         &recording.cwd,
         &held,
         recording.started_nanos,
-        &Machine { store },
+        &facts,
     )?;
     let dep_info = derive::round_trip(&recording.roots, dep_info_text)?;
     let dep_info = store.put_blob(dep_info.as_bytes()).map_err(|error| error.to_string())?;
@@ -948,7 +961,7 @@ fn conclude(
     if !pins.is_empty() {
         detail.push_str(&format!(" pinned={}", pins.join(",")));
     }
-    let program = derive::program(&recording.relocatable, &manifest, &Machine { store });
+    let program = derive::program(&recording.relocatable, &manifest, &facts);
     note_identities(store, &program, &action);
     Ok((detail, program, manifest_digest))
 }
@@ -1001,6 +1014,13 @@ fn detach_record(invocation: &Invocation, prepared: &Prepared, compiled: &Compil
         text.push_str(&format!("{}\n", recording.roots.entries().len()));
         for (root, path) in recording.roots.entries() {
             text.push_str(&format!("{} {path}\n", root.name()));
+        }
+        text.push_str(&format!("{}\n", recording.neutral.len()));
+        for path in &recording.neutral {
+            if path.contains('\n') {
+                return Err(format!("source path {path:?}"));
+            }
+            text.push_str(&format!("{path}\n"));
         }
         let mut dep_info = false;
         for (emit, name) in invocation.outputs() {
@@ -1093,6 +1113,11 @@ fn recorded_job(job: &Path) -> Result<(), String> {
         given.push((Root::parse(name).ok_or("root name")?, path.to_string()));
     }
     let roots = Roots::new(&given).map_err(|error| format!("{error:?}"))?;
+    let neutral_count: usize = next()?.parse().map_err(|_| "neutral sources")?;
+    let mut neutral = std::collections::BTreeSet::new();
+    for _ in 0..neutral_count.min(crate::neutral::SOURCES_MAX) {
+        neutral.insert(next()?.to_string());
+    }
     let mut pinned: Vec<(bool, u64, i128, String)> = Vec::new();
     for line in lines.by_ref() {
         let mut parts = line.splitn(4, ' ');
@@ -1147,6 +1172,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
             .unwrap_or_default();
     }
     let recording = Recording {
+        neutral,
         roots,
         cwd,
         pre_key,
