@@ -1,5 +1,5 @@
 use nanorust_syntax::spans::{Span, category_name, our_spans, rustc_dump_spans};
-use nanorust_syntax::{Edition, File, identity};
+use nanorust_syntax::{Edition, File, crate_table, identity};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -127,6 +127,66 @@ fn compare(path: &str, edition: Edition, verbose: bool) -> Result<usize, String>
     Err(text)
 }
 
+struct Disk;
+
+impl crate_table::Sources for Disk {
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        std::path::Path::new(path).is_file()
+    }
+}
+
+fn crate_files(root: &str, edition: Edition) -> Result<usize, String> {
+    let table = crate_table::build(root, edition, "", &mut Disk).map_err(|error| format!("{error:?}"))?;
+    let ours: std::collections::BTreeSet<String> = table
+        .files
+        .iter()
+        .filter(|file| file.present)
+        .map(|file| crate_table::normalize(&file.path))
+        .collect();
+    let ours_rs = ours.iter().filter(|path| path.ends_with(".rs")).count();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let out = std::env::temp_dir().join(format!(
+        "nanorust-syntax-{}-{}.d",
+        std::process::id(),
+        crate_table::identity_of(root, edition, "") as u64
+    ));
+    let edition_text = match edition {
+        Edition::E2015 => "2015",
+        Edition::E2018 => "2018",
+        Edition::E2021 => "2021",
+        Edition::E2024 => "2024",
+    };
+    Command::new(rustc)
+        .args(["--edition", edition_text, "--crate-type", "lib", "--emit=dep-info", "-o"])
+        .arg(&out)
+        .arg(root)
+        .output()
+        .map_err(|error| error.to_string())?;
+    let text = std::fs::read_to_string(&out).map_err(|error| format!("no dep-info: {error}"))?;
+    let _ = std::fs::remove_file(&out);
+    let first = text.lines().next().unwrap_or("");
+    let deps = first.split_once(": ").map(|(_, rest)| rest).unwrap_or("");
+    let theirs: Vec<String> = deps
+        .replace("\\ ", "\u{1}")
+        .split(' ')
+        .filter(|path| path.ends_with(".rs"))
+        .map(|path| crate_table::normalize(&path.replace('\u{1}', " ")))
+        .collect();
+    let missing: Vec<&String> = theirs.iter().filter(|path| !ours.contains(*path)).collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "rustc loads {} files we do not walk: {:?}",
+            missing.len(),
+            missing.iter().take(3).collect::<Vec<_>>()
+        ));
+    }
+    Ok(ours_rs.saturating_sub(theirs.len()))
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let jobs: usize = std::env::var("JOBS").ok().and_then(|value| value.parse().ok()).unwrap_or(32);
@@ -212,6 +272,75 @@ fn main() -> ExitCode {
                 best_all * 1e3,
                 mb / best_all,
                 mb / (best_all - best_lex)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("crate") if arguments.len() >= 2 => {
+            let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            let cfg = arguments.get(3).map(String::as_str).unwrap_or("");
+            let start = Instant::now();
+            let table = match crate_table::build(&arguments[1], edition, cfg, &mut Disk) {
+                Ok(table) => table,
+                Err(error) => {
+                    eprintln!("{}: {error:?}", arguments[1]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut bytes = Vec::new();
+            crate_table::encode(&table, &mut bytes);
+            let elapsed = start.elapsed();
+            let missing = table.files.iter().filter(|file| !file.present).count();
+            println!(
+                "{} files ({missing} missing), {} entries, {} record bytes, {:.2} ms",
+                table.files.len(),
+                table.entries.len(),
+                bytes.len(),
+                elapsed.as_secs_f64() * 1e3
+            );
+            if let Some(out) = arguments.get(4) {
+                std::fs::write(out, &bytes).expect("write record");
+            }
+            ExitCode::SUCCESS
+        }
+        Some("crate-diff") if arguments.len() >= 3 => {
+            let old = std::fs::read(&arguments[1]).expect("read old");
+            let new = std::fs::read(&arguments[2]).expect("read new");
+            let (old, new) = match (crate_table::Record::parse(&old), crate_table::Record::parse(&new)) {
+                (Ok(old), Ok(new)) => (old, new),
+                (old, new) => {
+                    eprintln!("bad record: {:?} {:?}", old.err(), new.err());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut changes = Vec::new();
+            crate_table::diff(&old, &new, &mut changes);
+            for (key, change) in &changes {
+                println!("{} {key}", change.name());
+            }
+            println!("{} changes, body only: {}", changes.len(), crate_table::body_only(&changes));
+            ExitCode::SUCCESS
+        }
+        Some("crate-files") if arguments.len() >= 2 => {
+            let list = read_list(&arguments[1]);
+            let failures = AtomicUsize::new(0);
+            let extra = AtomicUsize::new(0);
+            in_threads(list.len(), jobs, |index| {
+                let (root, edition) = &list[index];
+                match crate_files(root, *edition) {
+                    Ok(count) => {
+                        extra.fetch_add(count, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        println!("FAIL {root}: {error}");
+                    }
+                }
+            });
+            println!(
+                "checked {} crate roots, {} failures, {} files only we walk (cfg-gated modules)",
+                list.len(),
+                failures.load(Ordering::Relaxed),
+                extra.load(Ordering::Relaxed)
             );
             ExitCode::SUCCESS
         }

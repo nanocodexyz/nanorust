@@ -319,7 +319,7 @@ impl Program {
         (library, binary)
     }
 
-    fn print<'a>(items: impl Iterator<Item = &'a Item>) -> String {
+    pub fn print<'a>(items: impl Iterator<Item = &'a Item>) -> String {
         let mut out = String::new();
         for item in items {
             match item {

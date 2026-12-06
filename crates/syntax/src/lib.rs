@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod crate_table;
 pub mod expr;
 pub mod hash;
 pub mod identity;

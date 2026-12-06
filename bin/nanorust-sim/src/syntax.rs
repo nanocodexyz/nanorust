@@ -157,7 +157,7 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let source = program.source();
     let rustc = settings.toolchain.rustc.clone();
     let dir = settings.work.join(format!("syntax-{seed}"));
-    let result = check_source(seed, &rustc, &dir, &source, stats);
+    let result = check_source(seed, &rustc, &dir, &source, stats).and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -236,5 +236,235 @@ fn check_source(seed: u64, rustc: &Path, dir: &Path, source: &str, stats: &mut S
             }
         }
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Inline,
+    Flat,
+    Nested,
+    PathAttribute,
+}
+
+struct Module {
+    name: String,
+    parent: usize,
+    style: Style,
+    items: Vec<usize>,
+}
+
+struct Disk;
+
+impl nanorust_syntax::crate_table::Sources for Disk {
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    fn exists(&mut self, path: &str) -> bool {
+        Path::new(path).is_file()
+    }
+}
+
+fn render(
+    modules: &[Module],
+    index: usize,
+    sources: &[String],
+    dir: &str,
+    attribute_base: &str,
+    inline_files: bool,
+    files: &mut Vec<(String, String)>,
+) -> String {
+    let mut out = String::new();
+    for &item in &modules[index].items {
+        out.push_str(&sources[item]);
+    }
+    for (child, module) in modules.iter().enumerate() {
+        if child == 0 || module.parent != index {
+            continue;
+        }
+        let name = &module.name;
+        if module.style == Style::Inline || inline_files {
+            let inner = render(
+                modules,
+                child,
+                sources,
+                &format!("{dir}/{name}"),
+                &format!("{dir}/{name}"),
+                inline_files,
+                files,
+            );
+            out.push_str(&format!("mod {name} {{\n{inner}}}\n"));
+            continue;
+        }
+        let (path, child_dir) = match module.style {
+            Style::Flat => (format!("{dir}/{name}.rs"), format!("{dir}/{name}")),
+            Style::Nested => (format!("{dir}/{name}/mod.rs"), format!("{dir}/{name}")),
+            _ => (format!("{attribute_base}/p_{name}.rs"), attribute_base.to_string()),
+        };
+        if module.style == Style::PathAttribute {
+            out.push_str(&format!("#[path = \"p_{name}.rs\"]\n"));
+        }
+        out.push_str(&format!("mod {name};\n"));
+        let inner = render(modules, child, sources, &child_dir, file_dir_of(&path), inline_files, files);
+        files.push((path, inner));
+    }
+    out
+}
+
+fn layout(seed: u64, item_count: usize) -> Vec<Module> {
+    let mut rng = Prng::new(seed ^ 0x6d6f_6475_6c65_7301);
+    let count = rng.between(1, 7) as usize;
+    let mut modules = vec![Module {
+        name: String::new(),
+        parent: usize::MAX,
+        style: Style::Inline,
+        items: Vec::new(),
+    }];
+    for at in 0..count {
+        let parent = rng.index(modules.len());
+        let style = *rng.pick(&[Style::Inline, Style::Flat, Style::Nested, Style::PathAttribute]);
+        modules.push(Module {
+            name: format!("m{at}"),
+            parent,
+            style,
+            items: Vec::new(),
+        });
+    }
+    for item in 1..item_count {
+        let module = rng.index(modules.len());
+        modules[module].items.push(item);
+    }
+    modules[0].items.insert(0, 0);
+    modules
+}
+
+fn file_dir_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(at) => &path[..at],
+        None => "",
+    }
+}
+
+fn check_crate_layout(
+    seed: u64,
+    rustc: &Path,
+    dir: &Path,
+    program: &crate::rust::ast::Program,
+    stats: &mut Stats,
+) -> Result<(), Violation> {
+    let sources: Vec<String> = program
+        .items
+        .iter()
+        .map(|item| crate::rust::ast::Program::print(std::iter::once(item)))
+        .collect();
+    let modules = layout(seed, sources.len());
+    let root_dir = dir.join("crate");
+    let _ = std::fs::remove_dir_all(&root_dir);
+    let src = root_dir.join("src");
+    let src_text = src.to_string_lossy().into_owned();
+    let mut files = Vec::new();
+    let root_text = render(&modules, 0, &sources, &src_text, &src_text, false, &mut files);
+    files.push((format!("{src_text}/lib.rs"), root_text));
+    for (path, text) in &files {
+        let path = Path::new(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+        std::fs::write(path, text).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    }
+    let listing: String = files.iter().map(|(path, text)| format!("== {path}\n{text}")).collect();
+    let root = format!("{src_text}/lib.rs");
+    let deps = root_dir.join("out.d");
+    let _ = Command::new(rustc)
+        .args(["--edition", "2024", "--crate-type", "lib", "--emit=dep-info", "-o"])
+        .arg(&deps)
+        .arg(&root)
+        .output();
+    let dep_text = std::fs::read_to_string(&deps)
+        .map_err(|error| violation("SyntaxCrateRustc", seed, format!("rustc wrote no dep-info: {error}"), &listing))?;
+    let mut theirs: Vec<String> = dep_text
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_once(": ")
+        .map(|(_, rest)| rest)
+        .unwrap_or("")
+        .split(' ')
+        .filter(|path| path.ends_with(".rs"))
+        .map(nanorust_syntax::crate_table::normalize)
+        .collect();
+    theirs.sort();
+    let mut expected: Vec<String> = files
+        .iter()
+        .map(|(path, _)| nanorust_syntax::crate_table::normalize(path))
+        .collect();
+    expected.sort();
+    if theirs != expected {
+        return Err(violation(
+            "SyntaxCrateLayout",
+            seed,
+            format!("generated module files {expected:?} but rustc loads {theirs:?}"),
+            &listing,
+        ));
+    }
+    let table = nanorust_syntax::crate_table::build(&root, Edition::E2024, "", &mut Disk)
+        .map_err(|error| violation("SyntaxCrateTable", seed, format!("{error:?}"), &listing))?;
+    let mut ours: Vec<String> = table
+        .files
+        .iter()
+        .filter(|file| file.present)
+        .map(|file| nanorust_syntax::crate_table::normalize(&file.path))
+        .collect();
+    ours.sort();
+    if ours != theirs {
+        return Err(violation(
+            "SyntaxCrateFiles",
+            seed,
+            format!("we walk {ours:?} but rustc loads {theirs:?}"),
+            &listing,
+        ));
+    }
+    let mut single = Vec::new();
+    let single_text = render(&modules, 0, &sources, &src_text, &src_text, true, &mut single);
+    let single_root = root_dir.join("single.rs");
+    std::fs::write(&single_root, &single_text).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let inline = nanorust_syntax::crate_table::build(&single_root.to_string_lossy(), Edition::E2024, "", &mut Disk)
+        .map_err(|error| violation("SyntaxCrateTable", seed, format!("{error:?}"), &single_text))?;
+    let comparable = |table: &nanorust_syntax::crate_table::Table| -> Vec<(String, u128, u128, u128)> {
+        table
+            .entries
+            .iter()
+            .filter(|entry| entry.kind != nanorust_syntax::N::ItemMod && !entry.key.ends_with(nanorust_syntax::crate_table::FILE_KEY))
+            .map(|entry| (entry.key.clone(), entry.interface, entry.body, entry.layout))
+            .collect()
+    };
+    let (split_entries, inline_entries) = (comparable(&table), comparable(&inline));
+    if split_entries != inline_entries {
+        let first = split_entries
+            .iter()
+            .zip(&inline_entries)
+            .find(|(a, b)| a != b)
+            .map(|(a, b)| format!("{} vs {}", a.0, b.0))
+            .unwrap_or_default();
+        return Err(violation(
+            "SyntaxCrateIdentity",
+            seed,
+            format!(
+                "a crate split into module files has {} entries, the same crate inline {} ({first})",
+                split_entries.len(),
+                inline_entries.len()
+            ),
+            &listing,
+        ));
+    }
+    let mut bytes = Vec::new();
+    nanorust_syntax::crate_table::encode(&table, &mut bytes);
+    let record = nanorust_syntax::crate_table::Record::parse(&bytes)
+        .map_err(|error| violation("SyntaxCrateRecord", seed, format!("{error:?}"), ""))?;
+    let mut changes = Vec::new();
+    nanorust_syntax::crate_table::diff(&record, &record, &mut changes);
+    if !changes.is_empty() || record.entry_count() != table.entries.len() {
+        return Err(violation("SyntaxCrateRecord", seed, "a record differs from itself".to_string(), ""));
+    }
+    stats.programs += 1;
     Ok(())
 }

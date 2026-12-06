@@ -78,6 +78,7 @@ pub enum Canary {
     LinkRelativeAddend,
     SyntaxCallSpan,
     SyntaxLayoutIgnoresColumns,
+    SyntaxModuleDirIgnoresParent,
     LtoPruneIgnoresKeep,
     OptParallelStaleCost,
     NoopIgnoresTimes,
@@ -182,6 +183,7 @@ impl Canary {
         Canary::LinkRelativeAddend,
         Canary::SyntaxCallSpan,
         Canary::SyntaxLayoutIgnoresColumns,
+        Canary::SyntaxModuleDirIgnoresParent,
         Canary::LtoPruneIgnoresKeep,
         Canary::OptParallelStaleCost,
         Canary::NoopIgnoresTimes,
@@ -192,6 +194,7 @@ impl Canary {
             Canary::None => "none",
             Canary::SyntaxCallSpan => "syntax-call-span",
             Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
+            Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
             Canary::SimMiscompilesRelease => "sim-miscompiles-release",
             Canary::SimMiscompilesNanorust => "sim-miscompiles-nanorust",
             Canary::SimReducerKeepsEverything => "sim-reducer-keeps-everything",
@@ -261,7 +264,7 @@ impl Canary {
             Canary::SimMiscompilesRelease | Canary::SimMiscompilesNanorust | Canary::CguSplitKeepsInternal | Canary::LinkRelativeAddend => {
                 Check::RustPrograms
             }
-            Canary::SyntaxCallSpan | Canary::SyntaxLayoutIgnoresColumns => Check::Syntax,
+            Canary::SyntaxCallSpan | Canary::SyntaxLayoutIgnoresColumns | Canary::SyntaxModuleDirIgnoresParent => Check::Syntax,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptFold
             | Canary::OptDce
