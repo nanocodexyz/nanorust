@@ -218,12 +218,11 @@ struct Emitter {
     locs: Vec<Loc>,
     outgoing: usize,
     rax: Option<i32>,
-    pending: Option<i32>,
-    keep: Option<i32>,
-    uses: Vec<u32>,
     defs: Vec<Def>,
+    def_stamps: Vec<u32>,
     stored: Vec<u32>,
     epoch: u32,
+    serial: u32,
     fuse: Option<i32>,
     flags: Option<u8>,
 }
@@ -256,12 +255,11 @@ impl Emitter {
             locs: Vec::new(),
             outgoing: 0,
             rax: None,
-            pending: None,
-            keep: None,
-            uses: Vec::new(),
             defs: Vec::new(),
+            def_stamps: Vec::new(),
             stored: Vec::new(),
             epoch: 0,
+            serial: 0,
             fuse: None,
             flags: None,
         }
@@ -274,16 +272,7 @@ impl Emitter {
         };
         let chain = if shape == Shape::Store { disps[1] } else { disps[0] };
         let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
-        if let Some(pending) = self.pending.take()
-            && !(take && pending == chain)
-        {
-            self.spill(pending);
-        }
-        let keep = self.keep == Some(disps[2]) && stencil::chain_keep(shape, a);
-        let variant = usize::from(take) * stencil::IN_RAX + usize::from(keep) * stencil::KEEP;
-        if keep {
-            self.pending = Some(disps[2]);
-        }
+        let variant = usize::from(take) * stencil::IN_RAX;
         self.rax = (stencil::chain_keep(shape, a) || (shape == Shape::RegStore && a == STORE_RAX)).then_some(disps[2]);
         let stencil: Stencil = self.table.get(shape, a, b, variant);
         let base = self.code.len();
@@ -311,24 +300,15 @@ impl Emitter {
         }
     }
 
-    fn spill(&mut self, disp: i32) {
-        let stencil: Stencil = self.table.get(Shape::RegStore, STORE_RAX, 0, 0);
-        let base = self.code.len();
-        let start = stencil.start as usize;
-        self.code.extend_from_slice(&self.table.bytes[start..start + stencil.len as usize]);
-        let hole = self.table.holes[stencil.holes_start as usize];
-        let at = base + hole.at as usize;
-        self.code[at..at + 4].copy_from_slice(&disp.to_le_bytes());
-    }
-
-    fn settle(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            self.spill(pending);
+    fn def_of(&self, value: Value) -> Def {
+        if self.def_stamps[value.index()] == self.serial {
+            self.defs[value.index()]
+        } else {
+            Def::None
         }
     }
 
     fn jump(&mut self, cond: Option<u8>) -> u32 {
-        self.settle();
         match cond {
             None => self.code.push(0xe9),
             Some(cond) => self.code.extend_from_slice(&[0x0f, 0x80 + cond]),
@@ -394,37 +374,8 @@ impl Function<'_> {
         }
     }
 
-    fn chain_operand(&self, inst: Inst) -> Option<Value> {
-        let value = match self.body.insts[inst.index()] {
-            InstData::Binary { op, args } if !op.is_float() => {
-                let w = width_of(self.ty(args[0]))?;
-                let ok = match op {
-                    BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => w >= 2,
-                    BinaryOp::Umulhi | BinaryOp::Smulhi => w >= 2,
-                    _ => true,
-                };
-                ok.then_some(args[0])?
-            }
-            InstData::Icmp { args, .. } | InstData::Overflow { args, .. } => args[0],
-            InstData::Unary {
-                op: UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap,
-                arg,
-            } => arg,
-            InstData::Cast {
-                op: CastOp::Trunc | CastOp::Bitcast,
-                arg,
-                ..
-            } => arg,
-            InstData::Load { addr, .. } => addr,
-            InstData::Store { args, .. } => args[0],
-            InstData::Brif { cond, .. } => cond,
-            _ => return None,
-        };
-        Some(self.body.resolve(value))
-    }
-
     fn def(&self, e: &Emitter, value: Value) -> Def {
-        e.defs[self.body.resolve(value).index()]
+        e.def_of(self.body.resolve(value))
     }
 
     fn materialize(&self, e: &mut Emitter, value: Value) {
@@ -432,7 +383,7 @@ impl Function<'_> {
         if e.stored[value.index()] == e.epoch {
             return;
         }
-        match e.defs[value.index()] {
+        match e.def_of(value) {
             Def::None => return,
             def => self.put_def(e, def, slot(value)),
         }
@@ -468,7 +419,7 @@ impl Function<'_> {
         let mut value = self.body.resolve(value);
         let mut offset = i64::from(offset);
         for _ in 0..ADDR_CHAIN_MAX {
-            match e.defs[value.index()] {
+            match e.def_of(value) {
                 Def::Stack(disp) => {
                     if let Ok(total) = i32::try_from(offset + i64::from(disp)) {
                         return Addr::Slot(total);
@@ -558,7 +509,7 @@ impl Function<'_> {
                 }
             }
             InstData::Binary { .. }
-                if self.body.inst_results(inst).len() == 1 && matches!(e.defs[self.body.inst_results(inst)[0].index()], Def::Add(..)) =>
+                if self.body.inst_results(inst).len() == 1 && matches!(e.def_of(self.body.inst_results(inst)[0]), Def::Add(..)) =>
             {
                 return Ok(());
             }
@@ -714,7 +665,7 @@ impl Function<'_> {
                     .expect("float condition");
                 e.put(Shape::Fcmp, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
             }
-            InstData::Binary { .. } if results.len() == 1 && matches!(e.defs[results[0].index()], Def::Add(..)) => {}
+            InstData::Binary { .. } if results.len() == 1 && matches!(e.def_of(results[0]), Def::Add(..)) => {}
             InstData::Binary { op, args } if self.bin_imm(e, op, args).is_some() => {
                 let (index, imm) = self.bin_imm(e, op, args).expect("checked");
                 let w = width(self.ty(args[0]))?;
@@ -803,11 +754,11 @@ impl Function<'_> {
                 let index = cond_index(cond);
                 match self.cmp_imm(e, w, index, args[1]) {
                     Some(imm) => {
-                        let shape = if fused { Shape::IcmpImmFlags } else { Shape::IcmpImm };
+                        let shape = Shape::IcmpImm;
                         e.put(shape, index, w, [self.v(args[0]), 0, result, 0], imm, None);
                     }
                     None => {
-                        let shape = if fused { Shape::IcmpFlags } else { Shape::Icmp };
+                        let shape = Shape::Icmp;
                         e.put(shape, index, w, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
                     }
                 }
@@ -880,7 +831,7 @@ impl Function<'_> {
             }
             InstData::StackAddr { slot: stack, offset } => {
                 let (disp, over) = self.frame.slots[stack.index()];
-                if over == 0 && e.defs[results[0].index()] != Def::None {
+                if over == 0 && e.def_of(results[0]) != Def::None {
                 } else if over == 0 {
                     e.put(Shape::StackAddr, 0, 0, [disp + offset, 0, result, 0], 0, None);
                 } else {
@@ -1098,7 +1049,6 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.block_offsets.resize(body.blocks.len(), u32::MAX);
     e.outgoing = 0;
     e.rax = None;
-    e.pending = None;
     e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
     let frame_hole = e.code.len() - 4;
     let mut locs = std::mem::take(&mut e.locs);
@@ -1111,16 +1061,14 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         }
     }
     e.locs = locs;
-    e.uses.clear();
-    e.uses.resize(body.values.len(), 0);
-    e.defs.clear();
-    e.defs.resize(body.values.len(), Def::None);
-    e.stored.clear();
-    e.stored.resize(body.values.len(), 0);
-    e.epoch = 0;
+    e.serial = e.serial.wrapping_add(1).max(1);
+    if e.defs.len() < body.values.len() {
+        e.defs.resize(body.values.len(), Def::None);
+        e.def_stamps.resize(body.values.len(), 0);
+        e.stored.resize(body.values.len(), 0);
+    }
     for block in &body.layout {
         for inst in &body.blocks[block.index()].insts {
-            body.for_each_arg(*inst, |value| e.uses[body.resolve(value).index()] += 1);
             let def = match body.insts[inst.index()] {
                 InstData::Iconst { ty, imm } => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
@@ -1131,19 +1079,20 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                 InstData::Binary {
                     op: BinaryOp::Iadd,
                     args: [base, delta],
-                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => match e.defs[body.resolve(delta).index()] {
+                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => match e.def_of(body.resolve(delta)) {
                     Def::Const(imm) => imm32(imm).map_or(Def::None, |small| Def::Add(body.resolve(base), small)),
                     _ => Def::None,
                 },
                 _ => Def::None,
             };
             if def != Def::None {
-                e.defs[body.inst_results(*inst)[0].index()] = def;
+                let result = body.inst_results(*inst)[0];
+                e.defs[result.index()] = def;
+                e.def_stamps[result.index()] = e.serial;
             }
         }
     }
     for (position, block) in body.layout.iter().enumerate() {
-        e.settle();
         e.rax = None;
         e.flags = None;
         e.epoch += 1;
@@ -1151,23 +1100,17 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         f.next = body.layout.get(position + 1).copied();
         let insts = &body.blocks[block.index()].insts;
         for (index, inst) in insts.iter().enumerate() {
-            e.keep = match (body.inst_results(*inst), insts.get(index + 1)) {
-                ([result], Some(next)) if e.uses[result.index()] == 1 && f.chain_operand(*next) == Some(*result) => Some(slot(*result)),
-                _ => None,
-            };
             e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
                 (InstData::Icmp { .. }, Some(InstData::Brif { cond, .. })) => {
                     let result = body.inst_results(*inst)[0];
-                    (e.uses[result.index()] == 1 && body.resolve(cond) == result).then_some(slot(result))
+                    (body.resolve(cond) == result).then_some(slot(result))
                 }
                 _ => None,
             };
             f.prepare(e, *inst)?;
             f.inst(e, *inst)?;
-            e.keep = None;
             e.fuse = None;
         }
-        e.settle();
     }
     e.rax = None;
     f.next = None;
