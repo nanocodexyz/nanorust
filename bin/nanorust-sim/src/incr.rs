@@ -46,10 +46,13 @@ enum Edit {
     LockRewrite,
     ScriptRerun,
     BodyMix,
+    PmBody,
+    CrossMove,
+    CfgFlag,
 }
 
 impl Edit {
-    const RANDOM: [Edit; 28] = [
+    const RANDOM: [Edit; 31] = [
         Edit::Touch,
         Edit::Comment,
         Edit::Blank,
@@ -78,6 +81,9 @@ impl Edit {
         Edit::LockRewrite,
         Edit::ScriptRerun,
         Edit::BodyMix,
+        Edit::PmBody,
+        Edit::CrossMove,
+        Edit::CfgFlag,
     ];
 
     fn neutral(self) -> bool {
@@ -93,6 +99,8 @@ impl Edit {
             Edit::Version => 3,
             Edit::ScriptRerun => 1,
             Edit::BodyMix => 2,
+            Edit::PmBody | Edit::CrossMove => 3,
+            Edit::CfgFlag => 4,
             Edit::DeleteOutput | Edit::NewBin | Edit::DeleteBin => 1,
             Edit::SameSize => 2,
             Edit::Rename | Edit::Move | Edit::Literal => 2,
@@ -119,6 +127,10 @@ struct Knobs {
     bin: Option<u64>,
     patch: u64,
     rerun_lines: bool,
+    pm: u64,
+    moved_in_genlib: bool,
+    moved_value: u64,
+    cfg_flag: bool,
 }
 
 #[derive(Clone)]
@@ -153,6 +165,9 @@ impl Knobs {
         for extra in &self.extras {
             let _ = writeln!(out, "pub fn knob_extra_{extra}() -> u64 {{ {extra} }}");
         }
+        if !self.moved_in_genlib {
+            let _ = writeln!(out, "pub fn moved_value() -> u64 {{ {} }}", self.moved_value);
+        }
         out.push_str(extra);
         out
     }
@@ -170,8 +185,13 @@ const SIM_BLOCK_START: &str = "// sim knobs begin\n";
 const SIM_BLOCK_END: &str = "// sim knobs end\n";
 
 fn sim_block(knobs: &Knobs) -> String {
+    let moved = if knobs.moved_in_genlib {
+        format!("pub fn moved_value() -> u64 {{ {} }}\n", knobs.moved_value)
+    } else {
+        "pub use knobs::moved_value;\n".to_string()
+    };
     format!(
-        "{SIM_BLOCK_START}#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ knobs::knob_version().rotate_left(40) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
+        "{SIM_BLOCK_START}{moved}#[cfg(sim_flag)]\npub const SIM_CFG: u64 = 3;\n#[cfg(not(sim_flag))]\npub const SIM_CFG: u64 = 4;\n#[cfg(feature = \"flip\")]\npub const SIM_FLIP: u64 = 11;\n#[cfg(not(feature = \"flip\"))]\npub const SIM_FLIP: u64 = 5;\npub fn sim_knob() -> u64 {{ knobs::knob() ^ knobs::knob_env().rotate_left(8) ^ SIM_FLIP.rotate_left(16) ^ knobs::BUILT.rotate_left(32) ^ knobs::knob_version().rotate_left(40) ^ pm::sim_const!().rotate_left(44) ^ moved_value().rotate_left(50) ^ SIM_CFG.rotate_left(56) ^ {}.rotate_left(24) }}\n{SIM_BLOCK_END}",
         knobs.sig_call()
     )
 }
@@ -199,6 +219,10 @@ impl Workspace {
             bin: None,
             patch: 0,
             rerun_lines: true,
+            pm: 13,
+            moved_in_genlib: false,
+            moved_value: 21,
+            cfg_flag: false,
         };
         let library = format!("{library}\n{}", sim_block(&knobs));
         let binary = binary.replacen("fn main() {\n", &format!("fn main() {{\n{}", knob_line(&knobs)), 1);
@@ -225,7 +249,7 @@ impl Workspace {
             (
                 "Cargo.toml".to_string(),
                 format!(
-                    "[workspace]\nmembers = [\"knobs\", \"genlib\", \"main\"]\nresolver = \"2\"\n\n[profile.{profile}]\nopt-level = {}\noverflow-checks = {overflow_checks}\ncodegen-units = {codegen_units}\ndebug = {debuginfo}\n",
+                    "[workspace]\nmembers = [\"knobs\", \"pm\", \"genlib\", \"main\"]\nresolver = \"2\"\n\n[profile.{profile}]\nopt-level = {}\noverflow-checks = {overflow_checks}\ncodegen-units = {codegen_units}\ndebug = {debuginfo}\n",
                     if optimize { 3 } else { 0 }
                 ),
             ),
@@ -247,8 +271,19 @@ impl Workspace {
             ),
             ("knobs/src/lib.rs".to_string(), self.knobs.source(&self.knobs_extra)),
             (
+                "pm/Cargo.toml".to_string(),
+                "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n".to_string(),
+            ),
+            (
+                "pm/src/lib.rs".to_string(),
+                format!(
+                    "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn sim_const(_input: TokenStream) -> TokenStream {{\n    \"{}u64\".parse().unwrap()\n}}\n",
+                    self.knobs.pm
+                ),
+            ),
+            (
                 "genlib/Cargo.toml".to_string(),
-                "[package]\nname = \"genlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nknobs = { path = \"../knobs\" }\n\n[features]\nflip = []\n".to_string(),
+                "[package]\nname = \"genlib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nknobs = { path = \"../knobs\" }\npm = { path = \"../pm\" }\n\n[features]\nflip = []\n".to_string(),
             ),
             ("genlib/src/lib.rs".to_string(), self.library.clone()),
             (
@@ -406,6 +441,20 @@ fn apply(edit: Edit, workspace: &mut Workspace, prng: &mut Prng, step: u64) -> b
             let start = starts[prng.index(starts.len())];
             let at = start + workspace.library[start..].find('\n').expect("header line") + 1;
             workspace.library.insert_str(at, &format!("    *h = mix(*h, {});\n", 1000 + step));
+            true
+        }
+        Edit::PmBody => {
+            workspace.knobs.pm += 1 + prng.below(5);
+            true
+        }
+        Edit::CrossMove => {
+            workspace.knobs.moved_in_genlib = !workspace.knobs.moved_in_genlib;
+            workspace.knobs.moved_value += 1;
+            workspace.refresh();
+            true
+        }
+        Edit::CfgFlag => {
+            workspace.knobs.cfg_flag = !workspace.knobs.cfg_flag;
             true
         }
         Edit::Version => {
@@ -673,6 +722,11 @@ impl Runner<'_> {
             .env("CARGO_TARGET_DIR", target);
         if self.optimize {
             command.arg("--release");
+        }
+        if knobs.cfg_flag {
+            command.env("RUSTFLAGS", "--cfg sim_flag");
+        } else {
+            command.env_remove("RUSTFLAGS");
         }
         for (name, value) in [(ENV_KNOB, &knobs.env), (BUILD_ENV_KNOB, &knobs.build_env)] {
             match value {
