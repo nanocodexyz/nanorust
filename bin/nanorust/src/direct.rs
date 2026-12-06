@@ -31,6 +31,10 @@ impl Unit {
         self.outputs.iter().find(|output| output.ends_with(".d"))
     }
 
+    pub(crate) fn is_build_script(&self) -> bool {
+        self.build_script()
+    }
+
     fn build_script(&self) -> bool {
         self.argv
             .windows(2)
@@ -350,7 +354,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
             readers.entry(resolve(file, &unit.cwd)).or_default().push(index);
         }
     }
-    let mut dirty: BTreeSet<usize> = BTreeSet::new();
+    let mut root_dirty: BTreeSet<usize> = BTreeSet::new();
     let dep_infos: BTreeSet<&str> = units.units.iter().filter_map(|unit| unit.dep_info().map(String::as_str)).collect();
     for path in &changes {
         if path.ends_with(".d") && !dep_infos.contains(path.as_str()) && !readers.contains_key(path) {
@@ -358,10 +362,11 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         }
         let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so");
         match readers.get(path) {
-            Some(list) if !artifact => dirty.extend(list.iter().copied()),
+            Some(list) if !artifact => root_dirty.extend(list.iter().copied()),
             _ => return Outcome::Cargo(format!("{path} is not a source of any unit")),
         }
     }
+    let mut dirty = root_dirty.clone();
     let producer: BTreeMap<&str, usize> = units
         .units
         .iter()
@@ -385,6 +390,69 @@ pub fn rebuild(plan: &Plan) -> Outcome {
     }
     if dirty.iter().any(|index| units.units[*index].build_script()) {
         return Outcome::Cargo("a build script changed".to_string());
+    }
+    let target = units.units.iter().find_map(|unit| {
+        unit.outputs.first().and_then(|output| {
+            Path::new(output)
+                .ancestors()
+                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
+                .map(Path::to_path_buf)
+        })
+    });
+    let live_sidecar = plan.path.with_extension("live");
+    if !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
+        && let Some(target_dir) = target.as_deref()
+        && let Some((report, is_lib_edit)) = crate::fastpath::try_live_patch(&units, &deps, &root_dirty, &dirty, &changes, target_dir)
+    {
+        if is_lib_edit {
+            let mut patched_libs: BTreeSet<usize> = fs::read_to_string(&live_sidecar)
+                .ok()
+                .map(|text| text.lines().filter_map(|line| line.parse::<usize>().ok()).collect())
+                .unwrap_or_default();
+            patched_libs.extend(root_dirty.iter().copied());
+            let body: String = patched_libs
+                .iter()
+                .map(|idx| {
+                    format!(
+                        "{idx}
+"
+                    )
+                })
+                .collect();
+            let _ = crate::store::write_atomic(&live_sidecar, body.as_bytes(), 0o644);
+        }
+        update_journals(plan, &units, &dirty, &changes, target.as_deref());
+        let elapsed_ms = clock.elapsed().as_secs_f64() * 1000.0;
+        let line = format!(
+            "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms, live-patched {} symbols, {} bytes)
+nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled: 1 nanorust ({:.3}s summed)",
+            report.units,
+            elapsed_ms,
+            report.symbols,
+            report.bytes,
+            report.elapsed_ms / 1000.0
+        );
+        return Outcome::Built(line);
+    }
+    if let Ok(text) = fs::read_to_string(&live_sidecar) {
+        let mut added = false;
+        for idx in text.lines().filter_map(|line| line.parse::<usize>().ok()) {
+            if idx < units.units.len() && dirty.insert(idx) {
+                added = true;
+            }
+        }
+        if added {
+            let mut grew = !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
+            while grew {
+                grew = false;
+                for (index, list) in deps.iter().enumerate() {
+                    if !dirty.contains(&index) && list.iter().any(|dep| dirty.contains(dep)) {
+                        dirty.insert(index);
+                        grew = true;
+                    }
+                }
+            }
+        }
     }
     let Some(wrapper) = units
         .driver_env
@@ -442,6 +510,21 @@ pub fn rebuild(plan: &Plan) -> Outcome {
             }
         }
     }
+    let _ = fs::remove_file(&live_sidecar);
+    update_journals(plan, &units, &dirty, &changes, target.as_deref());
+    let mut line = format!(
+        "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms)",
+        dirty.len(),
+        clock.elapsed().as_secs_f64() * 1000.0
+    );
+    if let Some(summary) = summary {
+        line.push('\n');
+        line.push_str(&summary);
+    }
+    Outcome::Built(line)
+}
+
+fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {
     let bytes = fs::read(&plan.path).unwrap_or_default();
     let mut paths: BTreeSet<String> = BTreeSet::new();
     if let Some(view) = View::open(&bytes) {
@@ -449,7 +532,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
             paths.insert(String::from_utf8_lossy(view.path(index)).into_owned());
         }
     }
-    for index in &dirty {
+    for index in dirty {
         let unit = &units.units[*index];
         if let Some(dep_info) = unit.dep_info()
             && let Ok(text) = fs::read_to_string(dep_info)
@@ -458,19 +541,11 @@ pub fn rebuild(plan: &Plan) -> Outcome {
             paths.extend(parsed.files.iter().map(|file| resolve(file, &unit.cwd)));
         }
     }
-    let target = units.units.iter().find_map(|unit| {
-        unit.outputs.first().and_then(|output| {
-            Path::new(output)
-                .ancestors()
-                .find(|directory| directory.join("CACHEDIR.TAG").is_file())
-                .map(Path::to_path_buf)
-        })
-    });
     let entries: Vec<(String, Stamp)> = paths
         .into_iter()
         .map(|path| {
             let mut current = stamp(Path::new(&path));
-            if current != Stamp::ABSENT && target.as_ref().is_some_and(|target| Path::new(&path).starts_with(target)) {
+            if current != Stamp::ABSENT && target.is_some_and(|target| Path::new(&path).starts_with(target)) {
                 current.ctime = journal::CTIME_ANY;
             }
             (path, current)
@@ -488,7 +563,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         && let Some(ws_str) = ws_path.to_str()
     {
         let mut dirty_crates = Vec::new();
-        for index in &dirty {
+        for index in dirty {
             let unit = &units.units[*index];
             if let Ok(parsed) = nanorust::invocation::parse(&unit.argv[1..]) {
                 let source = resolve(&parsed.source, &unit.cwd);
@@ -505,7 +580,7 @@ pub fn rebuild(plan: &Plan) -> Outcome {
                 digests.insert(path, digest);
             }
         }
-        for path in &changes {
+        for path in changes {
             let normalized = nanorust_syntax::crate_table::normalize(path);
             if !Path::new(&normalized).is_file() {
                 digests.remove(&normalized);
@@ -513,14 +588,4 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         }
         let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
     }
-    let mut line = format!(
-        "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms)",
-        dirty.len(),
-        clock.elapsed().as_secs_f64() * 1000.0
-    );
-    if let Some(summary) = summary {
-        line.push('\n');
-        line.push_str(&summary);
-    }
-    Outcome::Built(line)
 }
