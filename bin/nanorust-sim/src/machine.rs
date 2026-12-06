@@ -424,3 +424,460 @@ pub fn check_stencils(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     }
     Ok(())
 }
+
+pub const PINNED_STENCILS_PER_SEED: u64 = 6;
+pub const PINNED_SEED_STRIDE: u64 = 4;
+pub const PINNED_FRAME_BYTES: i32 = 0x108;
+pub const PINNED_SLOT_BASE: i32 = 0x40;
+pub const PINNED_RESULT_OFFSET: i32 = 0xD0;
+pub const PINNED_SENTINEL_BASE: i64 = 0x0A5A_0000;
+
+const PINNABLE: [nanorust_x86_64::Gpr; 8] = [
+    nanorust_x86_64::Gpr::Rax,
+    nanorust_x86_64::Gpr::Rcx,
+    nanorust_x86_64::Gpr::Rdx,
+    nanorust_x86_64::Gpr::Rsi,
+    nanorust_x86_64::Gpr::Rdi,
+    nanorust_x86_64::Gpr::R8,
+    nanorust_x86_64::Gpr::R9,
+    nanorust_x86_64::Gpr::R10,
+];
+
+fn pinned_shapes() -> Vec<nanorust_x86_64::stencil::Shape> {
+    use nanorust_ir::{BinaryOp, CastOp, IntCC, Type, UnaryOp};
+    use nanorust_x86_64::stencil::Shape;
+    let mut shapes = Vec::new();
+    for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+        for op in [
+            BinaryOp::Iadd,
+            BinaryOp::Isub,
+            BinaryOp::Imul,
+            BinaryOp::Band,
+            BinaryOp::Bor,
+            BinaryOp::Bxor,
+            BinaryOp::Ishl,
+            BinaryOp::Ushr,
+            BinaryOp::Sshr,
+            BinaryOp::Udiv,
+            BinaryOp::Sdiv,
+            BinaryOp::Urem,
+            BinaryOp::Srem,
+        ] {
+            shapes.push(Shape::Binary { op, ty });
+        }
+        for cond in [IntCC::Eq, IntCC::Ne, IntCC::Slt, IntCC::Ult, IntCC::Sge, IntCC::Ugt] {
+            shapes.push(Shape::Icmp { cond, ty });
+        }
+        shapes.push(Shape::Unary { op: UnaryOp::Ineg, ty });
+        shapes.push(Shape::Unary { op: UnaryOp::Bnot, ty });
+        shapes.push(Shape::Select { ty });
+        shapes.push(Shape::Copy { ty });
+    }
+    shapes.push(Shape::Const {
+        ty: Type::I64,
+        wide: false,
+    });
+    shapes.push(Shape::Const {
+        ty: Type::I32,
+        wide: false,
+    });
+    for (op, from, to) in [
+        (CastOp::Zext, Type::I8, Type::I64),
+        (CastOp::Sext, Type::I32, Type::I64),
+        (CastOp::Sext, Type::I8, Type::I32),
+        (CastOp::Trunc, Type::I64, Type::I16),
+    ] {
+        shapes.push(Shape::Cast { op, from, to });
+    }
+    shapes
+}
+
+fn shape_types(shape: &nanorust_x86_64::stencil::Shape) -> (Vec<nanorust_ir::Type>, nanorust_ir::Type) {
+    use nanorust_ir::Type;
+    use nanorust_x86_64::stencil::Shape;
+    match shape {
+        Shape::Binary { ty, .. } => (vec![*ty, *ty], *ty),
+        Shape::Unary { ty, .. } | Shape::Copy { ty } => (vec![*ty], *ty),
+        Shape::Icmp { ty, .. } => (vec![*ty, *ty], Type::I8),
+        Shape::Select { ty } => (vec![Type::I8, *ty, *ty], *ty),
+        Shape::Const { ty, .. } => (Vec::new(), *ty),
+        Shape::Cast { from, to, .. } => (vec![*from], *to),
+        _ => unreachable!("only value shapes are executed"),
+    }
+}
+
+fn width_mask(ty: nanorust_ir::Type) -> u64 {
+    match ty.bits() {
+        64 => u64::MAX,
+        bits => (1u64 << bits) - 1,
+    }
+}
+
+fn pinned_wrapper(stencil: &nanorust_x86_64::stencil::Stencil, places: &[nanorust_x86_64::stencil::Place], imm: i64) -> Vec<u8> {
+    use nanorust_x86_64::inst::{AluOp, Inst, Label, Mem};
+    use nanorust_x86_64::stencil::Place;
+    use nanorust_x86_64::{Cond, Gpr, Width};
+    let gpr_of = |place: &Place| match place {
+        Place::Reg(preg) => Some(Gpr::from_number(preg.hardware())),
+        Place::Slot => None,
+    };
+    let operands = places.len() - 1;
+    let all: [Gpr; 15] = [
+        Gpr::Rax,
+        Gpr::Rcx,
+        Gpr::Rdx,
+        Gpr::Rbx,
+        Gpr::Rbp,
+        Gpr::Rsi,
+        Gpr::Rdi,
+        Gpr::R8,
+        Gpr::R9,
+        Gpr::R10,
+        Gpr::R11,
+        Gpr::R12,
+        Gpr::R13,
+        Gpr::R14,
+        Gpr::R15,
+    ];
+    let saved = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
+    let sentinel = |gpr: Gpr| PINNED_SENTINEL_BASE + 0x101 * i64::from(gpr.number());
+    let at = |offset: i32| Mem::base(Gpr::Rsp, offset);
+    let slot = |index: usize| PINNED_SLOT_BASE + 16 * index as i32;
+    let mut slots: Vec<u32> = (0..places.len()).map(|index| slot(index) as u32).collect();
+    slots.resize(nanorust_x86_64::stencil::STENCIL_OPERANDS_MAX, 0);
+    let body = nanorust_x86_64::stencil::patch(stencil, &slots, imm);
+    let mut prologue = nanorust_x86_64::Encoder::new();
+    for gpr in saved {
+        prologue.emit(&Inst::Push { src: gpr });
+    }
+    prologue.emit(&Inst::AluRI {
+        op: AluOp::Sub,
+        width: Width::W64,
+        dst: Gpr::Rsp,
+        imm: PINNED_FRAME_BYTES,
+    });
+    for (index, gpr) in [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8].into_iter().enumerate() {
+        prologue.emit(&Inst::Store {
+            width: Width::W64,
+            dst: at(8 * index as i32),
+            src: gpr,
+        });
+    }
+    for (index, place) in places[..operands].iter().enumerate() {
+        if *place == Place::Slot {
+            prologue.emit(&Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: at(8 * index as i32),
+            });
+            prologue.emit(&Inst::Store {
+                width: Width::W64,
+                dst: at(slot(index)),
+                src: Gpr::Rax,
+            });
+        }
+    }
+    for gpr in all {
+        prologue.emit(&Inst::MovRI {
+            width: Width::W64,
+            dst: gpr,
+            imm: sentinel(gpr),
+        });
+    }
+    for (index, place) in places[..operands].iter().enumerate() {
+        if let Some(gpr) = gpr_of(place) {
+            prologue.emit(&Inst::Load {
+                width: Width::W64,
+                dst: gpr,
+                src: at(8 * index as i32),
+            });
+        }
+    }
+    assert!(prologue.finish().is_ok(), "the wrapper prologue encodes");
+    let mut epilogue = nanorust_x86_64::Encoder::new();
+    epilogue.labels_reserve(2);
+    let fail = Label(0);
+    let done = Label(1);
+    match gpr_of(&places[operands]) {
+        Some(gpr) => epilogue.emit(&Inst::Store {
+            width: Width::W64,
+            dst: at(PINNED_RESULT_OFFSET),
+            src: gpr,
+        }),
+        None => {
+            epilogue.emit(&Inst::Store {
+                width: Width::W64,
+                dst: at(PINNED_RESULT_OFFSET - 8),
+                src: Gpr::Rax,
+            });
+            epilogue.emit(&Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: at(slot(operands)),
+            });
+            epilogue.emit(&Inst::Store {
+                width: Width::W64,
+                dst: at(PINNED_RESULT_OFFSET),
+                src: Gpr::Rax,
+            });
+            epilogue.emit(&Inst::Load {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: at(PINNED_RESULT_OFFSET - 8),
+            });
+        }
+    }
+    let writes = if nanorust_sim_core::armed(nanorust_sim_core::Canary::X86StencilPinnedWrites) {
+        let mut only = nanorust_x86_64::stencil::PRegSet::EMPTY;
+        if let Place::Reg(preg) = places[operands] {
+            only.insert(preg);
+        }
+        only
+    } else {
+        stencil.writes
+    };
+    for gpr in all {
+        if writes.contains(nanorust_x86_64::minst::gpr_preg(gpr)) {
+            continue;
+        }
+        let pinned = places[..operands].iter().position(|place| gpr_of(place) == Some(gpr));
+        match pinned {
+            Some(index) => epilogue.emit(&Inst::AluRM {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: gpr,
+                src: at(8 * index as i32),
+            }),
+            None => epilogue.emit(&Inst::AluRI {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: gpr,
+                imm: sentinel(gpr) as i32,
+            }),
+        }
+        epilogue.emit(&Inst::Jcc {
+            cond: Cond::Ne,
+            target: fail,
+        });
+    }
+    epilogue.emit(&Inst::Load {
+        width: Width::W64,
+        dst: Gpr::Rax,
+        src: at(PINNED_RESULT_OFFSET),
+    });
+    epilogue.emit(&Inst::Load {
+        width: Width::W64,
+        dst: Gpr::R8,
+        src: at(32),
+    });
+    epilogue.emit(&Inst::Store {
+        width: Width::W64,
+        dst: Mem::base(Gpr::R8, 0),
+        src: Gpr::Rax,
+    });
+    epilogue.emit(&Inst::StoreI {
+        width: Width::W64,
+        dst: Mem::base(Gpr::R8, 8),
+        imm: 0,
+    });
+    epilogue.emit(&Inst::Jmp { target: done });
+    epilogue.bind(fail);
+    epilogue.emit(&Inst::Load {
+        width: Width::W64,
+        dst: Gpr::R8,
+        src: at(32),
+    });
+    epilogue.emit(&Inst::StoreI {
+        width: Width::W64,
+        dst: Mem::base(Gpr::R8, 8),
+        imm: 1,
+    });
+    epilogue.bind(done);
+    epilogue.emit(&Inst::AluRI {
+        op: AluOp::Add,
+        width: Width::W64,
+        dst: Gpr::Rsp,
+        imm: PINNED_FRAME_BYTES,
+    });
+    for gpr in saved.iter().rev() {
+        epilogue.emit(&Inst::Pop { dst: *gpr });
+    }
+    epilogue.emit(&Inst::Ret);
+    assert!(epilogue.finish().is_ok(), "the wrapper epilogue encodes");
+    let mut code = prologue.bytes.clone();
+    code.extend_from_slice(&body);
+    code.extend_from_slice(&epilogue.bytes);
+    code
+}
+
+pub fn check_pinned_stencils(seed: u64, work: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    use nanorust_x86_64::stencil::{Pins, Place, Shape, compile_pinned, reference_module};
+    if !seed.is_multiple_of(PINNED_SEED_STRIDE) {
+        return Ok(());
+    }
+    let shapes = pinned_shapes();
+    let mut state = seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut cases: Vec<PinnedCase> = Vec::new();
+    for case in 0..PINNED_STENCILS_PER_SEED {
+        let shape = shapes[(next() % shapes.len() as u64) as usize].clone();
+        let (inputs, result) = shape_types(&shape);
+        let mut places: Vec<Place> = Vec::new();
+        for position in 0..=inputs.len() {
+            let mut place = if next() % 4 == 0 {
+                Place::Slot
+            } else {
+                Place::Reg(nanorust_x86_64::minst::gpr_preg(
+                    PINNABLE[(next() % PINNABLE.len() as u64) as usize],
+                ))
+            };
+            if position < inputs.len() && place != Place::Slot && places.contains(&place) {
+                place = Place::Slot;
+            }
+            places.push(place);
+        }
+        let mut scratch = nanorust_x86_64::stencil::PRegSet::EMPTY;
+        for gpr in PINNABLE {
+            if next() % 3 == 0 {
+                scratch.insert(nanorust_x86_64::minst::gpr_preg(gpr));
+            }
+        }
+        let stencil = match compile_pinned(
+            &shape,
+            &Pins {
+                places: places.clone(),
+                scratch,
+            },
+        ) {
+            Ok(stencil) => stencil,
+            Err(error) => {
+                stats.skipped.insert(format!("pinned stencil: {}", error.what));
+                continue;
+            }
+        };
+        let mut values: Vec<u64> = inputs.iter().map(|_| next()).collect();
+        if let Shape::Binary { op, ty } = &shape {
+            use nanorust_ir::BinaryOp;
+            if matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem) {
+                values[0] = (values[0] & width_mask(*ty)) >> 2;
+                values[1] = (values[1] % 100) + 1;
+            }
+        }
+        if let Shape::Select { .. } = &shape {
+            values[0] &= 1;
+        }
+        let imm = (next() % 0x7fff_0000) as i64;
+        let reference = reference_module(&shape, imm).map_err(|error| violation(Check::Encodings, "PinnedReference", seed, error.what))?;
+        let mut interp = nanorust_interp::Interp::new(&reference, nanorust_interp::BasicHost::default(), 1_000_000)
+            .map_err(|error| violation(Check::Encodings, "PinnedReference", seed, format!("{error:?}")))?;
+        let args: Vec<u128> = values
+            .iter()
+            .zip(&inputs)
+            .map(|(value, ty)| u128::from(*value & width_mask(*ty)))
+            .collect();
+        let expected = interp
+            .call_by_name("__stencil", &args)
+            .map_err(|error| violation(Check::Encodings, "PinnedReference", seed, format!("{shape:?}: {error:?}")))?;
+        let expected = expected.first().copied().unwrap_or(0) as u64 & width_mask(result);
+        let code = pinned_wrapper(&stencil, &places, imm);
+        cases.push((
+            format!("w{case}"),
+            code,
+            values,
+            result,
+            expected,
+            format!("{shape:?} {places:?} writes {:x}", stencil.writes.0),
+        ));
+    }
+    if cases.is_empty() {
+        return Ok(());
+    }
+    let dir = work.join(format!("pinned-{seed}"));
+    std::fs::create_dir_all(&dir).map_err(|error| violation(Check::Encodings, "Harness", seed, format!("mkdir: {error}")))?;
+    let mut source = String::from("#include <stdint.h>\n#include <stdio.h>\n__asm__(\".text\\n\"\n");
+    for (name, code, _, _, _, _) in &cases {
+        let bytes: Vec<String> = code.iter().map(|byte| format!("{byte}")).collect();
+        source.push_str(&format!(
+            "\".p2align 4\\n.globl {name}\\n{name}:\\n.byte {}\\n\"\n",
+            bytes.join(",")
+        ));
+    }
+    source.push_str(");\n");
+    for (name, _, _, _, _, _) in &cases {
+        source.push_str(&format!(
+            "extern void {name}(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t *);\n"
+        ));
+    }
+    source.push_str("int main(void) {\n    uint64_t out[2];\n");
+    for (name, _, values, _, _, _) in &cases {
+        let mut args: Vec<String> = values.iter().map(|value| format!("0x{value:x}ull")).collect();
+        args.resize(4, "0".to_string());
+        source.push_str(&format!(
+            "    out[0] = 0; out[1] = 2; {name}({}, out); printf(\"%llx %llx\\n\", (unsigned long long)out[0], (unsigned long long)out[1]);\n",
+            args.join(", ")
+        ));
+    }
+    source.push_str("    return 0;\n}\n");
+    let result = run_pinned(seed, &dir, &source, &cases, stats);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+type PinnedCase = (String, Vec<u8>, Vec<u64>, nanorust_ir::Type, u64, String);
+
+fn run_pinned(seed: u64, dir: &Path, source: &str, cases: &[PinnedCase], stats: &mut Stats) -> Result<(), Violation> {
+    std::fs::write(dir.join("pinned.c"), source)
+        .map_err(|error| violation(Check::Encodings, "Harness", seed, format!("write: {error}")))?;
+    let mut link = Command::new("cc");
+    link.current_dir(dir).args(["-O0", "-o", "pinned", "pinned.c"]);
+    let linked = run_command(&mut link, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    if linked.status != "exit 0" {
+        return Err(violation(
+            Check::Encodings,
+            "Harness",
+            seed,
+            format!("cc: {}", linked.stderr.lines().take(4).collect::<Vec<_>>().join(" | ")),
+        ));
+    }
+    let mut run = Command::new(dir.join("pinned"));
+    let outcome = run_command(&mut run, Duration::from_secs(TOOL_TIMEOUT_SECONDS))
+        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    let lines: Vec<&str> = outcome.stdout.lines().collect();
+    for (index, (_, _, values, result, expected, describe)) in cases.iter().enumerate() {
+        let Some(line) = lines.get(index) else {
+            return Err(violation(
+                Check::Encodings,
+                "PinnedStencilCrash",
+                seed,
+                format!("{describe} {values:x?}: {}", outcome.status),
+            ));
+        };
+        let mut fields = line.split(' ').map(|field| u64::from_str_radix(field, 16).unwrap_or(u64::MAX));
+        let got = fields.next().unwrap_or(u64::MAX) & width_mask(*result);
+        let flag = fields.next().unwrap_or(u64::MAX);
+        if flag != 0 {
+            return Err(violation(
+                Check::Encodings,
+                "PinnedStencilClobbers",
+                seed,
+                format!("{describe} {values:x?}: a register outside writes changed"),
+            ));
+        }
+        if got != *expected {
+            return Err(violation(
+                Check::Encodings,
+                "PinnedStencilMismatch",
+                seed,
+                format!("{describe} {values:x?}: got {got:x}, interpreter {expected:x}"),
+            ));
+        }
+        stats.encoded += 1;
+    }
+    Ok(())
+}

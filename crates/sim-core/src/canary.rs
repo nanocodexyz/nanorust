@@ -56,6 +56,7 @@ pub enum Canary {
     X86ZextAliasesAnyValue,
     X86StencilHoleOffset,
     X86ForwardWrongTarget,
+    X86StencilPinnedWrites,
     Aarch64NeonQBit,
     Aarch64PairRegisters,
     Aarch64CrcPolynomial,
@@ -165,6 +166,7 @@ impl Canary {
         Canary::X86ZextAliasesAnyValue,
         Canary::X86StencilHoleOffset,
         Canary::X86ForwardWrongTarget,
+        Canary::X86StencilPinnedWrites,
         Canary::Aarch64NeonQBit,
         Canary::Aarch64PairRegisters,
         Canary::Aarch64CrcPolynomial,
@@ -240,6 +242,7 @@ impl Canary {
             Canary::X86ZextAliasesAnyValue => "x86-zext-aliases-any-value",
             Canary::X86StencilHoleOffset => "x86-stencil-hole-offset",
             Canary::X86ForwardWrongTarget => "x86-forward-wrong-target",
+            Canary::X86StencilPinnedWrites => "x86-stencil-pinned-writes",
             Canary::Aarch64NeonQBit => "aarch64-neon-q-bit",
             Canary::Aarch64PairRegisters => "aarch64-pair-registers",
             Canary::Aarch64CrcPolynomial => "aarch64-crc-polynomial",
@@ -312,6 +315,7 @@ impl Canary {
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset
+            | Canary::X86StencilPinnedWrites
             | Canary::Aarch64NeonQBit
             | Canary::Aarch64PairRegisters
             | Canary::Aarch64CrcPolynomial

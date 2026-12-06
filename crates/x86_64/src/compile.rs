@@ -1,11 +1,11 @@
 use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
-use crate::lower::{Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::lower::{ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, classify_params, classify_returns, unsupported};
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
-use nanorust_codegen::{Allocation, Allocator, MachineEnv, RegClass};
+use nanorust_codegen::{Allocation, Allocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
@@ -25,6 +25,7 @@ pub const ALLOCATABLE_GPRS: [Gpr; 13] = [
     Gpr::R15,
 ];
 pub const SCRATCH_GPR: Gpr = Gpr::R11;
+pub const STENCIL_REGISTERS_MIN: usize = 4;
 pub const SCRATCH_XMM: u8 = 15;
 pub const FUNCTION_ALIGN_BYTES: u64 = 16;
 
@@ -69,7 +70,106 @@ pub enum Phase {
     Allocated,
 }
 
+pub struct StencilRewire {
+    pub inputs: Vec<PReg>,
+    pub output: Option<PReg>,
+    pub scratch: Option<PRegSet>,
+}
+
+fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, rewire: &StencilRewire) -> Lowered<()> {
+    let sig = &module.func(id).sig;
+    let params = classify_params(&sig.params)?;
+    let mut map: Vec<(PReg, PReg)> = Vec::new();
+    for (loc, pin) in params.locs.iter().zip(&rewire.inputs) {
+        match *loc {
+            ArgLoc::Int(gpr) => map.push((gpr_preg(gpr), *pin)),
+            ArgLoc::Float(number) => map.push((xmm_preg(number), *pin)),
+            _ => return unsupported("stencil input in an unsupported ABI location"),
+        }
+    }
+    if params.locs.len() != rewire.inputs.len() {
+        return unsupported("stencil inputs and parameters differ");
+    }
+    let returns = classify_returns(&sig.returns)?;
+    let mut back: Option<(PReg, PReg)> = None;
+    if let Some(pin) = rewire.output {
+        back = match returns.first() {
+            Some(ArgLoc::Int(gpr)) => Some((gpr_preg(*gpr), pin)),
+            Some(ArgLoc::Float(number)) => Some((xmm_preg(*number), pin)),
+            _ => return unsupported("stencil output in an unsupported ABI location"),
+        };
+    }
+    let entry = func.blocks[0];
+    for index in entry.insts_start..entry.insts_end {
+        let MInst::Copy { src, .. } = &mut func.insts[index as usize] else {
+            break;
+        };
+        let Reg::Physical(preg) = *src else {
+            break;
+        };
+        if let Some(&(_, pin)) = map.iter().find(|(from, _)| *from == preg) {
+            *src = Reg::Physical(pin);
+        }
+    }
+    if let Some((from, pin)) = back {
+        for index in 0..func.insts.len() {
+            if let MInst::Ret { uses } = &mut func.insts[index] {
+                let mut renamed = PRegSet::EMPTY;
+                for preg in uses.iter() {
+                    renamed.insert(if preg == from { pin } else { preg });
+                }
+                *uses = renamed;
+                let mut at = index;
+                while at > 0 {
+                    at -= 1;
+                    let MInst::Copy { dst, .. } = &mut func.insts[at] else {
+                        break;
+                    };
+                    if *dst == Reg::Physical(from) {
+                        *dst = Reg::Physical(pin);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
+    let mut writes = PRegSet::EMPTY;
+    let mut operands: Vec<nanorust_codegen::Operand> = Vec::new();
+    for (index, inst) in func.insts.iter().enumerate() {
+        operands.clear();
+        inst.collect_operands(&mut operands);
+        let pregs = allocation.inst_pregs(index as u32);
+        if let MInst::Copy { .. } = inst
+            && pregs.len() == 2
+            && pregs[0] == pregs[1]
+        {
+            continue;
+        }
+        for (operand, preg) in operands.iter().zip(pregs) {
+            if operand.kind != nanorust_codegen::OperandKind::Use {
+                writes.insert(*preg);
+            }
+        }
+        for preg in inst.clobbers().iter() {
+            writes.insert(preg);
+        }
+    }
+    for edit in &allocation.edits {
+        if let nanorust_codegen::Location::Reg(preg) = edit.to {
+            writes.insert(preg);
+        }
+    }
+    for preg in env.scratch {
+        writes.insert(preg);
+    }
+    writes
+}
+
 pub struct Compiler {
+    pub stencil_writes: PRegSet,
     scratch: LowerScratch,
     emit_scratch: EmitScratch,
     env: MachineEnv,
@@ -88,6 +188,7 @@ impl Default for Compiler {
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
+            stencil_writes: PRegSet::EMPTY,
             scratch: LowerScratch::default(),
             emit_scratch: EmitScratch::default(),
             env: machine_env(),
@@ -112,7 +213,22 @@ impl Compiler {
     }
 
     pub fn compile_stencil(&mut self, module: &Module, func: FuncId, slot_markers: &[u32]) -> Lowered<CompiledCode> {
-        self.compile_inner(module, func, &mut |_| {}, Some(slot_markers))
+        let rewire = StencilRewire {
+            inputs: Vec::new(),
+            output: None,
+            scratch: None,
+        };
+        self.compile_inner(module, func, &mut |_| {}, Some((slot_markers, &rewire)))
+    }
+
+    pub fn compile_stencil_rewired(
+        &mut self,
+        module: &Module,
+        func: FuncId,
+        slot_markers: &[u32],
+        rewire: &StencilRewire,
+    ) -> Lowered<CompiledCode> {
+        self.compile_inner(module, func, &mut |_| {}, Some((slot_markers, rewire)))
     }
 
     fn compile_inner(
@@ -120,17 +236,43 @@ impl Compiler {
         module: &Module,
         func: FuncId,
         observe: &mut dyn FnMut(Phase),
-        slot_markers: Option<&[u32]>,
+        stencil: Option<(&[u32], &StencilRewire)>,
     ) -> Lowered<CompiledCode> {
-        let lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
+        let slot_markers = stencil.map(|(markers, _)| markers);
+        let mut lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
         observe(Phase::Lowered);
+        let mut stencil_env: Option<MachineEnv> = None;
+        if let Some((_, rewire)) = stencil {
+            rewire_stencil(&mut lowered.func, module, func, rewire)?;
+            if let Some(scratch) = rewire.scratch {
+                let pinned: Vec<PReg> = rewire.inputs.iter().chain(rewire.output.iter()).copied().collect();
+                let mut ints: Vec<PReg> = ALLOCATABLE_GPRS
+                    .iter()
+                    .map(|gpr| gpr_preg(*gpr))
+                    .filter(|preg| scratch.contains(*preg))
+                    .collect();
+                ints.sort_by_key(|preg| pinned.contains(preg));
+                let floats: Vec<PReg> = (0..SCRATCH_XMM).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
+                if ints.len() < STENCIL_REGISTERS_MIN {
+                    return unsupported("a pinned stencil needs at least STENCIL_REGISTERS_MIN allowed general registers");
+                }
+                stencil_env = Some(MachineEnv {
+                    order: [ints, floats],
+                    scratch: self.env.scratch,
+                });
+            }
+        }
         let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
         let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
             &self.env
         } else {
             &self.env_frameless
         };
+        let env = stencil_env.as_ref().unwrap_or(env);
         self.allocator.allocate(&lowered.func, env, &mut self.allocation);
+        if stencil.is_some() {
+            self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
+        }
         observe(Phase::Allocated);
         let Some(mut frame) = Frame::layout(
             &lowered.slots,

@@ -390,7 +390,10 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
             Check::IrModules => ir::check::check(seed, &mut stats)?,
             Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
-            Check::Encodings => machine::check_encodings(seed, &settings.tools, &mut stats)?,
+            Check::Encodings => {
+                machine::check_encodings(seed, &settings.tools, &mut stats)?;
+                machine::check_pinned_stencils(seed, &settings.work, &mut stats)?;
+            }
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
             Check::StoreKeys => {
                 keys::check(seed, &mut stats)?;
