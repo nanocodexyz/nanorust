@@ -57,6 +57,9 @@ struct Round {
     lower_ns: u128,
     regalloc_ns: u128,
     emit_ns: u128,
+    lower_allocations: u64,
+    regalloc_allocations: u64,
+    emit_allocations: u64,
 }
 
 impl Round {
@@ -120,14 +123,27 @@ fn measure(corpus: &Corpus, rounds: u64) -> (Round, u64, u64, u64, u64, u64) {
                     .iter()
                     .map(|block| body.blocks[block.index()].insts.len() as u64)
                     .sum::<u64>();
+                let allocations_start = ALLOCATIONS.load(Ordering::Relaxed);
+                let mut allocations_lowered = allocations_start;
+                let mut allocations_allocated = allocations_start;
                 let start = Instant::now();
                 let mut lowered = start;
                 let mut allocated = start;
                 let result = compiler.compile_function_observed(module, FuncId::new(index), &mut |phase| match phase {
-                    Phase::Lowered => lowered = Instant::now(),
-                    Phase::Allocated => allocated = Instant::now(),
+                    Phase::Lowered => {
+                        lowered = Instant::now();
+                        allocations_lowered = ALLOCATIONS.load(Ordering::Relaxed);
+                    }
+                    Phase::Allocated => {
+                        allocated = Instant::now();
+                        allocations_allocated = ALLOCATIONS.load(Ordering::Relaxed);
+                    }
                 });
                 let end = Instant::now();
+                let allocations_end = ALLOCATIONS.load(Ordering::Relaxed);
+                times.lower_allocations += allocations_lowered - allocations_start;
+                times.regalloc_allocations += allocations_allocated - allocations_lowered;
+                times.emit_allocations += allocations_end - allocations_allocated;
                 match result {
                     Ok(code) => {
                         code_bytes += code.code.len() as u64;
@@ -192,8 +208,9 @@ pub fn run(args: &[String]) -> Fallible<()> {
             let name = dir
                 .file_name()
                 .map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned());
+            let per_function = |count: u64| count as f64 / functions.max(1) as f64;
             println!(
-                "bound component=x86_64 ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2}",
+                "bound component=x86_64 ir={name} opt={} modules={} rejected={} functions={functions} unsupported={unsupported} ir_insts={ir_insts} code_bytes={code_bytes} total_ms={:.1} lower_ms={:.1} regalloc_ms={:.1} emit_ms={:.1} ns_per_ir_inst={:.1} ir_insts_per_s={} code_bytes_per_s={} functions_per_s={} allocations_per_function={:.2} lower_allocations={:.2} regalloc_allocations={:.2} emit_allocations={:.2}",
                 opt.name(),
                 corpus.modules.len(),
                 corpus.rejected,
@@ -206,6 +223,9 @@ pub fn run(args: &[String]) -> Fallible<()> {
                 per_second(code_bytes, total),
                 per_second(functions, total),
                 allocations as f64 / functions.max(1) as f64,
+                per_function(best.lower_allocations),
+                per_function(best.regalloc_allocations),
+                per_function(best.emit_allocations),
             );
         }
     }

@@ -304,8 +304,8 @@ impl Lower<'_> {
             left: virt(src),
             right: virt(src),
         });
-        self.func.edge(large, &[]);
-        self.func.edge(small, &[]);
+        self.s.func.edge(large, &[]);
+        self.s.func.edge(small, &[]);
         self.push(MInst::Jcc {
             cond: Cond::S,
             taken: large,
@@ -319,7 +319,7 @@ impl Lower<'_> {
             dst: virt(dst),
             src: virt(src),
         });
-        self.func.edge(done, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jmp { target: done });
         self.end();
         self.begin(large, &[]);
@@ -357,7 +357,7 @@ impl Lower<'_> {
             dst: virt(dst),
             src: virt(dst),
         });
-        self.func.edge(done, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jmp { target: done });
         self.end();
         self.begin(done, &[]);

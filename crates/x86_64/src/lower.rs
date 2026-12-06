@@ -1,13 +1,14 @@
 use crate::inst::{AluOp, Scale, ShiftOp, Symbol, SymbolAccess, UnaryOp as XUnary};
 use crate::minst::{Amode, CallTarget, Extend, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Precision, Width};
-use nanorust_codegen::{MachFunction, PRegSet, Reg, RegClass, VReg};
+use nanorust_codegen::{MachFunction, PRegSet, Reg, RegClass, SmallList, VReg};
 use nanorust_ir::{
     AbiParam, Block, Body, Callee, DataId, FuncId, Inst, InstData, IntCC, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
     ValueDef, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, DefaultHasher};
 
 pub const INT_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 pub const FLOAT_ARG_REGS: u8 = 8;
@@ -29,12 +30,13 @@ pub const BLOCK_NONE: u32 = u32::MAX;
 pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
 pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
+pub const ADDRESS_ABSORBED_MAX: usize = ADDRESS_FOLD_DEPTH_MAX as usize + 2;
 
 pub struct AddressPlan {
     pub base: Value,
     pub index: Option<(Value, Scale)>,
     pub disp: i32,
-    pub absorbed: Vec<Inst>,
+    pub absorbed: [Option<Inst>; ADDRESS_ABSORBED_MAX],
     pub overflowed: bool,
 }
 
@@ -49,7 +51,7 @@ pub fn unsupported<T>(what: impl Into<String>) -> Lowered<T> {
     Err(Unsupported { what: what.into() })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RelocTarget {
     Symbol(SymbolRef),
     Extern(&'static str),
@@ -99,8 +101,11 @@ pub enum ArgLoc {
     StackVector { offset: u32 },
 }
 
+pub const ABI_LOCS_INLINE: usize = 16;
+pub type ArgLocs = SmallList<ArgLoc, ABI_LOCS_INLINE>;
+
 pub struct AbiLayout {
-    pub locs: Vec<ArgLoc>,
+    pub locs: ArgLocs,
     pub stack_bytes: u32,
 }
 
@@ -108,7 +113,7 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
     let mut next_int = 0usize;
     let mut next_float = 0u8;
     let mut stack: u32 = 0;
-    let mut locs = Vec::with_capacity(params.len());
+    let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
     for param in params {
         if let ParamKind::ByVal { size, align } = param.kind {
             if align > FRAME_ALIGN_BYTES_MAX {
@@ -167,10 +172,10 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
     })
 }
 
-pub fn classify_returns(returns: &[AbiParam]) -> Lowered<Vec<ArgLoc>> {
+pub fn classify_returns(returns: &[AbiParam]) -> Lowered<ArgLocs> {
     let mut next_int = 0usize;
     let mut next_float = 0u8;
-    let mut locs = Vec::with_capacity(returns.len());
+    let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
     for ret in returns {
         if ret.kind == ParamKind::Vector || ret.ty == Type::V128 {
             if next_float >= FLOAT_RET_REGS {
@@ -274,27 +279,24 @@ pub fn caller_saved() -> PRegSet {
     set
 }
 
-pub struct Lower<'a> {
-    pub module: &'a Module,
-    pub body: &'a Body,
-    pub sig: &'a Signature,
+#[derive(Default)]
+pub struct LowerScratch {
     pub func: MachFunction<MInst>,
     pub symbols: Vec<RelocTarget>,
-    symbol_ids: BTreeMap<RelocTarget, u32>,
+    symbol_ids: HashMap<RelocTarget, u32, BuildHasherDefault<DefaultHasher>>,
     pub slots: Vec<(u32, u32)>,
-    pub outgoing_bytes: u32,
-    pub outgoing_align: u32,
     pub tables: Vec<Vec<u32>>,
     vals: Vec<Option<Vals>>,
     use_counts: Vec<u32>,
     incoming: Vec<u32>,
     block_ids: Vec<u32>,
     pub block_positions: Vec<u32>,
-    pending_edges: Vec<(u32, u32, Vec<Value>)>,
+    pending_edges: Vec<(u32, u32, nanorust_ir::BlockCall)>,
+    regs: Vec<VReg>,
+    pub chunks: Vec<(u32, u32, VReg)>,
+    sunk: Vec<Inst>,
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
     cleanup_targets: Vec<bool>,
-    pub has_landing_pads: bool,
-    pub features: u64,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     absorbed: Vec<bool>,
@@ -302,9 +304,36 @@ pub struct Lower<'a> {
     plan_operands: Vec<bool>,
     scaled_adds: Vec<Option<(Value, Value, Scale)>>,
     block_insts: Vec<Inst>,
-    inst_index: usize,
     address_uses: Vec<u32>,
     address_overflow: Vec<bool>,
+    addresses: Vec<(Value, i32)>,
+}
+
+impl LowerScratch {
+    pub fn reclaim(&mut self, lowered: LoweredFunction) {
+        self.func = lowered.func;
+        self.symbols = lowered.symbols;
+        self.slots = lowered.slots;
+        self.tables = lowered.tables;
+        self.catch_pads = lowered.catch_pads;
+    }
+}
+
+fn refill<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
+    vector.clear();
+    vector.resize(len, value);
+}
+
+pub struct Lower<'a> {
+    pub module: &'a Module,
+    pub body: &'a Body,
+    pub sig: &'a Signature,
+    pub s: &'a mut LowerScratch,
+    pub outgoing_bytes: u32,
+    pub outgoing_align: u32,
+    pub has_landing_pads: bool,
+    pub features: u64,
+    inst_index: usize,
     current_block: u32,
     next_inst: Option<Inst>,
     prev_inst: Option<Inst>,
@@ -312,42 +341,45 @@ pub struct Lower<'a> {
 }
 
 impl<'a> Lower<'a> {
-    pub fn new(module: &'a Module, func: FuncId) -> Lowered<Lower<'a>> {
+    pub fn new(module: &'a Module, func: FuncId, scratch: &'a mut LowerScratch) -> Lowered<Lower<'a>> {
         let function = module.func(func);
         let Some(body) = function.body.as_ref() else {
             return unsupported("function without a body");
         };
-        let mut lower = Lower {
+        scratch.func.clear();
+        scratch.symbols.clear();
+        scratch.symbol_ids.clear();
+        scratch.slots.clear();
+        scratch.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
+        scratch.tables.clear();
+        refill(&mut scratch.vals, body.values.len(), None);
+        refill(&mut scratch.use_counts, body.values.len(), 0);
+        refill(&mut scratch.incoming, body.blocks.len(), 0);
+        refill(&mut scratch.block_ids, body.blocks.len(), BLOCK_NONE);
+        scratch.block_positions.clear();
+        scratch.pending_edges.clear();
+        scratch.pending_pads.clear();
+        refill(&mut scratch.cleanup_targets, body.blocks.len(), false);
+        scratch.catch_pads.clear();
+        refill(&mut scratch.incoming_call, body.blocks.len(), None);
+        refill(&mut scratch.absorbed, body.insts.len(), false);
+        refill(&mut scratch.folded_loads, body.insts.len(), false);
+        refill(&mut scratch.plan_operands, body.values.len(), false);
+        refill(&mut scratch.scaled_adds, body.insts.len(), None);
+        scratch.block_insts.clear();
+        refill(&mut scratch.address_uses, body.values.len(), 0);
+        refill(&mut scratch.address_overflow, body.values.len(), false);
+        scratch.addresses.clear();
+        let lower = Lower {
             module,
             body,
             sig: &function.sig,
-            func: MachFunction::new(),
-            symbols: Vec::new(),
-            symbol_ids: BTreeMap::new(),
-            slots: body.slots.iter().map(|slot| (slot.size, slot.align)).collect(),
+            s: scratch,
             outgoing_bytes: 0,
             outgoing_align: 16,
-            tables: Vec::new(),
-            vals: vec![None; body.values.len()],
-            use_counts: vec![0; body.values.len()],
-            incoming: vec![0; body.blocks.len()],
-            block_ids: vec![BLOCK_NONE; body.blocks.len()],
-            block_positions: Vec::new(),
-            pending_edges: Vec::new(),
-            pending_pads: Vec::new(),
-            cleanup_targets: vec![false; body.blocks.len()],
             has_landing_pads: false,
             features: function.target_features,
-            catch_pads: Vec::new(),
-            incoming_call: vec![None; body.blocks.len()],
-            absorbed: vec![false; body.insts.len()],
-            folded_loads: vec![false; body.insts.len()],
-            plan_operands: vec![false; body.values.len()],
-            scaled_adds: vec![None; body.insts.len()],
-            block_insts: Vec::new(),
             inst_index: 0,
-            address_uses: vec![0; body.values.len()],
-            address_overflow: vec![false; body.values.len()],
             current_block: BLOCK_NONE,
             next_inst: None,
             prev_inst: None,
@@ -359,29 +391,29 @@ impl<'a> Lower<'a> {
             }
         }
         for (index, block) in body.layout.iter().enumerate() {
-            lower.block_ids[block.index()] = index as u32;
+            lower.s.block_ids[block.index()] = index as u32;
         }
-        lower.block_positions = vec![BLOCK_NONE; body.layout.len()];
+        refill(&mut lower.s.block_positions, body.layout.len(), BLOCK_NONE);
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
                     let value = body.resolve(value);
-                    lower.use_counts[value.index()] += 1;
+                    lower.s.use_counts[value.index()] += 1;
                 });
             }
             if let Some(terminator) = body.terminator(*block) {
-                for call in body.successors(terminator) {
+                body.for_each_successor(terminator, |call| {
                     let target = body.block_call(call).block;
-                    lower.incoming[target.index()] += 1;
-                    lower.incoming_call[target.index()] = Some(call);
-                }
+                    lower.s.incoming[target.index()] += 1;
+                    lower.s.incoming_call[target.index()] = Some(call);
+                });
                 if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
                     let target = body.block_call(cleanup).block;
-                    lower.cleanup_targets[target.index()] = true;
+                    lower.s.cleanup_targets[target.index()] = true;
                 }
             }
         }
-        let mut addresses: Vec<(Value, i32)> = Vec::new();
+        let mut addresses = std::mem::take(&mut lower.s.addresses);
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
                 match body.insts[inst.index()] {
@@ -397,27 +429,28 @@ impl<'a> Lower<'a> {
         }
         for &(addr, offset) in &addresses {
             if lower.fold_plan(addr, offset).overflowed {
-                lower.address_overflow[body.resolve(addr).index()] = true;
+                lower.s.address_overflow[body.resolve(addr).index()] = true;
             }
         }
         for &(addr, _) in &addresses {
-            lower.address_uses[body.resolve(addr).index()] += 1;
+            lower.s.address_uses[body.resolve(addr).index()] += 1;
         }
-        for (addr, offset) in addresses {
+        for &(addr, offset) in &addresses {
             let plan = lower.fold_plan(addr, offset);
-            lower.plan_operands[body.resolve(plan.base).index()] = true;
+            lower.s.plan_operands[body.resolve(plan.base).index()] = true;
             if let Some((index, _)) = plan.index {
-                lower.plan_operands[body.resolve(index).index()] = true;
+                lower.s.plan_operands[body.resolve(index).index()] = true;
             }
-            for inst in plan.absorbed {
-                lower.absorbed[inst.index()] = true;
+            for inst in plan.absorbed.into_iter().flatten() {
+                lower.s.absorbed[inst.index()] = true;
             }
         }
+        lower.s.addresses = addresses;
         for block in &body.layout {
             for &inst in &body.blocks[block.index()].insts {
                 if let Some((base, index, scale, shift)) = lower.scaled_add_of(inst) {
-                    lower.scaled_adds[inst.index()] = Some((base, index, scale));
-                    lower.absorbed[shift.index()] = true;
+                    lower.s.scaled_adds[inst.index()] = Some((base, index, scale));
+                    lower.s.absorbed[shift.index()] = true;
                 }
             }
         }
@@ -425,45 +458,45 @@ impl<'a> Lower<'a> {
     }
 
     pub fn new_block_id(&mut self) -> u32 {
-        self.block_positions.push(BLOCK_NONE);
-        self.block_positions.len() as u32 - 1
+        self.s.block_positions.push(BLOCK_NONE);
+        self.s.block_positions.len() as u32 - 1
     }
 
     pub fn begin(&mut self, id: u32, params: &[VReg]) {
-        assert!(self.block_positions[id as usize] == BLOCK_NONE, "a block is started once");
-        let position = self.func.begin_block(params);
-        self.block_positions[id as usize] = position;
+        assert!(self.s.block_positions[id as usize] == BLOCK_NONE, "a block is started once");
+        let position = self.s.func.begin_block(params);
+        self.s.block_positions[id as usize] = position;
         self.current_block = id;
     }
 
     pub fn end(&mut self) {
-        self.func.end_block();
+        self.s.func.end_block();
         self.current_block = BLOCK_NONE;
     }
 
     pub fn push(&mut self, inst: MInst) {
-        self.func.push(inst);
+        self.s.func.push(inst);
     }
 
     pub fn vreg(&mut self, class: RegClass) -> VReg {
-        self.func.vreg(class)
+        self.s.func.vreg(class)
     }
 
     pub fn int(&mut self) -> VReg {
-        self.func.vreg(RegClass::Int)
+        self.s.func.vreg(RegClass::Int)
     }
 
     pub fn float(&mut self) -> VReg {
-        self.func.vreg(RegClass::Float)
+        self.s.func.vreg(RegClass::Float)
     }
 
     pub fn symbol(&mut self, target: RelocTarget) -> Symbol {
-        if let Some(id) = self.symbol_ids.get(&target) {
+        if let Some(id) = self.s.symbol_ids.get(&target) {
             return Symbol(*id);
         }
-        let id = self.symbols.len() as u32;
-        self.symbols.push(target);
-        self.symbol_ids.insert(target, id);
+        let id = self.s.symbols.len() as u32;
+        self.s.symbols.push(target);
+        self.s.symbol_ids.insert(target, id);
         Symbol(id)
     }
 
@@ -485,20 +518,20 @@ impl<'a> Lower<'a> {
 
     pub fn alias_result(&mut self, inst: Inst, vals: Vals) -> bool {
         let result = self.body.resolve(self.body.inst_results(inst)[0]);
-        if self.vals[result.index()].is_some() {
+        if self.s.vals[result.index()].is_some() {
             return false;
         }
-        self.vals[result.index()] = Some(vals);
+        self.s.vals[result.index()] = Some(vals);
         true
     }
 
     pub fn result_vals(&mut self, value: Value) -> Vals {
         let value = self.body.resolve(value);
-        if let Some(vals) = self.vals[value.index()] {
+        if let Some(vals) = self.s.vals[value.index()] {
             return vals;
         }
         let vals = self.fresh_vals(self.body.value_type(value));
-        self.vals[value.index()] = Some(vals);
+        self.s.vals[value.index()] = Some(vals);
         vals
     }
 
@@ -675,8 +708,8 @@ impl<'a> Lower<'a> {
         let value = self.body.resolve(value);
         match self.body.values[value.index()].def {
             ValueDef::Result(inst, 0) => {
-                let uses = self.use_counts[value.index()];
-                let only_addresses = uses == self.address_uses[value.index()] && !self.address_overflow[value.index()];
+                let uses = self.s.use_counts[value.index()];
+                let only_addresses = uses == self.s.address_uses[value.index()] && !self.s.address_overflow[value.index()];
                 Some((inst, self.body.insts[inst.index()], uses == 1 || only_addresses))
             }
             _ => None,
@@ -686,7 +719,12 @@ impl<'a> Lower<'a> {
     pub fn fold_plan(&self, addr: Value, offset: i32) -> AddressPlan {
         let mut current = self.body.resolve(addr);
         let mut disp = i64::from(offset);
-        let mut absorbed: Vec<Inst> = Vec::new();
+        let mut absorbed: [Option<Inst>; ADDRESS_ABSORBED_MAX] = [None; ADDRESS_ABSORBED_MAX];
+        let mut absorbed_count = 0usize;
+        let mut absorb = |inst: Inst| {
+            absorbed[absorbed_count] = Some(inst);
+            absorbed_count += 1;
+        };
         let mut chain = true;
         for _ in 0..ADDRESS_FOLD_DEPTH_MAX {
             let Some((
@@ -708,7 +746,7 @@ impl<'a> Lower<'a> {
             }
             chain &= single;
             if chain {
-                absorbed.push(inst);
+                absorb(inst);
             }
             disp += i64::from(imm);
             current = self.body.resolve(args[0]);
@@ -730,7 +768,7 @@ impl<'a> Lower<'a> {
         {
             chain &= single;
             if chain {
-                absorbed.push(inst);
+                absorb(inst);
             }
             let stack_first = matches!(self.defining(args[1]), Some(InstData::StackAddr { .. }));
             let mut chosen = if stack_first {
@@ -752,7 +790,7 @@ impl<'a> Lower<'a> {
                     && self.const_of(shifted[0]).is_none()
                 {
                     if chain && single {
-                        absorbed.push(shift);
+                        absorb(shift);
                     }
                     let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
                     chosen = (left, shifted[0], scale);
@@ -774,7 +812,7 @@ impl<'a> Lower<'a> {
                 base: self.body.resolve(addr),
                 index: None,
                 disp: offset,
-                absorbed: Vec::new(),
+                absorbed: [None; ADDRESS_ABSORBED_MAX],
                 overflowed: true,
             },
         }
@@ -833,7 +871,7 @@ impl<'a> Lower<'a> {
     pub fn copy_vals(&mut self, dst: Vals, src: Vals) {
         match (dst, src) {
             (Vals::One(dst), Vals::One(src)) => {
-                let class = self.func.vreg_class(dst);
+                let class = self.s.func.vreg_class(dst);
                 self.copy(class, dst, src);
             }
             (Vals::Two(dst_lo, dst_hi), Vals::Two(src_lo, src_hi)) => {
@@ -845,47 +883,55 @@ impl<'a> Lower<'a> {
     }
 
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
-        let layout = self.body.layout.clone();
-        for (index, block) in layout.iter().enumerate() {
+        let body = self.body;
+        for (index, block) in body.layout.iter().enumerate() {
             self.lower_block(index as u32, *block)?;
-            let pads = std::mem::take(&mut self.pending_pads);
-            for (pad, cleanup) in pads {
+            let mut pads = std::mem::take(&mut self.s.pending_pads);
+            for &(pad, cleanup) in &pads {
                 self.lower_landing_pad(pad, cleanup)?;
             }
-            let pending = std::mem::take(&mut self.pending_edges);
-            for (id, target, args) in pending {
+            pads.clear();
+            self.s.pending_pads = pads;
+            let mut pending = std::mem::take(&mut self.s.pending_edges);
+            let mut arg_regs = std::mem::take(&mut self.s.regs);
+            for &(id, target, call) in &pending {
                 self.begin(id, &[]);
-                let mut arg_regs: Vec<VReg> = Vec::with_capacity(args.len());
-                for arg in &args {
-                    let vals = self.get(*arg)?;
+                arg_regs.clear();
+                for &arg in body.list(body.block_call(call).args) {
+                    let vals = self.get(arg)?;
                     vals.push_into(&mut arg_regs);
                 }
-                self.func.edge(target, &arg_regs);
+                self.s.func.edge(target, &arg_regs);
                 self.push(MInst::Jmp { target });
                 self.end();
             }
+            pending.clear();
+            self.s.pending_edges = pending;
+            self.s.regs = arg_regs;
         }
         self.patch_blocks();
-        let mut catch_pads: Vec<u32> = self.catch_pads.iter().map(|pad| self.block_positions[*pad as usize]).collect();
-        catch_pads.sort_unstable();
+        for index in 0..self.s.catch_pads.len() {
+            self.s.catch_pads[index] = self.s.block_positions[self.s.catch_pads[index] as usize];
+        }
+        self.s.catch_pads.sort_unstable();
         Ok(LoweredFunction {
             has_landing_pads: self.has_landing_pads,
-            catch_pads,
-            func: self.func,
-            symbols: self.symbols,
-            slots: self.slots,
+            catch_pads: std::mem::take(&mut self.s.catch_pads),
+            func: std::mem::take(&mut self.s.func),
+            symbols: std::mem::take(&mut self.s.symbols),
+            slots: std::mem::take(&mut self.s.slots),
             outgoing_bytes: self.outgoing_bytes,
             outgoing_align: self.outgoing_align,
-            tables: std::mem::take(&mut self.tables),
+            tables: std::mem::take(&mut self.s.tables),
         })
     }
 
     fn patch_blocks(&mut self) {
-        let positions = &self.block_positions;
+        let positions = &self.s.block_positions;
         for position in positions {
             assert!(*position != BLOCK_NONE, "every block id was started");
         }
-        for inst in &mut self.func.insts {
+        for inst in &mut self.s.func.insts {
             match inst {
                 MInst::Jmp { target } => *target = positions[*target as usize],
                 MInst::Jcc { taken, not_taken, .. } => {
@@ -898,10 +944,10 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
-        for edge in &mut self.func.edges {
+        for edge in &mut self.s.func.edges {
             edge.block = positions[edge.block as usize];
         }
-        for table in &mut self.tables {
+        for table in &mut self.s.tables {
             for target in table.iter_mut() {
                 *target = positions[*target as usize];
             }
@@ -909,38 +955,44 @@ impl<'a> Lower<'a> {
     }
 
     fn uses_machine_params(&self, block: Block) -> bool {
-        self.incoming[block.index()] > 1
+        self.s.incoming[block.index()] > 1
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {
-        let mut params: Vec<VReg> = Vec::new();
+        let mut params = std::mem::take(&mut self.s.regs);
+        params.clear();
         let is_entry = id == 0;
+        let body = self.body;
         if !is_entry && self.uses_machine_params(block) {
-            for param in self.body.block_params(block).to_vec() {
+            for &param in body.block_params(block) {
                 let vals = self.result_vals(param);
                 vals.push_into(&mut params);
             }
         }
         self.begin(id, &params);
+        self.s.regs = params;
         if is_entry {
             self.lower_entry_params(block)?;
         } else if !self.uses_machine_params(block)
-            && !self.cleanup_targets[block.index()]
-            && let Some(call) = self.incoming_call[block.index()]
+            && !self.s.cleanup_targets[block.index()]
+            && let Some(call) = self.s.incoming_call[block.index()]
         {
             self.copy_params_in(call)?;
         }
-        let insts = self.body.blocks[block.index()].insts.clone();
-        self.block_insts.clone_from(&insts);
-        let mut sunk: Vec<Inst> = Vec::new();
+        let insts = &body.blocks[block.index()].insts;
+        self.s.block_insts.clone_from(insts);
+        let mut sunk = std::mem::take(&mut self.s.sunk);
+        sunk.clear();
         for (index, inst) in insts.iter().enumerate() {
             self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
-                for deferred in self.sunk_order(std::mem::take(&mut sunk)) {
+                self.sunk_order(&mut sunk);
+                for &deferred in &sunk {
                     self.lower_sunk_add(deferred)?;
                 }
+                sunk.clear();
             } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
                 sunk.push(*inst);
                 continue;
@@ -948,6 +1000,7 @@ impl<'a> Lower<'a> {
             self.lower_inst(*inst)?;
         }
         assert!(sunk.is_empty(), "sunk instructions are lowered before the terminator");
+        self.s.sunk = sunk;
         Ok(())
     }
 
@@ -956,7 +1009,7 @@ impl<'a> Lower<'a> {
         let ValueDef::Result(inst, 0) = self.body.values[value.index()].def else {
             return None;
         };
-        if !self.folded_loads[inst.index()] {
+        if !self.s.folded_loads[inst.index()] {
             return None;
         }
         let InstData::Load { offset, addr, .. } = self.body.insts[inst.index()] else {
@@ -966,7 +1019,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn mark_folded_load(&mut self, inst: Inst) {
-        self.folded_loads[inst.index()] = true;
+        self.s.folded_loads[inst.index()] = true;
     }
 
     pub fn load_folds(&self, inst: Inst) -> bool {
@@ -977,16 +1030,17 @@ impl<'a> Lower<'a> {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
-        if self.use_count(result) != 1 || self.plan_operands[self.body.resolve(result).index()] {
+        if self.use_count(result) != 1 || self.s.plan_operands[self.body.resolve(result).index()] {
             return false;
         }
         let last = self
+            .s
             .block_insts
             .len()
             .saturating_sub(1)
             .min(self.inst_index + LOAD_FOLD_DISTANCE_MAX);
         for position in self.inst_index + 1..last {
-            let other = self.block_insts[position];
+            let other = self.s.block_insts[position];
             let mut uses = false;
             self.body.for_each_arg(other, |arg| uses |= self.body.resolve(arg) == result);
             if uses {
@@ -1052,7 +1106,7 @@ impl<'a> Lower<'a> {
             return None;
         };
         let ty = self.value_type(args[0]);
-        if !ty.is_int() || ty == Type::I128 || self.absorbed[inst.index()] {
+        if !ty.is_int() || ty == Type::I128 || self.s.absorbed[inst.index()] {
             return None;
         }
         let loaded = |value: Value| matches!(self.defining(value), Some(InstData::Load { .. }));
@@ -1075,8 +1129,8 @@ impl<'a> Lower<'a> {
             };
             if !(1..=3).contains(&amount)
                 || self.use_count(shifted) != 1
-                || self.absorbed[shift.index()]
-                || self.plan_operands[shifted.index()]
+                || self.s.absorbed[shift.index()]
+                || self.s.plan_operands[shifted.index()]
                 || self.const_of(operands[0]).is_some()
                 || self.const_of(other).is_some()
                 || shifted == other
@@ -1092,7 +1146,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn scaled_add(&self, inst: Inst) -> Option<(Value, Value, Scale)> {
-        self.scaled_adds[inst.index()]
+        self.s.scaled_adds[inst.index()]
     }
 
     fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
@@ -1101,35 +1155,36 @@ impl<'a> Lower<'a> {
         };
         args.map(|arg| {
             let arg = self.body.resolve(arg);
-            match self.vals[arg.index()] {
+            match self.s.vals[arg.index()] {
                 Some(Vals::One(vreg)) if !self.is_remat(arg) => Some(vreg),
                 _ => None,
             }
         })
     }
 
-    fn sunk_order(&self, mut pending: Vec<Inst>) -> Vec<Inst> {
-        let mut order: Vec<Inst> = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
+    fn sunk_order(&self, pending: &mut [Inst]) {
+        for placed in 0..pending.len() {
+            let rest = &pending[placed..];
             let shared = |position: usize| {
-                let mine = self.operand_vregs(pending[position]);
-                pending.iter().enumerate().any(|(other, inst)| {
+                let mine = self.operand_vregs(rest[position]);
+                rest.iter().enumerate().any(|(other, inst)| {
                     other != position && self.operand_vregs(*inst).iter().flatten().any(|vreg| mine.contains(&Some(*vreg)))
                 })
             };
             let increment = |position: usize| {
-                let InstData::Binary { args, .. } = self.body.insts[pending[position].index()] else {
+                let InstData::Binary { args, .. } = self.body.insts[rest[position].index()] else {
                     unreachable!("only adds sink to the terminator");
                 };
                 self.imm32_of(args[0]).is_some() || self.imm32_of(args[1]).is_some()
             };
-            let pick = (0..pending.len())
+            let pick = (0..rest.len())
                 .find(|position| !shared(*position))
-                .or_else(|| (0..pending.len()).find(|position| !increment(*position)))
+                .or_else(|| (0..rest.len()).find(|position| !increment(*position)))
                 .unwrap_or(0);
-            order.push(pending.remove(pick));
+            let chosen = pending[placed + pick];
+            pending.copy_within(placed..placed + pick, placed + 1);
+            pending[placed] = chosen;
         }
-        order
     }
 
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
@@ -1164,7 +1219,8 @@ impl<'a> Lower<'a> {
 
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
         let layout = classify_params(&self.sig.params)?;
-        let params = self.body.block_params(block).to_vec();
+        let body = self.body;
+        let params = body.block_params(block);
         assert!(params.len() == layout.locs.len());
         for (param, loc) in params.iter().zip(layout.locs.iter()) {
             let vals = self.result_vals(*param);
@@ -1248,35 +1304,38 @@ impl<'a> Lower<'a> {
     }
 
     pub fn block_target(&mut self, call: nanorust_ir::BlockCall, single_successor: bool) -> Lowered<u32> {
-        let data = self.body.block_call(call);
-        let target_id = self.block_ids[data.block.index()];
-        let args = self.body.list(data.args).to_vec();
+        let body = self.body;
+        let data = body.block_call(call);
+        let target_id = self.s.block_ids[data.block.index()];
         if !self.uses_machine_params(data.block) {
-            self.func.edge(target_id, &[]);
+            self.s.func.edge(target_id, &[]);
             return Ok(target_id);
         }
         if single_successor {
-            let mut arg_regs: Vec<VReg> = Vec::with_capacity(args.len());
-            for arg in &args {
-                let vals = self.get(*arg)?;
+            let mut arg_regs = std::mem::take(&mut self.s.regs);
+            arg_regs.clear();
+            for &arg in body.list(data.args) {
+                let vals = self.get(arg)?;
                 vals.push_into(&mut arg_regs);
             }
-            self.func.edge(target_id, &arg_regs);
+            self.s.func.edge(target_id, &arg_regs);
+            self.s.regs = arg_regs;
             return Ok(target_id);
         }
         let edge_id = self.new_block_id();
-        self.func.edge(edge_id, &[]);
-        self.pending_edges.push((edge_id, target_id, args));
+        self.s.func.edge(edge_id, &[]);
+        self.s.pending_edges.push((edge_id, target_id, call));
         Ok(edge_id)
     }
 
     pub fn copy_params_in(&mut self, call: nanorust_ir::BlockCall) -> Lowered<()> {
-        let data = self.body.block_call(call);
+        let body = self.body;
+        let data = body.block_call(call);
         if self.uses_machine_params(data.block) {
             return Ok(());
         }
-        let params = self.body.block_params(data.block).to_vec();
-        let args = self.body.list(data.args).to_vec();
+        let params = body.block_params(data.block);
+        let args = body.list(data.args);
         for (param, arg) in params.iter().zip(args.iter()) {
             let dst = self.result_vals(*param);
             let src = self.get(*arg)?;
@@ -1287,13 +1346,13 @@ impl<'a> Lower<'a> {
 
     pub fn defer_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) {
         self.has_landing_pads = true;
-        self.pending_pads.push((pad, cleanup));
+        self.s.pending_pads.push((pad, cleanup));
     }
 
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
         if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
-            self.catch_pads.push(pad);
+            self.s.catch_pads.push(pad);
         }
         let exception = self.int();
         self.push(MInst::Copy {
@@ -1302,17 +1361,21 @@ impl<'a> Lower<'a> {
             src: gpr_reg(Gpr::Rax),
         });
         let data = self.body.block_call(cleanup);
-        let target = self.block_ids[data.block.index()];
-        let params = self.body.block_params(data.block).to_vec();
-        let args = self.body.list(data.args).to_vec();
+        let target = self.s.block_ids[data.block.index()];
+        let body = self.body;
+        let params = body.block_params(data.block);
+        let args = body.list(data.args);
         assert!(params.len() == args.len() + 1, "the cleanup block takes the exception first");
         if self.uses_machine_params(data.block) {
-            let mut arg_regs: Vec<VReg> = vec![exception];
-            for arg in &args {
+            let mut arg_regs = std::mem::take(&mut self.s.regs);
+            arg_regs.clear();
+            arg_regs.push(exception);
+            for arg in args {
                 let vals = self.get(*arg)?;
                 vals.push_into(&mut arg_regs);
             }
-            self.func.edge(target, &arg_regs);
+            self.s.func.edge(target, &arg_regs);
+            self.s.regs = arg_regs;
         } else {
             let first = self.result_vals(params[0]).one();
             self.copy(RegClass::Int, first, exception);
@@ -1321,7 +1384,7 @@ impl<'a> Lower<'a> {
                 let src = self.get(*arg)?;
                 self.copy_vals(dst, src);
             }
-            self.func.edge(target, &[]);
+            self.s.func.edge(target, &[]);
         }
         self.push(MInst::Jmp { target });
         self.end();
@@ -1329,7 +1392,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn is_absorbed(&self, inst: Inst) -> bool {
-        self.absorbed[inst.index()]
+        self.s.absorbed[inst.index()]
     }
 
     pub fn next_inst(&self) -> Option<Inst> {
@@ -1358,16 +1421,16 @@ impl<'a> Lower<'a> {
     }
 
     pub fn use_count(&self, value: Value) -> u32 {
-        self.use_counts[self.body.resolve(value).index()]
+        self.s.use_counts[self.body.resolve(value).index()]
     }
 
     pub fn block_id_of(&self, block: Block) -> u32 {
-        self.block_ids[block.index()]
+        self.s.block_ids[block.index()]
     }
 
     pub fn temp_slot(&mut self, size: u32, align: u32) -> u32 {
-        self.slots.push((size, align));
-        self.slots.len() as u32 - 1
+        self.s.slots.push((size, align));
+        self.s.slots.len() as u32 - 1
     }
 
     pub fn note_outgoing(&mut self, bytes: u32) {

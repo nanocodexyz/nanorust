@@ -1,7 +1,7 @@
-use crate::emit::{Frame, STACK_ALIGN_BYTES, emit_function};
+use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
-use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, unsupported};
+use crate::lower::{Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, unsupported};
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
@@ -70,12 +70,13 @@ pub enum Phase {
 }
 
 pub struct Compiler {
+    scratch: LowerScratch,
+    emit_scratch: EmitScratch,
     env: MachineEnv,
     env_frameless: MachineEnv,
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
-    calls: Vec<(u32, u32, u32)>,
 }
 
 impl Default for Compiler {
@@ -87,17 +88,19 @@ impl Default for Compiler {
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
+            scratch: LowerScratch::default(),
+            emit_scratch: EmitScratch::default(),
             env: machine_env(),
             env_frameless: frameless_env(),
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
-            calls: Vec::new(),
         }
     }
 
     pub fn lower(&self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
-        Lower::new(module, func)?.lower_function()
+        let mut scratch = LowerScratch::default();
+        Lower::new(module, func, &mut scratch)?.lower_function()
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
@@ -105,7 +108,7 @@ impl Compiler {
     }
 
     pub fn compile_function_observed(&mut self, module: &Module, func: FuncId, observe: &mut dyn FnMut(Phase)) -> Lowered<CompiledCode> {
-        let lowered = self.lower(module, func)?;
+        let lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
         observe(Phase::Lowered);
         let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
         let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
@@ -131,15 +134,14 @@ impl Compiler {
         };
         self.encoder.clear();
         let mut cfi = Vec::with_capacity(3 + frame.saved.len());
-        self.calls.clear();
         emit_function(
             &lowered.func,
             &self.allocation,
             &frame,
             &mut self.encoder,
             &mut cfi,
-            &mut self.calls,
             &lowered.tables,
+            &mut self.emit_scratch,
         );
         if self.encoder.finish().is_err() {
             return unsupported("function code larger than CODE_BYTES_MAX");
@@ -149,8 +151,8 @@ impl Compiler {
         }
         let mut call_sites = Vec::new();
         if lowered.has_landing_pads {
-            call_sites.reserve(self.calls.len());
-            for &(start, end, pad) in &self.calls {
+            call_sites.reserve(self.emit_scratch.calls.len());
+            for &(start, end, pad) in &self.emit_scratch.calls {
                 let start = self.encoder.final_offset(start);
                 let end = self.encoder.final_offset(end);
                 let landing_pad = if pad == LANDING_PAD_NONE {
@@ -182,12 +184,14 @@ impl Compiler {
                 addend: reloc.addend,
             })
             .collect();
+        let personality = lowered.has_landing_pads;
+        self.scratch.reclaim(lowered);
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
             relocs,
             cfi,
             call_sites,
-            personality: if lowered.has_landing_pads {
+            personality: if personality {
                 Some(RelocTarget::Extern(PERSONALITY))
             } else {
                 None

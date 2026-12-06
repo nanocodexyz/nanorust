@@ -1,7 +1,7 @@
 use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
-    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width, precision, swap_int_cond,
-    unsupported,
+    ABI_LOCS_INLINE, ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width,
+    precision, swap_int_cond, unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -12,7 +12,7 @@ pub const INLINE_FILL_BYTES_MAX: u64 = 256;
 pub const JUMP_TABLE_DENSITY: u128 = 3;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
-use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
+use nanorust_codegen::{PRegSet, Reg, RegClass, SmallList, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
 
 fn virt(reg: VReg) -> Reg {
@@ -62,8 +62,9 @@ impl Lower<'_> {
             InstData::Store { offset, args, .. } => self.lower_store(args[0], args[1], offset),
             InstData::TlsAddr { data } => self.lower_tls_addr(inst, data),
             InstData::Call { callee, args } => {
-                let args = self.body.list(args).to_vec();
-                self.lower_call(inst, callee, &args, LANDING_PAD_NONE)
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_call(inst, callee, args, LANDING_PAD_NONE)
             }
             InstData::Memcpy { args } => self.lower_memcpy(args),
             InstData::Memmove { args } => self.lower_memmove(args),
@@ -92,8 +93,9 @@ impl Lower<'_> {
             } => self.lower_brif(cond, then_dest, else_dest),
             InstData::Switch { arg, table } => self.lower_switch(arg, table),
             InstData::Return { args } => {
-                let args = self.body.list(args).to_vec();
-                self.lower_return(&args)
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_return(args)
             }
             InstData::Unreachable | InstData::Trap => {
                 self.push(MInst::Trap);
@@ -114,11 +116,12 @@ impl Lower<'_> {
                 normal,
                 cleanup,
             } => {
-                let args = self.body.list(args).to_vec();
+                let body = self.body;
+                let args = body.list(args);
                 let pad = self.new_block_id();
-                self.lower_call(inst, callee, &args, pad)?;
+                self.lower_call(inst, callee, args, pad)?;
                 let target = self.block_target(normal, false)?;
-                self.func.edge(pad, &[]);
+                self.s.func.edge(pad, &[]);
                 self.defer_landing_pad(pad, cleanup);
                 self.push(MInst::Jmp { target });
                 self.end();
@@ -271,7 +274,7 @@ impl Lower<'_> {
             }
             let taken = self.block_target(*call, false)?;
             let next = self.new_block_id();
-            self.func.edge(next, &[]);
+            self.s.func.edge(next, &[]);
             let imm = ty.sign_extend(*case);
             match i32::try_from(imm) {
                 Ok(imm) => self.push(MInst::AluImm {
@@ -329,7 +332,7 @@ impl Lower<'_> {
         }
         let default = self.block_target(data.default, false)?;
         let dispatch = self.new_block_id();
-        self.func.edge(dispatch, &[]);
+        self.s.func.edge(dispatch, &[]);
         self.push(MInst::AluImm {
             op: AluOp::Cmp,
             width: Width::W64,
@@ -367,8 +370,8 @@ impl Lower<'_> {
             entries.push(target);
         }
         assert!(cases.next().is_none(), "every case lands in the table");
-        let table = self.tables.len() as u32;
-        self.tables.push(entries);
+        let table = self.s.tables.len() as u32;
+        self.s.tables.push(entries);
         let label = crate::inst::Label(BLOCK_LABEL_TABLE_BASE + table);
         let base = self.int();
         let entry = self.int();
@@ -407,7 +410,7 @@ impl Lower<'_> {
             let high = self.imm_reg((*case >> 64) as u64 as i64);
             let taken = self.block_target(*call, false)?;
             let next = self.new_block_id();
-            self.func.edge(next, &[]);
+            self.s.func.edge(next, &[]);
             self.push(MInst::Alu {
                 op: AluOp::Xor,
                 width: Width::W64,
@@ -467,7 +470,7 @@ impl Lower<'_> {
         let (target, skip) = self.call_target(callee, args)?;
         let args = &args[skip..];
         assert!(args.len() == layout.locs.len());
-        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
+        let mut moves: SmallList<(Reg, VReg, RegClass), ABI_LOCS_INLINE> = SmallList::new((Reg::Virtual(VReg(0)), VReg(0), RegClass::Int));
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(layout.locs.iter()).enumerate() {
             let vals = self.get(*arg)?;
@@ -559,7 +562,7 @@ impl Lower<'_> {
             }
         }
         self.note_outgoing(layout.stack_bytes);
-        for (dst, src, class) in moves {
+        for &(dst, src, class) in moves.iter() {
             self.push(MInst::Copy {
                 class,
                 dst,
@@ -637,7 +640,7 @@ impl Lower<'_> {
 
     fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
         let returns = classify_returns(&self.sig.returns)?;
-        let mut moves: Vec<(Reg, VReg, RegClass)> = Vec::with_capacity(args.len() + 1);
+        let mut moves: SmallList<(Reg, VReg, RegClass), ABI_LOCS_INLINE> = SmallList::new((Reg::Virtual(VReg(0)), VReg(0), RegClass::Int));
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
             let vals = self.get(*arg)?;
@@ -673,7 +676,7 @@ impl Lower<'_> {
             moves.push((gpr_reg(Gpr::Rax), reg, RegClass::Int));
             uses.insert(gpr_preg(Gpr::Rax));
         }
-        for (dst, src, class) in moves {
+        for &(dst, src, class) in moves.iter() {
             self.push(MInst::Copy {
                 class,
                 dst,
@@ -842,7 +845,8 @@ impl Lower<'_> {
     fn inline_copy(&mut self, dst: Value, src: Value, len: u32) -> Lowered<()> {
         let dst = self.amode(dst, 0)?;
         let src = self.amode(src, 0)?;
-        let mut chunks: Vec<(u32, u32, VReg)> = Vec::new();
+        let mut chunks = std::mem::take(&mut self.s.chunks);
+        chunks.clear();
         let mut offset = 0u32;
         while offset < len {
             let rest = len - offset;
@@ -881,7 +885,7 @@ impl Lower<'_> {
             chunks.push((offset, size, reg));
             offset += size;
         }
-        for (offset, size, reg) in chunks {
+        for &(offset, size, reg) in &chunks {
             let to = Self::offset_amode(dst, offset as i32);
             if size == 16 {
                 self.push(MInst::VectorStore { src: virt(reg), dst: to });
@@ -899,6 +903,7 @@ impl Lower<'_> {
                 });
             }
         }
+        self.s.chunks = chunks;
         Ok(())
     }
 
@@ -1022,8 +1027,8 @@ impl Lower<'_> {
         let forward = self.new_block_id();
         let backward = self.new_block_id();
         let done = self.new_block_id();
-        self.func.edge(forward, &[]);
-        self.func.edge(backward, &[]);
+        self.s.func.edge(forward, &[]);
+        self.s.func.edge(backward, &[]);
         self.push(MInst::Jcc {
             cond: Cond::Ae,
             taken: forward,
@@ -1068,7 +1073,7 @@ impl Lower<'_> {
         self.push(MInst::Std);
         self.push(MInst::RepMovsb);
         self.push(MInst::Cld);
-        self.func.edge(done, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jmp { target: done });
         self.end();
         self.begin(forward, &[]);
@@ -1088,7 +1093,7 @@ impl Lower<'_> {
             src: virt(len),
         });
         self.push(MInst::RepMovsb);
-        self.func.edge(done, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jmp { target: done });
         self.end();
         self.begin(done, &[]);
@@ -1155,7 +1160,7 @@ impl Lower<'_> {
         });
         let head = self.new_block_id();
         let done = self.new_block_id();
-        self.func.edge(head, &[]);
+        self.s.func.edge(head, &[]);
         self.push(MInst::Jmp { target: head });
         self.end();
         self.begin(head, &[]);
@@ -1222,8 +1227,8 @@ impl Lower<'_> {
             dst: virt(old),
             src: gpr_reg(Gpr::Rax),
         });
-        self.func.edge(head, &[]);
-        self.func.edge(done, &[]);
+        self.s.func.edge(head, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jcc {
             cond: Cond::Ne,
             taken: head,

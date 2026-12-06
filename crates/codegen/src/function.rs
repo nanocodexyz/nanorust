@@ -182,15 +182,17 @@ impl<I: MachInst> MachFunction<I> {
     }
 
     pub fn verify_edges(&self) {
+        self.verify_edges_with(&mut Vec::new(), &mut Vec::new());
+    }
+
+    pub fn verify_edges_with(&self, targets: &mut Vec<u32>, successors: &mut Vec<u32>) {
         assert!(!self.open_block);
-        let mut targets: Vec<u32> = Vec::new();
-        let mut successors: Vec<u32> = Vec::new();
         for (index, block) in self.blocks.iter().enumerate() {
             let edges = self.block_edges(index as u32);
             targets.clear();
             let mut table = false;
             for inst in &self.insts[block.insts_start as usize..block.insts_end as usize] {
-                inst.branch_targets(&mut targets);
+                inst.branch_targets(targets);
                 table |= inst.has_table_targets();
             }
             targets.sort_unstable();

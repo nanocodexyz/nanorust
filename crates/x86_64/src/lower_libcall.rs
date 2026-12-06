@@ -68,7 +68,7 @@ impl Lower<'_> {
 
     pub fn pack_vector(&mut self, vals: crate::lower::Vals) -> VReg {
         if let crate::lower::Vals::One(reg) = vals
-            && self.func.vreg_class(reg) == RegClass::Float
+            && self.s.func.vreg_class(reg) == RegClass::Float
         {
             return reg;
         }
@@ -104,7 +104,7 @@ impl Lower<'_> {
 
     pub fn unpack_vector(&mut self, packed: VReg, vals: crate::lower::Vals) {
         if let crate::lower::Vals::One(reg) = vals
-            && self.func.vreg_class(reg) == RegClass::Float
+            && self.s.func.vreg_class(reg) == RegClass::Float
         {
             self.copy(RegClass::Float, reg, packed);
             return;
@@ -326,14 +326,14 @@ impl Lower<'_> {
         self.mov_imm(old.1, 0);
         let head = self.new_block_id();
         let done = self.new_block_id();
-        self.func.edge(head, &[]);
+        self.s.func.edge(head, &[]);
         self.push(MInst::Jmp { target: head });
         self.end();
         self.begin(head, &[]);
         let new = compute(self, old);
         self.cmpxchg16b(amode, old, new);
-        self.func.edge(head, &[]);
-        self.func.edge(done, &[]);
+        self.s.func.edge(head, &[]);
+        self.s.func.edge(done, &[]);
         self.push(MInst::Jcc {
             cond: Cond::Ne,
             taken: head,

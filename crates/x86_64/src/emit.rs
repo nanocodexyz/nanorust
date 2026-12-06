@@ -91,14 +91,44 @@ impl Mirrors {
     }
 }
 
-fn inherited_states(func: &MachFunction<MInst>, position: &[u32], forward: &[u32], tables: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
+#[derive(Default)]
+pub struct EmitScratch {
+    direct: Vec<u32>,
+    forward: Vec<u32>,
+    order: Vec<u32>,
+    position: Vec<u32>,
+    inherit: Vec<u32>,
+    heirs: Vec<u32>,
+    many: Vec<bool>,
+    referenced: Vec<bool>,
+    plain: Vec<bool>,
+    cold: Vec<bool>,
+    placed: Vec<bool>,
+    targets: Vec<u32>,
+    edges: Vec<u32>,
+    saved: Vec<(u32, Mirrors)>,
+    pub calls: Vec<(u32, u32, u32)>,
+}
+
+fn refill<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
+    vector.clear();
+    vector.resize(len, value);
+}
+
+fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], s: &mut EmitScratch) {
     let count = func.blocks.len();
-    let mut preds: Vec<u32> = vec![BLOCK_NONE; count];
-    let mut many: Vec<bool> = vec![false; count];
-    let mut referenced: Vec<bool> = vec![false; count];
-    let mut plain: Vec<bool> = vec![false; count];
-    let mut targets: Vec<u32> = Vec::new();
-    let mut edges: Vec<u32> = Vec::new();
+    let position = std::mem::take(&mut s.position);
+    let forward = std::mem::take(&mut s.forward);
+    let mut preds = std::mem::take(&mut s.inherit);
+    refill(&mut preds, count, BLOCK_NONE);
+    let mut many = std::mem::take(&mut s.many);
+    refill(&mut many, count, false);
+    let mut referenced = std::mem::take(&mut s.referenced);
+    refill(&mut referenced, count, false);
+    let mut plain = std::mem::take(&mut s.plain);
+    refill(&mut plain, count, false);
+    let mut targets = std::mem::take(&mut s.targets);
+    let mut edges = std::mem::take(&mut s.edges);
     referenced[0] = true;
     for table in tables {
         for target in table {
@@ -141,7 +171,8 @@ fn inherited_states(func: &MachFunction<MInst>, position: &[u32], forward: &[u32
             preds[slot] = index as u32;
         }
     }
-    let mut heirs: Vec<u32> = vec![0; count];
+    let mut heirs = std::mem::take(&mut s.heirs);
+    refill(&mut heirs, count, 0);
     for index in 0..count {
         if many[index] || referenced[index] {
             preds[index] = BLOCK_NONE;
@@ -149,15 +180,25 @@ fn inherited_states(func: &MachFunction<MInst>, position: &[u32], forward: &[u32
             heirs[preds[index] as usize] += 1;
         }
     }
-    (preds, heirs)
+    s.position = position;
+    s.forward = forward;
+    s.inherit = preds;
+    s.heirs = heirs;
+    s.many = many;
+    s.referenced = referenced;
+    s.plain = plain;
+    s.targets = targets;
+    s.edges = edges;
 }
 
 const BLOCK_NONE: u32 = u32::MAX;
 
-fn block_order(func: &MachFunction<MInst>, forward: &[u32]) -> Vec<u32> {
+fn block_order(func: &MachFunction<MInst>, s: &mut EmitScratch) {
     let count = func.blocks.len();
-    let mut cold: Vec<bool> = vec![false; count];
-    let mut targets: Vec<u32> = Vec::new();
+    let forward = std::mem::take(&mut s.forward);
+    let mut cold = std::mem::take(&mut s.cold);
+    refill(&mut cold, count, false);
+    let mut targets = std::mem::take(&mut s.targets);
     for block in &func.blocks {
         for inst in block.insts_start..block.insts_end {
             if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
@@ -172,8 +213,10 @@ fn block_order(func: &MachFunction<MInst>, forward: &[u32]) -> Vec<u32> {
             cold[index] = true;
         }
     }
-    let mut placed: Vec<bool> = vec![false; count];
-    let mut order: Vec<u32> = Vec::with_capacity(count);
+    let mut placed = std::mem::take(&mut s.placed);
+    refill(&mut placed, count, false);
+    let mut order = std::mem::take(&mut s.order);
+    order.clear();
     let mut seed = 0usize;
     let mut cold_pass = false;
     while order.len() < count {
@@ -209,7 +252,11 @@ fn block_order(func: &MachFunction<MInst>, forward: &[u32]) -> Vec<u32> {
             current = next;
         }
     }
-    order
+    s.forward = forward;
+    s.cold = cold;
+    s.targets = targets;
+    s.placed = placed;
+    s.order = order;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1019,9 +1066,11 @@ pub fn dwarf_register(gpr: Gpr) -> u16 {
     NUMBERS[gpr.number() as usize]
 }
 
-fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation) -> Vec<u32> {
+fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut EmitScratch) {
     let count = func.blocks.len();
-    let mut direct: Vec<u32> = (0..count as u32).collect();
+    let mut direct = std::mem::take(&mut s.direct);
+    direct.clear();
+    direct.extend(0..count as u32);
     for (index, block) in func.blocks.iter().enumerate() {
         if block.insts_end - block.insts_start != 1 {
             continue;
@@ -1034,7 +1083,9 @@ fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation) -> Ve
             direct[index] = target;
         }
     }
-    let mut resolved = direct.clone();
+    let mut resolved = std::mem::take(&mut s.forward);
+    resolved.clear();
+    resolved.extend_from_slice(&direct);
     for (index, slot) in resolved.iter_mut().enumerate() {
         let mut target = index as u32;
         for _ in 0..FORWARDING_STEPS_MAX {
@@ -1046,7 +1097,8 @@ fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation) -> Ve
         }
         *slot = target;
     }
-    resolved
+    s.direct = direct;
+    s.forward = resolved;
 }
 
 pub fn emit_function(
@@ -1055,25 +1107,33 @@ pub fn emit_function(
     frame: &Frame,
     encoder: &mut Encoder,
     cfi: &mut Vec<(u32, Cfi)>,
-    calls: &mut Vec<(u32, u32, u32)>,
     tables: &[Vec<u32>],
+    scratch: &mut EmitScratch,
 ) {
     encoder.labels_reserve(func.blocks.len() as u32 + tables.len() as u32);
+    let mut calls = std::mem::take(&mut scratch.calls);
+    calls.clear();
     let mut emitter = Emitter {
         blocks: func.blocks.len() as u32,
         encoder,
         frame,
-        calls,
+        calls: &mut calls,
     };
     emitter.prologue(cfi);
-    let forward = forwarding_targets(func, allocation);
-    let order = block_order(func, &forward);
-    let mut position: Vec<u32> = vec![0; func.blocks.len()];
-    for (at, block) in order.iter().enumerate() {
-        position[*block as usize] = at as u32;
+    forwarding_targets(func, allocation, scratch);
+    block_order(func, scratch);
+    refill(&mut scratch.position, func.blocks.len(), 0);
+    for at in 0..scratch.order.len() {
+        let block = scratch.order[at];
+        scratch.position[block as usize] = at as u32;
     }
-    let (inherit, mut heirs) = inherited_states(func, &position, &forward, tables);
-    let mut saved: Vec<(u32, Mirrors)> = Vec::new();
+    inherited_states(func, tables, scratch);
+    let forward = std::mem::take(&mut scratch.forward);
+    let order = std::mem::take(&mut scratch.order);
+    let inherit = std::mem::take(&mut scratch.inherit);
+    let mut heirs = std::mem::take(&mut scratch.heirs);
+    let mut saved = std::mem::take(&mut scratch.saved);
+    saved.clear();
     let mut mirrors = Mirrors::new([gpr_preg(SCRATCH_GPR), xmm_preg(SCRATCH_XMM)]);
     for (at, &block_index) in order.iter().enumerate() {
         let block_index = block_index as usize;
@@ -1142,4 +1202,10 @@ pub fn emit_function(
             emitter.encoder.put_label_delta(Label(*target), base);
         }
     }
+    scratch.forward = forward;
+    scratch.order = order;
+    scratch.inherit = inherit;
+    scratch.heirs = heirs;
+    scratch.saved = saved;
+    scratch.calls = calls;
 }

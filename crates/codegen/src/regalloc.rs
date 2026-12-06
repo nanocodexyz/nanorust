@@ -132,6 +132,10 @@ pub struct Allocator {
     ranges_start: Vec<u32>,
     current: Vec<(u32, u32)>,
     cursor: Vec<u32>,
+    delta: Vec<i64>,
+    pairs: Vec<(u32, u32)>,
+    verify_targets: Vec<u32>,
+    verify_successors: Vec<u32>,
     targets: Vec<u32>,
     live_in_starts: Vec<u32>,
     live_in_blocks: Vec<u32>,
@@ -182,7 +186,7 @@ impl Allocator {
     }
 
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
-        func.verify_edges();
+        func.verify_edges_with(&mut self.verify_targets, &mut self.verify_successors);
         for class in REG_CLASSES {
             assert!(!env.order[class.index()].contains(&env.scratch[class.index()]));
             for preg in &env.order[class.index()] {
@@ -319,13 +323,15 @@ impl Allocator {
     }
 
     fn build_preds<I: MachInst>(&mut self, func: &MachFunction<I>) {
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(func.edges.len());
+        let mut pairs = std::mem::take(&mut self.pairs);
+        pairs.clear();
         for block in 0..func.blocks.len() as u32 {
             for edge in func.block_edges(block) {
                 pairs.push((edge.block, block));
             }
         }
         group_by_first(&pairs, func.blocks.len(), &mut self.preds_start, &mut self.preds, &mut self.cursor);
+        self.pairs = pairs;
     }
 
     fn global_liveness<I: MachInst>(&mut self, func: &MachFunction<I>) {
@@ -399,12 +405,15 @@ impl Allocator {
             self.occurrence_start[index + 1] += self.occurrence_start[index];
         }
         reset(&mut self.occurrence_list, occurrences.len(), (0, 0));
-        let mut cursor: Vec<u32> = self.occurrence_start[..vreg_count].to_vec();
+        let mut cursor = std::mem::take(&mut self.cursor);
+        cursor.clear();
+        cursor.extend_from_slice(&self.occurrence_start[..vreg_count]);
         for &(vreg, block, at) in &occurrences {
             let slot = &mut cursor[vreg as usize];
             self.occurrence_list[*slot as usize] = (block, at);
             *slot += 1;
         }
+        self.cursor = cursor;
         self.occurrences = occurrences;
         let live_in = std::mem::take(&mut self.live_in);
         let mut live_in_starts = std::mem::take(&mut self.live_in_starts);
@@ -552,7 +561,9 @@ impl Allocator {
             self.refs_start[index + 1] += self.refs_start[index];
         }
         reset(&mut self.refs, self.refs_start[vreg_count] as usize, 0);
-        let mut cursor: Vec<u32> = self.refs_start[..vreg_count].to_vec();
+        let mut cursor = std::mem::take(&mut self.cursor);
+        cursor.clear();
+        cursor.extend_from_slice(&self.refs_start[..vreg_count]);
         for (index, operand) in self.operands.iter().enumerate() {
             if let Reg::Virtual(vreg) = operand.reg {
                 let at = &mut cursor[vreg.index()];
@@ -560,6 +571,7 @@ impl Allocator {
                 *at += 1;
             }
         }
+        self.cursor = cursor;
     }
 
     fn build_fixed<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
@@ -656,7 +668,8 @@ impl Allocator {
     fn build_weights<I: MachInst>(&mut self, func: &MachFunction<I>) {
         let block_count = func.blocks.len();
         reset(&mut self.loop_depth, block_count + 1, 0);
-        let mut delta: Vec<i64> = vec![0; block_count + 1];
+        let mut delta = std::mem::take(&mut self.delta);
+        reset(&mut delta, block_count + 1, 0);
         for block in 0..block_count as u32 {
             for edge in func.block_edges(block) {
                 if edge.block <= block {
@@ -670,6 +683,7 @@ impl Allocator {
             depth += delta[block];
             self.loop_depth[block] = depth.clamp(0, i64::from(LOOP_DEPTH_WEIGHTED_MAX)) as u32;
         }
+        self.delta = delta;
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.weight, vreg_count, 0);
         reset(&mut self.use_weight, vreg_count, 0);
