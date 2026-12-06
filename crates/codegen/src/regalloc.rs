@@ -6,6 +6,9 @@ use std::collections::BinaryHeap;
 
 pub const POSITION_NONE: u32 = u32::MAX;
 pub const VREG_NONE: u32 = u32::MAX;
+pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 6;
+pub const LOOP_USE_WEIGHT: u64 = 8;
+pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 
 #[derive(Clone, Debug)]
 pub struct MachineEnv {
@@ -108,6 +111,8 @@ pub struct Allocator {
     active: Vec<Active>,
     slot_ends: Vec<(RegClass, u32)>,
     edge_pending: Vec<Move>,
+    loop_depth: Vec<u32>,
+    weight: Vec<u64>,
     edge_out: Vec<Move>,
 }
 
@@ -164,6 +169,7 @@ impl Allocator {
         self.build_refs(func);
         self.build_fixed(func, out);
         self.build_hints(func);
+        self.build_weights(func);
         self.scan(func, env, out);
         self.finish_operands(func, out);
         self.edge_moves(func, env, out);
@@ -432,6 +438,42 @@ impl Allocator {
         reset(&mut self.fixed_cursor, PREG_COUNT, 0);
     }
 
+    fn build_weights<I: MachInst>(&mut self, func: &MachFunction<I>) {
+        let block_count = func.blocks.len();
+        reset(&mut self.loop_depth, block_count + 1, 0);
+        let mut delta: Vec<i64> = vec![0; block_count + 1];
+        for block in 0..block_count as u32 {
+            for edge in func.block_edges(block) {
+                if edge.block <= block {
+                    delta[edge.block as usize] += 1;
+                    delta[block as usize + 1] -= 1;
+                }
+            }
+        }
+        let mut depth = 0i64;
+        for block in 0..block_count {
+            depth += delta[block];
+            self.loop_depth[block] = depth.clamp(0, i64::from(LOOP_DEPTH_WEIGHTED_MAX)) as u32;
+        }
+        let vreg_count = func.vreg_classes.len();
+        reset(&mut self.weight, vreg_count, 0);
+        for vreg in 0..vreg_count {
+            if self.start[vreg] == POSITION_NONE {
+                continue;
+            }
+            let first = self.refs_start[vreg] as usize;
+            let last = self.refs_start[vreg + 1] as usize;
+            let mut uses = 0u64;
+            for index in first..last {
+                let inst = self.operand_inst[self.refs[index] as usize];
+                let depth = self.loop_depth[self.inst_block[inst as usize] as usize];
+                uses += LOOP_USE_WEIGHT.pow(depth);
+            }
+            let length = u64::from(self.end[vreg] - self.start[vreg]) + 1;
+            self.weight[vreg] = uses.saturating_mul(SPILL_WEIGHT_SCALE) / length;
+        }
+    }
+
     fn build_hints<I: MachInst>(&mut self, func: &MachFunction<I>) {
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.hint_preg, vreg_count, PREG_NONE);
@@ -557,24 +599,26 @@ impl Allocator {
                 return;
             }
         }
-        let mut victim: Option<(u32, usize)> = None;
+        let mut victim: Option<(u64, usize)> = None;
         for index in 0..self.active.len() {
             let entry = self.active[index];
             let Owner::Vreg(owner) = entry.owner else {
                 continue;
             };
-            if entry.preg.class() != class || entry.end <= to || self.straddles(owner, from) {
+            if entry.preg.class() != class || self.straddles(owner, from) {
                 continue;
             }
             if self.fixed_conflict(entry.preg, from, to) {
                 continue;
             }
-            if victim.is_none_or(|(end, _)| entry.end > end) {
-                victim = Some((entry.end, index));
+            let weight = self.weight[owner as usize];
+            if victim.is_none_or(|(best, _)| weight < best) {
+                victim = Some((weight, index));
             }
         }
+        let own_weight = self.weight[vreg as usize];
         match victim {
-            Some((_, index)) => {
+            Some((weight, index)) if weight < own_weight => {
                 let entry = self.active[index];
                 let Owner::Vreg(owner) = entry.owner else {
                     unreachable!("victims are whole vregs");
@@ -582,7 +626,7 @@ impl Allocator {
                 self.spill(func, out, owner, from);
                 self.assign(vreg, entry.preg, to);
             }
-            None => self.spill(func, out, vreg, from),
+            _ => self.spill(func, out, vreg, from),
         }
     }
 
@@ -698,7 +742,7 @@ impl Allocator {
             }
         }
         if chosen.is_none() {
-            let mut victim: Option<(u32, usize)> = None;
+            let mut victim: Option<(u64, usize)> = None;
             for index in 0..self.active.len() {
                 let entry = self.active[index];
                 let Owner::Vreg(owner) = entry.owner else {
@@ -710,8 +754,9 @@ impl Allocator {
                 if self.fixed_conflict(entry.preg, from, to) {
                     continue;
                 }
-                if victim.is_none_or(|(end, _)| entry.end > end) {
-                    victim = Some((entry.end, index));
+                let weight = self.weight[owner as usize];
+                if victim.is_none_or(|(best, _)| weight < best) {
+                    victim = Some((weight, index));
                 }
             }
             let (_, index) = victim.expect("an instruction needs more registers of one class than exist");
