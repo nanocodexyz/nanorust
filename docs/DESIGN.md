@@ -1,5 +1,7 @@
 # nanorust design
 
+The plan toward 10x and its bounds per scenario are in [PLAN.md](PLAN.md).
+
 ## Pipeline
 
 ```
