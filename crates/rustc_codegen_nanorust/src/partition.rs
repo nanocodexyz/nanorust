@@ -245,3 +245,24 @@ fn bucket_key<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, mode: Mode) -> u64 
     }
     hasher.finish()
 }
+
+pub fn mark_reusable_units(tcx: TyCtxt<'_>) {
+    if !tcx.dep_graph.is_fully_enabled()
+        || !tcx.sess.opts.jobs.frontend.is_parallel()
+        || tcx.sess.opts.unstable_opts.disable_incr_comp_backend_caching
+        || std::env::var("NANORUST_PARALLEL_REUSE").is_ok_and(|value| value == "0")
+    {
+        return;
+    }
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    for cgu in units {
+        tcx.ensure_ok().codegen_unit(cgu.name());
+    }
+    let candidates: Vec<&CodegenUnit<'_>> = units
+        .iter()
+        .filter(|cgu| tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_some())
+        .collect();
+    rustc_data_structures::sync::par_for_each_in(&candidates[..], |cgu| {
+        let _ = tcx.dep_graph.try_mark_green(tcx, &cgu.codegen_dep_node(tcx));
+    });
+}

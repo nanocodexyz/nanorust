@@ -125,6 +125,7 @@ impl CodegenBackend for NanorustBackend {
         if tcx.sess.lto() != rustc_session::config::Lto::No {
             driver::since_start("front end done");
         }
+        partition::mark_reusable_units(tcx);
         Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
     }
 
