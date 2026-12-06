@@ -194,6 +194,13 @@ impl LocalAllocator {
         if vreg == NONE {
             return;
         }
+        let operands = &self.operands[self.starts[inst as usize] as usize..self.starts[inst as usize + 1] as usize];
+        assert!(
+            !operands
+                .iter()
+                .any(|operand| operand.kind != OperandKind::Def && operand.reg == Reg::Virtual(crate::reg::VReg(vreg))),
+            "an operand of the instruction keeps its register"
+        );
         if !self.global(vreg) && self.dirty[vreg as usize] && self.last_use[vreg as usize] > inst {
             let slot = self.slot_of(vreg);
             Self::edit(
@@ -278,17 +285,20 @@ impl LocalAllocator {
                     self.dirty[vreg as usize] = false;
                 }
             }
+            for operand in &self.operands[first..last] {
+                if let Reg::Virtual(vreg) = operand.reg
+                    && operand.kind != OperandKind::Def
+                    && self.home[vreg.index()] != HOME_NONE
+                {
+                    locked.insert(PReg::from_index(self.home[vreg.index()] as usize));
+                }
+            }
             for position in first..last {
                 let operand = self.operands[position];
                 let Reg::Virtual(vreg) = operand.reg else {
                     continue;
                 };
-                if operand.kind == OperandKind::Def {
-                    continue;
-                }
-                let home = self.home[vreg.index()];
-                if home != HOME_NONE {
-                    locked.insert(PReg::from_index(home as usize));
+                if operand.kind == OperandKind::Def || self.home[vreg.index()] != HOME_NONE {
                     continue;
                 }
                 let class = func.vreg_classes[vreg.index()];
