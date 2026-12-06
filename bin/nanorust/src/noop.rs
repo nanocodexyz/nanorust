@@ -11,7 +11,7 @@ use std::time::Instant;
 pub const STAT_THREADS_MAX: usize = 16;
 pub const STAT_CHUNK_MIN: usize = 256;
 pub const WALK_FILES_MAX: usize = 50_000;
-pub const VOLATILE: [&str; 21] = [
+pub const VOLATILE: [&str; 25] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -32,6 +32,10 @@ pub const VOLATILE: [&str; 21] = [
     "LS_COLORS",
     "NANORUST_DEBUG",
     "NANORUST_QUIET",
+    "NANORUST_COMPONENTS",
+    "NANORUST_TIMING",
+    "NANORUST_DEBUG_KEYS",
+    "NANORUST_JOURNAL",
     "XDG_SESSION_ID",
 ];
 pub const PROJECT_FILES: [&str; 6] = [
