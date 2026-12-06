@@ -313,6 +313,10 @@ impl<'a> P<'a> {
         self.expect(T::CloseBracket, "expected ]")
     }
 
+    pub fn meta(&mut self) -> R {
+        self.attr_item()
+    }
+
     fn attr_item(&mut self) -> R {
         self.path(PathStyle::Mod)?;
         if self.k().is_open() {
@@ -1667,4 +1671,149 @@ impl<'a> P<'a> {
         self.fn_params(true, false)?;
         self.ret_ty(false)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fragment {
+    Ident,
+    Lifetime,
+    Literal,
+    Tt,
+    Block,
+    Expr,
+    Ty,
+    Pat,
+    PatParam,
+    Path,
+    Stmt,
+    Item,
+    Meta,
+    Vis,
+}
+
+impl Fragment {
+    pub fn parse(name: &str) -> Option<Fragment> {
+        Some(match name {
+            "ident" => Fragment::Ident,
+            "lifetime" => Fragment::Lifetime,
+            "literal" => Fragment::Literal,
+            "tt" => Fragment::Tt,
+            "block" => Fragment::Block,
+            "expr" | "expr_2021" => Fragment::Expr,
+            "ty" => Fragment::Ty,
+            "pat" => Fragment::Pat,
+            "pat_param" => Fragment::PatParam,
+            "path" => Fragment::Path,
+            "stmt" => Fragment::Stmt,
+            "item" => Fragment::Item,
+            "meta" => Fragment::Meta,
+            "vis" => Fragment::Vis,
+            _ => return None,
+        })
+    }
+}
+
+pub fn fragment_end(tokens: &Tokens, source: &str, edition: Edition, start: usize, fragment: Fragment, ast: &mut Ast) -> Option<usize> {
+    assert!(!tokens.kind.is_empty());
+    let last = tokens.kind.len() - 1;
+    assert!(start <= last);
+    let kind = tokens.kind[start];
+    match fragment {
+        Fragment::Ident => return (kind.is_ident_like() && kind != T::KwUnderscore).then_some(start + 1),
+        Fragment::Lifetime => return matches!(kind, T::Lifetime | T::RawLifetime).then_some(start + 1),
+        Fragment::Literal => {
+            let at = if kind == T::Minus { start + 1 } else { start };
+            let literal = tokens.kind[at];
+            return (literal.is_literal() || literal == T::KwTrue || literal == T::KwFalse).then_some(at + 1);
+        }
+        Fragment::Tt => {
+            if kind == T::Eof || kind.is_close() {
+                return None;
+            }
+            if !kind.is_open() {
+                return Some(start + glued_len(tokens, start));
+            }
+        }
+        Fragment::Block if kind != T::OpenBrace => return None,
+        Fragment::Vis if kind != T::KwPub => return Some(start),
+        _ => {}
+    }
+    ast.clear();
+    let mut p = P {
+        k: &tokens.kind,
+        s: &tokens.start,
+        e: &tokens.end,
+        src: source.as_bytes(),
+        pos: start,
+        last,
+        ast,
+        edition,
+        depth: 0,
+    };
+    let result = match fragment {
+        Fragment::Tt => p.skip_group(),
+        Fragment::Block => p.block(),
+        Fragment::Expr => p.expr(),
+        Fragment::Ty => p.ty(),
+        Fragment::Pat => p.pat_top(),
+        Fragment::PatParam => p.pat_no_top_alt(),
+        Fragment::Path => p.path(PathStyle::Type),
+        Fragment::Stmt => p.stmt_fragment(),
+        Fragment::Item => p.item(Ctx::Mod),
+        Fragment::Meta => p.meta(),
+        Fragment::Vis => p.vis(),
+        _ => unreachable!(),
+    };
+    if result.is_err() || p.pos == start && fragment != Fragment::Vis {
+        return None;
+    }
+    Some(p.pos)
+}
+
+pub fn glued_len(tokens: &Tokens, at: usize) -> usize {
+    let kind = |offset: usize| tokens.kind.get(at + offset).copied().unwrap_or(T::Eof);
+    let joint = |offset: usize| at + offset + 1 < tokens.kind.len() && tokens.end[at + offset] == tokens.start[at + offset + 1];
+    let (first, second, third) = (kind(0), kind(1), kind(2));
+    if !first.is_punct() || first.is_open() || first.is_close() {
+        return 1;
+    }
+    if joint(0) && joint(1) {
+        let three = matches!(
+            (first, second, third),
+            (T::Lt, T::Lt, T::Eq) | (T::Gt, T::Gt, T::Eq) | (T::Dot, T::Dot, T::Dot) | (T::Dot, T::Dot, T::Eq)
+        );
+        if three {
+            return 3;
+        }
+    }
+    if joint(0) {
+        let two = matches!(
+            (first, second),
+            (T::Colon, T::Colon)
+                | (T::Minus, T::Gt)
+                | (T::Eq, T::Gt)
+                | (T::Eq, T::Eq)
+                | (T::Bang, T::Eq)
+                | (T::Lt, T::Eq)
+                | (T::Gt, T::Eq)
+                | (T::And, T::And)
+                | (T::Or, T::Or)
+                | (T::Plus, T::Eq)
+                | (T::Minus, T::Eq)
+                | (T::Star, T::Eq)
+                | (T::Slash, T::Eq)
+                | (T::Percent, T::Eq)
+                | (T::Caret, T::Eq)
+                | (T::And, T::Eq)
+                | (T::Or, T::Eq)
+                | (T::Lt, T::Lt)
+                | (T::Gt, T::Gt)
+                | (T::Dot, T::Dot)
+                | (T::Lt, T::Minus)
+        );
+        if two {
+            return 2;
+        }
+    }
+    1
 }

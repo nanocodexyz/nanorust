@@ -819,6 +819,31 @@ impl<'a> P<'a> {
         Ok(())
     }
 
+    pub fn stmt_fragment(&mut self) -> R {
+        if self.at(T::KwLet) {
+            let mark = self.mark();
+            let lo = self.pos;
+            self.bump();
+            self.pat_top()?;
+            if self.eat(T::Colon) {
+                self.ty()?;
+            }
+            if self.eat(T::Eq) {
+                self.expr()?;
+                if self.at(T::KwElse) {
+                    self.bump();
+                    self.block()?;
+                }
+            }
+            self.finish(N::StmtLet, mark, lo);
+            return Ok(());
+        }
+        if self.at_item_start() {
+            return self.item(Ctx::Block);
+        }
+        self.expr_res(STMT).map(|_| ())
+    }
+
     fn stmt(&mut self) -> R {
         let mark = self.mark();
         let lo = self.pos;

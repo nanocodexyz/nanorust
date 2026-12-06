@@ -157,7 +157,9 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
     let source = program.source();
     let rustc = settings.toolchain.rustc.clone();
     let dir = settings.work.join(format!("syntax-{seed}"));
-    let result = check_source(seed, &rustc, &dir, &source, stats).and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats));
+    let result = check_source(seed, &rustc, &dir, &source, stats)
+        .and_then(|()| check_crate_layout(seed, &rustc, &dir, &program, stats))
+        .and_then(|()| check_macros(seed, &rustc, &dir, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -464,6 +466,254 @@ fn check_crate_layout(
     nanorust_syntax::crate_table::diff(&record, &record, &mut changes);
     if !changes.is_empty() || record.entry_count() != table.entries.len() {
         return Err(violation("SyntaxCrateRecord", seed, "a record differs from itself".to_string(), ""));
+    }
+    stats.programs += 1;
+    Ok(())
+}
+
+const MACRO_IDENTS: [&str; 6] = ["x", "y", "z", "alpha", "beta", "gamma"];
+
+fn macro_expr(rng: &mut Prng, depth: u32) -> String {
+    if depth == 0 || rng.chance(300) {
+        return match rng.below(4) {
+            0 => format!("{}", rng.below(1000)),
+            1 => format!("{}u8", rng.below(200)),
+            _ => rng.pick(&MACRO_IDENTS).to_string(),
+        };
+    }
+    let a = macro_expr(rng, depth - 1);
+    match rng.below(12) {
+        0 => format!("-{a}"),
+        1 => format!("!{a}"),
+        2 => format!("({a})"),
+        3 => format!("{{ {a} }}"),
+        4 => format!("f({a}, {})", macro_expr(rng, depth - 1)),
+        5 => format!("{a}.len()"),
+        6 => format!("({a} as u32)"),
+        7 => format!(
+            "if {a} {{ {} }} else {{ {} }}",
+            macro_expr(rng, depth - 1),
+            macro_expr(rng, depth - 1)
+        ),
+        8 => format!("[{a}, {}]", macro_expr(rng, depth - 1)),
+        9 => format!("{a}[{}]", macro_expr(rng, depth - 1)),
+        _ => format!(
+            "({a} {} {})",
+            rng.pick(&["+", "-", "*", "/", "%", "&&", "||", "==", "<", "<<", "&", "|", "^"]),
+            macro_expr(rng, depth - 1)
+        ),
+    }
+}
+
+fn macro_ty(rng: &mut Prng) -> String {
+    rng.pick(&[
+        "u8",
+        "Vec<u8>",
+        "&'static str",
+        "(u8, u16)",
+        "[u8; 4]",
+        "Option<Box<dyn Fn(u8) -> u8>>",
+        "Self",
+        "<T as Iterator>::Item",
+    ])
+    .to_string()
+}
+
+fn macro_list(rng: &mut Prng, separator: &str, trailing: bool) -> String {
+    let count = rng.between(0, 4);
+    let mut out: Vec<String> = (0..count).map(|_| macro_expr(rng, 2)).collect();
+    if trailing && count > 0 && rng.chance(500) {
+        out.push(String::new());
+    }
+    out.join(separator)
+}
+
+pub fn macro_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0x6d61_6372_6f73_0001);
+    let mut defs = String::new();
+    let mut items = String::new();
+    let mut body = String::new();
+    let templates = rng.between(3, 8);
+    for index in 0..templates {
+        let name = format!("m{index}");
+        let template = rng.below(11);
+        let uses = rng.between(1, 3);
+        match template {
+            0 => {
+                defs.push_str(&format!("macro_rules! {name} {{ ($e:expr) => {{ $e * 2 }}; }}\n"));
+                for _ in 0..uses {
+                    body.push_str(&format!("    let v = {name}!({}) + 1;\n", macro_expr(&mut rng, 3)));
+                }
+            }
+            1 => {
+                defs.push_str(&format!("macro_rules! {name} {{ ($($x:expr),* $(,)?) => {{ 0 $(+ $x)* }}; }}\n"));
+                for _ in 0..uses {
+                    body.push_str(&format!("    let v = {name}![{}];\n", macro_list(&mut rng, ", ", true)));
+                }
+            }
+            2 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($n:ident, $t:ty) => {{ fn $n(v: $t) -> $t {{ v }} }}; }}\n"
+                ));
+                for at in 0..uses {
+                    items.push_str(&format!("{name}!(g{index}_{at}, {});\n", macro_ty(&mut rng)));
+                }
+            }
+            3 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($a:ident = $e:expr) => {{ let $a = $e; let _ = $a; }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    body.push_str(&format!(
+                        "    {name}!({} = {});\n",
+                        rng.pick(&MACRO_IDENTS),
+                        macro_expr(&mut rng, 3)
+                    ));
+                }
+            }
+            4 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ (@acc [$($done:expr),*]) => {{ [$($done),*] }}; (@acc [$($done:expr),*] $head:expr $(, $tail:expr)*) => {{ {name}!(@acc [$($done,)* $head * 2] $($tail),*) }}; ($($x:expr),*) => {{ {name}!(@acc [] $($x),*) }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    body.push_str(&format!("    let v = {name}!({});\n", macro_list(&mut rng, ", ", false)));
+                }
+            }
+            5 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ () => {{ 0 }}; ($head:tt $($rest:tt)*) => {{ 1 + {name}!($($rest)*) }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    body.push_str(&format!("    let v = {name}!({});\n", macro_expr(&mut rng, 2)));
+                }
+            }
+            6 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($p:pat) => {{ match v {{ $p => 1, _ => 0 }} }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    let pattern = rng
+                        .pick(&[
+                            "Some(x)",
+                            "(a, b) | (b, a)",
+                            "0..=9",
+                            "[first, .., last]",
+                            "S { x, .. }",
+                            "ref mut y @ 1",
+                            "_",
+                            "-3",
+                        ])
+                        .to_string();
+                    body.push_str(&format!("    let v = {name}!({pattern});\n"));
+                }
+            }
+            7 => {
+                defs.push_str(&format!("macro_rules! {name} {{ ($t:ty) => {{ Vec<$t> }}; }}\n"));
+                for _ in 0..uses {
+                    body.push_str(&format!("    let v: {name}!({}) = Vec::new();\n", macro_ty(&mut rng)));
+                }
+            }
+            8 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($( [ $( $x:expr ),* ] );*) => {{ [ $( [ $( $x ),* ] ),* ] }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    let rows = rng.between(0, 3);
+                    let rows: Vec<String> = (0..rows).map(|_| format!("[{}]", macro_list(&mut rng, ", ", false))).collect();
+                    body.push_str(&format!("    let v = {name}!({});\n", rows.join("; ")));
+                }
+            }
+            9 => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($v:vis $n:ident $b:block) => {{ $v fn $n() $b }}; }}\n"
+                ));
+                for at in 0..uses {
+                    let visibility = rng.pick(&["", "pub", "pub(crate)"]).to_string();
+                    items.push_str(&format!(
+                        "{name}!({visibility} h{index}_{at} {{ let q = {}; }});\n",
+                        macro_expr(&mut rng, 2)
+                    ));
+                }
+            }
+            _ => {
+                defs.push_str(&format!(
+                    "macro_rules! {name} {{ ($($k:ident => $v:expr),* $(,)?) => {{ [$(($k, $v)),*] }}; ($l:literal) => {{ $l }}; }}\n"
+                ));
+                for _ in 0..uses {
+                    if rng.chance(300) {
+                        body.push_str(&format!(
+                            "    let v = {name}!({});\n",
+                            rng.pick(&["1", "\"s\"", "-2", "b'x'", "3.5f32", "true"])
+                        ));
+                    } else {
+                        let count = rng.between(0, 3);
+                        let pairs: Vec<String> = (0..count)
+                            .map(|_| format!("{} => {}", rng.pick(&MACRO_IDENTS), macro_expr(&mut rng, 2)))
+                            .collect();
+                        body.push_str(&format!("    let v = {name}!{{{}}};\n", pairs.join(", ")));
+                    }
+                }
+            }
+        }
+    }
+    format!("{defs}{items}fn main() {{\n{body}}}\n")
+}
+
+fn check_macros(seed: u64, rustc: &Path, dir: &Path, stats: &mut Stats) -> Result<(), Violation> {
+    let source = macro_program(seed);
+    std::fs::create_dir_all(dir).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let path = dir.join("macros.rs");
+    std::fs::write(&path, &source).map_err(|error| violation("SyntaxCrateIo", seed, error.to_string(), ""))?;
+    let output = Command::new(rustc)
+        .current_dir(dir)
+        .args(["-Zunpretty=expanded", "--edition", "2024", "macros.rs"])
+        .output()
+        .map_err(|error| violation("SyntaxMacroRustc", seed, error.to_string(), &source))?;
+    if output.stdout.is_empty() {
+        return Err(violation(
+            "SyntaxMacroRustc",
+            seed,
+            format!(
+                "rustc printed no expansion: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .lines()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            &source,
+        ));
+    }
+    let ours = nanorust_syntax::expand::expand(&source, Edition::E2024)
+        .map_err(|error| violation("SyntaxMacroExpand", seed, format!("{error:?}"), &source))?;
+    let theirs = nanorust_syntax::expand::comparable_tokens(
+        &nanorust_syntax::expand::strip_expanded_header(&String::from_utf8_lossy(&output.stdout)),
+        Edition::E2024,
+    );
+    let mine = nanorust_syntax::expand::comparable_tokens(&ours.source, Edition::E2024);
+    if mine != theirs {
+        let at = mine
+            .iter()
+            .zip(&theirs)
+            .position(|(a, b)| a != b)
+            .unwrap_or(mine.len().min(theirs.len()));
+        let window = |tokens: &[(nanorust_syntax::T, String)]| {
+            tokens[at.saturating_sub(5)..(at + 6).min(tokens.len())]
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        return Err(violation(
+            "SyntaxMacroExpansion",
+            seed,
+            format!(
+                "macro expansion differs from rustc at token {at}: ours [{}] rustc [{}]",
+                window(&mine),
+                window(&theirs)
+            ),
+            &source,
+        ));
     }
     stats.programs += 1;
     Ok(())

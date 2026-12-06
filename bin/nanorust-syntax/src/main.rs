@@ -187,6 +187,53 @@ fn crate_files(root: &str, edition: Edition) -> Result<usize, String> {
     Ok(ours_rs.saturating_sub(theirs.len()))
 }
 
+fn expand_compare(path: &str, edition: Edition) -> Result<usize, String> {
+    let source = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let expansion = nanorust_syntax::expand::expand(&source, edition).map_err(|error| format!("{error:?}"))?;
+    let edition_text = match edition {
+        Edition::E2015 => "2015",
+        Edition::E2018 => "2018",
+        Edition::E2021 => "2021",
+        Edition::E2024 => "2024",
+    };
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(rustc)
+        .args(["-Zunpretty=expanded", "--edition", edition_text, path])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "rustc: {}",
+            String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("")
+        ));
+    }
+    let theirs = nanorust_syntax::expand::comparable_tokens(
+        &nanorust_syntax::expand::strip_expanded_header(&String::from_utf8_lossy(&output.stdout)),
+        edition,
+    );
+    let ours = nanorust_syntax::expand::comparable_tokens(&expansion.source, edition);
+    if ours != theirs {
+        let at = ours
+            .iter()
+            .zip(&theirs)
+            .position(|(a, b)| a != b)
+            .unwrap_or(ours.len().min(theirs.len()));
+        let window = |tokens: &[(nanorust_syntax::T, String)]| {
+            tokens[at.saturating_sub(4)..(at + 6).min(tokens.len())]
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        return Err(format!(
+            "expansion differs at token {at}: ours [{}] rustc [{}]",
+            window(&ours),
+            window(&theirs)
+        ));
+    }
+    Ok(expansion.expanded)
+}
+
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let jobs: usize = std::env::var("JOBS").ok().and_then(|value| value.parse().ok()).unwrap_or(32);
@@ -272,6 +319,77 @@ fn main() -> ExitCode {
                 best_all * 1e3,
                 mb / best_all,
                 mb / (best_all - best_lex)
+            );
+            ExitCode::SUCCESS
+        }
+        Some("expand") if arguments.len() >= 2 => {
+            let edition = arguments.get(2).and_then(|text| Edition::parse(text)).unwrap_or(Edition::E2024);
+            let source = std::fs::read_to_string(&arguments[1]).expect("read");
+            match nanorust_syntax::expand::expand(&source, edition) {
+                Ok(expansion) => {
+                    print!("{}", expansion.source);
+                    eprintln!("expanded {} invocations in {} passes", expansion.expanded, expansion.passes);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{}: {error:?}", arguments[1]);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("expand-all") => {
+            let list = read_list(&arguments[1]);
+            let failures = AtomicUsize::new(0);
+            let expanded = AtomicUsize::new(0);
+            let changed = AtomicUsize::new(0);
+            let start = Instant::now();
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                let source = std::fs::read_to_string(path).expect("read");
+                match nanorust_syntax::expand::expand(&source, *edition) {
+                    Ok(expansion) => {
+                        expanded.fetch_add(expansion.expanded, Ordering::Relaxed);
+                        if expansion.expanded > 0 {
+                            changed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        println!("FAIL {path}: {error:?}");
+                    }
+                }
+            });
+            println!(
+                "expanded {} files ({} with local macro_rules invocations), {} invocations, {} failures, {:.2} s",
+                list.len(),
+                changed.load(Ordering::Relaxed),
+                expanded.load(Ordering::Relaxed),
+                failures.load(Ordering::Relaxed),
+                start.elapsed().as_secs_f64()
+            );
+            ExitCode::SUCCESS
+        }
+        Some("expand-compare") => {
+            let list = read_list(&arguments[1]);
+            let failures = AtomicUsize::new(0);
+            let expanded = AtomicUsize::new(0);
+            in_threads(list.len(), jobs, |index| {
+                let (path, edition) = &list[index];
+                match expand_compare(path, *edition) {
+                    Ok(count) => {
+                        expanded.fetch_add(count, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        failures.fetch_add(1, Ordering::Relaxed);
+                        println!("FAIL {path}: {error}");
+                    }
+                }
+            });
+            println!(
+                "compared {} files, {} invocations expanded, {} failures",
+                list.len(),
+                expanded.load(Ordering::Relaxed),
+                failures.load(Ordering::Relaxed)
             );
             ExitCode::SUCCESS
         }
