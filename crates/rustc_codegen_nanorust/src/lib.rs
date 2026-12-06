@@ -3,6 +3,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
@@ -148,6 +149,9 @@ impl CodegenBackend for NanorustBackend {
 
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
+    if env_flag("NANORUST_DELEGATE_LLVM") {
+        return rustc_codegen_llvm::LlvmCodegenBackend::new();
+    }
     Box::new(NanorustBackend)
 }
 
