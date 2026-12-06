@@ -75,8 +75,10 @@ struct Function {
     name: String,
     params: Vec<(String, Ty)>,
     by_struct: bool,
+    struct_mode: u8,
     by_enum: bool,
     ret: Ty,
+    ret_s: bool,
 }
 
 struct Gen {
@@ -91,6 +93,8 @@ struct Gen {
     loop_depth: u32,
     has_s: bool,
     has_e: bool,
+    s_mut: bool,
+    arrays: Vec<(String, Ty, u64)>,
 }
 
 impl Gen {
@@ -130,6 +134,45 @@ impl Gen {
             && let Some(name) = self.pick_var(ty)
         {
             return name;
+        }
+        if ty != Ty::Bool && self.rng.chance(300) && !self.arrays.is_empty() && self.depth < DEPTH_MAX {
+            let candidates: Vec<(String, u64)> = self
+                .arrays
+                .iter()
+                .filter(|(_, elem, _)| *elem == ty)
+                .map(|(name, _, len)| (name.clone(), *len))
+                .collect();
+            if !candidates.is_empty() {
+                let (name, len) = self.rng.pick(&candidates).clone();
+                self.depth += 1;
+                let index = self.expr(Ty::Usize);
+                self.depth -= 1;
+                return if self.rng.chance(900) {
+                    format!("{name}[{index} % {len}]")
+                } else {
+                    format!("{name}[{index}]")
+                };
+            }
+        }
+        if ty != Ty::Bool && self.rng.chance(200) && self.depth < DEPTH_MAX {
+            let callable: Vec<usize> = (0..self.functions.len())
+                .filter(|index| self.functions[*index].ret_s && !self.functions[*index].by_struct && !self.functions[*index].by_enum)
+                .collect();
+            let fields: Vec<String> = self
+                .fields
+                .iter()
+                .filter(|field| field.ty == ty)
+                .map(|field| field.name.clone())
+                .collect();
+            if !callable.is_empty() && !fields.is_empty() {
+                let index = *self.rng.pick(&callable);
+                let field = self.rng.pick(&fields).clone();
+                let params: Vec<Ty> = self.functions[index].params.iter().map(|(_, ty)| *ty).collect();
+                self.depth += 1;
+                let args: Vec<String> = params.iter().map(|param| self.expr(*param)).collect();
+                self.depth -= 1;
+                return format!("{}({}).{field}", self.functions[index].name, args.join(", "));
+            }
         }
         if ty != Ty::Bool && self.rng.chance(300) && self.has_s {
             let candidates: Vec<String> = self
@@ -231,7 +274,10 @@ impl Gen {
                 10 => {
                     let callable: Vec<usize> = (0..self.functions.len())
                         .filter(|index| {
-                            self.functions[*index].ret == ty && !self.functions[*index].by_struct && !self.functions[*index].by_enum
+                            self.functions[*index].ret == ty
+                                && !self.functions[*index].ret_s
+                                && !self.functions[*index].by_struct
+                                && !self.functions[*index].by_enum
                         })
                         .collect();
                     if callable.is_empty() {
@@ -258,6 +304,7 @@ impl Gen {
     fn stmts(&mut self, count: u64, indent: usize) -> String {
         let mut out = String::new();
         let scope = self.vars.len();
+        let arrays = self.arrays.len();
         for _ in 0..count {
             let pad = " ".repeat(indent);
             match self.rng.below(9) {
@@ -324,6 +371,33 @@ impl Gen {
                     let value = self.expr(ty);
                     let _ = writeln!(out, "{pad}out({value} as u64);");
                 }
+                7 if self.s_mut && self.rng.chance(600) => {
+                    let index = self.rng.index(self.fields.len());
+                    let ty = self.fields[index].ty;
+                    let op = *self.rng.pick(&["", "+", "^", "|"]);
+                    let value = self.expr(ty);
+                    let _ = writeln!(out, "{pad}s.f{index} {op}= {value};");
+                }
+                7 if self.rng.chance(400) => {
+                    let ty = *self.rng.pick(&INTS);
+                    let name = self.fresh();
+                    let len = self.rng.between(1, 6);
+                    let init = if self.rng.chance(500) {
+                        let value = self.expr(ty);
+                        format!("[{value}; {len}]")
+                    } else {
+                        let elems: Vec<String> = (0..len).map(|_| self.expr(ty)).collect();
+                        format!("[{}]", elems.join(", "))
+                    };
+                    let _ = writeln!(out, "{pad}let mut {name}: [{}; {len}] = {init};", ty.name());
+                    self.arrays.push((name, ty, len));
+                }
+                7 if !self.arrays.is_empty() && self.rng.chance(500) => {
+                    let (name, ty, len) = self.rng.pick(&self.arrays.clone()).clone();
+                    let index = self.expr(Ty::Usize);
+                    let value = self.expr(ty);
+                    let _ = writeln!(out, "{pad}{name}[{index} % {len}] = {value};");
+                }
                 7 if self.has_e => {
                     let ty = self.variant_ty;
                     let name = self.fresh();
@@ -361,6 +435,7 @@ impl Gen {
             }
         }
         self.vars.truncate(scope);
+        self.arrays.truncate(arrays);
         out
     }
 }
@@ -378,6 +453,8 @@ pub fn generate(seed: u64) -> String {
         loop_depth: 0,
         has_s: false,
         has_e: false,
+        s_mut: false,
+        arrays: Vec::new(),
     };
     g.out.push_str("#![allow(unused, unused_parens, unused_mut, overflowing_literals, arithmetic_overflow, unconditional_panic, unreachable_patterns, dead_code, non_snake_case)]\n\nfn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
     for index in 0..g.rng.between(2, 4) {
@@ -406,7 +483,9 @@ pub fn generate(seed: u64) -> String {
             params.push((format!("p{param}"), if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) }));
         }
         let by_struct = g.rng.chance(400);
+        let struct_mode = if by_struct { g.rng.between(1, 3) as u8 } else { 0 };
         let by_enum = g.rng.chance(400);
+        let ret_s = g.rng.chance(200);
         let ret = if g.rng.chance(100) { Ty::Bool } else { *g.rng.pick(&INTS) };
         g.vars = params
             .iter()
@@ -418,22 +497,34 @@ pub fn generate(seed: u64) -> String {
             .collect();
         let mut list: Vec<String> = params.iter().map(|(name, ty)| format!("{name}: {}", ty.name())).collect();
         if by_struct {
-            list.push(if g.rng.chance(500) {
-                "s: &S".to_string()
-            } else {
-                "s: S".to_string()
-            });
+            list.push(
+                match struct_mode {
+                    1 => "s: S",
+                    2 => "s: &S",
+                    _ => "s: &mut S",
+                }
+                .to_string(),
+            );
         }
         if by_enum {
             list.push("e: E".to_string());
         }
         let name = format!("f{index}");
-        let _ = writeln!(g.out, "fn {name}({}) -> {} {{", list.join(", "), ret.name());
+        let ret_name = if ret_s { "S" } else { ret.name() };
+        let _ = writeln!(g.out, "fn {name}({}) -> {ret_name} {{", list.join(", "));
         g.has_s = by_struct;
+        g.s_mut = struct_mode == 3;
         g.has_e = by_enum;
         let body_count = g.rng.between(2, 7);
         let body = g.stmts(body_count, 4);
-        let tail = g.expr(ret);
+        let tail = if ret_s {
+            let fields: Vec<Ty> = g.fields.iter().map(|field| field.ty).collect();
+            let inits: Vec<String> = fields.iter().enumerate().map(|(i, ty)| format!("f{i}: {}", g.expr(*ty))).collect();
+            format!("S {{ {} }}", inits.join(", "))
+        } else {
+            g.expr(ret)
+        };
+        g.s_mut = false;
         g.has_s = false;
         g.has_e = false;
         let _ = write!(g.out, "{body}    {tail}\n}}\n\n");
@@ -441,8 +532,10 @@ pub fn generate(seed: u64) -> String {
             name,
             params,
             by_struct,
+            struct_mode,
             by_enum,
             ret,
+            ret_s,
         });
     }
     g.out.push_str("fn run() {\n");
@@ -458,12 +551,12 @@ pub fn generate(seed: u64) -> String {
                     .enumerate()
                     .map(|(i, ty)| format!("f{i}: {}", g.literal(*ty)))
                     .collect();
-                let reference = g.out.contains(&format!("fn {}(", g.functions[index].name)) && {
-                    let header = format!("fn {}(", g.functions[index].name);
-                    let start = g.out.find(&header).expect("header");
-                    g.out[start..].lines().next().expect("line").contains("s: &S")
+                let prefix = match g.functions[index].struct_mode {
+                    1 => "",
+                    2 => "&",
+                    _ => "&mut ",
                 };
-                args.push(format!("{}S {{ {} }}", if reference { "&" } else { "" }, inits.join(", ")));
+                args.push(format!("{prefix}S {{ {} }}", inits.join(", ")));
             }
             if g.functions[index].by_enum {
                 let vt = g.variant_ty;
@@ -474,7 +567,15 @@ pub fn generate(seed: u64) -> String {
                 };
                 args.push(variant);
             }
-            let _ = writeln!(g.out, "    out({}({}) as u64);", g.functions[index].name, args.join(", "));
+            if g.functions[index].ret_s {
+                let call = format!("{}({})", g.functions[index].name, args.join(", "));
+                let _ = writeln!(g.out, "    let r{index} = {call};");
+                for field in 0..g.fields.len() {
+                    let _ = writeln!(g.out, "    out(r{index}.f{field} as u64);");
+                }
+            } else {
+                let _ = writeln!(g.out, "    out({}({}) as u64);", g.functions[index].name, args.join(", "));
+            }
         }
     }
     g.out.push_str("}\n\nfn main() {\n    run();\n}\n");

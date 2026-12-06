@@ -1008,10 +1008,10 @@ impl<'a> Lower<'a> {
                 let header = self.b.create_block();
                 let body = self.b.create_block();
                 let exit = self.b.create_block();
+                let index = self.b.append_block_param(header, Type::I64);
                 let zero = self.b.iconst(Type::I64, 0);
                 self.b.jump(header, &[zero]);
                 self.b.switch_to_block(header);
-                let index = self.b.append_block_param(header, Type::I64);
                 let limit = self.b.iconst(Type::I64, count as u128);
                 let more = self.b.icmp(IntCC::Ult, index, limit);
                 self.b.brif(more, body, &[], exit, &[]);
