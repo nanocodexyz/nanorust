@@ -465,6 +465,11 @@ impl World {
                 self.tys.fn_ptr(&parts, 0)
             }
             schema::Ty::Param => self.tys.param(a),
+            schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
+                let def = self.def_for_hash(rec.def_hash(b))?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.intern(K::Alias, def, 0, &args)
+            }
             _ => return None,
         };
         self.ext.ty_memo.insert((rec_id, id), ty);
@@ -718,6 +723,43 @@ impl World {
         Some(self.tys.subst(value, binds))
     }
 
+    pub fn normalize_assoc(&mut self, assoc: u32, args: &[Ty]) -> Option<Ty> {
+        let trait_def = self.def_parent[assoc as usize];
+        if trait_def == NONE || self.kind(trait_def) != DefKind::Trait {
+            return None;
+        }
+        let trait_hash = *self.def_hash.get(&trait_def)?;
+        let name = self.name(assoc).to_string();
+        let self_ty = *args.first()?;
+        let value = self.normalize(trait_hash, self_ty, &name)?;
+        if self.tys.kind(value) == K::Alias {
+            return None;
+        }
+        Some(value)
+    }
+
+    pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
+        let kind = self.tys.kind(ty);
+        match kind {
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                let inner = self.normalize_deep(self.tys.inner(ty));
+                let b = self.tys.b(ty);
+                self.tys.intern(kind, inner.0, b, &[])
+            }
+            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
+                let args: Vec<Ty> = self.tys.args_of(ty).to_vec();
+                let args: Vec<Ty> = args.into_iter().map(|arg| self.normalize_deep(arg)).collect();
+                let (a, b) = (self.tys.a(ty), self.tys.b(ty));
+                let rebuilt = self.tys.intern(kind, a, b, &args);
+                if kind == K::Alias && !self.tys.has_param(rebuilt) {
+                    return self.normalize_assoc(a, &args).unwrap_or(rebuilt);
+                }
+                rebuilt
+            }
+            _ => ty,
+        }
+    }
+
     pub fn trait_hash_of(&mut self, path: &str) -> Option<u128> {
         let def = self.path_def(path)?;
         self.def_hash.get(&def).copied()
@@ -785,6 +827,61 @@ impl World {
             }
         }
         None
+    }
+
+    pub fn impl_rows_for(&mut self, trait_hash: u128, ty: Ty) -> Vec<(u16, u32, bool)> {
+        let mut out = Vec::new();
+        if let Some(key) = self.simple_key(ty) {
+            for (rec_id, row) in self.trait_impl_rows_by_self(key) {
+                let rec = self.ext.recs[rec_id as usize];
+                let trait_row = rec.u32(S::ImplTrait, row as usize);
+                if trait_row != NONE
+                    && rec.def_hash(trait_row) == trait_hash
+                    && rec.u32(S::ImplFlags, row as usize) & schema::IMPL_NEGATIVE == 0
+                {
+                    out.push((rec_id, row, false));
+                }
+            }
+        }
+        if out.is_empty() {
+            for (rec_id, row) in self.blanket_rows(trait_hash) {
+                out.push((rec_id, row, true));
+            }
+        }
+        out
+    }
+
+    pub fn impl_self_and_args(&mut self, rec_id: u16, row: u32) -> Option<(u32, Ty, Vec<Ty>)> {
+        let rec = self.ext.recs[rec_id as usize];
+        let impl_def = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize)))?;
+        let self_ty = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize))?;
+        let args = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize))?;
+        Some((impl_def, self_ty, args))
+    }
+
+    pub fn impl_trait_preds(&mut self, rec_id: u16, row: u32) -> Option<Vec<(u128, Vec<Ty>)>> {
+        let rec = self.ext.recs[rec_id as usize];
+        let impl_row = rec.u32(S::ImplDef, row as usize);
+        let generics = rec.def_generics(impl_row);
+        let mut out = Vec::new();
+        if generics == NONE {
+            return Some(out);
+        }
+        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+        for item in preds {
+            let (_, pred) = untag(item);
+            let pred = pred as usize;
+            if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
+                continue;
+            }
+            if rec.u32(S::PredTerm, pred) != schema::POLARITY_POSITIVE {
+                return None;
+            }
+            let trait_hash = rec.def_hash(rec.u32(S::PredDef, pred));
+            let args = self.rec_args(rec_id, rec.u32(S::PredList, pred))?;
+            out.push((trait_hash, args));
+        }
+        Some(out)
     }
 
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {

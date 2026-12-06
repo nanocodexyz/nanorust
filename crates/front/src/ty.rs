@@ -51,6 +51,7 @@ pub enum K {
     Foreign,
     Error,
     Region,
+    Alias,
 }
 
 impl K {
@@ -333,7 +334,7 @@ impl Tys {
         match kind {
             K::Param => true,
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.has_param(self.inner(ty)),
-            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure => self.args_of(ty).iter().any(|arg| self.has_param(*arg)),
+            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => self.args_of(ty).iter().any(|arg| self.has_param(*arg)),
             _ => false,
         }
     }
@@ -350,7 +351,7 @@ impl Tys {
                 let b = self.b(ty);
                 self.intern(kind, inner.0, b, &[])
             }
-            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure => {
+            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
                 let count = self.args_of(ty).len();
                 if count == 0 {
                     return ty;

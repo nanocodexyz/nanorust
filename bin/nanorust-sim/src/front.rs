@@ -199,10 +199,25 @@ impl Gen {
                 });
             }
         }
+        if ty == Ty::Usize && self.rng.chance(60) && self.depth < DEPTH_MAX {
+            let source = *self.rng.pick(&INTS);
+            self.depth += 1;
+            let value = self.expr(source);
+            self.depth -= 1;
+            return Some(format!("{value}.to_string().len()"));
+        }
         if self.has_v && self.rng.chance(250) {
             let vt = self.variant_ty;
             if ty == Ty::Usize {
-                return Some("v.len()".to_string());
+                return Some(match self.rng.below(3) {
+                    0 => "v.len()".to_string(),
+                    1 => "v.iter().count()".to_string(),
+                    _ => "v.to_vec().len()".to_string(),
+                });
+            }
+            if ty == vt && self.rng.chance(400) {
+                let fallback = self.literal(vt);
+                return Some(format!("v.iter().copied().max().unwrap_or({fallback})"));
             }
             if ty == Ty::Bool {
                 return Some(if self.rng.chance(500) {

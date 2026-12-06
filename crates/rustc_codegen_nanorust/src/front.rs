@@ -91,7 +91,15 @@ fn build(tcx: TyCtxt<'_>, dir: &Path) -> Option<Splice> {
     }
     let start = std::time::Instant::now();
     let mut loader = load;
-    match splice_crate(root, &mut loader, record, deps, panics, tcx.sess.overflow_checks()) {
+    let overflow_checks = tcx.sess.overflow_checks();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        splice_crate(root, &mut loader, record, deps, panics, overflow_checks)
+    }));
+    let Ok(outcome) = outcome else {
+        eprintln!("nanorust-front: the front end panicked; every body goes through rustc's MIR");
+        return None;
+    };
+    match outcome {
         Ok(splice) => {
             eprintln!(
                 "nanorust-front: {} bodies ours, {} refused, {} defs matched, {} layouts, {} monos, {:.2} ms",

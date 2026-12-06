@@ -475,7 +475,8 @@ impl<'a> Lower<'a> {
         if self.subst.is_empty() || ty.is_none() {
             return ty;
         }
-        self.world.tys.subst(ty, &self.subst)
+        let ty = self.world.tys.subst(ty, &self.subst);
+        self.world.normalize_deep(ty)
     }
 
     fn node_ty(&mut self, node: u32) -> Ty {

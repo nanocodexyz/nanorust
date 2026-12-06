@@ -249,6 +249,8 @@ impl<'a> Cx<'a> {
     pub fn unify(&mut self, a: Ty, b: Ty) -> bool {
         let a = self.shallow(a);
         let b = self.shallow(b);
+        let a = if self.world.tys.kind(a) == K::Alias { self.normalize(a) } else { a };
+        let b = if self.world.tys.kind(b) == K::Alias { self.normalize(b) } else { b };
         if a == b {
             return true;
         }
@@ -290,7 +292,7 @@ impl<'a> Cx<'a> {
                 let (ia, ib) = (tys.inner(a), tys.inner(b));
                 self.unify(ia, ib)
             }
-            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => {
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
                 if tys.a(a) != tys.a(b) {
                     return false;
                 }
@@ -311,8 +313,33 @@ impl<'a> Cx<'a> {
         }
     }
 
+    pub fn normalize(&mut self, ty: Ty) -> Ty {
+        let ty = self.shallow(ty);
+        if self.world.tys.kind(ty) != K::Alias {
+            return ty;
+        }
+        let assoc = self.world.tys.a(ty);
+        let args: Vec<Ty> = self.world.tys.args_of(ty).to_vec();
+        let mut zonked = Vec::with_capacity(args.len());
+        for arg in args {
+            zonked.push(self.zonk(arg));
+        }
+        if zonked.is_empty() || self.has_unresolved(zonked[0]) || self.world.tys.has_param(zonked[0]) {
+            return ty;
+        }
+        match self.world.normalize_assoc(assoc, &zonked) {
+            Some(found) => found,
+            None => ty,
+        }
+    }
+
     pub fn zonk(&mut self, ty: Ty) -> Ty {
         let ty = self.shallow(ty);
+        let ty = if self.world.tys.kind(ty) == K::Alias {
+            self.normalize(ty)
+        } else {
+            ty
+        };
         let kind = self.world.tys.kind(ty);
         match kind {
             K::Var => ty,
@@ -324,7 +351,7 @@ impl<'a> Cx<'a> {
                 let b = self.world.tys.b(ty);
                 self.world.tys.intern(kind, inner.0, b, &[])
             }
-            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => {
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
                 let count = self.world.tys.args_of(ty).len();
                 if count == 0 {
                     return ty;
@@ -443,7 +470,7 @@ impl<'a> Cx<'a> {
     fn has_unresolved(&self, ty: Ty) -> bool {
         let tys = &self.world.tys;
         match tys.kind(ty) {
-            K::Var | K::IntVar | K::FloatVar | K::Error => true,
+            K::Var | K::IntVar | K::FloatVar | K::Error | K::Alias => true,
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => self.has_unresolved(tys.inner(ty)),
             K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => tys.args_of(ty).iter().any(|arg| self.has_unresolved(*arg)),
             _ => false,
@@ -1975,67 +2002,6 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn method_candidates(&mut self, ty: Ty, name: u32) -> Vec<MethodCand> {
-        let s = self.shallow(ty);
-        let mut out = Vec::new();
-        if self.world.tys.kind(s) == K::Adt {
-            let adt = self.world.tys.a(s);
-            for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
-                if let Some(item) = self.world.impl_items.get(&(imp, name))
-                    && self.world.kind(*item) == DefKind::AssocFn
-                    && self.world.def_has_self[*item as usize]
-                {
-                    out.push((*item, self.world.impl_self[&imp], None));
-                }
-            }
-        }
-        let text = self.world.syms.str(name).to_string();
-        if out.is_empty() && !self.world.ext.recs.is_empty() {
-            out = self
-                .world
-                .ext_methods(s, &text, true)
-                .into_iter()
-                .map(|(def, self_ty)| (def, self_ty, None))
-                .collect();
-        }
-        if !out.is_empty() {
-            return out;
-        }
-        let impls: Vec<u32> = self.world.trait_impls.values().flatten().copied().collect();
-        for imp in impls {
-            if let Some(item) = self.world.impl_items.get(&(imp, name))
-                && self.world.kind(*item) == DefKind::AssocFn
-                && self.world.def_has_self[*item as usize]
-                && let Some(self_ty) = self.world.impl_self.get(&imp)
-            {
-                out.push((*item, *self_ty, None));
-            }
-        }
-        if !self.world.ext.recs.is_empty() {
-            for candidate in self.world.trait_candidates(s, &text, None) {
-                if !self.world.def_has_self[candidate.method as usize] {
-                    continue;
-                }
-                if candidate.from_trait {
-                    let mut prefix = vec![candidate.self_ty];
-                    prefix.extend(candidate.trait_args.iter().skip(1).copied());
-                    out.push((candidate.method, candidate.self_ty, Some(prefix)));
-                } else {
-                    out.push((candidate.method, candidate.self_ty, None));
-                }
-            }
-        }
-        let mut seen = Vec::new();
-        out.retain(|(def, _, _)| {
-            if seen.contains(def) {
-                return false;
-            }
-            seen.push(*def);
-            true
-        });
-        out
-    }
-
     fn assoc_fn_candidates(&mut self, self_ty: Ty, name: u32) -> R<Option<(u32, Ty)>> {
         let text = self.world.syms.str(name).to_string();
         let mut out: Vec<(u32, Ty, u32)> = Vec::new();
@@ -2175,61 +2141,6 @@ impl<'a> Cx<'a> {
         Ok(Tys::BOOL)
     }
 
-    fn bound_candidates(&mut self, s: Ty, name: u32) -> R<Vec<MethodCand>> {
-        let mut bounds = Vec::new();
-        let mut cursor = self.t.def;
-        while cursor != NONE {
-            if let Some(found) = self.world.bounds.get(&cursor) {
-                bounds.extend(found.iter().cloned());
-            }
-            cursor = self.world.def_parent[cursor as usize];
-            if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
-                break;
-            }
-        }
-        let text = self.world.syms.str(name).to_string();
-        let mut out = Vec::new();
-        for (ty, trait_def, args) in bounds {
-            if ty != s {
-                continue;
-            }
-            let Some(method) = self.world.trait_method(trait_def, &text) else {
-                continue;
-            };
-            if !self.world.def_has_self[method as usize] && self.world.ext.def_src.contains_key(&method) {
-                continue;
-            }
-            let mut prefix = vec![s];
-            prefix.extend(args);
-            let trait_count = self.world.def_params[trait_def as usize] as usize;
-            if prefix.len() != trait_count {
-                return unsupported("bound with defaulted trait arguments", NONE);
-            }
-            out.push((method, Ty::NONE, Some(prefix)));
-        }
-        Ok(out)
-    }
-
-    fn self_param_fits(&mut self, method: u32, generic: &[Ty], s: Ty) -> bool {
-        let sig = self.world.ext_def_ty(method);
-        if sig.is_none() {
-            return false;
-        }
-        let sig = self.world.tys.subst(sig, generic);
-        let inputs = self.world.tys.args_of(sig).to_vec();
-        if inputs.len() < 2 {
-            return false;
-        }
-        let self_param = self.shallow(inputs[0]);
-        let kind = self.world.tys.kind(self_param);
-        if kind.is_ref() {
-            let inner = self.world.tys.inner(self_param);
-            self.unify(inner, s)
-        } else {
-            self.unify(self_param, s)
-        }
-    }
-
     fn snapshot(&self) -> (Vec<u32>, Vec<Ty>, Vec<K>) {
         (self.var_parent.clone(), self.var_value.clone(), self.var_kind.clone())
     }
@@ -2263,54 +2174,16 @@ impl<'a> Cx<'a> {
         let mut derefs = 0u8;
         loop {
             let s = self.shallow(current);
+            let s = self.normalize(s);
             let k = self.world.tys.kind(s);
             if k.is_infer() {
                 return unsupported("method call on an uninferred type", expr);
             }
-            let candidates = if k == K::Param {
-                self.bound_candidates(s, name)?
-            } else {
-                self.method_candidates(s, name)
-            };
-            let mut applicable = Vec::new();
-            for (method, impl_self, prefix) in &candidates {
-                let snapshot = self.snapshot();
-                let fits = match self.method_args(*method, *impl_self, prefix, s)? {
-                    Some(generic) => self.self_param_fits(*method, &generic, s),
-                    None => false,
-                };
-                self.rollback(snapshot);
-                if fits {
-                    applicable.push((*method, *impl_self, prefix.clone()));
-                }
-            }
-            if applicable.len() > 1 {
-                return unsupported("several applicable methods of that name", expr);
-            }
-            if let Some((method, impl_self, prefix)) = applicable.pop() {
-                let Some(generic) = self.method_args(method, impl_self, &prefix, s)? else {
-                    return unsupported("method on a different instantiation", expr);
-                };
+            if let Some((method, generic, autoref)) = self.probe_step(s, name, expr)? {
                 let sig = self.world.ext_def_ty(method);
-                if sig.is_none() {
-                    return unsupported("method whose signature did not lower", expr);
-                }
                 let sig = self.world.tys.subst(sig, &generic);
                 let inputs = self.world.tys.args_of(sig).to_vec();
                 let (output, inputs) = inputs.split_last().expect("output");
-                let self_param = self.shallow(inputs[0]);
-                let sk = self.world.tys.kind(self_param);
-                let autoref = if sk.is_ref() {
-                    let inner = self.world.tys.inner(self_param);
-                    if !self.unify(inner, s) {
-                        return unsupported("method with a custom self type", expr);
-                    }
-                    if sk == K::RefMut { 2 } else { 1 }
-                } else if self.unify(self_param, s) {
-                    0
-                } else {
-                    return unsupported("method with a custom self type", expr);
-                };
                 let adj = self.adj_mut(receiver);
                 adj.derefs = derefs;
                 adj.autoref = autoref;
@@ -2331,8 +2204,295 @@ impl<'a> Cx<'a> {
                 current = target;
                 continue;
             }
-            return unsupported("method not found (trait methods need the exports)", expr);
+            return unsupported("method not found", expr);
         }
+    }
+
+    fn method_xs(&mut self, method: u32, generic: &[Ty]) -> Option<Ty> {
+        let sig = self.world.ext_def_ty(method);
+        if sig.is_none() {
+            return None;
+        }
+        let sig = self.world.tys.subst(sig, generic);
+        let inputs = self.world.tys.args_of(sig);
+        if inputs.len() < 2 {
+            return None;
+        }
+        Some(inputs[0])
+    }
+
+    fn trait_prefix(&mut self, trait_def: u32, self_ty: Ty) -> R<Vec<Ty>> {
+        let count = self.world.def_params[trait_def as usize] as usize;
+        let kinds = self.world.param_kinds(trait_def);
+        let mut prefix = vec![self_ty];
+        for index in 1..count {
+            match kinds.as_ref().and_then(|kinds| kinds.get(index).copied()) {
+                Some(nanorust_export::schema::PARAM_LIFETIME) => prefix.push(Tys::REGION),
+                Some(nanorust_export::schema::PARAM_CONST) => return unsupported("const generic trait", NONE),
+                _ => prefix.push(self.fresh(K::Var)),
+            }
+        }
+        Ok(prefix)
+    }
+
+    fn fill_method_args(&mut self, method: u32, prefix: &[Ty]) -> R<Vec<Ty>> {
+        let total = self.world.def_params[method as usize] as usize;
+        let kinds = self.world.param_kinds(method);
+        let mut generic = prefix.to_vec();
+        for index in generic.len()..total {
+            match kinds.as_ref().and_then(|kinds| kinds.get(index).copied()) {
+                Some(nanorust_export::schema::PARAM_LIFETIME) => generic.push(Tys::REGION),
+                Some(nanorust_export::schema::PARAM_CONST) => return unsupported("const generic method", NONE),
+                _ => generic.push(self.fresh(K::Var)),
+            }
+        }
+        Ok(generic)
+    }
+
+    fn traits_in_scope(&mut self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for (name, _) in crate::deps::PRELUDE_TYPES {
+            if let Some(def) = self.world.prelude_def(name, true)
+                && self.world.kind(def) == DefKind::Trait
+            {
+                out.push(def);
+            }
+        }
+        for def in 1..self.world.def_kind.len() as u32 {
+            if self.world.kind(def) == DefKind::Trait && !self.is_ext(def) {
+                out.push(def);
+            }
+        }
+        let uses: Vec<u32> = self
+            .items
+            .uses
+            .keys()
+            .filter(|(module, _)| *module == self.tycx.module)
+            .map(|(_, name)| *name)
+            .collect();
+        for name in uses {
+            if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, name, true, 0)
+                && self.world.kind(def) == DefKind::Trait
+            {
+                out.push(def);
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn implemented(&mut self, trait_def: u32, args: &[Ty], depth: u32) -> R<bool> {
+        if depth > 4 || args.is_empty() {
+            return Ok(false);
+        }
+        let self_ty = self.zonk(args[0]);
+        let kind = self.world.tys.kind(self_ty);
+        if kind == K::Param {
+            let mut cursor = self.t.def;
+            while cursor != NONE {
+                if let Some(found) = self.world.bounds.get(&cursor)
+                    && found.iter().any(|(ty, bound, _)| *ty == self_ty && *bound == trait_def)
+                {
+                    return Ok(true);
+                }
+                cursor = self.world.def_parent[cursor as usize];
+                if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
+                    break;
+                }
+            }
+            return Ok(false);
+        }
+        if kind.is_infer() {
+            return Ok(false);
+        }
+        if !self.is_ext(trait_def) {
+            for imp in self.world.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+                let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                    continue;
+                };
+                let snapshot = self.snapshot();
+                let generic = self.fresh_args(imp)?;
+                let pattern = self.world.tys.subst(impl_self, &generic);
+                let fits = self.unify(pattern, self_ty);
+                self.rollback(snapshot);
+                if fits {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let Some(trait_hash) = self.world.def_hash.get(&trait_def).copied() else {
+            return Ok(false);
+        };
+        let marker = ["sized", "meta_sized", "pointee_sized", "send", "sync", "unpin", "freeze"]
+            .iter()
+            .any(|lang| self.world.ext.lang.get(*lang) == Some(&trait_hash));
+        if marker {
+            return Ok(true);
+        }
+        for (rec_id, row, blanket) in self.world.impl_rows_for(trait_hash, self_ty) {
+            let Some((impl_def, impl_self, impl_args)) = self.world.impl_self_and_args(rec_id, row) else {
+                continue;
+            };
+            let snapshot = self.snapshot();
+            let generic = self.fresh_args(impl_def)?;
+            let pattern = self.world.tys.subst(impl_self, &generic);
+            let mut fits = self.unify(pattern, self_ty);
+            if fits && impl_args.len() == args.len() {
+                for (impl_arg, arg) in impl_args.iter().zip(args).skip(1) {
+                    let impl_arg = self.world.tys.subst(*impl_arg, &generic);
+                    if !self.unify(impl_arg, *arg) {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            if fits && blanket {
+                let Some(preds) = self.world.impl_trait_preds(rec_id, row) else {
+                    self.rollback(snapshot);
+                    continue;
+                };
+                for (pred_trait, pred_args) in preds {
+                    let pred_args: Vec<Ty> = pred_args.iter().map(|arg| self.world.tys.subst(*arg, &generic)).collect();
+                    let Some(pred_def) = self.world.def_for_hash(pred_trait) else {
+                        fits = false;
+                        break;
+                    };
+                    if !self.implemented(pred_def, &pred_args, depth + 1)? {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            self.rollback(snapshot);
+            if fits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn probe_step(&mut self, s: Ty, name: u32, expr: u32) -> R<Option<(u32, Vec<Ty>, u8)>> {
+        let text = self.world.syms.str(name).to_string();
+        let is_param = self.world.tys.kind(s) == K::Param;
+        let inherent: Vec<u32> = if is_param {
+            Vec::new()
+        } else {
+            let mut found = Vec::new();
+            if self.world.tys.kind(s) == K::Adt {
+                let adt = self.world.tys.a(s);
+                for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
+                    if let Some(item) = self.world.impl_items.get(&(imp, name))
+                        && self.world.kind(*item) == DefKind::AssocFn
+                        && self.world.def_has_self[*item as usize]
+                    {
+                        found.push(*item);
+                    }
+                }
+            }
+            if !self.world.ext.recs.is_empty() {
+                found.extend(self.world.ext_methods(s, &text, true).into_iter().map(|(def, _)| def));
+            }
+            found.sort();
+            found.dedup();
+            found
+        };
+        let traits: Vec<(u32, Option<Vec<Ty>>)> = if is_param {
+            let mut bounds = Vec::new();
+            let mut cursor = self.t.def;
+            while cursor != NONE {
+                if let Some(found) = self.world.bounds.get(&cursor) {
+                    for (ty, trait_def, args) in found.clone() {
+                        if ty == s {
+                            let mut prefix = vec![s];
+                            prefix.extend(args);
+                            bounds.push((trait_def, Some(prefix)));
+                        }
+                    }
+                }
+                cursor = self.world.def_parent[cursor as usize];
+                if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
+                    break;
+                }
+            }
+            bounds
+        } else {
+            self.traits_in_scope().into_iter().map(|def| (def, None)).collect()
+        };
+        for mode in 0..3u8 {
+            let receiver = match mode {
+                0 => s,
+                1 => self.world.tys.reference(s, false),
+                _ => self.world.tys.reference(s, true),
+            };
+            let mut picks: Vec<(u32, Option<Vec<Ty>>, u32)> = Vec::new();
+            for method in &inherent {
+                let snapshot = self.snapshot();
+                let generic = self.fresh_args(*method)?;
+                let fits = match self.method_xs(*method, &generic) {
+                    Some(xs) => self.unify(xs, receiver),
+                    None => false,
+                };
+                self.rollback(snapshot);
+                if fits && !picks.iter().any(|(def, _, _)| def == method) {
+                    picks.push((*method, None, NONE));
+                }
+            }
+            if picks.is_empty() {
+                for (trait_def, bound_prefix) in &traits {
+                    let Some(method) = self.world.trait_method(*trait_def, &text) else {
+                        continue;
+                    };
+                    if !self.world.def_has_self[method as usize] {
+                        continue;
+                    }
+                    let snapshot = self.snapshot();
+                    let prefix = match bound_prefix {
+                        Some(prefix) => prefix.clone(),
+                        None => {
+                            let self_var = self.fresh(K::Var);
+                            self.trait_prefix(*trait_def, self_var)?
+                        }
+                    };
+                    let generic = self.fill_method_args(method, &prefix)?;
+                    let mut fits = match self.method_xs(method, &generic) {
+                        Some(xs) => self.unify(xs, receiver),
+                        None => false,
+                    };
+                    if fits && bound_prefix.is_none() {
+                        let count = prefix.len();
+                        fits = self.implemented(*trait_def, &generic[..count], 0)?;
+                    }
+                    self.rollback(snapshot);
+                    if fits && !picks.iter().any(|(def, _, _)| *def == method) {
+                        picks.push((method, bound_prefix.clone(), *trait_def));
+                    }
+                }
+            }
+            if picks.len() > 1 {
+                return unsupported("several applicable methods of that name", expr);
+            }
+            if let Some((method, bound_prefix, trait_def)) = picks.pop() {
+                let generic = match (bound_prefix, trait_def) {
+                    (Some(prefix), _) => self.fill_method_args(method, &prefix)?,
+                    (None, NONE) => self.fresh_args(method)?,
+                    (None, trait_def) => {
+                        let self_var = self.fresh(K::Var);
+                        let prefix = self.trait_prefix(trait_def, self_var)?;
+                        self.fill_method_args(method, &prefix)?
+                    }
+                };
+                let Some(xs) = self.method_xs(method, &generic) else {
+                    return unsupported("method signature", expr);
+                };
+                if !self.unify(xs, receiver) {
+                    return unsupported("method receiver", expr);
+                }
+                return Ok(Some((method, generic, mode)));
+            }
+        }
+        Ok(None)
     }
 
     fn check_field(&mut self, expr: u32) -> R<Ty> {

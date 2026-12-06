@@ -321,6 +321,11 @@ impl World {
             }
             K::Param => format!("P{}", tys.a(ty)),
             K::Region => "'_".to_string(),
+            K::Alias => format!(
+                "<{} as _>::{}",
+                self.ty_name(tys.args_of(ty).first().copied().unwrap_or(Ty::NONE)),
+                self.name(tys.a(ty))
+            ),
             K::Var => format!("?{}", tys.a(ty)),
             K::IntVar => format!("{{integer{}}}", tys.a(ty)),
             K::FloatVar => format!("{{float{}}}", tys.a(ty)),
