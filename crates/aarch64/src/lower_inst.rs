@@ -371,6 +371,56 @@ impl Lower<'_> {
         }
         let size = size_of(ty);
         let narrow = matches!(ty, Type::I8 | Type::I16);
+        if !narrow && matches!(cond, IntCC::Eq | IntCC::Ne) {
+            let zero_mask = ty.mask();
+            let other = if self.const_of(right).is_some_and(|imm| imm & zero_mask == 0) {
+                Some(left)
+            } else if self.const_of(left).is_some_and(|imm| imm & zero_mask == 0) {
+                Some(right)
+            } else {
+                None
+            };
+            if let Some(other) = other
+                && self.is_absorbed_value(other)
+                && let Some(InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: bargs,
+                }) = self.defining(other).copied()
+            {
+                if let Some((val, imm)) = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, c)| {
+                    let imm = (self.const_of(c)? & zero_mask) as u64;
+                    logical_immediate(imm, size).map(|_| (v, imm))
+                }) {
+                    let rn = self.get_one(val)?;
+                    self.op(
+                        Inst::LogicalImm {
+                            op: LogicImmOp::Ands,
+                            size,
+                            rd: Hw::ZR,
+                            rn: x(0),
+                            imm,
+                        },
+                        &[use_(rn)],
+                    );
+                    return Ok(int_cond(cond));
+                }
+                let rn = self.get_one(bargs[0])?;
+                let rm = self.get_one(bargs[1])?;
+                self.op(
+                    Inst::Logical {
+                        op: LogicOp::Ands,
+                        size,
+                        rd: Hw::ZR,
+                        rn: x(0),
+                        rm: x(1),
+                        shift: Shift::Lsl,
+                        amount: 0,
+                    },
+                    &[use_(rn), use_(rm)],
+                );
+                return Ok(int_cond(cond));
+            }
+        }
         let signed = signed_cc(cond);
         let a = self.get_one(left)?;
         let a = if narrow { self.extended(a, ty, signed, Size::W) } else { a };
@@ -776,40 +826,58 @@ impl Lower<'_> {
                     && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
                 {
                     let cmp_ty = self.value_type(args[0]);
-                    if matches!(cc, IntCC::Eq | IntCC::Ne) && matches!(cmp_ty, Type::I32 | Type::I64 | Type::Ptr) {
+                    if cmp_ty.is_int() && cmp_ty != Type::I128 {
+                        let wide = matches!(cmp_ty, Type::I32 | Type::I64 | Type::Ptr);
                         let zero_mask = cmp_ty.mask();
-                        let other = if self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0) {
-                            Some(args[0])
-                        } else if self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0) {
-                            Some(args[1])
-                        } else {
-                            None
-                        };
-                        if let Some(other) = other {
-                            if let Some(InstData::Binary {
-                                op: BinaryOp::Band,
-                                args: bargs,
-                            }) = self.defining(other).copied()
-                                && self.value_type(bargs[0]) == cmp_ty
-                            {
-                                let bit_src = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, c)| {
-                                    let imm = self.const_of(c)?;
-                                    let mask = (imm & zero_mask) as u64;
-                                    if mask.is_power_of_two() && mask.trailing_zeros() < cmp_ty.bits() {
-                                        Some((v, mask.trailing_zeros() as u8))
-                                    } else {
-                                        None
+                        if matches!(cc, IntCC::Eq | IntCC::Ne) {
+                            let other = if self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0) {
+                                Some(args[0])
+                            } else if self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0) {
+                                Some(args[1])
+                            } else {
+                                None
+                            };
+                            if let Some(other) = other {
+                                if let Some(InstData::Binary {
+                                    op: BinaryOp::Band,
+                                    args: bargs,
+                                }) = self.defining(other).copied()
+                                    && self.value_type(bargs[0]) == cmp_ty
+                                {
+                                    let bit_src = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, c)| {
+                                        let imm = self.const_of(c)?;
+                                        let mask = (imm & zero_mask) as u64;
+                                        if mask.is_power_of_two() && mask.trailing_zeros() < cmp_ty.bits() {
+                                            Some((v, mask.trailing_zeros() as u8))
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some((src, bit)) = bit_src {
+                                        self.deferred[resolved.index()] = false;
+                                        let rt = self.get_one(src)?;
+                                        let taken = self.block_target(then_dest, false)?;
+                                        let not_taken = self.block_target(else_dest, false)?;
+                                        self.push(MInst::TbzJump {
+                                            nonzero: cc == IntCC::Ne,
+                                            rt: Reg::Virtual(rt),
+                                            bit,
+                                            taken,
+                                            not_taken,
+                                        });
+                                        self.end();
+                                        return Ok(());
                                     }
-                                });
-                                if let Some((src, bit)) = bit_src {
+                                }
+                                if wide && !self.is_absorbed_value(other) {
                                     self.deferred[resolved.index()] = false;
-                                    let rt = self.get_one(src)?;
+                                    let rt = self.get_one(other)?;
                                     let taken = self.block_target(then_dest, false)?;
                                     let not_taken = self.block_target(else_dest, false)?;
-                                    self.push(MInst::TbzJump {
+                                    self.push(MInst::CbzJump {
                                         nonzero: cc == IntCC::Ne,
+                                        size: size_of(cmp_ty),
                                         rt: Reg::Virtual(rt),
-                                        bit,
                                         taken,
                                         not_taken,
                                     });
@@ -817,78 +885,83 @@ impl Lower<'_> {
                                     return Ok(());
                                 }
                             }
-                            self.deferred[resolved.index()] = false;
-                            let rt = self.get_one(other)?;
-                            let taken = self.block_target(then_dest, false)?;
-                            let not_taken = self.block_target(else_dest, false)?;
-                            self.push(MInst::CbzJump {
-                                nonzero: cc == IntCC::Ne,
-                                size: size_of(cmp_ty),
-                                rt: Reg::Virtual(rt),
-                                taken,
-                                not_taken,
-                            });
-                            self.end();
-                            return Ok(());
-                        }
-                        let bit_eq = [(args[0], args[1]), (args[1], args[0])].into_iter().find_map(|(val, c)| {
-                            let imm = self.const_of(c)?;
-                            let mask = (imm & zero_mask) as u64;
-                            if !mask.is_power_of_two() || mask.trailing_zeros() >= cmp_ty.bits() {
-                                return None;
-                            }
-                            let InstData::Binary {
-                                op: BinaryOp::Band,
-                                args: bargs,
-                            } = self.defining(val).copied()?
-                            else {
-                                return None;
-                            };
-                            if self.value_type(bargs[0]) != cmp_ty {
-                                return None;
-                            }
-                            [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, bc)| {
-                                let bimm = self.const_of(bc)?;
-                                if (bimm & zero_mask) as u64 == mask {
-                                    Some((v, mask.trailing_zeros() as u8))
-                                } else {
-                                    None
+                            let bit_eq = [(args[0], args[1]), (args[1], args[0])].into_iter().find_map(|(val, c)| {
+                                let imm = self.const_of(c)?;
+                                let mask = (imm & zero_mask) as u64;
+                                if !mask.is_power_of_two() || mask.trailing_zeros() >= cmp_ty.bits() {
+                                    return None;
                                 }
-                            })
-                        });
-                        if let Some((src, bit)) = bit_eq {
+                                let InstData::Binary {
+                                    op: BinaryOp::Band,
+                                    args: bargs,
+                                } = self.defining(val).copied()?
+                                else {
+                                    return None;
+                                };
+                                if self.value_type(bargs[0]) != cmp_ty {
+                                    return None;
+                                }
+                                [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, bc)| {
+                                    let bimm = self.const_of(bc)?;
+                                    if (bimm & zero_mask) as u64 == mask {
+                                        Some((v, mask.trailing_zeros() as u8))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                            if let Some((src, bit)) = bit_eq {
+                                self.deferred[resolved.index()] = false;
+                                let rt = self.get_one(src)?;
+                                let taken = self.block_target(then_dest, false)?;
+                                let not_taken = self.block_target(else_dest, false)?;
+                                self.push(MInst::TbzJump {
+                                    nonzero: cc == IntCC::Eq,
+                                    rt: Reg::Virtual(rt),
+                                    bit,
+                                    taken,
+                                    not_taken,
+                                });
+                                self.end();
+                                return Ok(());
+                            }
+                        }
+                        if matches!(cc, IntCC::Slt | IntCC::Sge)
+                            && cmp_ty != Type::Ptr
+                            && self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0)
+                        {
                             self.deferred[resolved.index()] = false;
-                            let rt = self.get_one(src)?;
+                            let rt = self.get_one(args[0])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
                             self.push(MInst::TbzJump {
-                                nonzero: cc == IntCC::Eq,
+                                nonzero: cc == IntCC::Slt,
                                 rt: Reg::Virtual(rt),
-                                bit,
+                                bit: (cmp_ty.bits() - 1) as u8,
                                 taken,
                                 not_taken,
                             });
                             self.end();
                             return Ok(());
                         }
-                    }
-                    if matches!(cc, IntCC::Slt | IntCC::Sge)
-                        && matches!(cmp_ty, Type::I32 | Type::I64)
-                        && self.const_of(args[1]).is_some_and(|imm| imm & cmp_ty.mask() == 0)
-                    {
-                        self.deferred[resolved.index()] = false;
-                        let rt = self.get_one(args[0])?;
-                        let taken = self.block_target(then_dest, false)?;
-                        let not_taken = self.block_target(else_dest, false)?;
-                        self.push(MInst::TbzJump {
-                            nonzero: cc == IntCC::Slt,
-                            rt: Reg::Virtual(rt),
-                            bit: (cmp_ty.bits() - 1) as u8,
-                            taken,
-                            not_taken,
-                        });
-                        self.end();
-                        return Ok(());
+                        if matches!(cc, IntCC::Sgt | IntCC::Sle)
+                            && cmp_ty != Type::Ptr
+                            && self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0)
+                        {
+                            self.deferred[resolved.index()] = false;
+                            let rt = self.get_one(args[1])?;
+                            let taken = self.block_target(then_dest, false)?;
+                            let not_taken = self.block_target(else_dest, false)?;
+                            self.push(MInst::TbzJump {
+                                nonzero: cc == IntCC::Sgt,
+                                rt: Reg::Virtual(rt),
+                                bit: (cmp_ty.bits() - 1) as u8,
+                                taken,
+                                not_taken,
+                            });
+                            self.end();
+                            return Ok(());
+                        }
                     }
                 }
                 let fused = self.deferred_condition(cond)?;
@@ -1451,6 +1524,63 @@ impl Lower<'_> {
                         lhs,
                         rhs,
                     );
+                    return Ok(());
+                }
+                Fused::AddExtended {
+                    op: add_op,
+                    lhs,
+                    rhs,
+                    extend,
+                    amount,
+                } => {
+                    let lhs = self.get_one(lhs)?;
+                    let rhs = self.get_one(rhs)?;
+                    self.rrr(
+                        Inst::AddExtended {
+                            op: add_op,
+                            flags: false,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            extend,
+                            amount,
+                        },
+                        dst,
+                        lhs,
+                        rhs,
+                    );
+                    return Ok(());
+                }
+                Fused::WideMulAdd { op: mul_op, a, b, c } => {
+                    let rn = self.get_one(a)?;
+                    let rm = self.get_one(b)?;
+                    if let Some(acc) = c {
+                        let ra = self.get_one(acc)?;
+                        self.op(
+                            Inst::MulAdd {
+                                op: mul_op,
+                                size: Size::X,
+                                rd: x(0),
+                                rn: x(1),
+                                rm: x(2),
+                                ra: x(3),
+                            },
+                            &[def(dst), use_(rn), use_(rm), use_(ra)],
+                        );
+                    } else {
+                        self.op(
+                            Inst::MulAdd {
+                                op: mul_op,
+                                size: Size::X,
+                                rd: x(0),
+                                rn: x(1),
+                                rm: x(2),
+                                ra: Hw::ZR,
+                            },
+                            &[def(dst), use_(rn), use_(rm)],
+                        );
+                    }
                     return Ok(());
                 }
                 Fused::LogicShifted {
@@ -3199,8 +3329,24 @@ fn chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
     (out, count)
 }
 
+fn copy_chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
+    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
+    let mut out = [(0, 0); CHUNKS_MAX];
+    let mut count = 0;
+    let mut at = 0;
+    for width in [16u64, 8, 4, 2, 1] {
+        while len - at >= width {
+            out[count] = (at, width);
+            count += 1;
+            at += width;
+        }
+    }
+    (out, count)
+}
+
 fn chunk_ops(width: u64) -> (MemOp, MemOp) {
     match width {
+        16 => (MemOp::LdrQ, MemOp::StrQ),
         8 => (MemOp::LdrX, MemOp::StrX),
         4 => (MemOp::LdrW, MemOp::StrW),
         2 => (MemOp::Ldrh, MemOp::Strh),
@@ -3211,12 +3357,12 @@ fn chunk_ops(width: u64) -> (MemOp, MemOp) {
 impl Lower<'_> {
     fn inline_copy(&mut self, args: [Value; 3]) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
-        let (all, count) = chunks(len);
+        let (all, count) = copy_chunks(len);
         let pieces = &all[..count];
         let mut loaded = [VReg(0); CHUNKS_MAX];
         for (index, &(at, width)) in pieces.iter().enumerate() {
             let address = self.mem_addr(args[1], at as i64)?;
-            let reg = self.int();
+            let reg = if width == 16 { self.float() } else { self.int() };
             self.mem(chunk_ops(width).0, reg, address);
             loaded[index] = reg;
         }
