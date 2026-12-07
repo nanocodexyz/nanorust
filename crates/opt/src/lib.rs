@@ -204,14 +204,22 @@ fn gate_allows(pass: Pass) -> bool {
     }
 }
 
-fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
+fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
     if !gate_allows(pass) {
         return false;
     }
     observer.before(pass);
-    let changed = run_function_pass(module, body, pass, noalias);
+    let changed = match pass {
+        Pass::Gvn => gvn::run_with_readonly(module, body, noalias, readonly),
+        Pass::Licm => licm::run_with_readonly(module, body, noalias, readonly),
+        _ => run_function_pass(module, body, pass, noalias),
+    };
     observer.after(pass, changed);
     changed
+}
+
+fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
+    step_ro(module, body, pass, observer, noalias, &[])
 }
 
 fn branchy(body: &Body) -> bool {
@@ -287,6 +295,7 @@ fn has_cycle(body: &Body) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn late(
     module: &Module,
     func: FuncId,
@@ -295,56 +304,57 @@ fn late(
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
     nounwind: &[bool],
+    readonly: &[bool],
 ) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
-    let mut changed = step(module, body, Pass::Cond, observer, noalias);
-    if step(module, body, Pass::Thread, observer, noalias) {
+    let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+    if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
         early(module, func, body, observer, noalias, resume, nounwind);
-        step(module, body, Pass::Cond, observer, noalias);
+        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
         changed = true;
     }
     if has_cycle(body) {
-        changed |= step(module, body, Pass::Fill, observer, noalias);
+        changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
         if vecopt::run(body) {
             changed = true;
         }
-        if step(module, body, Pass::Unroll, observer, noalias) {
+        if step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
             early(module, func, body, observer, noalias, resume, nounwind);
-            step(module, body, Pass::Cond, observer, noalias);
+            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
             changed = true;
         }
-        let hoisted = step(module, body, Pass::Licm, observer, noalias);
+        let hoisted = step_ro(module, body, Pass::Licm, observer, noalias, readonly);
         changed |= hoisted;
         if hoisted {
-            step(module, body, Pass::Sroa, observer, noalias);
-            step(module, body, Pass::Fold, observer, noalias);
-            step(module, body, Pass::Gvn, observer, noalias);
-            step(module, body, Pass::Cond, observer, noalias);
-            changed |= step(module, body, Pass::Fill, observer, noalias);
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
             if vecopt::run(body) {
                 changed = true;
             }
         }
     }
     if changed {
-        step(module, body, Pass::Fold, observer, noalias);
-        step(module, body, Pass::Gvn, observer, noalias);
+        step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+        step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
         dse::run(module, body, noalias);
-        step(module, body, Pass::Dce, observer, noalias);
-        if step(module, body, Pass::Thread, observer, noalias) {
-            step(module, body, Pass::Fold, observer, noalias);
-            step(module, body, Pass::Gvn, observer, noalias);
-            step(module, body, Pass::Cond, observer, noalias);
-            step(module, body, Pass::Dce, observer, noalias);
+        step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if step(module, body, Pass::Cfg, observer, noalias) {
-            step(module, body, Pass::Gvn, observer, noalias);
-            step(module, body, Pass::Dce, observer, noalias);
+        if step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         cfgopt::repair_invoke_normal_edges(body);
-        step(module, body, Pass::Compact, observer, noalias);
+        step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
 }
 
@@ -386,11 +396,13 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     inline::lower_nounwind_invokes(module);
     inline::strip_dead_locals(module);
     let late_nounwind = inline::compute_nounwind(module);
+    let late_readonly = alias::compute_readonly(module);
     after_inline();
     let mut bodies: Vec<Option<Body>> = module.funcs.iter_mut().map(|function| function.body.take()).collect();
     {
         let shared: &Module = module;
         let nounwind_ref: &[bool] = &late_nounwind;
+        let readonly_ref: &[bool] = &late_readonly;
         let chunks: Vec<std::sync::Mutex<&mut [Option<Body>]>> =
             bodies.chunks_mut(PARALLEL_CHUNK_FUNCTIONS).map(std::sync::Mutex::new).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -410,7 +422,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
-                            late(shared, func, body, &mut Quiet, &noalias, resume, nounwind_ref);
+                            late(shared, func, body, &mut Quiet, &noalias, resume, nounwind_ref, readonly_ref);
                         }
                     }
                 });
@@ -438,13 +450,23 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     inline::lower_nounwind_invokes(module);
     inline::strip_dead_locals(module);
     let late_nounwind = inline::compute_nounwind(module);
+    let late_readonly = alias::compute_readonly(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
         let noalias = noalias_params(module, FuncId::new(index));
         enter(&module.funcs[index].name);
-        late(module, FuncId::new(index), &mut body, observer, &noalias, resume, &late_nounwind);
+        late(
+            module,
+            FuncId::new(index),
+            &mut body,
+            observer,
+            &noalias,
+            resume,
+            &late_nounwind,
+            &late_readonly,
+        );
         module.funcs[index].body = Some(body);
     }
     inline::lower_nounwind_invokes(module);

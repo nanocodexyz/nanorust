@@ -363,11 +363,15 @@ fn hoistable(body: &Body, data: &InstData) -> bool {
 }
 
 pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    run_with_readonly(module, body, noalias, &[])
+}
+
+pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     let max_rounds = if body.blocks.len() > 256 { 2 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias);
+        let (round, restart) = round(module, body, noalias, readonly);
         changed |= round;
         if !restart {
             break;
@@ -389,16 +393,8 @@ fn mem_span(body: &Body, pointer: Value, len: Value) -> Loc {
     Loc { root, offset, size }
 }
 
-fn is_readonly_call(module: &Module, data: InstData) -> bool {
-    let InstData::Call {
-        callee: nanorust_ir::Callee::Direct(f),
-        ..
-    } = data
-    else {
-        return false;
-    };
-    let func = module.func(f);
-    func.linkage == nanorust_ir::Linkage::Import && matches!(func.name.as_str(), "memcmp" | "bcmp" | "strlen" | "memchr" | "strnlen")
+fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool {
+    crate::alias::is_readonly_call(module, readonly, data)
 }
 
 fn collect_dom_derefs(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Vec<(Loc, u32)> {
@@ -458,7 +454,7 @@ fn collect_dom_derefs(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Ve
     derefs
 }
 
-fn loop_writes(module: &Module, body: &Body, lp: &Loop) -> Writes {
+fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Writes {
     let mut writes = Writes {
         locs: Vec::new(),
         calls: false,
@@ -482,7 +478,7 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop) -> Writes {
                     writes.locs.push(mem_span(body, args[0], args[2]));
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
-                    if !is_readonly_call(module, data) {
+                    if !is_readonly_call(module, readonly, data) {
                         writes.calls = true;
                     }
                     if !cold {
@@ -565,7 +561,7 @@ impl Hoist<'_> {
     }
 }
 
-fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
+fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> (bool, bool) {
     let mut changed = false;
     let cfg = Cfg::new(body);
     let loops = find_loops(body, &cfg);
@@ -612,7 +608,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         let hoist = Hoist {
             module,
             memory: &memory,
-            writes: loop_writes(module, body, lp),
+            writes: loop_writes(module, body, lp, readonly),
             noalias,
             params: params.clone(),
             dom_derefs: collect_dom_derefs(body, &cfg, lp, &in_loop),
@@ -670,7 +666,19 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
                 && (promote(body, &memory, lp, &in_loop, pre, &defined_in, noalias, &params)
-                    || forward_loop_loads(body, &cfg, &memory, lp, &in_loop, pre, &defined_in, noalias, &params))
+                    || forward_loop_loads(
+                        module,
+                        body,
+                        &cfg,
+                        &memory,
+                        lp,
+                        &in_loop,
+                        pre,
+                        &defined_in,
+                        noalias,
+                        &params,
+                        readonly,
+                    ))
             {
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
@@ -1081,6 +1089,7 @@ fn promote(
 
 #[allow(clippy::too_many_arguments)]
 fn forward_loop_loads(
+    module: &Module,
     body: &mut Body,
     cfg: &Cfg,
     memory: &Memory,
@@ -1090,6 +1099,7 @@ fn forward_loop_loads(
     defined_in: &[u32],
     noalias: &[Option<u32>],
     params: &[Value],
+    readonly: &[bool],
 ) -> bool {
     if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
         return false;
@@ -1162,7 +1172,9 @@ fn forward_loop_loads(
                     ));
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
-                    has_calls = true;
+                    if !is_readonly_call(module, readonly, body.insts[inst.index()]) {
+                        has_calls = true;
+                    }
                 }
                 InstData::Memcpy { .. }
                 | InstData::Memmove { .. }

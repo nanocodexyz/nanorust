@@ -704,3 +704,260 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
     }
     owner
 }
+
+pub fn is_readonly_import(name: &str) -> bool {
+    matches!(
+        name,
+        "memcmp"
+            | "bcmp"
+            | "strlen"
+            | "memchr"
+            | "memrchr"
+            | "strnlen"
+            | "strcmp"
+            | "strncmp"
+            | "__rust_no_alloc_shim_is_unstable_v2"
+            | "sqrt"
+            | "sqrtf"
+            | "fabs"
+            | "fabsf"
+            | "floor"
+            | "floorf"
+            | "ceil"
+            | "ceilf"
+            | "trunc"
+            | "truncf"
+            | "round"
+            | "roundf"
+            | "fma"
+            | "fmaf"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "exp2"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "sinf"
+            | "cosf"
+            | "tanf"
+            | "expf"
+            | "exp2f"
+            | "logf"
+            | "log2f"
+            | "log10f"
+            | "powf"
+    )
+}
+
+pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool {
+    let f = match data {
+        InstData::Call {
+            callee: nanorust_ir::Callee::Direct(f),
+            ..
+        }
+        | InstData::Invoke {
+            callee: nanorust_ir::Callee::Direct(f),
+            ..
+        } => f,
+        _ => return false,
+    };
+    if let Some(&flag) = readonly.get(f.index()) {
+        return flag;
+    }
+    let func = module.func(f);
+    func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
+}
+
+fn local_slot_of(body: &Body, mut value: Value) -> Option<u32> {
+    for _ in 0..ROOT_CHAIN_MAX {
+        match def_data(body, value) {
+            Some(InstData::StackAddr { slot, .. }) => return Some(slot.0),
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd | BinaryOp::Isub,
+                args,
+            }) => {
+                if iconst_of(body, args[1]).is_some() {
+                    value = args[0];
+                } else if matches!(def_data(body, value), Some(InstData::Binary { op: BinaryOp::Iadd, .. }))
+                    && iconst_of(body, args[0]).is_some()
+                {
+                    value = args[1];
+                } else {
+                    return None;
+                }
+            }
+            Some(InstData::Cast {
+                op: CastOp::Bitcast,
+                to: Type::Ptr,
+                arg,
+            }) if body.value_type(arg) == Type::Ptr => {
+                value = arg;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub fn compute_readonly(module: &Module) -> Vec<bool> {
+    let count = module.funcs.len();
+    let mut readonly = vec![false; count];
+    let mut edge_start = vec![0u32; count + 1];
+    let mut edges: Vec<u32> = Vec::new();
+    let mut slot_escaped: Vec<bool> = Vec::new();
+    for (idx, func) in module.funcs.iter().enumerate() {
+        edge_start[idx] = edges.len() as u32;
+        let Some(body) = func.body.as_ref() else {
+            readonly[idx] = func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name);
+            continue;
+        };
+        if body.blocks.is_empty() {
+            readonly[idx] = true;
+            continue;
+        }
+        slot_escaped.clear();
+        slot_escaped.resize(body.slots.len(), false);
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Load { .. } | InstData::Icmp { .. } => {}
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg,
+                    } if body.value_type(arg) == Type::Ptr => {}
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args,
+                    } => {
+                        let c0 = iconst_of(body, args[0]).is_some();
+                        let c1 = iconst_of(body, args[1]).is_some();
+                        if !c1 {
+                            if let Some(s) = local_slot_of(body, args[1]) {
+                                slot_escaped[s as usize] = true;
+                            }
+                            if (!c0 || matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }))
+                                && let Some(s) = local_slot_of(body, args[0])
+                            {
+                                slot_escaped[s as usize] = true;
+                            }
+                        }
+                    }
+                    InstData::Store { args, .. } => {
+                        if let Some(s) = local_slot_of(body, args[0]) {
+                            slot_escaped[s as usize] = true;
+                        }
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } => {
+                        if let Some(s) = local_slot_of(body, args[2]) {
+                            slot_escaped[s as usize] = true;
+                        }
+                    }
+                    InstData::Memset { args } => {
+                        if let Some(s) = local_slot_of(body, args[1]) {
+                            slot_escaped[s as usize] = true;
+                        }
+                        if let Some(s) = local_slot_of(body, args[2]) {
+                            slot_escaped[s as usize] = true;
+                        }
+                    }
+                    _ => {
+                        body.for_each_arg(inst, |v| {
+                            if let Some(s) = local_slot_of(body, v) {
+                                slot_escaped[s as usize] = true;
+                            }
+                        });
+                        if data.is_terminator() {
+                            crate::cfg::for_each_successor(body, inst, |call| {
+                                for &v in body.block_call_args(call) {
+                                    if let Some(s) = local_slot_of(body, v) {
+                                        slot_escaped[s as usize] = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut ok = true;
+        let start = edges.len();
+        'blocks: for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Store { flags, args, .. } => {
+                        if flags.volatile || !local_slot_of(body, args[1]).is_some_and(|s| !slot_escaped[s as usize]) {
+                            ok = false;
+                            break 'blocks;
+                        }
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                        if !local_slot_of(body, args[0]).is_some_and(|s| !slot_escaped[s as usize]) {
+                            ok = false;
+                            break 'blocks;
+                        }
+                    }
+                    InstData::Load { flags, .. } => {
+                        if flags.volatile {
+                            ok = false;
+                            break 'blocks;
+                        }
+                    }
+                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                        nanorust_ir::Callee::Direct(cid) => {
+                            if cid.index() != idx {
+                                edges.push(cid.0);
+                            }
+                        }
+                        nanorust_ir::Callee::Indirect { .. } => {
+                            ok = false;
+                            break 'blocks;
+                        }
+                    },
+                    InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. }
+                    | InstData::X86 { .. }
+                    | InstData::Arm { .. } => {
+                        ok = false;
+                        break 'blocks;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ok {
+            edges.truncate(start);
+        }
+        readonly[idx] = ok;
+    }
+    edge_start[count] = edges.len() as u32;
+    loop {
+        let mut changed = false;
+        for idx in 0..count {
+            if !readonly[idx] {
+                continue;
+            }
+            let s = edge_start[idx] as usize;
+            let e = edge_start[idx + 1] as usize;
+            for &callee in &edges[s..e] {
+                if !readonly[callee as usize] {
+                    readonly[idx] = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    readonly
+}

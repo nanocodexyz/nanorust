@@ -1,12 +1,17 @@
-use crate::alias::{Loc, Memory, root_of};
+use crate::alias::{Loc, Memory, is_readonly_call, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 pub const AVAILABLE_MAX: usize = 64;
 const PHI_PROMOTE_MAX: usize = 4;
+const MEMSET_AVAIL_MAX: usize = 16;
+const MERGE_PREDS_MAX: usize = 8;
+const REGION_BLOCKS_MAX: usize = 64;
+const EMPTY_RANGE: u32 = u32::MAX;
 
 fn append_edge_arg(body: &mut Body, pred: Block, target: Block, arg: Value) {
     let term = body.terminator(pred).expect("pred terminator");
@@ -54,8 +59,6 @@ struct MemsetAvail {
     byte: u8,
 }
 
-const MEMSET_AVAIL_MAX: usize = 16;
-
 fn commutative(op: BinaryOp) -> bool {
     matches!(
         op,
@@ -89,26 +92,130 @@ fn canonical(body: &Body, data: InstData) -> InstData {
     }
 }
 
-const MERGE_PREDS_MAX: usize = 8;
-
-struct FuncWrites {
-    locs: Vec<Loc>,
-    calls: bool,
-    unknown: bool,
+struct GvnScratch {
+    table: HashMap<InstData, Inst, crate::util::FxBuild>,
+    undo: Vec<(InstData, Option<Inst>)>,
+    marks: Vec<usize>,
+    avail_pool: Vec<Avail>,
+    exit_avail_start: Vec<u32>,
+    exit_avail_len: Vec<u32>,
+    memset_pool: Vec<MemsetAvail>,
+    exit_memset_start: Vec<u32>,
+    exit_memset_len: Vec<u32>,
+    cur_avail: Vec<Avail>,
+    cur_memsets: Vec<MemsetAvail>,
+    scratch: Vec<Inst>,
+    stack: Vec<(Block, bool)>,
+    block_writes: Vec<Loc>,
+    dead_stores: Vec<Inst>,
+    children: Vec<Block>,
+    seen_mark: Vec<u32>,
+    seen_gen: u32,
+    work: Vec<Block>,
+    region: Vec<Block>,
+    mod_built: bool,
+    mod_calls: Vec<bool>,
+    mod_unknown: Vec<bool>,
+    mod_start: Vec<u32>,
+    mod_end: Vec<u32>,
+    mod_stores: Vec<Loc>,
+    mod_any_calls: bool,
+    mod_any_unknown: bool,
 }
 
-impl FuncWrites {
-    fn collect(body: &Body) -> Self {
-        let mut locs: Vec<Loc> = Vec::new();
-        let mut calls = false;
-        let mut unknown = false;
+impl GvnScratch {
+    fn new() -> Self {
+        Self {
+            table: HashMap::default(),
+            undo: Vec::new(),
+            marks: Vec::new(),
+            avail_pool: Vec::new(),
+            exit_avail_start: Vec::new(),
+            exit_avail_len: Vec::new(),
+            memset_pool: Vec::new(),
+            exit_memset_start: Vec::new(),
+            exit_memset_len: Vec::new(),
+            cur_avail: Vec::new(),
+            cur_memsets: Vec::new(),
+            scratch: Vec::new(),
+            stack: Vec::new(),
+            block_writes: Vec::new(),
+            dead_stores: Vec::new(),
+            children: Vec::new(),
+            seen_mark: Vec::new(),
+            seen_gen: 0,
+            work: Vec::new(),
+            region: Vec::new(),
+            mod_built: false,
+            mod_calls: Vec::new(),
+            mod_unknown: Vec::new(),
+            mod_start: Vec::new(),
+            mod_end: Vec::new(),
+            mod_stores: Vec::new(),
+            mod_any_calls: false,
+            mod_any_unknown: false,
+        }
+    }
+
+    fn reset(&mut self, block_count: usize) {
+        self.table.clear();
+        self.undo.clear();
+        self.marks.clear();
+        self.avail_pool.clear();
+        self.exit_avail_start.clear();
+        self.exit_avail_start.resize(block_count, EMPTY_RANGE);
+        self.exit_avail_len.clear();
+        self.exit_avail_len.resize(block_count, 0);
+        self.memset_pool.clear();
+        self.exit_memset_start.clear();
+        self.exit_memset_start.resize(block_count, EMPTY_RANGE);
+        self.exit_memset_len.clear();
+        self.exit_memset_len.resize(block_count, 0);
+        self.cur_avail.clear();
+        self.cur_memsets.clear();
+        self.scratch.clear();
+        self.stack.clear();
+        self.block_writes.clear();
+        self.dead_stores.clear();
+        self.children.clear();
+        if self.seen_mark.len() < block_count {
+            self.seen_mark.resize(block_count, 0);
+        }
+        self.work.clear();
+        self.region.clear();
+        self.mod_built = false;
+    }
+
+    fn ensure_mod_table(&mut self, module: &Module, body: &Body, readonly: &[bool]) {
+        if self.mod_built {
+            return;
+        }
+        self.mod_built = true;
+        let count = body.blocks.len();
+        self.mod_calls.clear();
+        self.mod_calls.resize(count, false);
+        self.mod_unknown.clear();
+        self.mod_unknown.resize(count, false);
+        self.mod_start.clear();
+        self.mod_start.resize(count, 0);
+        self.mod_end.clear();
+        self.mod_end.resize(count, 0);
+        self.mod_stores.clear();
+        self.mod_any_calls = false;
+        self.mod_any_unknown = false;
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            let b = block.index();
+            let start = self.mod_stores.len() as u32;
+            self.mod_start[b] = start;
+            let mut calls = false;
+            let mut unknown = false;
+            for &inst in &body.blocks[b].insts {
+                let data = body.insts[inst.index()];
+                match data {
                     InstData::Store { offset, args, .. } => {
                         let ty = body.value_type(args[0]);
                         let (root, base) = root_of(body, args[1], i64::from(offset));
-                        locs.push(Loc {
+                        self.mod_stores.push(Loc {
                             root,
                             offset: base,
                             size: ty.bytes(),
@@ -116,13 +223,13 @@ impl FuncWrites {
                     }
                     InstData::Memcpy { args, .. } | InstData::Memmove { args, .. } | InstData::Memset { args, .. } => {
                         let (root, offset) = root_of(body, args[0], 0);
-                        let size = crate::util::iconst_of(body, args[2])
-                            .and_then(|len| u32::try_from(len).ok())
-                            .unwrap_or(u32::MAX);
-                        locs.push(Loc { root, offset, size });
+                        let size = iconst_of(body, args[2]).and_then(|len| u32::try_from(len).ok()).unwrap_or(u32::MAX);
+                        self.mod_stores.push(Loc { root, offset, size });
                     }
                     InstData::Call { .. } | InstData::Invoke { .. } => {
-                        calls = true;
+                        if !is_readonly_call(module, readonly, data) {
+                            calls = true;
+                        }
                     }
                     InstData::AtomicLoad { .. }
                     | InstData::AtomicStore { .. }
@@ -134,22 +241,187 @@ impl FuncWrites {
                     _ => {}
                 }
             }
+            self.mod_end[b] = self.mod_stores.len() as u32;
+            self.mod_calls[b] = calls;
+            self.mod_unknown[b] = unknown;
+            self.mod_any_calls |= calls;
+            self.mod_any_unknown |= unknown;
         }
-        Self { locs, calls, unknown }
     }
 
-    fn clobbers(&self, memory: &Memory, loc: Loc) -> bool {
+    fn exit_avail(&self, block: Block) -> Option<&[Avail]> {
+        let start = self.exit_avail_start[block.index()];
+        if start == EMPTY_RANGE {
+            return None;
+        }
+        let s = start as usize;
+        let len = self.exit_avail_len[block.index()] as usize;
+        Some(&self.avail_pool[s..s + len])
+    }
+
+    fn exit_memsets(&self, block: Block) -> Option<&[MemsetAvail]> {
+        let start = self.exit_memset_start[block.index()];
+        if start == EMPTY_RANGE {
+            return None;
+        }
+        let s = start as usize;
+        let len = self.exit_memset_len[block.index()] as usize;
+        Some(&self.memset_pool[s..s + len])
+    }
+
+    fn clobbers_all(&self, memory: &Memory, loc: Loc) -> bool {
         if memory.is_readonly_data(loc) {
             return false;
         }
-        if self.unknown {
+        if self.mod_any_unknown {
             return true;
         }
-        if self.calls && memory.call_clobbers(loc) {
+        if self.mod_any_calls && memory.call_clobbers(loc) {
             return true;
         }
-        self.locs.iter().any(|&w| memory.may_alias(w, loc))
+        self.mod_stores.iter().any(|&w| memory.may_alias(w, loc))
     }
+
+    fn clobbers_region(&self, memory: &Memory, loc: Loc) -> bool {
+        if memory.is_readonly_data(loc) {
+            return false;
+        }
+        for &b in &self.region {
+            let bi = b.index();
+            if self.mod_unknown[bi] {
+                return true;
+            }
+            if self.mod_calls[bi] && memory.call_clobbers(loc) {
+                return true;
+            }
+            let s = self.mod_start[bi] as usize;
+            let e = self.mod_end[bi] as usize;
+            for &w in &self.mod_stores[s..e] {
+                if memory.may_alias(w, loc) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn merge_avail_into(&mut self, module: &Module, body: &Body, cfg: &Cfg, block: Block, memory: &Memory, readonly: &[bool]) {
+        self.cur_avail.clear();
+        if cfg.edges_in[block.index()] == 1 {
+            if let Some(parent) = cfg.idom_of(block)
+                && let Some(list) = self.exit_avail(parent)
+            {
+                let start = self.exit_avail_start[parent.index()] as usize;
+                let len = list.len();
+                for idx in start..start + len {
+                    let entry = self.avail_pool[idx];
+                    self.cur_avail.push(Avail {
+                        ty: entry.ty,
+                        value: entry.value,
+                        loc: entry.loc,
+                        store: None,
+                    });
+                }
+            }
+            return;
+        }
+        let preds = cfg.preds(block);
+        let fast_join = preds.len() >= 2
+            && preds.len() <= MERGE_PREDS_MAX
+            && !preds
+                .iter()
+                .any(|pred| cfg.dominates(block, *pred) || self.exit_avail_start[pred.index()] == EMPTY_RANGE);
+        if !fast_join {
+            let Some(parent) = cfg.idom_of(block) else {
+                return;
+            };
+            let p_start = self.exit_avail_start[parent.index()];
+            if p_start == EMPTY_RANGE {
+                return;
+            }
+            let p_len = self.exit_avail_len[parent.index()] as usize;
+            if p_len == 0 {
+                return;
+            }
+            self.ensure_mod_table(module, body, readonly);
+            self.seen_gen = self.seen_gen.wrapping_add(1);
+            if self.seen_gen == 0 {
+                self.seen_mark.fill(0);
+                self.seen_gen = 1;
+            }
+            let stamp = self.seen_gen;
+            self.work.clear();
+            self.region.clear();
+            let mut overflow = false;
+            for &pred in preds {
+                if pred != parent && self.seen_mark[pred.index()] != stamp {
+                    self.seen_mark[pred.index()] = stamp;
+                    self.work.push(pred);
+                }
+            }
+            while let Some(cur) = self.work.pop() {
+                self.region.push(cur);
+                if self.region.len() > REGION_BLOCKS_MAX {
+                    overflow = true;
+                    break;
+                }
+                for &pred in cfg.preds(cur) {
+                    if pred != parent && self.seen_mark[pred.index()] != stamp {
+                        self.seen_mark[pred.index()] = stamp;
+                        self.work.push(pred);
+                    }
+                }
+            }
+            let s = p_start as usize;
+            for idx in s..s + p_len {
+                let entry = self.avail_pool[idx];
+                let clobbered = if overflow {
+                    self.clobbers_all(memory, entry.loc)
+                } else {
+                    self.clobbers_region(memory, entry.loc)
+                };
+                if !clobbered {
+                    self.cur_avail.push(Avail {
+                        ty: entry.ty,
+                        value: entry.value,
+                        loc: entry.loc,
+                        store: None,
+                    });
+                }
+            }
+            return;
+        }
+        let first_start = self.exit_avail_start[preds[0].index()] as usize;
+        let first_len = self.exit_avail_len[preds[0].index()] as usize;
+        if first_len == 0 {
+            return;
+        }
+        for idx in first_start..first_start + first_len {
+            let entry = self.avail_pool[idx];
+            let common = preds[1..].iter().all(|pred| {
+                let ps = self.exit_avail_start[pred.index()] as usize;
+                let pl = self.exit_avail_len[pred.index()] as usize;
+                self.avail_pool[ps..ps + pl].iter().any(|other| {
+                    other.ty == entry.ty
+                        && other.loc.root == entry.loc.root
+                        && other.loc.offset == entry.loc.offset
+                        && other.value == entry.value
+                })
+            });
+            if common {
+                self.cur_avail.push(Avail {
+                    ty: entry.ty,
+                    value: entry.value,
+                    loc: entry.loc,
+                    store: None,
+                });
+            }
+        }
+    }
+}
+
+thread_local! {
+    static GVN_SCRATCH: RefCell<GvnScratch> = RefCell::new(GvnScratch::new());
 }
 
 fn bitcast_forwardable(from: Type, to: Type) -> bool {
@@ -163,74 +435,11 @@ fn bitcast_forwardable(from: Type, to: Type) -> bool {
         )
 }
 
-fn merge_avail(
-    body: &Body,
-    cfg: &Cfg,
-    block: Block,
-    exit_state: &[Option<Vec<Avail>>],
-    memory: &Memory,
-    func_writes: &mut Option<FuncWrites>,
-) -> Vec<Avail> {
-    if cfg.edges_in[block.index()] == 1 {
-        return cfg
-            .idom_of(block)
-            .and_then(|parent| exit_state[parent.index()].clone())
-            .unwrap_or_default();
-    }
-    let preds = cfg.preds(block);
-    if preds.len() < 2
-        || preds.len() > MERGE_PREDS_MAX
-        || preds
-            .iter()
-            .any(|pred| cfg.dominates(block, *pred) || exit_state[pred.index()].is_none())
-    {
-        let Some(parent) = cfg.idom_of(block) else {
-            return Vec::new();
-        };
-        let Some(list) = exit_state[parent.index()].as_ref() else {
-            return Vec::new();
-        };
-        let writes = func_writes.get_or_insert_with(|| FuncWrites::collect(body));
-        return list
-            .iter()
-            .filter(|entry| !writes.clobbers(memory, entry.loc))
-            .map(|entry| Avail {
-                ty: entry.ty,
-                value: entry.value,
-                loc: entry.loc,
-                store: None,
-            })
-            .collect();
-    }
-    let first = exit_state[preds[0].index()].as_ref().expect("checked");
-    if first.is_empty() {
-        return Vec::new();
-    }
-    let mut merged: Vec<Avail> = Vec::new();
-    for entry in first {
-        let common = preds[1..].iter().all(|pred| {
-            exit_state[pred.index()].as_ref().is_some_and(|list| {
-                list.iter().any(|other| {
-                    other.ty == entry.ty
-                        && other.loc.root == entry.loc.root
-                        && other.loc.offset == entry.loc.offset
-                        && other.value == entry.value
-                })
-            })
-        });
-        if common {
-            merged.push(Avail {
-                ty: entry.ty,
-                value: entry.value,
-                loc: entry.loc,
-                store: None,
-            });
-        }
-    }
-    merged
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    run_with_readonly(module, body, noalias, &[])
 }
 
-pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
     if crate::inline::is_stub(body) {
         return false;
     }
@@ -238,512 +447,540 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     hoist_constants(body);
     let cfg = Cfg::new(body);
     let memory = Memory::new(module, body, &cfg, noalias);
-    let mut func_writes: Option<FuncWrites> = None;
     let mut repl = Repl::new(body);
-    let mut table: HashMap<InstData, Inst, crate::util::FxBuild> = HashMap::default();
-    let mut undo: Vec<(InstData, Option<Inst>)> = Vec::new();
-    let mut marks: Vec<usize> = Vec::new();
-    let mut exit_state: Vec<Option<Vec<Avail>>> = vec![None; body.blocks.len()];
-    let mut exit_memsets: Vec<Option<Vec<MemsetAvail>>> = vec![None; body.blocks.len()];
     let mut inst_block: Option<Vec<u32>> = None;
     let mut changed = false;
-    let mut scratch: Vec<Inst> = Vec::new();
-    let mut stack: Vec<(Block, bool)> = vec![(body.entry(), false)];
-    while let Some((block, leaving)) = stack.pop() {
-        if leaving {
-            let mark = marks.pop().expect("scope mark");
-            while undo.len() > mark {
-                let (key, previous) = undo.pop().expect("undo entry");
-                match previous {
-                    Some(inst) => {
-                        table.insert(key, inst);
-                    }
-                    None => {
-                        table.remove(&key);
+    GVN_SCRATCH.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.reset(body.blocks.len());
+        st.stack.push((body.entry(), false));
+        while let Some((block, leaving)) = st.stack.pop() {
+            if leaving {
+                let mark = st.marks.pop().expect("scope mark");
+                while st.undo.len() > mark {
+                    let (key, previous) = st.undo.pop().expect("undo entry");
+                    match previous {
+                        Some(inst) => {
+                            st.table.insert(key, inst);
+                        }
+                        None => {
+                            st.table.remove(&key);
+                        }
                     }
                 }
-            }
-            continue;
-        }
-        marks.push(undo.len());
-        let mut avail = merge_avail(body, &cfg, block, &exit_state, &memory, &mut func_writes);
-        let mut memsets: Vec<MemsetAvail> = if cfg.edges_in[block.index()] == 1 {
-            cfg.idom_of(block)
-                .and_then(|parent| exit_memsets[parent.index()].clone())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let join_preds: Option<(Block, Block)> =
-            if cfg.edges_in[block.index()] == 2 && !body.blocks[block.index()].catch && !body.blocks[block.index()].cold {
-                let preds = cfg.preds(block);
-                if preds.len() == 2
-                    && preds[0] != preds[1]
-                    && !cfg.dominates(block, preds[0])
-                    && !cfg.dominates(block, preds[1])
-                    && exit_state[preds[0].index()].is_some()
-                    && exit_state[preds[1].index()].is_some()
-                {
-                    Some((preds[0], preds[1]))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let mut block_writes: Vec<Loc> = Vec::new();
-        let mut block_had_call = false;
-        let mut block_had_unknown = false;
-        let mut block_had_trap = false;
-        let mut phis_added = 0usize;
-        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
-        scratch.clear();
-        scratch.extend_from_slice(&out);
-        out.clear();
-        let mut dead_stores: Vec<Inst> = Vec::new();
-        for inst in scratch.iter().copied() {
-            repl.rewrite_inst(body, inst);
-            let data = canonical(body, body.insts[inst.index()]);
-            body.insts[inst.index()] = data;
-            if is_pure(&data) {
-                if let Some(existing) = table.get(&data).copied() {
-                    let old = body.inst_results(inst).to_vec();
-                    let new = body.inst_results(existing).to_vec();
-                    for (from, to) in old.iter().zip(&new) {
-                        repl.set(*from, *to);
-                    }
-                    changed = true;
-                    continue;
-                }
-                let previous = table.insert(data, inst);
-                undo.push((data, previous));
-                out.push(inst);
                 continue;
             }
-            match data {
-                InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
-                    let (root, base) = root_of(body, addr, i64::from(offset));
-                    let loc = Loc {
-                        root,
-                        offset: base,
-                        size: ty.bytes(),
-                    };
-                    if memory.is_readonly_data(loc) {
-                        if let Some(existing) = table.get(&data).copied() {
-                            let old = body.inst_results(inst)[0];
-                            let new = body.inst_results(existing)[0];
-                            repl.set(old, new);
-                            changed = true;
-                            continue;
-                        }
-                        let previous = table.insert(data, inst);
-                        undo.push((data, previous));
-                        out.push(inst);
-                        continue;
+            let undo_len = st.undo.len();
+            st.marks.push(undo_len);
+            st.merge_avail_into(module, body, &cfg, block, &memory, readonly);
+            st.cur_memsets.clear();
+            if cfg.edges_in[block.index()] == 1
+                && let Some(parent) = cfg.idom_of(block)
+                && let Some(ms) = st.exit_memsets(parent)
+            {
+                let start = st.exit_memset_start[parent.index()] as usize;
+                let len = ms.len();
+                for idx in start..start + len {
+                    let entry = st.memset_pool[idx];
+                    st.cur_memsets.push(entry);
+                }
+            }
+            let join_preds: Option<(Block, Block)> =
+                if cfg.edges_in[block.index()] == 2 && !body.blocks[block.index()].catch && !body.blocks[block.index()].cold {
+                    let preds = cfg.preds(block);
+                    if preds.len() == 2
+                        && preds[0] != preds[1]
+                        && !cfg.dominates(block, preds[0])
+                        && !cfg.dominates(block, preds[1])
+                        && st.exit_avail_start[preds[0].index()] != EMPTY_RANGE
+                        && st.exit_avail_start[preds[1].index()] != EMPTY_RANGE
+                    {
+                        Some((preds[0], preds[1]))
+                    } else {
+                        None
                     }
-                    let found = avail
-                        .iter()
-                        .rev()
-                        .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
-                        .copied();
-                    if let Some(entry) = found {
-                        let result = body.inst_results(inst)[0];
-                        repl.set(result, repl.get(entry.value));
+                } else {
+                    None
+                };
+            st.block_writes.clear();
+            st.dead_stores.clear();
+            let mut block_had_call = false;
+            let mut block_had_unknown = false;
+            let mut block_had_trap = false;
+            let mut phis_added = 0usize;
+            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            st.scratch.clear();
+            st.scratch.extend_from_slice(&out);
+            out.clear();
+            let scratch_len = st.scratch.len();
+            for s_idx in 0..scratch_len {
+                let inst = st.scratch[s_idx];
+                repl.rewrite_inst(body, inst);
+                let data = canonical(body, body.insts[inst.index()]);
+                body.insts[inst.index()] = data;
+                if is_pure(&data) {
+                    if let Some(existing) = st.table.get(&data).copied() {
+                        let old = body.inst_results(inst).to_vec();
+                        let new = body.inst_results(existing).to_vec();
+                        for (from, to) in old.iter().zip(&new) {
+                            repl.set(*from, *to);
+                        }
                         changed = true;
                         continue;
                     }
-                    let loc_clean = !block_had_unknown
-                        && !(block_had_call && memory.call_clobbers(loc))
-                        && !block_writes.iter().any(|w| memory.may_alias(*w, loc));
-                    if loc_clean
-                        && phis_added < PHI_PROMOTE_MAX
-                        && let Some((p0, p1)) = join_preds
-                    {
-                        let v0 = exit_state[p0.index()].as_deref().and_then(|list| find_avail(list, loc, ty));
-                        let v1 = exit_state[p1.index()].as_deref().and_then(|list| find_avail(list, loc, ty));
-                        let promoted = match (v0, v1) {
-                            (Some(a), Some(b)) => Some((repl.get(a), repl.get(b), None)),
-                            (Some(hot_v), None)
-                                if !block_had_trap
-                                    && body.terminator(p1).is_some_and(|t| {
-                                        matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
-                                    }) =>
-                            {
-                                let ib = inst_block.get_or_insert_with(|| {
-                                    let mut map = vec![u32::MAX; body.insts.len()];
-                                    for &b in &cfg.rpo {
-                                        for &i in &body.blocks[b.index()].insts {
-                                            map[i.index()] = b.0;
-                                        }
-                                    }
-                                    map
-                                });
-                                if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p1)) {
-                                    Some((repl.get(hot_v), addr, Some(p1)))
-                                } else {
-                                    None
-                                }
-                            }
-                            (None, Some(hot_v))
-                                if !block_had_trap
-                                    && body.terminator(p0).is_some_and(|t| {
-                                        matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
-                                    }) =>
-                            {
-                                let ib = inst_block.get_or_insert_with(|| {
-                                    let mut map = vec![u32::MAX; body.insts.len()];
-                                    for &b in &cfg.rpo {
-                                        for &i in &body.blocks[b.index()].insts {
-                                            map[i.index()] = b.0;
-                                        }
-                                    }
-                                    map
-                                });
-                                if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p0)) {
-                                    Some((addr, repl.get(hot_v), Some(p0)))
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
+                    let previous = st.table.insert(data, inst);
+                    st.undo.push((data, previous));
+                    out.push(inst);
+                    continue;
+                }
+                match data {
+                    InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
+                        let (root, base) = root_of(body, addr, i64::from(offset));
+                        let loc = Loc {
+                            root,
+                            offset: base,
+                            size: ty.bytes(),
                         };
-                        if let Some((arg0, arg1, sink_pred)) = promoted {
-                            let (final0, final1) = if let Some(cold_p) = sink_pred {
-                                let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
-                                let load_inst = body.append_inst(cold_p, InstData::Load { ty, flags, offset, addr }, &[ty]);
-                                let loaded = body.inst_results(load_inst)[0];
-                                if let Some(ib) = inst_block.as_mut() {
-                                    if load_inst.index() >= ib.len() {
-                                        ib.resize(load_inst.index() + 1, u32::MAX);
-                                    }
-                                    ib[load_inst.index()] = cold_p.0;
-                                }
-                                body.blocks[cold_p.index()].insts.push(jmp);
-                                if cold_p == p0 { (loaded, arg1) } else { (arg0, loaded) }
-                            } else {
-                                (arg0, arg1)
-                            };
-                            let phi = body.append_block_param(block, ty);
-                            append_edge_arg(body, p0, block, final0);
-                            append_edge_arg(body, p1, block, final1);
-                            let result = body.inst_results(inst)[0];
-                            repl.set(result, phi);
-                            push_avail(
-                                &mut avail,
-                                Avail {
-                                    ty,
-                                    value: phi,
-                                    loc,
-                                    store: None,
-                                },
-                            );
-                            phis_added += 1;
-                            changed = true;
-                            continue;
-                        }
-                    }
-                    let cast_found = avail
-                        .iter()
-                        .rev()
-                        .find(|entry| bitcast_forwardable(entry.ty, ty) && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
-                        .copied();
-                    if let Some(entry) = cast_found {
-                        let src = repl.get(entry.value);
-                        if body.value_type(src) == entry.ty {
-                            body.insts[inst.index()] = InstData::Cast {
-                                op: CastOp::Bitcast,
-                                to: ty,
-                                arg: src,
-                            };
+                        if memory.is_readonly_data(loc) {
+                            if let Some(existing) = st.table.get(&data).copied() {
+                                let old = body.inst_results(inst)[0];
+                                let new = body.inst_results(existing)[0];
+                                repl.set(old, new);
+                                changed = true;
+                                continue;
+                            }
+                            let previous = st.table.insert(data, inst);
+                            st.undo.push((data, previous));
                             out.push(inst);
-                            push_avail(
-                                &mut avail,
-                                Avail {
-                                    ty,
-                                    value: body.inst_results(inst)[0],
-                                    loc,
-                                    store: None,
-                                },
-                            );
-                            changed = true;
                             continue;
                         }
-                    }
-                    if ty != Type::V128
-                        && let Some(ms) = memsets.iter().rev().find(|entry| {
-                            entry.loc.root == loc.root
-                                && entry.loc.offset <= loc.offset
-                                && loc.offset + i64::from(ty.bytes()) <= entry.loc.offset + i64::from(entry.loc.size)
-                        })
-                    {
-                        let mut val = 0u128;
-                        for _ in 0..ty.bytes() {
-                            val = (val << 8) | u128::from(ms.byte);
-                        }
-                        if ty.is_int() {
-                            let imm = crate::util::iconst(body, &mut out, ty, val);
+                        let found = st
+                            .cur_avail
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+                            .copied();
+                        if let Some(entry) = found {
                             let result = body.inst_results(inst)[0];
-                            repl.set(result, imm);
+                            repl.set(result, repl.get(entry.value));
                             changed = true;
                             continue;
-                        } else if ty.is_float() {
-                            let nan = if ty == Type::F32 {
-                                f32::from_bits(val as u32).is_nan()
-                            } else {
-                                f64::from_bits(val as u64).is_nan()
+                        }
+                        let loc_clean = !block_had_unknown
+                            && !(block_had_call && memory.call_clobbers(loc))
+                            && !st.block_writes.iter().any(|w| memory.may_alias(*w, loc));
+                        if loc_clean
+                            && phis_added < PHI_PROMOTE_MAX
+                            && let Some((p0, p1)) = join_preds
+                        {
+                            let v0 = st.exit_avail(p0).and_then(|list| find_avail(list, loc, ty));
+                            let v1 = st.exit_avail(p1).and_then(|list| find_avail(list, loc, ty));
+                            let promoted = match (v0, v1) {
+                                (Some(a), Some(b)) => Some((repl.get(a), repl.get(b), None)),
+                                (Some(hot_v), None)
+                                    if !block_had_trap
+                                        && body.terminator(p1).is_some_and(|t| {
+                                            matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
+                                        }) =>
+                                {
+                                    let ib = inst_block.get_or_insert_with(|| {
+                                        let mut map = vec![u32::MAX; body.insts.len()];
+                                        for &b in &cfg.rpo {
+                                            for &i in &body.blocks[b.index()].insts {
+                                                map[i.index()] = b.0;
+                                            }
+                                        }
+                                        map
+                                    });
+                                    if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p1)) {
+                                        Some((repl.get(hot_v), addr, Some(p1)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                (None, Some(hot_v))
+                                    if !block_had_trap
+                                        && body.terminator(p0).is_some_and(|t| {
+                                            matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
+                                        }) =>
+                                {
+                                    let ib = inst_block.get_or_insert_with(|| {
+                                        let mut map = vec![u32::MAX; body.insts.len()];
+                                        for &b in &cfg.rpo {
+                                            for &i in &body.blocks[b.index()].insts {
+                                                map[i.index()] = b.0;
+                                            }
+                                        }
+                                        map
+                                    });
+                                    if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p0)) {
+                                        Some((addr, repl.get(hot_v), Some(p0)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
                             };
-                            if !nan {
-                                let f = crate::util::new_value(body, &mut out, InstData::Fconst { ty, bits: val as u64 }, ty);
+                            if let Some((arg0, arg1, sink_pred)) = promoted {
+                                let (final0, final1) = if let Some(cold_p) = sink_pred {
+                                    let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
+                                    let load_inst = body.append_inst(cold_p, InstData::Load { ty, flags, offset, addr }, &[ty]);
+                                    let loaded = body.inst_results(load_inst)[0];
+                                    if let Some(ib) = inst_block.as_mut() {
+                                        if load_inst.index() >= ib.len() {
+                                            ib.resize(load_inst.index() + 1, u32::MAX);
+                                        }
+                                        ib[load_inst.index()] = cold_p.0;
+                                    }
+                                    body.blocks[cold_p.index()].insts.push(jmp);
+                                    if cold_p == p0 { (loaded, arg1) } else { (arg0, loaded) }
+                                } else {
+                                    (arg0, arg1)
+                                };
+                                let phi = body.append_block_param(block, ty);
+                                append_edge_arg(body, p0, block, final0);
+                                append_edge_arg(body, p1, block, final1);
                                 let result = body.inst_results(inst)[0];
-                                repl.set(result, f);
+                                repl.set(result, phi);
+                                push_avail(
+                                    &mut st.cur_avail,
+                                    Avail {
+                                        ty,
+                                        value: phi,
+                                        loc,
+                                        store: None,
+                                    },
+                                );
+                                phis_added += 1;
                                 changed = true;
                                 continue;
                             }
                         }
-                    }
-                    if ty.is_int()
-                        && ty != Type::Ptr
-                        && let Some(entry) = avail
+                        let cast_found = st
+                            .cur_avail
                             .iter()
                             .rev()
-                            .find(|entry| {
-                                entry.ty.is_int()
-                                    && entry.ty != Type::Ptr
-                                    && entry.loc.root == loc.root
+                            .find(|entry| bitcast_forwardable(entry.ty, ty) && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+                            .copied();
+                        if let Some(entry) = cast_found {
+                            let src = repl.get(entry.value);
+                            if body.value_type(src) == entry.ty {
+                                body.insts[inst.index()] = InstData::Cast {
+                                    op: CastOp::Bitcast,
+                                    to: ty,
+                                    arg: src,
+                                };
+                                out.push(inst);
+                                push_avail(
+                                    &mut st.cur_avail,
+                                    Avail {
+                                        ty,
+                                        value: body.inst_results(inst)[0],
+                                        loc,
+                                        store: None,
+                                    },
+                                );
+                                changed = true;
+                                continue;
+                            }
+                        }
+                        if ty != Type::V128
+                            && let Some(ms) = st.cur_memsets.iter().rev().find(|entry| {
+                                entry.loc.root == loc.root
                                     && entry.loc.offset <= loc.offset
                                     && loc.offset + i64::from(ty.bytes()) <= entry.loc.offset + i64::from(entry.loc.size)
-                                    && ty.bytes() < entry.loc.size
                             })
-                            .copied()
-                    {
-                        let src = repl.get(entry.value);
-                        if body.value_type(src) == entry.ty {
-                            let delta = (loc.offset - entry.loc.offset) as u32;
-                            let forwarded = if let Some(imm) = iconst_of(body, src) {
-                                crate::util::iconst(body, &mut out, ty, (imm >> (delta * 8)) & ty.mask())
-                            } else {
-                                let shifted = if delta == 0 {
-                                    src
+                        {
+                            let mut val = 0u128;
+                            for _ in 0..ty.bytes() {
+                                val = (val << 8) | u128::from(ms.byte);
+                            }
+                            if ty.is_int() {
+                                let imm = crate::util::iconst(body, &mut out, ty, val);
+                                let result = body.inst_results(inst)[0];
+                                repl.set(result, imm);
+                                changed = true;
+                                continue;
+                            } else if ty.is_float() {
+                                let nan = if ty == Type::F32 {
+                                    f32::from_bits(val as u32).is_nan()
                                 } else {
-                                    let sh = crate::util::iconst(body, &mut out, entry.ty, u128::from(delta * 8));
+                                    f64::from_bits(val as u64).is_nan()
+                                };
+                                if !nan {
+                                    let f = crate::util::new_value(body, &mut out, InstData::Fconst { ty, bits: val as u64 }, ty);
+                                    let result = body.inst_results(inst)[0];
+                                    repl.set(result, f);
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        if ty.is_int()
+                            && ty != Type::Ptr
+                            && let Some(entry) = st
+                                .cur_avail
+                                .iter()
+                                .rev()
+                                .find(|entry| {
+                                    entry.ty.is_int()
+                                        && entry.ty != Type::Ptr
+                                        && entry.loc.root == loc.root
+                                        && entry.loc.offset <= loc.offset
+                                        && loc.offset + i64::from(ty.bytes()) <= entry.loc.offset + i64::from(entry.loc.size)
+                                        && ty.bytes() < entry.loc.size
+                                })
+                                .copied()
+                        {
+                            let src = repl.get(entry.value);
+                            if body.value_type(src) == entry.ty {
+                                let delta = (loc.offset - entry.loc.offset) as u32;
+                                let forwarded = if let Some(imm) = iconst_of(body, src) {
+                                    crate::util::iconst(body, &mut out, ty, (imm >> (delta * 8)) & ty.mask())
+                                } else {
+                                    let shifted = if delta == 0 {
+                                        src
+                                    } else {
+                                        let sh = crate::util::iconst(body, &mut out, entry.ty, u128::from(delta * 8));
+                                        crate::util::new_value(
+                                            body,
+                                            &mut out,
+                                            InstData::Binary {
+                                                op: BinaryOp::Ushr,
+                                                args: [src, sh],
+                                            },
+                                            entry.ty,
+                                        )
+                                    };
                                     crate::util::new_value(
                                         body,
                                         &mut out,
-                                        InstData::Binary {
-                                            op: BinaryOp::Ushr,
-                                            args: [src, sh],
+                                        InstData::Cast {
+                                            op: CastOp::Trunc,
+                                            to: ty,
+                                            arg: shifted,
                                         },
-                                        entry.ty,
+                                        ty,
                                     )
                                 };
-                                crate::util::new_value(
-                                    body,
-                                    &mut out,
-                                    InstData::Cast {
-                                        op: CastOp::Trunc,
-                                        to: ty,
-                                        arg: shifted,
+                                let result = body.inst_results(inst)[0];
+                                repl.set(result, forwarded);
+                                push_avail(
+                                    &mut st.cur_avail,
+                                    Avail {
+                                        ty,
+                                        value: forwarded,
+                                        loc,
+                                        store: None,
                                     },
-                                    ty,
-                                )
-                            };
-                            let result = body.inst_results(inst)[0];
-                            repl.set(result, forwarded);
-                            push_avail(
-                                &mut avail,
-                                Avail {
-                                    ty,
-                                    value: forwarded,
-                                    loc,
-                                    store: None,
-                                },
-                            );
+                                );
+                                changed = true;
+                                continue;
+                            }
+                        }
+                        for entry in st.cur_avail.iter_mut() {
+                            if entry.store.is_some() && memory.may_alias(entry.loc, loc) {
+                                entry.store = None;
+                            }
+                        }
+                        push_avail(
+                            &mut st.cur_avail,
+                            Avail {
+                                ty,
+                                value: body.inst_results(inst)[0],
+                                loc,
+                                store: None,
+                            },
+                        );
+                        block_had_trap = true;
+                    }
+                    InstData::Store { flags, offset, args } if !flags.volatile => {
+                        block_had_trap = true;
+                        let ty = body.value_type(args[0]);
+                        let (root, base) = root_of(body, args[1], i64::from(offset));
+                        let loc = Loc {
+                            root,
+                            offset: base,
+                            size: ty.bytes(),
+                        };
+                        if st.block_writes.len() < 32 {
+                            st.block_writes.push(loc);
+                        } else {
+                            block_had_unknown = true;
+                        }
+                        st.cur_memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
+                        let redundant = st
+                            .cur_avail
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+                            .is_some_and(|entry| entry.value == args[0]);
+                        if redundant {
                             changed = true;
                             continue;
                         }
+                        let mut killed_store: Option<Inst> = None;
+                        st.cur_avail.retain(|entry| {
+                            if entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset && entry.store.is_some() {
+                                killed_store = entry.store;
+                                return false;
+                            }
+                            memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc)
+                        });
+                        if let Some(dead) = killed_store {
+                            st.dead_stores.push(dead);
+                            changed = true;
+                        }
+                        push_avail(
+                            &mut st.cur_avail,
+                            Avail {
+                                ty,
+                                value: args[0],
+                                loc,
+                                store: Some(inst),
+                            },
+                        );
                     }
-                    for entry in avail.iter_mut() {
-                        if entry.store.is_some() && memory.may_alias(entry.loc, loc) {
+                    InstData::Load { .. } => {
+                        block_had_unknown = true;
+                        block_had_trap = true;
+                        st.cur_avail.clear();
+                        st.cur_memsets.clear();
+                    }
+                    InstData::Store { args, offset, .. } => {
+                        block_had_unknown = true;
+                        block_had_trap = true;
+                        let ty = body.value_type(args[0]);
+                        let (root, base) = root_of(body, args[1], i64::from(offset));
+                        let loc = Loc {
+                            root,
+                            offset: base,
+                            size: ty.bytes(),
+                        };
+                        st.cur_avail
+                            .retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc));
+                        st.cur_memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
+                        for entry in st.cur_avail.iter_mut() {
                             entry.store = None;
                         }
                     }
-                    push_avail(
-                        &mut avail,
-                        Avail {
-                            ty,
-                            value: body.inst_results(inst)[0],
-                            loc,
-                            store: None,
-                        },
-                    );
-                    block_had_trap = true;
-                }
-                InstData::Store { flags, offset, args } if !flags.volatile => {
-                    block_had_trap = true;
-                    let ty = body.value_type(args[0]);
-                    let (root, base) = root_of(body, args[1], i64::from(offset));
-                    let loc = Loc {
-                        root,
-                        offset: base,
-                        size: ty.bytes(),
-                    };
-                    if block_writes.len() < 32 {
-                        block_writes.push(loc);
-                    } else {
-                        block_had_unknown = true;
-                    }
-                    memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
-                    let redundant = avail
-                        .iter()
-                        .rev()
-                        .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
-                        .is_some_and(|entry| entry.value == args[0]);
-                    if redundant {
-                        changed = true;
-                        continue;
-                    }
-                    let mut killed_store: Option<Inst> = None;
-                    avail.retain(|entry| {
-                        if entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset && entry.store.is_some() {
-                            killed_store = entry.store;
-                            return false;
-                        }
-                        memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc)
-                    });
-                    if let Some(dead) = killed_store {
-                        dead_stores.push(dead);
-                        changed = true;
-                    }
-                    push_avail(
-                        &mut avail,
-                        Avail {
-                            ty,
-                            value: args[0],
-                            loc,
-                            store: Some(inst),
-                        },
-                    );
-                }
-                InstData::Load { .. } => {
-                    block_had_unknown = true;
-                    block_had_trap = true;
-                    avail.clear();
-                    memsets.clear();
-                }
-                InstData::Store { args, offset, .. } => {
-                    block_had_unknown = true;
-                    block_had_trap = true;
-                    let ty = body.value_type(args[0]);
-                    let (root, base) = root_of(body, args[1], i64::from(offset));
-                    let loc = Loc {
-                        root,
-                        offset: base,
-                        size: ty.bytes(),
-                    };
-                    avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc));
-                    memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
-                    for entry in avail.iter_mut() {
-                        entry.store = None;
-                    }
-                }
-                InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
-                    block_had_trap = true;
-                    let is_set = matches!(data, InstData::Memset { .. });
-                    match iconst_of(body, args[2]) {
-                        Some(len) if len <= u128::from(u32::MAX) => {
-                            let (root, base) = root_of(body, args[0], 0);
-                            let dst = Loc {
-                                root,
-                                offset: base,
-                                size: len as u32,
-                            };
-                            if block_writes.len() < 32 {
-                                block_writes.push(dst);
-                            } else {
-                                block_had_unknown = true;
-                            }
-                            avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, dst));
-                            memsets.retain(|entry| !memory.may_alias(entry.loc, dst));
-                            if is_set
-                                && len > 0
-                                && let Some(byte) = iconst_of(body, args[1])
-                            {
-                                if memsets.len() >= MEMSET_AVAIL_MAX {
-                                    memsets.remove(0);
-                                }
-                                memsets.push(MemsetAvail {
-                                    loc: dst,
-                                    byte: byte as u8,
-                                });
-                            }
-                            if !is_set {
-                                let (root, base) = root_of(body, args[1], 0);
-                                let src = Loc {
+                    InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                        block_had_trap = true;
+                        let is_set = matches!(data, InstData::Memset { .. });
+                        match iconst_of(body, args[2]) {
+                            Some(len) if len <= u128::from(u32::MAX) => {
+                                let (root, base) = root_of(body, args[0], 0);
+                                let dst = Loc {
                                     root,
                                     offset: base,
                                     size: len as u32,
                                 };
-                                for entry in avail.iter_mut() {
-                                    if memory.may_alias(entry.loc, src) {
-                                        entry.store = None;
+                                if st.block_writes.len() < 32 {
+                                    st.block_writes.push(dst);
+                                } else {
+                                    block_had_unknown = true;
+                                }
+                                st.cur_avail
+                                    .retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, dst));
+                                st.cur_memsets.retain(|entry| !memory.may_alias(entry.loc, dst));
+                                if is_set
+                                    && len > 0
+                                    && let Some(byte) = iconst_of(body, args[1])
+                                {
+                                    if st.cur_memsets.len() >= MEMSET_AVAIL_MAX {
+                                        st.cur_memsets.remove(0);
+                                    }
+                                    st.cur_memsets.push(MemsetAvail {
+                                        loc: dst,
+                                        byte: byte as u8,
+                                    });
+                                }
+                                if !is_set {
+                                    let (root, base) = root_of(body, args[1], 0);
+                                    let src = Loc {
+                                        root,
+                                        offset: base,
+                                        size: len as u32,
+                                    };
+                                    for entry in st.cur_avail.iter_mut() {
+                                        if memory.may_alias(entry.loc, src) {
+                                            entry.store = None;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        _ => {
-                            block_had_unknown = true;
-                            avail.clear();
-                            memsets.clear();
+                            _ => {
+                                block_had_unknown = true;
+                                st.cur_avail.clear();
+                                st.cur_memsets.clear();
+                            }
                         }
                     }
-                }
-                InstData::Call { .. } | InstData::Invoke { .. } => {
-                    block_had_call = true;
-                    block_had_trap = true;
-                    avail.retain(|entry| !memory.call_clobbers(entry.loc));
-                    memsets.retain(|entry| !memory.call_clobbers(entry.loc));
-                    for entry in avail.iter_mut() {
-                        entry.store = None;
-                    }
-                }
-                InstData::AtomicLoad { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => {
-                    block_had_unknown = true;
-                    block_had_trap = true;
-                    avail.clear();
-                    memsets.clear();
-                }
-                InstData::Return { .. } => {}
-                _ => {
-                    if can_trap(body, &data) {
+                    InstData::Call { .. } | InstData::Invoke { .. } => {
                         block_had_trap = true;
+                        if !is_readonly_call(module, readonly, data) {
+                            block_had_call = true;
+                            st.cur_avail.retain(|entry| !memory.call_clobbers(entry.loc));
+                            st.cur_memsets.retain(|entry| !memory.call_clobbers(entry.loc));
+                        }
+                        for entry in st.cur_avail.iter_mut() {
+                            entry.store = None;
+                        }
                     }
-                    for entry in avail.iter_mut() {
-                        entry.store = None;
+                    InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. } => {
+                        block_had_unknown = true;
+                        block_had_trap = true;
+                        st.cur_avail.clear();
+                        st.cur_memsets.clear();
+                    }
+                    InstData::Return { .. } => {}
+                    _ => {
+                        if can_trap(body, &data) {
+                            block_had_trap = true;
+                        }
+                        for entry in st.cur_avail.iter_mut() {
+                            entry.store = None;
+                        }
                     }
                 }
+                out.push(inst);
             }
-            out.push(inst);
+            if !st.dead_stores.is_empty() {
+                let dead = &st.dead_stores;
+                out.retain(|inst| !dead.contains(inst));
+            }
+            body.blocks[block.index()].insts = out;
+            let a_start = st.avail_pool.len() as u32;
+            let a_len = st.cur_avail.len() as u32;
+            for i in 0..st.cur_avail.len() {
+                let mut entry = st.cur_avail[i];
+                entry.store = None;
+                st.avail_pool.push(entry);
+            }
+            st.exit_avail_start[block.index()] = a_start;
+            st.exit_avail_len[block.index()] = a_len;
+            let m_start = st.memset_pool.len() as u32;
+            let m_len = st.cur_memsets.len() as u32;
+            for i in 0..st.cur_memsets.len() {
+                let entry = st.cur_memsets[i];
+                st.memset_pool.push(entry);
+            }
+            st.exit_memset_start[block.index()] = m_start;
+            st.exit_memset_len[block.index()] = m_len;
+            st.stack.push((block, true));
+            st.children.clear();
+            st.children.extend_from_slice(cfg.children(block));
+            st.children.sort_unstable_by_key(|child| cfg.order[child.index()]);
+            for i in (0..st.children.len()).rev() {
+                let child = st.children[i];
+                st.stack.push((child, false));
+            }
         }
-        if !dead_stores.is_empty() {
-            out.retain(|inst| !dead_stores.contains(inst));
-        }
-        body.blocks[block.index()].insts = out;
-        for entry in avail.iter_mut() {
-            entry.store = None;
-        }
-        exit_state[block.index()] = Some(avail);
-        exit_memsets[block.index()] = Some(memsets);
-        stack.push((block, true));
-        let mut children: Vec<Block> = cfg.children(block).to_vec();
-        children.sort_unstable_by_key(|child| cfg.order[child.index()]);
-        for child in children.into_iter().rev() {
-            stack.push((child, false));
-        }
-    }
+    });
     repl.apply(body);
     changed
 }
