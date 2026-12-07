@@ -189,6 +189,10 @@ impl fmt::Display for Inst {
             } => write!(f, "{} {}, {}, {}", double_name(op), gpr(dst, width), gpr(src, width), amount),
             Inst::DoubleShiftRCl { op, width, dst, src } => write!(f, "{} {}, {}, cl", double_name(op), gpr(dst, width), gpr(src, width)),
             Inst::Unary { op, width, dst } => write!(f, "{} {}", unary_name(op), gpr(dst, width)),
+            Inst::Inc { width, dst } => write!(f, "inc {}", gpr(dst, width)),
+            Inst::Dec { width, dst } => write!(f, "dec {}", gpr(dst, width)),
+            Inst::IncM { width, dst } => write!(f, "inc {}", mem(&dst, width)),
+            Inst::DecM { width, dst } => write!(f, "dec {}", mem(&dst, width)),
             Inst::ImulRR { width, dst, src } => write!(f, "imul {}, {}", gpr(dst, width), gpr(src, width)),
             Inst::ImulRM { width, dst, src } => write!(f, "imul {}, {}", gpr(dst, width), mem(&src, width)),
             Inst::ImulRRI { width, dst, src, imm } => {

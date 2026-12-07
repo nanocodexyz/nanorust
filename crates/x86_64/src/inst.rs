@@ -292,6 +292,22 @@ pub enum Inst {
         width: Width,
         dst: Gpr,
     },
+    Inc {
+        width: Width,
+        dst: Gpr,
+    },
+    Dec {
+        width: Width,
+        dst: Gpr,
+    },
+    IncM {
+        width: Width,
+        dst: Mem,
+    },
+    DecM {
+        width: Width,
+        dst: Mem,
+    },
     ImulRR {
         width: Width,
         dst: Gpr,

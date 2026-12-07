@@ -42,14 +42,15 @@ impl Lower<'_> {
         if let Some((base, index, scale)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
-            self.push(MInst::Lea {
-                dst: virt(dst),
-                src: Amode::Base {
+            self.push_lea(
+                op_width(ty),
+                dst,
+                Amode::Base {
                     base: virt(base),
                     index: Some((virt(index), scale)),
                     disp: 0,
                 },
-            });
+            );
             return Ok(());
         }
         if let Some(alu) = alu_of(op) {
@@ -85,10 +86,7 @@ impl Lower<'_> {
                 && let Some(neg) = imm.checked_neg()
             {
                 let base = self.get_one(left)?;
-                self.push(MInst::Lea {
-                    dst: virt(dst),
-                    src: Amode::base(virt(base), neg),
-                });
+                self.push_lea(op_width(ty), dst, Amode::base(virt(base), neg));
                 return Ok(());
             }
             return self.alu_into(alu, op_width(ty), dst, left, right);
@@ -150,7 +148,16 @@ impl Lower<'_> {
         self.add_three_address(dst, left, right)
     }
 
+    fn push_lea(&mut self, width: Width, dst: VReg, src: Amode) {
+        if width == Width::W32 {
+            self.push(MInst::Lea32 { dst: virt(dst), src });
+        } else {
+            self.push(MInst::Lea { dst: virt(dst), src });
+        }
+    }
+
     fn add_three_address(&mut self, dst: VReg, left: Value, right: Value) -> Lowered<()> {
+        let width = op_width(self.value_type(left));
         if let Some(imm) = self.imm32_of(right) {
             if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(left).copied()
                 && let Some(total) = base.checked_add(imm)
@@ -165,10 +172,7 @@ impl Lower<'_> {
                 return Ok(());
             }
             let base = self.get_one(left)?;
-            self.push(MInst::Lea {
-                dst: virt(dst),
-                src: Amode::base(virt(base), imm),
-            });
+            self.push_lea(width, dst, Amode::base(virt(base), imm));
             return Ok(());
         }
         if let Some(InstData::StackAddr { slot, offset }) = self.defining(left).copied() {
@@ -204,12 +208,34 @@ impl Lower<'_> {
             index: Some((virt(index), Scale::S1)),
             disp: 0,
         };
-        self.push(MInst::Lea { dst: virt(dst), src });
+        self.push_lea(width, dst, src);
         Ok(())
     }
 
     fn lower_imul(&mut self, ty: Type, dst: VReg, args: [Value; 2]) -> Lowered<()> {
         let width = op_width(ty);
+        if let Some((offset, addr)) = self.folded_load_of(args[1]) {
+            let left = self.get_one(args[0])?;
+            let src = self.amode(addr, offset)?;
+            self.copy(RegClass::Int, dst, left);
+            self.push(MInst::ImulMem {
+                width,
+                dst: virt(dst),
+                src,
+            });
+            return Ok(());
+        }
+        if let Some((offset, addr)) = self.folded_load_of(args[0]) {
+            let left = self.get_one(args[1])?;
+            let src = self.amode(addr, offset)?;
+            self.copy(RegClass::Int, dst, left);
+            self.push(MInst::ImulMem {
+                width,
+                dst: virt(dst),
+                src,
+            });
+            return Ok(());
+        }
         let (left, right) = if self.imm32_of(args[0]).is_some()
             || (self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1)
         {
@@ -234,14 +260,15 @@ impl Lower<'_> {
                 9 => Some(Scale::S8),
                 _ => None,
             } {
-                self.push(MInst::Lea {
-                    dst: virt(dst),
-                    src: Amode::Base {
+                self.push_lea(
+                    width,
+                    dst,
+                    Amode::Base {
                         base: virt(left),
                         index: Some((virt(left), scale)),
                         disp: 0,
                     },
-                });
+                );
                 return Ok(());
             }
             if imm > 2 && (imm as u32).is_power_of_two() {

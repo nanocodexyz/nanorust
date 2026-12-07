@@ -758,7 +758,7 @@ impl Lower<'_> {
     }
 
     pub fn lower_x86(&mut self, inst: Inst, op: X86Op, imm: u8, args: nanorust_ir::ValueList) -> Lowered<()> {
-        let values = self.body.list(args).to_vec();
+        let values = self.body.list(args);
         let dst = self.result(inst, 0).one();
         if matches!(op, X86Op::Fmadd64 | X86Op::Fmadd32) {
             let a = self.get_one(values[0])?;
@@ -791,9 +791,10 @@ impl Lower<'_> {
             }
             _ => {}
         }
-        let mut regs = Vec::with_capacity(values.len());
-        for value in &values {
-            regs.push(self.get_one(*value)?);
+        assert!(values.len() <= 4);
+        let mut regs = [VReg(0); 4];
+        for (slot, value) in regs.iter_mut().zip(values.iter()) {
+            *slot = self.get_one(*value)?;
         }
         let result = match op {
             X86Op::Sha256Rnds2 | X86Op::Pblendvb => {

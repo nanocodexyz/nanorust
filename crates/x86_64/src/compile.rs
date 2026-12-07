@@ -326,18 +326,21 @@ impl Compiler {
         }
         observe(Phase::Allocated);
         let func_csr = callee_saved_for(module.func(func).sig.call_conv);
-        if !self.frame.layout_with_scratch(
+        let leaf = !lowered
+            .func
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. }));
+        if !self.frame.layout_for_func(
             &lowered.slots,
             self.allocation.spill_slots,
             &self.allocation.edits,
+            &lowered.func.insts,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
             self.allocation.used,
-            !lowered
-                .func
-                .insts
-                .iter()
-                .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. })),
+            leaf,
+            slot_markers.is_some(),
             func_csr,
             &mut self.emit_scratch,
         ) {
@@ -355,6 +358,7 @@ impl Compiler {
             self.frame.frame_bytes = 0;
         }
         self.emit_scratch.stencil = slot_markers.is_some();
+        self.emit_scratch.fold_spills = !use_local && slot_markers.is_none();
         self.encoder.clear();
         let cfi_cap = if slot_markers.is_none() && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
         {
@@ -379,7 +383,7 @@ impl Compiler {
         }
         let mut call_sites: Vec<CallSite> = Vec::new();
         let mut any_landing_pad = false;
-        if lowered.has_landing_pads {
+        if lowered.has_landing_pads && self.emit_scratch.calls.iter().any(|&(_, _, pad)| pad != LANDING_PAD_NONE) {
             call_sites.reserve(self.emit_scratch.calls.len());
             for &(start, end, pad) in &self.emit_scratch.calls {
                 let start = self.encoder.final_offset(start);

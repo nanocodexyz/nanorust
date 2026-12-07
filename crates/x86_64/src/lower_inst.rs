@@ -7,14 +7,23 @@ use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xm
 use crate::regs::{Cond, Gpr, Width};
 
 pub const JUMP_TABLE_CASES_MIN: u64 = 4;
+#[derive(Clone, Copy)]
+enum DirectArg {
+    Imm(i64),
+    StackAddr { slot: u32, offset: i32 },
+    Symbol { target: SymbolRef, offset: i32 },
+}
+
 pub const INLINE_COPY_BYTES_MAX: u64 = 128;
 pub const INLINE_FILL_BYTES_MAX: u64 = 256;
+pub(crate) const INLINE_UNROLL_BYTES_MAX: u64 = 64;
 pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
 pub const VECTOR_CONSTANT_LABEL_BASE: u32 = 1 << 29;
+use crate::{RelocTarget, SymbolAccess};
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
-use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
+use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, SymbolRef, Type, UnaryOp, Value};
 
 fn virt(reg: VReg) -> Reg {
     Reg::Virtual(reg)
@@ -69,6 +78,39 @@ impl Lower<'_> {
             }
             InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
             InstData::Store { offset, args, flags } => {
+                if let Some((op, rhs)) = self.rmw_store_of(inst) {
+                    self.lower_rmw_store(op, self.value_type(args[0]), rhs, args[1], offset)?;
+                    self.s.recent_stores.clear();
+                    return Ok(());
+                }
+                if let Some((min_off, new_size, imm)) = self.coalesced_store_of(inst) {
+                    let dst = self.amode(args[1], min_off)?;
+                    match new_size {
+                        16 => {
+                            let zero = self.float();
+                            self.push(MInst::FloatZero { dst: virt(zero) });
+                            self.push(MInst::VectorStore { src: virt(zero), dst });
+                        }
+                        8 => self.push(MInst::StoreImm {
+                            width: Width::W64,
+                            imm,
+                            dst,
+                        }),
+                        4 => self.push(MInst::StoreImm {
+                            width: Width::W32,
+                            imm,
+                            dst,
+                        }),
+                        2 => self.push(MInst::StoreImm {
+                            width: Width::W16,
+                            imm,
+                            dst,
+                        }),
+                        _ => unreachable!(),
+                    }
+                    self.s.recent_stores.clear();
+                    return Ok(());
+                }
                 self.lower_store(args[0], args[1], offset)?;
                 if flags.volatile {
                     self.s.recent_stores.clear();
@@ -438,9 +480,9 @@ impl Lower<'_> {
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
         let ty = self.value_type(arg);
-        let data = self.body.jump_tables[table.index()].clone();
+        let data = &self.body.jump_tables[table.index()];
         if ty == Type::I128 {
-            return self.lower_switch_wide(arg, &data);
+            return self.lower_switch_wide(arg, data);
         }
         let width = int_width(ty);
         let reg = self.get_one(arg)?;
@@ -453,7 +495,7 @@ impl Lower<'_> {
                 let uhigh = data.cases[data.cases.len() - 1].0;
                 let uspan = uhigh - ulow + 1;
                 if uspan <= 64 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128 {
-                    return self.lower_switch_bitmask(ty, reg, ulow as i32, uspan as u32, first, &data);
+                    return self.lower_switch_bitmask(ty, reg, ulow as i32, uspan as u32, first, data);
                 }
             }
         }
@@ -462,7 +504,7 @@ impl Lower<'_> {
             let high = ty.sign_extend(data.cases[data.cases.len() - 1].0);
             let span = if high >= low { (high - low) as u128 + 1 } else { u128::MAX };
             if span <= u128::from(count) * JUMP_TABLE_DENSITY && span <= u128::from(JUMP_TABLE_ENTRIES_MAX) && i32::try_from(low).is_ok() {
-                return self.lower_jump_table(ty, reg, low as i32, span as u32, &data);
+                return self.lower_jump_table(ty, reg, low as i32, span as u32, data);
             }
         }
         if count >= 8 {
@@ -716,29 +758,46 @@ impl Lower<'_> {
         });
         self.end();
         self.begin(dispatch, &[]);
-        let mut entries: Vec<u32> = Vec::with_capacity(span as usize);
-        let mut targets: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        let mut entries = self.s.table_pool.pop().unwrap_or_default();
+        entries.clear();
+        entries.reserve(span as usize);
+        let mut targets = std::mem::take(&mut self.s.switch_targets);
+        targets.clear();
         let mut cases = data.cases.iter().peekable();
-        let default_direct = self.block_target(data.default, false)?;
+        let default_direct = match self.block_target(data.default, false) {
+            Ok(target) => target,
+            Err(err) => {
+                self.s.switch_targets = targets;
+                self.s.table_pool.push(entries);
+                return Err(err);
+            }
+        };
         for offset in 0..span {
             let value = (i128::from(low) + i128::from(offset)) as u128 & ty.mask();
             let target = match cases.peek() {
                 Some((case, call)) if *case == value => {
                     let call = *call;
                     cases.next();
-                    match targets.get(&call.0) {
-                        Some(target) => *target,
-                        None => {
-                            let target = self.block_target(call, false)?;
-                            targets.insert(call.0, target);
-                            target
-                        }
+                    if let Some(&(_, target)) = targets.iter().find(|&&(k, _)| k == call.0) {
+                        target
+                    } else {
+                        let target = match self.block_target(call, false) {
+                            Ok(target) => target,
+                            Err(err) => {
+                                self.s.switch_targets = targets;
+                                self.s.table_pool.push(entries);
+                                return Err(err);
+                            }
+                        };
+                        targets.push((call.0, target));
+                        target
                     }
                 }
                 _ => default_direct,
             };
             entries.push(target);
         }
+        self.s.switch_targets = targets;
         assert!(cases.next().is_none(), "every case lands in the table");
         let table = self.s.tables.len() as u32;
         self.s.tables.push(entries);
@@ -864,38 +923,43 @@ impl Lower<'_> {
         assert!(args.len() == arg_locs.len());
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
+        let mut direct: [(Gpr, DirectArg); 6] = [(Gpr::Rdi, DirectArg::Imm(0)); 6];
+        let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
             let ty = self.value_type(*arg);
             let kind = sig.params[index].kind;
-            if matches!(*loc, ArgLoc::Int(_) | ArgLoc::Stack { .. })
-                && matches!(kind, ParamKind::Zext | ParamKind::Sext)
-                && matches!(ty, Type::I8 | Type::I16)
-                && let Some(raw) = self.const_of(*arg)
+            if let ArgLoc::Int(gpr) = *loc
+                && let Some(item) = self.try_direct_arg(*arg, ty, kind)
             {
-                let imm = if kind == ParamKind::Sext {
-                    ty.sign_extend(raw) as i64
-                } else {
-                    (raw & ty.mask()) as i64
-                };
-                let reg = self.imm_reg(imm);
-                match *loc {
-                    ArgLoc::Int(gpr) => {
-                        moves.push((gpr_reg(gpr), reg, RegClass::Int));
-                        uses.insert(gpr_preg(gpr));
-                    }
-                    ArgLoc::Stack { offset } => {
-                        self.push(MInst::Store {
-                            width: Width::W64,
-                            src: virt(reg),
-                            dst: Amode::Outgoing { offset: offset as i32 },
-                        });
-                    }
-                    _ => unreachable!(),
-                }
+                direct[direct_len] = (gpr, item);
+                direct_len += 1;
+                uses.insert(gpr_preg(gpr));
                 continue;
             }
-            let vals = self.get(*arg)?;
+            if let ArgLoc::Stack { offset } = *loc
+                && !ty.is_float()
+                && ty != Type::I128
+                && let Some(raw) = self.const_of(*arg)
+            {
+                let imm64 = self.abi_const(kind, ty, raw);
+                if let Ok(imm32) = i32::try_from(imm64) {
+                    self.push(MInst::StoreImm {
+                        width: Width::W64,
+                        imm: imm32,
+                        dst: Amode::Outgoing { offset: offset as i32 },
+                    });
+                    continue;
+                }
+            }
+            let vals = match self.get(*arg) {
+                Ok(vals) => vals,
+                Err(err) => {
+                    self.s.arg_locs = arg_locs;
+                    self.s.call_moves = moves;
+                    return Err(err);
+                }
+            };
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(reg)) => {
                     let reg = self.extend_for_abi(kind, ty, reg);
@@ -944,15 +1008,9 @@ impl Lower<'_> {
                     if let nanorust_ir::ParamKind::ByVal { align, .. } = sig.params[index].kind {
                         self.outgoing_align = self.outgoing_align.max(align);
                     }
-                    let copy = self.int();
                     self.push(MInst::Lea {
-                        dst: virt(copy),
-                        src: Amode::Outgoing { offset: offset as i32 },
-                    });
-                    self.push(MInst::Copy {
-                        class: RegClass::Int,
                         dst: gpr_reg(Gpr::Rdi),
-                        src: virt(copy),
+                        src: Amode::Outgoing { offset: offset as i32 },
                     });
                     self.push(MInst::Copy {
                         class: RegClass::Int,
@@ -960,7 +1018,7 @@ impl Lower<'_> {
                         src: virt(pointer),
                     });
                     self.push(MInst::MovImm {
-                        width: Width::W64,
+                        width: Width::W32,
                         dst: gpr_reg(Gpr::Rcx),
                         imm: i64::from(size),
                     });
@@ -989,6 +1047,9 @@ impl Lower<'_> {
                 dst,
                 src: virt(src),
             });
+        }
+        for &(gpr, item) in &direct[..direct_len] {
+            self.emit_direct_arg(gpr_reg(gpr), item);
         }
         self.s.call_moves = moves;
         if sig.variadic.is_some() {
@@ -1110,8 +1171,20 @@ impl Lower<'_> {
         assert!(args.len() == arg_locs.len());
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
+        let mut direct: [(Gpr, DirectArg); 6] = [(Gpr::Rdi, DirectArg::Imm(0)); 6];
+        let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
+            let ty = self.value_type(*arg);
+            let kind = callee_sig.params[index].kind;
+            if let ArgLoc::Int(gpr) = *loc
+                && let Some(item) = self.try_direct_arg(*arg, ty, kind)
+            {
+                direct[direct_len] = (gpr, item);
+                direct_len += 1;
+                uses.insert(gpr_preg(gpr));
+                continue;
+            }
             let vals = match self.get(*arg) {
                 Ok(vals) => vals,
                 Err(err) => {
@@ -1120,10 +1193,9 @@ impl Lower<'_> {
                     return Err(err);
                 }
             };
-            let ty = self.value_type(*arg);
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(reg)) => {
-                    let reg = self.extend_for_abi(callee_sig.params[index].kind, ty, reg);
+                    let reg = self.extend_for_abi(kind, ty, reg);
                     moves.push((gpr_reg(gpr), reg, RegClass::Int));
                     uses.insert(gpr_preg(gpr));
                 }
@@ -1152,6 +1224,9 @@ impl Lower<'_> {
                 src: virt(src),
             });
         }
+        for &(gpr, item) in &direct[..direct_len] {
+            self.emit_direct_arg(gpr_reg(gpr), item);
+        }
         self.s.call_moves = moves;
         self.s.arg_locs = arg_locs;
         let symbol = self.func_symbol(callee_id);
@@ -1160,12 +1235,111 @@ impl Lower<'_> {
         Ok(true)
     }
 
+    fn abi_const(&self, kind: ParamKind, ty: Type, raw: u128) -> i64 {
+        if matches!(kind, ParamKind::Zext | ParamKind::Sext) && matches!(ty, Type::I8 | Type::I16) {
+            if kind == ParamKind::Sext {
+                ty.sign_extend(raw) as i64
+            } else {
+                (raw & ty.mask()) as i64
+            }
+        } else {
+            let value = ty.sign_extend(raw) as i64;
+            if ty == Type::I32 { value as u32 as i64 } else { value }
+        }
+    }
+
+    fn try_direct_arg(&self, arg: Value, ty: Type, kind: ParamKind) -> Option<DirectArg> {
+        if ty.is_float() || ty == Type::I128 || ty.is_vector() {
+            return None;
+        }
+        let resolved = self.body.resolve(arg);
+        if self.s.hoisted[resolved.index()] {
+            return None;
+        }
+        let data = *self.defining(resolved)?;
+        match data {
+            InstData::Iconst { imm, .. } => Some(DirectArg::Imm(self.abi_const(kind, ty, imm))),
+            InstData::StackAddr { slot, offset } => Some(DirectArg::StackAddr { slot: slot.0, offset }),
+            InstData::FuncAddr { func } => Some(DirectArg::Symbol {
+                target: SymbolRef::Func(func),
+                offset: 0,
+            }),
+            InstData::DataAddr { data, offset } => Some(DirectArg::Symbol {
+                target: SymbolRef::Data(data),
+                offset,
+            }),
+            _ => None,
+        }
+    }
+
+    fn emit_direct_arg(&mut self, dst: Reg, item: DirectArg) {
+        match item {
+            DirectArg::Imm(imm) => {
+                self.push(MInst::MovImm {
+                    width: Width::W64,
+                    dst,
+                    imm,
+                });
+            }
+            DirectArg::StackAddr { slot, offset } => {
+                self.push(MInst::Lea {
+                    dst,
+                    src: Amode::Slot { slot, offset },
+                });
+            }
+            DirectArg::Symbol { target, offset } => {
+                let symbol = self.symbol(RelocTarget::Symbol(target));
+                if self.symbol_is_local(target) {
+                    self.push(MInst::Lea {
+                        dst,
+                        src: Amode::Symbol {
+                            symbol,
+                            addend: offset,
+                            access: SymbolAccess::Direct,
+                        },
+                    });
+                } else {
+                    self.push(MInst::Load {
+                        width: Width::W64,
+                        extend: Extend::None,
+                        dst,
+                        src: Amode::Symbol {
+                            symbol,
+                            addend: 0,
+                            access: SymbolAccess::Got,
+                        },
+                    });
+                    if offset != 0 {
+                        self.push(MInst::AluImm {
+                            op: AluOp::Add,
+                            width: Width::W64,
+                            dst,
+                            imm: offset,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
         let returns = classify_returns(&self.sig.returns)?;
         let mut moves = std::mem::take(&mut self.s.call_moves);
         moves.clear();
+        let mut direct: [(Gpr, DirectArg); 2] = [(Gpr::Rax, DirectArg::Imm(0)); 2];
+        let mut direct_len = 0usize;
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
+            let ty = self.value_type(*arg);
+            let kind = self.sig.returns[index].kind;
+            if let ArgLoc::Int(gpr) = *loc
+                && let Some(item) = self.try_direct_arg(*arg, ty, kind)
+            {
+                direct[direct_len] = (gpr, item);
+                direct_len += 1;
+                uses.insert(gpr_preg(gpr));
+                continue;
+            }
             let vals = match self.get(*arg) {
                 Ok(vals) => vals,
                 Err(err) => {
@@ -1173,10 +1347,9 @@ impl Lower<'_> {
                     return Err(err);
                 }
             };
-            let ty = self.value_type(*arg);
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(reg)) => {
-                    let reg = self.extend_for_abi(self.sig.returns[index].kind, ty, reg);
+                    let reg = self.extend_for_abi(kind, ty, reg);
                     moves.push((gpr_reg(gpr), reg, RegClass::Int));
                     uses.insert(gpr_preg(gpr));
                 }
@@ -1217,6 +1390,9 @@ impl Lower<'_> {
                 dst,
                 src: virt(src),
             });
+        }
+        for &(gpr, item) in &direct[..direct_len] {
+            self.emit_direct_arg(gpr_reg(gpr), item);
         }
         self.s.call_moves = moves;
         self.push(MInst::Ret { uses });
@@ -1433,6 +1609,24 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn lower_rmw_store(&mut self, op: AluOp, ty: Type, rhs: Value, addr: Value, offset: i32) -> Lowered<()> {
+        let width = int_width(ty);
+        if let Some(imm) = self.imm32_of(rhs) {
+            let dst = self.amode(addr, offset)?;
+            self.push(MInst::AluMemImm { op, width, dst, imm });
+            return Ok(());
+        }
+        let src = self.get_one(rhs)?;
+        let dst = self.amode(addr, offset)?;
+        self.push(MInst::AluMemReg {
+            op,
+            width,
+            dst,
+            src: virt(src),
+        });
+        Ok(())
+    }
+
     fn lower_store(&mut self, value: Value, addr: Value, offset: i32) -> Lowered<()> {
         if offset.checked_add(8).is_none() {
             return unsupported("store offset near the i32 limit");
@@ -1512,6 +1706,30 @@ impl Lower<'_> {
     }
 
     fn inline_copy(&mut self, dst: Value, src: Value, len: u32, may_overlap: bool) -> Lowered<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        if !may_overlap && u64::from(len) > INLINE_UNROLL_BYTES_MAX {
+            let dst_reg = self.get_one(dst)?;
+            let src_reg = self.get_one(src)?;
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rdi),
+                src: virt(dst_reg),
+            });
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rsi),
+                src: virt(src_reg),
+            });
+            self.push(MInst::MovImm {
+                width: Width::W32,
+                dst: gpr_reg(Gpr::Rcx),
+                imm: i64::from(len),
+            });
+            self.push(MInst::RepMovsb);
+            return Ok(());
+        }
         let dst = self.amode(dst, 0)?;
         let src = self.amode(src, 0)?;
         if !may_overlap && len > 32 {
@@ -1765,7 +1983,7 @@ impl Lower<'_> {
     }
 
     fn lower_memmove(&mut self, args: [Value; 3]) -> Lowered<()> {
-        if let Some(len) = self.inline_length(args[2], INLINE_COPY_BYTES_MAX) {
+        if let Some(len) = self.inline_length(args[2], INLINE_UNROLL_BYTES_MAX) {
             return self.inline_copy(args[0], args[1], len, true);
         }
         let dst = self.get_one(args[0])?;

@@ -455,13 +455,14 @@ impl Lower<'_> {
     }
 
     pub fn lower_float_libcall(&mut self, inst: Inst, op_name: &'static str, ty: Type, args: &[Value]) -> Lowered<()> {
-        let mut regs = Vec::with_capacity(args.len());
-        for arg in args {
-            regs.push(self.get_one(*arg)?);
+        assert!(args.len() <= 8);
+        let mut regs = [VReg(0); 8];
+        for (slot, arg) in regs.iter_mut().zip(args.iter()) {
+            *slot = self.get_one(*arg)?;
         }
         let dst = self.result(inst, 0).one();
         assert!(ty.is_float());
-        self.call_extern(op_name, &[], &regs, &[], &[dst]);
+        self.call_extern(op_name, &[], &regs[..args.len()], &[], &[dst]);
         Ok(())
     }
 

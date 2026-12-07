@@ -611,6 +611,24 @@ impl Encoder {
                     force,
                 );
             }
+            Inst::Inc { width, dst } => {
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0xff);
+                self.op_rr(width_prefix(width), width == Width::W64, &[opcode], 0, dst.number(), force);
+            }
+            Inst::Dec { width, dst } => {
+                let force = width == Width::W8 && dst.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0xff);
+                self.op_rr(width_prefix(width), width == Width::W64, &[opcode], 1, dst.number(), force);
+            }
+            Inst::IncM { width, dst } => {
+                let opcode = byte_opcode(width, 0xff);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], 0, &dst, false, 0);
+            }
+            Inst::DecM { width, dst } => {
+                let opcode = byte_opcode(width, 0xff);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], 1, &dst, false, 0);
+            }
             Inst::ImulRR { width, dst, src } => {
                 assert!(width != Width::W8, "two-operand imul has no byte form");
                 self.op_rr(
@@ -982,7 +1000,11 @@ impl Encoder {
         let prefix = width_prefix(width);
         let w = width == Width::W64;
         if width == Width::W8 {
-            self.op_rr(prefix, w, &[0x80], alu_code(op), dst.number(), dst.needs_rex_as_byte());
+            if dst == Gpr::Rax {
+                self.put(alu_code(op) * 8 + 4);
+            } else {
+                self.op_rr(prefix, w, &[0x80], alu_code(op), dst.number(), dst.needs_rex_as_byte());
+            }
             self.put(imm as u8);
         } else if fits_i8(imm as i64) {
             self.op_rr(prefix, w, &[0x83], alu_code(op), dst.number(), false);

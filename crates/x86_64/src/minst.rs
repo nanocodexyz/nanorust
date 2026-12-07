@@ -87,6 +87,27 @@ pub enum MInst {
         dst: Amode,
         imm: i32,
     },
+    AluMemImm {
+        op: AluOp,
+        width: Width,
+        dst: Amode,
+        imm: i32,
+    },
+    AluMemReg {
+        op: AluOp,
+        width: Width,
+        dst: Amode,
+        src: Reg,
+    },
+    Lea32 {
+        dst: Reg,
+        src: Amode,
+    },
+    ImulMem {
+        width: Width,
+        dst: Reg,
+        src: Amode,
+    },
     Test {
         width: Width,
         left: Reg,
@@ -411,7 +432,19 @@ impl MInst {
                 f(dst, alu_dst_kind(*op));
                 src.visit(f);
             }
-            MInst::CmpMemImm { dst, .. } => dst.visit(f),
+            MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } => dst.visit(f),
+            MInst::AluMemReg { dst, src, .. } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::Lea32 { dst, src } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::ImulMem { dst, src, .. } => {
+                f(dst, Mod);
+                src.visit(f);
+            }
             MInst::Test { left, right, .. } => {
                 f(left, Use);
                 f(right, Use);
