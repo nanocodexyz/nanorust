@@ -673,8 +673,16 @@ impl Allocator {
             let lb_end = self.live_in_blocks.len();
             if lb_end > lb_start {
                 self.spread[vreg] = true;
-                if lb_end - lb_start > 1 {
-                    self.live_in_blocks[lb_start..lb_end].sort_unstable();
+                let len = lb_end - lb_start;
+                if len == 2 {
+                    if self.live_in_blocks[lb_start] > self.live_in_blocks[lb_start + 1] {
+                        self.live_in_blocks.swap(lb_start, lb_start + 1);
+                    }
+                } else if len > 2 {
+                    let slice = &mut self.live_in_blocks[lb_start..lb_end];
+                    if !slice.is_sorted() {
+                        slice.sort_unstable();
+                    }
                 }
             }
         }
@@ -1279,15 +1287,15 @@ impl Allocator {
         self.vreg_accepts_preg_no_calls(vreg, preg)
     }
 
-    fn vreg_crosses_hot_call_cached(&mut self, vreg: u32) -> bool {
+    fn vreg_call_state(&mut self, vreg: u32) -> u8 {
         let cached = self.vreg_hot_call[vreg as usize];
         if cached != 0 {
-            return cached == 2;
+            return cached;
         }
         let ranges = &self.ranges[self.vreg_ranges(vreg)];
         if ranges.is_empty() || self.call_clobbers.last().is_none_or(|last| last.0 < ranges[0].0) {
             self.vreg_hot_call[vreg as usize] = 1;
-            return false;
+            return 1;
         }
         let points = self.call_clobbers.as_slice();
         let mut c = self.call_clobber_cursor.min(points.len());
@@ -1295,25 +1303,53 @@ impl Allocator {
             c = 0;
         }
         let tail = &points[c..];
+        let last_call = tail[tail.len() - 1].0;
+        let mut at = 0usize;
+        let mut any_cold = false;
         for &(from, to) in ranges {
-            let mut at = tail.partition_point(|&(pos, _)| pos < from);
+            if from > last_call {
+                break;
+            }
+            if at < tail.len() && tail[at].0 < from {
+                at += 1;
+                if at < tail.len() && tail[at].0 < from {
+                    let mut step = 2usize;
+                    while at + step < tail.len() && tail[at + step].0 < from {
+                        at += step;
+                        step <<= 1;
+                    }
+                    let hi = (at + step).min(tail.len());
+                    at += tail[at..hi].partition_point(|&(pos, _)| pos < from);
+                }
+            }
             while at < tail.len() && tail[at].0 <= to {
                 let (pos, inst) = tail[at];
                 if pos == from || pos == to || !self.block_cold[self.inst_block[inst as usize] as usize] {
                     self.vreg_hot_call[vreg as usize] = 2;
-                    return true;
+                    return 2;
                 }
+                any_cold = true;
                 at += 1;
             }
         }
-        self.vreg_hot_call[vreg as usize] = 1;
-        false
+        let state = if any_cold { 3 } else { 1 };
+        self.vreg_hot_call[vreg as usize] = state;
+        state
+    }
+
+    fn vreg_crosses_hot_call_cached(&mut self, vreg: u32) -> bool {
+        self.vreg_call_state(vreg) == 2
+    }
+
+    fn vreg_crosses_any_call_cached(&mut self, vreg: u32) -> bool {
+        self.vreg_call_state(vreg) >= 2
     }
 
     fn vreg_union_conflict(&self, vreg: u32, preg: PReg) -> bool {
         let ranges = &self.ranges[self.vreg_ranges(vreg)];
         let idx = preg.index();
-        if ranges.is_empty() || self.union_end[idx] < ranges[0].0 {
+        let union_end = self.union_end[idx];
+        if ranges.is_empty() || union_end < ranges[0].0 {
             return false;
         }
         let list = &self.union[idx];
@@ -1322,10 +1358,28 @@ impl Allocator {
             c = 0;
         }
         let tail = &list[c..];
-        ranges.iter().any(|&(from, to)| {
-            let at = tail.partition_point(|entry| entry.1 < from);
-            at < tail.len() && tail[at].0 <= to
-        })
+        let mut at = 0usize;
+        for &(from, to) in ranges {
+            if from > union_end {
+                break;
+            }
+            if at < tail.len() && tail[at].1 < from {
+                at += 1;
+                if at < tail.len() && tail[at].1 < from {
+                    let mut step = 2usize;
+                    while at + step < tail.len() && tail[at + step].1 < from {
+                        at += step;
+                        step <<= 1;
+                    }
+                    let hi = (at + step).min(tail.len());
+                    at += tail[at..hi].partition_point(|entry| entry.1 < from);
+                }
+            }
+            if at < tail.len() && tail[at].0 <= to {
+                return true;
+            }
+        }
+        false
     }
 
     fn fixed_conflict(&self, preg: PReg) -> bool {
@@ -1445,18 +1499,40 @@ impl Allocator {
         if self.clobber_end[idx] >= first_from {
             let points = self.clobber_points[idx].as_slice();
             let mut c = self.clobber_cursor[idx];
-            while c < points.len() && points[c].0 < first_from {
+            if c < points.len() && points[c].0 < first_from {
                 c += 1;
+                if c < points.len() && points[c].0 < first_from {
+                    let mut step = 2usize;
+                    while c + step < points.len() && points[c + step].0 < first_from {
+                        c += step;
+                        step <<= 1;
+                    }
+                    let hi = (c + step).min(points.len());
+                    c += points[c..hi].partition_point(|p| p.0 < first_from);
+                }
             }
             self.clobber_cursor[idx] = c;
             if c < points.len() && points[c].0 <= first_to {
                 return false;
             }
             if cur.len() > 1 {
+                let clobber_end = self.clobber_end[idx];
                 let mut scan = c;
                 for &(from, to) in &cur[1..] {
-                    while scan < points.len() && points[scan].0 < from {
+                    if from > clobber_end {
+                        break;
+                    }
+                    if scan < points.len() && points[scan].0 < from {
                         scan += 1;
+                        if scan < points.len() && points[scan].0 < from {
+                            let mut step = 2usize;
+                            while scan + step < points.len() && points[scan + step].0 < from {
+                                scan += step;
+                                step <<= 1;
+                            }
+                            let hi = (scan + step).min(points.len());
+                            scan += points[scan..hi].partition_point(|p| p.0 < from);
+                        }
                     }
                     if scan < points.len() && points[scan].0 <= to {
                         return false;
@@ -1468,18 +1544,40 @@ impl Allocator {
             let list = self.union[idx].as_slice();
             let future = self.check_future;
             let mut c = self.union_cursor[idx];
-            while c < list.len() && list[c].1 < first_from {
+            if c < list.len() && list[c].1 < first_from {
                 c += 1;
+                if c < list.len() && list[c].1 < first_from {
+                    let mut step = 2usize;
+                    while c + step < list.len() && list[c + step].1 < first_from {
+                        c += step;
+                        step <<= 1;
+                    }
+                    let hi = (c + step).min(list.len());
+                    c += list[c..hi].partition_point(|e| e.1 < first_from);
+                }
             }
             self.union_cursor[idx] = c;
             if c < list.len() && list[c].0 <= first_to && (future || list[c].0 <= self.now) {
                 return false;
             }
             if cur.len() > 1 {
+                let union_end = self.union_end[idx];
                 let mut scan = c;
                 for &(from, to) in &cur[1..] {
-                    while scan < list.len() && list[scan].1 < from {
+                    if from > union_end {
+                        break;
+                    }
+                    if scan < list.len() && list[scan].1 < from {
                         scan += 1;
+                        if scan < list.len() && list[scan].1 < from {
+                            let mut step = 2usize;
+                            while scan + step < list.len() && list[scan + step].1 < from {
+                                scan += step;
+                                step <<= 1;
+                            }
+                            let hi = (scan + step).min(list.len());
+                            scan += list[scan..hi].partition_point(|e| e.1 < from);
+                        }
                     }
                     if scan < list.len() && list[scan].0 <= to && (future || list[scan].0 <= self.now) {
                         return false;
@@ -1490,18 +1588,40 @@ impl Allocator {
         if self.fixed_end[idx] >= first_from {
             let fixed = self.fixed[idx].as_slice();
             let mut c = self.fixed_cursor[idx];
-            while c < fixed.len() && fixed[c].1 < first_from {
+            if c < fixed.len() && fixed[c].1 < first_from {
                 c += 1;
+                if c < fixed.len() && fixed[c].1 < first_from {
+                    let mut step = 2usize;
+                    while c + step < fixed.len() && fixed[c + step].1 < first_from {
+                        c += step;
+                        step <<= 1;
+                    }
+                    let hi = (c + step).min(fixed.len());
+                    c += fixed[c..hi].partition_point(|e| e.1 < first_from);
+                }
             }
             self.fixed_cursor[idx] = c;
             if c < fixed.len() && fixed[c].0 <= first_to {
                 return false;
             }
             if cur.len() > 1 {
+                let fixed_end = self.fixed_end[idx];
                 let mut scan = c;
                 for &(from, to) in &cur[1..] {
-                    while scan < fixed.len() && fixed[scan].1 < from {
+                    if from > fixed_end {
+                        break;
+                    }
+                    if scan < fixed.len() && fixed[scan].1 < from {
                         scan += 1;
+                        if scan < fixed.len() && fixed[scan].1 < from {
+                            let mut step = 2usize;
+                            while scan + step < fixed.len() && fixed[scan + step].1 < from {
+                                scan += step;
+                                step <<= 1;
+                            }
+                            let hi = (scan + step).min(fixed.len());
+                            scan += fixed[scan..hi].partition_point(|e| e.1 < from);
+                        }
                     }
                     if scan < fixed.len() && fixed[scan].0 <= to {
                         return false;
@@ -1773,10 +1893,23 @@ impl Allocator {
             return;
         }
         if cur.len() > 1 {
+            let last_call = points[points.len() - 1].0;
             let mut scan = c;
             for &(from, to) in &cur[1..] {
-                while scan < points.len() && points[scan].0 < from {
+                if from > last_call {
+                    break;
+                }
+                if scan < points.len() && points[scan].0 < from {
                     scan += 1;
+                    if scan < points.len() && points[scan].0 < from {
+                        let mut step = 2usize;
+                        while scan + step < points.len() && points[scan + step].0 < from {
+                            scan += step;
+                            step <<= 1;
+                        }
+                        let hi = (scan + step).min(points.len());
+                        scan += points[scan..hi].partition_point(|p| p.0 < from);
+                    }
                 }
                 if scan < points.len() && points[scan].0 <= to {
                     self.current_crosses_call = true;
@@ -1845,18 +1978,23 @@ impl Allocator {
                 None
             }
         };
+        let skip_clobbered = self.current_crosses_call;
         if let Some(partner) = partner {
-            let partner_hot_call = self.vreg_crosses_hot_call_cached(partner);
+            let partner_hot_call = self.vreg_crosses_any_call_cached(partner);
             let mut first_free: Option<PReg> = None;
             for &preg in order {
+                if skip_clobbered && self.call_clobber_set.contains(preg) {
+                    continue;
+                }
+                let partner_clobbered = partner_hot_call && self.call_clobber_set.contains(preg);
+                if partner_clobbered && first_free.is_some() {
+                    continue;
+                }
                 if self.free_for(preg) {
                     if first_free.is_none() {
                         first_free = Some(preg);
                     }
-                    if !(partner_hot_call && self.call_clobber_set.contains(preg))
-                        && !self.vreg_union_conflict(partner, preg)
-                        && self.vreg_accepts_preg_no_calls(partner, preg)
-                    {
+                    if !partner_clobbered && !self.vreg_union_conflict(partner, preg) && self.vreg_accepts_preg_no_calls(partner, preg) {
                         self.assign(vreg, preg, to);
                         return;
                     }
@@ -1868,6 +2006,9 @@ impl Allocator {
             }
         } else {
             for &preg in order {
+                if skip_clobbered && self.call_clobber_set.contains(preg) {
+                    continue;
+                }
                 if self.free_for(preg) {
                     self.assign(vreg, preg, to);
                     return;
@@ -1994,14 +2135,24 @@ impl Allocator {
         let inst = self.operand_inst[operand as usize];
         let kind = self.operands[operand as usize].kind;
         if kind != OperandKind::Def {
-            out.edits.push(Edit {
-                inst,
-                after: false,
-                stage: EDIT_STAGE_OPERAND,
-                class,
-                from: Location::Slot(slot),
-                to: Location::Reg(preg),
-            });
+            let duplicate_use = kind == OperandKind::Use
+                && out.edits.last().is_some_and(|prev| {
+                    prev.inst == inst
+                        && !prev.after
+                        && prev.stage == EDIT_STAGE_OPERAND
+                        && prev.from == Location::Slot(slot)
+                        && prev.to == Location::Reg(preg)
+                });
+            if !duplicate_use {
+                out.edits.push(Edit {
+                    inst,
+                    after: false,
+                    stage: EDIT_STAGE_OPERAND,
+                    class,
+                    from: Location::Slot(slot),
+                    to: Location::Reg(preg),
+                });
+            }
         }
         if kind != OperandKind::Use {
             out.edits.push(Edit {
@@ -2036,8 +2187,26 @@ impl Allocator {
         self.cur_tiny[0] = (from, to);
         self.cur_is_tiny = true;
         self.update_current_crosses_call();
-        let mut chosen: Option<PReg> = None;
         let inst = self.operand_inst[operand as usize];
+        let kind = self.operands[operand as usize].kind;
+        if kind == OperandKind::Use {
+            let op_start = self.operand_starts[inst as usize] as usize;
+            let op_end = self.operand_starts[inst as usize + 1] as usize;
+            for op_idx in op_start..op_end {
+                if op_idx == operand as usize {
+                    continue;
+                }
+                let other = self.operands[op_idx];
+                if other.reg == Reg::Virtual(vreg) && other.kind != OperandKind::Def {
+                    let placed = self.operand_pregs[op_idx];
+                    if placed != PREG_NONE {
+                        self.operand_pregs[operand as usize] = placed;
+                        return;
+                    }
+                }
+            }
+        }
+        let mut chosen: Option<PReg> = None;
         if let Some((dst, src)) = func.insts[inst as usize].copy_regs() {
             let other = if dst == Reg::Virtual(vreg) {
                 Some(src)
@@ -2071,7 +2240,6 @@ impl Allocator {
                 chosen = Some(preg);
             }
         }
-        let kind = self.operands[operand as usize].kind;
         let mut def_mask = PRegSet::EMPTY;
         if kind == OperandKind::Use {
             let op_start = self.operand_starts[inst as usize] as usize;
