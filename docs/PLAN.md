@@ -31,12 +31,12 @@ in the same run on the same bare-metal x86_64 Linux box:
    - **`<= 1.00x` geomean** vs LLVM `-O3` across all corpus simulator specs (`<= 1.05x` worst-case spec), with 100% deterministic stdout hash match.
    - Driven by cross-CGU/cross-crate thin-LTO (`crates/lto`), SSA optimization (`crates/opt`: SROA, GVN, LICM, unrolling, vectorization, devirt, escape analysis), register allocation (live-range splitting, coalescing), and tight x86_64/aarch64 lowering.
 5. **No-op, comment edit, fresh worktree, and parallel linker:**
-   - No-op build `< 5 ms` everywhere (currently 1-4ms).
-   - Comment-only edit `< 10 ms` everywhere (currently 1-6ms).
-   - Fresh worktree (warm store) `< 100 ms` everywhere (`nanocode` currently 148ms; all others 2-7ms).
-   - `nanorust-ld` incremental patch `< 5 ms` (currently 1.65ms / 4.00ms) and parallel cold link `< 150 ms` on 660 MB `nanocode-sim` (currently 486ms).
+   - No-op build `< 5 ms` everywhere (currently 1-4ms across all 7 measured repos).
+   - Comment-only edit `< 10 ms` everywhere (currently 1-3ms on 5 repos, 35ms on `nanocode`, 441ms on `libkrun`).
+   - Fresh worktree (warm store) `< 100 ms` everywhere (currently 2-7ms on 5 repos, 370ms on `nanocode`, 4.48s on `libkrun`).
+   - `nanorust-ld` incremental patch `< 5 ms` (currently 1.65ms / 4.00ms) and parallel cold link `< 150 ms` on 660 MB `nanocode-sim`.
 6. **Completeness, zero fallbacks, self-hosting, and aarch64:**
-   - **0 LLVM fallbacks** across all **8/8 corpus repos** (including `libkrun` and `nanofactory`, and eliminating the 2 remaining `libnanocode` debug SIMD/V128 fallbacks).
+   - **0 LLVM fallbacks** across all **8/8 corpus repos** (including `libkrun` and `nanofactory`, and eliminating the 2 `toml_edit` regalloc fallbacks in `libnanocode` debug and the `libnanocode` release IR validation failure).
    - `nanorust` builds and tests itself on x86_64 Linux and aarch64 with 100% canary coverage.
 
 ## Measurement Integrity Rules
@@ -49,76 +49,82 @@ in the same run on the same bare-metal x86_64 Linux box:
 
 ## Live Scoreboard
 
-Last measured at `01bb2f1` on 96-core `c7i.metal-24xl` x86_64 Linux (`--jobs 32`,
-`--runs 2` on small repos, `--runs 1` on heavy repos, `--runs 3` median on
-runtime sims).
+Last measured at `d522991` on 96-core `c7i.metal-24xl` x86_64 Linux (`--jobs 32`,
+`--runs 2` on small repos, `--runs 1` on heavy repos and `libkrun`, `--runs 3`
+median on runtime sims). All three arms (LLVM, Forge, nanorust) were measured
+together in the same run on the same box across 7/8 corpus repos (`nanofactory`
+was not attempted due to private repository access).
 
-> **Integrity note on `01bb2f1` table:** covers 6/8 corpus repos (`libkrun` and
-> `nanofactory` were not attempted due to missing `libclang`/`musl` and
-> `clang`/private repo setup). On heavy repos (`libnanocode`, `nanocode`), the
-> `01bb2f1` nanorust build rows were compared against same-box LLVM/Forge rows
-> from the earlier `bench-w1` run rather than re-running LLVM/Forge in the same
-> `bench-w3` invocation. All subsequent milestone tables will run all three arms
-> together in one invocation and report all 8/8 corpus repos explicitly.
-
-### Build Wall-Clock vs Speed-of-Light Bounds (`01bb2f1`, 6/8 repos)
+### Build Wall-Clock vs Speed-of-Light Bounds (`d522991`, 7/8 repos attempted)
 
 Format: `LLVM / Forge / nanorust (arithmetic bound)`.
 
 | Repo | Cold debug | Cold release | No-op | Body edit | Comment edit | Fresh worktree |
 | --- | --- | --- | --- | --- | --- | --- |
-| `harnesslang` | 11.44s / 6.68s / 4.15s (6.70s) | 19.27s / 9.34s / 4.76s (7.61s) | 34ms / 15ms / **1ms** (75us) | 312ms / 388ms / **14ms** (50ms) | 200ms / 288ms / **2ms** (75us) | 11.55s / 778ms / **3ms** (2us) |
-| `nanoevolve` | 4.50s / 3.64s / 3.24s (1.25s) | 7.22s / 4.32s / 3.49s (1.29s) | 28ms / 16ms / **1ms** (7us) | 180ms / 228ms / **8ms** (50ms) | 114ms / 146ms / **1ms** (7us) | 4.54s / 354ms / **2ms** (1us) |
-| `nanograde` | 14.88s / 12.63s / 7.03s (4.53s) | 23.00s / 15.46s / 8.40s (5.49s) | 87ms / 68ms / **1ms** (5us) | 708ms / 1.48s / **18ms** (50ms) | 522ms / 696ms / **1ms** (5us) | 14.80s / 1.58s / **3ms** (1us) |
-| `nanoversion` | 3.16s / 1.85s / 2.03s (630ms) | 5.87s / 2.76s / 2.22s (670ms) | 37ms / 16ms / **1ms** (52us) | 923ms / 2.22s / 1.02s (50ms) | 531ms / 607ms / **1ms** (52us) | 3.15s / 228ms / **2ms** (8us) |
-| `libnanocode`* | 26.31s / 25.00s / 16.18s (4.81s) | 173.26s / 39.32s / 28.54s (4.39s) | 149ms / 126ms / **3ms** (292us) | 1.93s / 4.98s / 61ms (50ms) | 1.53s / 3.61s / **3ms** (292us) | 26.35s / 23.65s / **7ms** (3us) |
-| `nanocode`* | 111.09s / 134.92s / 89.85s (32.82s) | 149.77s / 160.59s / 92.38s (30.17s) | 229ms / 217ms / **4ms** (2.3ms) | 8.77s / 45.44s / 367ms (50ms) | 8.21s / 10.62s / **6ms** (2.3ms) | 98.86s / 63.54s / 148ms (21us) |
-| `libkrun` | not attempted (missing libclang/musl) | — | — | — | — | — |
-| `nanofactory` | not attempted (missing clang/access) | — | — | — | — | — |
+| `harnesslang` | 11.55s / 6.65s / **4.13s** (6.78s) | 19.28s / 9.31s / **5.38s** (7.63s) | 34ms / 15ms / **1ms** (76us) | 325ms / 389ms / **11ms** (50ms) | 215ms / 292ms / **2ms** (76us) | 11.60s / 757ms / **3ms** (3us) |
+| `nanoevolve` | 4.53s / 3.65s / **3.51s** (1.28s) | 7.24s / 4.24s / **3.96s** (1.30s) | 29ms / 16ms / **1ms** (7us) | 190ms / 228ms / **5ms** (50ms) | 116ms / 149ms / **1ms** (7us) | 4.53s / 353ms / **2ms** (2us) |
+| `nanograde` | 14.84s / 12.63s / **7.29s** (4.53s) | 22.96s / 14.95s / **9.20s** (5.45s) | 88ms / 68ms / **1ms** (5us) | 714ms / 1.47s / **14ms** (50ms) | 530ms / 688ms / **1ms** (5us) | 14.76s / 1.54s / **3ms** (3us) |
+| `nanoversion` | 3.19s / 1.81s / 2.03s (640ms) | 5.89s / 2.77s / **2.57s** (670ms) | 36ms / 16ms / **1ms** (53us) | 945ms / 2.29s / **40ms** (50ms) | 539ms / 618ms / **1ms** (53us) | 3.16s / 223ms / **3ms** (14us) |
+| `libnanocode` | 26.40s / 24.98s / 16.94s^1 (4.94s) | 173.08s / 39.44s / **FAIL 1/1**^2 (27.15s) | 139ms / 128ms / **3ms** (293us) | 1.90s / 4.96s / **53ms** (50ms) | 1.49s / 3.82s / **3ms** (293us) | 26.35s / 23.91s / **7ms** (5us) |
+| `nanocode` | 113.00s / FAIL^3 / **90.63s** (33.30s) | 150.11s / FAIL^3 / **94.97s** (30.70s) | 238ms / - / **4ms** (2.31ms) | 8.89s / - / 464ms (50ms) | 8.32s / - / 35ms (2.31ms) | 99.90s / - / 370ms (43us) |
+| `libkrun` | 9.22s / 8.07s / 9.06s^4 (1.92s) | 10.76s / 9.59s / **9.23s**^4 (2.24s) | 82ms / 68ms / **2ms** (102us) | 616ms / 1.76s / 502ms (50ms) | 582ms / 1.13s / 441ms (102us) | 9.21s / 4.76s / 4.48s (5us) |
+| `nanofactory` | not attempted (private repo) | — | — | — | — | — |
 | **North-Star** | **`<=10s` nanocode (`10-30x` LLVM)** | **`<=15-20s` nanocode (`5-10x` LLVM)** | **`<5ms` everywhere** | **`<25ms` body / `<100ms` any edit** | **`<10ms` everywhere** | **`<100ms` everywhere** |
 
-*LLVM/Forge columns on `libnanocode` and `nanocode` from earlier same-box `bench-w1` reference run; nanorust column measured at `01bb2f1`.
+1. `libnanocode` debug: `fallbacks=2` (`toml_edit` backend panic in `crates/codegen/src/regalloc.rs:394`: `vreg v62 is used without a definition on some path`), `nanorust_units=94`, `llvm_units=0`.
+2. `libnanocode` release: failed at 27.15s on leaf crate `libnanocode` (`error: invalid IR: f8811 inst134: TypeMismatch { value: Value(9), expected: Ptr, found: I64 }`).
+3. Forge failed `nanocode` debug/release build (`SIMD intrinsic simd_funnel_shr is not supported`).
+4. `libkrun`: `fallbacks=0`, `nanorust_units=196/202`, `llvm_units=4` (build-script/proc-macro units).
 
 ### Component Speed-of-Light Bounds (`nanocode`)
 
-| Component | Baseline (`16acc49`) | Current (`01bb2f1`) | Speed-of-Light Bound | Gap | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `nanocode` cold-dbg `rustc-queries` | 26.23 s | 11.52 s | 30 ms | 380.2x | bypass via own front end |
-| `nanocode` cold-dbg `lowering` | 40.31 s | 29.87 s | 383 ms | 78.0x | cross-crate mono dedup + front |
-| `nanocode` cold-dbg `codegen` | 48.13 s | 35.41 s | 717 ms | 49.4x | template/fncache dedup |
-| `nanocode` cold-rel `codegen` | 139.59 s | 124.73 s | 1.58 s | 79.1x | premapped dep images + LTO |
-| `nanocode` worktree `worktree` | 38.55 s | 142 ms | 5.6 ms | 25.3x | target `<100ms` (toward `<50ms`) |
-| `nanocode-sim` (660 MB) `nanorust-ld` patch | 9.48 ms | **4.00 ms** | ~1.5 ms | 2.7x | target `<5ms` met |
-| `nanocode-sim` (660 MB) `nanorust-ld` cold link | 639.2 ms | 486.1 ms | ~150 ms | 3.2x | target `<150ms` |
-| `nanoversion-sim` (12.8 MB) `nanorust-ld` patch | 3.83 ms | **1.65 ms** | ~0.5 ms | 3.3x | target `<5ms` met |
-| `nanoversion-sim` (12.8 MB) `nanorust-ld` cold link | 30.72 ms | 21.89 ms | ~8 ms | 2.7x | parallelizing |
+| Component | Baseline (`16acc49`) | Previous (`01bb2f1`) | Current (`d522991`) | Speed-of-Light Bound | Gap | Status |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `nanocode` cold-dbg `rustc-queries` | 26.23 s | 11.52 s | 12.15 s | 30 ms | 405x | bypass via own front end |
+| `nanocode` cold-dbg `lowering` | 40.31 s | 29.87 s | 30.36 s | 383 ms | 79x | cross-crate mono dedup + front |
+| `nanocode` cold-dbg `codegen` | 48.13 s | 35.41 s | 34.76 s | 717 ms | 48x | template/fncache dedup |
+| `nanocode` cold-rel `codegen` | 139.59 s | 124.73 s | 129.49 s | 1.58 s | 82x | premapped dep images + LTO |
+| `nanocode` worktree `worktree` | 38.55 s | 142 ms | 364 ms | 5.6 ms | 65x | regression vs `01bb2f1` — fix |
+| `nanocode` comment `journal` | — | 6 ms | 33.9 ms | 0.76 ms | 45x | regression vs `01bb2f1` — fix |
+| `nanocode-sim` (660 MB) `nanorust-ld` patch | 9.48 ms | **4.00 ms** | — | ~1.5 ms | 2.7x | target `<5ms` met |
+| `nanocode-sim` (660 MB) `nanorust-ld` cold link | 639.2 ms | 486.1 ms | — | ~150 ms | 3.2x | target `<150ms` |
 
-### Generated-Code Release Runtime (`nanorust-bench runtime`, `01bb2f1`, median of 3 runs)
+### Generated-Code Release Runtime (`nanorust-bench runtime`, `d522991`, median of 3 runs)
 
-All three arms (LLVM `-O3`, Forge, nanorust) measured in the same `bench-w3`
-run. All 6/6 specs match LLVM `-O3` stdout FNV-1a hash (`hash_match = yes`).
-4-repo geomean: `1.466x` (`16acc49`) -> `1.320x` (`f03118a`) -> `1.242x` (`01bb2f1`).
+All three arms (LLVM `-O3`, Forge, nanorust) measured in the same `bench-w4`
+run. All 6/6 nanorust specs match LLVM `-O3` stdout FNV-1a hash (`hash_match = yes`).
+6-spec geomean: `1.466x` (`16acc49`) -> `1.320x` (`f03118a`) -> `1.242x` (`01bb2f1`) -> **`1.177x`** (`d522991`).
 Target: **`<= 1.00x` geomean** (`<= 1.05x` worst-case spec).
 
 | Repo | Spec | LLVM `-O3` | Forge | nanorust | nanorust / LLVM | `<= 1.05x` | Hash match |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1227.6 ms | 1208.5 ms | 1457.4 ms | 1.19x | FAIL | yes |
-| `nanograde` | `nanograde-sim --seeds 64` | 3677.5 ms | 3537.0 ms | 4540.2 ms | 1.23x | FAIL | yes |
-| `nanoversion` | `nanoversion-sim --seeds 0..32` | 17976.3 ms | 23840.9 ms | 23105.7 ms | 1.29x | FAIL | yes |
-| `nanocode` | `nanocode-sim --seeds 0..16` | 956.3 ms | 987.6 ms | 1206.9 ms | 1.26x | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.6 ms | 17.0 ms | 22.2 ms | 1.42x | FAIL | yes |
-| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 2994.0 ms | 2994.6 ms | 3004.0 ms | **1.00x** | **PASS** | yes |
+| `harnesslang` | `hl sim --target cloudflare --seeds 0..200 examples/agent.hl` | 1224.0 ms | 1207.5 ms | **1377.2 ms** | 1.13x | FAIL | yes |
+| `nanograde` | `nanograde-sim --seeds 64` | 3663.1 ms | 3498.0 ms | **4112.0 ms** | 1.12x | FAIL | yes |
+| `nanoversion` | `nanoversion-sim --seeds 0..32` | 18028.1 ms | 23350.9 ms | **21866.8 ms** | 1.21x | FAIL | yes |
+| `nanocode` | `nanocode-sim --seeds 0..16` | 958.7 ms | build_failed* | **1186.8 ms** | 1.24x | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario turns --seeds 0..16` | 15.2 ms | build_failed* | **21.4 ms** | 1.41x | FAIL | yes |
+| `nanocode` | `nanocode-sim --scenario executor --seeds 0..16` | 3003.1 ms | build_failed* | **3003.9 ms** | **1.00x** | **PASS** | yes |
+
+*Forge failed `nanocode` release runtime build on `graviola` inline assembly.
+
+### JIT Microbenchmarks (`nanorust-jit bench`, `d522991`)
+
+| Benchmark | Measured (`d522991`) | Detail |
+| --- | ---: | --- |
+| Cold lazy start (200 fns) | **19.90x** faster than AOT | `751.2 us` JIT (6/201 compiled) vs `14.95 ms` AOT |
+| Live hot-patch (100 patches) | **3.6 us** p50 | min `3.2 us`, p95 `4.5 us`, p99 `45.8 us` |
+| Tier-up (template -> opt, 5M iters) | **5.26x** runtime speedup | `16.67 ms` -> `3.17 ms` (`214.0 us` tier-up compile) |
 
 ### Active Parallel Lanes
 
 | Lane | Write Scope | Objective |
 | --- | --- | --- |
-| `front-cold-compiler` | `crates/front/**`, `crates/resolve/**`, `crates/syntax/**`, `bin/nanorust-front/**` | Fix `nanoversion` cross-binary `Cs<crate>` suffix mismatch; extend front end beyond body-only edits; build whole-crate cold compilation (`compile-crate`) without `rustc` |
-| `jit-dev-runner` | `crates/jit/**`, `crates/template/**` | Build zero-link std-only lazy copy-and-patch JIT engine with RW->RX arena, per-function slot trampolines, `<1ms` hot-patching, and background tier-up to optimizing backend |
-| `beat-llvm-opt-lto` | `crates/lto/**`, `crates/opt/**` | Cross-CGU/cross-crate thin-LTO inlining on stdlib/`Vec`/`BTreeMap` hot paths, SROA/GVN/LICM/unrolling/vectorization/devirt/escape analysis toward `<=1.00x` LLVM `-O3` |
-| `x86_64-regalloc-simd` | `crates/codegen/**`, `crates/x86_64/**`, `crates/backend/**` | Eliminate remaining 2 `libnanocode` debug SIMD/V128 regalloc fallbacks; live-range splitting, register coalescing, LEA/fused memory operands, shrink-wrapping |
-| `cold-driver-item-store` | `bin/nanorust/**`, `crates/fncache/**`, `crates/export/**`, `crates/rustc_codegen_nanorust/**` | Cut `nanocode` body edit `367ms -> <25ms` & worktree `148ms -> <50ms`; cross-crate monomorphization deduplication, premapped dep bundles, cold-crate front-end dispatch |
-| `parallel-linker-aarch64` | `crates/link/**`, `bin/nanorust-ld/**`, `crates/object/**`, `crates/aarch64/**` | Parallelize `nanorust-ld` cold link (`486ms -> <150ms` on 660 MB `nanocode-sim`) and harden `aarch64` parity & SIMD coverage |
+| `front-cold-compiler` | `crates/front/**`, `crates/resolve/**`, `crates/syntax/**`, `bin/nanorust-front/**` | Cover `nanocode` edited function in `nanorust-front` (`<25ms` edit), add closure checking/lowering + generic derive synthesis + extern/core MIR loading for zero-rustc `compile-crate` |
+| `jit-dev-runner` | `crates/jit/**`, `crates/template/**`, `bin/nanorust-jit/**` | Automatic heat-counter background tier-up worker, close remaining V128/atomic stencils, direct `.nrx`/`.nrm`/ELF `.o` loading for zero-link `nanorust test` |
+| `beat-llvm-opt-lto` | `crates/lto/**`, `crates/opt/**` | Fix P0 `libnanocode` release IR `TypeMismatch` (`Ptr` vs `I64`); cross-CGU `ThinLocal` tuning, cross-merge GVN load forwarding, unrolling & auto-vectorization toward `<=1.00x` LLVM `-O3`; cut `optimize` compile time |
+| `x86_64-regalloc-simd` | `crates/codegen/**`, `crates/x86_64/**`, `crates/backend/**` | Fix P0 `toml_edit` debug regalloc panic (`vreg used without def`, 0 fallbacks across 7/7 repos); 16-byte loop alignment, canonical `Iadd` store-to-load forwarding, live-range splitting |
+| `cold-driver-item-store` | `bin/nanorust/**`, `crates/fncache/**`, `crates/export/**`, `crates/rustc_codegen_nanorust/**` | Fix `nanocode` worktree (`370ms`) & comment (`35ms`) regression vs `01bb2f1`; `libkrun` cdylib/comment/worktree fastpaths; `nanocode` edit `<25ms` & cold-crate front dispatch + premapped dep bundles |
+| `parallel-linker-aarch64` | `crates/link/**`, `bin/nanorust-ld/**`, `crates/object/**`, `crates/aarch64/**` | Parallel `nanorust-ld` cold link `<150ms` on 660 MB `nanocode-sim`, `cdylib` (`.so`) live-patching for `libkrun`, `aarch64` hot-loop & NEON parity |
 
 ## Architecture Principles
 
