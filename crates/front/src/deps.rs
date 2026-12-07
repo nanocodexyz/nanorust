@@ -5,6 +5,8 @@ use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
 use std::collections::HashMap;
 
+pub type DynPred = (u8, u128, Vec<Ty>, Option<Ty>);
+
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
@@ -22,6 +24,7 @@ pub struct Ext {
     pub local_rec: Option<u16>,
     pub local_shards: std::collections::HashSet<u16>,
     pub dyn_hashes: Vec<u128>,
+    pub dyn_preds: Vec<Vec<DynPred>>,
     pub dyn_index: HashMap<u128, u32>,
     pub krates: std::collections::HashSet<String>,
     pub scope_traits: HashMap<u32, Vec<u32>>,
@@ -546,9 +549,9 @@ impl World {
         preds.dedup();
         let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128;
         let mix = |h: u128, v: u128| (h ^ v).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-        for (pkind, pdef_hash, pargs, term) in preds {
-            hash = mix(hash, pkind as u128);
-            hash = mix(hash, pdef_hash);
+        for (pkind, pdef_hash, pargs, term) in &preds {
+            hash = mix(hash, *pkind as u128);
+            hash = mix(hash, *pdef_hash);
             for arg in pargs {
                 hash = mix(hash, arg.0 as u128);
             }
@@ -561,10 +564,171 @@ impl World {
         } else {
             let next = self.ext.dyn_hashes.len() as u32;
             self.ext.dyn_hashes.push(hash);
+            self.ext.dyn_preds.push(preds);
             self.ext.dyn_index.insert(hash, next);
             next
         };
         self.tys.intern(K::Dyn, dyn_id, 0, &[])
+    }
+
+    pub fn dyn_principal_trait(&mut self, dyn_id: u32) -> Option<(u32, Vec<Ty>)> {
+        let preds = self.ext.dyn_preds.get(dyn_id as usize)?.clone();
+        let auto_hashes: Vec<u128> = ["send", "sync", "unpin", "freeze", "sized"]
+            .iter()
+            .filter_map(|k| self.ext.lang.get(*k).copied())
+            .collect();
+        for (pkind, pdef_hash, pargs, _) in preds {
+            if pkind != 0 {
+                continue;
+            }
+            if auto_hashes.contains(&pdef_hash) {
+                continue;
+            }
+            if let Some(def) = self.def_for_hash(pdef_hash) {
+                return Some((def, pargs));
+            }
+            if (pdef_hash as usize) < self.def_kind.len() && self.def_kind[pdef_hash as usize] == DefKind::Trait {
+                return Some((pdef_hash as u32, pargs));
+            }
+        }
+        None
+    }
+
+    pub fn dyn_fn_sig(&mut self, dyn_id: u32) -> Option<(crate::world::ClosureKind, Vec<Ty>, Ty)> {
+        let preds = self.ext.dyn_preds.get(dyn_id as usize)?.clone();
+        let fn_h = self.ext.lang.get("fn").copied();
+        let fn_mut_h = self.ext.lang.get("fn_mut").copied();
+        let fn_once_h = self.ext.lang.get("fn_once").copied();
+        let mut kind_and_inputs: Option<(crate::world::ClosureKind, Vec<Ty>)> = None;
+        let mut output: Option<Ty> = None;
+        for (pkind, pdef_hash, pargs, term) in preds {
+            if pkind == 0 {
+                let ck = if Some(pdef_hash) == fn_h {
+                    Some(crate::world::ClosureKind::Fn)
+                } else if Some(pdef_hash) == fn_mut_h {
+                    Some(crate::world::ClosureKind::FnMut)
+                } else if Some(pdef_hash) == fn_once_h {
+                    Some(crate::world::ClosureKind::FnOnce)
+                } else {
+                    None
+                };
+                if let Some(ck) = ck
+                    && let Some(&arg0) = pargs.first()
+                {
+                    let inputs = if self.tys.kind(arg0) == K::Tuple {
+                        self.tys.args_of(arg0).to_vec()
+                    } else {
+                        vec![arg0]
+                    };
+                    kind_and_inputs = Some((ck, inputs));
+                }
+            } else if pkind == 1
+                && let Some(tty) = term
+            {
+                output = Some(tty);
+            }
+        }
+        let (ck, inputs) = kind_and_inputs?;
+        Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
+    }
+
+    pub fn trait_vtable_methods(&mut self, trait_def: u32) -> Vec<u32> {
+        let mut methods: Vec<u32> = Vec::new();
+        for item in 0..self.def_kind.len() as u32 {
+            if self.def_parent[item as usize] == trait_def && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
+                methods.push(item);
+            }
+        }
+        if !methods.is_empty() {
+            return methods;
+        }
+        if let Some(&(rec_id, row)) = self.ext.def_src.get(&trait_def) {
+            let rec = self.ext.recs[rec_id as usize];
+            let trait_row = rec.def_extra(row);
+            if trait_row != NONE && (trait_row as usize) < rec.rows(S::TraitDef) {
+                let items: Vec<u32> = rec.list(rec.u32(S::TraitAssoc, trait_row as usize)).collect();
+                for assoc in items {
+                    let assoc = assoc as usize;
+                    if rec.u8(S::AssocKind, assoc) != schema::ASSOC_FN {
+                        continue;
+                    }
+                    let flags = rec.u8(S::AssocFlags, assoc);
+                    if flags & schema::ASSOC_HAS_SELF == 0 {
+                        continue;
+                    }
+                    let hash = rec.def_hash(rec.u32(S::AssocDef, assoc));
+                    if let Some(def) = self.def_for_hash(hash)
+                        && self.kind(def) == DefKind::AssocFn
+                    {
+                        self.def_has_self[def as usize] = true;
+                        methods.push(def);
+                    }
+                }
+            }
+        }
+        methods
+    }
+
+    pub fn ext_fn_bound(&mut self, def: u32, param_ty: Ty) -> Option<(crate::world::ClosureKind, Vec<Ty>, Ty)> {
+        let &(rec_id, row) = self.ext.def_src.get(&def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(row);
+        if generics == NONE {
+            return None;
+        }
+        let fn_h = self.ext.lang.get("fn").copied();
+        let fn_mut_h = self.ext.lang.get("fn_mut").copied();
+        let fn_once_h = self.ext.lang.get("fn_once").copied();
+        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+        let mut found: Option<(crate::world::ClosureKind, Vec<Ty>)> = None;
+        let mut output: Option<Ty> = None;
+        for item in preds {
+            let (_, pid) = untag(item);
+            let pid = pid as usize;
+            let pkind = rec.u8(S::PredKind, pid);
+            let pdef_row = rec.u32(S::PredDef, pid);
+            if pdef_row == NONE {
+                continue;
+            }
+            let pdef_hash = rec.def_hash(pdef_row);
+            let plist = rec.u32(S::PredList, pid);
+            if pkind == schema::Pred::Trait as u8 {
+                let ck = if Some(pdef_hash) == fn_h {
+                    Some(crate::world::ClosureKind::Fn)
+                } else if Some(pdef_hash) == fn_mut_h {
+                    Some(crate::world::ClosureKind::FnMut)
+                } else if Some(pdef_hash) == fn_once_h {
+                    Some(crate::world::ClosureKind::FnOnce)
+                } else {
+                    None
+                };
+                if let Some(ck) = ck
+                    && let Some(args) = self.rec_args(rec_id, plist)
+                    && args.len() >= 2
+                    && args[0] == param_ty
+                {
+                    let inputs_tuple = args[1];
+                    let inputs = if self.tys.kind(inputs_tuple) == K::Tuple {
+                        self.tys.args_of(inputs_tuple).to_vec()
+                    } else {
+                        vec![inputs_tuple]
+                    };
+                    found = Some((ck, inputs));
+                }
+            } else if pkind == schema::Pred::Projection as u8
+                && let Some(args) = self.rec_args(rec_id, plist)
+                && args.first().copied() == Some(param_ty)
+            {
+                let (ttag, tid) = untag(rec.u32(S::PredTerm, pid));
+                if ttag == TAG_TY
+                    && let Some(tty) = self.rec_ty(rec_id, tid)
+                {
+                    output = Some(tty);
+                }
+            }
+        }
+        let (ck, inputs) = found?;
+        Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
     }
 
     pub fn ext_def_ty(&mut self, def: u32) -> Ty {
@@ -782,7 +946,13 @@ impl World {
                     let target = self.def_ty[assoc as usize];
                     if !target.is_none() {
                         let count = self.def_params[imp as usize] as usize;
-                        binds.resize(count.max(binds.len()), Tys::REGION);
+                        let kinds = self.param_kinds(imp).unwrap_or_default();
+                        binds.resize(count.max(binds.len()), Ty::NONE);
+                        for (index, bind) in binds.iter_mut().enumerate() {
+                            if bind.is_none() && (kinds.is_empty() || kinds.get(index) == Some(&schema::PARAM_LIFETIME)) {
+                                *bind = Tys::REGION;
+                            }
+                        }
                         if !binds.iter().any(|b| b.is_none()) {
                             return Some((self.tys.subst(target, &binds), true));
                         }
@@ -814,7 +984,13 @@ impl World {
             }
             let target = target?;
             let count = self.def_params[candidate.impl_def as usize] as usize;
-            binds.resize(count.max(binds.len()), Tys::REGION);
+            let kinds = self.param_kinds(candidate.impl_def).unwrap_or_default();
+            binds.resize(count.max(binds.len()), Ty::NONE);
+            for (index, bind) in binds.iter_mut().enumerate() {
+                if bind.is_none() && kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
+                    *bind = Tys::REGION;
+                }
+            }
             if binds.iter().any(|bind| bind.is_none()) {
                 return None;
             }
@@ -897,7 +1073,9 @@ impl World {
         let into_iterator = self.trait_hash_of("core::iter::IntoIterator")?;
         let iterator = *self.ext.lang.get("iterator")?;
         let into_iter = self.normalize(into_iterator, iter_ty, "IntoIter")?;
+        let into_iter = self.normalize_deep(into_iter);
         let item = self.normalize(iterator, into_iter, "Item")?;
+        let item = self.normalize_deep(item);
         Some((into_iter, item))
     }
 
@@ -928,7 +1106,13 @@ impl World {
                     let target = self.def_ty[item as usize];
                     if !target.is_none() {
                         let count = self.def_params[imp as usize] as usize;
-                        binds.resize(count.max(binds.len()), Tys::REGION);
+                        let kinds = self.param_kinds(imp).unwrap_or_default();
+                        binds.resize(count.max(binds.len()), Ty::NONE);
+                        for (index, bind) in binds.iter_mut().enumerate() {
+                            if bind.is_none() && (kinds.is_empty() || kinds.get(index) == Some(&schema::PARAM_LIFETIME)) {
+                                *bind = Tys::REGION;
+                            }
+                        }
                         if !binds.iter().any(|b| b.is_none()) {
                             return Some(self.tys.subst(target, &binds));
                         }

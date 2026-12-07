@@ -1,5 +1,14 @@
-use nanorust_syntax::builtin::{ArgRef, Count, Piece, parse_template, string_literal, unescape};
+use nanorust_syntax::builtin::{ArgRef, Count, Piece, concat_piece, parse_template, string_literal, unescape};
 use nanorust_syntax::{Edition, File, N, T};
+use std::collections::{BTreeMap, HashSet};
+
+pub type FileReader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+#[derive(Default)]
+pub struct MacroEnv<'a> {
+    pub env: Option<&'a BTreeMap<String, String>>,
+    pub read_file: Option<FileReader<'a>>,
+}
 
 pub fn expand(
     source: &str,
@@ -8,13 +17,47 @@ pub fn expand(
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
 ) -> (String, File) {
+    expand_with_env(source, path, edition, overflow_checks, cfg, &MacroEnv::default())
+}
+
+pub fn expand_with_env(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
+) -> (String, File) {
+    expand_inner(source, path, edition, overflow_checks, cfg, menv, None)
+}
+
+pub fn expand_only(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    only_fns: &HashSet<&str>,
+) -> (String, File) {
+    expand_inner(source, path, edition, overflow_checks, cfg, &MacroEnv::default(), Some(only_fns))
+}
+
+fn expand_inner(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
+    only_fns: Option<&HashSet<&str>>,
+) -> (String, File) {
     let mut current = source.to_string();
     let mut file = File::default();
     if file.parse(&current, edition).is_some() {
         return (current, file);
     }
     for _pass in 0..4 {
-        let edits = collect_edits(&current, &file, path, overflow_checks, cfg);
+        let edits = collect_edits(&current, &file, path, overflow_checks, cfg, menv, only_fns);
         if edits.is_empty() {
             break;
         }
@@ -72,14 +115,46 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     out
 }
 
+fn selected_fn_ranges(source: &str, file: &File, only_fns: &HashSet<&str>) -> Vec<(u32, u32)> {
+    let mut ranges = Vec::new();
+    let count = file.ast.kind.len();
+    for node in 0..count {
+        if file.ast.kind[node] != N::ItemFn {
+            continue;
+        }
+        let lo = file.ast.lo[node] as usize;
+        let hi = file.ast.hi[node] as usize;
+        if lo >= hi || hi > file.tokens.kind.len() {
+            continue;
+        }
+        let Some(kw) = (lo..hi).find(|&t| file.tokens.kind[t] == T::KwFn) else {
+            continue;
+        };
+        let name_tok = kw + 1;
+        if name_tok >= hi || !file.tokens.kind[name_tok].is_ident_like() {
+            continue;
+        }
+        let s = file.tokens.start[name_tok] as usize;
+        let e = file.tokens.end[name_tok] as usize;
+        let name = source[s..e].strip_prefix("r#").unwrap_or(&source[s..e]);
+        if only_fns.contains(name) {
+            ranges.push((lo as u32, hi as u32));
+        }
+    }
+    ranges
+}
+
 fn collect_edits(
     source: &str,
     file: &File,
     path: &str,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
+    only_fns: Option<&HashSet<&str>>,
 ) -> Vec<(usize, usize, String)> {
     let mut edits = Vec::new();
+    let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
     for node in 0..count {
         let kind = file.ast.kind[node];
@@ -89,6 +164,11 @@ fn collect_edits(
         let lo = file.ast.lo[node] as usize;
         let hi = file.ast.hi[node] as usize;
         if lo >= hi || hi > file.tokens.kind.len() {
+            continue;
+        }
+        if let Some(ranges) = &ranges
+            && !ranges.iter().any(|&(rlo, rhi)| (lo as u32) >= rlo && (hi as u32) <= rhi)
+        {
             continue;
         }
         let bang = (lo..hi).find(|&tok| file.tokens.kind[tok] == T::Bang);
@@ -122,6 +202,7 @@ fn collect_edits(
             path,
             overflow_checks,
             cfg,
+            menv,
         );
         if let Some(mut repl) = replacement {
             if is_stmt && !repl.ends_with(';') && !repl.ends_with('}') {
@@ -206,6 +287,7 @@ fn expand_one(
     path: &str,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
 ) -> Option<String> {
     let kinds = &file.tokens.kind;
     let inner = source[inner_start..inner_end].trim();
@@ -455,16 +537,91 @@ fn expand_one(
                 if a >= b {
                     continue;
                 }
-                if b == a + 1 && matches!(kinds[a], T::Str | T::RawStr) {
-                    joined.push_str(&unescape(slice_text(source, file, a, b))?);
+                let piece = if b == a + 1 {
+                    concat_piece(kinds[a], slice_text(source, file, a, b), false)?
+                } else if b == a + 2 && kinds[a] == T::Minus && matches!(kinds[a + 1], T::Int | T::Float) {
+                    concat_piece(kinds[a + 1], slice_text(source, file, a + 1, b), true)?
                 } else {
                     return None;
-                }
+                };
+                joined.push_str(&piece);
             }
             Some(string_literal(&joined))
         }
+        "env" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let first = parts.first().copied()?;
+            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
+                return None;
+            }
+            let key = unescape(slice_text(source, file, first.0, first.1))?;
+            let val = menv.env?.get(&key)?;
+            Some(string_literal(val))
+        }
+        "option_env" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let first = parts.first().copied()?;
+            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
+                return None;
+            }
+            let key = unescape(slice_text(source, file, first.0, first.1))?;
+            match menv.env.and_then(|e| e.get(&key)) {
+                Some(val) => Some(format!("::core::option::Option::Some({})", string_literal(val))),
+                None => Some("::core::option::Option::None::<&'static str>".to_string()),
+            }
+        }
+        "include_str" | "include_bytes" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let first = parts.first().copied()?;
+            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
+                return None;
+            }
+            let rel = unescape(slice_text(source, file, first.0, first.1))?;
+            let read = menv.read_file?;
+            let resolved = resolve_relative_path(path, &rel);
+            let bytes = read(&resolved)?;
+            if name == "include_str" {
+                let text = String::from_utf8(bytes).ok()?;
+                Some(string_literal(&text))
+            } else {
+                Some(byte_string_literal(&bytes))
+            }
+        }
         _ => None,
     }
+}
+
+fn resolve_relative_path(base_file: &str, rel: &str) -> String {
+    if rel.starts_with('/') {
+        return rel.to_string();
+    }
+    match base_file.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{rel}"),
+        None => rel.to_string(),
+    }
+}
+
+fn byte_string_literal(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 3);
+    out.push_str("b\"");
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\x");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn expand_fmt_call(helper: &str, source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<String> {

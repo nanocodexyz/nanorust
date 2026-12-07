@@ -456,8 +456,40 @@ pub fn collect(
                 let def = world.add_def(DefKind::Fn, name, module, node);
                 items.def_file.insert(def, file);
                 add_child(world, module, name, def, false);
+                let src = items.files[file as usize].src();
+                if let Some(sym) = exported_symbol_name(&src, node, world.syms.str(name)) {
+                    world.extern_symbols.insert(def, sym);
+                }
                 items.pending.push((def, file));
                 items.bodies.push(def);
+            }
+            N::ItemExternBlock => {
+                let members: Vec<(u32, N, Option<String>, Option<String>)> = {
+                    let src = items.files[file as usize].src();
+                    src.children(node)
+                        .into_iter()
+                        .filter(|child| matches!(src.kind(*child), N::ItemFn | N::ItemStatic))
+                        .filter(|child| !cfg_off(&src, items.cfg.as_deref(), *child))
+                        .map(|child| {
+                            let ck = src.kind(child);
+                            let kw = if ck == N::ItemFn { T::KwFn } else { T::KwStatic };
+                            let cname = src.keyword_ident(child, kw).map(|token| src.ident(token).to_string());
+                            let link_name = cname.as_deref().and_then(|n| link_symbol_name(&src, child, n));
+                            (child, ck, cname, link_name)
+                        })
+                        .collect()
+                };
+                for (child, ck, cname, link_name) in members {
+                    let Some(cname) = cname else { continue };
+                    let sym = world.syms.intern(&cname);
+                    let dk = if ck == N::ItemFn { DefKind::Fn } else { DefKind::Static };
+                    let def = world.add_def(dk, sym, module, child);
+                    items.def_file.insert(def, file);
+                    add_child(world, module, sym, def, false);
+                    world.foreign_defs.insert(def);
+                    world.extern_symbols.insert(def, link_name.unwrap_or(cname));
+                    items.pending.push((def, file));
+                }
             }
             N::ItemStruct | N::ItemEnum | N::ItemUnion | N::ItemTrait | N::ItemType => {
                 let Some(name) = name else { continue };
@@ -660,6 +692,55 @@ pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -
         }
     }
     false
+}
+
+fn attr_string_value(src: &Src, attr: u32, key: &str) -> Option<String> {
+    let lo = src.lo(attr);
+    let hi = src.hi(attr);
+    for t in lo..hi {
+        if src.tok(t) == T::Ident
+            && src.text(t) == key
+            && t + 2 < hi
+            && src.tok(t + 1) == T::Eq
+            && matches!(src.tok(t + 2), T::Str | T::RawStr)
+        {
+            return nanorust_syntax::builtin::unescape(src.text(t + 2));
+        }
+    }
+    None
+}
+
+fn attr_has_ident(src: &Src, attr: u32, ident: &str) -> bool {
+    let lo = src.lo(attr);
+    let hi = src.hi(attr);
+    (lo..hi).any(|t| src.tok(t) == T::Ident && src.text(t) == ident)
+}
+
+fn exported_symbol_name(src: &Src, node: u32, rust_name: &str) -> Option<String> {
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        if let Some(name) = attr_string_value(src, child, "export_name") {
+            return Some(name);
+        }
+        if attr_has_ident(src, child, "no_mangle") {
+            return Some(rust_name.to_string());
+        }
+    }
+    None
+}
+
+fn link_symbol_name(src: &Src, node: u32, rust_name: &str) -> Option<String> {
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        if let Some(name) = attr_string_value(src, child, "link_name") {
+            return Some(name);
+        }
+    }
+    Some(rust_name.to_string())
 }
 
 fn matching(src: &Src, open: u32, end: u32) -> Option<u32> {
@@ -1037,7 +1118,8 @@ impl TyCx<'_> {
                     let trait_hash = world.def_hash.get(&trait_def).copied().unwrap_or(trait_def as u128);
                     let mut pargs = Vec::new();
                     let mut bindings: Vec<(u128, Ty)> = Vec::new();
-                    if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
+                    let last_seg = *segs.last().expect("segment");
+                    if let Some(generic) = seg_generic_args(&src, last_seg) {
                         for arg in src.children(generic) {
                             let ak = src.kind(arg);
                             if ak.category() == nanorust_syntax::Category::Ty {
@@ -1060,6 +1142,21 @@ impl TyCx<'_> {
                                     .or_else(|| world.trait_item(trait_def, aname).map(|(d, _)| d));
                                 let ahash = adef.and_then(|d| world.def_hash.get(&d).copied()).unwrap_or(asym as u128);
                                 bindings.push((ahash, rhs));
+                            }
+                        }
+                    } else {
+                        let fn_args = lower_trait_bound_args(world, self, &src, last_seg)?;
+                        if !fn_args.is_empty() {
+                            pargs.push(fn_args[0]);
+                            if let Some(&out_ty) = fn_args.get(1) {
+                                let asym = world.syms.intern("Output");
+                                let adef = world
+                                    .trait_items
+                                    .get(&(trait_def, asym))
+                                    .copied()
+                                    .or_else(|| world.trait_item(trait_def, "Output").map(|(d, _)| d));
+                                let ahash = adef.and_then(|d| world.def_hash.get(&d).copied()).unwrap_or(asym as u128);
+                                bindings.push((ahash, out_ty));
                             }
                         }
                     }

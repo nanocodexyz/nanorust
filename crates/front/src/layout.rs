@@ -136,8 +136,8 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             variants: Vec::new(),
             flags: None,
         },
-        K::Str | K::Slice => {
-            let elem_align = if kind == K::Str {
+        K::Str | K::Slice | K::Dyn => {
+            let elem_align = if kind == K::Str || kind == K::Dyn {
                 1
             } else {
                 let elem = world.tys.inner(ty);

@@ -81,6 +81,7 @@ struct LocalSymtab {
     sym_bytes: &'static [u8],
     str_bytes: &'static [u8],
     entsize: usize,
+    buckets: Vec<u32>,
     cache: HashMap<Vec<u8>, Option<u64>>,
     v0_cache: HashMap<(Vec<u8>, Vec<u8>), Vec<u64>>,
 }
@@ -92,9 +93,58 @@ impl LocalSymtab {
             sym_bytes: &[],
             str_bytes: &[],
             entsize: 0,
+            buckets: Vec::new(),
             cache: HashMap::new(),
             v0_cache: HashMap::new(),
         }
+    }
+
+    fn hash_bytes(bytes: &[u8]) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h as usize
+    }
+
+    fn build_index(&mut self) {
+        if self.entsize == 0 || self.sym_bytes.is_empty() {
+            return;
+        }
+        let count = self.sym_bytes.len() / self.entsize;
+        let mut defined = 0usize;
+        for i in 0..count {
+            let b = i * self.entsize;
+            let st_name = u32_at(self.sym_bytes, b) as usize;
+            let st_shndx = u16_at(self.sym_bytes, b + 6);
+            let st_value = u64_at(self.sym_bytes, b + 8);
+            if st_name != 0 && st_shndx != 0 && st_shndx < 0xff00 && st_value != 0 {
+                defined += 1;
+            }
+        }
+        let cap = (defined.saturating_mul(2)).next_power_of_two().max(64);
+        let mut buckets = vec![0u32; cap];
+        let mask = cap - 1;
+        for i in 0..count {
+            let b = i * self.entsize;
+            let st_name = u32_at(self.sym_bytes, b) as usize;
+            let st_shndx = u16_at(self.sym_bytes, b + 6);
+            let st_value = u64_at(self.sym_bytes, b + 8);
+            if st_name == 0 || st_name >= self.str_bytes.len() || st_shndx == 0 || st_shndx >= 0xff00 || st_value == 0 {
+                continue;
+            }
+            let len = self.str_bytes[st_name..].iter().position(|&c| c == 0).unwrap_or(0);
+            if len == 0 {
+                continue;
+            }
+            let mut slot = Self::hash_bytes(&self.str_bytes[st_name..st_name + len]) & mask;
+            while buckets[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = (i as u32) + 1;
+        }
+        self.buckets = buckets;
     }
 
     fn get(&mut self, image_path: &str, name: &[u8]) -> Option<u64> {
@@ -105,33 +155,33 @@ impl LocalSymtab {
             self.loaded = true;
             let _ = self.load(image_path);
         }
-        if self.entsize == 0 || self.sym_bytes.is_empty() {
+        if self.buckets.is_empty() && self.entsize != 0 && !self.sym_bytes.is_empty() {
+            self.build_index();
+        }
+        if self.buckets.is_empty() {
             return None;
         }
-        let count = self.sym_bytes.len() / self.entsize;
         let mut found: Option<u64> = None;
         let mut hits = 0u32;
         let target_len = name.len();
-        for i in 0..count {
-            let b = i * self.entsize;
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_bytes(name) & mask;
+        while self.buckets[slot] != 0 {
+            let b = (self.buckets[slot] as usize - 1) * self.entsize;
             let st_name = u32_at(self.sym_bytes, b) as usize;
-            if st_name == 0 || st_name + target_len >= self.str_bytes.len() {
-                continue;
+            if st_name + target_len < self.str_bytes.len()
+                && self.str_bytes[st_name + target_len] == 0
+                && &self.str_bytes[st_name..st_name + target_len] == name
+            {
+                let st_value = u64_at(self.sym_bytes, b + 8);
+                hits += 1;
+                found = Some(st_value);
+                if hits > 1 {
+                    found = None;
+                    break;
+                }
             }
-            if self.str_bytes[st_name + target_len] != 0 || &self.str_bytes[st_name..st_name + target_len] != name {
-                continue;
-            }
-            let st_shndx = u16_at(self.sym_bytes, b + 6);
-            let st_value = u64_at(self.sym_bytes, b + 8);
-            if st_shndx == 0 || st_shndx >= 0xff00 || st_value == 0 {
-                continue;
-            }
-            hits += 1;
-            found = Some(st_value);
-            if hits > 1 {
-                found = None;
-                break;
-            }
+            slot = (slot + 1) & mask;
         }
         self.cache.insert(name.to_vec(), found);
         found

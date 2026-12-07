@@ -47,9 +47,13 @@ fn read_source(
     edition: nanorust_syntax::Edition,
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
+    only_fns: Option<&HashSet<&str>>,
 ) -> Option<SourceFile> {
     let text = String::from_utf8(sources.read(path)?).ok()?;
-    let (source, file) = crate::macros::expand(&text, path, edition, overflow_checks, cfg);
+    let (source, file) = match only_fns {
+        Some(fns) => crate::macros::expand_only(&text, path, edition, overflow_checks, cfg, fns),
+        None => crate::macros::expand(&text, path, edition, overflow_checks, cfg),
+    };
     Some(SourceFile {
         path: path.to_string(),
         source,
@@ -100,9 +104,11 @@ pub fn compile_bodies_with_upstream(
         }
         out
     });
+    let only_fn_names: Option<HashSet<&str>> =
+        only.map(|set| set.iter().map(|k| k.rsplit_once("::").map_or(k.as_str(), |(_, n)| n)).collect());
     let root_expand = expand_prefixes.as_ref().is_none_or(|p| p.contains(""));
     let root = if root_expand {
-        read_source(sources, &table.root, edition, overflow, cfg.as_deref())
+        read_source(sources, &table.root, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
     } else {
         read_raw(sources, &table.root, edition)
     }
@@ -113,7 +119,7 @@ pub fn compile_bodies_with_upstream(
             .as_ref()
             .is_none_or(|p| p.iter().any(|k| k == prefix || k.starts_with(&format!("{prefix}::"))));
         if do_expand {
-            read_source(sources, path, edition, overflow, cfg.as_deref())
+            read_source(sources, path, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
         } else {
             read_raw(sources, path, edition)
         }

@@ -29,6 +29,7 @@ pub enum Coerce {
     None,
     NeverToAny,
     Unsize,
+    UnsizeDyn(Ty),
     MutToConst,
     RefToPtr,
     ClosureToFnPtr,
@@ -643,6 +644,11 @@ impl<'a> Cx<'a> {
                 self.adj_mut(node).coerce = Coerce::Unsize;
                 return Ok(());
             }
+            if ie == K::Dyn && !matches!(ia, K::Dyn | K::Slice | K::Str | K::Var | K::IntVar | K::FloatVar) {
+                let target_ref = self.world.tys.reference(inner_e, ke == K::RefMut);
+                self.adj_mut(node).coerce = Coerce::UnsizeDyn(target_ref);
+                return Ok(());
+            }
             if ke.is_ptr() {
                 if !self.unify(inner_a, inner_e) {
                     return self.mismatch(node, expected, actual);
@@ -726,6 +732,38 @@ impl<'a> Cx<'a> {
                 return Ok(());
             }
             return self.mismatch(node, expected, actual);
+        }
+        if ka == K::Adt && ke == K::Adt && self.world.tys.a(actual_s) == self.world.tys.a(expected_s) {
+            let a_args = self.world.tys.args_of(actual_s).to_vec();
+            let e_args = self.world.tys.args_of(expected_s).to_vec();
+            if !a_args.is_empty() && a_args.len() == e_args.len() {
+                let a0 = self.shallow(a_args[0]);
+                let e0 = self.shallow(e_args[0]);
+                if self.world.tys.kind(e0) == K::Dyn
+                    && !matches!(
+                        self.world.tys.kind(a0),
+                        K::Dyn | K::Slice | K::Str | K::Var | K::IntVar | K::FloatVar
+                    )
+                {
+                    let def = self.world.tys.a(actual_s);
+                    let path = self.world.path(def);
+                    if path.ends_with("::Box") || path.ends_with("::Arc") || path.ends_with("::Rc") {
+                        let mut rest_ok = true;
+                        let snap = self.snapshot();
+                        for (&aa, &ee) in a_args[1..].iter().zip(&e_args[1..]) {
+                            if !self.unify(aa, ee) {
+                                rest_ok = false;
+                                break;
+                            }
+                        }
+                        if rest_ok {
+                            self.adj_mut(node).coerce = Coerce::UnsizeDyn(expected_s);
+                            return Ok(());
+                        }
+                        self.rollback(snap);
+                    }
+                }
+            }
         }
         if !self.unify(actual, expected) {
             return self.mismatch(node, expected, actual);
@@ -1659,14 +1697,11 @@ impl<'a> Cx<'a> {
                 Ok(ty)
             }
             N::ExprPath => self.check_path_expr(expr),
-            N::ExprBlock => {
+            N::ExprBlock | N::ExprConstBlock => {
                 if self.src.children(expr).iter().any(|child| self.src.kind(*child) == N::Label) {
                     return unsupported("labeled block", expr);
                 }
                 let block = *self.src.children(expr).last().expect("block");
-                if self.src.tok(self.src.lo(expr)) == T::KwConst {
-                    return unsupported("const block", expr);
-                }
                 self.check_block(block, expect)
             }
             N::ExprTuple => {
@@ -1829,7 +1864,12 @@ impl<'a> Cx<'a> {
                     && self.src.text(lo + 1) == "raw"
                     && matches!(self.src.tok(lo + 2), T::KwConst | T::KwMut);
                 if raw {
-                    return unsupported("raw borrow", expr);
+                    let mutable = self.src.tok(lo + 2) == T::KwMut;
+                    let ty = self.check_expr(inner, Expect::None)?;
+                    if mutable {
+                        self.mark_place_mut_capture(inner);
+                    }
+                    return Ok(self.world.tys.ptr(ty, mutable));
                 }
                 let mutable = self.src.tok(lo + 1) == T::KwMut;
                 let inner_expect = match expect {
@@ -1839,7 +1879,10 @@ impl<'a> Cx<'a> {
                         if k.is_ref() {
                             let pointee = self.world.tys.inner(s);
                             let pk = self.kind_of(pointee);
-                            if pk == K::Slice || pk == K::Str || pk == K::Dyn {
+                            if (pk == K::Slice && !matches!(self.src.kind(inner), N::ExprArray | N::ExprRepeat))
+                                || pk == K::Str
+                                || pk == K::Dyn
+                            {
                                 Expect::None
                             } else {
                                 Expect::Has(pointee)
@@ -1932,7 +1975,7 @@ impl<'a> Cx<'a> {
                 }
                 let iter_ty = self.check_expr(iter, Expect::None)?;
                 let iter_ty = self.zonk(iter_ty);
-                if self.has_unresolved(iter_ty) || self.world.tys.has_param(iter_ty) {
+                if self.has_unresolved(iter_ty) {
                     return unsupported("for loop over a generic or uninferred iterator", expr);
                 }
                 let (item, builtin_for) = if self.world.tys.kind(iter_ty) == K::Array {
@@ -2052,13 +2095,13 @@ impl<'a> Cx<'a> {
                             };
                             let base_ty = self.zonk(slice_ty);
                             let index_ty = self.zonk(index);
-                            if self.has_unresolved(base_ty) || self.has_unresolved(index_ty) || self.world.tys.has_param(base_ty) {
-                                return unsupported("builtin index by a range or a non-usize", expr);
-                            }
-                            if self.is_usize_range_ty(index_ty) {
+                            if !self.has_unresolved(index_ty) && self.is_usize_range_ty(index_ty) {
                                 self.adj_mut(children[0]).derefs = derefs;
                                 self.set_res(expr, Res::Builtin);
                                 return Ok(slice_ty);
+                            }
+                            if self.has_unresolved(base_ty) || self.has_unresolved(index_ty) || self.world.tys.has_param(base_ty) {
+                                return unsupported("builtin index by a range or a non-usize", expr);
                             }
                             let Some(output) = self.world.index_output(base_ty, index_ty) else {
                                 return unsupported("builtin index by a range or a non-usize", expr);
@@ -2089,12 +2132,10 @@ impl<'a> Cx<'a> {
                             self.unify_range_intvar(index);
                             let base_ty = self.zonk(s);
                             let index_ty = self.zonk(index);
-                            if self.has_unresolved(base_ty) || self.has_unresolved(index_ty) || self.world.tys.has_param(base_ty) {
+                            if self.has_unresolved(index_ty) {
                                 return unsupported("overloaded index on an uninferred or generic type", expr);
                             }
-                            let output = if let Some(out) = self.world.index_output(base_ty, index_ty) {
-                                out
-                            } else if (k == K::Str
+                            let output = if (k == K::Str
                                 || (k == K::Adt && Some(self.world.tys.a(base_ty)) == self.world.prelude_def("String", true)))
                                 && self.is_usize_range_ty(index_ty)
                             {
@@ -2102,14 +2143,17 @@ impl<'a> Cx<'a> {
                             } else if k == K::Adt
                                 && Some(self.world.tys.a(base_ty)) == self.world.prelude_def("Vec", true)
                                 && !self.world.tys.args_of(base_ty).is_empty()
+                                && (index_ty == Tys::USIZE || self.is_usize_range_ty(index_ty))
                             {
                                 if index_ty == Tys::USIZE {
                                     self.world.tys.arg(base_ty, 0)
-                                } else if self.is_usize_range_ty(index_ty) {
-                                    self.world.tys.slice(self.world.tys.arg(base_ty, 0))
                                 } else {
-                                    return unsupported("overloaded index without a unique Index impl", expr);
+                                    self.world.tys.slice(self.world.tys.arg(base_ty, 0))
                                 }
+                            } else if self.has_unresolved(base_ty) || self.world.tys.has_param(base_ty) {
+                                return unsupported("overloaded index on an uninferred or generic type", expr);
+                            } else if let Some(out) = self.world.index_output(base_ty, index_ty) {
+                                out
                             } else {
                                 return unsupported("overloaded index without a unique Index impl", expr);
                             };
@@ -2787,6 +2831,11 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
+            if self.world.ext.def_src.contains_key(&cursor)
+                && let Some(found) = self.world.ext_fn_bound(cursor, param_ty)
+            {
+                return Some(found);
+            }
             cursor = self.world.def_parent[cursor as usize];
             if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
                 break;
@@ -2809,9 +2858,25 @@ impl<'a> Cx<'a> {
                 if self.world.tys.kind(raw_inner) == K::Param
                     && let Some((_, b_inputs, b_out)) = self.param_fn_bound(def, raw_inner)
                 {
-                    let exp_inputs: Vec<Ty> = b_inputs.iter().map(|t| self.world.tys.subst(*t, generic)).collect();
+                    let exp_inputs: Vec<Ty> = b_inputs
+                        .iter()
+                        .map(|t| {
+                            let sub = self.world.tys.subst(*t, generic);
+                            self.normalize(sub)
+                        })
+                        .collect();
                     let exp_out = self.world.tys.subst(b_out, generic);
+                    let exp_out = self.normalize(exp_out);
                     let ty = self.check_closure(arg, Some(&exp_inputs), Expect::Has(exp_out))?;
+                    self.set_ty(arg, ty);
+                    self.coerce(arg, ty, input)?;
+                    continue;
+                }
+                let input_s = self.shallow(input);
+                if self.world.tys.kind(input_s) == K::FnPtr {
+                    let parts = self.world.tys.args_of(input_s).to_vec();
+                    let (out_ty, in_tys) = parts.split_last().expect("fn ptr output");
+                    let ty = self.check_closure(arg, Some(in_tys), Expect::Has(*out_ty))?;
                     self.set_ty(arg, ty);
                     self.coerce(arg, ty, input)?;
                     continue;
@@ -2849,6 +2914,12 @@ impl<'a> Cx<'a> {
                 let sig = self.world.tys.subst(sig, &generic);
                 let inputs = self.world.tys.args_of(sig).to_vec();
                 let (output, inputs) = inputs.split_last().expect("output");
+                if let Expect::Has(exp_ty) = expect {
+                    let snap = self.snapshot();
+                    if !self.unify(*output, exp_ty) {
+                        self.rollback(snap);
+                    }
+                }
                 self.check_args_for_def(def, &generic, raw_inputs, args, inputs, expr)?;
                 self.set_res(expr, Res::Def(def));
                 Ok(*output)
@@ -2921,8 +2992,74 @@ impl<'a> Cx<'a> {
                             unsupported("call of a non-fn value (needs Fn traits)", expr)
                         }
                     }
+                    K::FnPtr => {
+                        let inputs = self.world.tys.args_of(inner).to_vec();
+                        let (output, inputs) = inputs.split_last().expect("output");
+                        self.adj_mut(callee).derefs = 1;
+                        self.check_args(args, inputs, expr)?;
+                        self.set_res(expr, Res::FnPtr);
+                        Ok(*output)
+                    }
+                    K::Dyn => {
+                        if let Some((_, inputs, output)) = self.world.dyn_fn_sig(self.world.tys.a(inner)) {
+                            self.check_args(args, &inputs, expr)?;
+                            self.set_res(expr, Res::FnTraitCall);
+                            Ok(output)
+                        } else {
+                            unsupported("call of a non-fn value (needs Fn traits)", expr)
+                        }
+                    }
                     _ => unsupported("call of a non-fn value (needs Fn traits)", expr),
                 }
+            }
+            K::Adt => {
+                let zonked = self.zonk(s);
+                if let Some((target, overloaded)) = self.world.deref_target(zonked) {
+                    let inner = self.shallow(target);
+                    match self.world.tys.kind(inner) {
+                        K::Dyn => {
+                            if let Some((_, inputs, output)) = self.world.dyn_fn_sig(self.world.tys.a(inner)) {
+                                if overloaded {
+                                    self.adj_mut(callee).overloaded |= 1;
+                                }
+                                self.adj_mut(callee).derefs = 1;
+                                self.check_args(args, &inputs, expr)?;
+                                self.set_res(expr, Res::FnTraitCall);
+                                return Ok(output);
+                            }
+                        }
+                        K::Closure => {
+                            let id = self.world.tys.a(inner);
+                            let cargs = self.world.tys.args_of(inner).to_vec();
+                            let inputs: Vec<Ty> = self.world.closures[id as usize]
+                                .params
+                                .iter()
+                                .map(|p| self.world.tys.subst(*p, &cargs))
+                                .collect();
+                            let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                            if overloaded {
+                                self.adj_mut(callee).overloaded |= 1;
+                            }
+                            self.adj_mut(callee).derefs = 1;
+                            self.check_args(args, &inputs, expr)?;
+                            self.set_res(expr, Res::Closure(id));
+                            return Ok(output);
+                        }
+                        K::FnPtr => {
+                            let inputs = self.world.tys.args_of(inner).to_vec();
+                            let (output, inputs) = inputs.split_last().expect("output");
+                            if overloaded {
+                                self.adj_mut(callee).overloaded |= 1;
+                            }
+                            self.adj_mut(callee).derefs = 1;
+                            self.check_args(args, inputs, expr)?;
+                            self.set_res(expr, Res::FnPtr);
+                            return Ok(*output);
+                        }
+                        _ => {}
+                    }
+                }
+                unsupported("call of a non-fn value (needs Fn traits)", expr)
             }
             _ => unsupported("call of a non-fn value (needs Fn traits)", expr),
         }
@@ -3312,7 +3449,7 @@ impl<'a> Cx<'a> {
             return Ok(ty);
         }
         let recv_ty = self.check_expr(receiver, Expect::None)?;
-        if let Some(ty) = self.try_check_combinator(expr, receiver, recv_ty, name_text, &args, &turbo)? {
+        if let Some(ty) = self.try_check_combinator(expr, receiver, recv_ty, name_text, &args, &turbo, expect)? {
             return Ok(ty);
         }
         let name = self.world.syms.intern(name_text);
@@ -3629,6 +3766,7 @@ impl<'a> Cx<'a> {
         });
         let body_res = (|| -> R<()> {
             for (&pat, &pty) in pat_nodes.iter().zip(&param_tys) {
+                let pty = self.normalize(pty);
                 self.check_pat(pat, pty, 0)?;
             }
             let actual_ret = self.check_expr(body, Expect::Has(ret_ty))?;
@@ -4184,7 +4322,17 @@ impl<'a> Cx<'a> {
         Ok(Some(out_ty))
     }
 
-    fn try_check_combinator(&mut self, expr: u32, receiver: u32, recv_ty: Ty, name: &str, args: &[u32], turbo: &[Ty]) -> R<Option<Ty>> {
+    #[allow(clippy::too_many_arguments)]
+    fn try_check_combinator(
+        &mut self,
+        expr: u32,
+        receiver: u32,
+        recv_ty: Ty,
+        name: &str,
+        args: &[u32],
+        turbo: &[Ty],
+        expect: Expect,
+    ) -> R<Option<Ty>> {
         if !turbo.is_empty() {
             return Ok(None);
         }
@@ -4341,8 +4489,26 @@ impl<'a> Cx<'a> {
                     return Ok(Some(s));
                 }
                 ("map_or_else", 2) => {
-                    let d = self.check_callable(args[0], &[], Expect::None)?;
-                    self.check_callable(args[1], &[t], Expect::Has(d))?;
+                    let d = match expect {
+                        Expect::Has(e) => {
+                            let d0 = self.check_callable(args[0], &[], Expect::Has(e))?;
+                            self.coerce(args[0], d0, e)?;
+                            self.check_callable(args[1], &[t], Expect::Has(e))?;
+                            e
+                        }
+                        _ => {
+                            let d0 = self.check_callable(args[0], &[], Expect::None)?;
+                            let e1 = if self.is_coercible_ref(d0) { Expect::None } else { Expect::Has(d0) };
+                            let d1 = self.check_callable(args[1], &[t], e1)?;
+                            let snap = self.snapshot();
+                            if self.unify(d0, d1) {
+                                d0
+                            } else {
+                                self.rollback(snap);
+                                if let Some(lub) = self.lub_ref(d0, d1) { lub } else { d0 }
+                            }
+                        }
+                    };
                     self.set_res(expr, Res::Combinator(5));
                     return Ok(Some(d));
                 }
@@ -4352,8 +4518,36 @@ impl<'a> Cx<'a> {
                     return Ok(Some(Tys::BOOL));
                 }
                 ("map_or", 2) => {
-                    let d = self.check_expr(args[0], Expect::None)?;
-                    self.check_callable(args[1], &[t], Expect::Has(d))?;
+                    let d = match expect {
+                        Expect::Has(e) => {
+                            let d0 = self.check_expr(args[0], Expect::Has(e))?;
+                            self.coerce(args[0], d0, e)?;
+                            self.check_callable(args[1], &[t], Expect::Has(e))?;
+                            e
+                        }
+                        _ => {
+                            let d0 = self.check_expr(args[0], Expect::None)?;
+                            if self.is_coercible_ref(d0) {
+                                let d1 = self.check_callable(args[1], &[t], Expect::None)?;
+                                let snap = self.snapshot();
+                                if self.coerce(args[0], d0, d1).is_ok() {
+                                    d1
+                                } else {
+                                    self.rollback(snap);
+                                    if let Some(lub) = self.lub_ref(d0, d1) {
+                                        self.coerce(args[0], d0, lub)?;
+                                        lub
+                                    } else {
+                                        self.check_callable(args[1], &[t], Expect::Has(d0))?;
+                                        d0
+                                    }
+                                }
+                            } else {
+                                self.check_callable(args[1], &[t], Expect::Has(d0))?;
+                                d0
+                            }
+                        }
+                    };
                     self.set_res(expr, Res::Combinator(7));
                     return Ok(Some(d));
                 }
@@ -4424,14 +4618,36 @@ impl<'a> Cx<'a> {
                     return Ok(Some(Tys::BOOL));
                 }
                 ("map_or_else", 2) => {
-                    let d = self.check_callable(args[0], &[e], Expect::None)?;
-                    self.check_callable(args[1], &[t], Expect::Has(d))?;
+                    let d = match expect {
+                        Expect::Has(ex) => {
+                            let d0 = self.check_callable(args[0], &[e], Expect::Has(ex))?;
+                            self.coerce(args[0], d0, ex)?;
+                            self.check_callable(args[1], &[t], Expect::Has(ex))?;
+                            ex
+                        }
+                        _ => {
+                            let d0 = self.check_callable(args[0], &[e], Expect::None)?;
+                            self.check_callable(args[1], &[t], Expect::Has(d0))?;
+                            d0
+                        }
+                    };
                     self.set_res(expr, Res::Combinator(17));
                     return Ok(Some(d));
                 }
                 ("map_or", 2) => {
-                    let d = self.check_expr(args[0], Expect::None)?;
-                    self.check_callable(args[1], &[t], Expect::Has(d))?;
+                    let d = match expect {
+                        Expect::Has(ex) => {
+                            let d0 = self.check_expr(args[0], Expect::Has(ex))?;
+                            self.coerce(args[0], d0, ex)?;
+                            self.check_callable(args[1], &[t], Expect::Has(ex))?;
+                            ex
+                        }
+                        _ => {
+                            let d0 = self.check_expr(args[0], Expect::None)?;
+                            self.check_callable(args[1], &[t], Expect::Has(d0))?;
+                            d0
+                        }
+                    };
                     self.set_res(expr, Res::Combinator(27));
                     return Ok(Some(d));
                 }
@@ -4953,6 +5169,14 @@ impl<'a> Cx<'a> {
                 }
             }
             bounds
+        } else if self.world.tys.kind(s) == K::Dyn {
+            let mut bounds = Vec::new();
+            if let Some((trait_def, args)) = self.world.dyn_principal_trait(self.world.tys.a(s)) {
+                let mut prefix = vec![s];
+                prefix.extend(args);
+                bounds.push((trait_def, Some(prefix)));
+            }
+            bounds
         } else {
             self.traits_in_scope().into_iter().map(|def| (def, None)).collect()
         };
@@ -5177,28 +5401,114 @@ impl<'a> Cx<'a> {
         let scope = self.scopes.len();
         self.check_cond(cond)?;
         let cond_diverges = self.diverges;
-        let target = match (expect, els) {
-            (_, None) => Tys::UNIT,
-            (Expect::Has(e), _) => e,
-            _ => self.fresh(K::Var),
-        };
-        self.diverges = false;
-        let then_ty = self.check_block(then, Expect::Has(target))?;
-        let then_diverges = self.diverges;
-        self.scopes.truncate(scope);
-        self.coerce_branch(then, then_ty, target)?;
         let Some(els) = els else {
+            self.diverges = false;
+            let then_ty = self.check_block(then, Expect::Has(Tys::UNIT))?;
+            self.scopes.truncate(scope);
+            self.coerce_branch(then, then_ty, Tys::UNIT)?;
             self.diverges = cond_diverges;
             return Ok(Tys::UNIT);
         };
+        if let Expect::Has(target) = expect {
+            self.diverges = false;
+            let then_ty = self.check_block(then, Expect::Has(target))?;
+            let then_diverges = self.diverges;
+            self.scopes.truncate(scope);
+            self.coerce_branch(then, then_ty, target)?;
+            self.diverges = false;
+            let else_ty = self.check_expr(els, Expect::Has(target))?;
+            let else_diverges = self.diverges;
+            self.coerce_branch(els, else_ty, target)?;
+            self.diverges = cond_diverges || (then_diverges && else_diverges);
+            let then_never = self.kind_of(then_ty) == K::Never;
+            let else_never = self.kind_of(else_ty) == K::Never;
+            return if then_never && else_never { Ok(Tys::NEVER) } else { Ok(target) };
+        }
         self.diverges = false;
-        let else_ty = self.check_expr(els, Expect::Has(target))?;
-        let else_diverges = self.diverges;
-        self.coerce_branch(els, else_ty, target)?;
-        self.diverges = cond_diverges || (then_diverges && else_diverges);
+        let then_ty = self.check_block(then, Expect::None)?;
+        let then_diverges = self.diverges;
+        self.scopes.truncate(scope);
         let then_never = self.kind_of(then_ty) == K::Never;
+        let else_expect = if then_never || self.is_coercible_ref(then_ty) {
+            Expect::None
+        } else {
+            Expect::Has(then_ty)
+        };
+        self.diverges = false;
+        let else_ty = self.check_expr(els, else_expect)?;
+        let else_diverges = self.diverges;
+        self.diverges = cond_diverges || (then_diverges && else_diverges);
         let else_never = self.kind_of(else_ty) == K::Never;
-        if then_never && else_never { Ok(Tys::NEVER) } else { Ok(target) }
+        if then_never && else_never {
+            return Ok(Tys::NEVER);
+        }
+        if then_never {
+            self.coerce_branch(then, then_ty, else_ty)?;
+            return Ok(else_ty);
+        }
+        if else_never {
+            self.coerce_branch(els, else_ty, then_ty)?;
+            return Ok(then_ty);
+        }
+        let snap = self.snapshot();
+        if self.coerce_branch(els, else_ty, then_ty).is_ok() {
+            return Ok(then_ty);
+        }
+        self.rollback(snap);
+        let snap = self.snapshot();
+        if self.coerce_branch(then, then_ty, else_ty).is_ok() {
+            return Ok(else_ty);
+        }
+        self.rollback(snap);
+        if let Some(lub) = self.lub_ref(then_ty, else_ty) {
+            self.coerce_branch(then, then_ty, lub)?;
+            self.coerce_branch(els, else_ty, lub)?;
+            return Ok(lub);
+        }
+        self.coerce_branch(els, else_ty, then_ty)?;
+        Ok(then_ty)
+    }
+
+    fn is_coercible_ref(&mut self, ty: Ty) -> bool {
+        let s = self.shallow(ty);
+        let k = self.world.tys.kind(s);
+        if !k.is_ref() {
+            return false;
+        }
+        let inner = self.shallow(self.world.tys.inner(s));
+        let ik = self.world.tys.kind(inner);
+        k == K::RefMut || ik == K::Array || ik == K::Adt
+    }
+
+    fn lub_ref(&mut self, a: Ty, b: Ty) -> Option<Ty> {
+        let sa = self.shallow(a);
+        let sb = self.shallow(b);
+        let ka = self.world.tys.kind(sa);
+        let kb = self.world.tys.kind(sb);
+        if !ka.is_ref() || !kb.is_ref() {
+            return None;
+        }
+        let mutable = ka == K::RefMut && kb == K::RefMut;
+        let ia = self.shallow(self.world.tys.inner(sa));
+        let ib = self.shallow(self.world.tys.inner(sb));
+        let ika = self.world.tys.kind(ia);
+        let ikb = self.world.tys.kind(ib);
+        if matches!(ika, K::Array | K::Slice) || matches!(ikb, K::Array | K::Slice) {
+            let elem = if matches!(ika, K::Array | K::Slice) {
+                self.world.tys.inner(ia)
+            } else {
+                self.world.tys.inner(ib)
+            };
+            let slice = self.world.tys.slice(elem);
+            return Some(self.world.tys.reference(slice, mutable));
+        }
+        if ika == K::Str || ikb == K::Str {
+            return Some(self.world.tys.reference(Tys::STR, mutable));
+        }
+        if !mutable && (ka == K::RefMut || kb == K::RefMut) {
+            return Some(self.world.tys.reference(ia, false));
+        }
+        None
     }
 
     fn coerce_branch(&mut self, node: u32, actual: Ty, target: Ty) -> R<()> {
@@ -5210,13 +5520,41 @@ impl<'a> Cx<'a> {
         let scrutinee = children[0];
         let scrut_ty = self.check_expr(scrutinee, Expect::None)?;
         let scrut_diverges = self.diverges;
-        let target = match expect {
-            Expect::Has(e) => e,
-            _ => self.fresh(K::Var),
-        };
         let mut all_diverge = true;
         let mut all_never = true;
         let arms = &children[1..];
+        if let Expect::Has(target) = expect {
+            for arm in arms {
+                let parts = self.src.children(*arm);
+                let scope = self.scopes.len();
+                self.check_pat(parts[0], scrut_ty, 0)?;
+                let mut body = parts[1];
+                if self.src.kind(body) == N::Guard {
+                    let guard = self.src.children(body)[0];
+                    if self.contains_let(guard) {
+                        return unsupported("if-let guard", body);
+                    }
+                    let ty = self.check_expr(guard, Expect::Has(Tys::BOOL))?;
+                    self.coerce(guard, ty, Tys::BOOL)?;
+                    body = parts[2];
+                }
+                self.diverges = false;
+                let ty = self.check_expr(body, Expect::Has(target))?;
+                all_diverge &= self.diverges;
+                if self.kind_of(ty) != K::Never {
+                    all_never = false;
+                }
+                self.coerce(body, ty, target)?;
+                self.scopes.truncate(scope);
+            }
+            self.diverges = scrut_diverges || (all_diverge && !arms.is_empty());
+            if arms.is_empty() || all_never {
+                return Ok(Tys::NEVER);
+            }
+            return Ok(target);
+        }
+        let mut arm_bodies: Vec<(u32, Ty)> = Vec::with_capacity(arms.len());
+        let mut target: Option<Ty> = None;
         for arm in arms {
             let parts = self.src.children(*arm);
             let scope = self.scopes.len();
@@ -5232,19 +5570,50 @@ impl<'a> Cx<'a> {
                 body = parts[2];
             }
             self.diverges = false;
-            let ty = self.check_expr(body, Expect::Has(target))?;
+            let arm_expect = match target {
+                Some(t) if !self.is_coercible_ref(t) => Expect::Has(t),
+                _ => Expect::None,
+            };
+            let ty = self.check_expr(body, arm_expect)?;
             all_diverge &= self.diverges;
             if self.kind_of(ty) != K::Never {
                 all_never = false;
+                if target.is_none() {
+                    target = Some(ty);
+                }
             }
-            self.coerce(body, ty, target)?;
+            arm_bodies.push((body, ty));
             self.scopes.truncate(scope);
         }
         self.diverges = scrut_diverges || (all_diverge && !arms.is_empty());
         if arms.is_empty() || all_never {
             return Ok(Tys::NEVER);
         }
-        Ok(target)
+        let mut final_target = target.unwrap_or(Tys::UNIT);
+        for &(body, ty) in &arm_bodies {
+            if self.kind_of(ty) == K::Never {
+                continue;
+            }
+            let snap = self.snapshot();
+            if self.coerce(body, ty, final_target).is_ok() {
+                continue;
+            }
+            self.rollback(snap);
+            if let Some(lub) = self.lub_ref(final_target, ty) {
+                final_target = lub;
+            } else {
+                let snap2 = self.snapshot();
+                if self.coerce(arm_bodies[0].0, final_target, ty).is_ok() {
+                    final_target = ty;
+                } else {
+                    self.rollback(snap2);
+                }
+            }
+        }
+        for &(body, ty) in &arm_bodies {
+            self.coerce(body, ty, final_target)?;
+        }
+        Ok(final_target)
     }
 
     fn check_cast(&mut self, expr: u32, inner: u32, from: Ty, to: Ty) -> R<()> {
@@ -5256,6 +5625,14 @@ impl<'a> Cx<'a> {
         let ok = match (fk, tk) {
             (f, t) if numeric(f) && numeric(t) => true,
             (K::Bool | K::Char, t) if t.is_int() => true,
+            (K::Adt, t) if t.is_int() => {
+                let def = self.world.tys.a(fs);
+                self.world.kind(def) == DefKind::Enum
+                    && !self.world.def_variants[def as usize].is_empty()
+                    && self.world.def_variants[def as usize]
+                        .iter()
+                        .all(|v| self.world.def_fields[*v as usize].is_empty())
+            }
             (K::U8, K::Char) => true,
             (K::IntVar, K::Char) => {
                 self.unify(fs, Tys::U8);
@@ -5265,14 +5642,27 @@ impl<'a> Cx<'a> {
                 if f.is_ref() {
                     let fi = self.world.tys.inner(fs);
                     let ti = self.world.tys.inner(ts);
-                    if !self.unify(fi, ti) {
-                        return unsupported("reference to pointer cast with a different pointee", expr);
+                    let snap = self.snapshot();
+                    if self.unify(fi, ti) {
+                        self.adj_mut(inner).coerce = Coerce::RefToPtr;
+                    } else {
+                        self.rollback(snap);
+                        let fi_s = self.shallow(fi);
+                        if self.world.tys.kind(fi_s) == K::Array && self.unify(self.world.tys.inner(fi_s), ti) {
+                            self.adj_mut(inner).coerce = Coerce::RefToPtr;
+                        } else {
+                            return unsupported("reference to pointer cast with a different pointee", expr);
+                        }
                     }
-                    self.adj_mut(inner).coerce = Coerce::RefToPtr;
                 }
                 true
             }
-            (f, t) if f.is_ptr() && (t == K::Usize || t == K::U64 || t == K::Isize) => true,
+            (f, t) if f.is_ptr() && t.is_int() => true,
+            (K::FnPtr, t) if t.is_ptr() || t.is_int() => true,
+            (K::FnDef, t) if t == K::FnPtr || t.is_ptr() || t.is_int() => {
+                self.adj_mut(inner).coerce = Coerce::FnItemToFnPtr;
+                true
+            }
             (f, t) if (f.is_int() || f == K::IntVar) && t.is_ptr() => {
                 let ti = self.world.tys.inner(ts);
                 !matches!(self.kind_of(ti), K::Slice | K::Str | K::Dyn)

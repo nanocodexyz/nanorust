@@ -49,6 +49,7 @@ pub struct Ctx {
     pub imports: HashMap<String, FuncId>,
     pub datas: HashMap<Vec<u8>, nanorust_ir::DataId>,
     pub location_datas: HashMap<(u32, u32, u32), nanorust_ir::DataId>,
+    pub vtables: HashMap<(Ty, u32), nanorust_ir::DataId>,
     pub file_names: Vec<String>,
 }
 
@@ -66,6 +67,7 @@ impl Ctx {
             imports: HashMap::new(),
             datas: HashMap::new(),
             location_datas: HashMap::new(),
+            vtables: HashMap::new(),
             file_names,
         }
     }
@@ -1286,6 +1288,35 @@ impl<'a> Lower<'a> {
                 let len = self.b.iconst(Type::I64, len as u128);
                 Ok(V::Pair(ptr, len))
             }
+            Coerce::UnsizeDyn(target_ty) => {
+                let target_ty = self.sub(target_ty);
+                let tk = self.world.tys.kind(target_ty);
+                let (concrete_ty, dyn_ty, data_ptr) = if tk.is_ref() || tk.is_ptr() {
+                    let concrete_ty = self.world.tys.inner(ty);
+                    let dyn_ty = self.world.tys.inner(target_ty);
+                    let ptr = self.scalar(value, ty)?;
+                    (concrete_ty, dyn_ty, ptr)
+                } else if tk == K::Adt && self.world.tys.kind(ty) == K::Adt {
+                    let path = self.world.path(self.world.tys.a(ty));
+                    if !path.ends_with("::Box") {
+                        return unsupported("smart pointer unsize to dyn", expr);
+                    }
+                    let concrete_ty = self.world.tys.arg(ty, 0);
+                    let dyn_ty = self.world.tys.arg(target_ty, 0);
+                    let ptr = self.scalar(value, ty)?;
+                    (concrete_ty, dyn_ty, ptr)
+                } else {
+                    return unsupported("unsize coercion to dyn", expr);
+                };
+                if self.world.tys.kind(dyn_ty) != K::Dyn {
+                    return unsupported("unsize coercion target is not dyn", expr);
+                }
+                let dyn_id = self.world.tys.a(dyn_ty);
+                let vtable = self.ensure_vtable(concrete_ty, dyn_id, expr)?;
+                let vtable_ptr = self.b.data_addr(vtable, 0);
+                let vtable_i64 = self.b.cast(CastOp::Bitcast, Type::I64, vtable_ptr);
+                Ok(V::Pair(data_ptr, vtable_i64))
+            }
             Coerce::ClosureToFnPtr => {
                 let id = self.world.tys.a(ty);
                 let cargs = self.world.tys.args_of(ty).to_vec();
@@ -1966,7 +1997,15 @@ impl<'a> Lower<'a> {
             }
             N::ExprRef => {
                 let inner = self.src.children(expr)[0];
-                let mutable = self.src.tok(self.src.lo(expr) + 1) == T::KwMut;
+                let lo = self.src.lo(expr);
+                let raw = self.src.tok(lo + 1) == T::Ident
+                    && self.src.text(lo + 1) == "raw"
+                    && matches!(self.src.tok(lo + 2), T::KwConst | T::KwMut);
+                let mutable = if raw {
+                    self.src.tok(lo + 2) == T::KwMut
+                } else {
+                    self.src.tok(lo + 1) == T::KwMut
+                };
                 let (place, inner_ty) = self.adjusted_place_mut(inner, mutable)?;
                 if self.dead() {
                     return Ok(V::Zst);
@@ -1977,7 +2016,7 @@ impl<'a> Lower<'a> {
                     _ => V::Scalar(addr),
                 })
             }
-            N::ExprBlock => {
+            N::ExprBlock | N::ExprConstBlock => {
                 let block = *self.src.children(expr).last().expect("block");
                 let value = self.lower_block(block)?;
                 if self.dead() {
@@ -2957,8 +2996,11 @@ impl<'a> Lower<'a> {
             K::F32 => Type::F32,
             K::F64 => Type::F64,
             K::Ptr | K::PtrMut => Type::Ptr,
+            K::FnPtr => Type::Ptr,
             _ => return unsupported("cast target", expr),
         };
+        let from_signed =
+            fk.is_signed() || (fk == K::Adt && self.lay(from).ok().is_some_and(|l| matches!(l.repr, Repr::Scalar(s) if s.signed)));
         let result = if fk.is_float() && tk.is_float() {
             if from_ir == to_ir {
                 value
@@ -2971,7 +3013,7 @@ impl<'a> Lower<'a> {
             self.b
                 .cast(if tk.is_signed() { CastOp::FtoSSat } else { CastOp::FtoUSat }, to_ir, value)
         } else if tk.is_float() {
-            self.b.cast(if fk.is_signed() { CastOp::StoF } else { CastOp::UtoF }, to_ir, value)
+            self.b.cast(if from_signed { CastOp::StoF } else { CastOp::UtoF }, to_ir, value)
         } else if from_ir == to_ir {
             value
         } else if to_ir == Type::Ptr {
@@ -2980,16 +3022,24 @@ impl<'a> Lower<'a> {
             } else if from_ir.bits() > 64 {
                 self.b.cast(CastOp::Trunc, Type::I64, value)
             } else {
-                self.b
-                    .cast(if fk.is_signed() { CastOp::Sext } else { CastOp::Zext }, Type::I64, value)
+                self.b.cast(if from_signed { CastOp::Sext } else { CastOp::Zext }, Type::I64, value)
             };
             self.b.cast(CastOp::Bitcast, Type::Ptr, wide)
+        } else if from_ir == Type::Ptr {
+            let as_i64 = self.b.cast(CastOp::Bitcast, Type::I64, value);
+            if to_ir == Type::I64 {
+                as_i64
+            } else if to_ir.bits() < 64 {
+                self.b.cast(CastOp::Trunc, to_ir, as_i64)
+            } else {
+                self.b.cast(CastOp::Zext, to_ir, as_i64)
+            }
         } else if from_ir.bits() == to_ir.bits() {
             self.b.cast(CastOp::Bitcast, to_ir, value)
         } else if from_ir.bits() > to_ir.bits() {
             self.b.cast(CastOp::Trunc, to_ir, value)
         } else {
-            self.b.cast(if fk.is_signed() { CastOp::Sext } else { CastOp::Zext }, to_ir, value)
+            self.b.cast(if from_signed { CastOp::Sext } else { CastOp::Zext }, to_ir, value)
         };
         Ok(V::Scalar(result))
     }
@@ -3544,8 +3594,50 @@ impl<'a> Lower<'a> {
                 let mutable = self.world.tys.kind(ty) == K::RefMut;
                 self.world.tys.reference(slice, mutable)
             }
+            Coerce::UnsizeDyn(target) => self.sub(target),
             _ => ty,
         }
+    }
+
+    fn ensure_vtable(&mut self, concrete_ty: Ty, dyn_id: u32, node: u32) -> R<nanorust_ir::DataId> {
+        let key = (concrete_ty, dyn_id);
+        if let Some(&id) = self.ctx.vtables.get(&key) {
+            return Ok(id);
+        }
+        let Some((trait_def, trait_args)) = self.world.dyn_principal_trait(dyn_id) else {
+            return unsupported("dyn trait vtable without principal trait", node);
+        };
+        let lay = self.lay(concrete_ty)?;
+        let methods = self.world.trait_vtable_methods(trait_def);
+        let total_bytes = (3 + methods.len()) * 8;
+        let mut bytes = vec![0u8; total_bytes];
+        bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
+        bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
+        let mut relocs = Vec::new();
+        for (slot, method_def) in methods.iter().enumerate() {
+            let mut margs = vec![concrete_ty];
+            margs.extend(trait_args.iter().copied());
+            let args_tuple = self.world.tys.tuple(&margs);
+            let abi = self.abi_for(*method_def, args_tuple, node)?;
+            relocs.push(Reloc {
+                offset: ((3 + slot) * 8) as u32,
+                target: SymbolRef::Func(abi.func),
+                addend: 0,
+            });
+        }
+        let name = format!("__front_vtable_{}_{}", concrete_ty.0, dyn_id);
+        let data_id = self.module.declare_data(Data {
+            name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            mutable: false,
+            tls: false,
+            align: 8,
+            section: None,
+            init: Some(DataInit::Bytes { bytes, relocs }),
+        });
+        self.ctx.vtables.insert(key, data_id);
+        Ok(data_id)
     }
 
     fn method(&mut self, expr: u32, ty: Ty) -> R<V> {
@@ -3586,6 +3678,12 @@ impl<'a> Lower<'a> {
         }
         self.release_held(&held);
         let args = self.node_args(expr);
+        if !values.is_empty() {
+            let recv_ty = values[0].1;
+            if self.world.tys.kind(recv_ty).is_ref() && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Dyn {
+                return self.lower_dyn_method_call(def, args, &values, ty, expr);
+            }
+        }
         if let Some(op) = self.slice_or_str_intrinsic(def)
             && values.len() == 1
         {
@@ -3617,6 +3715,103 @@ impl<'a> Lower<'a> {
         self.call_args(&abi, &values, ty)
     }
 
+    fn lower_dyn_method_call(&mut self, method_def: u32, args: Ty, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<V> {
+        let recv_ty = values[0].1;
+        let dyn_ty = self.world.tys.inner(recv_ty);
+        let dyn_id = self.world.tys.a(dyn_ty);
+        let Some((trait_def, _)) = self.world.dyn_principal_trait(dyn_id) else {
+            return unsupported("dyn call without principal trait", expr);
+        };
+        let methods = self.world.trait_vtable_methods(trait_def);
+        let Some(slot) = methods.iter().position(|&m| m == method_def) else {
+            return unsupported("dyn method not in vtable", expr);
+        };
+        let (data_ptr, vtable_i64) = self.pair(values[0].0, recv_ty)?;
+        let vtable_ptr = self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_i64);
+        let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vtable_ptr, ((3 + slot) * 8) as i32);
+        let list: Vec<Ty> = if args.is_none() {
+            Vec::new()
+        } else {
+            self.world.tys.args_of(args).to_vec()
+        };
+        let raw_sig = self.world.ext_def_ty(method_def);
+        if raw_sig.is_none() || raw_sig == Tys::ERROR {
+            return unsupported("dyn method signature", expr);
+        }
+        let sig_ty = self.world.tys.subst(raw_sig, &list);
+        let sig_ty = self.world.normalize_deep(sig_ty);
+        let parts = self.world.tys.args_of(sig_ty).to_vec();
+        let (out_ty, in_tys) = parts.split_last().ok_or(Error::Unsupported("dyn method sig parts", expr))?;
+        let mut erased_parts = Vec::with_capacity(parts.len());
+        erased_parts.push(self.world.tys.ptr(Tys::UNIT, false));
+        for &t in &in_tys[1..] {
+            erased_parts.push(t);
+        }
+        erased_parts.push(*out_ty);
+        let erased_fn = self.world.tys.fn_ptr(&erased_parts, 0);
+        let (sig, arg_passes, ret_pass) = fn_abi(self.world, erased_fn)?;
+        let mut call_values = Vec::with_capacity(values.len());
+        call_values.push((V::Scalar(data_ptr), self.world.tys.ptr(Tys::UNIT, false)));
+        call_values.extend_from_slice(&values[1..]);
+        let mut ir_args = Vec::new();
+        let ret_slot = if ret_pass == Pass::Indirect {
+            let ret_lay = self.lay(ret_ty)?;
+            let slot = self.b.create_slot(ret_lay.size as u32, ret_lay.align);
+            let addr = self.b.stack_addr(slot, 0);
+            ir_args.push(addr);
+            Some(addr)
+        } else {
+            None
+        };
+        for ((value, arg_ty), pass) in call_values.iter().zip(arg_passes.iter()) {
+            match pass {
+                Pass::Ignore => {}
+                Pass::Direct => ir_args.push(self.scalar(*value, *arg_ty)?),
+                Pass::Pair => {
+                    let (a, b) = self.pair(*value, *arg_ty)?;
+                    ir_args.push(a);
+                    ir_args.push(b);
+                }
+                Pass::Indirect => {
+                    let lay = self.lay(*arg_ty)?;
+                    let slot = self.b.create_slot(lay.size as u32, lay.align);
+                    let addr = self.b.stack_addr(slot, 0);
+                    self.store(Place::Mem(addr, None), *value, *arg_ty)?;
+                    ir_args.push(addr);
+                }
+                Pass::Cast | Pass::IndirectOnStack | Pass::Unsupported => return unsupported("dyn call arg pass", expr),
+            }
+        }
+        let ret_types = sig.return_types();
+        let sig_id = self.module.add_sig(sig);
+        let results = match self.cleanup_pad()? {
+            Some(pad) => {
+                let mut all = Vec::with_capacity(ir_args.len() + 1);
+                all.push(fn_ptr);
+                all.extend_from_slice(&ir_args);
+                let next = self.b.create_block();
+                let res = self
+                    .b
+                    .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, &ret_types, (next, &[]), (pad, &[]));
+                self.b.switch_to_block(next);
+                res
+            }
+            None => self.b.call_indirect(sig_id, fn_ptr, &ir_args, &ret_types),
+        };
+        let ret_lay = self.lay(ret_ty)?;
+        if self.world.tys.kind(ret_ty) == K::Never || ret_lay.repr == Repr::Uninhabited {
+            self.b.unreachable();
+            return Ok(V::Zst);
+        }
+        Ok(match ret_pass {
+            Pass::Ignore => V::Zst,
+            Pass::Direct => V::Scalar(results[0]),
+            Pass::Pair => V::Pair(results[0], results[1]),
+            Pass::Indirect => self.canonical_owned(ret_slot.expect("sret"), ret_ty)?,
+            Pass::Cast | Pass::IndirectOnStack | Pass::Unsupported => return unsupported("dyn call ret pass", expr),
+        })
+    }
+
     fn closure_parts(&self, closure: u32) -> (Vec<u32>, u32) {
         let children = self.src.children(closure);
         let mut pats = Vec::new();
@@ -3636,16 +3831,21 @@ impl<'a> Lower<'a> {
             let (pats, body) = self.closure_parts(closure);
             if !Self::closure_has_escape(self.src, body, 0) {
                 self.scopes.push(Vec::new());
+                let saved_temps = std::mem::take(&mut self.temps);
                 for (&pat, &(val, ty)) in pats.iter().zip(arg_vals.iter()) {
                     self.bind_irrefutable(pat, val, ty)?;
                 }
-                let val = self.operand(body)?;
-                if !self.dead() {
+                let val = self.operand(body);
+                if val.is_ok() && !self.dead() {
+                    self.flush_temps()?;
                     let depth = self.scopes.len() - 1;
                     self.drop_to(depth)?;
+                } else {
+                    self.temps.clear();
                 }
+                self.temps = saved_temps;
                 self.scopes.pop();
-                return Ok(val);
+                return val;
             }
             let closure_ty = self.node_ty(closure);
             let closure_val = self.lower_closure_expr(closure, closure_ty)?;
@@ -6661,6 +6861,7 @@ impl<'a> Lower<'a> {
             let raw_sig = self.world.def_ty[def as usize];
             if !raw_sig.is_none() && raw_sig != Tys::ERROR && self.world.tys.kind(raw_sig) == K::FnPtr {
                 let sig_ty = self.world.tys.subst(raw_sig, &list);
+                let sig_ty = self.world.normalize_deep(sig_ty);
                 if !self.world.tys.has_param(sig_ty) {
                     let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
                     let symbol = cold_fn_symbol(&self.ctx.crate_name, self.world, def, &list);
@@ -6688,6 +6889,7 @@ impl<'a> Lower<'a> {
                 let ext_sig = self.world.ext_def_ty(def);
                 if !ext_sig.is_none() && ext_sig != Tys::ERROR && self.world.tys.kind(ext_sig) == K::FnPtr {
                     let sig_ty = self.world.tys.subst(ext_sig, &list);
+                    let sig_ty = self.world.normalize_deep(sig_ty);
                     if !self.world.tys.has_param(sig_ty) {
                         let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
                         let symbol = cold_fn_symbol("", self.world, def, &list);
@@ -6974,6 +7176,7 @@ impl<'a> Lower<'a> {
                 let start = self.moves.clone();
                 let mut reached = Vec::new();
                 if !self.dead() {
+                    let saved_temps = std::mem::take(&mut self.temps);
                     let value = self.lower_block(then)?;
                     if !self.dead() {
                         let then_ty = self.node_ty(then);
@@ -6981,6 +7184,7 @@ impl<'a> Lower<'a> {
                         if let Some(dest) = dest {
                             self.store(dest, value, ty)?;
                         }
+                        self.flush_temps()?;
                         self.drop_to(scope_depth)?;
                         if !moved_all && !self.dead() {
                             let pad = self.cleanup_pad()?;
@@ -6991,6 +7195,7 @@ impl<'a> Lower<'a> {
                             reached.push(self.moves.clone());
                         }
                     }
+                    self.temps = saved_temps;
                 }
                 self.scopes.pop();
                 self.moves = start.clone();
@@ -6999,14 +7204,17 @@ impl<'a> Lower<'a> {
                 self.drop_glue(place_addr, init_ty, pad)?;
                 if !self.dead() {
                     if let Some(els) = els {
+                        let saved_temps = std::mem::take(&mut self.temps);
                         let value = self.operand(els)?;
                         if !self.dead() {
                             if let Some(dest) = dest {
                                 self.store(dest, value, ty)?;
                             }
+                            self.flush_temps()?;
                             self.b.jump(join, &[]);
                             reached.push(self.moves.clone());
                         }
+                        self.temps = saved_temps;
                     } else {
                         self.b.jump(join, &[]);
                         reached.push(self.moves.clone());
@@ -7031,6 +7239,7 @@ impl<'a> Lower<'a> {
         let start = self.moves.clone();
         let mut reached = Vec::new();
         if !self.dead() {
+            let saved_temps = std::mem::take(&mut self.temps);
             let value = self.lower_block(then)?;
             if !self.dead() {
                 let then_ty = self.node_ty(then);
@@ -7038,21 +7247,26 @@ impl<'a> Lower<'a> {
                 if let Some(dest) = dest {
                     self.store(dest, value, ty)?;
                 }
+                self.flush_temps()?;
                 self.b.jump(join, &[]);
                 reached.push(self.moves.clone());
             }
+            self.temps = saved_temps;
         }
         self.moves = start.clone();
         self.b.switch_to_block(else_block);
         if let Some(els) = els {
+            let saved_temps = std::mem::take(&mut self.temps);
             let value = self.operand(els)?;
             if !self.dead() {
                 if let Some(dest) = dest {
                     self.store(dest, value, ty)?;
                 }
+                self.flush_temps()?;
                 self.b.jump(join, &[]);
                 reached.push(self.moves.clone());
             }
+            self.temps = saved_temps;
         } else {
             self.b.jump(join, &[]);
             reached.push(self.moves.clone());
@@ -7105,6 +7319,7 @@ impl<'a> Lower<'a> {
             let next = self.b.create_block();
             let arm_scope = self.scopes.len();
             self.scopes.push(Vec::new());
+            let saved_temps = std::mem::take(&mut self.temps);
             let moved_all = if scrut_needs_drop {
                 self.pat_moves_all_droppable_fields(parts[0], scrut_ty)?.unwrap_or(false)
             } else {
@@ -7141,6 +7356,7 @@ impl<'a> Lower<'a> {
                     if let Some(dest) = dest {
                         self.store(dest, value, ty)?;
                     }
+                    self.flush_temps()?;
                     self.drop_to(arm_scope)?;
                     if !moved_all && let Some(addr) = scrut_temp_addr {
                         let pad = self.cleanup_pad()?;
@@ -7150,6 +7366,7 @@ impl<'a> Lower<'a> {
                     reached.push(self.moves.clone());
                 }
             }
+            self.temps = saved_temps;
             self.scopes.pop();
             self.b.switch_to_block(next);
         }
@@ -7425,6 +7642,9 @@ impl<'a> Lower<'a> {
             }
             N::PatRef => {
                 let inner = self.src.children(pat)[0];
+                if !self.world.tys.kind(ty).is_ref() {
+                    return unsupported("reference pattern on non-ref", pat);
+                }
                 let value = self.read(place, ty)?;
                 let pointee = self.world.tys.inner(ty);
                 let lay = self.lay(pointee)?;
@@ -7522,7 +7742,11 @@ impl<'a> Lower<'a> {
                 if field_lay.size == 0 {
                     return Ok(Place::Zst);
                 }
-                if lay.offsets[index as usize] == 0 && field_lay.size == self.lay(ty)?.size {
+                let outer_lay = self.lay(ty)?;
+                if lay.offsets[index as usize] == 0
+                    && field_lay.size == outer_lay.size
+                    && matches!((outer_lay.repr, field_lay.repr), (Repr::Scalar(a), Repr::Scalar(b)) if ir_scalar(a) == ir_scalar(b))
+                {
                     return Ok(Place::Var(var));
                 }
                 unsupported("field of a register value", node)

@@ -275,6 +275,8 @@ pub struct World {
     pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
     pub const_values: HashMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
+    pub extern_symbols: HashMap<u32, String>,
+    pub foreign_defs: std::collections::HashSet<u32>,
 }
 
 impl World {

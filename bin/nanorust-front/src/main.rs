@@ -1,6 +1,7 @@
 mod patch;
 
-use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, expand_file, parse_file};
+use nanorust_front::macros::MacroEnv;
+use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, expand_file_with_env, parse_file};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_syntax::{Edition, File};
@@ -559,6 +560,52 @@ fn discover_sysroot_export() -> Option<std::path::PathBuf> {
     dirs.pop()
 }
 
+fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let mut cur = root_path.parent();
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            let mut in_pkg = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    in_pkg = trimmed == "[package]";
+                    continue;
+                }
+                if !in_pkg {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"');
+                    match key {
+                        "name" => {
+                            env.insert("CARGO_PKG_NAME".to_string(), val.to_string());
+                        }
+                        "version" => {
+                            env.insert("CARGO_PKG_VERSION".to_string(), val.to_string());
+                        }
+                        "description" => {
+                            env.insert("CARGO_PKG_DESCRIPTION".to_string(), val.to_string());
+                        }
+                        "authors" => {
+                            env.insert("CARGO_PKG_AUTHORS".to_string(), val.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(dir_str) = dir.to_str() {
+                env.insert("CARGO_MANIFEST_DIR".to_string(), dir_str.to_string());
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    env
+}
+
 fn cmd_compile_crate(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
@@ -574,11 +621,18 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let mut use_sysroot = true;
     let mut edition = Edition::E2024;
     let mut verbose = false;
+    let mut env_vars = discover_cargo_env(&root_path);
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "--crate" if i + 1 < args.len() => {
                 crate_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--env" if i + 1 < args.len() => {
+                if let Some((k, v)) = args[i + 1].split_once('=') {
+                    env_vars.insert(k.to_string(), v.to_string());
+                }
                 i += 2;
             }
             "--deps" if i + 1 < args.len() => {
@@ -639,8 +693,14 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         }
     };
     let root_str = root_path.to_string_lossy().into_owned();
-    let root = expand_file(&root_str, &source, edition, true, Some(&cfg));
+    let disk_read = |p: &str| std::fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
+    };
+    let root = expand_file_with_env(&root_str, &source, edition, true, Some(&cfg), &menv);
     let cfg_clone = cfg.clone();
+    let env_clone = env_vars.clone();
     let mut load = move |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
         let parent_path = std::path::Path::new(parent);
         let dir = parent_path.parent()?;
@@ -656,7 +716,12 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         for candidate in candidates {
             if let Ok(text) = std::fs::read_to_string(&candidate) {
                 let path_str = candidate.to_string_lossy().into_owned();
-                return Some(expand_file(&path_str, &text, edition, true, Some(&cfg_clone)));
+                let mod_read = |p: &str| std::fs::read(p).ok();
+                let mod_env = MacroEnv {
+                    env: Some(&env_clone),
+                    read_file: Some(&mod_read),
+                };
+                return Some(expand_file_with_env(&path_str, &text, edition, true, Some(&cfg_clone), &mod_env));
             }
         }
         None

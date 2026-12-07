@@ -58,7 +58,36 @@ pub fn expand_file(
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
 ) -> SourceFile {
-    let (mut source, mut file) = crate::macros::expand(text, path, edition, overflow_checks, cfg);
+    expand_file_with_env(path, text, edition, overflow_checks, cfg, &crate::macros::MacroEnv::default())
+}
+
+pub fn expand_file_with_env(
+    path: &str,
+    text: &str,
+    edition: nanorust_syntax::Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &crate::macros::MacroEnv<'_>,
+) -> SourceFile {
+    let pre = if text.contains("macro_rules!") {
+        let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        let options = nanorust_syntax::expand::Options {
+            edition,
+            file_name: path,
+            crate_name: "",
+            cfg: &cfg_pairs,
+            env: None,
+            library: None,
+            read: None,
+        };
+        match nanorust_syntax::expand::expand_with(text, &options) {
+            Ok(exp) if !exp.source.contains("__nanorust_format_args") => exp.source,
+            _ => text.to_string(),
+        }
+    } else {
+        text.to_string()
+    };
+    let (mut source, mut file) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
     if let Some(derived) = crate::derive::synthesize(&source, &file) {
         let mut reparsed = nanorust_syntax::File::default();
         if reparsed.parse(&derived, edition).is_none() {
@@ -263,7 +292,9 @@ pub fn build_crate_with_deps(
             continue;
         };
         let path = world.path(def);
-        let symbol = if path == "crate::main" {
+        let symbol = if let Some(ext_sym) = world.extern_symbols.get(&def) {
+            ext_sym.clone()
+        } else if path == "crate::main" {
             "main".to_string()
         } else {
             cold_fn_symbol(&config.crate_name, &world, def, &[])
@@ -280,7 +311,7 @@ pub fn build_crate_with_deps(
         ctx.fns.insert(
             def,
             FnAbi {
-                can_unwind: true,
+                can_unwind: !world.foreign_defs.contains(&def),
                 func,
                 args,
                 ret,
