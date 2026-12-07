@@ -516,6 +516,7 @@ fn is_no_instances_refusal(err: &nanorust_front::Error) -> bool {
     matches!(
         err,
         nanorust_front::Error::Unsupported("generic fn without instances in the export", _)
+            | nanorust_front::Error::Unsupported("fn without a mono item in the export", _)
     )
 }
 
@@ -570,7 +571,7 @@ fn compile_delta_object(
         None => {
             let only_fn_names = extract_only_fn_names(only);
             let expand_sf = |sf: SourceFile| -> SourceFile {
-                if only_fn_names.is_empty() || !sf.source.contains('!') {
+                if only_fn_names.is_empty() || !sf.source.contains('!') || !only_fn_names.iter().any(|name| sf.source.contains(*name)) {
                     return sf;
                 }
                 let (source, file) = nanorust_front::macros::expand_only_parsed(
@@ -993,7 +994,7 @@ fn try_live_patch_root(
                     if e.key.contains("#include ") {
                         return FastDiff::Fallback;
                     }
-                    if let Some(p) = e.key.strip_suffix("<file>") {
+                    if let Some(p) = e.key.strip_suffix(crate_table::FILE_KEY) {
                         prefix = Some(p.to_string());
                     }
                     old_entries.push((ei, e));
@@ -1004,9 +1005,16 @@ fn try_live_patch_root(
             };
             let mut seen_keys: HashMap<String, u32> = HashMap::new();
             let mut new_entries: Vec<(String, u32, u32, u128, u128, u128)> = Vec::with_capacity(items.len());
+            let mut has_macro_item = false;
             for item in &items {
+                if matches!(
+                    item.kind,
+                    nanorust_syntax::ast::N::ItemMacCall | nanorust_syntax::ast::N::ItemMacroRules
+                ) {
+                    has_macro_item = true;
+                }
                 let base_key = if item.key.is_empty() {
-                    format!("{prefix}<file>")
+                    format!("{prefix}{}", crate_table::FILE_KEY)
                 } else {
                     format!("{prefix}{}", item.key)
                 };
@@ -1017,6 +1025,9 @@ fn try_live_patch_root(
             }
             new_entries.sort_by(|a, b| a.0.cmp(&b.0));
             if new_entries.len() != old_entries.len() {
+                if has_macro_item {
+                    return FastDiff::Fallback;
+                }
                 return FastDiff::NotBodyOnly;
             }
             for ((ei, old_e), (key, kind, anchor, interface, body, layout)) in old_entries.iter().zip(new_entries) {
@@ -1024,13 +1035,14 @@ fn try_live_patch_root(
                     return FastDiff::NotBodyOnly;
                 }
                 if old_e.body != body {
-                    if old_e.key.ends_with("<file>") {
+                    if old_e.key.ends_with(crate_table::FILE_KEY) {
                         return FastDiff::NotBodyOnly;
                     }
                     let Some(fn_name) = last_segment(&key).strip_prefix("fn ") else {
                         return FastDiff::NotBodyOnly;
                     };
-                    if has_inline_always_in_text(&source, fn_name) {
+                    let base_fn_name = fn_name.split_once('#').map_or(fn_name, |(name, _)| name);
+                    if has_inline_always_in_text(&source, base_fn_name) {
                         return FastDiff::NotBodyOnly;
                     }
                     only.insert(key);
@@ -1218,44 +1230,50 @@ fn try_live_patch_root(
                 overflow_checks,
                 upstream_shard_dirs.clone(),
                 &only,
-                false,
+                true,
                 trace,
                 start,
             );
-            if let DeltaResult::Compiled(delta_obj) = &shared_delta {
-                let results: Vec<Result<(usize, usize, usize), usize>> = std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(bin_targets.len());
-                    for (pos, (_, bin_out, uplifts, _)) in bin_targets.iter().enumerate() {
-                        handles.push(scope.spawn(move || {
-                            let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
-                            match patch::patch_binary_with(delta_obj, bin_out, &extra_refs, false) {
-                                Ok(r) => Ok((pos, r.patched_symbols, r.bytes_written)),
-                                Err(_) => Err(pos),
-                            }
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .enumerate()
-                        .map(|(pos, h)| h.join().unwrap_or(Err(pos)))
-                        .collect()
-                });
-                for res in results {
-                    match res {
-                        Ok((pos, s, b)) => {
-                            total_symbols += s;
-                            total_bytes += b;
-                            if s > 0 {
-                                let (_, bin_out, uplifts, _) = &bin_targets[pos];
-                                patched_paths.push(bin_out.clone());
-                                patched_paths.extend(uplifts.iter().cloned());
-                            }
+            match &shared_delta {
+                DeltaResult::Compiled(delta_obj) => {
+                    let results: Vec<Result<(usize, usize, usize), usize>> = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(bin_targets.len());
+                        for (pos, (_, bin_out, uplifts, _)) in bin_targets.iter().enumerate() {
+                            handles.push(scope.spawn(move || {
+                                let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
+                                match patch::patch_binary_with(delta_obj, bin_out, &extra_refs, false) {
+                                    Ok(r) => Ok((pos, r.patched_symbols, r.bytes_written)),
+                                    Err(_) => Err(pos),
+                                }
+                            }));
                         }
-                        Err(pos) => retry_indices.push(pos),
+                        handles
+                            .into_iter()
+                            .enumerate()
+                            .map(|(pos, h)| h.join().unwrap_or(Err(pos)))
+                            .collect()
+                    });
+                    for res in results {
+                        match res {
+                            Ok((pos, s, b)) => {
+                                total_symbols += s;
+                                total_bytes += b;
+                                if s > 0 {
+                                    let (_, bin_out, uplifts, _) = &bin_targets[pos];
+                                    patched_paths.push(bin_out.clone());
+                                    patched_paths.extend(uplifts.iter().cloned());
+                                }
+                            }
+                            Err(pos) => retry_indices.push(pos),
+                        }
                     }
                 }
-            } else {
-                retry_indices.extend(0..bin_targets.len());
+                DeltaResult::NoInstances => {
+                    retry_indices.extend(0..bin_targets.len());
+                }
+                DeltaResult::Failed => {
+                    return None;
+                }
             }
         } else {
             retry_indices.extend(0..bin_targets.len());
