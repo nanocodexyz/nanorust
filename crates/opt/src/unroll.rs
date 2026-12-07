@@ -27,14 +27,14 @@ pub fn run(body: &mut Body) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     for _ in 0..ROUNDS_MAX {
-        let cfg = Cfg::new(body);
+        let cfg = crate::cfg::borrow_cfg(body);
         let Some(plan) = find(body, &cfg) else { break };
         apply(body, &plan);
         remove_unreachable(body);
         changed = true;
     }
     if !armed(Canary::OptUnroll) && body.layout.len() <= 256 {
-        let cfg = Cfg::new(body);
+        let cfg = crate::cfg::borrow_cfg(body);
         if runtime_unroll(body, &cfg) {
             remove_unreachable(body);
             changed = true;

@@ -1,5 +1,4 @@
 use crate::alias::{Loc, Memory, NO_OWNER, Root, root_of};
-use crate::cfg::Cfg;
 use crate::util::iconst_of;
 use nanorust_ir::{Body, InstData, Module};
 
@@ -80,7 +79,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     if !has_store {
         return false;
     }
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let memory = Memory::new(module, body, &cfg, noalias);
     let slot_count = body.slots.len();
     let mut read_mask = vec![ByteMask::ZERO; slot_count];

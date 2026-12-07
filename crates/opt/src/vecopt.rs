@@ -617,6 +617,7 @@ fn match_scaled_iv(body: &Body, val: Value, iv: Value, elem_bytes: u32) -> bool 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_vec_addr(
     body: &Body,
     cfg: &crate::cfg::Cfg,
@@ -662,6 +663,7 @@ fn match_vec_addr(
     try_pair(a, b).or_else(|| try_pair(b, a))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_byte_count(
     body: &Body,
     cfg: &crate::cfg::Cfg,
@@ -1127,7 +1129,7 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
     if body.layout.len() < 2 || body.layout.len() > 256 {
         return false;
     }
-    let cfg = crate::cfg::Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for &block in &body.layout {
         for &param in &body.blocks[block.index()].params {

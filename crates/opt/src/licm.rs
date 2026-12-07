@@ -563,7 +563,7 @@ impl Hoist<'_> {
 
 fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> (bool, bool) {
     let mut changed = false;
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
         return (false, false);

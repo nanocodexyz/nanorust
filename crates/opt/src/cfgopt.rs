@@ -147,7 +147,7 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
         return false;
     }
     if !body.slots.is_empty() {
-        let cfg = Cfg::new(body);
+        let cfg = crate::cfg::borrow_cfg(body);
         if crate::alias::escaped_slots(body, &cfg).iter().any(|&e| e) {
             return false;
         }
@@ -315,23 +315,24 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
             }
         }
     }
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum TrapKind {
         Trap,
         Unreachable,
         CallNoArgs(u32, bool),
         CallParam0(u32, bool),
     }
-    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct TrapKey {
         is_cleanup: bool,
         is_normal: bool,
         catch: bool,
         cold: bool,
-        params: Vec<Type>,
+        param_len: u8,
+        params: [Type; 4],
         kind: TrapKind,
     }
-    let mut canonical: std::collections::BTreeMap<TrapKey, Block> = std::collections::BTreeMap::new();
+    let mut canonical: Vec<(TrapKey, Block)> = Vec::new();
     let mut remap: Vec<Option<Block>> = vec![None; body.blocks.len()];
     let mut any = false;
     let entry = body.entry();
@@ -342,6 +343,9 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
         let data = &body.blocks[block.index()];
         let insts = &data.insts;
         let params = body.block_params(block);
+        if params.len() > 4 {
+            continue;
+        }
         let kind = if insts.len() == 1 {
             match body.insts[insts[0].index()] {
                 InstData::Trap => TrapKind::Trap,
@@ -372,20 +376,24 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
         } else {
             continue;
         };
-        let ptypes: Vec<Type> = params.iter().map(|&v| body.value_type(v)).collect();
+        let mut ptypes = [Type::I8; 4];
+        for (i, &v) in params.iter().enumerate() {
+            ptypes[i] = body.value_type(v);
+        }
         let key = TrapKey {
             is_cleanup: is_cleanup[block.index()],
             is_normal: is_normal[block.index()],
             catch: data.catch,
             cold: data.cold,
+            param_len: params.len() as u8,
             params: ptypes,
             kind,
         };
-        if let Some(&first) = canonical.get(&key) {
+        if let Some(&(_, first)) = canonical.iter().find(|(k, _)| *k == key) {
             remap[block.index()] = Some(first);
             any = true;
         } else {
-            canonical.insert(key, block);
+            canonical.push((key, block));
         }
     }
     if !any {
@@ -817,7 +825,7 @@ struct Decision {
 }
 
 fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
-    let cfg = if repair { Some(Cfg::new(body)) } else { None };
+    let cfg = if repair { Some(crate::cfg::borrow_cfg(body)) } else { None };
     let incoming_edges = incoming_edges(body);
     let entry = body.entry();
     let mut decisions: Vec<Decision> = Vec::new();
@@ -846,7 +854,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                     cond,
                     then_dest,
                     else_dest,
-                } => match incoming(body, cfg.as_ref(), block, cond, &edge_args, edge.from, 0) {
+                } => match incoming(body, cfg.as_deref(), block, cond, &edge_args, edge.from, 0) {
                     Some(Known::Const(imm)) => Some(if (imm != 0) != armed(Canary::OptThread) {
                         then_dest
                     } else {
@@ -855,7 +863,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
                     Some(Known::NonZero) => Some(if armed(Canary::OptThread) { else_dest } else { then_dest }),
                     None => None,
                 },
-                InstData::Switch { arg, table } => match incoming(body, cfg.as_ref(), block, arg, &edge_args, edge.from, 0) {
+                InstData::Switch { arg, table } => match incoming(body, cfg.as_deref(), block, arg, &edge_args, edge.from, 0) {
                     Some(Known::Const(key)) => {
                         let jt = &body.jump_tables[table.index()];
                         Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {

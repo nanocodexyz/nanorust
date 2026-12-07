@@ -393,7 +393,7 @@ pub fn run(body: &mut Body) -> bool {
     }
     let vec_changed = crate::vecopt::run(body);
     remove_unreachable(body);
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut a = analyze(body, &cfg.rpo);
     for (slot, fields) in a.fields.iter_mut().enumerate() {
         if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {

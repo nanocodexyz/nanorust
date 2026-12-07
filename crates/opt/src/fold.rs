@@ -1,4 +1,3 @@
-use crate::cfg::Cfg;
 use crate::util::{Repl, def_data, iconst, iconst_of};
 use nanorust_ir::{BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, MemFlags, Module, OverflowOp, Type, UnaryOp, Value};
 use nanorust_sim_core::{Canary, armed};
@@ -359,7 +358,7 @@ struct Folder<'a> {
 }
 
 pub fn run(module: &Module, body: &mut Body) -> bool {
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut folder = Folder {
         module,
         repl: Repl::new(body),

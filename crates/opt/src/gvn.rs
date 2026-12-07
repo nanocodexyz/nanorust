@@ -445,7 +445,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
     }
     remove_unreachable(body);
     hoist_constants(body);
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let memory = Memory::new(module, body, &cfg, noalias);
     let mut repl = Repl::new(body);
     let mut inst_block: Option<Vec<u32>> = None;

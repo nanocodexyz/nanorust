@@ -20,7 +20,7 @@ struct Fill {
 }
 
 pub fn run(body: &mut Body) -> bool {
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut inst_block = vec![u32::MAX; body.insts.len()];
     for &block in &cfg.rpo {
         for &inst in &body.blocks[block.index()].insts {

@@ -856,7 +856,7 @@ fn loop_blocks(body: &Body) -> Vec<bool> {
     if body.layout.len() <= 1 || !has_direct_call(body) {
         return in_loop;
     }
-    let cfg = crate::cfg::Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut work: Vec<Block> = Vec::new();
     for &header in &cfg.rpo {
         let mut has_latch = false;

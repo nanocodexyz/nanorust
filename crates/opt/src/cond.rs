@@ -1331,10 +1331,30 @@ fn edge_rel_for(body: &Body, cmp: (Value, Value, IntCC), val: Value) -> Option<(
 fn merge_edge_cc(a: IntCC, b: IntCC) -> Option<IntCC> {
     match (a, b) {
         (x, y) if x == y => Some(x),
-        (IntCC::Ult, IntCC::Ule) | (IntCC::Ule, IntCC::Ult) | (IntCC::Eq, IntCC::Ule) | (IntCC::Ule, IntCC::Eq) => Some(IntCC::Ule),
-        (IntCC::Ugt, IntCC::Uge) | (IntCC::Uge, IntCC::Ugt) | (IntCC::Eq, IntCC::Uge) | (IntCC::Uge, IntCC::Eq) => Some(IntCC::Uge),
-        (IntCC::Slt, IntCC::Sle) | (IntCC::Sle, IntCC::Slt) => Some(IntCC::Sle),
-        (IntCC::Sgt, IntCC::Sge) | (IntCC::Sge, IntCC::Sgt) => Some(IntCC::Sge),
+        (IntCC::Ult, IntCC::Ule)
+        | (IntCC::Ule, IntCC::Ult)
+        | (IntCC::Eq, IntCC::Ule)
+        | (IntCC::Ule, IntCC::Eq)
+        | (IntCC::Eq, IntCC::Ult)
+        | (IntCC::Ult, IntCC::Eq) => Some(IntCC::Ule),
+        (IntCC::Ugt, IntCC::Uge)
+        | (IntCC::Uge, IntCC::Ugt)
+        | (IntCC::Eq, IntCC::Uge)
+        | (IntCC::Uge, IntCC::Eq)
+        | (IntCC::Eq, IntCC::Ugt)
+        | (IntCC::Ugt, IntCC::Eq) => Some(IntCC::Uge),
+        (IntCC::Slt, IntCC::Sle)
+        | (IntCC::Sle, IntCC::Slt)
+        | (IntCC::Eq, IntCC::Sle)
+        | (IntCC::Sle, IntCC::Eq)
+        | (IntCC::Eq, IntCC::Slt)
+        | (IntCC::Slt, IntCC::Eq) => Some(IntCC::Sle),
+        (IntCC::Sgt, IntCC::Sge)
+        | (IntCC::Sge, IntCC::Sgt)
+        | (IntCC::Eq, IntCC::Sge)
+        | (IntCC::Sge, IntCC::Eq)
+        | (IntCC::Eq, IntCC::Sgt)
+        | (IntCC::Sgt, IntCC::Eq) => Some(IntCC::Sge),
         _ => None,
     }
 }
@@ -1749,7 +1769,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
 
 pub fn run(body: &mut Body) -> bool {
     remove_unreachable(body);
-    let cfg = Cfg::new(body);
+    let cfg = crate::cfg::borrow_cfg(body);
     let mut inst_block: Vec<u32> = vec![u32::MAX; body.insts.len()];
     for &b in &body.layout {
         for &i in &body.blocks[b.index()].insts {
