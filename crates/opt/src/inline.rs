@@ -4,16 +4,16 @@ use nanorust_ir::{
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
-pub const INLINE_COST_MAX: u32 = 50;
-pub const INLINE_HINT_COST_MAX: u32 = 72;
-pub const INLINE_ALWAYS_COST_MAX: u32 = 240;
+pub const INLINE_COST_MAX: u32 = 64;
+pub const INLINE_HINT_COST_MAX: u32 = 96;
+pub const INLINE_ALWAYS_COST_MAX: u32 = 280;
 pub const INLINE_SITE_COST_FACTOR: u32 = 2;
-pub const INLINE_SLOT_ARG_BONUS: u32 = 8;
-pub const INLINE_CONST_ARG_BONUS: u32 = 4;
-pub const INLINE_FUNC_ARG_BONUS: u32 = 16;
-pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 400;
-pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 120;
-pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 180;
+pub const INLINE_SLOT_ARG_BONUS: u32 = 16;
+pub const INLINE_CONST_ARG_BONUS: u32 = 6;
+pub const INLINE_FUNC_ARG_BONUS: u32 = 32;
+pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 450;
+pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 144;
+pub const INLINE_MULTI_SITE_HINT_INSTS_MAX: usize = 240;
 pub const INLINE_INVOKE_CALL_PENALTY: u32 = 12;
 pub const INLINE_SCC_COST_MAX: u32 = 75;
 pub const INLINE_SCC_LOOP_COST_MAX: u32 = 110;
@@ -1350,11 +1350,7 @@ fn should_inline(
         nanorust_ir::InlineHint::None => INLINE_COST_MAX,
         nanorust_ir::InlineHint::Never => return false,
     };
-    let limit = if in_loop {
-        base_limit.saturating_add((base_limit.saturating_mul(3)) / 4)
-    } else {
-        base_limit
-    };
+    let limit = if in_loop { base_limit.saturating_mul(2) } else { base_limit };
     if cost <= limit {
         return true;
     }

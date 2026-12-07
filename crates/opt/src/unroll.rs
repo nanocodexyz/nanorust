@@ -9,8 +9,9 @@ pub const UNROLLED_INSTS_MAX: usize = 1024;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
 const RUNTIME_UNROLL_FACTOR: usize = 4;
-const RUNTIME_BODY_INSTS_MAX: usize = 20;
-const RUNTIME_LOOPS_MAX: usize = 4;
+const RUNTIME_BODY_INSTS_MAX: usize = 36;
+const RUNTIME_BODY_INSTS_X4_MAX: usize = 24;
+const RUNTIME_LOOPS_MAX: usize = 8;
 
 struct Plan {
     header: Block,
@@ -50,6 +51,9 @@ struct RuntimePlan {
     iv_index: usize,
     iv_ty: Type,
     limit: Value,
+    step: u128,
+    is_ne: bool,
+    factor: usize,
     latch_args: Vec<Value>,
 }
 
@@ -181,16 +185,25 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         if hdr_params.len() != latch_args.len() {
             continue;
         }
-        let (iv, limit) = match enter_cc {
-            IntCC::Ult => (args[0], args[1]),
-            IntCC::Ugt => (args[1], args[0]),
+        let (iv, limit, is_ne) = match enter_cc {
+            IntCC::Ult => (args[0], args[1], false),
+            IntCC::Ugt => (args[1], args[0], false),
+            IntCC::Ne => {
+                if hdr_params.contains(&args[0]) {
+                    (args[0], args[1], true)
+                } else if hdr_params.contains(&args[1]) {
+                    (args[1], args[0], true)
+                } else {
+                    continue;
+                }
+            }
             _ => continue,
         };
         let Some(iv_index) = hdr_params.iter().position(|&p| p == iv) else {
             continue;
         };
         let iv_ty = body.value_type(iv);
-        if !matches!(iv_ty, Type::I32 | Type::I64) {
+        if !matches!(iv_ty, Type::I32 | Type::I64 | Type::Ptr) {
             continue;
         }
         let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
@@ -200,17 +213,33 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
             continue;
         }
-        if iconst_of(body, limit).is_some() {
-            continue;
-        }
-        let step_ok = match def_data(body, latch_args[iv_index]) {
+        let step = match def_data(body, latch_args[iv_index]) {
             Some(InstData::Binary {
                 op: BinaryOp::Iadd,
                 args: [a, b],
-            }) => (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1)),
-            _ => false,
+            }) => {
+                if a == iv {
+                    iconst_of(body, b)
+                } else if b == iv {
+                    iconst_of(body, a)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        if !step_ok {
+        let Some(step) = step.filter(|&s| (1..=64).contains(&s)) else {
+            continue;
+        };
+        let factor = if latch_insts.len() - 1 <= RUNTIME_BODY_INSTS_X4_MAX {
+            RUNTIME_UNROLL_FACTOR
+        } else {
+            2
+        };
+        let span = (factor as u128).saturating_mul(step);
+        if let Some(lim) = iconst_of(body, limit)
+            && lim < span
+        {
             continue;
         }
         let hdr_insts = &body.blocks[header.index()].insts;
@@ -262,6 +291,9 @@ fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
             iv_index,
             iv_ty,
             limit,
+            step,
+            is_ne,
+            factor,
             latch_args,
         });
     }
@@ -322,15 +354,19 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
         &[Type::I8],
     );
     let c_any = body.inst_results(c_any)[0];
-    let guard_exit_args = subst_params(&exit_args, &hdr_params, &guard_params);
-    let guard_exit = body.make_block_call(exit_block, &guard_exit_args);
+    let guard_else = if plan.is_ne {
+        body.make_block_call(plan.header, &guard_params)
+    } else {
+        let guard_exit_args = subst_params(&exit_args, &hdr_params, &guard_params);
+        body.make_block_call(exit_block, &guard_exit_args)
+    };
     let to_check4 = body.make_block_call(check4, &[]);
     body.append_inst(
         guard,
         InstData::Brif {
             cond: c_any,
             then_dest: to_check4,
-            else_dest: guard_exit,
+            else_dest: guard_else,
         },
         &[],
     );
@@ -343,20 +379,14 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
         &[plan.iv_ty],
     );
     let rem = body.inst_results(rem)[0];
-    let four = body.append_inst(
-        check4,
-        InstData::Iconst {
-            ty: plan.iv_ty,
-            imm: RUNTIME_UNROLL_FACTOR as u128,
-        },
-        &[plan.iv_ty],
-    );
-    let four = body.inst_results(four)[0];
+    let span = (plan.factor as u128) * plan.step;
+    let span_val = body.append_inst(check4, InstData::Iconst { ty: plan.iv_ty, imm: span }, &[plan.iv_ty]);
+    let span_val = body.inst_results(span_val)[0];
     let c_four = body.append_inst(
         check4,
         InstData::Icmp {
             cond: IntCC::Uge,
-            args: [rem, four],
+            args: [rem, span_val],
         },
         &[Type::I8],
     );
@@ -365,7 +395,7 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
         check4,
         InstData::Binary {
             op: BinaryOp::Isub,
-            args: [plan.limit, four],
+            args: [plan.limit, span_val],
         },
         &[plan.iv_ty],
     );
@@ -383,7 +413,7 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
     );
     let mut cur = main_params;
     let mut map: Vec<(Value, Value)> = Vec::new();
-    for _ in 0..RUNTIME_UNROLL_FACTOR {
+    for _ in 0..plan.factor {
         map.clear();
         for (&p, &v) in hdr_params.iter().zip(&cur) {
             map.push((p, v));

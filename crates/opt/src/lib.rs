@@ -320,9 +320,15 @@ fn late(
         if vecopt::run(body) {
             changed = true;
         }
-        if step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+        let mut loop_xformed = false;
+        if vecopt::vectorize_loops(body) {
+            loop_xformed = true;
+            changed = true;
+        }
+        if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
             early(module, func, body, observer, noalias, resume, nounwind);
             step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            loop_xformed = true;
             changed = true;
         }
         let hoisted = step_ro(module, body, Pass::Licm, observer, noalias, readonly);
@@ -334,6 +340,15 @@ fn late(
             step_ro(module, body, Pass::Cond, observer, noalias, readonly);
             changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
             if vecopt::run(body) {
+                changed = true;
+            }
+            if !loop_xformed && vecopt::vectorize_loops(body) {
+                loop_xformed = true;
+                changed = true;
+            }
+            if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                early(module, func, body, observer, noalias, resume, nounwind);
+                step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed = true;
             }
         }
