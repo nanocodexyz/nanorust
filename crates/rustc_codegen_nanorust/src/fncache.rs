@@ -380,7 +380,7 @@ impl DirStore {
         result
     }
 
-    fn record_compiled(&self, key: Key, bytes: Vec<u8>) -> Option<(usize, Key, Arc<[u8]>)> {
+    fn record_compiled(&self, key: Key, bytes: &[u8]) -> Option<(usize, Key, Arc<[u8]>)> {
         if self.null {
             return None;
         }
@@ -392,6 +392,30 @@ impl DirStore {
         let shared: Arc<[u8]> = Arc::from(bytes);
         guard.mem.insert(key, Arc::clone(&shared));
         Some((bucket, key, shared))
+    }
+
+    fn record_compiled_batch(&self, entries: Vec<(Key, Arc<[u8]>)>) -> Vec<PutEntry> {
+        if self.null || entries.is_empty() {
+            return Vec::new();
+        }
+        let mut by_bucket: [Vec<(Key, Arc<[u8]>)>; SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+        for (key, shared) in entries {
+            by_bucket[bucket_of(key)].push((key, shared));
+        }
+        let mut out = Vec::new();
+        for (bucket, items) in by_bucket.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let mut guard = self.shards[bucket].write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, shared) in items {
+                if !guard.mem.contains_key(&key) && !guard.disk.contains_key(&key) {
+                    guard.mem.insert(key, Arc::clone(&shared));
+                    out.push((bucket, key, shared));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -406,7 +430,7 @@ impl RecordStore for DirStore {
             return;
         }
         let clock = self.stats_enabled.then(Instant::now);
-        if let Some(entry) = self.record_compiled(key, bytes.to_vec()) {
+        if let Some(entry) = self.record_compiled(key, bytes) {
             if let Some(writer) = &self.writer {
                 writer.enqueue_batch(vec![entry]);
             } else {
@@ -696,7 +720,7 @@ pub fn compile_owned(
             check_code(&function.name, &code)?;
             if !store.null {
                 if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                    if let Some(entry) = store.record_compiled(key, record.clone()) {
+                    if let Some(entry) = store.record_compiled(key, &record) {
                         pending_puts.push(entry);
                     }
                 } else {
@@ -721,7 +745,7 @@ pub fn compile_owned(
                         let mut record = Vec::new();
                         let mut scratch = Vec::new();
                         let mut local_stats = Stats::default();
-                        let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+                        let mut local_raw: Vec<(Key, Arc<[u8]>)> = Vec::new();
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -774,9 +798,7 @@ pub fn compile_owned(
                                         }
                                         if !store.null {
                                             if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                                                if let Some(entry) = store.record_compiled(key, record.clone()) {
-                                                    local_puts.push(entry);
-                                                }
+                                                local_raw.push((key, Arc::from(record.as_slice())));
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
@@ -787,6 +809,7 @@ pub fn compile_owned(
                                 }
                             }
                         }
+                        let local_puts = store.record_compiled_batch(local_raw);
                         if let Some(writer) = &store.writer {
                             writer.enqueue_batch(local_puts);
                         }
@@ -914,7 +937,7 @@ pub fn generate(
                     }
                     if !store.null {
                         if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                            if let Some(entry) = store.record_compiled(key, record.clone()) {
+                            if let Some(entry) = store.record_compiled(key, &record) {
                                 local_puts.push(entry);
                             }
                         } else {
@@ -957,7 +980,7 @@ pub fn generate(
                         let mut keyer = Keyer::new();
                         let mut record = Vec::new();
                         let mut local_stats = Stats::default();
-                        let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+                        let mut local_raw: Vec<(Key, Arc<[u8]>)> = Vec::new();
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -1005,9 +1028,7 @@ pub fn generate(
                                         }
                                         if !store.null {
                                             if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                                                if let Some(entry) = store.record_compiled(key, record.clone()) {
-                                                    local_puts.push(entry);
-                                                }
+                                                local_raw.push((key, Arc::from(record.as_slice())));
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
@@ -1018,6 +1039,7 @@ pub fn generate(
                                 }
                             }
                         }
+                        let local_puts = store.record_compiled_batch(local_raw);
                         if !local_puts.is_empty() {
                             if let Some(writer) = &store.writer {
                                 writer.enqueue_batch(local_puts);
