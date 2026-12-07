@@ -185,6 +185,11 @@ fn run_scoped<F: Fn(usize) + Sync>(workers: usize, count: usize, work: &F) {
 }
 
 fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
+    let chunk = (count / (workers.max(1) * 8)).clamp(1, 1024);
+    run_indexed_chunked(workers, count, chunk, work);
+}
+
+fn run_indexed_chunked<F: Fn(usize) + Sync>(workers: usize, count: usize, chunk: usize, work: F) {
     if count == 0 {
         return;
     }
@@ -213,7 +218,7 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
         let work = unsafe { &*(ctx as *const F) };
         work(index);
     }
-    let chunk = (count / (workers * 8)).clamp(1, 1024);
+    let chunk = chunk.max(1);
     let active_bg = count.div_ceil(chunk).saturating_sub(1).min(bg);
     let job = Job {
         run: trampoline::<F>,
@@ -294,6 +299,29 @@ pub fn map<T: Send + Sync, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> V
     map_limited(count, THREADS_MAX, work)
 }
 
+pub fn map_unit<T: Send, F: Fn(usize) -> T + Sync>(count: usize, work: F) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = threads().min(count);
+    if workers <= 1 {
+        return (0..count).map(work).collect();
+    }
+    let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
+    out.resize_with(count, MaybeUninit::uninit);
+    let ptr = SyncPtr(out.as_mut_ptr());
+    run_indexed_chunked(workers, count, 1, |index| {
+        let value = work(index);
+        unsafe {
+            ptr.at(index).write(MaybeUninit::new(value));
+        }
+    });
+    let raw = out.as_mut_ptr() as *mut T;
+    let capacity = out.capacity();
+    std::mem::forget(out);
+    unsafe { Vec::from_raw_parts(raw, count, capacity) }
+}
+
 pub fn for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work: F) {
     let count = items.len();
     if count == 0 {
@@ -308,6 +336,25 @@ pub fn for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work:
     }
     let ptr = SyncPtr(items.as_mut_ptr());
     run_indexed(workers, count, |index| {
+        let item = unsafe { &mut *ptr.at(index) };
+        work(index, item);
+    });
+}
+
+pub fn for_each_mut_unit<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work: F) {
+    let count = items.len();
+    if count == 0 {
+        return;
+    }
+    let workers = threads().min(count);
+    if workers <= 1 {
+        for (index, item) in items.iter_mut().enumerate() {
+            work(index, item);
+        }
+        return;
+    }
+    let ptr = SyncPtr(items.as_mut_ptr());
+    run_indexed_chunked(workers, count, 1, |index| {
         let item = unsafe { &mut *ptr.at(index) };
         work(index, item);
     });

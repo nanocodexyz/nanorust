@@ -78,7 +78,7 @@ fn build_tail_string_pool<'a>(linker: &Linker<'a>, items: &[Prepared], section_i
             });
         }
     }
-    let sharded: Vec<StringShard<'a>> = crate::par::map(MERGE_SHARDS, |shard_idx| {
+    let sharded: Vec<StringShard<'a>> = crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
         let list = &buckets[shard_idx];
         let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
         map.reserve(list.len() / 2);
@@ -114,7 +114,7 @@ fn build_tail_string_pool<'a>(linker: &Linker<'a>, items: &[Prepared], section_i
             }
         }
     }
-    let built_buckets: Vec<TailBucket> = crate::par::map(TAIL_BUCKETS, |b_idx| {
+    let built_buckets: Vec<TailBucket> = crate::par::map_unit(TAIL_BUCKETS, |b_idx| {
         let items_slice = &tail_buckets[b_idx];
         if items_slice.is_empty() {
             return TailBucket {
@@ -270,6 +270,7 @@ pub struct MergeTable {
     pub bytes: Vec<u8>,
     pub sections: Vec<MergedSection>,
     pub map: Vec<Vec<u32>>,
+    pub object_has: Vec<bool>,
 }
 
 struct Piece {
@@ -331,17 +332,27 @@ fn is_candidate(linker: &Linker, object_index: usize, section_index: usize) -> O
 impl MergeTable {
     pub fn build<'a>(linker: &Linker<'a>) -> MergeTable {
         let obj_count = linker.objects.len();
-        let mut eligible: Vec<Vec<bool>> = Vec::with_capacity(obj_count);
-        let mut any_candidate = false;
-        for (object_index, object) in linker.objects.iter().enumerate() {
+        let eligible_rows: Vec<(Vec<bool>, bool)> = crate::par::map_unit(obj_count, |object_index| {
+            let object = &linker.objects[object_index];
             let mut flags = vec![false; object.sections.len()];
+            let mut has = false;
             for (section_index, flag) in flags.iter_mut().enumerate() {
                 if is_candidate(linker, object_index, section_index).is_some() {
                     *flag = true;
-                    any_candidate = true;
+                    has = true;
                 }
             }
+            (flags, has)
+        });
+        let mut eligible: Vec<Vec<bool>> = Vec::with_capacity(obj_count);
+        let mut has_eligible: Vec<bool> = Vec::with_capacity(obj_count);
+        let mut any_candidate = false;
+        for (flags, has) in eligible_rows {
+            if has {
+                any_candidate = true;
+            }
             eligible.push(flags);
+            has_eligible.push(has);
         }
         let mut map: Vec<Vec<u32>> = linker.objects.iter().map(|object| vec![u32::MAX; object.sections.len()]).collect();
         if !any_candidate {
@@ -350,10 +361,10 @@ impl MergeTable {
                 bytes: Vec::new(),
                 sections: Vec::new(),
                 map,
+                object_has: vec![false; obj_count],
             };
         }
-        let has_eligible: Vec<bool> = eligible.iter().map(|row| row.iter().any(|&ok| ok)).collect();
-        let sym_checks = crate::par::map(obj_count, |object_index| {
+        let sym_checks = crate::par::map_unit(obj_count, |object_index| {
             if !has_eligible[object_index] {
                 return (Vec::new(), false);
             }
@@ -461,9 +472,10 @@ impl MergeTable {
                 bytes: Vec::new(),
                 sections: Vec::new(),
                 map,
+                object_has: vec![false; obj_count],
             };
         }
-        let prepared: Vec<Prepared> = crate::par::map(candidates.len(), |idx| {
+        let prepared: Vec<Prepared> = crate::par::map_unit(candidates.len(), |idx| {
             let (object_index, section_index, is_strings, align) = candidates[idx];
             let object = &linker.objects[object_index as usize];
             let header = object.sections[section_index as usize];
@@ -551,20 +563,29 @@ impl MergeTable {
             pool_base[pid] = bytes.len() as u32;
             bytes.extend_from_slice(&pool.bytes);
         }
-        for (sec, pid) in sections.iter_mut().zip(section_pool) {
-            let base = pool_base[pid as usize];
+        crate::par::for_each_mut(&mut sections, |idx, sec| {
+            let base = pool_base[section_pool[idx] as usize];
             if base != 0 {
                 for out in &mut sec.outputs {
                     *out += base;
                 }
             }
+        });
+        let mut object_has = vec![false; obj_count];
+        for item in &prepared {
+            object_has[item.object as usize] = true;
         }
         MergeTable {
             align: max_align,
             bytes,
             sections,
             map,
+            object_has,
         }
+    }
+
+    pub fn object_has(&self, object: u32) -> bool {
+        self.object_has.get(object as usize).copied().unwrap_or(false)
     }
 
     pub fn is_merged(&self, object: u32, section: u32) -> bool {

@@ -429,6 +429,11 @@ fn is_safe_rodata_name(name: &[u8]) -> bool {
         || name.starts_with(b".rodata..L__unnamed_")
         || name.starts_with(b".rodata..Lswitch.table")
         || name.starts_with(b".rodata..LJTI")
+        || name.starts_with(b".rodata..Lstr.")
+        || name.starts_with(b".rodata..L.str")
+        || name.starts_with(b".rodata..Lalloc_")
+        || name.starts_with(b".rodata.anon.")
+        || name.starts_with(b".rodata.__unnamed_")
         || name.starts_with(b".rodata.__nanorust_alloc.")
         || name.starts_with(b".rodata.cst")
         || name.starts_with(b".rodata.str")
@@ -437,6 +442,9 @@ fn is_safe_rodata_name(name: &[u8]) -> bool {
 fn is_safe_relro_name(name: &[u8]) -> bool {
     name.starts_with(b".data.rel.ro..Lanon.")
         || name.starts_with(b".data.rel.ro..L__unnamed_")
+        || name.starts_with(b".data.rel.ro..Lalloc_")
+        || name.starts_with(b".data.rel.ro.anon.")
+        || name.starts_with(b".data.rel.ro.__unnamed_")
         || name.starts_with(b".data.rel.ro.__nanorust_alloc.")
 }
 
@@ -862,7 +870,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             if groups.is_empty() {
                 break;
             }
-            let split_results: Vec<Vec<Vec<u32>>> = crate::par::map(groups.len(), |gi| {
+            let split_results: Vec<Vec<Vec<u32>>> = crate::par::map_unit(groups.len(), |gi| {
                 let group = &groups[gi];
                 let mut sub: FastMap<u64, Vec<u32>> = FastMap::default();
                 for &member in group {
@@ -913,7 +921,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         groups.extend(final_groups);
         groups.sort_unstable_by_key(|group| group[0]);
         loop {
-            let split_results: Vec<Vec<Vec<u32>>> = crate::par::map(groups.len(), |gi| {
+            let split_results: Vec<Vec<Vec<u32>>> = crate::par::map_unit(groups.len(), |gi| {
                 let group = &groups[gi];
                 let mut bins: Vec<Vec<u32>> = Vec::new();
                 for &member in group {

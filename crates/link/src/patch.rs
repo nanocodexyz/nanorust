@@ -164,7 +164,13 @@ impl Patcher<'_, '_> {
                 };
                 write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
             }
-            R_X86_64_TLSLD => write_i32(bytes, at, self.got(self.header.tls_ld)?.wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_TLSLD => {
+                let got = match self.got(self.header.tls_ld) {
+                    Some(slot) => slot,
+                    None => self.tls_ld_or_new()?,
+                };
+                write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
+            }
             R_X86_64_GOTTPOFF => {
                 let got = match record.and_then(|r| self.got(r.tp_off)) {
                     Some(slot) => slot,
@@ -202,6 +208,8 @@ struct Patcher<'s, 'a> {
     new_slots: std::cell::RefCell<Vec<(u32, Resolved, u64)>>,
     tls_assigned: std::cell::RefCell<FastMap<(u64, u64, bool), u32>>,
     new_tls_slots: std::cell::RefCell<Vec<(u32, Resolved, bool)>>,
+    tls_ld_slot: std::cell::Cell<u32>,
+    new_tls_ld: std::cell::Cell<Option<u32>>,
     text_used: std::cell::Cell<u64>,
     plt_assigned: std::cell::RefCell<FastMap<u32, u64>>,
     new_plts: std::cell::RefCell<Vec<(u64, u64)>>,
@@ -335,6 +343,21 @@ impl<'s, 'a> Patcher<'s, 'a> {
         self.got_used.set(slot + slots_needed);
         self.tls_assigned.borrow_mut().insert(key, slot);
         self.new_tls_slots.borrow_mut().push((slot, resolved, gd));
+        Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
+    }
+
+    fn tls_ld_or_new(&self) -> Option<i64> {
+        let existing = self.tls_ld_slot.get();
+        if existing != state::NONE {
+            return Some((self.header.got_start + existing as u64 * GOT_ENTRY_BYTES) as i64);
+        }
+        let slot = self.got_used.get();
+        if slot + 2 > self.header.got_capacity {
+            return None;
+        }
+        self.got_used.set(slot + 2);
+        self.tls_ld_slot.set(slot);
+        self.new_tls_ld.set(Some(slot));
         Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
     }
 
@@ -883,11 +906,22 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
                     continue;
                 }
-                if sym.kind() == elf::STT_FUNC
-                    && let Some(&address) = by_key.get(&(state::symbol_key(name, b""), state::symbol_check(name, b"")))
-                    && let Some(&(_, slot)) = old.get(&address)
-                {
-                    self.trampoline(address, slot as u64, target, name, patch)?;
+                if sym.kind() == elf::STT_FUNC {
+                    let hash = state::symbol_key(name, b"");
+                    let check = state::symbol_check(name, b"");
+                    if let Some(&address) = by_key.get(&(hash, check))
+                        && let Some(&(_, slot)) = old.get(&address)
+                    {
+                        self.trampoline(address, slot as u64, target, name, patch)?;
+                    } else if entry.record.functions_count == 0 {
+                        if let Some(record) = self.record(name, b"")
+                            && record.kind == state::SYMBOL_DEFINED
+                        {
+                            self.trampoline(record.value, record.slot as u64, target, name, patch)?;
+                        } else if let Some((_, address, _)) = self.state.address_by_hash(hash, check) {
+                            self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                        }
+                    }
                 }
             }
         }
@@ -1068,6 +1102,17 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
             }
         }
     }
+    if let Some(slot) = patcher.new_tls_ld.get() {
+        let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
+        let mut pair = [0u8; 16];
+        if is_shared {
+            patch.dynamics.1.push((at, R_X86_64_DTPMOD64 as u64, 0));
+        } else {
+            pair[..8].copy_from_slice(&1u64.to_le_bytes());
+        }
+        patch.push_write(at, &pair);
+        patcher.header.tls_ld = slot;
+    }
     patcher.header.got_slots = patcher.got_used.get();
     patch.reused = changed.iter().flat_map(|entry| entry.reused.iter().copied()).collect();
     patch.reused.sort_unstable();
@@ -1241,6 +1286,8 @@ pub fn try_patch(
         new_slots: std::cell::RefCell::new(Vec::new()),
         tls_assigned: std::cell::RefCell::new(FastMap::default()),
         new_tls_slots: std::cell::RefCell::new(Vec::new()),
+        tls_ld_slot: std::cell::Cell::new(old.header.tls_ld),
+        new_tls_ld: std::cell::Cell::new(None),
         text_used: std::cell::Cell::new(old.header.grow_text[2]),
         plt_assigned: std::cell::RefCell::new(FastMap::default()),
         new_plts: std::cell::RefCell::new(Vec::new()),
@@ -1367,6 +1414,8 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         new_slots: std::cell::RefCell::new(Vec::new()),
         tls_assigned: std::cell::RefCell::new(FastMap::default()),
         new_tls_slots: std::cell::RefCell::new(Vec::new()),
+        tls_ld_slot: std::cell::Cell::new(old.header.tls_ld),
+        new_tls_ld: std::cell::Cell::new(None),
         text_used: std::cell::Cell::new(old.header.grow_text[2]),
         plt_assigned: std::cell::RefCell::new(FastMap::default()),
         new_plts: std::cell::RefCell::new(Vec::new()),

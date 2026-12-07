@@ -801,36 +801,6 @@ pub fn content_hashes(blobs: &[&[u8]]) -> Vec<u64> {
     hashes
 }
 
-pub fn content_hashes_serial(blobs: &[&[u8]]) -> Vec<u64> {
-    if blobs.is_empty() {
-        return Vec::new();
-    }
-    let total_bytes: usize = blobs.iter().map(|blob| blob.len()).sum();
-    if total_bytes < HASH_PARALLEL_MIN_BYTES {
-        return blobs
-            .iter()
-            .map(|bytes| (fast_chunk_hash(bytes) ^ bytes.len() as u64) & HASH_HIGH_MASK)
-            .collect();
-    }
-    blobs
-        .iter()
-        .map(|bytes| {
-            let mut acc = M0 ^ bytes.len() as u64;
-            let mut start = 0;
-            loop {
-                let end = (start + HASH_CHUNK_BYTES).min(bytes.len());
-                let digest = fast_chunk_hash(&bytes[start.min(bytes.len())..end]);
-                acc = (acc ^ digest).wrapping_mul(M3).rotate_left(29);
-                start += HASH_CHUNK_BYTES;
-                if start >= bytes.len() {
-                    break;
-                }
-            }
-            (acc ^ (acc >> 31)) & HASH_HIGH_MASK
-        })
-        .collect()
-}
-
 pub fn symbol_key(name: &[u8], version: &[u8]) -> u64 {
     hash_bytes(&[name, version])
 }
@@ -845,6 +815,15 @@ const TEMPORARY_PREFIX: &str = "rustc";
 const OBJECT_SUFFIX: &str = ".o";
 const TEMPORARY_COMPONENT_BYTES: usize = 11;
 
+fn is_temp_component(component: &str) -> bool {
+    component.len() >= TEMPORARY_COMPONENT_BYTES.saturating_sub(1)
+        && component.len() <= TEMPORARY_COMPONENT_BYTES + 5
+        && component.starts_with(TEMPORARY_PREFIX)
+        && component
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 fn normalize(argument: &str) -> String {
     if argument.ends_with(OBJECT_SUFFIX) && !argument.starts_with('-') {
         return OBJECT_SUFFIX.to_string();
@@ -852,20 +831,32 @@ fn normalize(argument: &str) -> String {
     if argument.starts_with("-plugin-opt") || argument.starts_with("--plugin-opt") {
         return String::new();
     }
+    if argument.starts_with("--version-script=") || argument.starts_with("-version-script=") {
+        return "--version-script=<version-script>".to_string();
+    }
     argument
         .split('/')
-        .map(|component| {
-            let temporary = component.len() == TEMPORARY_COMPONENT_BYTES
-                && component.starts_with(TEMPORARY_PREFIX)
-                && component.bytes().all(|byte| byte.is_ascii_alphanumeric());
-            if temporary { "rustc######" } else { component }
-        })
+        .map(|component| if is_temp_component(component) { "rustc######" } else { component })
         .collect::<Vec<_>>()
         .join("/")
 }
 
 pub fn fingerprint(arguments: &[String]) -> u64 {
-    let normalized: Vec<String> = arguments.iter().map(|argument| normalize(argument)).collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(arguments.len());
+    let mut skip_version_script = false;
+    for argument in arguments {
+        if skip_version_script {
+            skip_version_script = false;
+            normalized.push("<version-script>".to_string());
+            continue;
+        }
+        if argument == "--version-script" || argument == "-version-script" {
+            skip_version_script = true;
+            normalized.push("--version-script".to_string());
+            continue;
+        }
+        normalized.push(normalize(argument));
+    }
     let parts: Vec<&[u8]> = normalized.iter().map(|argument| argument.as_bytes()).collect();
     hash_bytes(&parts)
 }
