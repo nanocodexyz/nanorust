@@ -1,0 +1,201 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::CString;
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut u8, symbol: *const i8) -> *mut u8;
+}
+
+#[repr(C)]
+pub struct Pair {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+fn to_u128(lo: u64, hi: u64) -> u128 {
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
+fn from_u128(value: u128) -> Pair {
+    Pair {
+        lo: value as u64,
+        hi: (value >> 64) as u64,
+    }
+}
+
+extern "C" fn jit_udivti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Pair {
+    from_u128(to_u128(a_lo, a_hi) / to_u128(b_lo, b_hi))
+}
+
+extern "C" fn jit_divti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Pair {
+    from_u128((to_u128(a_lo, a_hi) as i128 / to_u128(b_lo, b_hi) as i128) as u128)
+}
+
+extern "C" fn jit_umodti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Pair {
+    from_u128(to_u128(a_lo, a_hi) % to_u128(b_lo, b_hi))
+}
+
+extern "C" fn jit_modti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> Pair {
+    from_u128((to_u128(a_lo, a_hi) as i128 % to_u128(b_lo, b_hi) as i128) as u128)
+}
+
+extern "C" fn jit_floattidf(lo: u64, hi: u64) -> f64 {
+    to_u128(lo, hi) as i128 as f64
+}
+
+extern "C" fn jit_floattisf(lo: u64, hi: u64) -> f32 {
+    to_u128(lo, hi) as i128 as f32
+}
+
+extern "C" fn jit_floatuntidf(lo: u64, hi: u64) -> f64 {
+    to_u128(lo, hi) as f64
+}
+
+extern "C" fn jit_floatuntisf(lo: u64, hi: u64) -> f32 {
+    to_u128(lo, hi) as f32
+}
+
+extern "C" fn jit_fixdfti(value: f64) -> Pair {
+    from_u128(value as i128 as u128)
+}
+
+extern "C" fn jit_fixunsdfti(value: f64) -> Pair {
+    from_u128(value as u128)
+}
+
+extern "C" fn jit_floor(x: f64) -> f64 {
+    x.floor()
+}
+
+extern "C" fn jit_floorf(x: f32) -> f32 {
+    x.floor()
+}
+
+extern "C" fn jit_ceil(x: f64) -> f64 {
+    x.ceil()
+}
+
+extern "C" fn jit_ceilf(x: f32) -> f32 {
+    x.ceil()
+}
+
+extern "C" fn jit_trunc(x: f64) -> f64 {
+    x.trunc()
+}
+
+extern "C" fn jit_truncf(x: f32) -> f32 {
+    x.trunc()
+}
+
+extern "C" fn jit_roundeven(x: f64) -> f64 {
+    x.round_ties_even()
+}
+
+extern "C" fn jit_roundevenf(x: f32) -> f32 {
+    x.round_ties_even()
+}
+
+extern "C" fn jit_fmod(x: f64, y: f64) -> f64 {
+    x % y
+}
+
+extern "C" fn jit_fmodf(x: f32, y: f32) -> f32 {
+    x % y
+}
+
+extern "C" fn jit_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    dst
+}
+
+extern "C" fn jit_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::copy(src, dst, len) };
+    }
+    dst
+}
+
+extern "C" fn jit_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::write_bytes(dst, value as u8, len) };
+    }
+    dst
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TlsDesc {
+    pub engine_id: u64,
+    pub data_id: u32,
+    pub init_len: u32,
+    pub init_ptr: *const u8,
+}
+
+type TlsMap = BTreeMap<(u64, u32), Box<[u8]>>;
+
+thread_local! {
+    static TLS_STORAGE: RefCell<TlsMap> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
+    let desc = unsafe { *desc };
+    TLS_STORAGE.with(|storage| {
+        let mut map = storage.borrow_mut();
+        let entry = map.entry((desc.engine_id, desc.data_id)).or_insert_with(|| {
+            let len = (desc.init_len as usize).max(1);
+            let mut buf = vec![0u8; len].into_boxed_slice();
+            if desc.init_len > 0 && !desc.init_ptr.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(desc.init_ptr, buf.as_mut_ptr(), desc.init_len as usize);
+                }
+            }
+            buf
+        });
+        entry.as_mut_ptr()
+    })
+}
+
+pub fn cleanup_tls_for_engine(engine_id: u64) {
+    TLS_STORAGE.with(|storage| {
+        storage.borrow_mut().retain(|&(id, _), _| id != engine_id);
+    });
+}
+
+pub fn builtin_symbol(name: &str) -> Option<usize> {
+    let addr = match name {
+        "__udivti3" => jit_udivti3 as *const () as usize,
+        "__divti3" => jit_divti3 as *const () as usize,
+        "__umodti3" => jit_umodti3 as *const () as usize,
+        "__modti3" => jit_modti3 as *const () as usize,
+        "__floattidf" => jit_floattidf as *const () as usize,
+        "__floattisf" => jit_floattisf as *const () as usize,
+        "__floatuntidf" => jit_floatuntidf as *const () as usize,
+        "__floatuntisf" => jit_floatuntisf as *const () as usize,
+        "__fixdfti" => jit_fixdfti as *const () as usize,
+        "__fixunsdfti" => jit_fixunsdfti as *const () as usize,
+        "floor" => jit_floor as *const () as usize,
+        "floorf" => jit_floorf as *const () as usize,
+        "ceil" => jit_ceil as *const () as usize,
+        "ceilf" => jit_ceilf as *const () as usize,
+        "trunc" => jit_trunc as *const () as usize,
+        "truncf" => jit_truncf as *const () as usize,
+        "roundeven" => jit_roundeven as *const () as usize,
+        "roundevenf" => jit_roundevenf as *const () as usize,
+        "fmod" => jit_fmod as *const () as usize,
+        "fmodf" => jit_fmodf as *const () as usize,
+        "memcpy" => jit_memcpy as *const () as usize,
+        "memmove" => jit_memmove as *const () as usize,
+        "memset" => jit_memset as *const () as usize,
+        "__tls_get_addr" => jit_tls_get_addr as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+pub fn dlsym_default(name: &str) -> Option<usize> {
+    let c_name = CString::new(name).ok()?;
+    let ptr = unsafe { dlsym(std::ptr::null_mut(), c_name.as_ptr()) };
+    if ptr.is_null() { None } else { Some(ptr as usize) }
+}

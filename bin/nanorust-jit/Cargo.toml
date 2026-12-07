@@ -1,0 +1,17 @@
+[package]
+name = "nanorust-jit-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nanorust-jit"
+path = "src/main.rs"
+
+[dependencies]
+nanorust-backend = { path = "../../crates/backend" }
+nanorust-interp = { path = "../../crates/interp" }
+nanorust-ir = { path = "../../crates/ir" }
+nanorust-jit = { path = "../../crates/jit" }
+nanorust-sim-core = { path = "../../crates/sim-core" }
+nanorust-template = { path = "../../crates/template" }
