@@ -13,6 +13,7 @@ pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 pub const SPILL_SPAN_BIAS: u64 = 16;
 pub const SPILL_SPAN_CAP: u64 = 128;
 pub const COLD_PROPAGATE_PASSES_MAX: usize = 8;
+pub const HINT_PROPAGATE_PASSES: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct MachineEnv {
@@ -107,9 +108,12 @@ pub struct Allocator {
     hint_preg: Vec<u8>,
     hint_vreg: Vec<u32>,
     hint_param: Vec<u32>,
+    hint_entry: Vec<u32>,
     hint_preg_weight: Vec<u64>,
     hint_vreg_weight: Vec<u64>,
     hint_param_weight: Vec<u64>,
+    hint_entry_weight: Vec<u64>,
+    copy_edges: Vec<(u32, u32, u64)>,
     block_cold: Vec<bool>,
     dfs_state: Vec<u8>,
     dfs_stack: Vec<(u32, usize)>,
@@ -769,13 +773,35 @@ impl Allocator {
                 let inst = self.operand_inst[self.refs[index] as usize];
                 uses = uses.saturating_add(self.loop_weight[self.inst_block[inst as usize] as usize]);
             }
+            self.use_weight[vreg] = uses;
+        }
+        for block in 0..block_count {
+            let bw = self.loop_weight[block];
+            for param in func.block_params(block as u32) {
+                self.use_weight[param.index()] = self.use_weight[param.index()].saturating_add(bw);
+            }
+            for edge in func.block_edges(block as u32) {
+                let ew = if edge.block <= block as u32 {
+                    bw
+                } else {
+                    bw.min(self.loop_weight[edge.block as usize])
+                };
+                for arg in func.edge_args_of(edge) {
+                    self.use_weight[arg.index()] = self.use_weight[arg.index()].saturating_add(ew);
+                }
+            }
+        }
+        for vreg in 0..vreg_count {
+            if self.start[vreg] == POSITION_NONE {
+                continue;
+            }
+            let uses = self.use_weight[vreg];
             let length: u64 = self.ranges[self.vreg_ranges(vreg as u32)]
                 .iter()
                 .map(|(from, to)| u64::from(to - from) + 1)
                 .sum();
             let denom = length.saturating_add(SPILL_SPAN_BIAS).min(SPILL_SPAN_CAP);
             self.weight[vreg] = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
-            self.use_weight[vreg] = uses;
         }
     }
 
@@ -784,9 +810,12 @@ impl Allocator {
         reset(&mut self.hint_preg, vreg_count, PREG_NONE);
         reset(&mut self.hint_vreg, vreg_count, VREG_NONE);
         reset(&mut self.hint_param, vreg_count, VREG_NONE);
+        reset(&mut self.hint_entry, vreg_count, VREG_NONE);
         reset(&mut self.hint_preg_weight, vreg_count, 0);
         reset(&mut self.hint_vreg_weight, vreg_count, 0);
         reset(&mut self.hint_param_weight, vreg_count, 0);
+        reset(&mut self.hint_entry_weight, vreg_count, 0);
+        self.copy_edges.clear();
         for (inst_index, inst) in func.insts.iter().enumerate() {
             let Some((dst, src)) = inst.copy_regs() else {
                 continue;
@@ -806,6 +835,9 @@ impl Allocator {
                     }
                 }
                 (Reg::Virtual(dst), Reg::Virtual(src)) => {
+                    if dst != src {
+                        self.copy_edges.push((dst.0, src.0, w));
+                    }
                     if w > self.hint_vreg_weight[dst.index()] {
                         self.hint_vreg[dst.index()] = src.0;
                         self.hint_vreg_weight[dst.index()] = w;
@@ -824,6 +856,9 @@ impl Allocator {
                 let w = if edge.block <= block { base.saturating_mul(4) } else { base };
                 let params = func.block_params(edge.block);
                 for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                    if param != arg {
+                        self.copy_edges.push((param.0, arg.0, w));
+                    }
                     if w > self.hint_vreg_weight[param.index()] {
                         self.hint_vreg[param.index()] = arg.0;
                         self.hint_vreg_weight[param.index()] = w;
@@ -832,9 +867,84 @@ impl Allocator {
                         self.hint_param[arg.index()] = param.0;
                         self.hint_param_weight[arg.index()] = w;
                     }
+                    if edge.block > block && base > self.hint_entry_weight[param.index()] {
+                        self.hint_entry[param.index()] = arg.0;
+                        self.hint_entry_weight[param.index()] = base;
+                    }
                 }
             }
         }
+        for _ in 0..HINT_PROPAGATE_PASSES {
+            let mut changed = false;
+            for index in 0..self.copy_edges.len() {
+                let (a, b, w) = self.copy_edges[index];
+                let pa = self.hint_preg[a as usize];
+                if pa != PREG_NONE {
+                    let pw = self.hint_preg_weight[a as usize].min(w);
+                    if pw > self.hint_preg_weight[b as usize]
+                        && self.start[b as usize] != POSITION_NONE
+                        && self.vreg_accepts_preg(b, PReg::from_index(pa as usize))
+                    {
+                        self.hint_preg[b as usize] = pa;
+                        self.hint_preg_weight[b as usize] = pw;
+                        changed = true;
+                    }
+                }
+                let pb = self.hint_preg[b as usize];
+                if pb != PREG_NONE {
+                    let pw = self.hint_preg_weight[b as usize].min(w);
+                    if pw > self.hint_preg_weight[a as usize]
+                        && self.start[a as usize] != POSITION_NONE
+                        && self.vreg_accepts_preg(a, PReg::from_index(pb as usize))
+                    {
+                        self.hint_preg[a as usize] = pb;
+                        self.hint_preg_weight[a as usize] = pw;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn vreg_accepts_preg(&self, vreg: u32, preg: PReg) -> bool {
+        let ranges = &self.ranges[self.vreg_ranges(vreg)];
+        if ranges.is_empty() {
+            return false;
+        }
+        let fixed = &self.fixed[preg.index()];
+        if fixed.last().is_some_and(|last| last.1 >= ranges[0].0) {
+            for &(from, to) in ranges {
+                let at = fixed.partition_point(|entry| entry.1 < from);
+                if at < fixed.len() && fixed[at].0 <= to {
+                    return false;
+                }
+            }
+        }
+        let clobbers = &self.clobber_points[preg.index()];
+        if clobbers.last().is_some_and(|last| last.0 >= ranges[0].0) {
+            for &(from, to) in ranges {
+                let at = clobbers.partition_point(|&(pos, _)| pos < from);
+                if at < clobbers.len() && clobbers[at].0 <= to {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn vreg_union_conflict(&self, vreg: u32, preg: PReg) -> bool {
+        let ranges = &self.ranges[self.vreg_ranges(vreg)];
+        if ranges.is_empty() || self.union_end[preg.index()] < ranges[0].0 {
+            return false;
+        }
+        let union = &self.union[preg.index()];
+        ranges.iter().any(|&(from, to)| {
+            let at = union.partition_point(|entry| entry.1 < from);
+            at < union.len() && union[at].0 <= to
+        })
     }
 
     fn fixed_conflict(&self, preg: PReg) -> bool {
@@ -1053,8 +1163,8 @@ impl Allocator {
         }
     }
 
-    fn hinted(&self, vreg: u32, class: RegClass) -> [Option<PReg>; 3] {
-        let mut out = [None, None, None];
+    fn hinted(&self, vreg: u32, class: RegClass) -> [Option<PReg>; 4] {
+        let mut out = [None, None, None, None];
         let hint = self.hint_preg[vreg as usize];
         if hint != PREG_NONE {
             let preg = PReg::from_index(hint as usize);
@@ -1062,7 +1172,11 @@ impl Allocator {
                 out[0] = Some(preg);
             }
         }
-        for (slot, other) in [(1, self.hint_param[vreg as usize]), (2, self.hint_vreg[vreg as usize])] {
+        for (slot, other) in [
+            (1, self.hint_param[vreg as usize]),
+            (2, self.hint_vreg[vreg as usize]),
+            (3, self.hint_entry[vreg as usize]),
+        ] {
             if other != VREG_NONE
                 && let Home::Reg(preg) = self.homes[other as usize]
                 && preg.class() == class
@@ -1086,6 +1200,35 @@ impl Allocator {
                 return;
             }
         }
+        let partner = {
+            let p = self.hint_param[vreg as usize];
+            let v = self.hint_vreg[vreg as usize];
+            let pw = if p != VREG_NONE && self.homes[p as usize] == Home::Unassigned && self.start[p as usize] != POSITION_NONE {
+                self.hint_param_weight[vreg as usize]
+            } else {
+                0
+            };
+            let vw = if v != VREG_NONE && self.homes[v as usize] == Home::Unassigned && self.start[v as usize] != POSITION_NONE {
+                self.hint_vreg_weight[vreg as usize]
+            } else {
+                0
+            };
+            if pw >= vw && pw > 0 {
+                Some(p)
+            } else if vw > 0 {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        if let Some(partner) = partner {
+            for &preg in order {
+                if self.free_for(preg) && self.vreg_accepts_preg(partner, preg) && !self.vreg_union_conflict(partner, preg) {
+                    self.assign(vreg, preg, to);
+                    return;
+                }
+            }
+        }
         for &preg in order {
             if self.free_for(preg) {
                 self.assign(vreg, preg, to);
@@ -1105,24 +1248,31 @@ impl Allocator {
                 }
             }
         }
-        if let Some((cost, _, preg)) = saved
-            && cost < self.use_weight[vreg as usize]
-        {
-            self.record_saves(vreg, preg);
-            self.assign(vreg, preg, to);
-            return;
-        }
         let own_weight = self.weight[vreg as usize];
         let own_uses = self.use_weight[vreg as usize];
-        match self.cheapest_eviction_with_saves(class, order, from, own_uses) {
-            Some((cost, preg, needs_save)) if cost < own_weight => {
+        let saved_candidate = saved
+            .filter(|&(cost, _, _)| cost < own_uses)
+            .map(|(cost, _, preg)| (cost.saturating_mul(SPILL_WEIGHT_SCALE) / SPILL_SPAN_CAP, preg));
+        let evict_candidate = self
+            .cheapest_eviction_with_saves(class, order, from, own_uses)
+            .filter(|&(cost, _, _)| cost < own_weight);
+        match (saved_candidate, evict_candidate) {
+            (Some((save_penalty, save_preg)), Some((evict_cost, _, _))) if save_penalty <= evict_cost => {
+                self.record_saves(vreg, save_preg);
+                self.assign(vreg, save_preg, to);
+            }
+            (Some((_, save_preg)), None) => {
+                self.record_saves(vreg, save_preg);
+                self.assign(vreg, save_preg, to);
+            }
+            (_, Some((_, preg, needs_save))) => {
                 self.evict(func, out, preg, from);
                 if needs_save {
                     self.record_saves(vreg, preg);
                 }
                 self.assign(vreg, preg, to);
             }
-            _ => self.spill(func, out, vreg, from),
+            (None, None) => self.spill(func, out, vreg, from),
         }
     }
 
@@ -1167,6 +1317,7 @@ impl Allocator {
         };
         if let Some(preg) = held {
             self.union[preg.index()].retain(|entry| entry.2 != vreg);
+            self.union_end[preg.index()] = self.union[preg.index()].last().map_or(0, |entry| entry.1);
         }
         let slot = self.spill_slot(class, self.start[vreg as usize], self.end[vreg as usize], out);
         self.homes[vreg as usize] = Home::Spilled { slot };
@@ -1230,7 +1381,53 @@ impl Allocator {
         let order = &env.order[class.index()];
         self.current.clear();
         self.current.push((from, to));
-        let mut chosen: Option<PReg> = order.iter().copied().find(|preg| self.free_for(*preg));
+        let mut chosen: Option<PReg> = None;
+        let inst = self.operand_inst[operand as usize];
+        if let Some((dst, src)) = func.insts[inst as usize].copy_regs() {
+            let other = if dst == Reg::Virtual(vreg) {
+                Some(src)
+            } else if src == Reg::Virtual(vreg) {
+                Some(dst)
+            } else {
+                None
+            };
+            let other_preg = match other {
+                Some(Reg::Physical(p)) => Some(p),
+                Some(Reg::Virtual(u)) => match self.homes[u.index()] {
+                    Home::Reg(p) => Some(p),
+                    Home::Spilled { .. } => {
+                        let s = self.operand_starts[inst as usize] as usize;
+                        let e = self.operand_starts[inst as usize + 1] as usize;
+                        (s..e)
+                            .find(|&i| {
+                                i != operand as usize && self.operands[i].reg == Reg::Virtual(u) && self.operand_pregs[i] != PREG_NONE
+                            })
+                            .map(|i| PReg::from_index(self.operand_pregs[i] as usize))
+                    }
+                    Home::Unassigned => None,
+                },
+                None => None,
+            };
+            if let Some(preg) = other_preg
+                && preg.class() == class
+                && order.contains(&preg)
+                && self.free_for(preg)
+            {
+                chosen = Some(preg);
+            }
+        }
+        if chosen.is_none() {
+            let hint = self.hint_preg[vreg.index()];
+            if hint != PREG_NONE {
+                let preg = PReg::from_index(hint as usize);
+                if preg.class() == class && order.contains(&preg) && self.free_for(preg) {
+                    chosen = Some(preg);
+                }
+            }
+        }
+        if chosen.is_none() {
+            chosen = order.iter().copied().find(|preg| self.free_for(*preg));
+        }
         if chosen.is_none() {
             let (_, preg) = self
                 .cheapest_eviction(class, order, from)
@@ -1245,21 +1442,42 @@ impl Allocator {
 
     fn save_around_clobbers<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
         let mut slots: Vec<(u32, u32)> = Vec::new();
+        let mut active: Vec<(u32, u32, u32)> = Vec::new();
+        for index in 0..self.call_saves.len() {
+            let (vreg, _) = self.call_saves[index];
+            if !matches!(self.homes[vreg as usize], Home::Reg(_)) {
+                continue;
+            }
+            if !active.iter().any(|&(_, _, owner)| owner == vreg) {
+                active.push((self.start[vreg as usize], self.end[vreg as usize], vreg));
+            }
+        }
+        active.sort_unstable();
+        let mut call_slot_ends: Vec<(RegClass, u32, u32)> = Vec::new();
+        for (from, to, vreg) in active {
+            let class = func.vreg_classes[vreg as usize];
+            let slot = if let Some(entry) = call_slot_ends.iter_mut().find(|entry| entry.0 == class && entry.1 < from) {
+                entry.1 = to;
+                entry.2
+            } else {
+                let slot = out.spill_slots;
+                out.spill_slots += 1;
+                self.slot_ends.push((class, POSITION_NONE));
+                call_slot_ends.push((class, to, slot));
+                slot
+            };
+            slots.push((vreg, slot));
+        }
         for index in 0..self.call_saves.len() {
             let (vreg, inst) = self.call_saves[index];
             let Home::Reg(preg) = self.homes[vreg as usize] else {
                 continue;
             };
-            let slot = match slots.iter().find(|(owner, _)| *owner == vreg) {
-                Some(&(_, slot)) => slot,
-                None => {
-                    let slot = out.spill_slots;
-                    out.spill_slots += 1;
-                    self.slot_ends.push((func.vreg_classes[vreg as usize], POSITION_NONE));
-                    slots.push((vreg, slot));
-                    slot
-                }
-            };
+            let slot = slots
+                .iter()
+                .find(|(owner, _)| *owner == vreg)
+                .expect("call-saved vreg has a slot")
+                .1;
             let class = func.vreg_classes[vreg as usize];
             out.edits.push(Edit {
                 inst,
@@ -1395,7 +1613,11 @@ impl Allocator {
                         .map_or(Location::Slot(out.spill_slots), Location::Reg),
                 };
                 resolve_parallel(&mut self.edge_pending, scratch, &mut self.edge_out);
-                if scratch == Location::Slot(out.spill_slots) && self.edge_out.iter().any(|item| item.to == scratch) {
+                if let Location::Reg(preg) = scratch
+                    && self.edge_out.iter().any(|item| item.from == scratch || item.to == scratch)
+                {
+                    out.used.insert(preg);
+                } else if scratch == Location::Slot(out.spill_slots) && self.edge_out.iter().any(|item| item.to == scratch) {
                     out.spill_slots += 1;
                 }
                 for item in &self.edge_out {
