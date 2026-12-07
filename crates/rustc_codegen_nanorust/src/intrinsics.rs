@@ -307,6 +307,7 @@ pub fn lower_intrinsic<'tcx>(
                 let catch_sig = fx.mcx.module.add_sig(nanorust_ir::Signature::new(&[Type::Ptr, Type::Ptr], &[]));
                 let normal = fx.b.create_block();
                 let pad = fx.b.create_block();
+                assert_ne!(normal, pad);
                 let exception = fx.b.append_block_param(pad, Type::Ptr);
                 fx.b.set_cold(pad);
                 fx.b.set_catch(pad);

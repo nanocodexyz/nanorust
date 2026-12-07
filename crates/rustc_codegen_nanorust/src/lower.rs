@@ -192,12 +192,13 @@ fn prune_elided_cleanup_reachability(
     mir: &Body<'_>,
     mono_reachable: &rustc_index::bit_set::DenseBitSet<BasicBlock>,
     empty_cleanup: &[bool],
+    worklist: &mut Vec<BasicBlock>,
 ) -> rustc_index::bit_set::DenseBitSet<BasicBlock> {
     let mut visited = rustc_index::bit_set::DenseBitSet::new_empty(mir.basic_blocks.len());
     if !mono_reachable.contains(START_BLOCK) {
         return visited;
     }
-    let mut worklist = Vec::with_capacity(mir.basic_blocks.len().min(64));
+    worklist.clear();
     visited.insert(START_BLOCK);
     worklist.push(START_BLOCK);
     while let Some(bb) = worklist.pop() {
@@ -303,8 +304,25 @@ pub const CANARY_ASSERT_IGNORES_UNWIND: &str = "assert-ignores-unwind";
 pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<()> {
     let tcx = mcx.tcx;
     let func = mcx.get_func(instance)?;
+    if mcx.try_replay_cached_body(func, instance)? {
+        if verify_ir_enabled()
+            && let Err(error) = nanorust_ir::verify_function_scratch(&mcx.module, func, &mut mcx.verify)
+        {
+            let text = nanorust_ir::print_function(&mcx.module, func);
+            mcx.tcx.dcx().fatal(format!(
+                "nanorust: lowering produced invalid IR: {error}
+{text}"
+            ));
+        }
+        return Ok(());
+    }
+    let precompiled_before = mcx.precompiled.len();
     if let Some(body) = crate::front::body(mcx, instance) {
-        return mcx_define(mcx, func, body);
+        mcx_define(mcx, func, body)?;
+        if mcx.precompiled.len() == precompiled_before && mcx.should_cache_body(instance) {
+            mcx.record_cached_body(func, instance);
+        }
+        return Ok(());
     }
     let mir = mcx.instance_mir(instance.def);
     let fn_abi = mcx.fn_abi(instance);
@@ -324,6 +342,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     scratch.pads.clear();
     scratch.terminate_pads.clear();
     scratch.empty_cleanup.clear();
+    scratch.worklist.clear();
     scratch.const_locals.clear();
     scratch.mono_tys.clear();
     scratch.call_args.clear();
@@ -336,6 +355,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     let mut const_stores = std::mem::take(&mut scratch.const_stores);
     let mut const_operands = std::mem::take(&mut scratch.const_operands);
     let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
+    let mut worklist = std::mem::take(&mut scratch.worklist);
     let lcx = mcx.lcx;
     let mut fx = FunctionCx {
         mcx,
@@ -368,6 +388,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         &mut const_stores,
         &mut const_operands,
         &mut const_disqualified,
+        &mut worklist,
     );
     let FunctionCx {
         mcx,
@@ -406,6 +427,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         pads,
         terminate_pads,
         empty_cleanup,
+        worklist,
         const_locals,
         mono_tys,
         call_args,
@@ -413,7 +435,11 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         switch_cases,
     };
     result?;
-    mcx_define(mcx, func, body.expect("ok result produced body"))
+    mcx_define(mcx, func, body.expect("ok result produced body"))?;
+    if mcx.precompiled.len() == precompiled_before && mcx.should_cache_body(instance) {
+        mcx.record_cached_body(func, instance);
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_ir_enabled() -> bool {
@@ -536,6 +562,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         const_stores_buf: &mut Vec<u32>,
         const_operands_buf: &mut Vec<Option<&'tcx ConstOperand<'tcx>>>,
         const_disqualified_buf: &mut Vec<bool>,
+        worklist: &mut Vec<BasicBlock>,
     ) -> R<()> {
         let mir = self.mir;
         let local_count = mir.local_decls.len();
@@ -641,7 +668,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         } else {
             let mono = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
             if self.mcx.unwind && self.empty_cleanup.iter().any(|&v| v) {
-                Some(prune_elided_cleanup_reachability(mir, &mono, &self.empty_cleanup))
+                Some(prune_elided_cleanup_reachability(mir, &mono, &self.empty_cleanup, worklist))
             } else {
                 Some(mono)
             }
@@ -1334,10 +1361,34 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         let tcx = self.tcx;
         let incoming = self.caller_location.map(Ok);
         mir.caller_location_span(source_info, incoming, tcx, |span| {
-            let location = tcx.span_as_caller_location(span);
+            let location = self.mcx.caller_location_const(span);
             let loc_ty = self.mcx.caller_location_ty();
             crate::constant::lower_const_value(self, location, loc_ty)
         })
+    }
+
+    pub fn invoke_into_exclusive(
+        &mut self,
+        callee: nanorust_ir::Callee,
+        args: &[Value],
+        returns: &[Type],
+        pad: Block,
+        out: &mut Vec<Value>,
+    ) {
+        let normal = self.b.create_block();
+        assert_ne!(normal, pad);
+        self.b.invoke_into(callee, args, returns, (normal, &[]), (pad, &[]), out);
+        self.b.switch_to_block(normal);
+    }
+
+    pub fn invoke_exclusive(&mut self, callee: nanorust_ir::Callee, args: &[Value], returns: &[Type], pad: Block, cold_normal: bool) {
+        let normal = self.b.create_block();
+        assert_ne!(normal, pad);
+        if cold_normal {
+            self.b.set_cold(normal);
+        }
+        self.b.invoke(callee, args, returns, (normal, &[]), (pad, &[]));
+        self.b.switch_to_block(normal);
     }
 
     pub fn panic_lang_item(&mut self, item: LangItem, args: &[Value], span: Span) -> R<()> {
@@ -1372,16 +1423,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             let returns: &[Type] = returns_heap.as_deref().unwrap_or(&[]);
             match pad {
                 Some(pad) => {
-                    let after = self.b.create_block();
-                    self.b.set_cold(after);
-                    self.b.invoke(
-                        nanorust_ir::Callee::Direct(func),
-                        &converted[..param_len],
-                        returns,
-                        (after, &[]),
-                        (pad, &[]),
-                    );
-                    self.b.switch_to_block(after);
+                    self.invoke_exclusive(nanorust_ir::Callee::Direct(func), &converted[..param_len], returns, pad, true);
                 }
                 None => {
                     self.b.call(func, &converted[..param_len], returns);
@@ -1396,16 +1438,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             let returns = sig.return_types();
             match pad {
                 Some(pad) => {
-                    let after = self.b.create_block();
-                    self.b.set_cold(after);
-                    self.b.invoke(
-                        nanorust_ir::Callee::Direct(func),
-                        &heap_converted,
-                        &returns,
-                        (after, &[]),
-                        (pad, &[]),
-                    );
-                    self.b.switch_to_block(after);
+                    self.invoke_exclusive(nanorust_ir::Callee::Direct(func), &heap_converted, &returns, pad, true);
                 }
                 None => {
                     self.b.call(func, &heap_converted, &returns);

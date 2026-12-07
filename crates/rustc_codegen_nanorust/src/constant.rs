@@ -194,6 +194,7 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
         init: Some(DataInit::Zeros(0)),
     })?;
     mcx.allocs.insert(alloc_id, id);
+    mcx.set_data_origin(id, crate::module::DataOrigin::Alloc(alloc_id, mutability));
     mcx.todo.push(TodoItem::Alloc(alloc_id));
     Ok(id)
 }
@@ -225,6 +226,7 @@ pub fn data_for_static(mcx: &mut ModuleCx<'_>, def_id: DefId) -> R<DataId> {
         init: None,
     })?;
     mcx.statics.insert(def_id, (id, false));
+    mcx.set_data_origin(id, crate::module::DataOrigin::Static(def_id));
     Ok(id)
 }
 

@@ -250,6 +250,8 @@ impl AsyncWriter {
             let r = root.clone();
             let p = Arc::clone(&disk_present);
             let _ = std::thread::Builder::new().name("nanorust-fncache".to_string()).spawn(move || {
+                let mut by_bucket: [BucketItems; SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+                let mut touched: Vec<usize> = Vec::with_capacity(SHARD_COUNT);
                 loop {
                     let batches: Vec<Vec<PutEntry>> = {
                         let mut guard = w.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -260,14 +262,18 @@ impl AsyncWriter {
                         let take = guard.queue.len().min(16);
                         guard.queue.drain(..take).collect()
                     };
-                    let mut by_bucket: BTreeMap<usize, BucketItems> = BTreeMap::new();
+                    touched.clear();
                     for batch in batches {
                         for (bucket, key, bytes) in batch {
-                            by_bucket.entry(bucket).or_default().push((key, bytes));
+                            if by_bucket[bucket].is_empty() {
+                                touched.push(bucket);
+                            }
+                            by_bucket[bucket].push((key, bytes));
                         }
                     }
-                    for (bucket, items) in by_bucket {
-                        append_bucket(&r, &p, bucket, &items);
+                    for &bucket in &touched {
+                        append_bucket(&r, &p, bucket, &by_bucket[bucket]);
+                        by_bucket[bucket].clear();
                     }
                     let mut guard = w.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.active -= 1;
@@ -310,7 +316,7 @@ pub struct DirStore {
 }
 
 impl DirStore {
-    fn get_with<R>(&self, key: Key, mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
+    pub(crate) fn get_with<R>(&self, key: Key, mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
         if self.null {
             return None;
         }
@@ -585,6 +591,16 @@ fn sync_tier() -> bool {
     })
 }
 
+pub(crate) fn open_mono_store() -> Option<(DirStore, [u8; SALT_BYTES])> {
+    let _ = sync_tier();
+    let config = CONFIG.get_or_init(configure).as_ref()?;
+    if config.null || config.identities || config.misses_path.is_some() {
+        return None;
+    }
+    let (store, salt) = open()?;
+    Some((store, salt))
+}
+
 pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
     let _ = sync_tier();
     let config = CONFIG.get_or_init(configure).as_ref()?;
@@ -643,12 +659,15 @@ pub struct CompileOptions {
     pub threads: usize,
 }
 
-pub fn compile_owned(
+#[allow(clippy::too_many_arguments)]
+pub fn compile_owned_with_mono(
     store: &DirStore,
     salt: [u8; SALT_BYTES],
     name: &str,
     module: &mut Module,
     precompiled: &BTreeMap<String, Precompiled>,
+    mono_hits: Vec<(FuncId, CompiledFunction)>,
+    mono_misses: Vec<(FuncId, Key)>,
     options: CompileOptions,
 ) -> Result<Vec<u8>, BackendError> {
     let CompileOptions {
@@ -675,6 +694,28 @@ pub fn compile_owned(
     }
     let with_ids = identities();
     let count = module.funcs.len();
+    let mut pre_hit: Vec<Option<CompiledFunction>> = if mono_hits.is_empty() {
+        Vec::new()
+    } else {
+        let mut map: Vec<Option<CompiledFunction>> = (0..count).map(|_| None).collect();
+        for (id, code) in mono_hits {
+            if id.index() < count {
+                map[id.index()] = Some(code);
+            }
+        }
+        map
+    };
+    let miss_keys: Vec<Option<Key>> = if mono_misses.is_empty() || store.null {
+        Vec::new()
+    } else {
+        let mut map = vec![None; count];
+        for (id, key) in mono_misses {
+            if id.index() < count {
+                map[id.index()] = Some(key);
+            }
+        }
+        map
+    };
     let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(count);
     let mut ids: Vec<FnId> = Vec::new();
     if threads <= 1 {
@@ -684,6 +725,13 @@ pub fn compile_owned(
         let mut scratch = Vec::new();
         let mut pending_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
         for (index, function) in module.funcs.iter().enumerate() {
+            if let Some(code) = pre_hit.get_mut(index).and_then(Option::take) {
+                check_code(&function.name, &code)?;
+                stats.functions += 1;
+                stats.hits += 1;
+                compiled.push(Some(code));
+                continue;
+            }
             if function.body.is_none() {
                 compiled.push(None);
                 continue;
@@ -702,6 +750,12 @@ pub fn compile_owned(
                 match decoded {
                     Ok(code) => {
                         check_code(&function.name, &code)?;
+                        if let Some(mkey) = miss_keys.get(index).copied().flatten()
+                            && let Some(bytes) = crate::monoprelower::encode_record(module, func, mkey, &code)
+                            && let Some(entry) = store.record_compiled(mkey, &bytes)
+                        {
+                            pending_puts.push(entry);
+                        }
                         stats.hits += 1;
                         compiled.push(Some(code));
                         continue;
@@ -725,6 +779,12 @@ pub fn compile_owned(
                     }
                 } else {
                     stats.unencodable += 1;
+                }
+                if let Some(mkey) = miss_keys.get(index).copied().flatten()
+                    && let Some(bytes) = crate::monoprelower::encode_record(module, func, mkey, &code)
+                    && let Some(entry) = store.record_compiled(mkey, &bytes)
+                {
+                    pending_puts.push(entry);
                 }
             }
             compiled.push(Some(code));
@@ -753,6 +813,9 @@ pub fn compile_owned(
                                 break;
                             }
                             for index in start..(start + CHUNK_FUNCTIONS).min(count) {
+                                if pre_hit.get(index).is_some_and(Option::is_some) {
+                                    continue;
+                                }
                                 let function = &shared_module.funcs[index];
                                 if function.body.is_none() {
                                     continue;
@@ -771,6 +834,12 @@ pub fn compile_owned(
                                             if let Err(err) = check_code(&function.name, &code) {
                                                 done.push((index, Err(err), fnid));
                                                 continue;
+                                            }
+                                            if let Some(mkey) = miss_keys.get(index).copied().flatten()
+                                                && let Some(bytes) = crate::monoprelower::encode_record(shared_module, func, mkey, &code)
+                                                && let Some(entry) = store.record_compiled(mkey, &bytes)
+                                            {
+                                                pending_puts.push(entry);
                                             }
                                             local_stats.hits += 1;
                                             done.push((index, Ok(code), fnid));
@@ -804,6 +873,12 @@ pub fn compile_owned(
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
+                                            if let Some(mkey) = miss_keys.get(index).copied().flatten()
+                                                && let Some(bytes) = crate::monoprelower::encode_record(shared_module, func, mkey, &code)
+                                                && let Some(entry) = store.record_compiled(mkey, &bytes)
+                                            {
+                                                pending_puts.push(entry);
+                                            }
                                         }
                                         done.push((index, Ok(code), fnid));
                                     }
@@ -829,6 +904,19 @@ pub fn compile_owned(
         });
         compiled.resize_with(count, || None);
         let mut first_error: Option<(usize, BackendError)> = None;
+        for (index, slot) in pre_hit.into_iter().enumerate() {
+            if let Some(code) = slot {
+                if let Err(err) = check_code(&module.funcs[index].name, &code) {
+                    if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
+                        first_error = Some((index, err));
+                    }
+                    continue;
+                }
+                stats.functions += 1;
+                stats.hits += 1;
+                compiled[index] = Some(code);
+            }
+        }
         for (done, local_stats) in parts {
             stats.functions += local_stats.functions;
             stats.hits += local_stats.hits;

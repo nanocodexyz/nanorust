@@ -3,13 +3,14 @@ use nanorust_ir::{
     AbiParam, Block, CallConv, Data, DataId, FuncId, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, Visibility,
 };
 use rustc_abi::{HasDataLayout, TargetDataLayout, VariantIdx};
+use rustc_ast::Mutability;
 use rustc_attr_ir::LangItem;
 use rustc_attr_ir::Linkage as RLinkage;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxHasher};
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrFlags, CodegenFnAttrs};
-use rustc_middle::mir::BasicBlock;
 use rustc_middle::mir::interpret::AllocId;
+use rustc_middle::mir::{BasicBlock, ConstValue};
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RVisibility};
 use rustc_middle::ty::layout::{FnAbiError, FnAbiOf, FnAbiOfHelpers, FnAbiRequest, HasTyCtxt, HasTypingEnv, LayoutError, LayoutOfHelpers};
 use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt};
@@ -219,6 +220,7 @@ pub struct SharedQueryCache<'tcx> {
     pub base_features: u64,
     pub layouts: ShardedMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub fn_abis: ShardedMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub caller_locations: ShardedMap<Span, ConstValue>,
     pub fn_abi_extra: ShardedMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fn_ptr_abis: ShardedMap<(ty::PolyFnSig<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fields: ShardedMap<(Ty<'tcx>, rustc_abi::Layout<'tcx>, usize), rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
@@ -250,6 +252,7 @@ pub struct SharedQueryCache<'tcx> {
 pub struct QueryCache<'tcx> {
     pub layouts: FxHashMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub fn_abis: FxHashMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub caller_locations: FxHashMap<Span, ConstValue>,
     pub fn_abi_extra: FxHashMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fn_ptr_abis: FxHashMap<(ty::PolyFnSig<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fields: FieldLayouts<'tcx>,
@@ -283,11 +286,65 @@ pub struct QueryCache<'tcx> {
     pub allocs: FxHashMap<AllocId, DataId>,
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
+    pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
+    pub data_origins: Vec<Option<DataOrigin>>,
+}
+
+#[derive(Clone)]
+pub enum FuncOrigin<'tcx> {
+    Instance(Instance<'tcx>),
+    Lib { name: String, sig: Signature },
+}
+
+#[derive(Clone, Copy)]
+pub enum DataOrigin {
+    Alloc(AllocId, Mutability),
+    Static(DefId),
+}
+
+pub struct CachedBody<'tcx> {
+    body: nanorust_ir::Body,
+    funcs: Vec<FuncOrigin<'tcx>>,
+    datas: Vec<DataOrigin>,
+    sigs: Vec<Signature>,
+}
+
+pub struct LoweredCache<'tcx> {
+    shared_instances: FxHashSet<Instance<'tcx>>,
+    bodies: ShardedMap<Instance<'tcx>, std::sync::Arc<CachedBody<'tcx>>>,
+}
+
+impl<'tcx> LoweredCache<'tcx> {
+    fn for_crate(tcx: TyCtxt<'tcx>) -> Option<std::sync::Arc<Self>> {
+        let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+        if units.len() < 2 {
+            return None;
+        }
+        let mut seen: FxHashSet<Instance<'tcx>> = FxHashSet::default();
+        let mut shared_instances: FxHashSet<Instance<'tcx>> = FxHashSet::default();
+        for unit in units {
+            for item in unit.items().keys() {
+                if let MonoItem::Fn(instance) = *item
+                    && !seen.insert(instance)
+                {
+                    shared_instances.insert(instance);
+                }
+            }
+        }
+        if shared_instances.is_empty() {
+            return None;
+        }
+        Some(std::sync::Arc::new(Self {
+            shared_instances,
+            bodies: ShardedMap::default(),
+        }))
+    }
 }
 
 pub struct CachePool<'tcx> {
     caches: std::sync::Mutex<Vec<QueryCache<'tcx>>>,
     shared: std::sync::Arc<SharedQueryCache<'tcx>>,
+    lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
 }
 
 impl<'tcx> CachePool<'tcx> {
@@ -301,14 +358,24 @@ impl<'tcx> CachePool<'tcx> {
             base_features,
             ..Default::default()
         };
+        let lowered = LoweredCache::for_crate(tcx);
         Self {
             caches: std::sync::Mutex::new(Vec::new()),
             shared: std::sync::Arc::new(shared),
+            lowered,
         }
     }
 
     pub fn shared(&self) -> std::sync::Arc<SharedQueryCache<'tcx>> {
         std::sync::Arc::clone(&self.shared)
+    }
+
+    pub fn shared_ref(&self) -> &SharedQueryCache<'tcx> {
+        &self.shared
+    }
+
+    pub fn lowered(&self) -> Option<std::sync::Arc<LoweredCache<'tcx>>> {
+        self.lowered.as_ref().map(std::sync::Arc::clone)
     }
 
     pub fn take(&self) -> QueryCache<'tcx> {
@@ -339,6 +406,7 @@ pub struct LowerScratch<'tcx> {
     pub pads: FxHashMap<BasicBlock, Block>,
     pub terminate_pads: FxHashMap<(u8, Option<rustc_span::Span>), Block>,
     pub empty_cleanup: Vec<bool>,
+    pub worklist: Vec<BasicBlock>,
     pub const_locals: FxHashMap<rustc_middle::mir::Local, &'tcx rustc_middle::mir::ConstOperand<'tcx>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
@@ -356,15 +424,21 @@ pub struct ModuleCx<'tcx> {
     pub allocs: FxHashMap<AllocId, DataId>,
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
+    pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
+    pub data_origins: Vec<Option<DataOrigin>>,
     pub unwind: bool,
     pub base_features: u64,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub mono_hits: Vec<(FuncId, nanorust_backend::CompiledFunction)>,
+    pub mono_misses: Vec<(FuncId, nanorust_fncache::Key)>,
+    pub mono_prelower: Option<crate::monoprelower::MonoConfig>,
     pub local_prefix: String,
     pub verify: nanorust_ir::VerifyScratch,
     pub lower_scratch: LowerScratch<'tcx>,
     pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
     pub cache: std::cell::RefCell<QueryCache<'tcx>>,
     pub shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
+    pub lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
 }
 
 pub fn map_linkage(linkage: RLinkage, visibility: RVisibility) -> R<(Linkage, Visibility)> {
@@ -410,7 +484,7 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn new_with_cache(
         tcx: TyCtxt<'tcx>,
-        mut cache: QueryCache<'tcx>,
+        cache: QueryCache<'tcx>,
         shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
     ) -> ModuleCx<'tcx> {
         let base_features = match shared.as_ref() {
@@ -423,6 +497,30 @@ impl<'tcx> ModuleCx<'tcx> {
                 bits
             }
         };
+        let prim_layouts = match shared.as_ref() {
+            Some(s) => s.prim_layouts,
+            None => build_prim_layouts(tcx),
+        };
+        Self::new_inner(tcx, cache, base_features, prim_layouts, shared, None)
+    }
+
+    pub fn new_with_pool(tcx: TyCtxt<'tcx>, pool: &CachePool<'tcx>, use_shared: bool) -> ModuleCx<'tcx> {
+        let shared_ref = pool.shared_ref();
+        let base_features = shared_ref.base_features;
+        let prim_layouts = shared_ref.prim_layouts;
+        let shared = use_shared.then(|| pool.shared());
+        let lowered = pool.lowered();
+        Self::new_inner(tcx, pool.take(), base_features, prim_layouts, shared, lowered)
+    }
+
+    fn new_inner(
+        tcx: TyCtxt<'tcx>,
+        mut cache: QueryCache<'tcx>,
+        base_features: u64,
+        prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
+        shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
+        lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
+    ) -> ModuleCx<'tcx> {
         let lower_scratch = std::mem::take(&mut cache.lower_scratch);
         let verify = std::mem::take(&mut cache.verify);
         let instances = std::mem::take(&mut cache.instances);
@@ -431,6 +529,8 @@ impl<'tcx> ModuleCx<'tcx> {
         let allocs = std::mem::take(&mut cache.allocs);
         let todo = std::mem::take(&mut cache.todo);
         let done = std::mem::take(&mut cache.done);
+        let func_origins = std::mem::take(&mut cache.func_origins);
+        let data_origins = std::mem::take(&mut cache.data_origins);
         ModuleCx {
             tcx,
             lcx: LayoutCx(tcx),
@@ -441,18 +541,21 @@ impl<'tcx> ModuleCx<'tcx> {
             allocs,
             todo,
             done,
+            func_origins,
+            data_origins,
             unwind: tcx.sess.panic_strategy().unwinds(),
             base_features,
             precompiled: std::collections::BTreeMap::new(),
+            mono_hits: Vec::new(),
+            mono_misses: Vec::new(),
+            mono_prelower: None,
             local_prefix: String::new(),
             verify,
             lower_scratch,
-            prim_layouts: match shared.as_ref() {
-                Some(s) => s.prim_layouts,
-                None => build_prim_layouts(tcx),
-            },
+            prim_layouts,
             cache: std::cell::RefCell::new(cache),
             shared,
+            lowered,
         }
     }
 
@@ -472,7 +575,173 @@ impl<'tcx> ModuleCx<'tcx> {
         cache.todo.clear();
         cache.done = self.done;
         cache.done.clear();
+        cache.func_origins = self.func_origins;
+        cache.func_origins.clear();
+        cache.data_origins = self.data_origins;
+        cache.data_origins.clear();
         cache
+    }
+
+    pub fn caller_location_const(&self, span: Span) -> ConstValue {
+        if let Some(&value) = self.cache.borrow().caller_locations.get(&span) {
+            return value;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(value) = shared.caller_locations.get(&span)
+        {
+            self.cache.borrow_mut().caller_locations.insert(span, value);
+            return value;
+        }
+        let value = query(|| self.tcx.span_as_caller_location(span));
+        if let Some(shared) = &self.shared {
+            shared.caller_locations.insert(span, value);
+        }
+        self.cache.borrow_mut().caller_locations.insert(span, value);
+        value
+    }
+
+    #[inline]
+    pub fn set_func_origin(&mut self, id: FuncId, origin: FuncOrigin<'tcx>) {
+        let idx = id.index();
+        if idx >= self.func_origins.len() {
+            self.func_origins.resize(idx + 1, None);
+        }
+        self.func_origins[idx] = Some(origin);
+    }
+
+    #[inline]
+    pub fn set_data_origin(&mut self, id: DataId, origin: DataOrigin) {
+        let idx = id.index();
+        if idx >= self.data_origins.len() {
+            self.data_origins.resize(idx + 1, None);
+        }
+        self.data_origins[idx] = Some(origin);
+    }
+
+    #[inline]
+    pub fn should_cache_body(&self, instance: Instance<'tcx>) -> bool {
+        self.lowered
+            .as_ref()
+            .is_some_and(|cache| cache.shared_instances.contains(&instance))
+    }
+
+    pub fn try_replay_cached_body(&mut self, func: FuncId, instance: Instance<'tcx>) -> R<bool> {
+        let cached = match self.lowered.as_ref() {
+            Some(cache) if cache.shared_instances.contains(&instance) => cache.bodies.get(&instance),
+            _ => None,
+        };
+        let Some(cached) = cached else {
+            return Ok(false);
+        };
+        let mut func_map = Vec::with_capacity(cached.funcs.len());
+        for origin in &cached.funcs {
+            let mapped = match origin {
+                FuncOrigin::Instance(callee) => self.get_func(*callee)?,
+                FuncOrigin::Lib { name, sig } => {
+                    let id = self.declare_func(name, sig.clone(), Linkage::Import, Visibility::Default)?;
+                    self.set_func_origin(id, origin.clone());
+                    id
+                }
+            };
+            func_map.push(mapped);
+        }
+        let mut data_map = Vec::with_capacity(cached.datas.len());
+        for origin in &cached.datas {
+            let mapped = match *origin {
+                DataOrigin::Alloc(alloc_id, mutability) => crate::constant::data_for_alloc(self, alloc_id, mutability)?,
+                DataOrigin::Static(def_id) => crate::constant::data_for_static(self, def_id)?,
+            };
+            data_map.push(mapped);
+        }
+        let mut sig_map = Vec::with_capacity(cached.sigs.len());
+        for sig in &cached.sigs {
+            sig_map.push(self.module.add_sig(sig.clone()));
+        }
+        let mut body = cached.body.clone();
+        remap_body_ids(&mut body, &func_map, &data_map, &sig_map);
+        self.module.funcs[func.index()].body = Some(body);
+        Ok(true)
+    }
+
+    pub fn record_cached_body(&self, func: FuncId, instance: Instance<'tcx>) {
+        let Some(cache) = self.lowered.as_ref() else {
+            return;
+        };
+        if !cache.shared_instances.contains(&instance) || cache.bodies.get(&instance).is_some() {
+            return;
+        }
+        let Some(orig_body) = self.module.funcs[func.index()].body.as_ref() else {
+            return;
+        };
+        let mut body = orig_body.clone();
+        let mut func_index: FxHashMap<FuncId, FuncId> = FxHashMap::default();
+        let mut data_index: FxHashMap<DataId, DataId> = FxHashMap::default();
+        let mut sig_index: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId> = FxHashMap::default();
+        let mut funcs: Vec<FuncOrigin<'tcx>> = Vec::new();
+        let mut datas: Vec<DataOrigin> = Vec::new();
+        let mut sigs: Vec<Signature> = Vec::new();
+        let mut ok = true;
+        for inst in &mut body.insts {
+            match inst {
+                nanorust_ir::InstData::FuncAddr { func: id }
+                | nanorust_ir::InstData::Call {
+                    callee: nanorust_ir::Callee::Direct(id),
+                    ..
+                }
+                | nanorust_ir::InstData::Invoke {
+                    callee: nanorust_ir::Callee::Direct(id),
+                    ..
+                } => {
+                    if let Some(&mapped) = func_index.get(id) {
+                        *id = mapped;
+                    } else if let Some(origin) = self.func_origins.get(id.index()).and_then(Option::as_ref) {
+                        let mapped = FuncId::new(funcs.len());
+                        funcs.push(origin.clone());
+                        func_index.insert(*id, mapped);
+                        *id = mapped;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                nanorust_ir::InstData::Call {
+                    callee: nanorust_ir::Callee::Indirect(sig_id),
+                    ..
+                }
+                | nanorust_ir::InstData::Invoke {
+                    callee: nanorust_ir::Callee::Indirect(sig_id),
+                    ..
+                } => {
+                    if let Some(&mapped) = sig_index.get(sig_id) {
+                        *sig_id = mapped;
+                    } else {
+                        let mapped = nanorust_ir::SigId::new(sigs.len());
+                        sigs.push(self.module.sig(*sig_id).clone());
+                        sig_index.insert(*sig_id, mapped);
+                        *sig_id = mapped;
+                    }
+                }
+                nanorust_ir::InstData::DataAddr { data: id, .. } | nanorust_ir::InstData::TlsAddr { data: id } => {
+                    if let Some(&mapped) = data_index.get(id) {
+                        *id = mapped;
+                    } else if let Some(&origin) = self.data_origins.get(id.index()).and_then(Option::as_ref) {
+                        let mapped = DataId::new(datas.len());
+                        datas.push(origin);
+                        data_index.insert(*id, mapped);
+                        *id = mapped;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ok {
+            cache
+                .bodies
+                .insert(instance, std::sync::Arc::new(CachedBody { body, funcs, datas, sigs }));
+        }
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
@@ -1109,6 +1378,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let sig = self.signature_of(fn_abi)?;
         let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
+        self.set_func_origin(id, FuncOrigin::Instance(instance));
         if linkage != Linkage::Import {
             let summary = self.fn_attr_summary(instance.def);
             let function = &mut self.module.funcs[id.index()];
@@ -1149,7 +1419,13 @@ impl<'tcx> ModuleCx<'tcx> {
             returns: returns.iter().map(|ty| AbiParam::new(*ty)).collect(),
             variadic: None,
         };
-        self.declare_func(name, sig, Linkage::Import, Visibility::Default)
+        let origin = FuncOrigin::Lib {
+            name: name.to_string(),
+            sig: sig.clone(),
+        };
+        let id = self.declare_func(name, sig, Linkage::Import, Visibility::Default)?;
+        self.set_func_origin(id, origin);
+        Ok(id)
     }
 
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
@@ -1177,6 +1453,27 @@ impl<'tcx> ModuleCx<'tcx> {
                     let lowered = if !naked.is_empty() && naked.binary_search(&index).is_ok() {
                         let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                         crate::asm::lower_naked(self, *instance, linkage, visibility)
+                    } else if let Some(cfg) = self.mono_prelower.take() {
+                        let summary = self.fn_attr_summary(instance.def);
+                        let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
+                        let lowered =
+                            if let Some(key) = crate::monoprelower::mono_key(self, *instance, summary, linkage, visibility, cfg.prefix) {
+                                let func = self.get_func(*instance)?;
+                                if let Some(compiled) = crate::monoprelower::try_hit(self, &cfg.store, func, key)? {
+                                    self.mono_hits.push((func, compiled));
+                                    Ok(())
+                                } else {
+                                    let res = crate::lower::lower_fn(self, *instance);
+                                    if res.is_ok() {
+                                        self.mono_misses.push((func, key));
+                                    }
+                                    res
+                                }
+                            } else {
+                                crate::lower::lower_fn(self, *instance)
+                            };
+                        self.mono_prelower = Some(cfg);
+                        lowered
                     } else {
                         crate::lower::lower_fn(self, *instance)
                     };
@@ -1206,6 +1503,38 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn is_thread_local(&self, def_id: DefId) -> bool {
         self.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::THREAD_LOCAL)
+    }
+}
+
+fn remap_body_ids(body: &mut nanorust_ir::Body, func_map: &[FuncId], data_map: &[DataId], sig_map: &[nanorust_ir::SigId]) {
+    for inst in &mut body.insts {
+        match inst {
+            nanorust_ir::InstData::FuncAddr { func }
+            | nanorust_ir::InstData::Call {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            }
+            | nanorust_ir::InstData::Invoke {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            } => {
+                *func = func_map[func.index()];
+            }
+            nanorust_ir::InstData::Call {
+                callee: nanorust_ir::Callee::Indirect(sig),
+                ..
+            }
+            | nanorust_ir::InstData::Invoke {
+                callee: nanorust_ir::Callee::Indirect(sig),
+                ..
+            } => {
+                *sig = sig_map[sig.index()];
+            }
+            nanorust_ir::InstData::DataAddr { data, .. } | nanorust_ir::InstData::TlsAddr { data } => {
+                *data = data_map[data.index()];
+            }
+            _ => {}
+        }
     }
 }
 

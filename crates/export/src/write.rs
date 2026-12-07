@@ -74,10 +74,31 @@ const CSR: [(S, S); 11] = [
 
 const CAST_CSR: (S, S) = (S::ArgCastStart, S::CastOffset);
 
+const EMPTY_SLOT: u32 = u32::MAX;
+
+#[inline]
+fn hash_bytes_fast(bytes: &[u8]) -> u64 {
+    let mut h = FastHasher::default();
+    h.write(bytes);
+    h.finish()
+}
+
+#[inline]
+fn hash_u32s_fast(items: &[u32]) -> u64 {
+    let mut h = FastHasher::default();
+    h.write_usize(items.len());
+    for &item in items {
+        h.write_u32(item);
+    }
+    h.finish()
+}
+
 pub struct Builder {
     cols: Vec<Vec<u8>>,
-    strings: FastMap<Box<str>, u32>,
-    lists: FastMap<Box<[u32]>, u32>,
+    str_slots: Vec<u32>,
+    str_count: usize,
+    list_slots: Vec<u32>,
+    list_count: usize,
     defs: FastMap<u128, u32>,
     def_hashes: Vec<u128>,
     tys: FastMap<(u8, u32, u32, u32, u32), u32>,
@@ -101,8 +122,10 @@ impl Builder {
     pub fn new() -> Builder {
         let mut builder = Builder {
             cols: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
-            strings: FastMap::default(),
-            lists: FastMap::default(),
+            str_slots: vec![EMPTY_SLOT; 64],
+            str_count: 0,
+            list_slots: vec![EMPTY_SLOT; 64],
+            list_count: 0,
             defs: FastMap::default(),
             def_hashes: Vec::new(),
             tys: FastMap::default(),
@@ -213,33 +236,132 @@ impl Builder {
         self.push_u32(start, rows);
     }
 
+    #[inline]
+    fn str_bytes_of(&self, id: u32) -> &[u8] {
+        let start = if id == 0 { 0 } else { self.get_u32(S::StrEnd, id - 1) as usize };
+        let end = self.get_u32(S::StrEnd, id) as usize;
+        &self.cols[S::StrBytes as usize][start..end]
+    }
+
+    fn grow_str_slots(&mut self) {
+        let new_len = (self.str_slots.len() * 2).max(64);
+        let mask = new_len - 1;
+        let mut slots = vec![EMPTY_SLOT; new_len];
+        for id in 0..self.rows(S::StrEnd) {
+            let mut idx = (hash_bytes_fast(self.str_bytes_of(id)) as usize) & mask;
+            while slots[idx] != EMPTY_SLOT {
+                idx = (idx + 1) & mask;
+            }
+            slots[idx] = id;
+        }
+        self.str_slots = slots;
+    }
+
     pub fn str(&mut self, text: &str) -> u32 {
-        if let Some(&id) = self.strings.get(text) {
-            return id;
+        let bytes = text.as_bytes();
+        let hash = hash_bytes_fast(bytes);
+        let mask = self.str_slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let existing = self.str_slots[idx];
+            if existing == EMPTY_SLOT {
+                break;
+            }
+            if self.str_bytes_of(existing) == bytes {
+                return existing;
+            }
+            idx = (idx + 1) & mask;
         }
         let id = self.rows(S::StrEnd);
-        self.cols[S::StrBytes as usize].extend_from_slice(text.as_bytes());
+        self.cols[S::StrBytes as usize].extend_from_slice(bytes);
         let end = self.cols[S::StrBytes as usize].len();
         assert!(end <= u32::MAX as usize);
-        self.push(S::StrEnd, end as u128);
-        self.strings.insert(text.into(), id);
+        self.push_u32(S::StrEnd, end as u32);
+        self.str_slots[idx] = id;
+        self.str_count += 1;
+        if self.str_count * 10 >= self.str_slots.len() * 7 {
+            self.grow_str_slots();
+        }
         id
     }
 
     pub fn string(&self, id: u32) -> &str {
-        let start = if id == 0 { 0 } else { self.get(S::StrEnd, id - 1) as usize };
-        let end = self.get(S::StrEnd, id) as usize;
-        std::str::from_utf8(&self.cols[S::StrBytes as usize][start..end]).expect("interned strings are UTF-8")
+        std::str::from_utf8(self.str_bytes_of(id)).expect("interned strings are UTF-8")
+    }
+
+    #[inline]
+    fn list_bounds_of(&self, id: u32) -> (usize, usize) {
+        let start = self.get_u32(S::ListStart, id) as usize;
+        let count = self.rows(S::ListStart);
+        let end = if id + 1 < count {
+            self.get_u32(S::ListStart, id + 1) as usize
+        } else {
+            self.rows(S::ListItem) as usize
+        };
+        (start, end)
+    }
+
+    #[inline]
+    fn list_eq(&self, id: u32, items: &[u32]) -> bool {
+        let (start, end) = self.list_bounds_of(id);
+        if end - start != items.len() {
+            return false;
+        }
+        let raw = &self.cols[S::ListItem as usize];
+        for (i, &want) in items.iter().enumerate() {
+            let at = (start + i) * 4;
+            let got = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+            if got != want {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn grow_list_slots(&mut self) {
+        let new_len = (self.list_slots.len() * 2).max(64);
+        let mask = new_len - 1;
+        let mut slots = vec![EMPTY_SLOT; new_len];
+        let raw = &self.cols[S::ListItem as usize];
+        for id in 0..self.rows(S::ListStart) {
+            let (start, end) = self.list_bounds_of(id);
+            let mut h = FastHasher::default();
+            h.write_usize(end - start);
+            for pos in start..end {
+                let at = pos * 4;
+                h.write_u32(u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]));
+            }
+            let mut idx = (h.finish() as usize) & mask;
+            while slots[idx] != EMPTY_SLOT {
+                idx = (idx + 1) & mask;
+            }
+            slots[idx] = id;
+        }
+        self.list_slots = slots;
     }
 
     pub fn list(&mut self, items: &[u32]) -> u32 {
-        if let Some(&id) = self.lists.get(items) {
-            return id;
+        let hash = hash_u32s_fast(items);
+        let mask = self.list_slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let existing = self.list_slots[idx];
+            if existing == EMPTY_SLOT {
+                break;
+            }
+            if self.list_eq(existing, items) {
+                return existing;
+            }
+            idx = (idx + 1) & mask;
         }
         let id = self.rows(S::ListStart);
         self.open(S::ListStart);
         self.push_u32_slice(S::ListItem, items);
-        self.lists.insert(items.into(), id);
+        self.list_slots[idx] = id;
+        self.list_count += 1;
+        if self.list_count * 10 >= self.list_slots.len() * 7 {
+            self.grow_list_slots();
+        }
         id
     }
 

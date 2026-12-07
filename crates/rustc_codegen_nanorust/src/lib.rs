@@ -40,6 +40,7 @@ mod lto;
 mod ltocache;
 mod module;
 mod monocache;
+mod monoprelower;
 mod neon;
 mod num;
 mod partition;
@@ -146,8 +147,10 @@ impl CodegenBackend for NanorustBackend {
         }
         partition::mark_reusable_units(tcx);
         export::shards(tcx);
-        driver::prelower_units(tcx);
-        Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
+        driver::with_crate_pool(tcx, || {
+            driver::prelower_units(tcx);
+            Box::new(rustc_codegen_ssa::base::codegen_crate(driver::Driver, tcx))
+        })
     }
 
     fn join_codegen(

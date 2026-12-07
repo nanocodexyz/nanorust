@@ -44,21 +44,62 @@ fn param(ty: Type, attrs: &ArgAttributes) -> AbiParam {
     AbiParam { ty, kind }
 }
 
-pub fn cast_parts(cast: &CastTarget) -> R<Vec<(u64, Type)>> {
+const CAST_INLINE_CAP: usize = 8;
+
+enum CastParts {
+    Inline { buf: [(u64, Type); CAST_INLINE_CAP], len: usize },
+    Heap(Vec<(u64, Type)>),
+}
+
+impl CastParts {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, Type::I64); CAST_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (u64, Type)) {
+        match self {
+            Self::Inline { buf, len } if *len < CAST_INLINE_CAP => {
+                buf[*len] = item;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + 4);
+                vec.extend_from_slice(&buf[..*len]);
+                vec.push(item);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(item),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u64, Type)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+fn cast_parts_inline(cast: &CastTarget) -> R<CastParts> {
+    let mut parts = CastParts::new();
     if let Some(rest_offset) = cast.rest_offset {
         if cast.prefix.len() != 1 {
             return unsupported("cast target with an offset and several prefix registers");
         }
-        return Ok(vec![
-            (0, reg_type(cast.prefix[0])?),
-            (rest_offset.bytes(), reg_type(cast.rest.unit)?),
-        ]);
+        parts.push((0, reg_type(cast.prefix[0])?));
+        parts.push((rest_offset.bytes(), reg_type(cast.rest.unit)?));
+        return Ok(parts);
     }
     let unit_bytes = cast.rest.unit.size.bytes();
     let total = cast.rest.total.bytes();
     let count = total.checked_div(unit_bytes).unwrap_or(0);
     let remainder = total.checked_rem(unit_bytes).unwrap_or(0);
-    let mut parts = Vec::new();
     let mut offset = 0u64;
     for reg in cast.prefix.iter().copied().chain((0..count).map(|_| cast.rest.unit)) {
         let ty = reg_type(reg)?;
@@ -78,6 +119,10 @@ pub fn cast_parts(cast: &CastTarget) -> R<Vec<(u64, Type)>> {
         ));
     }
     Ok(parts)
+}
+
+pub fn cast_parts(cast: &CastTarget) -> R<Vec<(u64, Type)>> {
+    Ok(cast_parts_inline(cast)?.as_slice().to_vec())
 }
 
 fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &mut Vec<AbiParam>) -> R<()> {
@@ -108,7 +153,7 @@ fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &
             for _ in 0..*pad_i32_count {
                 out.push(AbiParam::new(Type::I32));
             }
-            for (_, ty) in cast_parts(cast)? {
+            for &(_, ty) in cast_parts_inline(cast)?.as_slice() {
                 out.push(AbiParam::new(ty));
             }
             Ok(())
@@ -205,9 +250,18 @@ fn param_value<'tcx>(
         }
         PassMode::Cast { cast, pad_i32_count } => {
             *next += *pad_i32_count as usize;
-            let parts = cast_parts(cast)?;
-            let values: Vec<Value> = parts.iter().map(|_| take(next)).collect();
-            from_cast_parts(fx, &values, arg.layout, &parts)?
+            let parts = cast_parts_inline(cast)?;
+            let slice = parts.as_slice();
+            if slice.len() <= CAST_INLINE_CAP {
+                let mut values = [Value::new(0); CAST_INLINE_CAP];
+                for slot in values.iter_mut().take(slice.len()) {
+                    *slot = take(next);
+                }
+                from_cast_parts(fx, &values[..slice.len()], arg.layout, slice)?
+            } else {
+                let values: Vec<Value> = slice.iter().map(|_| take(next)).collect();
+                from_cast_parts(fx, &values, arg.layout, slice)?
+            }
         }
         PassMode::Indirect { .. } => CValue::by_ref(take(next), arg.layout),
         PassMode::IndirectUnsized { .. } => return unsupported("unsized argument"),
@@ -238,23 +292,24 @@ fn from_cast_parts<'tcx>(
     Ok(CValue::by_ref(slot, layout))
 }
 
-fn to_cast_parts<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, cast: &CastTarget) -> R<Vec<Value>> {
-    let parts = cast_parts(cast)?;
-    let size = cast_size(&parts).max(value.layout.size.bytes());
+fn to_cast_parts_into<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, cast: &CastTarget, out: &mut Vec<Value>) -> R<()> {
+    let parts = cast_parts_inline(cast)?;
+    let slice = parts.as_slice();
+    let size = cast_size(slice).max(value.layout.size.bytes());
     let align = value.layout.align.bytes().max(8);
     let slot = fx.stack_slot(size, align)?;
     let place = CPlace::for_ptr(slot, value.layout);
     place.write_cvalue(fx, value)?;
-    let mut values = Vec::with_capacity(parts.len());
-    for (offset, ty) in parts {
-        values.push(fx.b.load(
+    out.reserve(slice.len());
+    for &(offset, ty) in slice {
+        out.push(fx.b.load(
             ty,
             MemFlags::aligned(offset_align(align, offset).min(8) as u32),
             slot,
             offset as i32,
         ));
     }
-    Ok(values)
+    Ok(())
 }
 
 pub fn prelude<'tcx>(
@@ -368,8 +423,14 @@ pub fn lower_return(fx: &mut FunctionCx<'_, '_>) -> R<()> {
         }
         PassMode::Cast { cast, .. } => {
             let value = place.to_cvalue(fx)?;
-            let values = to_cast_parts(fx, value, cast)?;
-            fx.b.ret(&values);
+            let mut values = std::mem::take(&mut fx.call_args);
+            values.clear();
+            let res = to_cast_parts_into(fx, value, cast, &mut values);
+            if res.is_ok() {
+                fx.b.ret(&values);
+            }
+            fx.call_args = values;
+            res?;
         }
     }
     Ok(())
@@ -407,7 +468,7 @@ fn push_arg_values<'tcx>(
             for _ in 0..*pad_i32_count {
                 out.push(fx.b.iconst(Type::I32, 0));
             }
-            out.extend(to_cast_parts(fx, value, cast)?);
+            to_cast_parts_into(fx, value, cast, out)?;
             Ok(())
         }
         PassMode::Indirect {
@@ -450,9 +511,7 @@ fn emit_call_returns<'tcx>(
 ) -> R<()> {
     let pad = if can_unwind { fx.resolve_unwind_pad()? } else { None };
     if let Some(pad) = pad {
-        let next = fx.b.create_block();
-        fx.b.invoke_into(callee, args, returns, (next, &[]), (pad, &[]), out);
-        fx.b.switch_to_block(next);
+        fx.invoke_into_exclusive(callee, args, returns, pad, out);
         return Ok(());
     }
     fx.b.call_with_into(callee, args, returns, out);
@@ -760,35 +819,33 @@ pub fn lower_call<'tcx>(
         fx.call_results = results;
         return Err(e);
     }
-    match &ret_abi.mode {
-        PassMode::Ignore => {}
+    let write_res = match &ret_abi.mode {
+        PassMode::Ignore => Ok(()),
         PassMode::Direct(_) if matches!(ret_abi.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
-            let value = crate::simd::vector_from_abi(fx, results[0], ret_abi.layout)?;
-            dest.write_cvalue(fx, value)?;
+            crate::simd::vector_from_abi(fx, results[0], ret_abi.layout).and_then(|value| dest.write_cvalue(fx, value))
         }
-        PassMode::Direct(_) => {
-            let BackendRepr::Scalar(scalar) = ret_abi.layout.backend_repr else {
-                return unsupported("direct return without a scalar layout");
-            };
-            let ty = crate::module::scalar_type(fx.tcx, scalar)?;
-            let value = fx.convert(results[0], ty)?;
-            dest.write_cvalue(fx, CValue::by_val(value, ret_abi.layout))?;
-        }
-        PassMode::Pair(..) => dest.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout))?,
-        PassMode::Cast { cast, .. } => {
-            let parts = cast_parts(cast)?;
-            let value = from_cast_parts(fx, &results, ret_abi.layout, &parts)?;
-            dest.write_cvalue(fx, value)?;
-        }
+        PassMode::Direct(_) => match ret_abi.layout.backend_repr {
+            BackendRepr::Scalar(scalar) => crate::module::scalar_type(fx.tcx, scalar)
+                .and_then(|ty| fx.convert(results[0], ty))
+                .and_then(|value| dest.write_cvalue(fx, CValue::by_val(value, ret_abi.layout))),
+            _ => unsupported("direct return without a scalar layout"),
+        },
+        PassMode::Pair(..) => dest.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout)),
+        PassMode::Cast { cast, .. } => cast_parts_inline(cast).and_then(|parts| {
+            let value = from_cast_parts(fx, &results, ret_abi.layout, parts.as_slice())?;
+            dest.write_cvalue(fx, value)
+        }),
         PassMode::Indirect { .. } => {
             if let Some(temp) = ret_temp {
-                let value = temp.to_cvalue(fx)?;
-                dest.write_cvalue(fx, value)?;
+                temp.to_cvalue(fx).and_then(|value| dest.write_cvalue(fx, value))
+            } else {
+                Ok(())
             }
         }
-        PassMode::IndirectUnsized { .. } => return unsupported("unsized return"),
-    }
+        PassMode::IndirectUnsized { .. } => unsupported("unsized return"),
+    };
     fx.call_results = results;
+    write_res?;
     finish_call(fx, target);
     Ok(())
 }

@@ -121,15 +121,21 @@ impl<'a> Decl<'a> {
     }
 }
 
-struct StreamDigest {
+pub struct StreamDigest {
     lanes: [u64; 4],
     buf: [u8; BLOCK_BYTES],
     filled: usize,
     total: u64,
 }
 
+impl Default for StreamDigest {
+    fn default() -> StreamDigest {
+        StreamDigest::new()
+    }
+}
+
 impl StreamDigest {
-    fn new() -> StreamDigest {
+    pub fn new() -> StreamDigest {
         StreamDigest {
             lanes: [SECRET[0], SECRET[1] ^ SECRET[4], SECRET[2], SECRET[3] ^ SECRET[4]],
             buf: [0u8; BLOCK_BYTES],
@@ -138,7 +144,7 @@ impl StreamDigest {
         }
     }
 
-    fn finish_key(mut self) -> Key {
+    pub fn finish_key(mut self) -> Key {
         self.buf[self.filled..].fill(0);
         absorb(&mut self.lanes, &self.buf);
         let length = self.total;

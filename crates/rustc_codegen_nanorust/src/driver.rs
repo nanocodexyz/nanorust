@@ -27,6 +27,8 @@ pub struct NanoModule {
     pub lower_only: bool,
     pub codegen: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub mono_hits: Vec<(nanorust_ir::FuncId, nanorust_backend::CompiledFunction)>,
+    pub mono_misses: Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>,
     pub threads: usize,
     pub optimized: bool,
     pub merged_sections: bool,
@@ -142,6 +144,8 @@ fn new_module(
         lower_only,
         codegen,
         precompiled,
+        mono_hits: Vec::new(),
+        mono_misses: Vec::new(),
         threads: 1,
         optimized: false,
         merged_sections: false,
@@ -152,7 +156,19 @@ pub const LOWER_SHARD_SIZE: usize = 16 * 1024;
 pub const LOWER_SHARDS_MAX: usize = 64;
 pub const CANARY_SHARD_KEEPS_LOCAL: &str = "lower-shard-keeps-local";
 
-type Lowered = Result<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>, u64, u64), crate::lower::Unsupported>;
+type MonoHits = Vec<(nanorust_ir::FuncId, nanorust_backend::CompiledFunction)>;
+type MonoMisses = Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>;
+type Lowered = Result<
+    (
+        Module,
+        std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+        MonoHits,
+        MonoMisses,
+        u64,
+        u64,
+    ),
+    crate::lower::Unsupported,
+>;
 
 fn lower_shard_size() -> usize {
     static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -199,10 +215,21 @@ fn warm_queries<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)
     });
 }
 
+fn opt_level_of(tcx: TyCtxt<'_>) -> OptLevel {
+    static TIER_TEMPLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tier_template = *TIER_TEMPLATE.get_or_init(|| std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "template"));
+    match tcx.sess.opts.optimize {
+        rustc_session::config::OptLevel::No if tier_template => OptLevel::Template,
+        rustc_session::config::OptLevel::No => OptLevel::None,
+        _ => OptLevel::Speed,
+    }
+}
+
 fn lower_shard<'tcx>(
     tcx: TyCtxt<'tcx>,
     items: &[(MonoItem<'tcx>, MonoItemData)],
     shard: usize,
+    shards: usize,
     primary: bool,
     pool: Option<&CachePool<'tcx>>,
 ) -> Lowered {
@@ -210,21 +237,33 @@ fn lower_shard<'tcx>(
     let queries_before = crate::module::query_nanos();
     let use_shared = frontend_threads(tcx) > 1;
     let mut mcx = match pool {
-        Some(pool) => ModuleCx::new_with_cache(tcx, pool.take(), use_shared.then(|| pool.shared())),
+        Some(pool) => ModuleCx::new_with_pool(tcx, pool, use_shared),
         None => ModuleCx::new(tcx),
     };
     if shard > 0 {
         mcx.local_prefix = format!("s{shard}.");
     }
+    let opt = opt_level_of(tcx);
+    let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+    mcx.mono_prelower = crate::monoprelower::active(tcx, target, opt, shards);
     let result = mcx.lower_items(items, primary && shard == 0);
     let queries = crate::module::query_nanos().saturating_sub(queries_before);
     let module = std::mem::replace(&mut mcx.module, Module::new());
     let precompiled = std::mem::take(&mut mcx.precompiled);
+    let mono_hits = std::mem::take(&mut mcx.mono_hits);
+    let mono_misses = std::mem::take(&mut mcx.mono_misses);
     if let Some(pool) = pool {
         pool.put(mcx.into_cache());
     }
     result?;
-    Ok((module, precompiled, start.elapsed().as_nanos() as u64, queries))
+    Ok((
+        module,
+        precompiled,
+        mono_hits,
+        mono_misses,
+        start.elapsed().as_nanos() as u64,
+        queries,
+    ))
 }
 
 fn merge_shards(
@@ -295,20 +334,26 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let local_pool = (pool.is_none() && ranges.len() > 1).then(|| CachePool::new(tcx));
     let active_pool = pool.or(local_pool.as_ref());
     let start = std::time::Instant::now();
-    let lowered: Vec<Lowered> = if ranges.len() == 1 {
-        vec![lower_shard(tcx, &items, 0, primary, active_pool)]
+    let shard_count = ranges.len();
+    let lowered: Vec<Lowered> = if shard_count == 1 {
+        vec![lower_shard(tcx, &items, 0, shard_count, primary, active_pool)]
     } else {
         rustc_data_structures::sync::par_map(ranges.into_iter().enumerate().collect::<Vec<_>>(), |(shard, range)| {
-            lower_shard(tcx, &items[range], shard, primary, active_pool)
+            lower_shard(tcx, &items[range], shard, shard_count, primary, active_pool)
         })
     };
     let mut parts = Vec::with_capacity(lowered.len());
+    let (mut mono_hits, mut mono_misses) = (Vec::new(), Vec::new());
     let (mut shard_nanos, mut query_nanos) = (0u64, 0u64);
     for part in lowered {
         match part {
-            Ok((module, precompiled, nanos, queries)) => {
+            Ok((module, precompiled, hits, misses, nanos, queries)) => {
                 shard_nanos += nanos;
                 query_nanos += queries.min(nanos);
+                if shard_count == 1 {
+                    mono_hits = hits;
+                    mono_misses = misses;
+                }
                 parts.push((module, precompiled));
             }
             Err(error) => tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0)),
@@ -331,7 +376,10 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
             instructions(&module) * BOUND_NS_PER_INST_LOWER / threads,
         );
     }
-    new_module(tcx, module, precompiled)
+    let mut out = new_module(tcx, module, precompiled);
+    out.mono_hits = mono_hits;
+    out.mono_misses = mono_misses;
+    out
 }
 
 fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
@@ -441,7 +489,13 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
             };
             let verify = crate::lower::verify_ir_enabled();
             let cgu_threads = {
-                let defined = module.module.funcs.iter().filter(|f| f.body.is_some()).count();
+                let defined = module
+                    .module
+                    .funcs
+                    .iter()
+                    .filter(|f| f.body.is_some())
+                    .count()
+                    .saturating_sub(module.mono_hits.len());
                 if module.opt == OptLevel::Speed {
                     if defined >= 1024 {
                         8
@@ -461,12 +515,14 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 }
             };
             let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
-                Some((store, salt)) => crate::fncache::compile_owned(
+                Some((store, salt)) => crate::fncache::compile_owned_with_mono(
                     &store,
                     salt,
                     &name,
                     &mut module.module,
                     &module.precompiled,
+                    std::mem::take(&mut module.mono_hits),
+                    std::mem::take(&mut module.mono_misses),
                     crate::fncache::CompileOptions {
                         target: module.target,
                         opt: module.opt,
@@ -588,6 +644,8 @@ pub(crate) fn merge_for_lto(
             lower_only,
             codegen,
             precompiled,
+            mono_hits: Vec::new(),
+            mono_misses: Vec::new(),
             threads: thin_threads,
             optimized: true,
             merged_sections: false,
@@ -654,6 +712,8 @@ pub(crate) fn merge_for_lto(
         lower_only,
         codegen,
         precompiled,
+        mono_hits: Vec::new(),
+        mono_misses: Vec::new(),
         threads,
         optimized: true,
         merged_sections: true,
@@ -687,6 +747,41 @@ fn take_prelowered(name: &str) -> Option<LoweredUnit> {
     PRELOWERED.lock().expect("prelowered units").as_mut()?.remove(name)
 }
 
+thread_local! {
+    static CRATE_POOL: std::cell::Cell<Option<(*const (), u64)>> = const { std::cell::Cell::new(None) };
+}
+
+struct CratePoolGuard {
+    prev: Option<(*const (), u64)>,
+}
+
+impl Drop for CratePoolGuard {
+    fn drop(&mut self) {
+        CRATE_POOL.with(|slot| slot.set(self.prev));
+    }
+}
+
+pub fn with_crate_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce() -> T) -> T {
+    let pool = CachePool::new(tcx);
+    let crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
+    let ptr = (&pool as *const CachePool<'tcx>).cast::<()>();
+    let prev = CRATE_POOL.with(|slot| slot.replace(Some((ptr, crate_id))));
+    let _guard = CratePoolGuard { prev };
+    f()
+}
+
+fn with_active_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce(Option<&CachePool<'tcx>>) -> T) -> T {
+    let crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
+    let ptr = CRATE_POOL.with(|slot| slot.get().and_then(|(ptr, id)| (id == crate_id).then_some(ptr)));
+    match ptr {
+        Some(ptr) => {
+            let pool = unsafe { &*ptr.cast::<CachePool<'tcx>>() };
+            f(Some(pool))
+        }
+        None => f(None),
+    }
+}
+
 pub fn prelower_units(tcx: TyCtxt<'_>) {
     if frontend_threads(tcx) < 2 || std::env::var("NANORUST_PRELOWER").is_ok_and(|value| value == "0") {
         return;
@@ -704,18 +799,21 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     pending.sort_by_key(|a| std::cmp::Reverse(a.0));
     let pending: Vec<Symbol> = pending.into_iter().map(|(_, name)| name).collect();
     let start = std::time::Instant::now();
-    let pool = CachePool::new(tcx);
-    let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
-        rustc_data_structures::sync::par_map(pending, |name| {
-            (
-                name.as_str().to_owned(),
-                rustc_data_structures::sync::IntoDynSyncSend(compile_unit(tcx, name, Some(&pool), true)),
-            )
-        });
-    let count = lowered.len();
-    let map: Prelowered = lowered.into_iter().map(|(name, module)| (name, module.0)).collect();
-    *PRELOWERED.lock().expect("prelowered units") = Some(map);
-    timing(&format!("lowered {count} codegen units in parallel"), start);
+    with_active_pool(tcx, |existing| {
+        let local = existing.is_none().then(|| CachePool::new(tcx));
+        let pool = existing.or(local.as_ref()).expect("pool");
+        let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
+            rustc_data_structures::sync::par_map(pending, |name| {
+                (
+                    name.as_str().to_owned(),
+                    rustc_data_structures::sync::IntoDynSyncSend(compile_unit(tcx, name, Some(pool), true)),
+                )
+            });
+        let count = lowered.len();
+        let map: Prelowered = lowered.into_iter().map(|(name, module)| (name, module.0)).collect();
+        *PRELOWERED.lock().expect("prelowered units") = Some(map);
+        timing(&format!("lowered {count} codegen units in parallel"), start);
+    });
 }
 
 #[derive(Copy, Clone)]
@@ -734,7 +832,7 @@ impl ExtraBackendMethods for Driver {
         if let Some(lowered) = take_prelowered(cgu_name.as_str()) {
             return lowered;
         }
-        compile_unit(tcx, cgu_name, None, false)
+        with_active_pool(tcx, |pool| compile_unit(tcx, cgu_name, pool, false))
     }
 }
 

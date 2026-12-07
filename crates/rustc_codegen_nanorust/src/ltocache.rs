@@ -174,6 +174,8 @@ pub fn fat_lto(
             lower_only: false,
             codegen: true,
             precompiled,
+            mono_hits: Vec::new(),
+            mono_misses: Vec::new(),
             threads,
             optimized: true,
             merged_sections: true,
