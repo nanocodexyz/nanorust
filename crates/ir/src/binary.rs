@@ -70,15 +70,18 @@ impl Writer {
         self.uv(((value << 1) ^ (value >> 63)) as u64);
     }
 
+    #[inline(always)]
     fn u128(&mut self, value: u128) {
         self.uv(value as u64);
         self.uv((value >> 64) as u64);
     }
 
+    #[inline(always)]
     fn bool(&mut self, value: bool) {
         self.out.push(u8::from(value));
     }
 
+    #[inline]
     fn bytes(&mut self, bytes: &[u8]) {
         self.uv(bytes.len() as u64);
         self.out.extend_from_slice(bytes);
@@ -490,32 +493,27 @@ impl Writer {
     }
 }
 
-fn encode_body(body: &Body, loses_flags: bool) -> Vec<u8> {
-    let mut writer = Writer::with_capacity(body.insts.len() * 8 + body.values.len() * 4 + 64, loses_flags);
-    writer.body(body);
-    writer.out
-}
-
-pub fn encode_module(module: &Module) -> Vec<u8> {
-    encode_module_threads(module, 1)
-}
-
-pub fn encode_module_threads(module: &Module, threads: usize) -> Vec<u8> {
-    assert!(threads >= 1);
-    let loses_flags = nanorust_sim_core::armed(nanorust_sim_core::Canary::BinaryLosesMemflags);
-    let bodies: Vec<Option<Vec<u8>>> = map_bodies(module.funcs.len(), threads, |index| {
-        module.funcs[index].body.as_ref().map(|body| encode_body(body, loses_flags))
-    });
-    let total: usize = bodies.iter().flatten().map(Vec::len).sum();
-    let data_bytes: usize = module
+fn estimate_data_bytes(module: &Module) -> usize {
+    module
         .datas
         .iter()
         .map(|d| match &d.init {
             Some(DataInit::Bytes { bytes, relocs }) => d.name.len() + bytes.len() + relocs.len() * 8 + 16,
             _ => d.name.len() + 16,
         })
-        .sum();
-    let mut writer = Writer::with_capacity(total + data_bytes + module.funcs.len() * 80 + 64, loses_flags);
+        .sum()
+}
+
+fn estimate_body_bytes(module: &Module) -> usize {
+    module
+        .funcs
+        .iter()
+        .filter_map(|f| f.body.as_ref())
+        .map(|body| body.insts.len() * 8 + body.values.len() * 4 + 64)
+        .sum()
+}
+
+fn write_module_header(writer: &mut Writer, module: &Module) {
     writer.out.extend_from_slice(BINARY_MAGIC);
     writer.uv(module.sigs.len() as u64);
     for sig in &module.sigs {
@@ -526,23 +524,122 @@ pub fn encode_module_threads(module: &Module, threads: usize) -> Vec<u8> {
         writer.data(data);
     }
     writer.uv(module.funcs.len() as u64);
-    for (function, body) in module.funcs.iter().zip(&bodies) {
-        writer.str(&function.name);
-        writer.sig(&function.sig);
-        writer.uv(function.linkage as u64);
-        writer.uv(function.visibility as u64);
-        writer.uv(function.target_features);
-        writer.uv(function.inline as u64);
-        writer.bool(function.cold);
-        match body {
+}
+
+fn write_function_meta(writer: &mut Writer, function: &Function) {
+    writer.str(&function.name);
+    writer.sig(&function.sig);
+    writer.uv(function.linkage as u64);
+    writer.uv(function.visibility as u64);
+    writer.uv(function.target_features);
+    writer.uv(function.inline as u64);
+    writer.bool(function.cold);
+}
+
+pub fn encode_module(module: &Module) -> Vec<u8> {
+    encode_module_threads(module, 1)
+}
+
+pub fn encode_module_into(module: &Module, out: &mut Vec<u8>) {
+    encode_module_threads_into(module, 1, out);
+}
+
+pub fn encode_module_threads(module: &Module, threads: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_module_threads_into(module, threads, &mut out);
+    out
+}
+
+pub fn encode_module_threads_into(module: &Module, threads: usize, out: &mut Vec<u8>) {
+    assert!(threads >= 1);
+    let loses_flags = nanorust_sim_core::armed(nanorust_sim_core::Canary::BinaryLosesMemflags);
+    out.clear();
+    let data_bytes = estimate_data_bytes(module);
+    if threads == 1 || module.funcs.len() < 2 {
+        let est = estimate_body_bytes(module) + data_bytes + module.funcs.len() * 80 + 64;
+        if out.capacity() < est {
+            out.reserve(est - out.len());
+        }
+        let mut writer = Writer {
+            out: std::mem::take(out),
+            loses_flags,
+        };
+        let mut scratch = Writer::with_capacity(512, loses_flags);
+        write_module_header(&mut writer, module);
+        for function in &module.funcs {
+            write_function_meta(&mut writer, function);
+            match &function.body {
+                None => writer.u8(0),
+                Some(body) => {
+                    scratch.out.clear();
+                    scratch.body(body);
+                    writer.u8(1);
+                    writer.bytes(&scratch.out);
+                }
+            }
+        }
+        *out = writer.out;
+        return;
+    }
+    let count = module.funcs.len();
+    let chunk = count.div_ceil(threads * 8).clamp(1, BINARY_CHUNK_BODIES_MAX);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(threads);
+    let mut locs: Vec<Option<(usize, usize, usize)>> = vec![None; count];
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut scratch = Writer::with_capacity(4096, loses_flags);
+                    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+                    loop {
+                        let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                        if start >= count {
+                            break;
+                        }
+                        for (offset, function) in module.funcs[start..(start + chunk).min(count)].iter().enumerate() {
+                            let Some(body) = &function.body else {
+                                continue;
+                            };
+                            let begin = scratch.out.len();
+                            scratch.body(body);
+                            ranges.push((start + offset, begin, scratch.out.len()));
+                        }
+                    }
+                    (scratch.out, ranges)
+                })
+            })
+            .collect();
+        for worker in workers {
+            let (slab, ranges) = worker.join().expect("binary IR worker panicked");
+            let slab_id = slabs.len();
+            for (index, begin, end) in ranges {
+                locs[index] = Some((slab_id, begin, end));
+            }
+            slabs.push(slab);
+        }
+    });
+    let total: usize = slabs.iter().map(Vec::len).sum();
+    let est = total + data_bytes + module.funcs.len() * 80 + 64;
+    if out.capacity() < est {
+        out.reserve(est - out.len());
+    }
+    let mut writer = Writer {
+        out: std::mem::take(out),
+        loses_flags,
+    };
+    write_module_header(&mut writer, module);
+    for (index, function) in module.funcs.iter().enumerate() {
+        write_function_meta(&mut writer, function);
+        match locs[index] {
             None => writer.u8(0),
-            Some(bytes) => {
+            Some((slab_id, begin, end)) => {
                 writer.u8(1);
-                writer.bytes(bytes);
+                writer.bytes(&slabs[slab_id][begin..end]);
             }
         }
     }
-    writer.out
+    *out = writer.out;
 }
 
 fn map_bodies<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -1097,6 +1194,49 @@ pub fn decode_module_threads(data: &[u8], threads: usize) -> Result<Module, Deco
     }
     let count = reader.len()?;
     module.funcs.reserve(count);
+    if threads == 1 || count < 2 {
+        for _ in 0..count {
+            let name = reader.string()?;
+            let sig = reader.sig()?;
+            let linkage = reader.named(Linkage::ALL)?;
+            let visibility = reader.named(Visibility::ALL)?;
+            let target_features = reader.uv()?;
+            let inline = reader.named(InlineHint::ALL)?;
+            let cold = reader.bool()?;
+            let body = match reader.u8()? {
+                0 => None,
+                1 => {
+                    let len = reader.len()?;
+                    let start = reader.at;
+                    reader.at += len;
+                    let mut body_reader = Reader {
+                        data: &data[..start + len],
+                        at: start,
+                    };
+                    let decoded = body_reader.body()?;
+                    if body_reader.at != start + len {
+                        return body_reader.fail("body has trailing bytes");
+                    }
+                    Some(decoded)
+                }
+                _ => return reader.fail("bad body flag"),
+            };
+            module.funcs.push(Function {
+                name,
+                sig,
+                linkage,
+                visibility,
+                target_features,
+                inline,
+                cold,
+                body,
+            });
+        }
+        if reader.at != data.len() {
+            return reader.fail("trailing bytes");
+        }
+        return Ok(module);
+    }
     let mut bodies: Vec<Option<(usize, usize)>> = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.string()?;

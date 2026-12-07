@@ -86,16 +86,20 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     let mut out = Module::new();
     let symbol_count: usize = modules.iter().map(|module| module.funcs.len() + module.datas.len()).sum();
     let mut names: FastMap<String, SymbolRef> = FastMap::with_capacity_and_hasher(symbol_count / 2, Default::default());
-    let mut func_map: Vec<Vec<FuncId>> = Vec::with_capacity(modules.len());
-    let mut data_map: Vec<Vec<DataId>> = Vec::with_capacity(modules.len());
     let func_total: usize = modules.iter().map(|m| m.funcs.len()).sum();
     let data_total: usize = modules.iter().map(|m| m.datas.len()).sum();
+    let sig_total: usize = modules.iter().map(|m| m.sigs.len()).sum();
+    let mut func_map: Vec<FuncId> = Vec::with_capacity(func_total);
+    let mut func_off: Vec<usize> = Vec::with_capacity(modules.len() + 1);
+    func_off.push(0);
+    let mut data_map: Vec<DataId> = Vec::with_capacity(data_total);
+    let mut data_off: Vec<usize> = Vec::with_capacity(modules.len() + 1);
+    data_off.push(0);
     out.funcs.reserve(func_total / 2);
     out.datas.reserve(data_total / 2);
     let mut func_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(func_total / 2);
     let mut data_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(data_total / 2);
     for (module_index, module) in modules.iter_mut().enumerate() {
-        let mut funcs = Vec::with_capacity(module.funcs.len());
         for (index, function) in module.funcs.iter_mut().enumerate() {
             if function.linkage == Linkage::Local {
                 let name = if !names.contains_key(&function.name) {
@@ -116,7 +120,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                 });
                 names.insert(name, SymbolRef::Func(id));
                 func_source.push(Some((module_index, index)));
-                funcs.push(id);
+                func_map.push(id);
                 continue;
             }
             match names.get(&function.name) {
@@ -141,7 +145,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             });
                         }
                     }
-                    funcs.push(id);
+                    func_map.push(id);
                 }
                 Some(SymbolRef::Data(_)) => {
                     return Err(LinkError::KindMismatch {
@@ -163,12 +167,11 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                     names.insert(name, SymbolRef::Func(id));
                     func_source.push((function.linkage != Linkage::Import).then_some((module_index, index)));
-                    funcs.push(id);
+                    func_map.push(id);
                 }
             }
         }
-        func_map.push(funcs);
-        let mut datas = Vec::with_capacity(module.datas.len());
+        func_off.push(func_map.len());
         for (index, data) in module.datas.iter_mut().enumerate() {
             if data.linkage == Linkage::Local {
                 let name = if !names.contains_key(&data.name) {
@@ -189,7 +192,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                 });
                 names.insert(name, SymbolRef::Data(id));
                 data_source.push(Some((module_index, index)));
-                datas.push(id);
+                data_map.push(id);
                 continue;
             }
             match names.get(&data.name) {
@@ -215,7 +218,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             });
                         }
                     }
-                    datas.push(id);
+                    data_map.push(id);
                 }
                 Some(SymbolRef::Func(_)) => {
                     return Err(LinkError::KindMismatch {
@@ -237,16 +240,17 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                     names.insert(name, SymbolRef::Data(id));
                     data_source.push((data.linkage != Linkage::Import).then_some((module_index, index)));
-                    datas.push(id);
+                    data_map.push(id);
                 }
             }
         }
-        data_map.push(datas);
+        data_off.push(data_map.len());
     }
-    let mut sig_map: Vec<Vec<SigId>> = Vec::with_capacity(modules.len());
-    let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::default();
+    let mut sig_map: Vec<SigId> = Vec::with_capacity(sig_total);
+    let mut sig_off: Vec<usize> = Vec::with_capacity(modules.len() + 1);
+    sig_off.push(0);
+    let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::with_capacity_and_hasher(sig_total / 2, Default::default());
     for module in &mut modules {
-        let mut ids = Vec::with_capacity(module.sigs.len());
         for sig in module.sigs.drain(..) {
             let id = match sig_ids.get(&sig) {
                 Some(id) => *id,
@@ -257,9 +261,9 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     id
                 }
             };
-            ids.push(id);
+            sig_map.push(id);
         }
-        sig_map.push(ids);
+        sig_off.push(sig_map.len());
     }
     let mut moved: Vec<Moved> = Vec::with_capacity(func_source.len());
     for (id, source) in func_source.iter().enumerate() {
@@ -270,10 +274,16 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
             moved.push((id, *module_index, body));
         }
     }
-    let (func_map, data_map, sig_map) = (&func_map, &data_map, &sig_map);
+    let (func_map, func_off, data_map, data_off, sig_map, sig_off) = (&func_map, &func_off, &data_map, &data_off, &sig_map, &sig_off);
     let remap_chunk = |chunk: &mut [Moved]| {
         for (_, module_index, body) in chunk.iter_mut() {
-            remap_body(body, &func_map[*module_index], &data_map[*module_index], &sig_map[*module_index]);
+            let m = *module_index;
+            remap_body(
+                body,
+                &func_map[func_off[m]..func_off[m + 1]],
+                &data_map[data_off[m]..data_off[m + 1]],
+                &sig_map[sig_off[m]..sig_off[m + 1]],
+            );
         }
     };
     if threads == 1 || moved.len() < REMAP_CHUNK_FUNCTIONS * 2 {
@@ -306,8 +316,8 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
         if let Some(crate::module::DataInit::Bytes { relocs, .. }) = &mut init {
             for reloc in relocs.iter_mut() {
                 reloc.target = match reloc.target {
-                    SymbolRef::Func(func) => SymbolRef::Func(func_map[*module_index][func.index()]),
-                    SymbolRef::Data(data) => SymbolRef::Data(data_map[*module_index][data.index()]),
+                    SymbolRef::Func(func) => SymbolRef::Func(func_map[func_off[*module_index] + func.index()]),
+                    SymbolRef::Data(data) => SymbolRef::Data(data_map[data_off[*module_index] + data.index()]),
                 };
             }
         }

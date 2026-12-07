@@ -13,7 +13,9 @@ mod types;
 mod vector;
 mod verify;
 
-pub use binary::{DecodeError, decode_module, decode_module_threads, encode_module, encode_module_threads};
+pub use binary::{
+    DecodeError, decode_module, decode_module_threads, encode_module, encode_module_into, encode_module_threads, encode_module_threads_into,
+};
 pub use builder::{FunctionBuilder, FunctionBuilderScratch, Variable};
 pub use entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
@@ -25,7 +27,7 @@ pub use module::{
 };
 pub use parse::{ParseError, ParseReason, parse_module, parse_module_threads};
 pub use print::{print_function, print_module};
-pub use prune::{PruneStats, internalize_and_prune};
+pub use prune::{PruneScratch, PruneStats, internalize_and_prune, internalize_and_prune_with};
 pub use types::Type;
 pub use vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op, shuffle};
 pub use verify::{

@@ -260,16 +260,12 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
     Ok(())
 }
 
-struct Checker<'a> {
+struct Checker<'a, 's> {
     module: &'a Module,
     func: FuncId,
     body: &'a Body,
     sig: &'a Signature,
-    position: Vec<Option<(Block, u32)>>,
-    block_order: Vec<Option<u32>>,
-    idom: Vec<Option<Block>>,
-    rpo_index: Vec<Option<u32>>,
-    preds: Vec<Vec<Block>>,
+    scratch: &'s mut VerifyScratch,
 }
 
 #[derive(Default)]
@@ -278,7 +274,38 @@ pub struct VerifyScratch {
     block_order: Vec<Option<u32>>,
     idom: Vec<Option<Block>>,
     rpo_index: Vec<Option<u32>>,
-    preds: Vec<Vec<Block>>,
+    pred_offsets: Vec<u32>,
+    pred_counts: Vec<u32>,
+    pred_edges: Vec<Block>,
+    pred_seen_gen: Vec<u32>,
+    visited_gen: Vec<u32>,
+    stamp: u32,
+    post: Vec<Block>,
+    dfs_stack: Vec<(Block, usize)>,
+    dom_head: Vec<u32>,
+    dom_next: Vec<u32>,
+    dom_tin: Vec<u32>,
+    dom_tout: Vec<u32>,
+}
+
+impl VerifyScratch {
+    fn next_stamp(&mut self) -> u32 {
+        if self.stamp == u32::MAX {
+            self.pred_seen_gen.fill(0);
+            self.visited_gen.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
+        self.stamp
+    }
+
+    #[inline]
+    fn preds(&self, block: Block) -> &[Block] {
+        let start = self.pred_offsets[block.index()] as usize;
+        let end = self.pred_offsets[block.index() + 1] as usize;
+        &self.pred_edges[start..end]
+    }
 }
 
 pub fn verify_function(module: &Module, func: FuncId) -> Result<(), VerifyError> {
@@ -300,35 +327,27 @@ pub fn verify_function_scratch(module: &Module, func: FuncId, scratch: &mut Veri
     reset(&mut scratch.block_order, blocks, None);
     reset(&mut scratch.idom, blocks, None);
     reset(&mut scratch.rpo_index, blocks, None);
-    scratch.preds.truncate(blocks);
-    for preds in scratch.preds.iter_mut() {
-        preds.clear();
+    reset(&mut scratch.pred_counts, blocks, 0);
+    if scratch.pred_seen_gen.len() < blocks {
+        scratch.pred_seen_gen.resize(blocks, 0);
     }
-    scratch.preds.resize_with(blocks, Vec::new);
+    if scratch.visited_gen.len() < blocks {
+        scratch.visited_gen.resize(blocks, 0);
+    }
     let mut checker = Checker {
         module,
         func,
         body,
         sig: &function.sig,
-        position: std::mem::take(&mut scratch.position),
-        block_order: std::mem::take(&mut scratch.block_order),
-        idom: std::mem::take(&mut scratch.idom),
-        rpo_index: std::mem::take(&mut scratch.rpo_index),
-        preds: std::mem::take(&mut scratch.preds),
+        scratch,
     };
-    let result = checker.check_layout().and_then(|()| {
+    checker.check_layout().and_then(|()| {
         checker.compute_dominators();
         checker.check_insts()
-    });
-    scratch.position = checker.position;
-    scratch.block_order = checker.block_order;
-    scratch.idom = checker.idom;
-    scratch.rpo_index = checker.rpo_index;
-    scratch.preds = checker.preds;
-    result
+    })
 }
 
-impl<'a> Checker<'a> {
+impl<'a, 's> Checker<'a, 's> {
     fn at_func(&self) -> Location {
         Location::Func(self.func)
     }
@@ -353,14 +372,14 @@ impl<'a> Checker<'a> {
             if block.index() >= body.blocks.len() {
                 return fail(self.at_func(), VerifyReason::LayoutInvalid { block: *block });
             }
-            if self.block_order[block.index()].is_some() {
+            if self.scratch.block_order[block.index()].is_some() {
                 return fail(self.at_func(), VerifyReason::LayoutDuplicate { block: *block });
             }
-            self.block_order[block.index()] = Some(order as u32);
+            self.scratch.block_order[block.index()] = Some(order as u32);
         }
         for (index, data) in body.blocks.iter().enumerate() {
             let block = Block::new(index);
-            if self.block_order[index].is_none() {
+            if self.scratch.block_order[index].is_none() {
                 if !data.insts.is_empty() || !data.params.is_empty() {
                     return fail(self.at_func(), VerifyReason::LayoutInvalid { block });
                 }
@@ -390,10 +409,10 @@ impl<'a> Checker<'a> {
                 if inst.index() >= body.insts.len() {
                     return fail(self.at_block(block), VerifyReason::InstOutOfRange { inst: *inst });
                 }
-                if self.position[inst.index()].is_some() {
+                if self.scratch.position[inst.index()].is_some() {
                     return fail(self.at_block(block), VerifyReason::InstPlacedTwice { inst: *inst });
                 }
-                self.position[inst.index()] = Some((block, inst_index as u32));
+                self.scratch.position[inst.index()] = Some((block, inst_index as u32));
                 let is_last = inst_index + 1 == data.insts.len();
                 let is_terminator = body.insts[inst.index()].is_terminator();
                 if is_terminator && !is_last {
@@ -405,111 +424,198 @@ impl<'a> Checker<'a> {
             }
         }
         let entry = body.entry();
-        let entry_types: Vec<Type> = body.block_params(entry).iter().map(|value| body.value_type(*value)).collect();
-        if entry_types != self.sig.param_types() {
+        let entry_params = body.block_params(entry);
+        if entry_params.len() != self.sig.params.len()
+            || entry_params
+                .iter()
+                .zip(&self.sig.params)
+                .any(|(value, param)| body.value_type(*value) != param.ty)
+        {
             return fail(self.at_block(entry), VerifyReason::EntryParams);
         }
+        let mut edge_error: Option<VerifyError> = None;
         for block in &body.layout {
             let inst = *body.blocks[block.index()].insts.last().expect("checked non-empty");
-            for call in body.successors(inst) {
+            let is_invoke = matches!(body.insts[inst.index()], InstData::Invoke { .. });
+            let stamp = self.scratch.next_stamp();
+            let location = self.at_inst(inst);
+            body.for_each_successor(inst, |call| {
+                if edge_error.is_some() {
+                    return;
+                }
                 if call.index() >= body.block_calls.len() {
-                    return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call });
+                    edge_error = Some(VerifyError {
+                        location,
+                        reason: VerifyReason::BlockCallOutOfRange { call },
+                    });
+                    return;
                 }
                 let target = body.block_calls[call.index()].block;
-                if target.index() >= body.blocks.len() || self.block_order[target.index()].is_none() {
-                    return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: target });
+                if target.index() >= body.blocks.len() || self.scratch.block_order[target.index()].is_none() {
+                    edge_error = Some(VerifyError {
+                        location,
+                        reason: VerifyReason::BranchTargetInvalid { block: target },
+                    });
+                    return;
                 }
                 if target == entry {
-                    return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
+                    edge_error = Some(VerifyError {
+                        location,
+                        reason: VerifyReason::EntryIsTarget,
+                    });
+                    return;
                 }
                 let is_cleanup_edge = matches!(body.insts[inst.index()], InstData::Invoke { cleanup, .. } if cleanup == call);
                 if body.blocks[target.index()].catch && !is_cleanup_edge {
-                    return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: target });
+                    edge_error = Some(VerifyError {
+                        location,
+                        reason: VerifyReason::CatchTarget { block: target },
+                    });
+                    return;
                 }
-                if !self.preds[target.index()].contains(block) || matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
-                    self.preds[target.index()].push(*block);
+                if is_invoke || self.scratch.pred_seen_gen[target.index()] != stamp {
+                    self.scratch.pred_seen_gen[target.index()] = stamp;
+                    self.scratch.pred_counts[target.index()] += 1;
                 }
+            });
+            if let Some(error) = edge_error {
+                return Err(error);
             }
+        }
+        let blocks = body.blocks.len();
+        self.scratch.pred_offsets.clear();
+        self.scratch.pred_offsets.reserve(blocks + 1);
+        let mut total = 0u32;
+        for count in self.scratch.pred_counts.iter_mut() {
+            self.scratch.pred_offsets.push(total);
+            total += *count;
+            *count = 0;
+        }
+        self.scratch.pred_offsets.push(total);
+        self.scratch.pred_edges.resize(total as usize, Block(0));
+        for block in &body.layout {
+            let inst = *body.blocks[block.index()].insts.last().expect("checked non-empty");
+            let is_invoke = matches!(body.insts[inst.index()], InstData::Invoke { .. });
+            let stamp = self.scratch.next_stamp();
+            body.for_each_successor(inst, |call| {
+                let target = body.block_calls[call.index()].block;
+                if is_invoke || self.scratch.pred_seen_gen[target.index()] != stamp {
+                    self.scratch.pred_seen_gen[target.index()] = stamp;
+                    let slot = (self.scratch.pred_offsets[target.index()] + self.scratch.pred_counts[target.index()]) as usize;
+                    self.scratch.pred_edges[slot] = *block;
+                    self.scratch.pred_counts[target.index()] += 1;
+                }
+            });
         }
         Ok(())
     }
 
     fn compute_dominators(&mut self) {
         let body = self.body;
+        let blocks = body.blocks.len();
         let entry = body.entry();
-        let mut post: Vec<Block> = Vec::new();
-        let mut visited = vec![false; body.blocks.len()];
-        let mut stack: Vec<(Block, usize)> = vec![(entry, 0)];
-        visited[entry.index()] = true;
-        while let Some((block, next)) = stack.pop() {
-            let succs = body.successor_blocks(block);
-            if next < succs.len() {
-                stack.push((block, next + 1));
-                let succ = succs[next];
-                if !visited[succ.index()] {
-                    visited[succ.index()] = true;
-                    stack.push((succ, 0));
+        let stamp = self.scratch.next_stamp();
+        self.scratch.post.clear();
+        self.scratch.dfs_stack.clear();
+        self.scratch.dfs_stack.push((entry, 0));
+        self.scratch.visited_gen[entry.index()] = stamp;
+        while let Some((block, next)) = self.scratch.dfs_stack.pop() {
+            if let Some(succ) = body.nth_successor_block(block, next) {
+                self.scratch.dfs_stack.push((block, next + 1));
+                if self.scratch.visited_gen[succ.index()] != stamp {
+                    self.scratch.visited_gen[succ.index()] = stamp;
+                    self.scratch.dfs_stack.push((succ, 0));
                 }
             } else {
-                post.push(block);
+                self.scratch.post.push(block);
             }
         }
-        post.reverse();
-        for (index, block) in post.iter().enumerate() {
-            self.rpo_index[block.index()] = Some(index as u32);
+        self.scratch.post.reverse();
+        for (index, block) in self.scratch.post.iter().enumerate() {
+            self.scratch.rpo_index[block.index()] = Some(index as u32);
         }
-        self.idom[entry.index()] = Some(entry);
+        self.scratch.idom[entry.index()] = Some(entry);
         let mut changed = true;
+        let post_len = self.scratch.post.len();
         while changed {
             changed = false;
-            for block in post.iter().skip(1) {
+            for i in 1..post_len {
+                let block = self.scratch.post[i];
+                let start = self.scratch.pred_offsets[block.index()] as usize;
+                let end = self.scratch.pred_offsets[block.index() + 1] as usize;
                 let mut new_idom: Option<Block> = None;
-                for pred in &self.preds[block.index()] {
-                    if self.idom[pred.index()].is_none() {
+                for edge in start..end {
+                    let pred = self.scratch.pred_edges[edge];
+                    if self.scratch.idom[pred.index()].is_none() {
                         continue;
                     }
                     new_idom = Some(match new_idom {
-                        None => *pred,
-                        Some(current) => self.intersect(*pred, current),
+                        None => pred,
+                        Some(current) => self.intersect(pred, current),
                     });
                 }
-                if new_idom.is_some() && self.idom[block.index()] != new_idom {
-                    self.idom[block.index()] = new_idom;
+                if new_idom.is_some() && self.scratch.idom[block.index()] != new_idom {
+                    self.scratch.idom[block.index()] = new_idom;
                     changed = true;
                 }
+            }
+        }
+        reset(&mut self.scratch.dom_head, blocks, u32::MAX);
+        reset(&mut self.scratch.dom_next, blocks, u32::MAX);
+        reset(&mut self.scratch.dom_tin, blocks, 0);
+        reset(&mut self.scratch.dom_tout, blocks, 0);
+        for i in 1..post_len {
+            let block = self.scratch.post[i];
+            if let Some(parent) = self.scratch.idom[block.index()]
+                && parent != block
+            {
+                self.scratch.dom_next[block.index()] = self.scratch.dom_head[parent.index()];
+                self.scratch.dom_head[parent.index()] = block.0;
+            }
+        }
+        self.scratch.dfs_stack.clear();
+        let mut timer = 1u32;
+        self.scratch.dom_tin[entry.index()] = timer;
+        self.scratch.dfs_stack.push((entry, self.scratch.dom_head[entry.index()] as usize));
+        while let Some((block, child_raw)) = self.scratch.dfs_stack.pop() {
+            let child_u32 = child_raw as u32;
+            if child_u32 != u32::MAX {
+                let child = Block(child_u32);
+                self.scratch.dfs_stack.push((block, self.scratch.dom_next[child.index()] as usize));
+                timer += 1;
+                self.scratch.dom_tin[child.index()] = timer;
+                self.scratch.dfs_stack.push((child, self.scratch.dom_head[child.index()] as usize));
+            } else {
+                self.scratch.dom_tout[block.index()] = timer;
             }
         }
     }
 
     fn intersect(&self, mut a: Block, mut b: Block) -> Block {
         while a != b {
-            while self.rpo_index[a.index()] > self.rpo_index[b.index()] {
-                a = self.idom[a.index()].expect("reachable block has idom");
+            while self.scratch.rpo_index[a.index()] > self.scratch.rpo_index[b.index()] {
+                a = self.scratch.idom[a.index()].expect("reachable block has idom");
             }
-            while self.rpo_index[b.index()] > self.rpo_index[a.index()] {
-                b = self.idom[b.index()].expect("reachable block has idom");
+            while self.scratch.rpo_index[b.index()] > self.scratch.rpo_index[a.index()] {
+                b = self.scratch.idom[b.index()].expect("reachable block has idom");
             }
         }
         a
     }
 
-    fn dominates(&self, a: Block, mut b: Block) -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            let Some(up) = self.idom[b.index()] else {
-                return false;
-            };
-            if up == b {
-                return false;
-            }
-            b = up;
+    #[inline]
+    fn dominates(&self, a: Block, b: Block) -> bool {
+        if a == b {
+            return true;
         }
+        let ta = self.scratch.dom_tin[a.index()];
+        let tb = self.scratch.dom_tin[b.index()];
+        ta != 0 && tb != 0 && ta <= tb && self.scratch.dom_tout[b.index()] <= self.scratch.dom_tout[a.index()]
     }
 
+    #[inline]
     fn reachable(&self, block: Block) -> bool {
-        self.rpo_index[block.index()].is_some()
+        self.scratch.rpo_index[block.index()].is_some()
     }
 
     fn use_value(&self, inst: Inst, value: Value) -> Result<Type, VerifyError> {
@@ -518,12 +624,12 @@ impl<'a> Checker<'a> {
         if value.index() >= body.values.len() {
             return fail(location, VerifyReason::ValueOutOfRange { value });
         }
-        let (use_block, use_index) = self.position[inst.index()].expect("placed instruction");
+        let (use_block, use_index) = self.scratch.position[inst.index()].expect("placed instruction");
         let data = body.values[value.index()];
         match data.def {
             ValueDef::Alias(_) | ValueDef::Unused => fail(location, VerifyReason::ValueNotDefined { value }),
             ValueDef::Param(block, _) => {
-                if self.block_order[block.index()].is_none() {
+                if self.scratch.block_order[block.index()].is_none() {
                     return fail(location, VerifyReason::ValueNotDefined { value });
                 }
                 if self.reachable(use_block) && !self.dominates(block, use_block) {
@@ -532,15 +638,12 @@ impl<'a> Checker<'a> {
                 Ok(data.ty)
             }
             ValueDef::Result(def_inst, _) => {
-                let Some((def_block, def_index)) = self.position[def_inst.index()] else {
+                let Some((def_block, def_index)) = self.scratch.position[def_inst.index()] else {
                     return fail(location, VerifyReason::ValueNotDefined { value });
                 };
                 if let InstData::Invoke { normal, .. } = body.insts[def_inst.index()] {
                     let normal_block = body.block_calls[normal.index()].block;
-                    if def_inst == inst || !self.reachable(use_block) {
-                        return fail(location, VerifyReason::InvokeResultMisused { value });
-                    }
-                    if !self.dominates(normal_block, use_block) {
+                    if def_inst == inst || (self.reachable(use_block) && !self.dominates(normal_block, use_block)) {
                         return fail(location, VerifyReason::InvokeResultMisused { value });
                     }
                     return Ok(data.ty);
@@ -670,7 +773,37 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn check_call_args(&self, inst: Inst, callee: Callee, args: &[Value]) -> Result<Vec<Type>, VerifyError> {
+    fn expect_abi_results(&self, inst: Inst, expected: &[crate::module::AbiParam]) -> Result<(), VerifyError> {
+        let results = self.body.inst_results(inst);
+        if results.len() != expected.len() {
+            return fail(
+                self.at_inst(inst),
+                VerifyReason::ResultCount {
+                    expected: expected.len(),
+                    found: results.len(),
+                },
+            );
+        }
+        for (index, value) in results.iter().enumerate() {
+            let data = self.body.values[value.index()];
+            if data.def != ValueDef::Result(inst, index as u32) {
+                return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value: *value });
+            }
+            if data.ty != expected[index].ty {
+                return fail(
+                    self.at_inst(inst),
+                    VerifyReason::TypeMismatch {
+                        value: *value,
+                        expected: expected[index].ty,
+                        found: data.ty,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_call_args(&self, inst: Inst, callee: Callee, args: &[Value]) -> Result<&'a [crate::module::AbiParam], VerifyError> {
         let (sig, args) = match callee {
             Callee::Direct(func) => {
                 if func.index() >= self.module.funcs.len() {
@@ -701,7 +834,7 @@ impl<'a> Checker<'a> {
         for (param, arg) in sig.params.iter().zip(args) {
             self.expect_type(inst, *arg, param.ty)?;
         }
-        Ok(sig.return_types())
+        Ok(&sig.returns)
     }
 
     fn check_insts(&self) -> Result<(), VerifyError> {
@@ -838,7 +971,7 @@ impl<'a> Checker<'a> {
             }
             InstData::Call { callee, args } => {
                 let returns = self.check_call_args(inst, callee, body.list(args))?;
-                self.expect_results(inst, &returns)
+                self.expect_abi_results(inst, returns)
             }
             InstData::Memcpy { args } | InstData::Memmove { args } => {
                 self.expect_type(inst, args[0], Type::Ptr)?;
@@ -1043,10 +1176,10 @@ impl<'a> Checker<'a> {
                 cleanup,
             } => {
                 let returns = self.check_call_args(inst, callee, body.list(args))?;
-                self.expect_results(inst, &returns)?;
+                self.expect_abi_results(inst, returns)?;
                 let normal_block = body.block_calls[normal.index()].block;
                 let cleanup_block = body.block_calls[cleanup.index()].block;
-                if self.preds[normal_block.index()].len() != 1 || normal_block == cleanup_block {
+                if self.scratch.preds(normal_block).len() != 1 || normal_block == cleanup_block {
                     return fail(location, VerifyReason::InvokeNormalShared { block: normal_block });
                 }
                 self.check_block_call(inst, normal, true)?;

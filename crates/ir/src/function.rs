@@ -229,6 +229,43 @@ impl Body {
         }
     }
 
+    #[inline]
+    pub fn for_each_successor_block(&self, block: Block, mut f: impl FnMut(Block)) {
+        if let Some(inst) = self.terminator(block) {
+            self.for_each_successor(inst, |call| f(self.block_calls[call.index()].block));
+        }
+    }
+
+    #[inline]
+    pub fn nth_successor_block(&self, block: Block, index: usize) -> Option<Block> {
+        let inst = self.terminator(block)?;
+        let call = match &self.insts[inst.index()] {
+            InstData::Jump { dest } => (index == 0).then_some(*dest),
+            InstData::Brif { then_dest, else_dest, .. } => match index {
+                0 => Some(*then_dest),
+                1 => Some(*else_dest),
+                _ => None,
+            },
+            InstData::Switch { table, .. } => {
+                let data = &self.jump_tables[table.index()];
+                if index < data.cases.len() {
+                    Some(data.cases[index].1)
+                } else if index == data.cases.len() {
+                    Some(data.default)
+                } else {
+                    None
+                }
+            }
+            InstData::Invoke { normal, cleanup, .. } => match index {
+                0 => Some(*normal),
+                1 => Some(*cleanup),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        Some(self.block_calls[call.index()].block)
+    }
+
     pub fn successor_blocks(&self, block: Block) -> Vec<Block> {
         match self.terminator(block) {
             Some(inst) => self
