@@ -89,6 +89,7 @@ pub struct Arena {
     capacity_bytes: usize,
     used_bytes: usize,
     page_bytes: usize,
+    already_rw: bool,
 }
 
 unsafe impl Send for Arena {}
@@ -106,6 +107,32 @@ impl Arena {
             capacity_bytes: capacity,
             used_bytes: 0,
             page_bytes: page,
+            already_rw: false,
+        })
+    }
+
+    pub fn reserve_rw(capacity_bytes: usize) -> Result<Arena, JitError> {
+        let page = page_bytes();
+        let capacity = capacity_bytes.max(page).next_multiple_of(page);
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                capacity,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base.is_null() || base as usize == usize::MAX {
+            return Err(JitError::MmapFailed { bytes: capacity });
+        }
+        Ok(Arena {
+            base,
+            capacity_bytes: capacity,
+            used_bytes: 0,
+            page_bytes: page,
+            already_rw: true,
         })
     }
 
@@ -126,9 +153,11 @@ impl Arena {
             });
         }
         let ptr = unsafe { self.base.add(self.used_bytes) };
-        let status = unsafe { mprotect(ptr, aligned, PROT_READ | PROT_WRITE) };
-        if status != 0 {
-            return Err(JitError::MprotectFailed { bytes: aligned });
+        if !self.already_rw {
+            let status = unsafe { mprotect(ptr, aligned, PROT_READ | PROT_WRITE) };
+            if status != 0 {
+                return Err(JitError::MprotectFailed { bytes: aligned });
+            }
         }
         self.used_bytes += aligned;
         Ok((ptr, aligned))

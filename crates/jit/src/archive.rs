@@ -1,4 +1,5 @@
 use crate::JitError;
+use crate::table::{find_nul, fx_hash_bytes};
 
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const ARCHIVE_MAGIC: &[u8; 8] = AR_MAGIC;
@@ -6,8 +7,6 @@ const THIN_MAGIC: &[u8; 8] = b"!<thin>\n";
 const HEADER_LEN: usize = 60;
 const HEADER_BYTES: usize = HEADER_LEN;
 const SHORT_NAME_BYTES_MAX: usize = 15;
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 #[derive(Clone)]
 pub struct ArchiveMember<'a> {
@@ -21,17 +20,8 @@ pub struct Archive<'a> {
     pub indexed: bool,
     symtab: Option<(&'a [u8], bool)>,
     built: bool,
-    entries: Vec<(&'a [u8], u32)>,
-    slots: Vec<u32>,
-}
-
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
+    entries: Vec<(u64, &'a [u8], u32)>,
+    slots: Vec<u64>,
 }
 
 impl<'a> Archive<'a> {
@@ -43,16 +33,20 @@ impl<'a> Archive<'a> {
             return None;
         }
         let key = name.as_bytes();
+        let hash = fx_hash_bytes(key);
+        let tag = hash & 0xffff_ffff_0000_0000;
         let mask = self.slots.len() - 1;
-        let mut slot = (fnv1a(key) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         loop {
             let entry = self.slots[slot];
-            if entry == u32::MAX {
+            if entry == 0 {
                 return None;
             }
-            let (stored, member) = self.entries[entry as usize];
-            if stored == key {
-                return Some(member as usize);
+            if (entry & 0xffff_ffff_0000_0000) == tag {
+                let (_, stored, member) = self.entries[(entry as u32 - 1) as usize];
+                if stored == key {
+                    return Some(member as usize);
+                }
             }
             slot = (slot + 1) & mask;
         }
@@ -61,7 +55,7 @@ impl<'a> Archive<'a> {
     pub fn insert_symbol(&mut self, key: &'a [u8], member: usize) {
         self.built = true;
         if self.slots.is_empty() {
-            self.slots = vec![u32::MAX; 64];
+            self.slots = vec![0u64; 64];
         } else if (self.entries.len() + 1) * 2 > self.slots.len() {
             let new_cap = (self.slots.len() * 2).max(64);
             self.rehash(new_cap);
@@ -70,17 +64,19 @@ impl<'a> Archive<'a> {
     }
 
     fn insert_raw(&mut self, key: &'a [u8], member: u32) {
+        let hash = fx_hash_bytes(key);
+        let tag = hash & 0xffff_ffff_0000_0000;
         let mask = self.slots.len() - 1;
-        let mut slot = (fnv1a(key) as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         loop {
             let entry = self.slots[slot];
-            if entry == u32::MAX {
-                let idx = self.entries.len() as u32;
-                self.entries.push((key, member));
-                self.slots[slot] = idx;
+            if entry == 0 {
+                let idx = self.entries.len() as u64;
+                self.entries.push((hash, key, member));
+                self.slots[slot] = tag | (idx + 1);
                 return;
             }
-            if self.entries[entry as usize].0 == key {
+            if (entry & 0xffff_ffff_0000_0000) == tag && self.entries[(entry as u32 - 1) as usize].1 == key {
                 return;
             }
             slot = (slot + 1) & mask;
@@ -88,14 +84,15 @@ impl<'a> Archive<'a> {
     }
 
     fn rehash(&mut self, cap: usize) {
-        let mut slots = vec![u32::MAX; cap];
+        let mut slots = vec![0u64; cap];
         let mask = cap - 1;
-        for (idx, &(key, _)) in self.entries.iter().enumerate() {
-            let mut slot = (fnv1a(key) as usize) & mask;
-            while slots[slot] != u32::MAX {
+        for (idx, &(hash, _, _)) in self.entries.iter().enumerate() {
+            let tag = hash & 0xffff_ffff_0000_0000;
+            let mut slot = (hash as usize) & mask;
+            while slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            slots[slot] = idx as u32;
+            slots[slot] = tag | (idx as u64 + 1);
         }
         self.slots = slots;
     }
@@ -122,7 +119,7 @@ impl<'a> Archive<'a> {
         }
         let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
         self.entries.reserve(count);
-        self.slots = vec![u32::MAX; cap];
+        self.slots = vec![0u64; cap];
         let mut name_pos = offsets_end;
         let mut last_off = usize::MAX;
         let mut last_member = None;
@@ -136,7 +133,7 @@ impl<'a> Archive<'a> {
             if name_pos >= data.len() {
                 break;
             }
-            let nul = data[name_pos..].iter().position(|&b| b == 0).unwrap_or(data.len() - name_pos);
+            let nul = find_nul(&data[name_pos..]).unwrap_or(data.len() - name_pos);
             let name = &data[name_pos..name_pos + nul];
             name_pos = (name_pos + nul + 1).min(data.len());
             if name.is_empty() {

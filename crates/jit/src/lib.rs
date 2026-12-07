@@ -3,6 +3,7 @@ pub mod eh;
 pub mod elf;
 mod mem;
 mod runtime;
+pub(crate) mod table;
 pub mod testing;
 mod trampoline;
 
@@ -12,7 +13,7 @@ use nanorust_ir::{
     verify_decls, verify_function,
 };
 use nanorust_opt::{Pass, noalias_params, run_function_pass};
-use nanorust_x86_64::{CodeReloc, CompiledCode, Compiler as X86Compiler, RelocKind, RelocTarget};
+use nanorust_x86_64::{CodeReloc, Compiler as X86Compiler, RelocKind, RelocTarget};
 use runtime::{TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -142,7 +143,9 @@ unsafe impl Send for GotPltChunk {}
 struct EngineState {
     module: Module,
     arena: Arena,
-    x86: X86Compiler,
+    x86: Option<X86Compiler>,
+    scratch_code: Vec<u8>,
+    scratch_relocs: Vec<CodeReloc>,
     custom_symbols: BTreeMap<String, usize>,
     tiers: Vec<Tier>,
     data_addrs: Vec<usize>,
@@ -353,7 +356,7 @@ fn background_worker_loop(inner_addr: usize) {
                 let mut state = inner.state.lock().expect("jit engine lock");
                 if inner.generations[func_index].load(Ordering::Acquire) == expected_gen
                     && state.tiers[func_index] != Tier::Optimized
-                    && let Ok(code_addr) = emit_relocated_code(&mut state, &inner.stub_addrs, &compiled)
+                    && let Ok(code_addr) = emit_relocated_slice(&mut state, &inner.stub_addrs, &compiled.code, &compiled.relocs)
                 {
                     unsafe {
                         (*inner.impl_slot_table.add(func_index)).store(code_addr, Ordering::Release);
@@ -393,24 +396,48 @@ fn compile_and_install(
         return Err(JitError::FunctionHasNoBody { func });
     }
     verify_function(&state.module, func).map_err(JitError::Verify)?;
-    let (compiled, tier) = match mode {
-        CompileMode::Lazy | CompileMode::Patch => match nanorust_template::compile_function(&state.module, func) {
-            Ok(code) => {
+    let (code_addr, tier) = match mode {
+        CompileMode::Lazy | CompileMode::Patch => {
+            let hit = {
+                let EngineState {
+                    module,
+                    scratch_code,
+                    scratch_relocs,
+                    ..
+                } = state;
+                nanorust_template::compile_function_borrowed(module, func, |code, relocs| {
+                    scratch_code.clear();
+                    scratch_code.extend_from_slice(code);
+                    scratch_relocs.clear();
+                    scratch_relocs.extend_from_slice(relocs);
+                })
+                .is_ok()
+            };
+            if hit {
                 state.template_hits += 1;
-                (code, Tier::Template)
-            }
-            Err(_) => {
+                let scratch_code = std::mem::take(&mut state.scratch_code);
+                let scratch_relocs = std::mem::take(&mut state.scratch_relocs);
+                let addr_res = emit_relocated_slice(state, &inner.stub_addrs, &scratch_code, &scratch_relocs);
+                state.scratch_code = scratch_code;
+                state.scratch_relocs = scratch_relocs;
+                (addr_res?, Tier::Template)
+            } else {
                 let code = state
                     .x86
+                    .get_or_insert_with(X86Compiler::new)
                     .compile_function(&state.module, func)
                     .map_err(|error| JitError::CompileFailed {
                         symbol: state.module.funcs[index].name.clone(),
                         what: error.what,
                     })?;
                 state.full_fallbacks += 1;
-                (code, Tier::Full)
+                (
+                    emit_relocated_slice(state, &inner.stub_addrs, &code.code, &code.relocs)?,
+                    Tier::Full,
+                )
             }
-        },
+        }
+
         CompileMode::Optimize => {
             let mut body = state.module.funcs[index].body.clone().expect("checked body");
             optimize_body(&state.module, func, &mut body);
@@ -419,6 +446,7 @@ fn compile_and_install(
             let compiled = verified.and_then(|()| {
                 state
                     .x86
+                    .get_or_insert_with(X86Compiler::new)
                     .compile_function(&state.module, func)
                     .map_err(|error| JitError::CompileFailed {
                         symbol: state.module.funcs[index].name.clone(),
@@ -426,10 +454,13 @@ fn compile_and_install(
                     })
             });
             state.module.funcs[index].body = saved;
-            (compiled?, Tier::Optimized)
+            let compiled = compiled?;
+            (
+                emit_relocated_slice(state, &inner.stub_addrs, &compiled.code, &compiled.relocs)?,
+                Tier::Optimized,
+            )
         }
     };
-    let code_addr = emit_relocated_code(state, &inner.stub_addrs, &compiled)?;
     let generation = inner.generations[index].load(Ordering::Acquire);
     let threshold = inner.auto_tier_up_threshold.load(Ordering::Relaxed);
     let mut enqueue_gen = None;
@@ -507,13 +538,13 @@ fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
     }
 }
 
-fn emit_relocated_code(state: &mut EngineState, stub_addrs: &[usize], compiled: &CompiledCode) -> Result<usize, JitError> {
-    let len = compiled.code.len().max(1);
+fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u8], relocs: &[CodeReloc]) -> Result<usize, JitError> {
+    let len = code.len().max(1);
     let (ptr, aligned) = state.arena.alloc_rw(len)?;
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, compiled.code.len()) };
-    slice.copy_from_slice(&compiled.code);
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, code.len()) };
+    slice.copy_from_slice(code);
     let code_base = ptr as usize;
-    for reloc in &compiled.relocs {
+    for reloc in relocs {
         apply_code_reloc(state, stub_addrs, slice, code_base, reloc)?;
     }
     state.arena.seal_rx(ptr, aligned)?;
@@ -1043,7 +1074,9 @@ impl Engine {
             state: Mutex::new(EngineState {
                 module,
                 arena,
-                x86: X86Compiler::new(),
+                x86: None,
+                scratch_code: Vec::new(),
+                scratch_relocs: Vec::new(),
                 custom_symbols,
                 tiers: vec![Tier::Uncompiled; funcs_len],
                 data_addrs,

@@ -170,6 +170,12 @@ pub enum Shape {
     Store128,
     Zero128,
     RspStore128,
+    BinImm64,
+    BinReg,
+    RegCacheStore,
+    LoadRaxFromReg,
+    IcmpRegFlags,
+    LoadCacheReg,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -219,8 +225,11 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         Shape::Bin
         | Shape::BinImm
         | Shape::BinImm8
+        | Shape::BinImm64
+        | Shape::BinReg
         | Shape::Icmp
         | Shape::IcmpFlags
+        | Shape::IcmpRegFlags
         | Shape::Unary
         | Shape::Copy
         | Shape::Load
@@ -242,6 +251,8 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         Shape::Bin
         | Shape::BinImm
         | Shape::BinImm8
+        | Shape::BinImm64
+        | Shape::BinReg
         | Shape::IcmpImm
         | Shape::IcmpImm8
         | Shape::LoadSlot
@@ -566,6 +577,83 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 }
             };
             vec![load_plain(Gpr::Rax, wide, slot(0)), op, store(2, Gpr::Rax)]
+        }
+        Shape::BinImm64 => {
+            let op = if a < 5 {
+                Inst::AluRR {
+                    op: BIN_OPS[a],
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                }
+            } else {
+                Inst::ImulRR {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rcx,
+                }
+            };
+            vec![
+                load_plain(Gpr::Rax, 3, slot(0)),
+                Inst::MovRI {
+                    width: Width::W64,
+                    dst: Gpr::Rcx,
+                    imm: IMM64_SENTINEL,
+                },
+                op,
+                store(2, Gpr::Rax),
+            ]
+        }
+        Shape::BinReg => {
+            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
+            let src = CACHE_REGS[b];
+            let op = if a < 5 {
+                Inst::AluRR {
+                    op: BIN_OPS[a],
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src,
+                }
+            } else {
+                Inst::ImulRR {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src,
+                }
+            };
+            vec![load_plain(Gpr::Rax, 3, slot(0)), op, store(2, Gpr::Rax)]
+        }
+        Shape::RegCacheStore => {
+            const CACHE_REGS: [Gpr; 4] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx];
+            vec![Inst::MovRR {
+                width: Width::W64,
+                dst: CACHE_REGS[a],
+                src: Gpr::Rax,
+            }]
+        }
+        Shape::LoadRaxFromReg => {
+            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
+            vec![Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: CACHE_REGS[a],
+            }]
+        }
+        Shape::IcmpRegFlags => {
+            const CACHE_REGS: [Gpr; 6] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx, Gpr::Rdi, Gpr::Rsi];
+            vec![
+                load_plain(Gpr::Rax, 3, slot(0)),
+                Inst::AluRR {
+                    op: AluOp::Cmp,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    src: CACHE_REGS[b],
+                },
+            ]
+        }
+        Shape::LoadCacheReg => {
+            const CACHE_REGS: [Gpr; 4] = [Gpr::R8, Gpr::R9, Gpr::R11, Gpr::Rdx];
+            vec![load_plain(CACHE_REGS[a], 3, slot(0))]
         }
         Shape::Shift => {
             let op = SHIFT_OPS[a];

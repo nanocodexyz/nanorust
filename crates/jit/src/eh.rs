@@ -206,6 +206,16 @@ where
 
 type FrameFn = unsafe extern "C" fn(*const u8);
 
+static EH_FRAME_FNS: std::sync::OnceLock<(Option<FrameFn>, Option<FrameFn>)> = std::sync::OnceLock::new();
+
+fn eh_frame_fns() -> (Option<FrameFn>, Option<FrameFn>) {
+    *EH_FRAME_FNS.get_or_init(|| {
+        let reg = runtime::dlsym_default("__register_frame").map(|addr| unsafe { std::mem::transmute::<usize, FrameFn>(addr) });
+        let dereg = runtime::dlsym_default("__deregister_frame").map(|addr| unsafe { std::mem::transmute::<usize, FrameFn>(addr) });
+        (reg, dereg)
+    })
+}
+
 pub struct RegisteredEhFrames {
     ptrs: Vec<usize>,
     deregister: Option<FrameFn>,
@@ -223,11 +233,9 @@ impl RegisteredEhFrames {
         if sections.is_empty() {
             return Self::empty();
         }
-        let Some(reg_addr) = runtime::dlsym_default("__register_frame") else {
+        let (Some(reg_fn), dereg_fn) = eh_frame_fns() else {
             return Self::empty();
         };
-        let dereg_fn = runtime::dlsym_default("__deregister_frame").map(|addr| unsafe { std::mem::transmute::<usize, FrameFn>(addr) });
-        let reg_fn: FrameFn = unsafe { std::mem::transmute::<usize, FrameFn>(reg_addr) };
         let mut ptrs = Vec::with_capacity(sections.len());
         for &(addr, len) in sections {
             if addr != 0 && len > EH_TERMINATOR_BYTES {
