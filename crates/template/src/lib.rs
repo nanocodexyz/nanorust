@@ -819,14 +819,25 @@ impl Function<'_> {
             InstData::Iconst { .. } | InstData::Fconst { .. } => {}
             InstData::Binary { op, args } if op.is_float() => {
                 let p = precision(self.ty(args[0]));
-                let index = match op {
-                    BinaryOp::Fadd => 0,
-                    BinaryOp::Fsub => 1,
-                    BinaryOp::Fmul => 2,
-                    BinaryOp::Fdiv => 3,
-                    _ => return unsupported("float min, max, copysign or remainder"),
-                };
-                e.put(Shape::Fbin, index, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None);
+                match op {
+                    BinaryOp::Fadd => e.put(Shape::Fbin, 0, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fsub => e.put(Shape::Fbin, 1, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fmul => e.put(Shape::Fbin, 2, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fdiv => e.put(Shape::Fbin, 3, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fmin => e.put(Shape::Fminmax, 0, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fmax => e.put(Shape::Fminmax, 1, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Fcopysign => e.put(Shape::Fcopysign, 0, p, [self.v(args[0]), self.v(args[1]), result, 0], 0, None),
+                    BinaryOp::Frem => {
+                        let name = if p == 0 { "fmodf" } else { "fmod" };
+                        e.put(Shape::FloatLoad, 0, 0, [self.v(args[0]), 0, 0, 0], 0, None);
+                        e.put(Shape::FloatLoad, 1, 0, [self.v(args[1]), 0, 0, 0], 0, None);
+                        let start = e.code.len() as u32;
+                        e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Extern(name), 0)));
+                        e.calls.push((start, e.code.len() as u32, u32::MAX));
+                        e.put(Shape::FloatStore, 0, 0, [0, 0, result, 0], 0, None);
+                    }
+                    _ => return unsupported("float binary operation"),
+                }
             }
             InstData::Fcmp { cond, args } => {
                 let p = precision(self.ty(args[0]));
@@ -877,6 +888,8 @@ impl Function<'_> {
                         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, result, 0], 0, None);
                         e.put(Shape::RegStore, STORE_RDX, 0, [0, 0, result + 8, 0], 0, None);
                     }
+                    BinaryOp::Umulhi => e.put(Shape::WideMulHi, 0, 0, [a, b, result, 0], 0, None),
+                    BinaryOp::Smulhi => e.put(Shape::WideMulHi, 1, 0, [a, b, result, 0], 0, None),
                     _ => return unsupported("128-bit binary operation"),
                 }
             }
@@ -944,8 +957,8 @@ impl Function<'_> {
                     BinaryOp::Sdiv => (Shape::Div, 1, w),
                     BinaryOp::Urem => (Shape::Div, 2, w),
                     BinaryOp::Srem => (Shape::Div, 3, w),
-                    BinaryOp::Umulhi if w > 0 => (Shape::MulHi, 0, w),
-                    BinaryOp::Smulhi if w > 0 => (Shape::MulHi, 1, w),
+                    BinaryOp::Umulhi => (Shape::MulHi, 0, w),
+                    BinaryOp::Smulhi => (Shape::MulHi, 1, w),
                     _ => return unsupported(data.opcode_name()),
                 };
                 e.put(shape, x, y, disps, 0, None);
@@ -956,7 +969,8 @@ impl Function<'_> {
                     OverflowOp::Sadd => 1,
                     OverflowOp::Usub => 2,
                     OverflowOp::Ssub => 3,
-                    OverflowOp::Umul | OverflowOp::Smul => return unsupported("128-bit multiplication with overflow"),
+                    OverflowOp::Umul => 4,
+                    OverflowOp::Smul => 5,
                 };
                 e.put(
                     Shape::WideOverflow,
@@ -1080,7 +1094,24 @@ impl Function<'_> {
                     UnaryOp::Fneg => e.put(Shape::Fsign, 0, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
                     UnaryOp::Fabs => e.put(Shape::Fsign, 1, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
                     UnaryOp::Sqrt => e.put(Shape::Fcvt, 1, precision(self.ty(arg)), [a, 0, result, 0], 0, None),
-                    _ => return unsupported(data.opcode_name()),
+                    UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Ftrunc | UnaryOp::Nearest => {
+                        let is_f64 = self.ty(arg) == Type::F64;
+                        let name = match (op, is_f64) {
+                            (UnaryOp::Floor, false) => "floorf",
+                            (UnaryOp::Floor, true) => "floor",
+                            (UnaryOp::Ceil, false) => "ceilf",
+                            (UnaryOp::Ceil, true) => "ceil",
+                            (UnaryOp::Ftrunc, false) => "truncf",
+                            (UnaryOp::Ftrunc, true) => "trunc",
+                            (_, false) => "roundevenf",
+                            (_, true) => "roundeven",
+                        };
+                        e.put(Shape::FloatLoad, 0, 0, [a, 0, 0, 0], 0, None);
+                        let start = e.code.len() as u32;
+                        e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Extern(name), 0)));
+                        e.calls.push((start, e.code.len() as u32, u32::MAX));
+                        e.put(Shape::FloatStore, 0, 0, [0, 0, result, 0], 0, None);
+                    }
                 }
             }
             InstData::Cast { op, to, arg } => {
@@ -1106,6 +1137,35 @@ impl Function<'_> {
                             e.copy(a, result);
                         }
                         CastOp::Bitcast if from == Type::I128 && to == Type::I128 => e.copy128(a, result),
+                        CastOp::UtoF | CastOp::StoF if from == Type::I128 => {
+                            let name = match (op == CastOp::StoF, to == Type::F64) {
+                                (false, false) => "__floatuntisf",
+                                (false, true) => "__floatuntidf",
+                                (true, false) => "__floattisf",
+                                (true, true) => "__floattidf",
+                            };
+                            e.put(Shape::ArgLoad, 0, 3, [a, 0, 0, 0], 0, None);
+                            e.put(Shape::ArgLoad, 1, 3, [a + 8, 0, 0, 0], 0, None);
+                            let start = e.code.len() as u32;
+                            e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Extern(name), 0)));
+                            e.calls.push((start, e.code.len() as u32, u32::MAX));
+                            e.put(Shape::FloatStore, 0, 0, [0, 0, result, 0], 0, None);
+                        }
+                        CastOp::FtoUSat | CastOp::FtoSSat if to == Type::I128 => {
+                            let signed = usize::from(op == CastOp::FtoSSat);
+                            let is_f64 = usize::from(from == Type::F64);
+                            let name = if signed != 0 { "__fixdfti" } else { "__fixunsdfti" };
+                            let start = e.code.len() as u32;
+                            e.put(
+                                Shape::FloatToWideSat,
+                                (signed << 1) | is_f64,
+                                0,
+                                [a, 0, result, 0],
+                                0,
+                                Some((RelocTarget::Extern(name), 0)),
+                            );
+                            e.calls.push((start, e.code.len() as u32, u32::MAX));
+                        }
                         _ => return unsupported("128-bit float conversion"),
                     }
                 } else {
@@ -1472,6 +1532,20 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                     op: BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem,
                     args,
                 } if body.value_type(args[0]) == Type::I128
+            ) || matches!(
+                inst_data,
+                InstData::Binary { op: BinaryOp::Frem, .. }
+                    | InstData::Unary {
+                        op: UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Ftrunc | UnaryOp::Nearest,
+                        ..
+                    }
+            ) || matches!(
+                inst_data,
+                InstData::Cast {
+                    op: CastOp::UtoF | CastOp::StoF | CastOp::FtoUSat | CastOp::FtoSSat,
+                    to,
+                    arg,
+                } if body.value_type(arg) == Type::I128 || to == Type::I128
             );
             body.for_each_arg(*inst, |value| {
                 let value = if has_alias { body.resolve(value) } else { value };
