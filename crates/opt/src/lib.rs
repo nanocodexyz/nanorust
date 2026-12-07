@@ -253,6 +253,7 @@ fn early(
         cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
     }
+    cfgopt::repair_invoke_normal_edges(body);
     step(module, body, Pass::Compact, observer, noalias);
 }
 
@@ -342,6 +343,7 @@ fn late(
             step(module, body, Pass::Gvn, observer, noalias);
             step(module, body, Pass::Dce, observer, noalias);
         }
+        cfgopt::repair_invoke_normal_edges(body);
         step(module, body, Pass::Compact, observer, noalias);
     }
 }

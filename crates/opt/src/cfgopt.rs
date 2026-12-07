@@ -112,6 +112,15 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
     if sig.variadic.is_some() || sig.params.iter().any(|p| matches!(p.kind, nanorust_ir::ParamKind::ByVal { .. })) {
         return false;
     }
+    let entry_block = body.entry();
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block)
+            && let InstData::Invoke { normal, .. } = body.insts[term.index()]
+            && body.block_call(normal).block == entry_block
+        {
+            return false;
+        }
+    }
     let mut sites: Vec<Block> = Vec::new();
     for &block in &body.layout {
         let insts = &body.blocks[block.index()].insts;
@@ -206,7 +215,81 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
         remove_unreachable(body);
         changed = true;
     }
+    changed |= repair_invoke_normal_edges(body);
     changed
+}
+
+pub fn repair_invoke_normal_edges(body: &mut Body) -> bool {
+    let mut has_invoke = false;
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block)
+            && matches!(body.insts[term.index()], InstData::Invoke { .. })
+        {
+            has_invoke = true;
+            break;
+        }
+    }
+    if !has_invoke {
+        return false;
+    }
+    let entry = body.entry();
+    let mut edges_in = vec![0u32; body.blocks.len()];
+    for &block in &body.layout {
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        crate::cfg::for_each_successor(body, term, |call| {
+            let target = body.block_call(call).block.index();
+            edges_in[target] = edges_in[target].saturating_add(1);
+        });
+    }
+    let mut repairs: Vec<(Block, BlockCall, Block)> = Vec::new();
+    for &block in &body.layout {
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        if let InstData::Invoke { normal, cleanup, .. } = body.insts[term.index()] {
+            let nb = body.block_call(normal).block;
+            let cb = body.block_call(cleanup).block;
+            if edges_in[nb.index()] != 1 || nb == cb || nb == entry {
+                repairs.push((block, normal, nb));
+            }
+        }
+    }
+    if repairs.is_empty() {
+        return false;
+    }
+    let mut after: Vec<Option<Block>> = vec![None; body.blocks.len()];
+    let mut param_types: Vec<Type> = Vec::new();
+    let mut tramp_params: Vec<Value> = Vec::new();
+    let mut orig_args: Vec<Value> = Vec::new();
+    for (block, normal, nb) in repairs {
+        let tramp = body.make_block();
+        body.blocks[tramp.index()].cold = body.blocks[nb.index()].cold;
+        param_types.clear();
+        for &p in body.block_params(nb) {
+            param_types.push(body.value_type(p));
+        }
+        tramp_params.clear();
+        for &ty in &param_types {
+            tramp_params.push(body.append_block_param(tramp, ty));
+        }
+        let fwd = body.make_block_call(nb, &tramp_params);
+        body.append_inst(tramp, InstData::Jump { dest: fwd }, &[]);
+        orig_args.clear();
+        orig_args.extend_from_slice(body.block_call_args(normal));
+        set_call(body, normal, tramp, &orig_args);
+        after[block.index()] = Some(tramp);
+    }
+    let mut new_layout = Vec::with_capacity(body.layout.len() + after.len());
+    for &block in &body.layout {
+        new_layout.push(block);
+        if let Some(tramp) = after.get(block.index()).copied().flatten() {
+            new_layout.push(tramp);
+        }
+    }
+    body.layout = new_layout;
+    true
 }
 
 fn dedup_cold_traps(body: &mut Body) -> bool {
@@ -215,13 +298,14 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
     }
     let mut is_cleanup = vec![false; body.blocks.len()];
     let mut is_normal = vec![false; body.blocks.len()];
+    let mut is_invoke_normal = vec![false; body.blocks.len()];
     for &block in &body.layout {
         let Some(term) = body.terminator(block) else {
             continue;
         };
         match body.insts[term.index()] {
             InstData::Invoke { normal, cleanup, .. } => {
-                is_normal[body.block_call(normal).block.index()] = true;
+                is_invoke_normal[body.block_call(normal).block.index()] = true;
                 is_cleanup[body.block_call(cleanup).block.index()] = true;
             }
             _ => {
@@ -252,7 +336,7 @@ fn dedup_cold_traps(body: &mut Body) -> bool {
     let mut any = false;
     let entry = body.entry();
     for &block in &body.layout {
-        if block == entry {
+        if block == entry || is_invoke_normal[block.index()] {
             continue;
         }
         let data = &body.blocks[block.index()];
