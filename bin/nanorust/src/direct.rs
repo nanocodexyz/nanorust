@@ -66,29 +66,36 @@ fn split(text: &str, separator: char) -> Vec<String> {
     }
 }
 
-fn pairs(fields: &[String]) -> Vec<(String, String)> {
-    fields
-        .iter()
+fn pairs_str(text: &str) -> Vec<(String, String)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split(UNIT_FIELD)
         .filter_map(|field| field.split_once('=').map(|(name, value)| (name.to_string(), value.to_string())))
         .collect()
 }
 
 fn parse_unit(text: &str) -> Option<Unit> {
-    let parts: Vec<&str> = text.split(UNIT_RECORD).collect();
-    if parts.len() < 4 {
-        return None;
+    let mut parts = text.split(UNIT_RECORD);
+    let cwd = parts.next()?.to_string();
+    let argv = split(parts.next()?, UNIT_FIELD);
+    let env = pairs_str(parts.next()?);
+    let outputs = split(parts.next()?, UNIT_FIELD);
+    let mut uplifts = Vec::new();
+    if let Some(raw) = parts.next()
+        && !raw.is_empty()
+    {
+        let mut iter = raw.split(UNIT_FIELD);
+        while let (Some(from), Some(to)) = (iter.next(), iter.next()) {
+            uplifts.push((from.to_string(), to.to_string()));
+        }
     }
-    let uplift_fields = parts.get(4).map(|text| split(text, UNIT_FIELD)).unwrap_or_default();
     Some(Unit {
-        cwd: parts[0].to_string(),
-        argv: split(parts[1], UNIT_FIELD),
-        env: pairs(&split(parts[2], UNIT_FIELD)),
-        outputs: split(parts[3], UNIT_FIELD),
-        uplifts: uplift_fields
-            .chunks(2)
-            .filter(|pair| pair.len() == 2)
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
-            .collect(),
+        cwd,
+        argv,
+        env,
+        outputs,
+        uplifts,
     })
 }
 
@@ -127,7 +134,7 @@ pub fn decode(text: &str) -> Option<Units> {
     if lines.next()? != MAGIC {
         return None;
     }
-    let driver_env = pairs(&split(lines.next()?, UNIT_FIELD));
+    let driver_env = pairs_str(lines.next()?);
     let units = lines
         .filter(|line| !line.is_empty())
         .map(parse_unit)
@@ -531,7 +538,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
                 .collect();
             let _ = crate::store::write_atomic(&live_sidecar, body.as_bytes(), 0o644);
         }
-        update_journals_live(plan, &changes, target.as_deref(), hint);
+        update_journals_live(plan, &changes, &report.patched_paths, target.as_deref(), hint);
         let elapsed_ms = clock.elapsed().as_secs_f64() * 1000.0;
         let line = format!(
             "    Finished nanorust: {} units rebuilt without cargo ({:.1} ms, live-patched {} symbols, {} bytes)
@@ -634,10 +641,17 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     Outcome::Built(line)
 }
 
-fn update_journals_live(plan: &Plan, changes: &[String], target: Option<&Path>, hint: Option<&crate::noop::StaleInfo>) {
+fn update_journals_live(
+    plan: &Plan,
+    changes: &[String],
+    patched_paths: &[PathBuf],
+    target: Option<&Path>,
+    hint: Option<&crate::noop::StaleInfo>,
+) {
     use std::os::unix::ffi::OsStrExt;
     let mut journal_patched = false;
-    if let Some(info) = hint
+    if patched_paths.is_empty()
+        && let Some(info) = hint
         && let Some(list) = &info.changed_rs
         && info.journal_count > 0
     {
@@ -653,7 +667,10 @@ fn update_journals_live(plan: &Plan, changes: &[String], target: Option<&Path>, 
         journal_patched = crate::noop::patch_stamps_in_place(&plan.path, info.journal_count, &patches);
     }
     if !journal_patched && let Ok(mut bytes) = fs::read(&plan.path) {
-        let change_bytes: BTreeSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
+        let mut change_bytes: BTreeSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
+        for path in patched_paths {
+            change_bytes.insert(path.as_os_str().as_bytes());
+        }
         let mut patches: Vec<(usize, Stamp)> = Vec::new();
         let mut count = 0usize;
         if let Some(view) = View::open(&bytes) {
