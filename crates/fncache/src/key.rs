@@ -3,7 +3,7 @@ use nanorust_ir::{Callee, DataId, FuncId, InstData, Linkage, Module, SigId, Sign
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 5;
+pub const KEY_SCHEMA: u32 = 6;
 pub const SALT_BYTES: usize = 32;
 const SECRET: [u64; 5] = [
     0xa076_1d64_78bd_642f,
@@ -50,6 +50,7 @@ pub enum Decl<'a> {
         linkage: Linkage,
         visibility: Visibility,
         defined: bool,
+        cold: bool,
     },
     Data {
         linkage: Linkage,
@@ -71,6 +72,7 @@ impl<'a> Decl<'a> {
                     linkage: function.linkage,
                     visibility: function.visibility,
                     defined: function.body.is_some(),
+                    cold: function.cold,
                 }
             }
             SymbolRef::Data(data) => {
@@ -94,11 +96,13 @@ impl<'a> Decl<'a> {
                 linkage,
                 visibility,
                 defined,
+                cold,
             } => {
                 0u8.hash(sink);
                 sig.hash(sink);
                 let local = defined && (linkage == Linkage::Local || visibility == Visibility::Hidden);
                 local.hash(sink);
+                cold.hash(sink);
             }
             Decl::Data {
                 linkage,
@@ -203,6 +207,10 @@ impl Keyer {
         &self.refs
     }
 
+    pub fn addr_taken(&self) -> &[bool] {
+        &self.addr_taken
+    }
+
     pub fn ref_index(&self, target: SymbolRef) -> Option<u32> {
         let slot = self.slot(target);
         if slot < self.stamps.len() && self.stamps[slot] == self.stamp {
@@ -261,6 +269,7 @@ impl Keyer {
                         linkage: function.linkage,
                         visibility: function.visibility,
                         defined: *taken && function.body.is_some(),
+                        cold: function.cold,
                     }
                 }
                 SymbolRef::Data(data) => Decl::of(module, SymbolRef::Data(data)),
@@ -295,20 +304,7 @@ impl Keyer {
         body.shuffles.hash(&mut sink);
         body.insts.len().hash(&mut sink);
         let ignore_immediates = armed(Canary::FncacheIgnoresImmediates);
-        let ignore_decl = armed(Canary::FncacheIgnoresCalleeDecl);
         for inst in &body.insts {
-            if !ignore_decl
-                && let InstData::Call {
-                    callee: Callee::Direct(func),
-                    ..
-                }
-                | InstData::Invoke {
-                    callee: Callee::Direct(func),
-                    ..
-                } = *inst
-            {
-                module.func(func).cold.hash(&mut sink);
-            }
             let (canonical, indirect) = self.canonical(*inst);
             let canonical = match canonical {
                 InstData::Iconst { ty, .. } if ignore_immediates => InstData::Iconst { ty, imm: 0 },

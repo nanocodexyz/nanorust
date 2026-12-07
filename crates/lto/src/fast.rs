@@ -211,7 +211,7 @@ impl Final<'_> {
         }
     }
 
-    fn decl(&self, target: SymbolRef) -> Decl<'_> {
+    fn decl(&self, target: SymbolRef, addr_taken: bool) -> Decl<'_> {
         match target {
             SymbolRef::Func(func) => {
                 let function = &self.shell.funcs[func.index()];
@@ -219,7 +219,8 @@ impl Final<'_> {
                     sig: self.sigs[func.index()],
                     linkage: function.linkage,
                     visibility: function.visibility,
-                    defined: self.defined[func.index()],
+                    defined: addr_taken && self.defined[func.index()],
+                    cold: function.cold,
                 }
             }
             SymbolRef::Data(data) => Decl::of(&self.shell, SymbolRef::Data(data)),
@@ -231,6 +232,7 @@ struct Worker {
     keyer: Keyer,
     record: Vec<u8>,
     refs: Vec<SymbolRef>,
+    addr_taken: Vec<bool>,
     generator: Option<Box<dyn CodeGenerator>>,
     hits: usize,
     own_misses: usize,
@@ -255,6 +257,8 @@ impl Worker {
                 for target in fin.image.refs_of(source as usize) {
                     self.refs.push(fin.to_final(*target));
                 }
+                self.addr_taken.clear();
+                self.addr_taken.extend_from_slice(fin.image.ref_addr_taken_of(source as usize));
                 fin.image.funcs[source as usize].body_hash
             }
             Src::Own(source) => {
@@ -263,12 +267,18 @@ impl Worker {
                 for target in self.keyer.refs() {
                     self.refs.push(fin.to_final(fin.own_to_m(*target)));
                 }
+                self.addr_taken.clear();
+                self.addr_taken.extend_from_slice(self.keyer.addr_taken());
                 hash
             }
             Src::None => unreachable!("only defined functions are generated"),
         };
         let refs = std::mem::take(&mut self.refs);
-        let key = self.keyer.finish(body_hash, refs.iter().map(|target| fin.decl(*target)));
+        let addr_taken = std::mem::take(&mut self.addr_taken);
+        let key = self.keyer.finish(
+            body_hash,
+            refs.iter().zip(addr_taken.iter()).map(|(target, taken)| fin.decl(*target, *taken)),
+        );
         let link = if input.identities {
             link_id(&fin.shell, key, &refs, scratch)
         } else {
@@ -276,6 +286,7 @@ impl Worker {
         };
         let result = self.lookup_or_compile(fin, input, index, key, &refs);
         self.refs = refs;
+        self.addr_taken = addr_taken;
         result.map(|code| (code, key, link))
     }
 
@@ -893,6 +904,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                         keyer: Keyer::new(),
                         record: Vec::new(),
                         refs: Vec::new(),
+                        addr_taken: Vec::new(),
                         generator: None,
                         hits: 0,
                         own_misses: 0,

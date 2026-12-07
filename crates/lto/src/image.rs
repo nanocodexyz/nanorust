@@ -5,7 +5,7 @@ use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRe
 use std::collections::{BTreeMap, HashMap};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 4;
+pub const IMAGE_VERSION: u32 = 5;
 pub const EMPTY_SLOT: u32 = u32::MAX;
 const DATA_TAG: u32 = 1 << 31;
 
@@ -75,6 +75,7 @@ pub struct Image {
     pub sigs: Vec<Signature>,
     pub funcs: Vec<ShellFunc>,
     pub refs: Vec<SymbolRef>,
+    pub ref_addr_taken: Vec<bool>,
     pub datas: Vec<Data>,
     pub precompiled: BTreeMap<String, Precompiled>,
     pub func_kept: Vec<bool>,
@@ -97,6 +98,11 @@ impl Image {
     pub fn refs_of(&self, func: usize) -> &[SymbolRef] {
         let function = &self.funcs[func];
         &self.refs[function.refs_start as usize..function.refs_end as usize]
+    }
+
+    pub fn ref_addr_taken_of(&self, func: usize) -> &[bool] {
+        let function = &self.funcs[func];
+        &self.ref_addr_taken[function.refs_start as usize..function.refs_end as usize]
     }
 }
 
@@ -148,16 +154,26 @@ pub fn summarize(
     always_kept: &(dyn Fn(&str) -> bool + Sync),
     threads: usize,
 ) -> Image {
-    let hashed: Vec<Option<(Key, Vec<SymbolRef>)>> = par_map(module.funcs.len(), threads, &|keyer: &mut Keyer, index| {
+    struct HashedFunc {
+        hash: Key,
+        refs: Vec<SymbolRef>,
+        addr_taken: Vec<bool>,
+    }
+    let hashed: Vec<Option<HashedFunc>> = par_map(module.funcs.len(), threads, &|keyer: &mut Keyer, index| {
         module.funcs[index].body.as_ref()?;
         let hash = keyer.body_hash(module, FuncId::new(index), context);
-        Some((hash, keyer.refs().to_vec()))
+        Some(HashedFunc {
+            hash,
+            refs: keyer.refs().to_vec(),
+            addr_taken: keyer.addr_taken().to_vec(),
+        })
     });
-    let total_refs: usize = hashed.iter().flatten().map(|(_, r)| r.len()).sum();
+    let total_refs: usize = hashed.iter().flatten().map(|item| item.refs.len()).sum();
     let mut sigs: Vec<Signature> = Vec::new();
     let mut sig_ids: HashMap<&Signature, u32, crate::FxBuild> = HashMap::with_capacity_and_hasher(module.funcs.len() / 4, crate::FxBuild);
     let mut funcs = Vec::with_capacity(module.funcs.len());
     let mut refs: Vec<SymbolRef> = Vec::with_capacity(total_refs);
+    let mut ref_addr_taken: Vec<bool> = Vec::with_capacity(total_refs);
     for (index, function) in module.funcs.iter().enumerate() {
         let sig = *sig_ids.entry(&function.sig).or_insert_with(|| {
             sigs.push(function.sig.clone());
@@ -165,9 +181,10 @@ pub fn summarize(
         });
         let refs_start = refs.len() as u32;
         let body_hash = match &hashed[index] {
-            Some((hash, function_refs)) => {
-                refs.extend_from_slice(function_refs);
-                *hash
+            Some(item) => {
+                refs.extend_from_slice(&item.refs);
+                ref_addr_taken.extend_from_slice(&item.addr_taken);
+                item.hash
             }
             None => Key([0, 0]),
         };
@@ -209,6 +226,7 @@ pub fn summarize(
         sigs,
         funcs,
         refs,
+        ref_addr_taken,
         datas: module.datas.clone(),
         precompiled: precompiled.clone(),
         func_kept,
@@ -286,6 +304,15 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
     out.u32(image.refs.len() as u32);
     for target in &image.refs {
         out.symbol(*target);
+    }
+    for chunk in image.ref_addr_taken.chunks(8) {
+        let mut byte = 0u8;
+        for (bit, &taken) in chunk.iter().enumerate() {
+            if taken {
+                byte |= 1u8 << bit;
+            }
+        }
+        out.u8(byte);
     }
     write_chunked(
         &mut out,
@@ -428,6 +455,11 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
     for _ in 0..count {
         refs.push(reader.symbol()?);
     }
+    let mask_bytes = reader.take(count.div_ceil(8))?;
+    let mut ref_addr_taken = Vec::with_capacity(count);
+    for index in 0..count {
+        ref_addr_taken.push((mask_bytes[index >> 3] & (1u8 << (index & 7))) != 0);
+    }
     let (sig_count, ref_count) = (sigs.len(), refs.len());
     let funcs = read_chunked(&mut reader, threads, chunk_items, 48, &|reader: &mut Reader<'_>| {
         let function = ShellFunc {
@@ -496,6 +528,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
         sigs,
         funcs,
         refs,
+        ref_addr_taken,
         datas,
         precompiled,
         func_kept,
