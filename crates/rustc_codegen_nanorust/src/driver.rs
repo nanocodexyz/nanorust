@@ -790,7 +790,7 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
     let mut pending: Vec<(usize, Symbol)> = units
         .iter()
-        .filter(|cgu| !incremental || !tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)))
+        .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
         .map(|cgu| (cgu.size_estimate(), cgu.name()))
         .collect();
     if pending.len() < 2 {

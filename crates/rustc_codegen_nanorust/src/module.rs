@@ -341,14 +341,49 @@ impl<'tcx> LoweredCache<'tcx> {
     }
 }
 
+impl<'tcx> QueryCache<'tcx> {
+    pub fn clear_queries(&mut self) {
+        self.layouts.clear();
+        self.fn_abis.clear();
+        self.caller_locations.clear();
+        self.fn_abi_extra.clear();
+        self.fn_ptr_abis.clear();
+        self.fields.clear();
+        self.variants.clear();
+        self.symbols.clear();
+        self.resolved.clear();
+        self.drop_glues.clear();
+        self.has_meta.clear();
+        self.vtables.clear();
+        self.signatures.clear();
+        self.attrs.clear();
+        self.fn_attrs.clear();
+        self.fn_sig_info.clear();
+        self.instance_mirs.clear();
+        self.erased_tys.clear();
+        self.instantiated_tys.clear();
+        self.erased_consts.clear();
+        self.lang_items.clear();
+        self.item_names.clear();
+        self.type_flags.clear();
+        self.alloc_names.clear();
+        self.discriminants.clear();
+        self.struct_tails.clear();
+        self.lockstep_tails.clear();
+        self.caller_location_ty = None;
+    }
+}
+
 pub struct CachePool<'tcx> {
     caches: std::sync::Mutex<Vec<QueryCache<'tcx>>>,
     shared: std::sync::Arc<SharedQueryCache<'tcx>>,
     lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
+    incremental: bool,
 }
 
 impl<'tcx> CachePool<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let incremental = tcx.dep_graph.is_fully_enabled();
         let mut base_features = 0u64;
         for feature in tcx.sess.internal_target_features.iter() {
             base_features |= feature_bit(feature.as_str());
@@ -358,11 +393,12 @@ impl<'tcx> CachePool<'tcx> {
             base_features,
             ..Default::default()
         };
-        let lowered = LoweredCache::for_crate(tcx);
+        let lowered = (!incremental).then(|| LoweredCache::for_crate(tcx)).flatten();
         Self {
             caches: std::sync::Mutex::new(Vec::new()),
             shared: std::sync::Arc::new(shared),
             lowered,
+            incremental,
         }
     }
 
@@ -386,7 +422,10 @@ impl<'tcx> CachePool<'tcx> {
             .unwrap_or_default()
     }
 
-    pub fn put(&self, cache: QueryCache<'tcx>) {
+    pub fn put(&self, mut cache: QueryCache<'tcx>) {
+        if self.incremental {
+            cache.clear_queries();
+        }
         self.caches.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(cache);
     }
 }
@@ -508,7 +547,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let shared_ref = pool.shared_ref();
         let base_features = shared_ref.base_features;
         let prim_layouts = shared_ref.prim_layouts;
-        let shared = use_shared.then(|| pool.shared());
+        let shared = (use_shared && !pool.incremental).then(|| pool.shared());
         let lowered = pool.lowered();
         Self::new_inner(tcx, pool.take(), base_features, prim_layouts, shared, lowered)
     }
