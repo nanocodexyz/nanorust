@@ -431,9 +431,10 @@ impl<'l, 'a> Image<'l, 'a> {
         mark: &mut dyn FnMut(&'static str),
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
-        let incremental = output.wants_incremental() && !self.linker.options.strip_all;
+        let incremental = output.wants_incremental() && !self.linker.options.strip_all && self.linker.options.icf == crate::args::Icf::None;
+        let dedup_lsdas = !incremental && self.linker.options.gc_sections;
         self.merge = MergeTable::build(self.linker);
-        self.icf = icf::fold(self.linker, self.frames, self.linker.options.icf, &self.merge);
+        self.icf = icf::fold(self.linker, self.frames, self.linker.options.icf, dedup_lsdas, &self.merge);
         self.scan()?;
         mark("scan");
         self.dynamic_symbols();
@@ -723,6 +724,20 @@ impl<'l, 'a> Image<'l, 'a> {
                         return Ok(());
                     }
                 }
+                _ => {}
+            }
+        }
+        if rela.symbol >= file.first_global
+            && let Some(id) = file.global(rela.symbol)
+            && id != u32::MAX
+        {
+            match self.linker.symbols[id as usize].state {
+                State::Defined { .. } | State::Synthetic => match rela.kind {
+                    R_X86_64_PC32 | R_X86_64_PLT32 | R_X86_64_PC64 | R_X86_64_DTPOFF32 | R_X86_64_DTPOFF64 | R_X86_64_GOTOFF64
+                    | R_X86_64_GOTPC32 | R_X86_64_GOTPC64 => return Ok(()),
+                    R_X86_64_TPOFF32 if !self.linker.options.shared => return Ok(()),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -1128,7 +1143,7 @@ impl<'l, 'a> Image<'l, 'a> {
         });
     }
 
-    fn collect(&mut self) {
+    fn collect(&mut self, incremental: bool) {
         let linker = self.linker;
         let mut by_name: FastMap<&'a [u8], u32> = FastMap::default();
         let rows = crate::par::map(linker.objects.len(), |object_index| {
@@ -1172,11 +1187,13 @@ impl<'l, 'a> Image<'l, 'a> {
         });
         self.addresses = Vec::with_capacity(rows.len());
         self.out_index = Vec::with_capacity(rows.len());
-        self.section_slots = Vec::with_capacity(rows.len());
+        self.section_slots = if incremental { Vec::with_capacity(rows.len()) } else { Vec::new() };
         let mut member_counts: Vec<usize> = Vec::new();
         let mut mapped_groups: Vec<Vec<(u32, Vec<u32>)>> = Vec::with_capacity(rows.len());
         for (object_index, (groups, addresses, out_index)) in rows.into_iter().enumerate() {
-            self.section_slots.push(vec![0u64; addresses.len()]);
+            if incremental {
+                self.section_slots.push(vec![0u64; addresses.len()]);
+            }
             self.addresses.push(addresses);
             self.out_index.push(out_index);
             let mut obj_groups = Vec::with_capacity(groups.len());
@@ -1240,7 +1257,7 @@ impl<'l, 'a> Image<'l, 'a> {
 
 impl<'l, 'a> Image<'l, 'a> {
     fn layout(&mut self, incremental: bool, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
-        self.collect();
+        self.collect(incremental);
         mark("layout_collect");
         let linker = self.linker;
         let options = linker.options;
@@ -1578,10 +1595,13 @@ impl<'l, 'a> Image<'l, 'a> {
                 continue;
             }
             out.size = size;
+            let track_slots = !self.section_slots.is_empty();
             for (&(object, section), (start, slot)) in out.members.iter().zip(slots) {
                 self.addresses[object as usize][section as usize] = start;
                 self.out_index[object as usize][section as usize] = out_index as u32;
-                self.section_slots[object as usize][section as usize] = slot;
+                if track_slots {
+                    self.section_slots[object as usize][section as usize] = slot;
+                }
             }
         }
     }
@@ -1707,6 +1727,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
+        let track_slots = !self.section_slots.is_empty();
         for (object_index, row) in self.icf.folded.iter().enumerate() {
             for (section_index, &packed) in row.iter().enumerate() {
                 if packed != u64::MAX {
@@ -1714,7 +1735,9 @@ impl<'l, 'a> Image<'l, 'a> {
                     let rep_sec = packed as u32 as usize;
                     self.addresses[object_index][section_index] = self.addresses[rep_obj][rep_sec];
                     self.out_index[object_index][section_index] = self.out_index[rep_obj][rep_sec];
-                    self.section_slots[object_index][section_index] = self.section_slots[rep_obj][rep_sec];
+                    if track_slots {
+                        self.section_slots[object_index][section_index] = self.section_slots[rep_obj][rep_sec];
+                    }
                 }
             }
         }
@@ -2304,7 +2327,7 @@ pub fn build_id_holds(bytes: &[u8]) -> Option<bool> {
             && elf::u32_at(bytes, at) == 4
             && elf::u32_at(bytes, at + 4) == BUILD_ID_BYTES as u32
             && elf::u32_at(bytes, at + 8) == NT_GNU_BUILD_ID
-            && bytes[at + 12..at + 16] == *b"GNU "
+            && bytes[at + 12..at + 16] == *b"GNU\0"
     })?;
     let at = note.offset as usize + NOTE_HEADER_BYTES;
     let mut zeroed = bytes.to_vec();
@@ -3496,19 +3519,15 @@ impl<'l, 'a> Image<'l, 'a> {
                 idx += 1;
             }
         }
-        let mut spans = Spans(
-            mixed_spans_def
-                .iter()
-                .map(|&(c0, c1)| {
-                    let start = c0 as u64 * DIGEST_CHUNK_BYTES as u64;
-                    let end = (c1 as u64 * DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
-                    MixedSpan {
-                        start,
-                        bytes: vec![0u8; (end - start) as usize],
-                    }
-                })
-                .collect(),
-        );
+        let mut spans = Spans(crate::par::map(mixed_spans_def.len(), |i| {
+            let (c0, c1) = mixed_spans_def[i];
+            let start = c0 as u64 * DIGEST_CHUNK_BYTES as u64;
+            let end = (c1 as u64 * DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
+            MixedSpan {
+                start,
+                bytes: vec![0u8; (end - start) as usize],
+            }
+        }));
         let mut mixed_jobs: Vec<WriteJob> = Vec::new();
         for output in &self.outputs {
             if output.synthetic != Synthetic::None {
@@ -3734,7 +3753,6 @@ impl<'l, 'a> Image<'l, 'a> {
             put_u32(note_hdr, 4, BUILD_ID_BYTES as u32);
             put_u32(note_hdr, 8, 3);
             note_hdr[12..16].copy_from_slice(b"GNU\0");
-            let note_chunk = (note / DIGEST_CHUNK_BYTES as u64) as usize;
             let mut mixed_chunk_list: Vec<(usize, usize, usize, usize)> = Vec::new();
             for (s_idx, span) in spans.0.iter().enumerate() {
                 let c0 = (span.start / DIGEST_CHUNK_BYTES as u64) as usize;
@@ -3747,50 +3765,23 @@ impl<'l, 'a> Image<'l, 'a> {
                     c += 1;
                 }
             }
-            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map(mixed_chunk_list.len(), |i| {
-                let (c, s_idx, pos, end) = mixed_chunk_list[i];
-                let span = &spans.0[s_idx];
-                let slice = &span.bytes[pos..end];
-                let hash = digest(slice);
-                if c != note_chunk {
-                    sink.write_at(span.start + pos as u64, slice).map_err(LinkError::Output)?;
-                }
-                Ok(hash)
+            let mixed_hashes: Vec<[u8; BUILD_ID_BYTES]> = crate::par::map(mixed_chunk_list.len(), |i| {
+                let (_, s_idx, pos, end) = mixed_chunk_list[i];
+                digest(&spans.0[s_idx].bytes[pos..end])
             });
-            let mut note_write: Option<(usize, usize, usize)> = None;
-            for ((c, s_idx, pos, end), res) in mixed_chunk_list.into_iter().zip(mixed_results) {
-                parts[c] = res?;
-                if c == note_chunk {
-                    note_write = Some((s_idx, pos, end));
-                }
+            for ((c, _, _, _), hash) in mixed_chunk_list.into_iter().zip(mixed_hashes) {
+                parts[c] = hash;
             }
             let id = combine_digests(&parts);
             spans
                 .range_mut(note + NOTE_HEADER_BYTES as u64, BUILD_ID_BYTES)
                 .copy_from_slice(&id);
-            if let Some((s_idx, pos, end)) = note_write {
-                let span = &spans.0[s_idx];
-                sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
-                    .map_err(LinkError::Output)?;
+            for span in &spans.0 {
+                sink.write_at(span.start, &span.bytes).map_err(LinkError::Output)?;
             }
         } else {
-            let mut write_tasks: Vec<(usize, usize, usize)> = Vec::new();
-            for (s_idx, span) in spans.0.iter().enumerate() {
-                let mut pos = 0usize;
-                while pos < span.bytes.len() {
-                    let end = (pos + DIGEST_CHUNK_BYTES).min(span.bytes.len());
-                    write_tasks.push((s_idx, pos, end));
-                    pos = end;
-                }
-            }
-            let write_results: Vec<Result<(), LinkError>> = crate::par::map(write_tasks.len(), |i| {
-                let (s_idx, pos, end) = write_tasks[i];
-                let span = &spans.0[s_idx];
-                sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
-                    .map_err(LinkError::Output)
-            });
-            for res in write_results {
-                res?;
+            for span in &spans.0 {
+                sink.write_at(span.start, &span.bytes).map_err(LinkError::Output)?;
             }
         }
         mark("build_id");

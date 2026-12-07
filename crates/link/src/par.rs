@@ -9,10 +9,11 @@ pub const THREADS_MAX: usize = 64;
 
 pub const INPUT_BYTES_PER_THREAD: u64 = 2 << 20;
 
-const SPIN_ITERS: usize = 4096;
+const SPIN_ITERS: usize = 256;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
 static USER_LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
+static AVAIL: OnceLock<usize> = OnceLock::new();
 
 pub fn set_threads(limit: Option<usize>) {
     let value = limit.map_or(THREADS_MAX, |count| count.clamp(1, THREADS_MAX));
@@ -26,8 +27,8 @@ pub fn limit_to_work(input_bytes: u64) {
 }
 
 pub fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |count| count.get())
+    let avail = *AVAIL.get_or_init(|| std::thread::available_parallelism().map_or(1, |count| count.get()));
+    avail
         .min(THREADS_MAX)
         .min(LIMIT.load(Ordering::Relaxed))
         .min(USER_LIMIT.load(Ordering::Relaxed))
@@ -212,17 +213,19 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
         let work = unsafe { &*(ctx as *const F) };
         work(index);
     }
+    let chunk = (count / (workers * 8)).clamp(1, 1024);
+    let active_bg = count.div_ceil(chunk).saturating_sub(1).min(bg);
     let job = Job {
         run: trampoline::<F>,
         ctx: (&work as *const F) as *const (),
         count,
-        chunk: (count / (workers * 8)).clamp(1, 64),
+        chunk,
         next: AtomicUsize::new(0),
-        pending: AtomicUsize::new(bg),
+        pending: AtomicUsize::new(active_bg),
         panic: Mutex::new(None),
     };
     let job_ptr = (&job as *const Job) as *mut Job;
-    for slot in &pool.slots[..bg] {
+    for slot in &pool.slots[..active_bg] {
         slot.job.store(job_ptr, Ordering::Relaxed);
         slot.generation.fetch_add(1, Ordering::SeqCst);
         if slot.parked.load(Ordering::SeqCst) {
@@ -252,7 +255,7 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
             std::thread::yield_now();
         }
     }
-    for slot in &pool.slots[..bg] {
+    for slot in &pool.slots[..active_bg] {
         slot.job.store(ptr::null_mut(), Ordering::Relaxed);
     }
     drop(_guard);
@@ -308,4 +311,18 @@ pub fn for_each_mut<T: Send, F: Fn(usize, &mut T) + Sync>(items: &mut [T], work:
         let item = unsafe { &mut *ptr.at(index) };
         work(index, item);
     });
+}
+
+pub fn for_each<F: Fn(usize) + Sync>(count: usize, work: F) {
+    if count == 0 {
+        return;
+    }
+    let workers = threads().min(count);
+    if workers <= 1 {
+        for index in 0..count {
+            work(index);
+        }
+        return;
+    }
+    run_indexed(workers, count, work);
 }

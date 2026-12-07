@@ -385,7 +385,14 @@ impl OutputFile for MappedOutput {
             .open(path)
             .map_err(|error| format!("cannot create {path}: {error}"))?;
         self.created = Some(path.to_string());
-        file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
+        if bytes > 0 {
+            let preallocated = unsafe { fallocate(file.as_raw_fd(), 0, 0, bytes as i64) };
+            if preallocated != 0 {
+                file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
+            }
+        } else {
+            file.set_len(0).map_err(|error| format!("cannot size {path}: {error}"))?;
+        }
         self.sink = Some(FileSink { file });
         Ok(self.sink.as_ref().map(|sink| sink as &dyn OutputSink))
     }
@@ -613,7 +620,9 @@ fn main() -> ExitCode {
                 notes.join("; ")
             ));
             component(start.elapsed().as_micros(), bytes);
-            ExitCode::SUCCESS
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            std::process::exit(0)
         }
         Ok(Outcome::Patched {
             path,
@@ -638,7 +647,9 @@ fn main() -> ExitCode {
                 start.elapsed().as_micros()
             ));
             component(start.elapsed().as_micros(), written);
-            ExitCode::SUCCESS
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            std::process::exit(0)
         }
         Err(LinkError::Unsupported(what)) if !strict => fallback(&arguments, &format!("unsupported {what}")),
         Err(error) => {

@@ -52,6 +52,7 @@ pub struct Options {
     pub discard_locals: bool,
     pub discard_all: bool,
     pub icf: Icf,
+    pub optimize: u32,
     pub export_dynamic: bool,
     pub export_dynamic_symbols: Vec<String>,
     pub undefined: Vec<String>,
@@ -108,6 +109,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         discard_locals: false,
         discard_all: false,
         icf: Icf::None,
+        optimize: 0,
         export_dynamic: false,
         export_dynamic_symbols: Vec::new(),
         undefined: Vec::new(),
@@ -115,6 +117,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         print_version: false,
         threads: None,
     };
+    let mut icf_explicit = false;
     let mut mode = Mode {
         as_needed: false,
         static_only: false,
@@ -177,6 +180,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
                     "all" => Icf::All,
                     _ => return Err(LinkError::Usage(format!("invalid --icf value {value}"))),
                 };
+                icf_explicit = true;
             }
             "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-sysroot" | "-build-id-style" | "-exclude-libs" => {
                 take(inline)?;
@@ -216,7 +220,10 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             "-S" | "-strip-debug" => options.strip_debug = true,
             "-X" | "-discard-locals" => options.discard_locals = true,
             "-x" | "-discard-all" => options.discard_all = true,
-            "-no-icf" => options.icf = Icf::None,
+            "-no-icf" => {
+                options.icf = Icf::None;
+                icf_explicit = true;
+            }
             "-E" | "-export-dynamic" => options.export_dynamic = true,
             "-no-export-dynamic" => options.export_dynamic = false,
             "-v" | "-version" | "-V" => options.print_version = true,
@@ -239,16 +246,19 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             | "-no-relax"
             | "-warn-shared-textrel"
             | "-no-copy-dt-needed-entries"
-            | "-O0"
-            | "-O1"
-            | "-O2"
-            | "-O3"
             | "-no-demangle"
             | "-demangle"
             | "-gdb-index"
             | "-no-gdb-index" => {}
+            "-O0" => options.optimize = 0,
+            "-O1" => options.optimize = 1,
+            "-O2" => options.optimize = 2,
+            "-O3" => options.optimize = 3,
             _ => short(name, &argument, &mut options, mode)?,
         }
+    }
+    if !icf_explicit && options.gc_sections && options.optimize > 0 {
+        options.icf = Icf::Safe;
     }
     Ok(options)
 }

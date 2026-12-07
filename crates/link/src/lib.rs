@@ -225,7 +225,7 @@ pub fn link(
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
     }
     par::set_threads(options.threads);
-    if output.wants_incremental() && !options.strip_all {
+    if output.wants_incremental() && !options.strip_all && options.icf == args::Icf::None {
         match patch::try_patch(arguments, &options, files, output, mark) {
             Ok(outcome) => {
                 mark("patch");
