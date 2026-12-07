@@ -1592,7 +1592,7 @@ fn note_unit(rustc: &str, args: &[String]) {
         return;
     }
     let env: Vec<String> = std::env::vars()
-        .filter(|(name, value)| clean(name) && clean(value))
+        .filter(|(name, value)| !crate::direct::DROPPED.contains(&name.as_str()) && clean(name) && clean(value))
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     let out_dir = absolute(&cwd, &invocation.out_dir);
@@ -1601,17 +1601,23 @@ fn note_unit(rustc: &str, args: &[String]) {
         .into_iter()
         .map(|(_, name)| format!("{out_dir}/{name}"))
         .collect();
-    let mut argv = vec![rustc.to_string()];
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(rustc.to_string());
     argv.extend(args.iter().cloned());
     let sep = UNIT_FIELD.to_string();
+    let outputs_joined = outputs.join(&sep);
     let text = format!(
-        "{cwd}{UNIT_RECORD}{}{UNIT_RECORD}{}{UNIT_RECORD}{}",
+        "{cwd}{UNIT_RECORD}{}{UNIT_RECORD}{}{UNIT_RECORD}{outputs_joined}",
         argv.join(&sep),
         env.join(&sep),
-        outputs.join(&sep)
     );
-    let key = nanorust::sha256::digest(outputs.join(&sep).as_bytes()).hex();
-    let _ = write_atomic(&Path::new(&directory).join(&key[..32]), text.as_bytes(), 0o644);
+    let key = nanorust::sha256::digest(outputs_joined.as_bytes()).hex();
+    let dir = Path::new(&directory);
+    let target = dir.join(&key[..32]);
+    if fs::write(&target, text.as_bytes()).is_err() {
+        let _ = fs::create_dir_all(dir);
+        let _ = fs::write(&target, text.as_bytes());
+    }
 }
 
 pub fn run(rustc: &str, args: &[String]) -> i32 {
@@ -1814,7 +1820,8 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             let edit = previous_table
                 .as_ref()
                 .and_then(|previous| crate::neutral::classify(previous, &prepared.syntax));
-            if crate::fastpath::enabled()
+            if std::env::var("NANORUST_FASTPATH_DRY_RUN").is_ok_and(|value| value == "1")
+                && crate::fastpath::enabled()
                 && let (Some(crate::neutral::EditClass::Functions(_)), Some(previous), Some(incremental), Some(target)) =
                     (&edit, &previous_table, &invocation.incremental, prepared.roots.get(Root::Target))
                 && let Some(session) =

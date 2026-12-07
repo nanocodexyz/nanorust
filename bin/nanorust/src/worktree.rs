@@ -11,11 +11,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-pub const THREADS_MAX: usize = 32;
+pub const THREADS_MAX: usize = 48;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
-const STAGE_COPY_BUDGET_MAX: usize = 32;
-const STAGE_FILES_CONCURRENT_MAX: usize = 4;
+const STAGE_FILES_CONCURRENT_MAX: usize = 32;
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const HASH_BYTES_PER_US: u128 = 2000;
 pub const LINK_US: u128 = 5;
@@ -176,19 +175,27 @@ fn hash_file_stream(path: &Path, buffer: &mut [u8; HASH_STACK_BYTES]) -> Result<
 }
 
 fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: &mut [u8; HASH_STACK_BYTES]) -> Option<Stamp> {
-    let mut file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if metadata.is_dir() {
-        return None;
-    }
-    let current = stamp_from_file_metadata(&metadata);
     if recorded != Stamp::ABSENT {
+        let meta = fs::metadata(path).ok()?;
+        if meta.is_dir() {
+            return None;
+        }
+        let current = stamp_from_file_metadata(&meta);
         if recorded.unchanged(current) {
             return Some(current);
         }
         if current.size != recorded.size {
             return None;
         }
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.is_dir() {
+        return None;
+    }
+    let current = stamp_from_file_metadata(&metadata);
+    if recorded != Stamp::ABSENT && current.size != recorded.size {
+        return None;
     }
     let mut hasher = Sha256::new();
     loop {
@@ -670,15 +677,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let valid_threads =
         (if prestage_active { (threads / 2).clamp(1, 16) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let stage_threads = if prestage_active {
-        relocated_outputs
-            .len()
-            .min(threads.saturating_sub(valid_threads).max(1))
-            .min(STAGE_FILES_CONCURRENT_MAX)
+        relocated_outputs.len().min(threads.max(1)).min(STAGE_FILES_CONCURRENT_MAX)
     } else {
         0
     };
-    let copy_threads_per_file = threads.min(STAGE_COPY_BUDGET_MAX).checked_div(stage_threads).unwrap_or(1).max(2);
-    let max_copy_threads = threads.clamp(1, STAGE_COPY_BUDGET_MAX);
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
@@ -733,11 +735,6 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     let Some(spec) = relocated_outputs.get(pos) else {
                         return local;
                     };
-                    let file_threads = if pos == 0 && spec.len >= 32 * 1024 * 1024 {
-                        max_copy_threads
-                    } else {
-                        copy_threads_per_file
-                    };
                     let staged = store.stage_relocated_blob_with_threads(
                         &spec.digest,
                         &spec.offsets,
@@ -746,7 +743,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         spec.executable,
                         ws_plain,
                         Some(stale),
-                        file_threads,
+                        1,
                     );
                     local.push((pos, staged.ok()));
                 }
@@ -907,20 +904,21 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             return local;
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
-                        let placed = prestaged_results
+                        let placed_meta = prestaged_results
                             .as_ref()
                             .and_then(|list| list.get(rpos))
                             .and_then(Option::as_ref)
-                            .is_some_and(|alias| {
+                            .and_then(|alias| {
                                 if fs::rename(&spec.staging, &path).is_ok() {
-                                    store.note_written_relocated(&path, &spec.digest, alias);
-                                    true
+                                    store.note_written_relocated_meta(&path, &spec.digest, alias)
                                 } else {
                                     let _ = fs::remove_file(&spec.staging);
-                                    false
+                                    None
                                 }
                             });
-                        if !placed {
+                        let mut current = if let Some(meta) = placed_meta {
+                            stamp_from_file_metadata(&meta)
+                        } else {
                             let _ = fs::remove_file(&spec.staging);
                             let _ = fs::remove_file(&path);
                             if store
@@ -930,8 +928,8 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 mat_failed.store(true, Ordering::Relaxed);
                                 return local;
                             }
-                        }
-                        let mut current = stamp(&path);
+                            stamp(&path)
+                        };
                         current.ctime = journal::CTIME_ANY;
                         local.push((spec.index, current));
                     }
@@ -959,15 +957,49 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         }
     }
 
+    let ws_prefix = ws.to_string_lossy();
+    let ws_base = ws_prefix.trim_end_matches('/');
+    let target_prefix = target.to_string_lossy();
+    let target_base = target_prefix.trim_end_matches('/');
     let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(count);
     for (index, current) in stamps.into_iter().enumerate() {
-        let raw = std::ffi::OsStr::from_bytes(view.path(index));
-        let path = match view.kind(index) {
-            KIND_EXTERNAL => PathBuf::from(raw),
-            KIND_OUTPUT | KIND_EXECUTABLE => target.join(raw),
-            _ => ws.join(raw),
+        let raw_bytes = view.path(index);
+        let path_str = if let Ok(raw) = std::str::from_utf8(raw_bytes) {
+            match view.kind(index) {
+                KIND_EXTERNAL => raw.to_string(),
+                KIND_OUTPUT | KIND_EXECUTABLE => {
+                    if raw.starts_with('/') {
+                        raw.to_string()
+                    } else {
+                        let mut out = String::with_capacity(target_base.len() + 1 + raw.len());
+                        out.push_str(target_base);
+                        out.push('/');
+                        out.push_str(raw);
+                        out
+                    }
+                }
+                _ => {
+                    if raw.starts_with('/') {
+                        raw.to_string()
+                    } else {
+                        let mut out = String::with_capacity(ws_base.len() + 1 + raw.len());
+                        out.push_str(ws_base);
+                        out.push('/');
+                        out.push_str(raw);
+                        out
+                    }
+                }
+            }
+        } else {
+            let raw = std::ffi::OsStr::from_bytes(raw_bytes);
+            let path = match view.kind(index) {
+                KIND_EXTERNAL => PathBuf::from(raw),
+                KIND_OUTPUT | KIND_EXECUTABLE => target.join(raw),
+                _ => ws.join(raw),
+            };
+            path.to_string_lossy().into_owned()
         };
-        entries.push((path.to_string_lossy().into_owned(), current));
+        entries.push((path_str, current));
     }
     let hashed: u64 = (0..count)
         .filter(|index| view.kind(*index) == KIND_FILE)

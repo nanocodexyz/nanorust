@@ -41,6 +41,19 @@ fn ask(rustc: &Path, args: &[&str]) -> Result<String, ToolchainError> {
 }
 
 pub fn identify(store_home: &Path, rustc: &Path) -> Result<Toolchain, ToolchainError> {
+    if let (Ok(cached_rustc), Ok(cached_sysroot), Ok(cached_version)) = (
+        std::env::var("NANORUST_CACHED_RUSTC"),
+        std::env::var("NANORUST_CACHED_SYSROOT"),
+        std::env::var("NANORUST_CACHED_VERSION"),
+    ) && Path::new(&cached_rustc) == rustc
+        && !cached_sysroot.is_empty()
+        && !cached_version.is_empty()
+    {
+        return Ok(Toolchain {
+            version: cached_version,
+            sysroot: cached_sysroot,
+        });
+    }
     let resolved = fs::canonicalize(rustc).unwrap_or_else(|_| rustc.to_path_buf());
     let stamp = fs::metadata(&resolved).ok().map(|metadata| {
         let mut hasher = Sha256::new();

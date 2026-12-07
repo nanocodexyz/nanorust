@@ -457,6 +457,20 @@ pub fn cargo_command_with(
             command.env(crate::fnstore::ENV_IDENTITIES, "1");
         }
     }
+    if let Ok(tc) = crate::toolchain::identify(&config.home, &rustc) {
+        command
+            .env("NANORUST_CACHED_RUSTC", &rustc)
+            .env("NANORUST_CACHED_SYSROOT", &tc.sysroot)
+            .env("NANORUST_CACHED_VERSION", &tc.version);
+    }
+    if let (Some(store_dir), Some(backend)) = (&config.store, &config.backend)
+        && let Ok(store) = crate::store::Store::open(store_dir)
+        && let Ok(digest) = store.file_digest(backend)
+    {
+        command
+            .env("NANORUST_CACHED_BACKEND_PATH", backend)
+            .env("NANORUST_CACHED_BACKEND_DIGEST", digest.hex());
+    }
     if config.backend.is_none() && !llvm && config.debug {
         eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
     }
@@ -582,7 +596,13 @@ pub fn cargo(args: &[String]) -> i32 {
     let driver_env: Vec<(String, String)> = prepared
         .command
         .get_envs()
-        .filter_map(|(name, value)| Some((name.to_str()?.to_string(), value?.to_str()?.to_string())))
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            if crate::direct::DROPPED.contains(&name) {
+                return None;
+            }
+            Some((name.to_string(), value?.to_str()?.to_string()))
+        })
         .collect();
     let units_dir = journal
         .as_ref()

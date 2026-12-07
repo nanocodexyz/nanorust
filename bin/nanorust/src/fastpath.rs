@@ -109,6 +109,28 @@ fn strip_ws_alias(path: &str) -> Option<&str> {
     }
 }
 
+fn path_matches_root(syn_root: &str, want: &str) -> bool {
+    if syn_root == want {
+        return true;
+    }
+    if strip_ws_alias(syn_root).is_some_and(|tail| want.ends_with(tail)) {
+        return true;
+    }
+    if !syn_root.starts_with('/')
+        && want.ends_with(syn_root)
+        && want.as_bytes().get(want.len().saturating_sub(syn_root.len() + 1)) == Some(&b'/')
+    {
+        return true;
+    }
+    if !want.starts_with('/')
+        && syn_root.ends_with(want)
+        && syn_root.as_bytes().get(syn_root.len().saturating_sub(want.len() + 1)) == Some(&b'/')
+    {
+        return true;
+    }
+    false
+}
+
 fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     for crate_dir in crate_dirs {
@@ -128,12 +150,11 @@ fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Optio
     let mut best_match: Option<(SystemTime, PathBuf)> = None;
     let mut best_any: Option<(SystemTime, PathBuf)> = None;
     for (modified, dir) in candidates {
-        if let Ok(syn_bytes) = fs::read(dir.join(SYNTAX_TABLE))
-            && let Ok(syn_rec) = crate_table::Record::parse(&syn_bytes)
+        if let Some(syn_bytes) = map_file(&dir.join(SYNTAX_TABLE))
+            && let Ok(syn_rec) = crate_table::Record::parse(syn_bytes)
         {
             let syn_root = syn_rec.root();
-            let matched = syn_root == want || strip_ws_alias(syn_root).is_some_and(|tail| want.ends_with(tail));
-            if matched && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+            if path_matches_root(syn_root, want) && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
                 best_match = Some((modified, dir.clone()));
             }
         }
@@ -480,6 +501,102 @@ fn collect_reachable_and_upstream(
         }
     }
     (names, dirs)
+}
+
+fn collect_record_dep_krates<'a>(rec: &nanorust_export::Record<'a>, out: &mut HashSet<&'a str>) {
+    let mut seen_ids: HashSet<u32> = HashSet::new();
+    for d in 0..rec.defs() {
+        let str_id = rec.u32(nanorust_export::section::S::DefKrate, d);
+        if seen_ids.insert(str_id) {
+            out.insert(rec.str(str_id));
+        }
+    }
+}
+
+fn direct_extern_crates(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let spec = if arg == "--extern" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            arg.strip_prefix("--extern=")
+        };
+        if let Some(spec) = spec {
+            let spec = spec.split_once(':').map_or(spec, |(_, rest)| rest);
+            let name = spec.split_once('=').map_or(spec, |(n, _)| n);
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn prune_dep_records(
+    local_static: &'static [u8],
+    local_shards: &[&'static [u8]],
+    nrx_records: &[(&'static [u8], nanorust_export::Record<'static>)],
+    root_args: &[String],
+    root_is_test: bool,
+) -> Vec<&'static [u8]> {
+    let mut needed: HashSet<&'static str> = HashSet::new();
+    needed.insert("core");
+    needed.insert("alloc");
+    needed.insert("std");
+    if root_is_test {
+        needed.insert("test");
+    }
+    if let Ok(local_rec) = nanorust_export::Record::open(local_static) {
+        collect_record_dep_krates(&local_rec, &mut needed);
+    }
+    for &shard in local_shards {
+        if let Ok(shard_rec) = nanorust_export::Record::open(shard) {
+            collect_record_dep_krates(&shard_rec, &mut needed);
+        }
+    }
+    let extern_names = direct_extern_crates(root_args);
+    let extern_set: HashSet<&str> = extern_names.iter().map(String::as_str).collect();
+    let mut by_name: HashMap<&'static str, Vec<usize>> = HashMap::with_capacity(nrx_records.len());
+    for (idx, (_, rec)) in nrx_records.iter().enumerate() {
+        let name = rec.krate();
+        if extern_set.contains(name) {
+            needed.insert(name);
+        }
+        by_name.entry(name).or_default().push(idx);
+    }
+    let mut expanded: HashSet<&'static str> = HashSet::new();
+    let mut queue: Vec<&'static str> = needed.iter().copied().collect();
+    while let Some(krate) = queue.pop() {
+        if !expanded.insert(krate) {
+            continue;
+        }
+        if matches!(krate, "core" | "alloc" | "std") {
+            continue;
+        }
+        if let Some(indices) = by_name.get(krate) {
+            for &idx in indices {
+                let mut found: HashSet<&'static str> = HashSet::new();
+                collect_record_dep_krates(&nrx_records[idx].1, &mut found);
+                for dep in found {
+                    if needed.insert(dep) {
+                        queue.push(dep);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(local_shards.len() + needed.len());
+    out.extend_from_slice(local_shards);
+    for (buf, rec) in nrx_records {
+        if needed.contains(rec.krate()) {
+            out.push(*buf);
+        }
+    }
+    out
 }
 
 fn map_nrx_paths(nrx_paths: &[PathBuf]) -> Vec<Option<&'static [u8]>> {
@@ -837,70 +954,19 @@ fn try_live_patch_root(
     let inc_path = PathBuf::from(resolve_path(incremental, &root_unit.cwd));
     let session_dir = latest_session_cached(inc_cache, &inc_path, &root_inv.crate_name, Some(&root_file))?;
     let syntax_path = session_dir.join(SYNTAX_TABLE);
-    let old_syntax = fs::read(&syntax_path).ok()?;
-    let old_rec = crate_table::Record::parse(&old_syntax).ok()?;
+    let old_syntax = map_file(&syntax_path)?;
+    let old_rec = crate_table::Record::parse(old_syntax).ok()?;
 
     let root_is_test = is_test_build(&root_inv.args);
     let root_is_elf = root_is_test || root_types.iter().any(|ct| ct == "bin" || ct == "cdylib");
     let is_root_bin = root_is_elf && all_dirty.len() == 1;
     let has_non_elf = !root_is_test && root_types.iter().any(|ct| ct == "lib" || ct == "rlib" || ct == "staticlib");
     let is_lib_edit = !is_root_bin || has_non_elf;
-    type BinSessionKey = (PathBuf, String, String);
-    let mut bin_targets: Vec<(usize, PathBuf, Vec<PathBuf>, Option<BinSessionKey>)> = Vec::new();
-    if root_is_elf {
-        let bin_out = binary_output_for_unit(root_unit)?;
-        let uplifts = matching_uplifts(root_unit, &bin_out);
-        bin_targets.push((root_idx, bin_out, uplifts, None));
-    }
-    if !is_root_bin {
-        let mut elf_candidates: Vec<(usize, &crate::direct::Unit, Option<BinSessionKey>)> = Vec::new();
-        for &idx in all_dirty {
-            if idx == root_idx {
-                continue;
-            }
-            let unit = &units.units[idx];
-            if unit.is_build_script() {
-                return None;
-            }
-            let inv = nanorust::invocation::parse(&unit.argv[1..]).ok()?;
-            if is_optimized(&inv.args) {
-                return None;
-            }
-            let cts = crate_types(&inv.args);
-            if cts.iter().any(|ct| ct == "proc-macro") {
-                return None;
-            }
-            if is_test_build(&inv.args) || cts.iter().any(|ct| ct == "bin" || ct == "cdylib") {
-                let sess_key = inv.incremental.as_deref().map(|inc| {
-                    let bin_root = resolve_path(&inv.source, &unit.cwd);
-                    (PathBuf::from(resolve_path(inc, &unit.cwd)), inv.crate_name, bin_root)
-                });
-                elf_candidates.push((idx, unit, sess_key));
-            }
-        }
-        let bin_outs: Vec<Option<PathBuf>> = if elf_candidates.len() <= 2 {
-            elf_candidates.iter().map(|(_, u, _)| binary_output_for_unit(u)).collect()
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = elf_candidates
-                    .iter()
-                    .map(|(_, u, _)| scope.spawn(move || binary_output_for_unit(u)))
-                    .collect();
-                handles.into_iter().map(|h| h.join().ok().flatten()).collect()
-            })
-        };
-        for ((idx, unit, sess_key), maybe_out) in elf_candidates.into_iter().zip(bin_outs) {
-            let bin_out = maybe_out?;
-            let uplifts = matching_uplifts(unit, &bin_out);
-            bin_targets.push((idx, bin_out, uplifts, sess_key));
-        }
-        if bin_targets.is_empty() {
-            return None;
-        }
-    }
+    let cfg = cfg_from_args(&root_inv.args);
+    let overflow_checks = overflow_checks_from_args(&root_inv.args);
 
     enum FastDiff {
-        BodyOnly(HashSet<String>, Vec<u8>, HashMap<String, SourceFile>),
+        BodyOnly(HashSet<String>, Vec<u8>, HashMap<String, SourceFile>, bool),
         NotBodyOnly,
         Fallback,
     }
@@ -970,9 +1036,10 @@ fn try_live_patch_root(
         if changed_fis.is_empty() {
             return FastDiff::Fallback;
         }
-        let mut new_syntax = old_syntax.clone();
+        let mut new_syntax = old_syntax.to_vec();
         let mut only = HashSet::new();
         let mut parsed_cache: HashMap<String, SourceFile> = HashMap::new();
+        let mut all_cfg_off = true;
         for (fi, path) in changed_fis {
             let Ok(bytes) = fs::read(&path) else {
                 return FastDiff::Fallback;
@@ -1004,9 +1071,9 @@ fn try_live_patch_root(
                 return FastDiff::Fallback;
             };
             let mut seen_keys: HashMap<String, u32> = HashMap::new();
-            let mut new_entries: Vec<(String, u32, u32, u128, u128, u128)> = Vec::with_capacity(items.len());
+            let mut new_entries: Vec<(String, u32, u32, u128, u128, u128, usize)> = Vec::with_capacity(items.len());
             let mut has_macro_item = false;
-            for item in &items {
+            for (item_idx, item) in items.iter().enumerate() {
                 if matches!(
                     item.kind,
                     nanorust_syntax::ast::N::ItemMacCall | nanorust_syntax::ast::N::ItemMacroRules
@@ -1021,7 +1088,7 @@ fn try_live_patch_root(
                 let count = seen_keys.entry(base_key.clone()).or_insert(0);
                 *count += 1;
                 let key = if *count == 1 { base_key } else { format!("{base_key}#{}", *count) };
-                new_entries.push((key, item.kind as u32, item.anchor, item.interface, item.body, item.layout));
+                new_entries.push((key, item.kind as u32, item.anchor, item.interface, item.body, item.layout, item_idx));
             }
             new_entries.sort_by(|a, b| a.0.cmp(&b.0));
             if new_entries.len() != old_entries.len() {
@@ -1030,7 +1097,8 @@ fn try_live_patch_root(
                 }
                 return FastDiff::NotBodyOnly;
             }
-            for ((ei, old_e), (key, kind, anchor, interface, body, layout)) in old_entries.iter().zip(new_entries) {
+            let mut changed_item_indices: Vec<usize> = Vec::new();
+            for ((ei, old_e), (key, kind, anchor, interface, body, layout, item_idx)) in old_entries.iter().zip(new_entries) {
                 if old_e.key != key || old_e.kind != kind || old_e.interface != interface {
                     return FastDiff::NotBodyOnly;
                 }
@@ -1045,6 +1113,7 @@ fn try_live_patch_root(
                     if has_inline_always_in_text(&source, base_fn_name) {
                         return FastDiff::NotBodyOnly;
                     }
+                    changed_item_indices.push(item_idx);
                     only.insert(key);
                 }
                 let base = crate_table::HEADER_BYTES + crate_table::FILE_BYTES * files_n + crate_table::ENTRY_BYTES * (*ei);
@@ -1057,21 +1126,43 @@ fn try_live_patch_root(
             let content_hash = hasher.finish();
             let fbase = crate_table::HEADER_BYTES + crate_table::FILE_BYTES * fi;
             new_syntax[fbase + 8..fbase + 24].copy_from_slice(&content_hash.to_le_bytes());
-            parsed_cache.insert(path.clone(), SourceFile { path, source, file });
+            let sf = SourceFile {
+                path: path.clone(),
+                source,
+                file,
+            };
+            if all_cfg_off && !changed_item_indices.is_empty() {
+                let src = sf.src();
+                let mut disabled = vec![false; items.len()];
+                for (i, item) in items.iter().enumerate() {
+                    let parent_off = item.parent != nanorust_syntax::identity::ROOT && disabled[item.parent as usize];
+                    let self_off = !item.key.is_empty() && nanorust_front::collect::cfg_off(&src, Some(cfg.as_slice()), item.node);
+                    disabled[i] = parent_off || self_off;
+                }
+                let min_changed_tok = changed_item_indices
+                    .iter()
+                    .map(|&idx| items[idx].token_lo)
+                    .min()
+                    .unwrap_or(u32::MAX);
+                let all_changed_disabled = changed_item_indices.iter().all(|&idx| disabled[idx]);
+                let no_active_after = items
+                    .iter()
+                    .enumerate()
+                    .all(|(j, item)| item.key.is_empty() || disabled[j] || item.token_lo <= min_changed_tok);
+                if !all_changed_disabled || !no_active_after {
+                    all_cfg_off = false;
+                }
+            }
+            parsed_cache.insert(path, sf);
         }
         if only.is_empty() {
             return FastDiff::NotBodyOnly;
         }
-        FastDiff::BodyOnly(only, new_syntax, parsed_cache)
+        FastDiff::BodyOnly(only, new_syntax, parsed_cache, all_cfg_off)
     })();
 
-    let (only, new_syntax, mut parsed_cache, full_table): (
-        HashSet<String>,
-        Vec<u8>,
-        HashMap<String, SourceFile>,
-        Option<crate_table::Table>,
-    ) = match fast_diff {
-        FastDiff::BodyOnly(only, new_syntax, cache) => (only, new_syntax, cache, None),
+    let (only, new_syntax, mut parsed_cache, full_table, all_cfg_off) = match fast_diff {
+        FastDiff::BodyOnly(only, new_syntax, cache, cfg_off_only) => (only, new_syntax, cache, None, cfg_off_only),
         FastDiff::NotBodyOnly => {
             if trace {
                 eprintln!(
@@ -1112,9 +1203,57 @@ fn try_live_patch_root(
             if only.is_empty() {
                 return None;
             }
-            (only, new_syntax, HashMap::new(), Some(table))
+            (only, new_syntax, HashMap::new(), Some(table), false)
         }
     };
+
+    if all_cfg_off {
+        let _ = crate::store::write_atomic(&syntax_path, &new_syntax, 0o644);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if trace {
+            eprintln!("nanorust-fastpath: cfg-disabled no-op ({elapsed_ms:.1} ms)");
+        }
+        return Some((
+            LivePatchReport {
+                units: all_dirty.len(),
+                symbols: 0,
+                bytes: 0,
+                elapsed_ms,
+                patched_paths: Vec::new(),
+            },
+            false,
+        ));
+    }
+
+    type BinSessionKey = (PathBuf, String, String);
+    let mut bin_targets: Vec<(usize, PathBuf, Vec<PathBuf>, Option<BinSessionKey>)> = Vec::new();
+    let mut elf_candidates: Vec<(usize, &crate::direct::Unit, Option<BinSessionKey>)> = Vec::new();
+    if !is_root_bin {
+        for &idx in all_dirty {
+            if idx == root_idx {
+                continue;
+            }
+            let unit = &units.units[idx];
+            if unit.is_build_script() {
+                return None;
+            }
+            let inv = nanorust::invocation::parse(&unit.argv[1..]).ok()?;
+            if is_optimized(&inv.args) {
+                return None;
+            }
+            let cts = crate_types(&inv.args);
+            if cts.iter().any(|ct| ct == "proc-macro") {
+                return None;
+            }
+            if is_test_build(&inv.args) || cts.iter().any(|ct| ct == "bin" || ct == "cdylib") {
+                let sess_key = inv.incremental.as_deref().map(|inc| {
+                    let bin_root = resolve_path(&inv.source, &unit.cwd);
+                    (PathBuf::from(resolve_path(inc, &unit.cwd)), inv.crate_name, bin_root)
+                });
+                elf_candidates.push((idx, unit, sess_key));
+            }
+        }
+    }
 
     let export_dir = target.join(EXPORT_DIRECTORY);
     let local_static = map_file(&session_dir.join(SESSION_RECORD))?;
@@ -1123,42 +1262,175 @@ fn try_live_patch_root(
     let local_stable = local_meta.stable_crate_id();
     let only_names = extract_only_fn_names(&only);
 
-    let (reachable, upstream_shard_dirs) = collect_reachable_and_upstream(units, deps, root_idx, inc_cache);
-    let mut nrx_paths: Vec<PathBuf> = fs::read_dir(&export_dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("nrx"))
-        .filter(|path| nrx_crate_prefix(path).is_none_or(|name| reachable.contains(name)))
-        .collect();
-    nrx_paths.sort();
+    let files_to_preparse: Vec<String> = if full_table.is_none() && old_rec.file_count() <= 48 {
+        let mut out = Vec::with_capacity(old_rec.file_count());
+        for fi in 0..old_rec.file_count() {
+            let (p, _, present) = old_rec.file(fi);
+            if present {
+                let abs = crate_table::normalize(&resolve_path(p, &root_unit.cwd));
+                if !parsed_cache.contains_key(&abs) {
+                    out.push(abs);
+                }
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
 
-    let (local_shards, mapped_nrx, panic_map) = std::thread::scope(|scope| {
+    let (root_bin_out, cand_bin_outs, all_export_paths, local_shards, panic_map, preparsed) = std::thread::scope(|scope| {
+        let root_bin_h = scope.spawn(|| if root_is_elf { binary_output_for_unit(root_unit) } else { None });
+        let cand_h = scope.spawn(|| {
+            if elf_candidates.len() <= 2 {
+                elf_candidates.iter().map(|(_, u, _)| binary_output_for_unit(u)).collect::<Vec<_>>()
+            } else {
+                std::thread::scope(|inner| {
+                    let handles: Vec<_> = elf_candidates
+                        .iter()
+                        .map(|(_, u, _)| inner.spawn(move || binary_output_for_unit(u)))
+                        .collect();
+                    handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+                })
+            }
+        });
+        let export_dir_h = scope.spawn(|| {
+            fs::read_dir(&export_dir).ok().map(|entries| {
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("nrx"))
+                    .collect();
+                paths.sort();
+                paths
+            })
+        });
         let shards_h = scope.spawn(|| map_shards(&session_dir));
         let panics_h = scope.spawn(|| panics(&session_dir));
-        let mapped_nrx = map_nrx_paths(&nrx_paths);
+        let preparse_h = scope.spawn(|| {
+            if files_to_preparse.is_empty() {
+                return Vec::new();
+            }
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |c| c.get())
+                .min(8)
+                .min(files_to_preparse.len());
+            if threads <= 1 {
+                files_to_preparse
+                    .iter()
+                    .filter_map(|p| {
+                        let source = fs::read_to_string(p).ok()?;
+                        let mut file = nanorust_syntax::File::default();
+                        if file.parse(&source, edition).is_some() {
+                            return None;
+                        }
+                        Some((
+                            p.clone(),
+                            SourceFile {
+                                path: p.clone(),
+                                source,
+                                file,
+                            },
+                        ))
+                    })
+                    .collect()
+            } else {
+                let chunk = files_to_preparse.len().div_ceil(threads);
+                std::thread::scope(|inner| {
+                    let handles: Vec<_> = files_to_preparse
+                        .chunks(chunk)
+                        .map(|slice| {
+                            inner.spawn(move || {
+                                slice
+                                    .iter()
+                                    .filter_map(|p| {
+                                        let source = fs::read_to_string(p).ok()?;
+                                        let mut file = nanorust_syntax::File::default();
+                                        if file.parse(&source, edition).is_some() {
+                                            return None;
+                                        }
+                                        Some((
+                                            p.clone(),
+                                            SourceFile {
+                                                path: p.clone(),
+                                                source,
+                                                file,
+                                            },
+                                        ))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(files_to_preparse.len());
+                    for h in handles {
+                        if let Ok(part) = h.join() {
+                            out.extend(part);
+                        }
+                    }
+                    out
+                })
+            }
+        });
+        let root_bin_out = root_bin_h.join().ok().flatten();
+        let cand_bin_outs = cand_h.join().unwrap_or_default();
+        let all_export_paths = export_dir_h.join().ok().flatten();
         let local_shards = shards_h.join().unwrap_or_default();
         let panic_map = panics_h.join().unwrap_or_default();
-        (local_shards, mapped_nrx, panic_map)
+        let preparsed = preparse_h.join().unwrap_or_default();
+        (root_bin_out, cand_bin_outs, all_export_paths, local_shards, panic_map, preparsed)
     });
+
+    if root_is_elf {
+        let bin_out = root_bin_out?;
+        let uplifts = matching_uplifts(root_unit, &bin_out);
+        bin_targets.push((root_idx, bin_out, uplifts, None));
+    }
+    if !is_root_bin {
+        for ((idx, unit, sess_key), maybe_out) in elf_candidates.into_iter().zip(cand_bin_outs) {
+            let bin_out = maybe_out?;
+            let uplifts = matching_uplifts(unit, &bin_out);
+            bin_targets.push((idx, bin_out, uplifts, sess_key));
+        }
+        if bin_targets.is_empty() {
+            return None;
+        }
+    }
+    for (p, sf) in preparsed {
+        parsed_cache.entry(p).or_insert(sf);
+    }
+
+    let (reachable, upstream_shard_dirs) = collect_reachable_and_upstream(units, deps, root_idx, inc_cache);
+    let nrx_paths: Vec<PathBuf> = all_export_paths?
+        .into_iter()
+        .filter(|path| nrx_crate_prefix(path).is_none_or(|name| reachable.contains(name)))
+        .collect();
+    let mapped_nrx = map_nrx_paths(&nrx_paths);
+
     let local_check_end = local_shards.len();
-    let mut deps_static: Vec<&'static [u8]> = Vec::with_capacity(local_shards.len() + nrx_paths.len());
-    deps_static.extend(local_shards);
+    let mut all_deps_static: Vec<&'static [u8]> = Vec::with_capacity(local_shards.len() + nrx_paths.len());
+    all_deps_static.extend(local_shards);
 
     let mut seen_crates: HashSet<(String, u64)> = HashSet::new();
     seen_crates.insert((local_krate.clone(), local_stable));
+    let mut nrx_records: Vec<(&'static [u8], nanorust_export::Record<'static>)> = Vec::with_capacity(mapped_nrx.len());
     for mapped in mapped_nrx {
         if let Some(buf) = mapped
             && let Ok(rec) = nanorust_export::Record::open(buf)
         {
             let key = (rec.krate().to_string(), rec.stable_crate_id());
             if seen_crates.insert(key) {
-                deps_static.push(buf);
+                all_deps_static.push(buf);
+                nrx_records.push((buf, rec));
             }
         }
     }
-    let cfg = cfg_from_args(&root_inv.args);
-    let overflow_checks = overflow_checks_from_args(&root_inv.args);
+    let mut deps_static = prune_dep_records(
+        local_static,
+        &all_deps_static[..local_check_end],
+        &nrx_records,
+        &root_inv.args,
+        root_is_test,
+    );
 
     let mut total_symbols = 0usize;
     let mut total_bytes = 0usize;
@@ -1176,23 +1448,55 @@ fn try_live_patch_root(
                 deps_static.push(bin_rec);
             }
         }
-        let DeltaResult::Compiled(delta_obj) = compile_delta_object(
+        let pruned_was_smaller = deps_static.len() < all_deps_static.len();
+        let delta_obj = match compile_delta_object(
             full_table.as_ref(),
             &mut parsed_cache,
             &root_file,
             edition,
             local_static,
             deps_static,
-            panic_map,
-            cfg,
+            panic_map.clone(),
+            cfg.clone(),
             overflow_checks,
-            upstream_shard_dirs,
+            upstream_shard_dirs.clone(),
             &only,
             false,
             trace,
             start,
-        ) else {
-            return None;
+        ) {
+            DeltaResult::Compiled(bytes) => bytes,
+            DeltaResult::Failed if pruned_was_smaller => {
+                if !is_root_bin
+                    && let Some((inc_dir, cn, bin_root)) = bin_targets[0].3.as_ref()
+                    && let Some(sess) = latest_session_cached(inc_cache, inc_dir, cn, Some(bin_root))
+                {
+                    all_deps_static.extend(map_shards(&sess));
+                    if let Some(bin_rec) = map_file(&sess.join(SESSION_RECORD)) {
+                        all_deps_static.push(bin_rec);
+                    }
+                }
+                let DeltaResult::Compiled(bytes) = compile_delta_object(
+                    full_table.as_ref(),
+                    &mut parsed_cache,
+                    &root_file,
+                    edition,
+                    local_static,
+                    all_deps_static,
+                    panic_map,
+                    cfg,
+                    overflow_checks,
+                    upstream_shard_dirs,
+                    &only,
+                    false,
+                    trace,
+                    start,
+                ) else {
+                    return None;
+                };
+                bytes
+            }
+            _ => return None,
         };
         let (_, bin_out, uplifts, _) = &bin_targets[0];
         let extra_refs: Vec<&Path> = uplifts.iter().map(PathBuf::as_path).collect();
@@ -1218,7 +1522,7 @@ fn try_live_patch_root(
         let local_has_mono = !matching_mono_symbols(&local_bufs, local_krate.as_bytes(), &only_names).is_empty();
         let mut retry_indices: Vec<usize> = Vec::new();
         if local_has_mono {
-            let shared_delta = compile_delta_object(
+            let mut shared_delta = compile_delta_object(
                 full_table.as_ref(),
                 &mut parsed_cache,
                 &root_file,
@@ -1234,6 +1538,25 @@ fn try_live_patch_root(
                 trace,
                 start,
             );
+            if matches!(shared_delta, DeltaResult::Failed) && deps_static.len() < all_deps_static.len() {
+                deps_static = all_deps_static.clone();
+                shared_delta = compile_delta_object(
+                    full_table.as_ref(),
+                    &mut parsed_cache,
+                    &root_file,
+                    edition,
+                    local_static,
+                    deps_static.clone(),
+                    panic_map.clone(),
+                    cfg.clone(),
+                    overflow_checks,
+                    upstream_shard_dirs.clone(),
+                    &only,
+                    true,
+                    trace,
+                    start,
+                );
+            }
             match &shared_delta {
                 DeltaResult::Compiled(delta_obj) => {
                     let results: Vec<Result<(usize, usize, usize), usize>> = std::thread::scope(|scope| {
@@ -1387,13 +1710,13 @@ fn try_live_patch_root(
                         }
                     }
                 }
-                match compile_delta_object(
+                let mut union_res = compile_delta_object(
                     full_table.as_ref(),
                     &mut parsed_cache,
                     &root_file,
                     edition,
                     local_static,
-                    union_deps,
+                    union_deps.clone(),
                     panic_map.clone(),
                     cfg.clone(),
                     overflow_checks,
@@ -1402,7 +1725,28 @@ fn try_live_patch_root(
                     all_complete,
                     trace,
                     start,
-                ) {
+                );
+                if matches!(union_res, DeltaResult::Failed) && deps_static.len() < all_deps_static.len() {
+                    let mut full_union = all_deps_static.clone();
+                    full_union.extend_from_slice(&union_deps[deps_static.len()..]);
+                    union_res = compile_delta_object(
+                        full_table.as_ref(),
+                        &mut parsed_cache,
+                        &root_file,
+                        edition,
+                        local_static,
+                        full_union,
+                        panic_map.clone(),
+                        cfg.clone(),
+                        overflow_checks,
+                        upstream_shard_dirs.clone(),
+                        &only,
+                        all_complete,
+                        trace,
+                        start,
+                    );
+                }
+                match union_res {
                     DeltaResult::NoInstances => {
                         group_lists.clear();
                     }

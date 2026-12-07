@@ -10,7 +10,17 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub const MAGIC: &str = "NRU1";
-pub const DROPPED: [&str; 4] = ["NANORUST_UNITS_DIR", "NANORUST_BUILD_LOG", "CARGO_MAKEFLAGS", "MAKEFLAGS"];
+pub const DROPPED: [&str; 9] = [
+    "NANORUST_UNITS_DIR",
+    "NANORUST_BUILD_LOG",
+    "CARGO_MAKEFLAGS",
+    "MAKEFLAGS",
+    "NANORUST_CACHED_RUSTC",
+    "NANORUST_CACHED_SYSROOT",
+    "NANORUST_CACHED_VERSION",
+    "NANORUST_CACHED_BACKEND_PATH",
+    "NANORUST_CACHED_BACKEND_DIGEST",
+];
 pub const JOBS_MAX: usize = 64;
 
 #[derive(Clone, Debug, Default)]
@@ -388,6 +398,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
         .iter()
         .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
         .collect();
+    let skip_registry = changes.iter().all(|p| p.ends_with(".rs") && !p.contains("/registry/src/"));
     let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     if units.units.len() < 16 {
         for (index, unit) in units.units.iter().enumerate() {
@@ -433,6 +444,9 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
                         let Some(dep_info) = unit.dep_info() else {
                             return Err("a unit has no dep-info".to_string());
                         };
+                        if skip_registry && unit.argv.iter().any(|a| a.ends_with(".rs") && a.contains("/registry/src/")) {
+                            continue;
+                        }
                         let Ok(raw) = fs::read(dep_info) else {
                             return Err(format!("{dep_info} unreadable"));
                         };
