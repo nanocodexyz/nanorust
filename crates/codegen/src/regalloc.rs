@@ -348,7 +348,7 @@ impl Default for Allocator {
 
 #[inline(always)]
 fn use_position(inst: u32, block: u32) -> u32 {
-    2 * (inst + block) + 1
+    2 * (inst + block + 1)
 }
 
 #[inline(always)]
@@ -488,7 +488,7 @@ impl Allocator {
                     if machine.copy_regs().is_some() {
                         self.copy_insts.push(inst);
                     }
-                    let use_at = 2 * inst + 1;
+                    let use_at = use_position(inst, 0);
                     for (index, &operand) in self.operands[before..].iter().enumerate() {
                         let op_idx = before + index;
                         let (from, to) = match operand.kind {
@@ -1002,6 +1002,48 @@ impl Allocator {
             }
             self.refs_built = true;
         }
+    }
+
+    fn materialize_union(&mut self, vreg_count: usize) {
+        self.ranges.clear();
+        reset(&mut self.ranges_start, vreg_count + 1, 0);
+        for vreg in 0..vreg_count {
+            self.ranges_start[vreg] = self.ranges.len() as u32;
+            if self.start[vreg] != POSITION_NONE {
+                self.ranges.push((self.start[vreg], self.end[vreg]));
+            }
+        }
+        self.ranges_start[vreg_count] = self.ranges.len() as u32;
+        if self.union.len() != PREG_COUNT {
+            self.union = vec![Vec::new(); PREG_COUNT];
+        }
+        for preg in self.union_touched.iter() {
+            let idx = preg.index();
+            self.union[idx].clear();
+            self.union_end[idx] = 0;
+            self.union_cursor[idx] = 0;
+            self.union_owner[idx] = VREG_NONE;
+        }
+        self.union_touched = PRegSet::EMPTY;
+        for vreg in 0..vreg_count {
+            if let Home::Reg(preg) = self.homes[vreg] {
+                let idx = preg.index();
+                let from = self.start[vreg];
+                let to = self.end[vreg];
+                self.union_touched.insert(preg);
+                self.union[idx].push((from, to, vreg as u32));
+                if to > self.union_end[idx] {
+                    self.union_end[idx] = to;
+                }
+            }
+        }
+        for preg in self.union_touched.iter() {
+            let list = &mut self.union[preg.index()];
+            if list.len() > 1 && !list.is_sorted_by_key(|entry| entry.0) {
+                list.sort_unstable_by_key(|entry| entry.0);
+            }
+        }
+        self.all_single_range = false;
     }
 
     fn ensure_use_weight<I: MachInst>(&mut self, func: &MachFunction<I>) {
@@ -2385,6 +2427,12 @@ impl Allocator {
             }
         }
         self.ensure_refs(func);
+        if self.all_single_range {
+            self.materialize_union(func.vreg_classes.len());
+            let range = self.vreg_ranges(vreg);
+            self.cur_start = range.start;
+            self.cur_end = range.end;
+        }
         let own_uses = self.use_weight[vreg as usize];
         let mut saved: Option<(u64, bool, PReg)> = None;
         for &preg in order {
@@ -2917,12 +2965,21 @@ impl Allocator {
                 if self.edge_pending.is_empty() {
                     continue;
                 }
+                let mut forbidden = PRegSet::EMPTY;
+                for item in &self.edge_pending {
+                    if let Location::Reg(preg) = item.from {
+                        forbidden.insert(preg);
+                    }
+                    if let Location::Reg(preg) = item.to {
+                        forbidden.insert(preg);
+                    }
+                }
                 let mut edge_pending = std::mem::take(&mut self.edge_pending);
                 let mut edge_out = std::mem::take(&mut self.edge_out);
                 edge_out.clear();
                 let used_scratch = resolve_parallel_lazy(
                     &mut edge_pending,
-                    |pending| match env.scratch[class.index()] {
+                    |_pending| match env.scratch[class.index()] {
                         Some(preg) => Location::Reg(preg),
                         None => {
                             let from = use_position(terminator, block_index as u32);
@@ -2930,11 +2987,7 @@ impl Allocator {
                             let target_entry = self.block_entry[edge.block as usize];
                             let term_pregs = out.inst_pregs(terminator);
                             let usable = |preg: PReg| -> bool {
-                                !term_pregs.contains(&preg)
-                                    && !pending
-                                        .iter()
-                                        .any(|item| item.from == Location::Reg(preg) || item.to == Location::Reg(preg))
-                                    && self.preg_free_at(preg, from, to, target_entry)
+                                !term_pregs.contains(&preg) && !forbidden.contains(preg) && self.preg_free_at(preg, from, to, target_entry)
                             };
                             let order = &env.order[class.index()];
                             order
