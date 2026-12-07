@@ -63,7 +63,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut mode = Mode::Build;
     let mut corpus = PathBuf::from("bench/corpus.txt");
     let mut corpus_root = None;
-    let mut work = PathBuf::from("target/nanorust-bench");
+    let mut work = std::env::temp_dir().join("nanorust-bench");
     let mut repos = Vec::new();
     let mut compilers = vec![Compiler::Llvm, Compiler::Forge, Compiler::Nanorust];
     let mut profiles = vec![Profile::Debug, Profile::Release];
