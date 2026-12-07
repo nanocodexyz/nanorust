@@ -440,8 +440,7 @@ fn collect_reachable_and_upstream(
         let chunk = to_resolve.len().div_ceil(threads);
         let parts: Vec<Vec<(usize, Option<PathBuf>)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
-            for part in 0..threads {
-                let slice = &to_resolve[part * chunk..((part + 1) * chunk).min(to_resolve.len())];
+            for slice in to_resolve.chunks(chunk) {
                 handles.push(scope.spawn(move || {
                     slice
                         .iter()
@@ -478,8 +477,7 @@ fn map_nrx_paths(nrx_paths: &[PathBuf]) -> Vec<Option<&'static [u8]>> {
     let chunk = nrx_paths.len().div_ceil(threads);
     let parts: Vec<Vec<Option<&'static [u8]>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
-        for part in 0..threads {
-            let slice = &nrx_paths[part * chunk..((part + 1) * chunk).min(nrx_paths.len())];
+        for slice in nrx_paths.chunks(chunk) {
             handles.push(scope.spawn(move || slice.iter().map(|path| map_file(path)).collect()));
         }
         handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()

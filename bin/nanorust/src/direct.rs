@@ -416,13 +416,13 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
         let chunk = unit_count.div_ceil(threads);
         let scan_results: Vec<Result<Vec<(String, usize)>, String>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
-            for part in 0..threads {
-                let (units_slice, change_names, change_set) = (&units.units, &change_names, &change_set);
+            for (part, slice) in units.units.chunks(chunk).enumerate() {
+                let (change_names, change_set) = (&change_names, &change_set);
+                let base = part * chunk;
                 handles.push(scope.spawn(move || {
                     let mut local = Vec::new();
-                    let end = ((part + 1) * chunk).min(unit_count);
-                    for (offset, unit) in units_slice[part * chunk..end].iter().enumerate() {
-                        let index = part * chunk + offset;
+                    for (offset, unit) in slice.iter().enumerate() {
+                        let index = base + offset;
                         let Some(dep_info) = unit.dep_info() else {
                             return Err("a unit has no dep-info".to_string());
                         };
