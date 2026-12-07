@@ -7,6 +7,7 @@ pub struct Mem {
     pub disp: i32,
     pub rip: bool,
     pub symbol: Option<u16>,
+    pub segment: Option<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +37,7 @@ pub struct Asm {
     symbols: Vec<String>,
     relocs: Vec<Reloc>,
     pending: Option<(usize, u16, i32)>,
+    pending_prefix: Option<u8>,
 }
 
 const RSP: u8 = 4;
@@ -85,6 +87,7 @@ impl Asm {
             symbols: Vec::new(),
             relocs: Vec::new(),
             pending: None,
+            pending_prefix: None,
         }
     }
 
@@ -154,7 +157,19 @@ impl Asm {
         Ok(())
     }
 
+    fn emit_prefixes(&mut self, rm: Rm) {
+        if let Rm::Mem(mem) = rm
+            && let Some(segment) = mem.segment
+        {
+            self.out.push(segment);
+        }
+        if let Some(prefix) = self.pending_prefix.take() {
+            self.out.push(prefix);
+        }
+    }
+
     pub fn legacy(&mut self, enc: Legacy<'_>) -> Result<(), AsmError> {
+        self.emit_prefixes(enc.rm);
         if enc.osize {
             self.out.push(0x66);
         }
@@ -170,6 +185,7 @@ impl Asm {
     }
 
     fn vex(&mut self, enc: Vex) -> Result<(), AsmError> {
+        self.emit_prefixes(enc.rm);
         let (x, b) = rm_bits(enc.rm);
         let r_bit = if enc.reg & 8 == 0 { 0x80 } else { 0 };
         let tail = (u8::from(enc.l) << 2) | enc.pp | ((!enc.vvvv & 0xf) << 3);
@@ -225,6 +241,7 @@ impl Asm {
             disp,
             rip: false,
             symbol: None,
+            segment: None,
         };
         self.int(8, &[0x8b], dst, true, Rm::Mem(mem))
     }
@@ -236,6 +253,7 @@ impl Asm {
             disp,
             rip: false,
             symbol: None,
+            segment: None,
         };
         self.int(8, &[0x89], src, true, Rm::Mem(mem))
     }
@@ -247,6 +265,7 @@ impl Asm {
             disp,
             rip: false,
             symbol: None,
+            segment: None,
         };
         self.legacy(Legacy {
             osize: false,
@@ -266,6 +285,7 @@ impl Asm {
             disp,
             rip: false,
             symbol: None,
+            segment: None,
         };
         self.vex(Vex {
             pp: PF3,
@@ -550,7 +570,25 @@ fn wrap_i64(value: i128) -> Result<i64, AsmError> {
     Ok(value as i64)
 }
 
-fn parse_mem(inner: &str, outer: &str, size: Option<u8>, symbols: &[String]) -> Result<Arg, AsmError> {
+fn segment_prefix(name: &str) -> Option<u8> {
+    match name {
+        "es" => Some(0x26),
+        "cs" => Some(0x2e),
+        "ss" => Some(0x36),
+        "ds" => Some(0x3e),
+        "fs" => Some(0x64),
+        "gs" => Some(0x65),
+        _ => None,
+    }
+}
+
+fn strip_segment(text: &str) -> Option<(u8, &str)> {
+    let (prefix, rest) = text.split_once(':')?;
+    let seg = segment_prefix(prefix.trim())?;
+    Some((seg, rest.trim_start()))
+}
+
+fn parse_mem(inner: &str, outer: &str, size: Option<u8>, segment: Option<u8>, symbols: &[String]) -> Result<Arg, AsmError> {
     let text = if outer.trim().is_empty() {
         inner.to_string()
     } else {
@@ -564,6 +602,7 @@ fn parse_mem(inner: &str, outer: &str, size: Option<u8>, symbols: &[String]) -> 
         disp,
         rip: lin.rip,
         symbol: lin.symbol,
+        segment,
     };
     if lin.rip {
         if !lin.regs.is_empty() {
@@ -613,7 +652,8 @@ fn vec_by_name(name: &str) -> Option<(u8, u16)> {
 }
 
 fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
-    let lower = text.trim().to_ascii_lowercase();
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
     let sizes = [
         ("byte", 1u8),
         ("word", 2),
@@ -632,13 +672,19 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
                 rest = after.trim_start();
                 break;
             }
-            if after.starts_with('[') {
+            if after.starts_with('[') || strip_segment(after).is_some() {
                 size = Some(bytes);
                 rest = after;
                 break;
             }
         }
     }
+    let mut segment = None;
+    if let Some((seg, after)) = strip_segment(rest) {
+        segment = Some(seg);
+        rest = after;
+    }
+    let original = &trimmed[lower.len() - rest.len()..];
     if let Some(open) = rest.find('[') {
         let Some(close) = rest.rfind(']') else {
             return Err(AsmError::Syntax(format!("operand {text}")));
@@ -646,8 +692,22 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<Arg, AsmError> {
         if close < open || !rest[close + 1..].trim().is_empty() {
             return Err(AsmError::Syntax(format!("operand {text}")));
         }
-        let original = &text.trim()[lower.len() - rest.len()..];
-        return parse_mem(&original[open + 1..close], &rest[..open], size, symbols);
+        return parse_mem(&original[open + 1..close], &rest[..open], size, segment, symbols);
+    }
+    if let Some(seg) = segment {
+        let lin = eval(original, symbols)?;
+        let disp = i32::try_from(wrap_i64(constant_of(&lin)?)?).map_err(|_| AsmError::Syntax(format!("displacement in '{text}'")))?;
+        return Ok(Arg::Mem(
+            Mem {
+                base: None,
+                index: None,
+                disp,
+                rip: false,
+                symbol: None,
+                segment: Some(seg),
+            },
+            size,
+        ));
     }
     if let Some((gpr, bytes)) = crate::gpr_by_name(rest) {
         return Ok(Arg::Reg(gpr.0, bytes));
@@ -1809,23 +1869,33 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
             None => (text.to_ascii_lowercase(), String::new()),
         }
     };
+    asm.pending_prefix = None;
     let (mut mnemonic, mut rest) = split(line);
-    if matches!(mnemonic.as_str(), "rep" | "repz" | "repe" | "repnz" | "repne" | "lock") {
-        asm.out.push(match mnemonic.as_str() {
+    let prefix = if matches!(mnemonic.as_str(), "rep" | "repz" | "repe" | "repnz" | "repne" | "lock") {
+        let byte = match mnemonic.as_str() {
             "lock" => 0xf0,
             "repnz" | "repne" => 0xf2,
             _ => 0xf3,
-        });
+        };
         (mnemonic, rest) = split(&rest);
-    }
+        Some(byte)
+    } else {
+        None
+    };
     if let Some(bytes) = fixed(&mnemonic) {
         if !rest.is_empty() {
             return Err(AsmError::Syntax(format!("{mnemonic} takes no operands")));
+        }
+        if let Some(byte) = prefix {
+            asm.out.push(byte);
         }
         asm.out.extend_from_slice(bytes);
         return Ok(());
     }
     if mnemonic == "movsd" && rest.is_empty() {
+        if let Some(byte) = prefix {
+            asm.out.push(byte);
+        }
         asm.out.push(0xa5);
         return Ok(());
     }
@@ -1836,9 +1906,13 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     let parsed: Result<Vec<Arg>, AsmError> = split_args(&rest).iter().map(|arg| parse_arg(arg, &symbols)).collect();
     asm.symbols = symbols;
     let args = parsed?;
+    asm.pending_prefix = prefix;
     let done = vector(asm, &mnemonic, &args, line)? || bmi(asm, &mnemonic, &args, line)?;
     if !done {
         integer(asm, &mnemonic, &args, line)?;
+    }
+    if let Some(byte) = asm.pending_prefix.take() {
+        asm.out.push(byte);
     }
     if let Some((at, symbol, disp)) = asm.pending.take() {
         let symbol = asm.symbols[usize::from(symbol)].clone();
@@ -1853,31 +1927,171 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     Ok(())
 }
 
+fn att_mem_to_intel(arg: &str) -> Result<Option<String>, AsmError> {
+    let (seg, rest) = if let Some(after) = arg.strip_prefix('%') {
+        if let Some((prefix, tail)) = after.split_once(':') {
+            let lower = prefix.trim().to_ascii_lowercase();
+            if segment_prefix(&lower).is_some() {
+                (Some(lower), tail.trim())
+            } else {
+                return Ok(None);
+            }
+        } else {
+            return Ok(None);
+        }
+    } else if arg.contains('(') {
+        (None, arg)
+    } else {
+        return Ok(None);
+    };
+    if let Some(open) = rest.find('(') {
+        let close = rest
+            .rfind(')')
+            .ok_or_else(|| AsmError::Syntax(format!("unclosed '(' in '{arg}'")))?;
+        if !rest[close + 1..].trim().is_empty() {
+            return Err(AsmError::Syntax(format!("trailing tokens in '{arg}'")));
+        }
+        let disp = rest[..open].trim();
+        let inner = rest[open + 1..close].trim();
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return Err(AsmError::Unsupported(format!("AT&T memory operand {arg}")));
+        }
+        let mut expr = Vec::new();
+        if !parts[0].is_empty() {
+            let base = parts[0]
+                .strip_prefix('%')
+                .ok_or_else(|| AsmError::Syntax(format!("expected register in '{arg}'")))?;
+            expr.push(base.to_string());
+        }
+        if parts.len() >= 2 && !parts[1].is_empty() {
+            let index = parts[1]
+                .strip_prefix('%')
+                .ok_or_else(|| AsmError::Syntax(format!("expected index register in '{arg}'")))?;
+            let scale = parts.get(2).copied().filter(|s| !s.is_empty()).unwrap_or("1");
+            expr.push(format!("{index}*{scale}"));
+        }
+        if !disp.is_empty() {
+            expr.push(disp.to_string());
+        }
+        if expr.is_empty() {
+            return Err(AsmError::Syntax(format!("empty memory operand '{arg}'")));
+        }
+        let bracketed = format!("[{}]", expr.join(" + "));
+        return Ok(Some(match seg {
+            Some(s) => format!("{s}:{bracketed}"),
+            None => bracketed,
+        }));
+    }
+    Ok(seg.map(|s| format!("{s}:{rest}")))
+}
+
+fn att_strip_suffix(mnemonic: &str) -> (&str, Option<&'static str>) {
+    let bytes = mnemonic.as_bytes();
+    if bytes.len() < 3 {
+        return (mnemonic, None);
+    }
+    let last = bytes[bytes.len() - 1];
+    let ptr = match last {
+        b'b' => "byte ptr ",
+        b'w' => "word ptr ",
+        b'l' => "dword ptr ",
+        b'q' => "qword ptr ",
+        _ => return (mnemonic, None),
+    };
+    let base = &mnemonic[..bytes.len() - 1];
+    if matches!(
+        base,
+        "mov"
+            | "add"
+            | "sub"
+            | "adc"
+            | "sbb"
+            | "and"
+            | "or"
+            | "xor"
+            | "cmp"
+            | "test"
+            | "inc"
+            | "dec"
+            | "neg"
+            | "not"
+            | "xchg"
+            | "cmpxchg"
+            | "lea"
+            | "shl"
+            | "shr"
+            | "sar"
+            | "rol"
+            | "ror"
+            | "imul"
+            | "mul"
+            | "div"
+            | "idiv"
+            | "popcnt"
+            | "lzcnt"
+            | "tzcnt"
+            | "bsf"
+            | "bsr"
+            | "bt"
+            | "bts"
+            | "btr"
+            | "btc"
+            | "push"
+            | "pop"
+    ) {
+        (base, Some(ptr))
+    } else if matches!(last, b'q' | b'l') {
+        (base, None)
+    } else {
+        (mnemonic, None)
+    }
+}
+
 fn att_to_intel(line: &str) -> Result<String, AsmError> {
     let line = line.trim();
     if line.is_empty() || line.ends_with(':') {
         return Ok(line.to_string());
     }
-    let (mnemonic, rest) = match line.split_once(char::is_whitespace) {
+    let (mut first, mut rest) = match line.split_once(char::is_whitespace) {
         Some((mnemonic, rest)) => (mnemonic, rest.trim()),
         None => return Ok(line.to_string()),
     };
-    let mnemonic = mnemonic.trim_end_matches(['q', 'l']).to_string();
+    let mut prefix = "";
+    if matches!(first, "lock" | "rep" | "repz" | "repe" | "repnz" | "repne") {
+        prefix = first;
+        match rest.split_once(char::is_whitespace) {
+            Some((mnemonic, tail)) => {
+                first = mnemonic;
+                rest = tail.trim();
+            }
+            None => return Ok(line.to_string()),
+        }
+    }
+    let (mnemonic, mem_ptr) = att_strip_suffix(first);
     let mut args: Vec<String> = Vec::new();
     for arg in split_args(rest) {
         let arg = arg.trim();
         if let Some(imm) = arg.strip_prefix('$') {
             args.push(imm.to_string());
+        } else if let Some(mem) = att_mem_to_intel(arg)? {
+            if let Some(ptr) = mem_ptr {
+                args.push(format!("{ptr}{mem}"));
+            } else {
+                args.push(mem);
+            }
         } else if let Some(reg) = arg.strip_prefix('%') {
             args.push(reg.to_string());
-        } else if arg.contains('(') {
-            return Err(AsmError::Unsupported(format!("AT&T memory operand {arg}")));
         } else {
             args.push(arg.to_string());
         }
     }
     args.reverse();
-    Ok(format!("{mnemonic} {}", args.join(", ")))
+    if prefix.is_empty() {
+        Ok(format!("{mnemonic} {}", args.join(", ")))
+    } else {
+        Ok(format!("{prefix} {mnemonic} {}", args.join(", ")))
+    }
 }
 
 fn resolve(labels: &[(String, usize)], fixup: &Fixup) -> Option<usize> {
@@ -1922,6 +2136,7 @@ pub fn assemble(text: &str, att_syntax: bool, symbols: &[String]) -> Result<(Vec
         symbols,
         mut relocs,
         pending,
+        pending_prefix: _,
     } = asm;
     assert!(pending.is_none());
     for fixup in &fixups {

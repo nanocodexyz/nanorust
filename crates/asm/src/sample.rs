@@ -76,18 +76,11 @@ fn ptr(bytes: u8) -> &'static str {
 }
 
 fn mem(rng: &mut Rng, bytes: Option<u8>) -> String {
-    let base = NAMES64[rng.below(16) as usize];
-    let mut text = format!("[{base}");
-    if rng.below(2) == 0 {
-        let index = loop {
-            let candidate = rng.below(16) as usize;
-            if candidate != 4 {
-                break NAMES64[candidate];
-            }
-        };
-        let scale = rng.pick(&[1, 2, 4, 8]);
-        text.push_str(&format!(" + {scale}*{index}"));
-    }
+    let seg = match rng.below(6) {
+        0 => "fs:",
+        1 => "gs:",
+        _ => "",
+    };
     let disp: i64 = match rng.below(6) {
         0 => 0,
         1 => rng.below(128) as i64,
@@ -96,12 +89,33 @@ fn mem(rng: &mut Rng, bytes: Option<u8>) -> String {
         4 => -129,
         _ => (rng.below(1 << 31) as i64) - (1 << 30),
     };
-    if disp > 0 {
-        text.push_str(&format!(" + {disp}"));
-    } else if disp < 0 {
-        text.push_str(&format!(" - {}", -disp));
-    }
-    text.push(']');
+    let text = if !seg.is_empty() && rng.below(3) == 0 {
+        if rng.below(2) == 0 {
+            format!("{seg}{disp}")
+        } else {
+            format!("{seg}[{disp}]")
+        }
+    } else {
+        let base = NAMES64[rng.below(16) as usize];
+        let mut text = format!("{seg}[{base}");
+        if rng.below(2) == 0 {
+            let index = loop {
+                let candidate = rng.below(16) as usize;
+                if candidate != 4 {
+                    break NAMES64[candidate];
+                }
+            };
+            let scale = rng.pick(&[1, 2, 4, 8]);
+            text.push_str(&format!(" + {scale}*{index}"));
+        }
+        if disp > 0 {
+            text.push_str(&format!(" + {disp}"));
+        } else if disp < 0 {
+            text.push_str(&format!(" - {}", -disp));
+        }
+        text.push(']');
+        text
+    };
     match bytes {
         Some(bytes) => format!("{}{text}", ptr(bytes)),
         None => text,
