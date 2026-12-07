@@ -79,6 +79,18 @@ impl Lower<'_> {
             if alu == AluOp::Add && self.use_count(left) > 1 {
                 return self.add_three_address(dst, left, right);
             }
+            if alu == AluOp::Sub
+                && self.use_count(left) > 1
+                && let Some(imm) = self.imm32_of(right)
+                && let Some(neg) = imm.checked_neg()
+            {
+                let base = self.get_one(left)?;
+                self.push(MInst::Lea {
+                    dst: virt(dst),
+                    src: Amode::base(virt(base), neg),
+                });
+                return Ok(());
+            }
             return self.alu_into(alu, op_width(ty), dst, left, right);
         }
         match op {
@@ -166,7 +178,16 @@ impl Lower<'_> {
         };
         let left = self.get_one(left)?;
         if let Some(imm) = self.imm32_of(right) {
+            if imm == 0 {
+                self.mov_imm(dst, 0);
+                return Ok(());
+            }
+            if imm == 1 {
+                self.copy(RegClass::Int, dst, left);
+                return Ok(());
+            }
             if let Some(scale) = match imm {
+                2 => Some(Scale::S1),
                 3 => Some(Scale::S2),
                 5 => Some(Scale::S4),
                 9 => Some(Scale::S8),
@@ -179,6 +200,16 @@ impl Lower<'_> {
                         index: Some((virt(left), scale)),
                         disp: 0,
                     },
+                });
+                return Ok(());
+            }
+            if imm > 2 && (imm as u32).is_power_of_two() {
+                self.copy(RegClass::Int, dst, left);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width,
+                    dst: virt(dst),
+                    amount: (imm as u32).trailing_zeros() as u8,
                 });
                 return Ok(());
             }
@@ -530,6 +561,17 @@ impl Lower<'_> {
         };
         if let Some(amount) = constant {
             let amount = (amount % u64::from(bits)) as u8;
+            if op == BinaryOp::Ishl && amount == 1 && self.use_count(args[0]) > 1 {
+                self.push(MInst::Lea {
+                    dst: virt(dst),
+                    src: Amode::Base {
+                        base: virt(prepared),
+                        index: Some((virt(prepared), Scale::S1)),
+                        disp: 0,
+                    },
+                });
+                return Ok(());
+            }
             self.copy(RegClass::Int, dst, prepared);
             if amount != 0 {
                 self.push(MInst::Shift {

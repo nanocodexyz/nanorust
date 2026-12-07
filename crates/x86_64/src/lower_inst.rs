@@ -204,7 +204,10 @@ impl Lower<'_> {
                 | InstData::Fcmp { .. }
                 | InstData::Select { .. }
                 | InstData::Cast { .. }
-                | InstData::Load { .. }
+                | InstData::Load {
+                    flags: nanorust_ir::MemFlags { volatile: false, .. },
+                    ..
+                }
                 | InstData::StackAddr { .. }
                 | InstData::FuncAddr { .. }
                 | InstData::DataAddr { .. } => true,
@@ -252,36 +255,45 @@ impl Lower<'_> {
             });
             return Ok(int_cond(cond));
         }
-        if matches!(cond, IntCC::Eq | IntCC::Ne) && self.imm32_of(args[1]) == Some(0) {
-            let resolved = self.body.resolve(args[0]);
-            if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
-                && self.is_absorbed(band_inst)
-                && let InstData::Binary {
-                    op: nanorust_ir::BinaryOp::Band,
-                    args: band_args,
-                } = self.body.insts[band_inst.index()]
-            {
-                let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
-                    (band_args[1], band_args[0])
-                } else {
-                    (band_args[0], band_args[1])
-                };
-                let left = self.get_one(lhs)?;
-                if let Some(imm) = self.imm32_of(rhs) {
-                    self.push(MInst::TestImm {
-                        width,
-                        left: virt(left),
-                        imm,
-                    });
-                } else {
-                    let right = self.get_one(rhs)?;
-                    self.push(MInst::Test {
-                        width,
-                        left: virt(left),
-                        right: virt(right),
-                    });
+        if matches!(cond, IntCC::Eq | IntCC::Ne) {
+            let band_candidate = if self.const_of(args[1]) == Some(0) {
+                Some(args[0])
+            } else if self.const_of(args[0]) == Some(0) {
+                Some(args[1])
+            } else {
+                None
+            };
+            if let Some(candidate) = band_candidate {
+                let resolved = self.body.resolve(candidate);
+                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                    && self.is_absorbed(band_inst)
+                    && let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: band_args,
+                    } = self.body.insts[band_inst.index()]
+                {
+                    let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
+                        (band_args[1], band_args[0])
+                    } else {
+                        (band_args[0], band_args[1])
+                    };
+                    let left = self.get_one(lhs)?;
+                    if let Some(imm) = self.imm32_of(rhs) {
+                        self.push(MInst::TestImm {
+                            width,
+                            left: virt(left),
+                            imm,
+                        });
+                    } else {
+                        let right = self.get_one(rhs)?;
+                        self.push(MInst::Test {
+                            width,
+                            left: virt(left),
+                            right: virt(right),
+                        });
+                    }
+                    return Ok(int_cond(cond));
                 }
-                return Ok(int_cond(cond));
             }
         }
         let left = self.get_one(args[0])?;
@@ -1051,11 +1063,33 @@ impl Lower<'_> {
     }
 
     fn store_key(&self, addr: Value, offset: i32) -> Option<(crate::lower::StoreBase, i32)> {
-        let resolved = self.body.resolve(addr);
-        if let Some(InstData::StackAddr { slot, offset: base_off }) = self.defining(resolved) {
-            Some((crate::lower::StoreBase::Slot(slot.0), base_off.checked_add(offset)?))
+        let mut current = self.body.resolve(addr);
+        let mut disp = i64::from(offset);
+        for _ in 0..crate::lower::ADDRESS_FOLD_DEPTH_MAX {
+            let Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd,
+                args,
+            }) = self.defining(current)
+            else {
+                break;
+            };
+            if let Some(imm) = self.imm32_of(args[1]) {
+                disp += i64::from(imm);
+                current = self.body.resolve(args[0]);
+            } else if let Some(imm) = self.imm32_of(args[0]) {
+                disp += i64::from(imm);
+                current = self.body.resolve(args[1]);
+            } else {
+                break;
+            }
+        }
+        if let Some(InstData::StackAddr { slot, offset: base_off }) = self.defining(current) {
+            Some((
+                crate::lower::StoreBase::Slot(slot.0),
+                i32::try_from(disp + i64::from(*base_off)).ok()?,
+            ))
         } else {
-            Some((crate::lower::StoreBase::Val(resolved), offset))
+            Some((crate::lower::StoreBase::Val(current), i32::try_from(disp).ok()?))
         }
     }
 
@@ -1076,10 +1110,8 @@ impl Lower<'_> {
         };
         let ty = self.value_type(value);
         let size = Self::type_bytes(ty);
-        let Some(end) = offset.checked_add(size) else {
-            self.s.recent_stores.clear();
-            return;
-        };
+        let start = i64::from(offset);
+        let end = start + i64::from(size);
         match base {
             crate::lower::StoreBase::Slot(_) => {
                 self.s.recent_stores.retain(|&(b, off, s_ty, _)| {
@@ -1089,8 +1121,9 @@ impl Lower<'_> {
                     if b != base {
                         return true;
                     }
-                    let s_end = off.saturating_add(Self::type_bytes(s_ty));
-                    end <= off || s_end <= offset
+                    let s_start = i64::from(off);
+                    let s_end = s_start + i64::from(Self::type_bytes(s_ty));
+                    end <= s_start || s_end <= start
                 });
             }
             crate::lower::StoreBase::Val(_) => {
@@ -1098,12 +1131,13 @@ impl Lower<'_> {
                     if b != base {
                         return false;
                     }
-                    let s_end = off.saturating_add(Self::type_bytes(s_ty));
-                    end <= off || s_end <= offset
+                    let s_start = i64::from(off);
+                    let s_end = s_start + i64::from(Self::type_bytes(s_ty));
+                    end <= s_start || s_end <= start
                 });
             }
         }
-        if self.s.recent_stores.len() >= 8 {
+        if self.s.recent_stores.len() >= 16 {
             self.s.recent_stores.remove(0);
         }
         self.s.recent_stores.push((base, offset, ty, self.body.resolve(value)));
@@ -1113,19 +1147,20 @@ impl Lower<'_> {
         let Some((base, offset)) = self.store_key(addr, offset) else {
             return Ok(false);
         };
-        let Some(&(_, _, _, stored)) = self
-            .s
-            .recent_stores
-            .iter()
-            .rev()
-            .find(|&&(b, off, s_ty, _)| b == base && off == offset && s_ty == ty)
-        else {
+        let Some(&(_, _, _, stored)) = self.s.recent_stores.iter().rev().find(|&&(b, off, s_ty, _)| {
+            b == base && off == offset && (s_ty == ty || matches!((s_ty, ty), (Type::I64, Type::Ptr) | (Type::Ptr, Type::I64)))
+        }) else {
             return Ok(false);
         };
         if matches!(ty, Type::I8 | Type::I16 | Type::I32) {
             let dst = self.result(inst, 0).one();
             if let Some(imm) = self.const_of(stored) {
-                self.mov_imm(dst, imm as u64 as i64);
+                let masked = match ty {
+                    Type::I8 => imm as u8 as i64,
+                    Type::I16 => imm as u16 as i64,
+                    _ => imm as u32 as i64,
+                };
+                self.mov_imm(dst, masked);
             } else {
                 let src = self.get_one(stored)?;
                 self.push(MInst::Extend {

@@ -926,9 +926,13 @@ impl Allocator {
         let clobbers = &self.clobber_points[preg.index()];
         if clobbers.last().is_some_and(|last| last.0 >= ranges[0].0) {
             for &(from, to) in ranges {
-                let at = clobbers.partition_point(|&(pos, _)| pos < from);
-                if at < clobbers.len() && clobbers[at].0 <= to {
-                    return false;
+                let mut at = clobbers.partition_point(|&(pos, _)| pos < from);
+                while at < clobbers.len() && clobbers[at].0 <= to {
+                    let (pos, inst) = clobbers[at];
+                    if pos == from || pos == to || !self.block_cold[self.inst_block[inst as usize] as usize] {
+                        return false;
+                    }
+                    at += 1;
                 }
             }
         }
@@ -1035,6 +1039,26 @@ impl Allocator {
             }
         }
         Some(cost)
+    }
+
+    fn cold_only_clobbers(&self, preg: PReg) -> bool {
+        let points = &self.clobber_points[preg.index()];
+        if points.last().is_none_or(|last| last.0 < self.current[0].0) {
+            return false;
+        }
+        let mut found = false;
+        for &(from, to) in &self.current {
+            let mut at = points.partition_point(|point| point.0 < from);
+            while at < points.len() && points[at].0 <= to {
+                let (position, inst) = points[at];
+                if position == from || position == to || !self.block_cold[self.inst_block[inst as usize] as usize] {
+                    return false;
+                }
+                found = true;
+                at += 1;
+            }
+        }
+        found
     }
 
     fn record_saves(&mut self, vreg: u32, preg: PReg) {
@@ -1194,10 +1218,27 @@ impl Allocator {
         self.current.clear();
         let range = self.vreg_ranges(vreg);
         self.current.extend_from_slice(&self.ranges[range]);
-        for preg in self.hinted(vreg, class).into_iter().flatten() {
+        let hints = self.hinted(vreg, class);
+        for preg in hints.into_iter().flatten() {
             if order.contains(&preg) && self.free_for(preg) {
                 self.assign(vreg, preg, to);
                 return;
+            }
+        }
+        let own_uses = self.use_weight[vreg as usize];
+        if own_uses >= HOT_BASE_WEIGHT * 2 {
+            for preg in hints.into_iter().flatten() {
+                if order.contains(&preg)
+                    && !self.union_conflict(preg)
+                    && !self.fixed_conflict(preg)
+                    && self.cold_only_clobbers(preg)
+                    && let Some(cost) = self.save_cost(preg)
+                    && cost < own_uses
+                {
+                    self.record_saves(vreg, preg);
+                    self.assign(vreg, preg, to);
+                    return;
+                }
             }
         }
         let partner = {
@@ -1235,7 +1276,6 @@ impl Allocator {
                 return;
             }
         }
-        let hints = self.hinted(vreg, class);
         let mut saved: Option<(u64, bool, PReg)> = None;
         for &preg in order {
             if self.union_conflict(preg) || self.fixed_conflict(preg) {
@@ -1249,7 +1289,6 @@ impl Allocator {
             }
         }
         let own_weight = self.weight[vreg as usize];
-        let own_uses = self.use_weight[vreg as usize];
         let saved_candidate = saved
             .filter(|&(cost, _, _)| cost < own_uses)
             .map(|(cost, _, preg)| (cost.saturating_mul(SPILL_WEIGHT_SCALE) / SPILL_SPAN_CAP, preg));
@@ -1459,6 +1498,15 @@ impl Allocator {
             let slot = if let Some(entry) = call_slot_ends.iter_mut().find(|entry| entry.0 == class && entry.1 < from) {
                 entry.1 = to;
                 entry.2
+            } else if let Some((index, entry)) = self
+                .slot_ends
+                .iter_mut()
+                .enumerate()
+                .find(|(_, entry)| entry.0 == class && entry.1 < from)
+            {
+                entry.1 = POSITION_NONE;
+                call_slot_ends.push((class, to, index as u32));
+                index as u32
             } else {
                 let slot = out.spill_slots;
                 out.spill_slots += 1;

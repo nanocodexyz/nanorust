@@ -169,6 +169,7 @@ pub struct EmitScratch {
     edges: Vec<u32>,
     saved: Vec<(u32, Mirrors)>,
     duplicate: Vec<u32>,
+    loop_heads: Vec<bool>,
     pub calls: Vec<(u32, u32, u32)>,
     pub stencil: bool,
 }
@@ -439,6 +440,7 @@ fn emit_insts(
 }
 
 const BLOCK_NONE: u32 = u32::MAX;
+const LOOP_ALIGN_BYTES: u32 = 16;
 
 fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32]) -> (Vec<u16>, Vec<u32>) {
     let count = func.blocks.len();
@@ -591,6 +593,14 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], s: &mut EmitScr
     }
     cold[0] = false;
     let (loop_depth, loop_header) = compute_machine_loops(func, &forward);
+    let mut loop_heads = std::mem::take(&mut s.loop_heads);
+    refill(&mut loop_heads, count, false);
+    for &header in &loop_header {
+        if header != u32::MAX && !cold[header as usize] {
+            loop_heads[header as usize] = true;
+        }
+    }
+    s.loop_heads = loop_heads;
     let mut placed = std::mem::take(&mut s.placed);
     refill(&mut placed, count, false);
     let mut order = std::mem::take(&mut s.order);
@@ -1643,6 +1653,9 @@ pub fn emit_function(
     for (at, &block_index) in order.iter().enumerate() {
         let block_index = block_index as usize;
         let block = &func.blocks[block_index];
+        if at > 0 && !scratch.stencil && scratch.loop_heads[block_index] {
+            emitter.encoder.align_code(LOOP_ALIGN_BYTES);
+        }
         emitter.encoder.bind(Label(block_index as u32));
         mirrors.clear();
         let pred = inherit[block_index];

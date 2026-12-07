@@ -6,6 +6,22 @@ pub const CODE_BYTES_MAX: u32 = 1 << 30;
 pub const JMP_LONG_BYTES: u32 = 5;
 pub const JCC_LONG_BYTES: u32 = 6;
 pub const BRANCH_SHORT_BYTES: u32 = 2;
+pub const NOP_BYTES_MAX: u32 = 10;
+const FILL_TRAP: u8 = 0xcc;
+const FILL_NOP: u8 = 0x90;
+const NOPS: [&[u8]; NOP_BYTES_MAX as usize + 1] = [
+    &[],
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0f, 0x1f, 0x00],
+    &[0x0f, 0x1f, 0x40, 0x00],
+    &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+    &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RelocKind {
@@ -46,6 +62,14 @@ struct Branch {
     short: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AlignPoint {
+    at: u32,
+    align_bytes: u32,
+    fill: u8,
+    pad_bytes: u32,
+}
+
 impl Branch {
     fn long_bytes(&self) -> u32 {
         match self.cond {
@@ -67,6 +91,8 @@ pub struct Encoder {
     fixups: Vec<Fixup>,
     branches: Vec<Branch>,
     removed_before: Vec<u32>,
+    aligns: Vec<AlignPoint>,
+    added_through: Vec<u32>,
     finished: bool,
 }
 
@@ -164,6 +190,8 @@ impl Encoder {
         self.fixups.clear();
         self.branches.clear();
         self.removed_before.clear();
+        self.aligns.clear();
+        self.added_through.clear();
         self.finished = false;
     }
 
@@ -183,10 +211,32 @@ impl Encoder {
     }
 
     pub fn pad_to(&mut self, align_bytes: u32) {
+        self.align_point(align_bytes, FILL_TRAP);
+    }
+
+    pub fn align_code(&mut self, align_bytes: u32) {
+        self.align_point(align_bytes, FILL_NOP);
+    }
+
+    fn align_point(&mut self, align_bytes: u32, fill: u8) {
+        assert!(!self.finished);
         assert!(align_bytes.is_power_of_two());
-        while !self.bytes.len().is_multiple_of(align_bytes as usize) {
-            self.put(0xcc);
+        if align_bytes <= 1 {
+            return;
         }
+        let at = self.offset();
+        if let Some(last) = self.aligns.last_mut()
+            && last.at == at
+        {
+            last.align_bytes = last.align_bytes.max(align_bytes);
+            return;
+        }
+        self.aligns.push(AlignPoint {
+            at,
+            align_bytes,
+            fill,
+            pad_bytes: 0,
+        });
     }
 
     pub fn put_data(&mut self, bytes: &[u8]) {
@@ -222,12 +272,26 @@ impl Encoder {
 
     pub fn final_offset(&self, offset: u32) -> u32 {
         assert!(self.finished);
-        offset - self.removed_until(offset)
+        self.moved(offset)
     }
 
     fn removed_until(&self, offset: u32) -> u32 {
         let count = self.branches.partition_point(|branch| branch.start < offset);
         self.removed_before[count]
+    }
+
+    fn added_through(&self, offset: u32) -> u32 {
+        let count = self.aligns.partition_point(|align| align.at <= offset);
+        self.added_through[count]
+    }
+
+    fn moved(&self, offset: u32) -> u32 {
+        offset - self.removed_until(offset) + self.added_through(offset)
+    }
+
+    fn branch_start(&self, index: usize) -> u32 {
+        let start = self.branches[index].start;
+        start - self.removed_before[index] + self.added_through(start)
     }
 
     fn put(&mut self, byte: u8) {
@@ -1001,6 +1065,17 @@ impl Encoder {
             total += branch.shrink_bytes();
             self.removed_before.push(total);
         }
+        self.added_through.clear();
+        self.added_through.push(0);
+        let mut added = 0u32;
+        for index in 0..self.aligns.len() {
+            let align = self.aligns[index];
+            let at = align.at - self.removed_until(align.at) + added;
+            let pad_bytes = at.next_multiple_of(align.align_bytes) - at;
+            self.aligns[index].pad_bytes = pad_bytes;
+            added += pad_bytes;
+            self.added_through.push(added);
+        }
     }
 
     fn target_offset(&self, label: Label) -> u32 {
@@ -1021,9 +1096,8 @@ impl Encoder {
                 if !branch.short {
                     continue;
                 }
-                let start = branch.start - self.removed_before[index];
-                let target_old = self.target_offset(branch.label);
-                let target = target_old - self.removed_until(target_old);
+                let start = self.branch_start(index);
+                let target = self.moved(self.target_offset(branch.label));
                 let rel = target as i64 - (start + BRANCH_SHORT_BYTES) as i64;
                 if !fits_i8(rel) {
                     self.branches[index].short = false;
@@ -1034,7 +1108,7 @@ impl Encoder {
                 break;
             }
         }
-        if self.removed_before.last().copied().unwrap_or(0) == 0 {
+        if self.removed_before.last().copied().unwrap_or(0) == 0 && self.added_through.last().copied().unwrap_or(0) == 0 {
             return;
         }
         self.rebuild();
@@ -1042,37 +1116,57 @@ impl Encoder {
 
     fn rebuild(&mut self) {
         let old = std::mem::take(&mut self.bytes);
-        let mut bytes = Vec::with_capacity(old.len());
+        let added = self.added_through.last().copied().unwrap_or(0) as usize;
+        let mut bytes = Vec::with_capacity(old.len() + added);
         let mut cursor = 0usize;
-        for branch in &self.branches {
-            let start = branch.start as usize;
-            bytes.extend_from_slice(&old[cursor..start]);
-            let long = branch.long_bytes() as usize;
-            if branch.short {
-                match branch.cond {
-                    None => bytes.extend_from_slice(&[0xeb, 0]),
-                    Some(cond) => bytes.extend_from_slice(&[0x70 + cond.code(), 0]),
+        let mut branch_index = 0usize;
+        let mut align_index = 0usize;
+        loop {
+            let branch = self.branches.get(branch_index).copied();
+            let align = self.aligns.get(align_index).copied();
+            match (align, branch) {
+                (Some(align), branch) if branch.is_none_or(|branch| align.at <= branch.start) => {
+                    let at = align.at as usize;
+                    bytes.extend_from_slice(&old[cursor..at]);
+                    cursor = at;
+                    put_fill(&mut bytes, align.fill, align.pad_bytes);
+                    align_index += 1;
                 }
-            } else {
-                bytes.extend_from_slice(&old[start..start + long]);
+                (_, Some(branch)) => {
+                    let start = branch.start as usize;
+                    bytes.extend_from_slice(&old[cursor..start]);
+                    let long = branch.long_bytes() as usize;
+                    if branch.short {
+                        match branch.cond {
+                            None => bytes.extend_from_slice(&[0xeb, 0]),
+                            Some(cond) => bytes.extend_from_slice(&[0x70 + cond.code(), 0]),
+                        }
+                    } else {
+                        bytes.extend_from_slice(&old[start..start + long]);
+                    }
+                    cursor = start + long;
+                    branch_index += 1;
+                }
+                (Some(_), None) => unreachable!(),
+                (None, None) => break,
             }
-            cursor = start + long;
         }
         bytes.extend_from_slice(&old[cursor..]);
+        assert!(bytes.len() == old.len() + added - self.removed_before.last().copied().unwrap_or(0) as usize);
         self.bytes = bytes;
         for index in 0..self.relocs.len() {
             let offset = self.relocs[index].offset;
-            self.relocs[index].offset = offset - self.removed_until(offset);
+            self.relocs[index].offset = self.moved(offset);
         }
         for index in 0..self.fixups.len() {
             let fixup = self.fixups[index];
-            self.fixups[index].at = fixup.at - self.removed_until(fixup.at);
-            self.fixups[index].end = fixup.end - self.removed_until(fixup.end);
+            self.fixups[index].at = self.moved(fixup.at);
+            self.fixups[index].end = self.moved(fixup.end);
         }
         for index in 0..self.labels.len() {
             let offset = self.labels[index];
             if offset != LABEL_UNBOUND {
-                self.labels[index] = offset - self.removed_until(offset);
+                self.labels[index] = self.moved(offset);
             }
         }
     }
@@ -1080,7 +1174,7 @@ impl Encoder {
     fn patch(&mut self) {
         for index in 0..self.branches.len() {
             let branch = self.branches[index];
-            let start = branch.start - self.removed_before[index];
+            let start = self.branch_start(index);
             let target = self.target_offset(branch.label) as i64;
             if branch.short {
                 let rel = target - (start + BRANCH_SHORT_BYTES) as i64;
@@ -1102,6 +1196,19 @@ impl Encoder {
             let at = fixup.at as usize;
             self.bytes[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
         }
+    }
+}
+
+fn put_fill(bytes: &mut Vec<u8>, fill: u8, pad_bytes: u32) {
+    if fill != FILL_NOP {
+        bytes.extend(std::iter::repeat_n(fill, pad_bytes as usize));
+        return;
+    }
+    let mut left = pad_bytes;
+    while left > 0 {
+        let take = left.min(NOP_BYTES_MAX);
+        bytes.extend_from_slice(NOPS[take as usize]);
+        left -= take;
     }
 }
 
