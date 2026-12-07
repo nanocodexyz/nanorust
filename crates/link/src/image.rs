@@ -498,26 +498,30 @@ impl<'l, 'a> Image<'l, 'a> {
     fn prepare_reloc_tables(&mut self) {
         let count = self.linker.symbols.len();
         const SYM_CHUNK: usize = 16384;
-        let chunks = count.div_ceil(SYM_CHUNK);
-        let parts: Vec<(Vec<u64>, Vec<u8>)> = crate::par::map(chunks, |chunk_index| {
-            let start = chunk_index * SYM_CHUNK;
-            let end = (start + SYM_CHUNK).min(count);
-            let mut local_values = vec![0u64; end - start];
-            let mut local_kinds = vec![GK_ZERO; end - start];
-            for id in start..end {
-                let pos = id - start;
-                let target = self.global_target(id as u32);
-                match target {
+        let mut values = vec![0u64; count];
+        let mut kinds = vec![GK_ZERO; count];
+        let image: &Image = self;
+        let mut pairs: Vec<(usize, &mut [u64], &mut [u8])> = values
+            .chunks_mut(SYM_CHUNK)
+            .zip(kinds.chunks_mut(SYM_CHUNK))
+            .enumerate()
+            .map(|(chunk_index, (v, k))| (chunk_index * SYM_CHUNK, v, k))
+            .collect();
+        crate::par::for_each_mut(&mut pairs, |_, (start, local_values, local_kinds)| {
+            let base_id = *start;
+            for pos in 0..local_values.len() {
+                let id = (base_id + pos) as u32;
+                match image.global_target(id) {
                     Target::Section { object, section, offset } => {
-                        if self.merge.is_merged(object, section) {
-                            if let Some(addr) = self.merge.resolve(object, section, offset, self.merge_addr) {
+                        if image.merge.is_merged(object, section) {
+                            if let Some(addr) = image.merge.resolve(object, section, offset, image.merge_addr) {
                                 local_values[pos] = addr;
                                 local_kinds[pos] = GK_SECTION;
                             } else {
                                 local_kinds[pos] = GK_DISCARDED;
                             }
                         } else {
-                            let base = self.addresses[object as usize][section as usize];
+                            let base = image.addresses[object as usize][section as usize];
                             if base == u64::MAX {
                                 local_kinds[pos] = GK_DISCARDED;
                             } else {
@@ -527,14 +531,14 @@ impl<'l, 'a> Image<'l, 'a> {
                         }
                     }
                     Target::Synthetic(sym_id) => {
-                        local_values[pos] = self.synthetic_values.get(&sym_id).copied().unwrap_or(0);
+                        local_values[pos] = image.synthetic_values.get(&sym_id).copied().unwrap_or(0);
                         local_kinds[pos] = GK_SYNTHETIC;
                     }
                     Target::Shared(sym_id) => {
-                        local_values[pos] = self
+                        local_values[pos] = image
                             .plt_index
                             .get(&sym_id)
-                            .map_or(0, |&slot| self.plt_addr + slot as u64 * PLT_ENTRY_BYTES);
+                            .map_or(0, |&slot| image.plt_addr + slot as u64 * PLT_ENTRY_BYTES);
                         local_kinds[pos] = GK_SHARED;
                     }
                     Target::Absolute(value) => {
@@ -546,14 +550,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     }
                 }
             }
-            (local_values, local_kinds)
         });
-        let mut values = Vec::with_capacity(count);
-        let mut kinds = Vec::with_capacity(count);
-        for (lv, lk) in parts {
-            values.extend(lv);
-            kinds.extend(lk);
-        }
         let mut dynsym = vec![0u32; count];
         for (&id, &index) in &self.dynsym_index {
             dynsym[id as usize] = index;
@@ -841,68 +838,84 @@ impl<'l, 'a> Image<'l, 'a> {
     fn dedup_cies(&mut self) -> Result<(), LinkError> {
         type CieRela = (u32, u32, i64, Target);
         type CieKey = (Vec<u8>, Vec<CieRela>);
-        let mut canonical: FastMap<CieKey, u32> = FastMap::default();
-        let mut eh_bytes = 0u64;
-        let mut eh_fdes = 0u64;
         let linker = self.linker;
-        for frame in self.frames.iter_mut() {
+        let frame_keys: Vec<Vec<(usize, CieKey)>> = crate::par::map(self.frames.len(), |frame_index| {
+            let frame = &self.frames[frame_index];
             let file = &linker.objects[frame.object as usize];
             let data = file.data(frame.section);
             let table = file.relocations(frame.section);
-            for record in frame.records.iter_mut().filter(|record| record.live) {
-                if record.cie == NONE {
-                    let input = record.input as usize;
-                    let size = record.size as usize;
-                    let mut normalized = data[input + 4..input + size].to_vec();
-                    let mut relas = Vec::new();
-                    for index in record.relocation_first..record.relocation_end {
-                        let rela = elf::rela_at(table, index as usize);
-                        let delta = (rela.offset - record.input as u64) as usize;
-                        let width = relocation_bytes(rela.kind);
-                        if delta >= 4 && delta + width <= size {
-                            normalized[delta - 4..delta - 4 + width].fill(0);
-                        }
-                        let target = if rela.symbol == 0 {
-                            Target::Zero
-                        } else if let Some(id) = file.global(rela.symbol)
-                            && id != u32::MAX
-                        {
-                            match linker.symbols[id as usize].state {
-                                State::Defined { object, index } => {
-                                    let (shndx, value) = linker.objects[object as usize].symbol_shndx_value(index);
-                                    if shndx == elf::SHN_ABS {
-                                        Target::Absolute(value)
-                                    } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
-                                        Target::Section {
-                                            object,
-                                            section: shndx,
-                                            offset: value,
-                                        }
-                                    } else {
-                                        Target::Zero
+            let mut out = Vec::new();
+            for (record_index, record) in frame.records.iter().enumerate() {
+                if !record.live || record.cie != NONE {
+                    continue;
+                }
+                let input = record.input as usize;
+                let size = record.size as usize;
+                let mut normalized = data[input + 4..input + size].to_vec();
+                let mut relas = Vec::new();
+                for index in record.relocation_first..record.relocation_end {
+                    let rela = elf::rela_at(table, index as usize);
+                    let delta = (rela.offset - record.input as u64) as usize;
+                    let width = relocation_bytes(rela.kind);
+                    if delta >= 4 && delta + width <= size {
+                        normalized[delta - 4..delta - 4 + width].fill(0);
+                    }
+                    let target = if rela.symbol == 0 {
+                        Target::Zero
+                    } else if let Some(id) = file.global(rela.symbol)
+                        && id != u32::MAX
+                    {
+                        match linker.symbols[id as usize].state {
+                            State::Defined { object, index } => {
+                                let (shndx, value) = linker.objects[object as usize].symbol_shndx_value(index);
+                                if shndx == elf::SHN_ABS {
+                                    Target::Absolute(value)
+                                } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                                    Target::Section {
+                                        object,
+                                        section: shndx,
+                                        offset: value,
                                     }
+                                } else {
+                                    Target::Zero
                                 }
-                                State::Shared { .. } => Target::Shared(id),
-                                State::Synthetic => Target::Synthetic(id),
-                                State::Undefined => Target::Undefined(id),
+                            }
+                            State::Shared { .. } => Target::Shared(id),
+                            State::Synthetic => Target::Synthetic(id),
+                            State::Undefined => Target::Undefined(id),
+                        }
+                    } else {
+                        let (shndx, value) = file.symbol_shndx_value(rela.symbol);
+                        if shndx == elf::SHN_ABS {
+                            Target::Absolute(value)
+                        } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                            Target::Section {
+                                object: frame.object,
+                                section: shndx,
+                                offset: value,
                             }
                         } else {
-                            let (shndx, value) = file.symbol_shndx_value(rela.symbol);
-                            if shndx == elf::SHN_ABS {
-                                Target::Absolute(value)
-                            } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
-                                Target::Section {
-                                    object: frame.object,
-                                    section: shndx,
-                                    offset: value,
-                                }
-                            } else {
-                                Target::Zero
-                            }
-                        };
-                        relas.push((delta as u32, rela.kind, rela.addend, target));
-                    }
-                    let key = (normalized, relas);
+                            Target::Zero
+                        }
+                    };
+                    relas.push((delta as u32, rela.kind, rela.addend, target));
+                }
+                out.push((record_index, (normalized, relas)));
+            }
+            out
+        });
+        let mut canonical: FastMap<CieKey, u32> = FastMap::default();
+        let mut eh_bytes = 0u64;
+        let mut eh_fdes = 0u64;
+        for (frame, keys) in self.frames.iter_mut().zip(frame_keys) {
+            let mut key_iter = keys.into_iter().peekable();
+            for (record_index, record) in frame.records.iter_mut().enumerate() {
+                if !record.live {
+                    continue;
+                }
+                if record.cie == NONE {
+                    let (k_idx, key) = key_iter.next().expect("cie key exists");
+                    debug_assert_eq!(k_idx, record_index);
                     if let Some(&existing) = canonical.get(&key) {
                         record.output = existing;
                         record.duplicate = true;
@@ -1515,7 +1528,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if !self.verneed.is_empty() {
             tags.extend_from_slice(&[elf::DT_VERSYM, elf::DT_VERNEED, elf::DT_VERNEEDNUM]);
         }
-        if linker.options.bind_now {
+        if linker.options.bind_now || (linker.options.shared && linker.options.symbolic) {
             tags.push(elf::DT_FLAGS);
         }
         tags.push(elf::DT_FLAGS_1);
@@ -1525,17 +1538,20 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn place_members(&mut self) {
         let linker = self.linker;
-        for (out_index, out) in self.outputs.iter_mut().enumerate() {
+        let icf = &self.icf;
+        let outputs = &self.outputs;
+        let planned: Vec<(u64, Vec<(u64, u64)>)> = crate::par::map(outputs.len(), |out_index| {
+            let out = &outputs[out_index];
             if out.synthetic != Synthetic::None {
-                continue;
+                return (out.size, Vec::new());
             }
             let mut cursor = 0u64;
+            let mut starts = Vec::with_capacity(out.members.len());
             for &(object, section) in &out.members {
                 let header = linker.objects[object as usize].sections[section as usize];
-                let align = self.icf.section_align(object, section, header.align);
+                let align = icf.section_align(object, section, header.align);
                 cursor = align_up(cursor, align);
-                self.addresses[object as usize][section as usize] = cursor;
-                self.out_index[object as usize][section as usize] = out_index as u32;
+                starts.push(cursor);
                 let step = if header.flags & elf::SHF_EXECINSTR != 0 && header.size > 0 && header.size < 5 {
                     5
                 } else {
@@ -1543,16 +1559,29 @@ impl<'l, 'a> Image<'l, 'a> {
                 };
                 cursor += step;
             }
-            out.size = cursor;
+            let mut slots = vec![(0u64, 0u64); out.members.len()];
             let mut next_gt = cursor;
             let mut prev_start = u64::MAX;
-            for &(object, section) in out.members.iter().rev() {
-                let start = self.addresses[object as usize][section as usize];
+            for pos in (0..out.members.len()).rev() {
+                let start = starts[pos];
                 if prev_start != u64::MAX && start < prev_start {
                     next_gt = prev_start;
                 }
-                self.section_slots[object as usize][section as usize] = next_gt - start;
+                slots[pos] = (start, next_gt - start);
                 prev_start = start;
+            }
+            (cursor, slots)
+        });
+        for (out_index, (size, slots)) in planned.into_iter().enumerate() {
+            let out = &mut self.outputs[out_index];
+            if out.synthetic != Synthetic::None {
+                continue;
+            }
+            out.size = size;
+            for (&(object, section), (start, slot)) in out.members.iter().zip(slots) {
+                self.addresses[object as usize][section as usize] = start;
+                self.out_index[object as usize][section as usize] = out_index as u32;
+                self.section_slots[object as usize][section as usize] = slot;
             }
         }
     }
@@ -3152,7 +3181,10 @@ impl<'l, 'a> Image<'l, 'a> {
             elf::DT_VERSYM => self.synthetic_address(Synthetic::Versym).0,
             elf::DT_VERNEED => self.synthetic_address(Synthetic::Verneed).0,
             elf::DT_VERNEEDNUM => self.verneed.len() as u64,
-            elf::DT_FLAGS => elf::DF_BIND_NOW,
+            elf::DT_FLAGS => {
+                (if options.bind_now { elf::DF_BIND_NOW } else { 0 })
+                    | (if options.shared && options.symbolic { elf::DF_SYMBOLIC } else { 0 })
+            }
             elf::DT_FLAGS_1 => (if options.shared { 0 } else { elf::DF_1_PIE }) | (if options.bind_now { elf::DF_1_NOW } else { 0 }),
             elf::DT_SONAME => self.soname.unwrap_or(0) as u64,
             _ => 0,
@@ -3702,6 +3734,7 @@ impl<'l, 'a> Image<'l, 'a> {
             put_u32(note_hdr, 4, BUILD_ID_BYTES as u32);
             put_u32(note_hdr, 8, 3);
             note_hdr[12..16].copy_from_slice(b"GNU\0");
+            let note_chunk = (note / DIGEST_CHUNK_BYTES as u64) as usize;
             let mut mixed_chunk_list: Vec<(usize, usize, usize, usize)> = Vec::new();
             for (s_idx, span) in spans.0.iter().enumerate() {
                 let c0 = (span.start / DIGEST_CHUNK_BYTES as u64) as usize;
@@ -3714,35 +3747,51 @@ impl<'l, 'a> Image<'l, 'a> {
                     c += 1;
                 }
             }
-            let mixed_hashes = crate::par::map(mixed_chunk_list.len(), |i| {
-                let (_, s_idx, pos, end) = mixed_chunk_list[i];
-                digest(&spans.0[s_idx].bytes[pos..end])
+            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map(mixed_chunk_list.len(), |i| {
+                let (c, s_idx, pos, end) = mixed_chunk_list[i];
+                let span = &spans.0[s_idx];
+                let slice = &span.bytes[pos..end];
+                let hash = digest(slice);
+                if c != note_chunk {
+                    sink.write_at(span.start + pos as u64, slice).map_err(LinkError::Output)?;
+                }
+                Ok(hash)
             });
-            for ((c, _, _, _), hash) in mixed_chunk_list.into_iter().zip(mixed_hashes) {
-                parts[c] = hash;
+            let mut note_write: Option<(usize, usize, usize)> = None;
+            for ((c, s_idx, pos, end), res) in mixed_chunk_list.into_iter().zip(mixed_results) {
+                parts[c] = res?;
+                if c == note_chunk {
+                    note_write = Some((s_idx, pos, end));
+                }
             }
             let id = combine_digests(&parts);
             spans
                 .range_mut(note + NOTE_HEADER_BYTES as u64, BUILD_ID_BYTES)
                 .copy_from_slice(&id);
-        }
-        let mut write_tasks: Vec<(usize, usize, usize)> = Vec::new();
-        for (s_idx, span) in spans.0.iter().enumerate() {
-            let mut pos = 0usize;
-            while pos < span.bytes.len() {
-                let end = (pos + DIGEST_CHUNK_BYTES).min(span.bytes.len());
-                write_tasks.push((s_idx, pos, end));
-                pos = end;
+            if let Some((s_idx, pos, end)) = note_write {
+                let span = &spans.0[s_idx];
+                sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
+                    .map_err(LinkError::Output)?;
             }
-        }
-        let write_results: Vec<Result<(), LinkError>> = crate::par::map(write_tasks.len(), |i| {
-            let (s_idx, pos, end) = write_tasks[i];
-            let span = &spans.0[s_idx];
-            sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
-                .map_err(LinkError::Output)
-        });
-        for res in write_results {
-            res?;
+        } else {
+            let mut write_tasks: Vec<(usize, usize, usize)> = Vec::new();
+            for (s_idx, span) in spans.0.iter().enumerate() {
+                let mut pos = 0usize;
+                while pos < span.bytes.len() {
+                    let end = (pos + DIGEST_CHUNK_BYTES).min(span.bytes.len());
+                    write_tasks.push((s_idx, pos, end));
+                    pos = end;
+                }
+            }
+            let write_results: Vec<Result<(), LinkError>> = crate::par::map(write_tasks.len(), |i| {
+                let (s_idx, pos, end) = write_tasks[i];
+                let span = &spans.0[s_idx];
+                sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
+                    .map_err(LinkError::Output)
+            });
+            for res in write_results {
+                res?;
+            }
         }
         mark("build_id");
         Ok((relative_total, parts))

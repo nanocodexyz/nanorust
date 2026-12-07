@@ -182,6 +182,8 @@ fn mark_exports(linker: &mut resolve::Linker, files: &dyn Files) -> Result<(), L
         }
         None => None,
     };
+    let extra = &linker.options.export_dynamic_symbols;
+    let shared = linker.options.shared;
     for index in 0..linker.symbols.len() {
         let symbol = &linker.symbols[index];
         let resolve::State::Defined { object, index: at } = symbol.state else {
@@ -189,11 +191,12 @@ fn mark_exports(linker: &mut resolve::Linker, files: &dyn Files) -> Result<(), L
         };
         let sym = linker.objects[object as usize].symbol(at);
         let visible = sym.visibility() == elf::STV_DEFAULT || sym.visibility() == elf::STV_PROTECTED;
-        let wanted = visible
-            && symbol.version.is_empty()
-            && script
-                .as_ref()
-                .is_none_or(|script| script.globals.iter().any(|pattern| version::matches(pattern, symbol.name)));
+        let from_script = match &script {
+            Some(script) => script.exports(symbol.name),
+            None => shared,
+        };
+        let from_flag = extra.iter().any(|pattern| version::matches(pattern, symbol.name));
+        let wanted = visible && symbol.version.is_empty() && (from_script || from_flag);
         let symbol = &mut linker.symbols[index];
         if wanted {
             symbol.flags |= resolve::EXPORT;
@@ -241,7 +244,7 @@ pub fn link(
         )));
     }
     linker.define_synthetic();
-    if options.shared {
+    if options.shared || options.version_script.is_some() || !options.export_dynamic_symbols.is_empty() {
         mark_exports(&mut linker, files)?;
     }
     gc::classify(&mut linker);

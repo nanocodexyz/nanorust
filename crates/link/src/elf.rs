@@ -89,6 +89,7 @@ pub const DT_FLAGS_1: u64 = 0x6fff_fffb;
 pub const DT_VERSYM: u64 = 0x6fff_fff0;
 pub const DT_VERNEED: u64 = 0x6fff_fffe;
 pub const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+pub const DF_SYMBOLIC: u64 = 0x2;
 pub const DF_BIND_NOW: u64 = 0x8;
 pub const DF_1_NOW: u64 = 0x1;
 pub const DF_1_PIE: u64 = 0x0800_0000;
