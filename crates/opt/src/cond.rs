@@ -998,6 +998,50 @@ fn learn(body: &Body, facts: &mut Facts, cond: Value, truth: bool) {
     }
     if let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) {
         let cc = if truth { cc } else { invert_cond(cc) };
+        match cc {
+            IntCC::Ne => {
+                if facts.query(body, IntCC::Ule, args[0], args[1]) == Some(true) {
+                    facts.push_fact(
+                        body,
+                        Fact {
+                            a: args[0],
+                            b: args[1],
+                            cond: IntCC::Ult,
+                        },
+                    );
+                } else if facts.query(body, IntCC::Uge, args[0], args[1]) == Some(true) {
+                    facts.push_fact(
+                        body,
+                        Fact {
+                            a: args[0],
+                            b: args[1],
+                            cond: IntCC::Ugt,
+                        },
+                    );
+                }
+            }
+            IntCC::Ule if facts.query(body, IntCC::Ne, args[0], args[1]) == Some(true) => {
+                facts.push_fact(
+                    body,
+                    Fact {
+                        a: args[0],
+                        b: args[1],
+                        cond: IntCC::Ult,
+                    },
+                );
+            }
+            IntCC::Uge if facts.query(body, IntCC::Ne, args[0], args[1]) == Some(true) => {
+                facts.push_fact(
+                    body,
+                    Fact {
+                        a: args[0],
+                        b: args[1],
+                        cond: IntCC::Ugt,
+                    },
+                );
+            }
+            _ => {}
+        }
         facts.push_fact(
             body,
             Fact {
@@ -1554,7 +1598,7 @@ fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, blo
     }
 }
 
-fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, block: Block) {
+fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl, facts: &mut Facts, block: Block) {
     if block == body.entry() || cfg.edges_in[block.index()] != 2 {
         return;
     }
@@ -1650,6 +1694,42 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, 
                         facts.mark_nonzero(iv);
                     }
                 }
+                if step == 1
+                    && let InstData::Brif { cond: br_cond, .. } = body.insts[term.index()]
+                    && let Some(InstData::Icmp { cond: cc, args }) = def_data(body, repl.get(br_cond))
+                {
+                    let enter_cc = if entry == tb { cc } else { invert_cond(cc) };
+                    if enter_cc == IntCC::Ne {
+                        let bound = if args[0] == iv {
+                            Some(args[1])
+                        } else if args[1] == iv {
+                            Some(args[0])
+                        } else {
+                            None
+                        };
+                        if let Some(bound) = bound {
+                            let bound = body.resolve(bound);
+                            let bound_dom = match body.values[bound.index()].def {
+                                ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
+                                ValueDef::Result(i, _) => {
+                                    let b = inst_block.get(i.index()).copied().unwrap_or(u32::MAX);
+                                    b != u32::MAX && b != block.0 && cfg.dominates(Block(b), block)
+                                }
+                                ValueDef::Unused | ValueDef::Alias(_) => false,
+                            };
+                            if bound_dom && (init_r.hi == 0 || facts.query(body, IntCC::Ule, init_val, bound) == Some(true)) {
+                                facts.push_fact(
+                                    body,
+                                    Fact {
+                                        a: iv,
+                                        b: bound,
+                                        cond: IntCC::Ule,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1710,7 +1790,7 @@ pub fn run(body: &mut Body) -> bool {
         }
         learn_merge_facts(body, &cfg, &repl, &mut facts, block);
         learn_common_edge_facts(body, &cfg, &inst_block, &repl, &mut facts, block);
-        learn_loop_iv_ranges(body, &cfg, &repl, &mut facts, block);
+        learn_loop_iv_ranges(body, &cfg, &inst_block, &repl, &mut facts, block);
         let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);

@@ -1,13 +1,16 @@
 use crate::cfg::Cfg;
 use crate::fold::eval_icmp;
 use crate::util::{def_data, iconst_of, remove_unreachable, set_call};
-use nanorust_ir::{BinaryOp, Block, BlockCall, Body, InstData, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const TRIPS_MAX: u64 = 16;
 pub const UNROLLED_INSTS_MAX: usize = 1024;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
+const RUNTIME_UNROLL_FACTOR: usize = 4;
+const RUNTIME_BODY_INSTS_MAX: usize = 20;
+const RUNTIME_LOOPS_MAX: usize = 4;
 
 struct Plan {
     header: Block,
@@ -29,7 +32,406 @@ pub fn run(body: &mut Body) -> bool {
         remove_unreachable(body);
         changed = true;
     }
+    if !armed(Canary::OptUnroll) && body.layout.len() <= 256 {
+        let cfg = Cfg::new(body);
+        if runtime_unroll(body, &cfg) {
+            remove_unreachable(body);
+            changed = true;
+        }
+    }
     changed
+}
+
+struct RuntimePlan {
+    header: Block,
+    body_blk: Block,
+    entry_call: BlockCall,
+    exit_call: BlockCall,
+    iv_index: usize,
+    iv_ty: Type,
+    limit: Value,
+    latch_args: Vec<Value>,
+}
+
+fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
+    let mut plans: Vec<RuntimePlan> = Vec::new();
+    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for &block in &body.layout {
+        for &param in &body.blocks[block.index()].params {
+            defined_in[param.index()] = block.0;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            for &res in body.inst_results(inst) {
+                defined_in[res.index()] = block.0;
+            }
+        }
+    }
+    let mut used_outside = vec![false; body.blocks.len()];
+    for &header in &cfg.rpo {
+        if plans.len() >= RUNTIME_LOOPS_MAX {
+            break;
+        }
+        if header == body.entry()
+            || body.blocks[header.index()].catch
+            || body.blocks[header.index()].cold
+            || cfg.edges_in[header.index()] != 2
+        {
+            continue;
+        }
+        let preds = cfg.preds(header);
+        if preds.len() != 2 {
+            continue;
+        }
+        let (pre, latch) = match (cfg.dominates(header, preds[0]), cfg.dominates(header, preds[1])) {
+            (false, true) => (preds[0], preds[1]),
+            (true, false) => (preds[1], preds[0]),
+            _ => continue,
+        };
+        if latch == header
+            || body.blocks[latch.index()].catch
+            || body.blocks[latch.index()].cold
+            || cfg.edges_in[latch.index()] != 1
+            || !body.blocks[latch.index()].params.is_empty()
+        {
+            continue;
+        }
+        let Some(pre_term) = body.terminator(pre) else {
+            continue;
+        };
+        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+            continue;
+        }
+        let mut entry_call = None;
+        let mut entry_count = 0usize;
+        crate::cfg::for_each_successor(body, pre_term, |call| {
+            if body.block_call(call).block == header {
+                entry_call = Some(call);
+                entry_count += 1;
+            }
+        });
+        let Some(entry_call) = entry_call else {
+            continue;
+        };
+        if entry_count != 1 {
+            continue;
+        }
+        let Some(latch_term) = body.terminator(latch) else {
+            continue;
+        };
+        let InstData::Jump { dest: latch_dest } = body.insts[latch_term.index()] else {
+            continue;
+        };
+        if body.block_call(latch_dest).block != header {
+            continue;
+        }
+        let latch_insts = &body.blocks[latch.index()].insts;
+        if latch_insts.len() < 2 || latch_insts.len() - 1 > RUNTIME_BODY_INSTS_MAX {
+            continue;
+        }
+        let body_ok = latch_insts[..latch_insts.len() - 1].iter().all(|&inst| {
+            !matches!(
+                body.insts[inst.index()],
+                InstData::Call { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. }
+                    | InstData::Trap
+                    | InstData::Unreachable
+                    | InstData::Memcpy { .. }
+                    | InstData::Memmove { .. }
+                    | InstData::Memset { .. }
+                    | InstData::Arm { .. }
+                    | InstData::X86 { .. }
+            )
+        });
+        if !body_ok {
+            continue;
+        }
+        let Some(hdr_term) = body.terminator(header) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[hdr_term.index()]
+        else {
+            continue;
+        };
+        let (enter_on_true, exit_call) = if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
+            (true, else_dest)
+        } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
+            (false, then_dest)
+        } else {
+            continue;
+        };
+        let exit_block = body.block_call(exit_call).block;
+        if exit_block == header || exit_block == latch {
+            continue;
+        }
+        let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
+            continue;
+        };
+        let enter_cc = if enter_on_true { cc } else { invert_cc(cc) };
+        let hdr_params = &body.blocks[header.index()].params;
+        let latch_args = body.block_call_args(latch_dest).to_vec();
+        if hdr_params.len() != latch_args.len() {
+            continue;
+        }
+        let (iv, limit) = match enter_cc {
+            IntCC::Ult => (args[0], args[1]),
+            IntCC::Ugt => (args[1], args[0]),
+            _ => continue,
+        };
+        let Some(iv_index) = hdr_params.iter().position(|&p| p == iv) else {
+            continue;
+        };
+        let iv_ty = body.value_type(iv);
+        if !matches!(iv_ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
+        if limit_blk == header.0 || limit_blk == latch.0 {
+            continue;
+        }
+        if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
+            continue;
+        }
+        if iconst_of(body, limit).is_some() {
+            continue;
+        }
+        let step_ok = match def_data(body, latch_args[iv_index]) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) => (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1)),
+            _ => false,
+        };
+        if !step_ok {
+            continue;
+        }
+        let hdr_insts = &body.blocks[header.index()].insts;
+        if !hdr_insts[..hdr_insts.len() - 1]
+            .iter()
+            .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+        {
+            continue;
+        }
+        let mut hdr_inst_res_used = false;
+        for &inst in latch_insts {
+            body.for_each_arg(inst, |v| {
+                if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                    hdr_inst_res_used = true;
+                }
+            });
+        }
+        for &v in body.block_call_args(exit_call) {
+            if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                hdr_inst_res_used = true;
+            }
+        }
+        if hdr_inst_res_used {
+            continue;
+        }
+        let mut escapes_loop = false;
+        for &other in &body.layout {
+            if other == header || other == latch {
+                continue;
+            }
+            for &inst in &body.blocks[other.index()].insts {
+                body.for_each_arg(inst, |v| {
+                    let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
+                    if d == header.0 || d == latch.0 {
+                        escapes_loop = true;
+                    }
+                });
+            }
+        }
+        if escapes_loop || used_outside[header.index()] {
+            continue;
+        }
+        used_outside[header.index()] = true;
+        plans.push(RuntimePlan {
+            header,
+            body_blk: latch,
+            entry_call,
+            exit_call,
+            iv_index,
+            iv_ty,
+            limit,
+            latch_args,
+        });
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    for plan in &plans {
+        apply_runtime(body, plan);
+    }
+    true
+}
+
+fn invert_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Ne,
+        IntCC::Ne => IntCC::Eq,
+        IntCC::Slt => IntCC::Sge,
+        IntCC::Sle => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Sle,
+        IntCC::Sge => IntCC::Slt,
+        IntCC::Ult => IntCC::Uge,
+        IntCC::Ule => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ule,
+        IntCC::Uge => IntCC::Ult,
+    }
+}
+
+fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
+    let hdr_params = body.blocks[plan.header.index()].params.clone();
+    let param_types: Vec<Type> = hdr_params.iter().map(|&p| body.value_type(p)).collect();
+    let init_args = body.block_call_args(plan.entry_call).to_vec();
+    let exit_block = body.block_call(plan.exit_call).block;
+    let exit_args = body.block_call_args(plan.exit_call).to_vec();
+    let body_insts: Vec<Inst> = {
+        let list = &body.blocks[plan.body_blk.index()].insts;
+        list[..list.len() - 1].to_vec()
+    };
+    let guard = body.make_block();
+    let check4 = body.make_block();
+    let main = body.make_block();
+    let mut guard_params: Vec<Value> = Vec::with_capacity(param_types.len());
+    let mut main_params: Vec<Value> = Vec::with_capacity(param_types.len());
+    for &ty in &param_types {
+        guard_params.push(body.append_block_param(guard, ty));
+        main_params.push(body.append_block_param(main, ty));
+    }
+    let subst_params = |vals: &[Value], from: &[Value], to: &[Value]| -> Vec<Value> {
+        vals.iter()
+            .map(|&v| from.iter().position(|&p| p == v).map_or(v, |i| to[i]))
+            .collect()
+    };
+    let c_any = body.append_inst(
+        guard,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [guard_params[plan.iv_index], plan.limit],
+        },
+        &[Type::I8],
+    );
+    let c_any = body.inst_results(c_any)[0];
+    let guard_exit_args = subst_params(&exit_args, &hdr_params, &guard_params);
+    let guard_exit = body.make_block_call(exit_block, &guard_exit_args);
+    let to_check4 = body.make_block_call(check4, &[]);
+    body.append_inst(
+        guard,
+        InstData::Brif {
+            cond: c_any,
+            then_dest: to_check4,
+            else_dest: guard_exit,
+        },
+        &[],
+    );
+    let rem = body.append_inst(
+        check4,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [plan.limit, guard_params[plan.iv_index]],
+        },
+        &[plan.iv_ty],
+    );
+    let rem = body.inst_results(rem)[0];
+    let four = body.append_inst(
+        check4,
+        InstData::Iconst {
+            ty: plan.iv_ty,
+            imm: RUNTIME_UNROLL_FACTOR as u128,
+        },
+        &[plan.iv_ty],
+    );
+    let four = body.inst_results(four)[0];
+    let c_four = body.append_inst(
+        check4,
+        InstData::Icmp {
+            cond: IntCC::Uge,
+            args: [rem, four],
+        },
+        &[Type::I8],
+    );
+    let c_four = body.inst_results(c_four)[0];
+    let limit4 = body.append_inst(
+        check4,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [plan.limit, four],
+        },
+        &[plan.iv_ty],
+    );
+    let limit4 = body.inst_results(limit4)[0];
+    let to_main = body.make_block_call(main, &guard_params);
+    let to_epi_init = body.make_block_call(plan.header, &guard_params);
+    body.append_inst(
+        check4,
+        InstData::Brif {
+            cond: c_four,
+            then_dest: to_main,
+            else_dest: to_epi_init,
+        },
+        &[],
+    );
+    let mut cur = main_params;
+    let mut map: Vec<(Value, Value)> = Vec::new();
+    for _ in 0..RUNTIME_UNROLL_FACTOR {
+        map.clear();
+        for (&p, &v) in hdr_params.iter().zip(&cur) {
+            map.push((p, v));
+        }
+        for &inst in &body_insts {
+            let mut data = body.insts[inst.index()];
+            Body::map_direct_args(&mut data, |v| {
+                map.iter().rev().find(|(from, _)| *from == v).map_or(v, |(_, to)| *to)
+            });
+            let res_types: Vec<Type> = body.inst_results(inst).iter().map(|&v| body.value_type(v)).collect();
+            let fresh = body.append_inst(main, data, &res_types);
+            let olds = body.inst_results(inst).to_vec();
+            let news = body.inst_results(fresh).to_vec();
+            for (old, new) in olds.into_iter().zip(news) {
+                map.push((old, new));
+            }
+        }
+        cur = plan
+            .latch_args
+            .iter()
+            .map(|&v| map.iter().rev().find(|(from, _)| *from == v).map_or(v, |(_, to)| *to))
+            .collect();
+    }
+    let c_more = body.append_inst(
+        main,
+        InstData::Icmp {
+            cond: IntCC::Ule,
+            args: [cur[plan.iv_index], limit4],
+        },
+        &[Type::I8],
+    );
+    let c_more = body.inst_results(c_more)[0];
+    let main_back = body.make_block_call(main, &cur);
+    let main_to_epi = body.make_block_call(plan.header, &cur);
+    body.append_inst(
+        main,
+        InstData::Brif {
+            cond: c_more,
+            then_dest: main_back,
+            else_dest: main_to_epi,
+        },
+        &[],
+    );
+    set_call(body, plan.entry_call, guard, &init_args);
+    let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
+    body.layout.insert(at, main);
+    body.layout.insert(at, check4);
+    body.layout.insert(at, guard);
 }
 
 fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {

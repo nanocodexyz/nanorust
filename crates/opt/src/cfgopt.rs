@@ -8,6 +8,19 @@ pub const THREAD_INSTS_MAX: usize = 12;
 pub const THREAD_COPIES_MAX: usize = 128;
 pub const FACT_DEPTH_MAX: u32 = 8;
 
+fn is_cold_symbol(name: &str) -> bool {
+    name == "_Unwind_Resume"
+        || name == "abort"
+        || name == "rust_panic"
+        || name.contains("panicking")
+        || name.contains("panic_bounds_check")
+        || name.contains("slice_index_fail")
+        || name.contains("unwrap_failed")
+        || name.contains("expect_failed")
+        || name.contains("capacity_overflow")
+        || name.contains("handle_alloc_error")
+}
+
 pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
     if body.layout.len() <= 1 {
         return false;
@@ -39,7 +52,7 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
                 | InstData::Invoke {
                     callee: nanorust_ir::Callee::Direct(func),
                     ..
-                } if module.func(func).cold => {
+                } if module.func(func).cold || is_cold_symbol(&module.func(func).name) => {
                     cold[block.index()] = true;
                     any_cold = true;
                     break;

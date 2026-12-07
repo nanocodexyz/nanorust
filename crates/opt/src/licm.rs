@@ -156,6 +156,7 @@ fn select_candidates(
     defined_in: &[u32],
     has_calls: bool,
     candidates: &[(Block, Inst)],
+    trap_deps: &[Option<usize>],
 ) -> Vec<(Block, Inst)> {
     if armed(Canary::OptLicm) {
         return candidates.to_vec();
@@ -254,6 +255,13 @@ fn select_candidates(
         in_cone[root_idx] = true;
         while let Some(cur) = dep_stack.pop() {
             cone.push(cur);
+            if let Some(dep) = trap_deps[cur]
+                && !kept[dep]
+                && !in_cone[dep]
+            {
+                in_cone[dep] = true;
+                dep_stack.push(dep);
+            }
             body.for_each_arg(candidates[cur].1, |arg| {
                 let dep = cand_of_val[arg.index()];
                 if dep != u32::MAX && !kept[dep as usize] && !in_cone[dep as usize] {
@@ -381,7 +389,76 @@ fn mem_span(body: &Body, pointer: Value, len: Value) -> Loc {
     Loc { root, offset, size }
 }
 
-fn loop_writes(body: &Body, lp: &Loop) -> Writes {
+fn is_readonly_call(module: &Module, data: InstData) -> bool {
+    let InstData::Call {
+        callee: nanorust_ir::Callee::Direct(f),
+        ..
+    } = data
+    else {
+        return false;
+    };
+    let func = module.func(f);
+    func.linkage == nanorust_ir::Linkage::Import && matches!(func.name.as_str(), "memcmp" | "bcmp" | "strlen" | "memchr" | "strnlen")
+}
+
+fn collect_dom_derefs(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Vec<(Loc, u32)> {
+    let mut out_preds = cfg.preds(lp.header).iter().copied().filter(|p| !in_loop[p.index()]);
+    let Some(first) = out_preds.next() else {
+        return Vec::new();
+    };
+    if out_preds.next().is_some() {
+        return Vec::new();
+    }
+    let mut derefs: Vec<(Loc, u32)> = Vec::new();
+    let mut cur = first;
+    for _ in 0..8 {
+        for &inst in body.blocks[cur.index()].insts.iter().rev() {
+            match body.insts[inst.index()] {
+                InstData::Call { .. }
+                | InstData::Invoke { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. } => return derefs,
+                InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
+                    let (root, base) = root_of(body, addr, i64::from(offset));
+                    derefs.push((
+                        Loc {
+                            root,
+                            offset: base,
+                            size: ty.bytes(),
+                        },
+                        flags.align(),
+                    ));
+                }
+                InstData::Store { flags, offset, args } if !flags.volatile => {
+                    let (root, base) = root_of(body, args[1], i64::from(offset));
+                    derefs.push((
+                        Loc {
+                            root,
+                            offset: base,
+                            size: body.value_type(args[0]).bytes(),
+                        },
+                        flags.align(),
+                    ));
+                }
+                _ => {}
+            }
+            if derefs.len() >= 64 {
+                return derefs;
+            }
+        }
+        let preds = cfg.preds(cur);
+        if preds.len() != 1 || preds[0] == cur {
+            break;
+        }
+        cur = preds[0];
+    }
+    derefs
+}
+
+fn loop_writes(module: &Module, body: &Body, lp: &Loop) -> Writes {
     let mut writes = Writes {
         locs: Vec::new(),
         calls: false,
@@ -405,7 +482,9 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
                     writes.locs.push(mem_span(body, args[0], args[2]));
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
-                    writes.calls = true;
+                    if !is_readonly_call(module, data) {
+                        writes.calls = true;
+                    }
                     if !cold {
                         writes.hot_calls = true;
                     }
@@ -427,15 +506,16 @@ struct Hoist<'a> {
     writes: Writes,
     noalias: &'a [Option<u32>],
     params: Vec<Value>,
+    dom_derefs: Vec<(Loc, u32)>,
 }
 
 impl Hoist<'_> {
-    fn load(&self, body: &Body, header: Block, block: Block, position: usize, data: InstData) -> bool {
+    fn load(&self, body: &Body, header: Block, block: Block, header_prefix_ok: bool, data: InstData) -> (bool, bool) {
         let InstData::Load { ty, flags, offset, addr } = data else {
-            return false;
+            return (false, false);
         };
         if flags.volatile || self.writes.unknown {
-            return false;
+            return (false, false);
         }
         let (root, base) = root_of(body, addr, i64::from(offset));
         let loc = Loc {
@@ -446,13 +526,13 @@ impl Hoist<'_> {
         let readonly_data = self.memory.is_readonly_data(loc);
         if !readonly_data {
             if self.writes.calls && self.memory.call_clobbers(loc) {
-                return false;
+                return (false, false);
             }
             if self.writes.locs.iter().any(|write| self.memory.may_alias(*write, loc)) {
-                return false;
+                return (false, false);
             }
         }
-        let dereferenceable = match root {
+        let mut dereferenceable = match root {
             Root::Value(value) => self.params.iter().zip(self.noalias).any(|(param, facts)| {
                 *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
             }),
@@ -467,11 +547,21 @@ impl Hoist<'_> {
             }
             _ => false,
         };
-        let first = block == header
-            && body.blocks[block.index()].insts[..position]
-                .iter()
-                .all(|earlier| !can_trap(body, &body.insts[earlier.index()]));
-        dereferenceable || first
+        if !dereferenceable {
+            dereferenceable = self.dom_derefs.iter().any(|&(d, align)| {
+                d.root == loc.root
+                    && d.offset <= loc.offset
+                    && loc.offset + i64::from(loc.size) <= d.offset + i64::from(d.size)
+                    && align >= flags.align()
+            });
+        }
+        if dereferenceable {
+            (true, false)
+        } else if block == header && header_prefix_ok {
+            (true, true)
+        } else {
+            (false, false)
+        }
     }
 }
 
@@ -513,17 +603,30 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         ordered_blocks.extend_from_slice(&lp.blocks);
         ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
         let mut candidates: Vec<(Block, Inst)> = Vec::new();
+        let mut trap_deps: Vec<Option<usize>> = Vec::new();
         let hoist = Hoist {
             module,
             memory: &memory,
-            writes: loop_writes(body, lp),
+            writes: loop_writes(module, body, lp),
             noalias,
             params: params.clone(),
+            dom_derefs: collect_dom_derefs(body, &cfg, lp, &in_loop),
         };
+        let mut header_prefix_ok = true;
+        let mut last_header_trap: Option<usize> = None;
         for block in &ordered_blocks {
-            for (position, inst) in body.blocks[block.index()].insts.iter().enumerate() {
+            for inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
-                if !hoistable(body, &data) && !hoist.load(body, lp.header, *block, position, data) {
+                let pure_ok = hoistable(body, &data);
+                let (load_ok, needs_header_order) = if pure_ok {
+                    (false, false)
+                } else {
+                    hoist.load(body, lp.header, *block, header_prefix_ok, data)
+                };
+                if !pure_ok && !load_ok {
+                    if *block == lp.header && can_trap(body, &data) {
+                        header_prefix_ok = false;
+                    }
                     continue;
                 }
                 let mut invariant = true;
@@ -535,7 +638,17 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
                     }
                 });
                 if !invariant {
+                    if *block == lp.header && can_trap(body, &data) {
+                        header_prefix_ok = false;
+                    }
                     continue;
+                }
+                let cand_idx = candidates.len();
+                if *block == lp.header && can_trap(body, &data) {
+                    trap_deps.push(if needs_header_order { last_header_trap } else { None });
+                    last_header_trap = Some(cand_idx);
+                } else {
+                    trap_deps.push(None);
                 }
                 for result in body.inst_results(*inst) {
                     hoisted[result.index()] = true;
@@ -548,7 +661,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
                 hoisted[result.index()] = false;
             }
         }
-        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates);
+        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
                 && (promote(module, body, &cfg, lp, &in_loop, pre, &defined_in, noalias, &params, &escape_blocks)

@@ -299,6 +299,9 @@ fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Obser
         changed |= step(module, body, Pass::Fill, observer, noalias);
         if hoisted {
             step(module, body, Pass::Sroa, observer, noalias);
+            step(module, body, Pass::Fold, observer, noalias);
+            step(module, body, Pass::Gvn, observer, noalias);
+            step(module, body, Pass::Cond, observer, noalias);
         }
         if vecopt::run(body) {
             changed = true;

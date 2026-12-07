@@ -48,7 +48,12 @@ fn block_cost(body: &Body, block: Block) -> u32 {
         .iter()
         .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)));
     if is_cold_block(body, block) {
-        raw.min(INLINE_COLD_BLOCK_COST_MAX).max(raw / 8)
+        let insts = &body.blocks[block.index()].insts;
+        if insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Trap | InstData::Unreachable) {
+            0
+        } else {
+            raw.min(INLINE_COLD_BLOCK_COST_MAX)
+        }
     } else {
         raw
     }
@@ -66,7 +71,7 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
     let const_args = known.iter().filter(|k| k.is_some()).count() as u32;
     let slot_args = args
         .iter()
-        .filter(|arg| matches!(crate::util::def_data(caller, **arg), Some(InstData::StackAddr { .. })))
+        .filter(|arg| matches!(crate::alias::root_of(caller, **arg, 0).0, crate::alias::Root::Slot(_)))
         .count() as u32;
     let func_args = args
         .iter()
@@ -83,11 +88,41 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
             _ => crate::util::iconst_of(callee, value),
         }
     };
-    let eval = |value: Value| -> Option<u128> {
+    let eval_inner = |value: Value| -> Option<u128> {
         lookup(value).or_else(|| match crate::util::def_data(callee, value) {
-            Some(InstData::Icmp { cond, args }) => {
+            Some(InstData::Cast { op, to, arg }) => {
+                let v = lookup(arg)?;
+                let from = callee.value_type(arg);
+                match op {
+                    nanorust_ir::CastOp::Zext => Some(v & from.mask()),
+                    nanorust_ir::CastOp::Trunc => Some(v & to.mask()),
+                    _ => None,
+                }
+            }
+            Some(InstData::Binary { op, args }) => {
                 let (a, b) = (lookup(args[0])?, lookup(args[1])?);
+                let mask = callee.value_type(args[0]).mask();
+                match op {
+                    nanorust_ir::BinaryOp::Iadd => Some(a.wrapping_add(b) & mask),
+                    nanorust_ir::BinaryOp::Isub => Some(a.wrapping_sub(b) & mask),
+                    nanorust_ir::BinaryOp::Band => Some((a & b) & mask),
+                    nanorust_ir::BinaryOp::Bor => Some((a | b) & mask),
+                    nanorust_ir::BinaryOp::Bxor => Some((a ^ b) & mask),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    };
+    let eval = |value: Value| -> Option<u128> {
+        eval_inner(value).or_else(|| match crate::util::def_data(callee, value) {
+            Some(InstData::Icmp { cond, args }) => {
+                let (a, b) = (eval_inner(args[0])?, eval_inner(args[1])?);
                 Some(u128::from(crate::fold::eval_icmp(callee.value_type(args[0]), cond, a, b)))
+            }
+            Some(InstData::Select { args }) => {
+                let c = eval_inner(args[0])?;
+                if c != 0 { eval_inner(args[1]) } else { eval_inner(args[2]) }
             }
             _ => None,
         })
@@ -987,8 +1022,13 @@ fn should_inline(
     }
     let single = graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
     if !single && !in_loop && callee_function.inline == nanorust_ir::InlineHint::None {
-        let total_insts = crate::util::placed_insts(callee_body);
-        if total_insts > INLINE_MULTI_SITE_INSTS_MAX {
+        let hot_insts: usize = callee_body
+            .layout
+            .iter()
+            .filter(|b| !is_cold_block(callee_body, **b))
+            .map(|b| callee_body.blocks[b.index()].insts.len())
+            .sum();
+        if hot_insts > INLINE_MULTI_SITE_INSTS_MAX {
             return false;
         }
     }
