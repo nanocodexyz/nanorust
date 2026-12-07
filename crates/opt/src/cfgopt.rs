@@ -202,7 +202,117 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
     {
         changed |= forward_params(body);
     }
+    if dedup_cold_traps(body) {
+        remove_unreachable(body);
+        changed = true;
+    }
     changed
+}
+
+fn dedup_cold_traps(body: &mut Body) -> bool {
+    if body.layout.len() < 3 {
+        return false;
+    }
+    let mut is_cleanup = vec![false; body.blocks.len()];
+    let mut is_normal = vec![false; body.blocks.len()];
+    for &block in &body.layout {
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        match body.insts[term.index()] {
+            InstData::Invoke { normal, cleanup, .. } => {
+                is_normal[body.block_call(normal).block.index()] = true;
+                is_cleanup[body.block_call(cleanup).block.index()] = true;
+            }
+            _ => {
+                crate::cfg::for_each_successor(body, term, |call| {
+                    is_normal[body.block_call(call).block.index()] = true;
+                });
+            }
+        }
+    }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum TrapKind {
+        Trap,
+        Unreachable,
+        CallNoArgs(u32, bool),
+        CallParam0(u32, bool),
+    }
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct TrapKey {
+        is_cleanup: bool,
+        is_normal: bool,
+        catch: bool,
+        cold: bool,
+        params: Vec<Type>,
+        kind: TrapKind,
+    }
+    let mut canonical: std::collections::BTreeMap<TrapKey, Block> = std::collections::BTreeMap::new();
+    let mut remap: Vec<Option<Block>> = vec![None; body.blocks.len()];
+    let mut any = false;
+    let entry = body.entry();
+    for &block in &body.layout {
+        if block == entry {
+            continue;
+        }
+        let data = &body.blocks[block.index()];
+        let insts = &data.insts;
+        let params = body.block_params(block);
+        let kind = if insts.len() == 1 {
+            match body.insts[insts[0].index()] {
+                InstData::Trap => TrapKind::Trap,
+                InstData::Unreachable => TrapKind::Unreachable,
+                _ => continue,
+            }
+        } else if insts.len() == 2 {
+            let is_trap = match body.insts[insts[1].index()] {
+                InstData::Trap => true,
+                InstData::Unreachable => false,
+                _ => continue,
+            };
+            let InstData::Call {
+                callee: nanorust_ir::Callee::Direct(func),
+                args,
+            } = body.insts[insts[0].index()]
+            else {
+                continue;
+            };
+            let list = body.list(args);
+            if list.is_empty() {
+                TrapKind::CallNoArgs(func.0, is_trap)
+            } else if list.len() == 1 && !params.is_empty() && list[0] == params[0] {
+                TrapKind::CallParam0(func.0, is_trap)
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let ptypes: Vec<Type> = params.iter().map(|&v| body.value_type(v)).collect();
+        let key = TrapKey {
+            is_cleanup: is_cleanup[block.index()],
+            is_normal: is_normal[block.index()],
+            catch: data.catch,
+            cold: data.cold,
+            params: ptypes,
+            kind,
+        };
+        if let Some(&first) = canonical.get(&key) {
+            remap[block.index()] = Some(first);
+            any = true;
+        } else {
+            canonical.insert(key, block);
+        }
+    }
+    if !any {
+        return false;
+    }
+    for call in &mut body.block_calls {
+        if let Some(target) = remap[call.block.index()] {
+            call.block = target;
+        }
+    }
+    true
 }
 
 fn select_supported(ty: Type) -> bool {

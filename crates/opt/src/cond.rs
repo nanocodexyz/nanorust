@@ -345,6 +345,18 @@ impl Facts {
         }
     }
 
+    fn exact_const(&self, body: &Body, value: Value) -> Option<u128> {
+        if let Some(imm) = iconst_of(body, value) {
+            return Some(imm);
+        }
+        let ty = body.value_type(value);
+        if !ty.is_int() || ty == Type::Ptr {
+            return None;
+        }
+        let r = self.eval_range(body, value, 0);
+        if r.is_valid() && r.lo == r.hi { Some(r.lo) } else { None }
+    }
+
     fn eval_range(&self, body: &Body, value: Value, depth: u32) -> Range {
         let value = body.resolve(value);
         let ty = body.value_type(value);
@@ -1809,7 +1821,128 @@ pub fn run(body: &mut Body) -> bool {
                 InstData::Store { args, offset: 0, flags } if !flags.volatile => {
                     facts.mark_nonzero(args[1]);
                 }
+                InstData::Binary { op, args } => {
+                    let res = body.inst_results(inst)[0];
+                    let ty = body.value_type(res);
+                    if ty.is_int() && ty != Type::Ptr {
+                        let ac = facts.exact_const(body, args[0]);
+                        let bc = facts.exact_const(body, args[1]);
+                        if let (Some(a), Some(b)) = (ac, bc)
+                            && let Some(val) = crate::fold::eval_binary(ty, body.value_type(args[1]), op, a, b)
+                        {
+                            let v = iconst(body, &mut out, ty, val);
+                            repl.set(res, v);
+                            changed = true;
+                            continue;
+                        }
+                        let mask = ty.mask();
+                        let simplified = match (op, ac, bc) {
+                            (BinaryOp::Imul | BinaryOp::Band, Some(0), _) | (BinaryOp::Imul | BinaryOp::Band, _, Some(0)) => {
+                                Some(Ok(0u128))
+                            }
+                            (BinaryOp::Imul, Some(1), _) => Some(Err(args[1])),
+                            (BinaryOp::Imul, _, Some(1)) => Some(Err(args[0])),
+                            (BinaryOp::Iadd | BinaryOp::Bor | BinaryOp::Bxor, Some(0), _) => Some(Err(args[1])),
+                            (BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor, _, Some(0)) => Some(Err(args[0])),
+                            (BinaryOp::Band, Some(k), _) if k == mask => Some(Err(args[1])),
+                            (BinaryOp::Band, _, Some(k)) if k == mask => Some(Err(args[0])),
+                            (BinaryOp::Bor, Some(k), _) | (BinaryOp::Bor, _, Some(k)) if k == mask => Some(Ok(mask)),
+                            (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, Some(0), _) => Some(Ok(0u128)),
+                            (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr, _, Some(0)) => Some(Err(args[0])),
+                            (BinaryOp::Udiv | BinaryOp::Sdiv, _, Some(1)) => Some(Err(args[0])),
+                            (BinaryOp::Urem | BinaryOp::Srem, _, Some(1)) => Some(Ok(0u128)),
+                            _ => None,
+                        };
+                        if let Some(sim) = simplified {
+                            let v = match sim {
+                                Ok(imm) => iconst(body, &mut out, ty, imm),
+                                Err(other) => other,
+                            };
+                            repl.set(res, v);
+                            changed = true;
+                            continue;
+                        }
+                        match op {
+                            BinaryOp::Band => {
+                                facts.push_fact(
+                                    body,
+                                    Fact {
+                                        a: res,
+                                        b: args[0],
+                                        cond: IntCC::Ule,
+                                    },
+                                );
+                                facts.push_fact(
+                                    body,
+                                    Fact {
+                                        a: res,
+                                        b: args[1],
+                                        cond: IntCC::Ule,
+                                    },
+                                );
+                            }
+                            BinaryOp::Isub if iconst_of(body, args[1]) == Some(1) => {
+                                if facts.is_nonzero(args[0]) || facts.eval_range(body, args[0], 0).lo >= 1 {
+                                    facts.push_fact(
+                                        body,
+                                        Fact {
+                                            a: res,
+                                            b: args[0],
+                                            cond: IntCC::Ult,
+                                        },
+                                    );
+                                }
+                            }
+                            BinaryOp::Iadd if iconst_of(body, args[1]) == Some(mask) => {
+                                if facts.is_nonzero(args[0]) || facts.eval_range(body, args[0], 0).lo >= 1 {
+                                    facts.push_fact(
+                                        body,
+                                        Fact {
+                                            a: res,
+                                            b: args[0],
+                                            cond: IntCC::Ult,
+                                        },
+                                    );
+                                }
+                            }
+                            BinaryOp::Urem => {
+                                facts.push_fact(
+                                    body,
+                                    Fact {
+                                        a: res,
+                                        b: args[1],
+                                        cond: IntCC::Ult,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                InstData::Unary { op, arg } => {
+                    let res = body.inst_results(inst)[0];
+                    let ty = body.value_type(res);
+                    if ty.is_int()
+                        && ty != Type::Ptr
+                        && let Some(a) = facts.exact_const(body, arg)
+                        && let Some(val) = crate::fold::eval_unary(ty, op, a)
+                    {
+                        let v = iconst(body, &mut out, ty, val);
+                        repl.set(res, v);
+                        changed = true;
+                        continue;
+                    }
+                }
                 InstData::Select { args } => {
+                    let truth = facts
+                        .flag(args[0])
+                        .or_else(|| facts.is_nonzero(args[0]).then_some(true))
+                        .or_else(|| facts.exact_const(body, args[0]).map(|v| v != 0));
+                    if let Some(truth) = truth {
+                        repl.set(body.inst_results(inst)[0], if truth { args[1] } else { args[2] });
+                        changed = true;
+                        continue;
+                    }
                     if let Some(InstData::Icmp { cond: cc, args: cmp }) = def_data(body, args[0]) {
                         let res = body.inst_results(inst)[0];
                         let (t, f) = (args[1], args[2]);
@@ -1892,10 +2025,24 @@ pub fn run(body: &mut Body) -> bool {
                     then_dest,
                     else_dest,
                 } => {
-                    let truth = facts.flag(cond).or_else(|| facts.is_nonzero(cond).then_some(true));
+                    let truth = facts
+                        .flag(cond)
+                        .or_else(|| facts.is_nonzero(cond).then_some(true))
+                        .or_else(|| facts.exact_const(body, cond).map(|v| v != 0));
                     if let Some(truth) = truth {
                         let truth = if armed(Canary::OptCond) { !truth } else { truth };
                         let dest = if truth { then_dest } else { else_dest };
+                        body.insts[inst.index()] = InstData::Jump { dest };
+                        changed = true;
+                    }
+                }
+                InstData::Switch { arg, table } => {
+                    if let Some(key) = facts.exact_const(body, arg) {
+                        let data = &body.jump_tables[table.index()];
+                        let dest = match data.cases.binary_search_by_key(&key, |case| case.0) {
+                            Ok(index) => data.cases[index].1,
+                            Err(_) => data.default,
+                        };
                         body.insts[inst.index()] = InstData::Jump { dest };
                         changed = true;
                     }

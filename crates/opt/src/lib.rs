@@ -130,7 +130,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
 pub fn run_pass(module: &mut Module, pass: Pass) {
     if pass == Pass::Inline {
         resolve_all(module);
-        inline::run(module, &mut |_, _, _| {});
+        inline::run(module, &mut |_, _, _, _| {});
         return;
     }
     for index in 0..module.funcs.len() {
@@ -218,7 +218,15 @@ fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
-fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], resume: Option<FuncId>) {
+fn early(
+    module: &Module,
+    func: FuncId,
+    body: &mut Body,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    resume: Option<FuncId>,
+    nounwind: &[bool],
+) {
     if inline::is_stub(body) {
         return;
     }
@@ -238,7 +246,7 @@ fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Obse
     step(module, body, Pass::Gvn, observer, noalias);
     dse::run(module, body, noalias);
     step(module, body, Pass::Dce, observer, noalias);
-    if inline::simplify_trivial_invokes(body, resume) {
+    if inline::simplify_invokes(body, resume, nounwind) {
         step(module, body, Pass::Dce, observer, noalias);
     }
     if branchy(body) {
@@ -278,33 +286,45 @@ fn has_cycle(body: &Body) -> bool {
     false
 }
 
-fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], resume: Option<FuncId>) {
+fn late(
+    module: &Module,
+    func: FuncId,
+    body: &mut Body,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    resume: Option<FuncId>,
+    nounwind: &[bool],
+) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer, noalias);
     if step(module, body, Pass::Thread, observer, noalias) {
-        early(module, func, body, observer, noalias, resume);
+        early(module, func, body, observer, noalias, resume, nounwind);
         step(module, body, Pass::Cond, observer, noalias);
         changed = true;
     }
     if has_cycle(body) {
+        changed |= step(module, body, Pass::Fill, observer, noalias);
+        if vecopt::run(body) {
+            changed = true;
+        }
         if step(module, body, Pass::Unroll, observer, noalias) {
-            early(module, func, body, observer, noalias, resume);
+            early(module, func, body, observer, noalias, resume, nounwind);
             step(module, body, Pass::Cond, observer, noalias);
             changed = true;
         }
         let hoisted = step(module, body, Pass::Licm, observer, noalias);
         changed |= hoisted;
-        changed |= step(module, body, Pass::Fill, observer, noalias);
         if hoisted {
             step(module, body, Pass::Sroa, observer, noalias);
             step(module, body, Pass::Fold, observer, noalias);
             step(module, body, Pass::Gvn, observer, noalias);
             step(module, body, Pass::Cond, observer, noalias);
-        }
-        if vecopt::run(body) {
-            changed = true;
+            changed |= step(module, body, Pass::Fill, observer, noalias);
+            if vecopt::run(body) {
+                changed = true;
+            }
         }
     }
     if changed {
@@ -312,6 +332,12 @@ fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Obser
         step(module, body, Pass::Gvn, observer, noalias);
         dse::run(module, body, noalias);
         step(module, body, Pass::Dce, observer, noalias);
+        if step(module, body, Pass::Thread, observer, noalias) {
+            step(module, body, Pass::Fold, observer, noalias);
+            step(module, body, Pass::Gvn, observer, noalias);
+            step(module, body, Pass::Cond, observer, noalias);
+            step(module, body, Pass::Dce, observer, noalias);
+        }
         if step(module, body, Pass::Cfg, observer, noalias) {
             step(module, body, Pass::Gvn, observer, noalias);
             step(module, body, Pass::Dce, observer, noalias);
@@ -344,18 +370,25 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         return optimize(module);
     }
     resolve_all(module);
+    inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel(module, threads, &|module: &Module, func: FuncId, body: &mut Body| {
+    inline::run_parallel(module, threads, &|module: &Module,
+                                            func: FuncId,
+                                            body: &mut Body,
+                                            nounwind: &[bool]| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, &mut Quiet, &noalias, resume);
+        early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
     });
+    inline::lower_nounwind_invokes(module);
     inline::strip_dead_locals(module);
+    let late_nounwind = inline::compute_nounwind(module);
     after_inline();
     let mut bodies: Vec<Option<Body>> = module.funcs.iter_mut().map(|function| function.body.take()).collect();
     {
         let shared: &Module = module;
+        let nounwind_ref: &[bool] = &late_nounwind;
         let chunks: Vec<std::sync::Mutex<&mut [Option<Body>]>> =
             bodies.chunks_mut(PARALLEL_CHUNK_FUNCTIONS).map(std::sync::Mutex::new).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -375,7 +408,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
-                            late(shared, func, body, &mut Quiet, &noalias, resume);
+                            late(shared, func, body, &mut Quiet, &noalias, resume, nounwind_ref);
                         }
                     }
                 });
@@ -385,25 +418,34 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     for (function, body) in module.funcs.iter_mut().zip(bodies) {
         function.body = body;
     }
+    inline::lower_nounwind_invokes(module);
+    inline::dedup_local_funcs(module, false);
+    inline::strip_dead_locals(module);
 }
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
+    inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {
+    inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, observer, &noalias, resume);
+        early(module, func, body, observer, &noalias, resume, nounwind);
     });
+    inline::lower_nounwind_invokes(module);
     inline::strip_dead_locals(module);
+    let late_nounwind = inline::compute_nounwind(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
         let noalias = noalias_params(module, FuncId::new(index));
         enter(&module.funcs[index].name);
-        late(module, FuncId::new(index), &mut body, observer, &noalias, resume);
+        late(module, FuncId::new(index), &mut body, observer, &noalias, resume, &late_nounwind);
         module.funcs[index].body = Some(body);
     }
+    inline::lower_nounwind_invokes(module);
+    inline::dedup_local_funcs(module, false);
+    inline::strip_dead_locals(module);
 }

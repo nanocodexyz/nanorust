@@ -573,13 +573,12 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         return (false, false);
     }
     let mut escape_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
-    let escaped_all = escapes(body, &cfg, &mut |slot, block| {
+    let _escaped_all = escapes(body, &cfg, &mut |slot, block| {
         let list = &mut escape_blocks[slot as usize];
         if list.last().copied() != Some(block) {
             list.push(block);
         }
     });
-    let memory = Memory::with_module(escaped_all, module, body, &cfg, noalias);
     let params = body.blocks[body.entry().index()].params.clone();
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for block in &body.layout {
@@ -599,6 +598,12 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         for block in &lp.blocks {
             in_loop[block.index()] = true;
         }
+        let reaches = blocks_reaching_loop(body, &cfg, lp);
+        let early_slots: Vec<bool> = escape_blocks
+            .iter()
+            .map(|blocks| blocks.iter().any(|block| reaches[block.index()]))
+            .collect();
+        let memory = Memory::with_loop_scope(early_slots, &reaches, module, body, &cfg, noalias);
         ordered_blocks.clear();
         ordered_blocks.extend_from_slice(&lp.blocks);
         ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
@@ -664,7 +669,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bo
         let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
-                && (promote(module, body, &cfg, lp, &in_loop, pre, &defined_in, noalias, &params, &escape_blocks)
+                && (promote(body, &memory, lp, &in_loop, pre, &defined_in, noalias, &params)
                     || forward_loop_loads(body, &cfg, &memory, lp, &in_loop, pre, &defined_in, noalias, &params))
             {
                 for block in &lp.blocks {
@@ -729,18 +734,33 @@ struct Access {
     loc: Loc,
 }
 
+fn blocks_reaching_loop(body: &Body, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
+    let mut reaches = vec![false; body.blocks.len()];
+    let mut work: Vec<Block> = lp.blocks.clone();
+    while let Some(block) = work.pop() {
+        if reaches[block.index()] {
+            continue;
+        }
+        reaches[block.index()] = true;
+        for &pred in cfg.preds(block) {
+            if !reaches[pred.index()] {
+                work.push(pred);
+            }
+        }
+    }
+    reaches
+}
+
 #[allow(clippy::too_many_arguments)]
 fn promote(
-    module: &Module,
     body: &mut Body,
-    cfg: &Cfg,
+    memory: &Memory,
     lp: &Loop,
     in_loop: &[bool],
     pre: Block,
     defined_in: &[u32],
     noalias: &[Option<u32>],
     params: &[Value],
-    escape_blocks: &[Vec<Block>],
 ) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
@@ -790,24 +810,7 @@ fn promote(
             });
         }
     }
-    let mut reaches = vec![false; body.blocks.len()];
-    let mut work = vec![lp.header];
-    reaches[lp.header.index()] = true;
-    while let Some(block) = work.pop() {
-        for pred in cfg.preds(block) {
-            if !reaches[pred.index()] {
-                reaches[pred.index()] = true;
-                work.push(*pred);
-            }
-        }
-    }
-    let mut early = vec![false; body.slots.len()];
-    for (slot, blocks) in escape_blocks.iter().enumerate() {
-        if blocks.iter().any(|b| reaches[b.index()]) {
-            early[slot] = true;
-        }
-    }
-    let memory = Memory::with_module(early, module, body, cfg, noalias);
+
     let invariant = |value: Value| -> bool {
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
@@ -828,7 +831,7 @@ fn promote(
                 }
             }
             Root::Value(value) => {
-                if has_calls {
+                if has_calls && memory.call_clobbers(candidate.loc) {
                     continue;
                 }
                 let deref = params.iter().zip(noalias).any(|(param, facts)| {

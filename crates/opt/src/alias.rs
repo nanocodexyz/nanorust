@@ -76,23 +76,24 @@ impl Memory {
         }
     }
 
-    pub fn with_noalias(escaped: Vec<bool>, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
+    pub fn with_loop_scope(
+        escaped: Vec<bool>,
+        reaches: &[bool],
+        module: &Module,
+        body: &Body,
+        cfg: &Cfg,
+        noalias: &[Option<u32>],
+    ) -> Memory {
         let (slot_owner, _) = slot_owners(body, cfg);
         let (entry_param, entry_noalias) = entry_param_owners(body, cfg, noalias);
         Memory {
             escaped,
             slot_owner,
-            owner: noalias_owners(body, cfg, noalias),
+            owner: noalias_owners_scoped(body, cfg, noalias, Some(reaches)),
             entry_param,
             entry_noalias,
-            readonly_data: Vec::new(),
+            readonly_data: module.datas.iter().map(|d| !d.mutable).collect(),
         }
-    }
-
-    pub fn with_module(escaped: Vec<bool>, module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
-        let mut mem = Self::with_noalias(escaped, body, cfg, noalias);
-        mem.readonly_data = module.datas.iter().map(|d| !d.mutable).collect();
-        mem
     }
 
     pub fn is_readonly_data(&self, loc: Loc) -> bool {
@@ -542,6 +543,10 @@ fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block))
 }
 
 fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
+    noalias_owners_scoped(body, cfg, noalias, None)
+}
+
+fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reaches: Option<&[bool]>) -> Vec<u32> {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
@@ -633,6 +638,9 @@ fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
         }
     };
     for &block in &cfg.rpo {
+        if reaches.is_some_and(|r| !r[block.index()]) {
+            continue;
+        }
         for &inst in &body.blocks[block.index()].insts {
             let data = body.insts[inst.index()];
             match data {
