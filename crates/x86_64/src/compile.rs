@@ -289,6 +289,7 @@ impl Compiler {
         let Some(mut frame) = Frame::layout(
             &lowered.slots,
             self.allocation.spill_slots,
+            &self.allocation.edits,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
             self.allocation.used,

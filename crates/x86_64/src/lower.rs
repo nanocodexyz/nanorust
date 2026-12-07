@@ -125,10 +125,19 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
             stack += size.next_multiple_of(8);
             continue;
         }
-        if param.ty == Type::V128 && next_float >= FLOAT_ARG_REGS {
-            stack = stack.next_multiple_of(16);
-            locs.push(ArgLoc::StackVector { offset: stack });
-            stack += 16;
+        if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float >= FLOAT_ARG_REGS {
+            if param.ty == Type::V128 {
+                stack = stack.next_multiple_of(16);
+                locs.push(ArgLoc::StackVector { offset: stack });
+                stack += 16;
+            } else if param.ty == Type::I128 {
+                stack = stack.next_multiple_of(16);
+                locs.push(ArgLoc::StackPair { offset: stack });
+                stack += 16;
+            } else {
+                locs.push(ArgLoc::Stack { offset: stack });
+                stack += 8;
+            }
             continue;
         }
         if (param.kind == ParamKind::Vector || param.ty == Type::V128) && next_float < FLOAT_ARG_REGS {
@@ -298,6 +307,7 @@ pub struct LowerScratch {
     regs: Vec<VReg>,
     pub chunks: Vec<(u32, u32, VReg)>,
     sunk: Vec<Inst>,
+    pub deferred_sunk: Vec<Inst>,
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
     cleanup_targets: Vec<bool>,
     catch_pads: Vec<u32>,
@@ -312,6 +322,13 @@ pub struct LowerScratch {
     addresses: Vec<(Value, i32)>,
     hoisted: Vec<bool>,
     cold_blocks: Vec<bool>,
+    pub recent_stores: Vec<(StoreBase, i32, Type, Value)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreBase {
+    Slot(u32),
+    Val(Value),
 }
 
 impl LowerScratch {
@@ -462,6 +479,50 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        for block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                let InstData::Icmp { cond, args } = body.insts[inst.index()] else {
+                    continue;
+                };
+                if !matches!(cond, nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne) {
+                    continue;
+                }
+                let other = if lower.const_of(args[1]) == Some(0) {
+                    args[0]
+                } else if lower.const_of(args[0]) == Some(0) {
+                    args[1]
+                } else {
+                    continue;
+                };
+                let other = body.resolve(other);
+                let ValueDef::Result(band_inst, 0) = body.values[other.index()].def else {
+                    continue;
+                };
+                let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: band_args,
+                } = body.insts[band_inst.index()]
+                else {
+                    continue;
+                };
+                if lower.use_count(other) != 1 || lower.s.absorbed[band_inst.index()] || lower.s.plan_operands[other.index()] {
+                    continue;
+                }
+                let ty = lower.value_type(other);
+                if ty == Type::I128 {
+                    let mask = lower.const_of(band_args[1]).or_else(|| lower.const_of(band_args[0]));
+                    let fits = mask.is_some_and(|c| {
+                        let lo = c as u64;
+                        let hi = (c >> 64) as u64;
+                        (hi == 0 && i32::try_from(lo as i64).is_ok()) || (lo == 0 && i32::try_from(hi as i64).is_ok())
+                    });
+                    if !fits {
+                        continue;
+                    }
+                }
+                lower.s.absorbed[band_inst.index()] = true;
+            }
+        }
         lower.mark_hoisted_constants();
         Ok(lower)
     }
@@ -599,7 +660,7 @@ impl<'a> Lower<'a> {
                         Some(InstData::Iconst { ty: Type::V128, imm }) => *imm != 0,
                         Some(InstData::Iconst { ty, .. }) => is_leaf && *ty != Type::I128 && self.imm32_of(v).is_none(),
                         Some(InstData::Fconst { bits, .. }) => is_leaf && *bits != 0,
-                        Some(InstData::DataAddr { data, .. }) => !self.symbol_is_local(SymbolRef::Data(*data)),
+                        Some(InstData::DataAddr { data, .. }) => is_leaf || !self.symbol_is_local(SymbolRef::Data(*data)),
                         Some(InstData::FuncAddr { func }) => !self.symbol_is_local(SymbolRef::Func(*func)),
                         _ => false,
                     };
@@ -1217,14 +1278,26 @@ impl<'a> Lower<'a> {
         self.s.block_insts.clone_from(insts);
         let mut sunk = std::mem::take(&mut self.s.sunk);
         sunk.clear();
+        self.s.deferred_sunk.clear();
+        self.s.recent_stores.clear();
         for (index, inst) in insts.iter().enumerate() {
             self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
                 self.sunk_order(&mut sunk);
-                for &deferred in &sunk {
-                    self.lower_sunk_add(deferred)?;
+                if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+                    for &deferred in &sunk {
+                        if self.sunk_add_preserves_flags(deferred) {
+                            self.s.deferred_sunk.push(deferred);
+                        } else {
+                            self.lower_sunk_add(deferred)?;
+                        }
+                    }
+                } else {
+                    for &deferred in &sunk {
+                        self.lower_sunk_add(deferred)?;
+                    }
                 }
                 sunk.clear();
             } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
@@ -1234,6 +1307,7 @@ impl<'a> Lower<'a> {
             self.lower_inst(*inst)?;
         }
         assert!(sunk.is_empty(), "sunk instructions are lowered before the terminator");
+        assert!(self.s.deferred_sunk.is_empty(), "deferred sunk instructions are lowered before jcc");
         self.s.sunk = sunk;
         Ok(())
     }
@@ -1260,7 +1334,7 @@ impl<'a> Lower<'a> {
         let InstData::Load { ty, flags, .. } = self.body.insts[inst.index()] else {
             return false;
         };
-        if flags.volatile || !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+        if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr) {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
@@ -1305,6 +1379,14 @@ impl<'a> Lower<'a> {
     }
 
     fn folds_into(&self, user: Inst, loaded: Value, ty: Type) -> bool {
+        if let InstData::Cast {
+            op: nanorust_ir::CastOp::Sext,
+            to,
+            arg,
+        } = self.body.insts[user.index()]
+        {
+            return matches!(ty, Type::I8 | Type::I16 | Type::I32) && to != Type::I128 && self.body.resolve(arg) == loaded;
+        }
         if let InstData::Icmp { args, .. } = self.body.insts[user.index()] {
             let left = self.body.resolve(args[0]);
             let right = self.body.resolve(args[1]);
@@ -1312,7 +1394,16 @@ impl<'a> Lower<'a> {
                 return false;
             }
             let other = if right == loaded { left } else { right };
-            return self.folded_load_of(other).is_none() && self.imm32_of(other).is_none();
+            if self.folded_load_of(other).is_some() {
+                return false;
+            }
+            if self.imm32_of(other).is_some() {
+                return true;
+            }
+            return matches!(ty, Type::I32 | Type::I64 | Type::Ptr);
+        }
+        if !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+            return false;
         }
         let InstData::Binary { op, args } = self.body.insts[user.index()] else {
             return false;
@@ -1457,6 +1548,32 @@ impl<'a> Lower<'a> {
         })
     }
 
+    pub fn sunk_add_preserves_flags(&self, inst: Inst) -> bool {
+        if let Some((base, index, _)) = self.scaled_add(inst) {
+            return !self.is_remat(base) && !self.is_remat(index);
+        }
+        let InstData::Binary { args, .. } = self.body.insts[inst.index()] else {
+            return false;
+        };
+        let (left, right) = if self.imm32_of(args[0]).is_some() {
+            (args[1], args[0])
+        } else {
+            (args[0], args[1])
+        };
+        !self.is_remat(left) && (self.imm32_of(right).is_some() || !self.is_remat(right))
+    }
+
+    pub fn block_insts(&self) -> &[Inst] {
+        &self.s.block_insts
+    }
+
+    pub fn current_inst_index(&self) -> usize {
+        self.inst_index
+    }
+
+    pub fn is_sunk_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
+        self.sinks_to_terminator(inst, terminator)
+    }
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
         let layout = classify_params(&self.sig.params)?;
         let body = self.body;

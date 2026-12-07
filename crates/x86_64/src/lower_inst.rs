@@ -62,27 +62,56 @@ impl Lower<'_> {
             InstData::Fcmp { cond, args } => self.lower_fcmp(inst, cond, args),
             InstData::Select { args } => self.lower_select(inst, args),
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
+            InstData::Load { ty, offset, addr, flags } if !flags.volatile && self.try_forward_load(inst, ty, offset, addr)? => Ok(()),
             InstData::Load { .. } if self.load_folds(inst) => {
                 self.mark_folded_load(inst);
                 Ok(())
             }
             InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
-            InstData::Store { offset, args, .. } => self.lower_store(args[0], args[1], offset),
+            InstData::Store { offset, args, flags } => {
+                self.lower_store(args[0], args[1], offset)?;
+                if flags.volatile {
+                    self.s.recent_stores.clear();
+                } else {
+                    self.record_store(args[1], offset, args[0]);
+                }
+                Ok(())
+            }
             InstData::TlsAddr { data } => self.lower_tls_addr(inst, data),
             InstData::Call { callee, args } => {
+                self.s.recent_stores.clear();
                 let body = self.body;
                 let args = body.list(args);
                 self.lower_call(inst, callee, args, LANDING_PAD_NONE)
             }
-            InstData::Memcpy { args } => self.lower_memcpy(args),
-            InstData::Memmove { args } => self.lower_memmove(args),
-            InstData::Memset { args } => self.lower_memset(args),
+            InstData::Memcpy { args } => {
+                self.s.recent_stores.clear();
+                self.lower_memcpy(args)
+            }
+            InstData::Memmove { args } => {
+                self.s.recent_stores.clear();
+                self.lower_memmove(args)
+            }
+            InstData::Memset { args } => {
+                self.s.recent_stores.clear();
+                self.lower_memset(args)
+            }
             InstData::AtomicLoad { ty: Type::I128, addr, .. } => self.atomic_load_wide(inst, addr),
             InstData::AtomicLoad { ty, addr, .. } => self.lower_load(inst, ty, 0, addr),
-            InstData::AtomicStore { order, args } => self.lower_atomic_store(order, args),
-            InstData::AtomicRmw { ty, op, args, .. } => self.lower_atomic_rmw(inst, ty, op, args),
-            InstData::AtomicCas { ty, args, .. } => self.lower_atomic_cas(inst, ty, args),
+            InstData::AtomicStore { order, args } => {
+                self.s.recent_stores.clear();
+                self.lower_atomic_store(order, args)
+            }
+            InstData::AtomicRmw { ty, op, args, .. } => {
+                self.s.recent_stores.clear();
+                self.lower_atomic_rmw(inst, ty, op, args)
+            }
+            InstData::AtomicCas { ty, args, .. } => {
+                self.s.recent_stores.clear();
+                self.lower_atomic_cas(inst, ty, args)
+            }
             InstData::Fence { order } => {
+                self.s.recent_stores.clear();
                 if order == AtomicOrdering::SeqCst {
                     self.push(MInst::Mfence);
                 }
@@ -125,6 +154,7 @@ impl Lower<'_> {
                 normal,
                 cleanup,
             } => {
+                self.s.recent_stores.clear();
                 let body = self.body;
                 let args = body.list(args);
                 let pad = self.new_block_id();
@@ -140,18 +170,51 @@ impl Lower<'_> {
     }
 
     fn icmp_fuses(&self, inst: Inst) -> bool {
-        let Some(next) = self.next_inst() else {
-            return false;
-        };
+        self.icmp_user(inst, self.current_inst_index()).is_some()
+    }
+
+    fn icmp_user(&self, inst: Inst, start_index: usize) -> Option<Inst> {
         let result = self.body.inst_results(inst)[0];
         if self.use_count(result) != 1 {
-            return false;
+            return None;
         }
-        match self.body.insts[next.index()] {
-            InstData::Brif { cond, .. } => self.body.resolve(cond) == result,
-            InstData::Select { args } => self.body.resolve(args[0]) == result && self.value_type(args[1]).is_int(),
-            _ => false,
+        let insts = self.block_insts();
+        let &terminator = insts.last()?;
+        let limit = insts.len().min(start_index + 10);
+        for &other in &insts[start_index + 1..limit] {
+            match self.body.insts[other.index()] {
+                InstData::Brif { cond, .. } if self.body.resolve(cond) == result => return Some(other),
+                InstData::Select { args } if self.body.resolve(args[0]) == result => {
+                    return self.value_type(args[1]).is_int().then_some(other);
+                }
+                _ => {}
+            }
+            if self.is_sunk_to_terminator(other, terminator) || self.is_absorbed(other) {
+                continue;
+            }
+            let pure = match self.body.insts[other.index()] {
+                InstData::Binary { op, .. } => !matches!(
+                    op,
+                    nanorust_ir::BinaryOp::Udiv | nanorust_ir::BinaryOp::Sdiv | nanorust_ir::BinaryOp::Urem | nanorust_ir::BinaryOp::Srem
+                ),
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Unary { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Select { .. }
+                | InstData::Cast { .. }
+                | InstData::Load { .. }
+                | InstData::StackAddr { .. }
+                | InstData::FuncAddr { .. }
+                | InstData::DataAddr { .. } => true,
+                _ => false,
+            };
+            if !pure {
+                return None;
+            }
         }
+        None
     }
 
     pub fn emit_icmp(&mut self, cond: IntCC, args: [Value; 2]) -> Lowered<Cond> {
@@ -167,14 +230,20 @@ impl Lower<'_> {
         let width = int_width(ty);
         let folded_left = self.folded_load_of(args[0]).is_some();
         if folded_left || self.folded_load_of(args[1]).is_some() {
-            let (cond, register, memory) = if folded_left {
-                (swap_int_cond(cond), args[1], args[0])
+            let (memory, other, mem_on_left) = if folded_left {
+                (args[0], args[1], true)
             } else {
-                (cond, args[0], args[1])
+                (args[1], args[0], false)
             };
             let (offset, addr) = self.folded_load_of(memory).expect("the folded operand is a load");
-            let reg = self.get_one(register)?;
             let src = self.amode(addr, offset)?;
+            if let Some(imm) = self.imm32_of(other) {
+                let cond = if mem_on_left { cond } else { swap_int_cond(cond) };
+                self.push(MInst::CmpMemImm { width, dst: src, imm });
+                return Ok(int_cond(cond));
+            }
+            let cond = if mem_on_left { swap_int_cond(cond) } else { cond };
+            let reg = self.get_one(other)?;
             self.push(MInst::AluMem {
                 op: AluOp::Cmp,
                 width,
@@ -182,6 +251,38 @@ impl Lower<'_> {
                 src,
             });
             return Ok(int_cond(cond));
+        }
+        if matches!(cond, IntCC::Eq | IntCC::Ne) && self.imm32_of(args[1]) == Some(0) {
+            let resolved = self.body.resolve(args[0]);
+            if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                && self.is_absorbed(band_inst)
+                && let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: band_args,
+                } = self.body.insts[band_inst.index()]
+            {
+                let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
+                    (band_args[1], band_args[0])
+                } else {
+                    (band_args[0], band_args[1])
+                };
+                let left = self.get_one(lhs)?;
+                if let Some(imm) = self.imm32_of(rhs) {
+                    self.push(MInst::TestImm {
+                        width,
+                        left: virt(left),
+                        imm,
+                    });
+                } else {
+                    let right = self.get_one(rhs)?;
+                    self.push(MInst::Test {
+                        width,
+                        left: virt(left),
+                        right: virt(right),
+                    });
+                }
+                return Ok(int_cond(cond));
+            }
         }
         let left = self.get_one(args[0])?;
         if self.imm32_of(args[1]) == Some(0) {
@@ -212,8 +313,14 @@ impl Lower<'_> {
     fn lower_brif(&mut self, cond: Value, then_dest: nanorust_ir::BlockCall, else_dest: nanorust_ir::BlockCall) -> Lowered<()> {
         let taken = self.block_target(then_dest, false)?;
         let not_taken = self.block_target(else_dest, false)?;
+        let deferred = std::mem::take(&mut self.s.deferred_sunk);
         if let Some((value, flag)) = self.pending_flag.take() {
             assert!(value == self.body.resolve(cond), "a deferred flag feeds the next branch");
+            for &inst in &deferred {
+                self.lower_sunk_add(inst)?;
+            }
+            self.s.deferred_sunk = deferred;
+            self.s.deferred_sunk.clear();
             self.push(MInst::Jcc {
                 cond: flag,
                 taken,
@@ -253,6 +360,11 @@ impl Lower<'_> {
                 Cond::Ne
             }
         };
+        for &inst in &deferred {
+            self.lower_sunk_add(inst)?;
+        }
+        self.s.deferred_sunk = deferred;
+        self.s.deferred_sunk.clear();
         self.push(MInst::Jcc {
             cond: flag,
             taken,
@@ -271,7 +383,13 @@ impl Lower<'_> {
         let nanorust_ir::ValueDef::Result(def, _) = self.body.values[cond.index()].def else {
             return false;
         };
-        self.prev_inst() == Some(def)
+        let cur = self.current_inst_index();
+        let insts = self.block_insts();
+        let start = cur.saturating_sub(10);
+        let Some(rel) = insts[start..cur].iter().rposition(|&inst| inst == def) else {
+            return false;
+        };
+        self.icmp_user(def, start + rel) == Some(insts[cur])
     }
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
@@ -930,6 +1048,116 @@ impl Lower<'_> {
                 addend: addend + delta,
             },
         }
+    }
+
+    fn store_key(&self, addr: Value, offset: i32) -> Option<(crate::lower::StoreBase, i32)> {
+        let resolved = self.body.resolve(addr);
+        if let Some(InstData::StackAddr { slot, offset: base_off }) = self.defining(resolved) {
+            Some((crate::lower::StoreBase::Slot(slot.0), base_off.checked_add(offset)?))
+        } else {
+            Some((crate::lower::StoreBase::Val(resolved), offset))
+        }
+    }
+
+    fn type_bytes(ty: Type) -> i32 {
+        match ty {
+            Type::I8 => 1,
+            Type::I16 => 2,
+            Type::I32 | Type::F32 => 4,
+            Type::I64 | Type::Ptr | Type::F64 => 8,
+            Type::I128 | Type::V128 => 16,
+        }
+    }
+
+    fn record_store(&mut self, addr: Value, offset: i32, value: Value) {
+        let Some((base, offset)) = self.store_key(addr, offset) else {
+            self.s.recent_stores.clear();
+            return;
+        };
+        let ty = self.value_type(value);
+        let size = Self::type_bytes(ty);
+        let Some(end) = offset.checked_add(size) else {
+            self.s.recent_stores.clear();
+            return;
+        };
+        match base {
+            crate::lower::StoreBase::Slot(_) => {
+                self.s.recent_stores.retain(|&(b, off, s_ty, _)| {
+                    if matches!(b, crate::lower::StoreBase::Val(_)) {
+                        return false;
+                    }
+                    if b != base {
+                        return true;
+                    }
+                    let s_end = off.saturating_add(Self::type_bytes(s_ty));
+                    end <= off || s_end <= offset
+                });
+            }
+            crate::lower::StoreBase::Val(_) => {
+                self.s.recent_stores.retain(|&(b, off, s_ty, _)| {
+                    if b != base {
+                        return false;
+                    }
+                    let s_end = off.saturating_add(Self::type_bytes(s_ty));
+                    end <= off || s_end <= offset
+                });
+            }
+        }
+        if self.s.recent_stores.len() >= 8 {
+            self.s.recent_stores.remove(0);
+        }
+        self.s.recent_stores.push((base, offset, ty, self.body.resolve(value)));
+    }
+
+    fn try_forward_load(&mut self, inst: Inst, ty: Type, offset: i32, addr: Value) -> Lowered<bool> {
+        let Some((base, offset)) = self.store_key(addr, offset) else {
+            return Ok(false);
+        };
+        let Some(&(_, _, _, stored)) = self
+            .s
+            .recent_stores
+            .iter()
+            .rev()
+            .find(|&&(b, off, s_ty, _)| b == base && off == offset && s_ty == ty)
+        else {
+            return Ok(false);
+        };
+        if matches!(ty, Type::I8 | Type::I16 | Type::I32) {
+            let dst = self.result(inst, 0).one();
+            if let Some(imm) = self.const_of(stored) {
+                self.mov_imm(dst, imm as u64 as i64);
+            } else {
+                let src = self.get_one(stored)?;
+                self.push(MInst::Extend {
+                    signed: false,
+                    from: int_width(ty),
+                    to: Width::W64,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+            }
+            return Ok(true);
+        }
+        let vals = self.get(stored)?;
+        if self.alias_result(inst, vals) {
+            return Ok(true);
+        }
+        match (self.result(inst, 0), vals) {
+            (Vals::One(dst), Vals::One(src)) => {
+                let class = if ty.is_float() || ty == Type::V128 {
+                    RegClass::Float
+                } else {
+                    RegClass::Int
+                };
+                self.copy(class, dst, src);
+            }
+            (Vals::Two(dst_lo, dst_hi), Vals::Two(src_lo, src_hi)) => {
+                self.copy(RegClass::Int, dst_lo, src_lo);
+                self.copy(RegClass::Int, dst_hi, src_hi);
+            }
+            _ => unreachable!("forwarded store matches load shape"),
+        }
+        Ok(true)
     }
 
     fn lower_load(&mut self, inst: Inst, ty: Type, offset: i32, addr: Value) -> Lowered<()> {

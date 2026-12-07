@@ -166,6 +166,22 @@ impl Lower<'_> {
         };
         let left = self.get_one(left)?;
         if let Some(imm) = self.imm32_of(right) {
+            if let Some(scale) = match imm {
+                3 => Some(Scale::S2),
+                5 => Some(Scale::S4),
+                9 => Some(Scale::S8),
+                _ => None,
+            } {
+                self.push(MInst::Lea {
+                    dst: virt(dst),
+                    src: Amode::Base {
+                        base: virt(left),
+                        index: Some((virt(left), scale)),
+                        disp: 0,
+                    },
+                });
+                return Ok(());
+            }
             self.push(MInst::ImulImm {
                 width,
                 dst: virt(dst),
@@ -663,6 +679,58 @@ impl Lower<'_> {
     }
 
     pub fn emit_icmp_wide(&mut self, cond: IntCC, args: [Value; 2]) -> Lowered<Cond> {
+        if matches!(cond, IntCC::Eq | IntCC::Ne) {
+            let nonzero = if self.const_of(args[1]) == Some(0) {
+                Some(args[0])
+            } else if self.const_of(args[0]) == Some(0) {
+                Some(args[1])
+            } else {
+                None
+            };
+            if let Some(val) = nonzero {
+                let resolved = self.body.resolve(val);
+                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                    && self.is_absorbed(band_inst)
+                    && let InstData::Binary {
+                        op: BinaryOp::Band,
+                        args: band_args,
+                    } = self.body.insts[band_inst.index()]
+                {
+                    let (src_val, mask) = if let Some(c) = self.const_of(band_args[1]) {
+                        (band_args[0], c)
+                    } else {
+                        (
+                            band_args[1],
+                            self.const_of(band_args[0]).expect("absorbed wide band has const mask"),
+                        )
+                    };
+                    let (src_lo, src_hi) = self.get_two(src_val)?;
+                    let mask_lo = mask as u64;
+                    let mask_hi = (mask >> 64) as u64;
+                    let (reg, imm) = if mask_hi == 0 {
+                        (src_lo, mask_lo as i32)
+                    } else {
+                        (src_hi, mask_hi as i32)
+                    };
+                    self.push(MInst::TestImm {
+                        width: Width::W64,
+                        left: virt(reg),
+                        imm,
+                    });
+                    return Ok(if cond == IntCC::Eq { Cond::E } else { Cond::Ne });
+                }
+                let (lo, hi) = self.get_two(val)?;
+                let merged = self.int();
+                self.copy(RegClass::Int, merged, lo);
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W64,
+                    dst: virt(merged),
+                    src: virt(hi),
+                });
+                return Ok(if cond == IntCC::Eq { Cond::E } else { Cond::Ne });
+            }
+        }
         let (a, b) = match cond {
             IntCC::Sgt | IntCC::Sle | IntCC::Ugt | IntCC::Ule => (args[1], args[0]),
             _ => (args[0], args[1]),
@@ -730,6 +798,47 @@ impl Lower<'_> {
         }
         if matches!(op, BinaryOp::Umulhi | BinaryOp::Smulhi) {
             return self.mulhi_wide(op == BinaryOp::Smulhi, lo, hi, args);
+        }
+        if matches!(op, BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor) {
+            let const_pair = self
+                .const_of(args[1])
+                .map(|c| (args[0], c))
+                .or_else(|| self.const_of(args[0]).map(|c| (args[1], c)));
+            if let Some((src_val, c)) = const_pair {
+                let (src_lo, src_hi) = self.get_two(src_val)?;
+                let alu = match op {
+                    BinaryOp::Band => AluOp::And,
+                    BinaryOp::Bor => AluOp::Or,
+                    _ => AluOp::Xor,
+                };
+                for (dst, src, mask) in [(lo, src_lo, c as u64), (hi, src_hi, (c >> 64) as u64)] {
+                    match (op, mask) {
+                        (BinaryOp::Band, 0) => self.mov_imm(dst, 0),
+                        (BinaryOp::Band, u64::MAX) | (BinaryOp::Bor | BinaryOp::Bxor, 0) => self.copy(RegClass::Int, dst, src),
+                        (BinaryOp::Bor, u64::MAX) => self.mov_imm(dst, -1),
+                        (_, m) if i32::try_from(m as i64).is_ok() => {
+                            self.copy(RegClass::Int, dst, src);
+                            self.push(MInst::AluImm {
+                                op: alu,
+                                width: Width::W64,
+                                dst: virt(dst),
+                                imm: m as i32,
+                            });
+                        }
+                        (_, m) => {
+                            let imm_reg = self.imm_reg(m as i64);
+                            self.copy(RegClass::Int, dst, src);
+                            self.push(MInst::Alu {
+                                op: alu,
+                                width: Width::W64,
+                                dst: virt(dst),
+                                src: virt(imm_reg),
+                            });
+                        }
+                    }
+                }
+                return Ok(());
+            }
         }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
@@ -1045,9 +1154,6 @@ impl Lower<'_> {
     pub fn lower_select(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
         let ty = self.value_type(args[1]);
         let cond_ty = self.value_type(args[0]);
-        if cond_ty == Type::I128 {
-            return unsupported("select on a 128-bit condition");
-        }
         let when_true = self.get(args[1])?;
         let when_false = self.get(args[2])?;
         let fused = match self.defining(args[0]) {
@@ -1089,7 +1195,20 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        let cond = self.get_one(args[0])?;
+        let (cond, cond_ty) = if cond_ty == Type::I128 {
+            let (lo, hi) = self.get_two(args[0])?;
+            let merged = self.int();
+            self.copy(RegClass::Int, merged, lo);
+            self.push(MInst::Alu {
+                op: AluOp::Or,
+                width: Width::W64,
+                dst: virt(merged),
+                src: virt(hi),
+            });
+            (merged, Type::I64)
+        } else {
+            (self.get_one(args[0])?, cond_ty)
+        };
         let dst = self.result(inst, 0);
         if ty == Type::V128 {
             self.select_vector(dst.one(), cond, cond_ty, when_true.one(), when_false.one());
@@ -1173,6 +1292,33 @@ impl Lower<'_> {
         match op {
             CastOp::Zext | CastOp::Sext => {
                 let signed = op == CastOp::Sext;
+                if let Some(imm) = self.const_of(arg) {
+                    let value = if signed { from.sign_extend(imm) as u128 } else { imm };
+                    match self.result(inst, 0) {
+                        Vals::Two(lo, hi) => {
+                            self.mov_imm(lo, value as u64 as i64);
+                            self.mov_imm(hi, (value >> 64) as u64 as i64);
+                        }
+                        Vals::One(dst) => {
+                            self.mov_imm(dst, value as u64 as i64);
+                        }
+                    }
+                    return Ok(());
+                }
+                if signed
+                    && to != Type::I128
+                    && let Some((offset, addr)) = self.folded_load_of(arg)
+                {
+                    let src = self.amode(addr, offset)?;
+                    let dst = self.result(inst, 0).one();
+                    self.push(MInst::Load {
+                        width: int_width(from),
+                        extend: crate::minst::Extend::Sign,
+                        dst: virt(dst),
+                        src,
+                    });
+                    return Ok(());
+                }
                 let src = self.get_one(arg)?;
                 let loaded_narrow = matches!(
                     self.defining(arg),
@@ -1258,6 +1404,7 @@ impl Lower<'_> {
                         dst: virt(dst.one()),
                         src: virt(src.one()),
                     }),
+                    (true, true) if from == to => self.copy(RegClass::Float, dst.one(), src.one()),
                     (true, true) => return unsupported("bitcast between float types"),
                 }
                 Ok(())

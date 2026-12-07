@@ -82,6 +82,11 @@ pub enum MInst {
         dst: Reg,
         src: Amode,
     },
+    CmpMemImm {
+        width: Width,
+        dst: Amode,
+        imm: i32,
+    },
     Test {
         width: Width,
         left: Reg,
@@ -402,6 +407,7 @@ impl MInst {
                 f(dst, alu_dst_kind(*op));
                 src.visit(f);
             }
+            MInst::CmpMemImm { dst, .. } => dst.visit(f),
             MInst::Test { left, right, .. } => {
                 f(left, Use);
                 f(right, Use);

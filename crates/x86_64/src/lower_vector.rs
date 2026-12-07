@@ -208,7 +208,25 @@ impl Lower<'_> {
             VectorOp::PackS => self.packed(if lanes == Lanes::I16x8 { P::Packsswb } else { P::Packssdw }, a, b),
             VectorOp::PackU if lanes == Lanes::I16x8 => self.packed(P::Packuswb, a, b),
             VectorOp::PackU if self.has(features::SSE41) => self.packed(P::Packusdw, a, b),
-            VectorOp::PackU => return unsupported("vpack_u.i32x4 without SSE4.1"),
+            VectorOp::PackU => {
+                let bias32 = self.vector_const(0x0000_8000_0000_8000_0000_8000_0000_8000);
+                let bias16 = self.vector_const(0x8000_8000_8000_8000_8000_8000_8000_8000);
+                let mut prep = |v: VReg| -> VReg {
+                    let sign = self.float();
+                    self.copy(RegClass::Float, sign, v);
+                    self.push(MInst::PackedShiftImm {
+                        op: PackedShiftOp::Psrad,
+                        dst: virt(sign),
+                        imm: 31,
+                    });
+                    let nonneg = self.packed(P::Pandn, sign, v);
+                    self.packed(P::Psubd, nonneg, bias32)
+                };
+                let lo = prep(a);
+                let hi = prep(b);
+                let packed = self.packed(P::Packssdw, lo, hi);
+                self.packed(P::Pxor, packed, bias16)
+            }
             VectorOp::CmpEq => match lanes {
                 Lanes::I64x2 if self.has(features::SSE41) => self.packed(P::Pcmpeqq, a, b),
                 Lanes::I64x2 => {
@@ -725,11 +743,19 @@ impl Lower<'_> {
     }
 
     pub fn lower_x86(&mut self, inst: Inst, op: X86Op, imm: u8, args: nanorust_ir::ValueList) -> Lowered<()> {
+        let values = self.body.list(args).to_vec();
+        let dst = self.result(inst, 0).one();
+        if matches!(op, X86Op::Fmadd64 | X86Op::Fmadd32) {
+            let a = self.get_one(values[0])?;
+            let b = self.get_one(values[1])?;
+            let c = self.get_one(values[2])?;
+            let name = if op == X86Op::Fmadd64 { "fma" } else { "fmaf" };
+            self.call_extern(name, &[], &[a, b, c], &[], &[dst]);
+            return Ok(());
+        }
         if !self.has(op.feature()) {
             return unsupported(format!("x86.{op} without its target feature"));
         }
-        let values = self.body.list(args).to_vec();
-        let dst = self.result(inst, 0).one();
         match op {
             X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => {
                 let crc = self.get_one(values[0])?;
