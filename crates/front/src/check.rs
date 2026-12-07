@@ -1209,6 +1209,53 @@ impl<'a> Cx<'a> {
                     self.type_relative_self(parent, path)?
                 }
                 DefKind::Struct | DefKind::Union => self.type_relative_self(parent, path)?,
+                DefKind::Trait => {
+                    let Some(method) = self.world.trait_method(parent, name_text) else {
+                        return unsupported("trait item not found", path);
+                    };
+                    return Ok(ValueRes::Def(method, *last));
+                }
+                DefKind::TyAlias => {
+                    let aliased = if self.is_ext(parent) {
+                        self.world.ext_def_ty(parent)
+                    } else {
+                        self.world.def_ty[parent as usize]
+                    };
+                    if aliased.is_none() || aliased == Tys::ERROR {
+                        return unsupported("type alias used before it is lowered", path);
+                    }
+                    let param_count = self.world.def_params[parent as usize] as usize;
+                    let mut subst = Vec::with_capacity(param_count);
+                    let mut explicit = Vec::new();
+                    if let Some(generic) = seg_generic_args(&self.src, prefix[prefix.len() - 1]) {
+                        for arg in self.src.children(generic) {
+                            if self.src.kind(arg).category() == nanorust_syntax::Category::Ty {
+                                explicit.push(self.lower_body_ty(arg)?);
+                            }
+                        }
+                    }
+                    let mut given = explicit.into_iter();
+                    if self.is_ext(parent) {
+                        let kinds = self.world.param_kinds(parent).unwrap_or_default();
+                        for k in kinds {
+                            if k == nanorust_export::schema::PARAM_LIFETIME {
+                                subst.push(Tys::REGION);
+                            } else {
+                                subst.push(given.next().unwrap_or_else(|| self.fresh(K::Var)));
+                            }
+                        }
+                    } else {
+                        let names = self.items.params.get(&parent).cloned().unwrap_or_default();
+                        for p in &names {
+                            if self.world.syms.str(*p).starts_with('\'') {
+                                subst.push(Tys::REGION);
+                            } else {
+                                subst.push(given.next().unwrap_or_else(|| self.fresh(K::Var)));
+                            }
+                        }
+                    }
+                    self.world.tys.subst(aliased, &subst)
+                }
                 _ => return unsupported("path through this item kind", path),
             },
             Some(PathRes::Prim(kind)) if prefix.len() == 1 && seg_generic_args(&self.src, prefix[0]).is_none() => Tys::prim(kind),
@@ -1582,11 +1629,28 @@ impl<'a> Cx<'a> {
                 if self.has_unresolved(iter_ty) || self.world.tys.has_param(iter_ty) {
                     return unsupported("for loop over a generic or uninferred iterator", expr);
                 }
-                let Some((_, item)) = self.world.for_types(iter_ty) else {
-                    return unsupported("for loop iterator types", expr);
+                let (item, builtin_for) = if self.world.tys.kind(iter_ty) == K::Array {
+                    (self.world.tys.inner(iter_ty), true)
+                } else if self.world.tys.kind(iter_ty).is_ref()
+                    && matches!(self.world.tys.kind(self.world.tys.inner(iter_ty)), K::Slice | K::Array)
+                {
+                    let pointee = self.world.tys.inner(iter_ty);
+                    let elem = self.world.tys.inner(pointee);
+                    let mutable = self.world.tys.kind(iter_ty) == K::RefMut;
+                    (self.world.tys.reference(elem, mutable), true)
+                } else {
+                    let Some((_, item)) = self.world.for_types(iter_ty) else {
+                        return unsupported("for loop iterator types", expr);
+                    };
+                    (item, false)
                 };
-                let Some(into_iter) = self.world.lang_def("into_iter") else {
-                    return unsupported("IntoIterator::into_iter lang item", expr);
+                let into_iter = if builtin_for {
+                    NONE
+                } else {
+                    let Some(into_iter) = self.world.lang_def("into_iter") else {
+                        return unsupported("IntoIterator::into_iter lang item", expr);
+                    };
+                    into_iter
                 };
                 let scope = self.scopes.len();
                 self.check_pat(pat, item, 0)?;
@@ -1603,9 +1667,13 @@ impl<'a> Cx<'a> {
                 self.diverges = saved;
                 self.loops.pop();
                 self.scopes.truncate(scope);
-                self.set_res(expr, Res::Def(into_iter));
-                let args = self.world.tys.tuple(&[iter_ty]);
-                self.set_args(expr, args);
+                if builtin_for {
+                    self.set_res(expr, Res::Builtin);
+                } else {
+                    self.set_res(expr, Res::Def(into_iter));
+                    let args = self.world.tys.tuple(&[iter_ty]);
+                    self.set_args(expr, args);
+                }
                 Ok(Tys::UNIT)
             }
             N::ExprBreak => {
@@ -1911,8 +1979,19 @@ impl<'a> Cx<'a> {
                 let (kl, kr) = (self.kind_of(l), self.kind_of(r));
                 let prim = |k: K| k.is_numeric() || k == K::Bool || k == K::Char || k.is_infer() || k == K::Ptr || k == K::PtrMut;
                 if !prim(kl) || !prim(kr) {
-                    if (op == "==" || op == "!=") && !self.world.ext.recs.is_empty() {
-                        return self.overloaded_eq(expr, op == "==", l, r);
+                    if !self.world.ext.recs.is_empty() {
+                        if op == "==" || op == "!=" {
+                            return self.overloaded_cmp(expr, "eq", "core::cmp::PartialEq", if op == "==" { "eq" } else { "ne" }, l, r);
+                        }
+                        if matches!(op.as_str(), "<" | "<=" | ">" | ">=") {
+                            let m = match op.as_str() {
+                                "<" => "lt",
+                                "<=" => "le",
+                                ">" => "gt",
+                                _ => "ge",
+                            };
+                            return self.overloaded_cmp(expr, "partial_ord", "core::cmp::PartialOrd", m, l, r);
+                        }
                     }
                     return unsupported("comparison through PartialEq or PartialOrd", expr);
                 }
@@ -2106,10 +2185,43 @@ impl<'a> Cx<'a> {
                             return unsupported("call of a fn whose signature did not lower", expr);
                         }
                         let args = if self.is_ext(def) {
-                            if seg_generic_args(&self.src, seg).is_some() {
-                                return unsupported("turbofish on an extern fn", expr);
+                            let fresh = self.fresh_args(def)?;
+                            if let Some(generic) = seg_generic_args(&self.src, seg) {
+                                let mut explicit = Vec::new();
+                                for arg in self.src.children(generic) {
+                                    if self.src.kind(arg).category() == nanorust_syntax::Category::Ty {
+                                        explicit.push(self.lower_body_ty(arg)?);
+                                    }
+                                }
+                                let parent = self.world.def_parent[def as usize];
+                                let parent_params = if parent != NONE
+                                    && self.world.kind(parent) != DefKind::Mod
+                                    && self.world.kind(parent) != DefKind::Crate
+                                {
+                                    self.world.def_params[parent as usize] as usize
+                                } else {
+                                    0
+                                };
+                                let kinds = self.world.param_kinds(def);
+                                let mut own_indices = Vec::new();
+                                for (idx, &param_ty) in fresh.iter().enumerate().skip(parent_params) {
+                                    let is_lt = kinds
+                                        .as_ref()
+                                        .and_then(|ks| ks.get(idx))
+                                        .is_some_and(|k| *k == nanorust_export::schema::PARAM_LIFETIME)
+                                        || self.world.tys.kind(param_ty) == K::Region;
+                                    if !is_lt {
+                                        own_indices.push(idx);
+                                    }
+                                }
+                                if own_indices.len() != explicit.len() {
+                                    return unsupported("turbofish on an extern fn", expr);
+                                }
+                                for (idx, ty) in own_indices.into_iter().zip(explicit) {
+                                    let _ = self.unify(fresh[idx], ty);
+                                }
                             }
-                            self.fresh_args(def)?
+                            fresh
                         } else {
                             self.explicit_args(def, seg)?
                         };
@@ -2438,12 +2550,72 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn overloaded_eq(&mut self, expr: u32, eq: bool, l: Ty, r: Ty) -> R<Ty> {
-        let Some(trait_hash) = self.world.ext.lang.get("eq").copied() else {
-            return unsupported("PartialEq lang item", expr);
+    fn overloaded_cmp(&mut self, expr: u32, lang_key: &str, trait_path: &str, name: &str, l: Ty, r: Ty) -> R<Ty> {
+        let Some(trait_hash) = self
+            .world
+            .ext
+            .lang
+            .get(lang_key)
+            .copied()
+            .or_else(|| self.world.trait_hash_of(trait_path))
+        else {
+            return unsupported("PartialEq or PartialOrd lang item", expr);
         };
         let ls = self.shallow(l);
-        let name = if eq { "eq" } else { "ne" };
+        if let Some(trait_def) = self.world.def_for_hash(trait_hash) {
+            let sym = self.sym(name);
+            let mut local_picks = Vec::new();
+            for imp in self.world.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+                let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                    continue;
+                };
+                let snapshot = self.snapshot();
+                let generic = self.fresh_args(imp)?;
+                let pat = self.world.tys.subst(impl_self, &generic);
+                let rhs = self
+                    .world
+                    .impl_trait
+                    .get(&imp)
+                    .and_then(|(_, args)| args.first().copied())
+                    .map(|a| self.world.tys.subst(a, &generic))
+                    .unwrap_or(pat);
+                let fits = self.unify(pat, ls) && self.unify(rhs, r);
+                self.rollback(snapshot);
+                if fits {
+                    let method = self
+                        .world
+                        .impl_items
+                        .get(&(imp, sym))
+                        .copied()
+                        .or_else(|| self.world.trait_method(trait_def, name));
+                    if let Some(method) = method {
+                        local_picks.push((imp, method, impl_self));
+                    }
+                }
+            }
+            if local_picks.len() == 1 {
+                let (imp, method, impl_self) = local_picks.pop().expect("one local cmp");
+                let is_trait_default = self.world.def_parent[method as usize] == trait_def;
+                let generic = if is_trait_default {
+                    vec![ls, r]
+                } else {
+                    let g = self.fresh_args(imp)?;
+                    let pat = self.world.tys.subst(impl_self, &g);
+                    let _ = self.unify(pat, ls);
+                    if let Some((_, targs)) = self.world.impl_trait.get(&imp).cloned()
+                        && let Some(&rhs_pat) = targs.first()
+                    {
+                        let rhs_sub = self.world.tys.subst(rhs_pat, &g);
+                        let _ = self.unify(rhs_sub, r);
+                    }
+                    g
+                };
+                let tuple = self.world.tys.tuple(&generic);
+                self.set_res(expr, Res::Def(method));
+                self.set_args(expr, tuple);
+                return Ok(Tys::BOOL);
+            }
+        }
         let candidates = self.world.trait_candidates(ls, name, Some(trait_hash));
         let mut applicable = Vec::new();
         for candidate in candidates {
@@ -3232,6 +3404,13 @@ impl<'a> Cx<'a> {
         }
         if kind.is_infer() {
             if let Some(hash) = self.world.def_hash.get(&trait_def).copied()
+                && ["sized", "meta_sized", "pointee_sized", "send", "sync", "unpin", "freeze"]
+                    .iter()
+                    .any(|lang| self.world.ext.lang.get(*lang) == Some(&hash))
+            {
+                return Ok(true);
+            }
+            if let Some(hash) = self.world.def_hash.get(&trait_def).copied()
                 && ["from", "try_from"].iter().any(|name| {
                     self.world
                         .path_def(if *name == "from" {
@@ -3247,20 +3426,32 @@ impl<'a> Cx<'a> {
             }
             return Ok(false);
         }
-        if !self.is_ext(trait_def) {
-            for imp in self.world.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
-                let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
-                    continue;
-                };
-                let snapshot = self.snapshot();
-                let generic = self.fresh_args(imp)?;
-                let pattern = self.world.tys.subst(impl_self, &generic);
-                let fits = self.unify(pattern, self_ty);
-                self.rollback(snapshot);
-                if fits {
-                    return Ok(true);
+        for imp in self.world.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+            let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                continue;
+            };
+            let snapshot = self.snapshot();
+            let generic = self.fresh_args(imp)?;
+            let pattern = self.world.tys.subst(impl_self, &generic);
+            let mut fits = self.unify(pattern, self_ty);
+            if fits
+                && let Some((_, impl_args)) = self.world.impl_trait.get(&imp).cloned()
+                && impl_args.len() + 1 == args.len()
+            {
+                for (impl_arg, arg) in impl_args.iter().zip(args.iter().skip(1)) {
+                    let sub = self.world.tys.subst(*impl_arg, &generic);
+                    if !self.unify(sub, *arg) {
+                        fits = false;
+                        break;
+                    }
                 }
             }
+            self.rollback(snapshot);
+            if fits {
+                return Ok(true);
+            }
+        }
+        if !self.is_ext(trait_def) {
             return Ok(false);
         }
         let Some(trait_hash) = self.world.def_hash.get(&trait_def).copied() else {

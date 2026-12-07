@@ -16,6 +16,11 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
                 world.ty_name(ty)
             )));
         }
+    } else if !world.ext.layout_recs.is_empty()
+        && !exact_without_export(world, ty)
+        && let Some(id) = crate::import::lookup_layout(world, ty)
+    {
+        return Ok(id);
     }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;
@@ -29,7 +34,7 @@ fn exact_without_export(world: &World, ty: Ty) -> bool {
     match kind {
         K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
             let pointee = world.tys.inner(ty);
-            !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign)
+            !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign | K::Adt)
         }
         K::Tuple => world.tys.args_of(ty).is_empty(),
         K::Array => exact_without_export(world, world.tys.inner(ty)),
@@ -58,8 +63,35 @@ pub fn ptr_scalar(non_null: bool) -> Scalar {
     }
 }
 
-fn is_unsized(world: &World, ty: Ty) -> bool {
-    matches!(world.tys.kind(ty), K::Slice | K::Str | K::Dyn)
+fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match world.tys.kind(ty) {
+        K::Slice | K::Str | K::Dyn | K::Foreign => true,
+        K::Tuple => world
+            .tys
+            .args_of(ty)
+            .last()
+            .copied()
+            .is_some_and(|last| is_unsized(world, last, depth + 1)),
+        K::Adt => {
+            let def = world.tys.a(ty);
+            if world.kind(def) != crate::world::DefKind::Struct {
+                return false;
+            }
+            if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+                return matches!(world.name(def), "Path" | "OsStr" | "CStr" | "Slice");
+            }
+            let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
+                return false;
+            };
+            let args = world.tys.args_of(ty).to_vec();
+            let last_ty = world.tys.subst(last_field, &args);
+            is_unsized(world, last_ty, depth + 1)
+        }
+        _ => false,
+    }
 }
 
 fn compute(world: &mut World, ty: Ty) -> R<Layout> {
@@ -83,7 +115,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
             let pointee = world.tys.inner(ty);
             let non_null = kind.is_ref();
-            if is_unsized(world, pointee) {
+            if is_unsized(world, pointee, 0) {
                 let mut layout = Layout::scalar(ptr_scalar(non_null));
                 layout.size = 16;
                 layout.align = 8;
@@ -150,6 +182,9 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::Adt => {
             let def = world.tys.a(ty);
             let args = world.tys.args_of(ty).to_vec();
+            if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+                return unsupported("layout of an opaque extern type", NONE);
+            }
             if world.def_ty[def as usize] == Tys::ERROR {
                 return unsupported("layout of a type whose fields did not lower", NONE);
             }
@@ -160,7 +195,12 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     univariant(world, &fields, NONE, 0)?
                 }
                 crate::world::DefKind::Enum => enum_layout(world, def, &args)?,
-                _ => return unsupported("layout of a union", NONE),
+                crate::world::DefKind::Union => {
+                    let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
+                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.tys.subst(field, &args)).collect();
+                    union_layout(world, &fields)?
+                }
+                _ => return unsupported("layout of an unsupported adt", NONE),
             }
         }
         K::FnPtr => Layout::scalar(ptr_scalar(true)),
@@ -174,6 +214,23 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             variants: Vec::new(),
             flags: None,
         },
+        K::Alias => {
+            let def = world.tys.a(ty);
+            let args = world.tys.args_of(ty).to_vec();
+            if !args.is_empty() {
+                let parent = world.def_parent[def as usize];
+                let name = world.name(def).to_string();
+                if parent != NONE
+                    && let Some(&trait_hash) = world.def_hash.get(&parent)
+                    && let Some(resolved) = world.normalize_with(trait_hash, args[0], &args[1..], &name)
+                    && resolved != ty
+                {
+                    let id = layout(world, resolved)?;
+                    return Ok(world.layouts[id as usize].clone());
+                }
+            }
+            return unsupported("layout of this type", NONE);
+        }
         _ => return unsupported("layout of this type", NONE),
     })
 }
@@ -241,6 +298,38 @@ fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<
         repr,
         offsets,
         variant,
+        tag: None,
+        variants: Vec::new(),
+        flags: None,
+    })
+}
+
+fn union_layout(world: &mut World, fields: &[Ty]) -> R<Layout> {
+    let mut size = 0u64;
+    let mut align = 1u32;
+    let mut ids = Vec::with_capacity(fields.len());
+    for field in fields {
+        let id = layout(world, *field)?;
+        let lay = &world.layouts[id as usize];
+        size = size.max(lay.size);
+        align = align.max(lay.align);
+        ids.push(id);
+    }
+    let size = align_to(size, align);
+    let repr = if ids.len() == 1
+        && let Repr::Scalar(scalar) = world.layouts[ids[0] as usize].repr
+        && world.layouts[ids[0] as usize].size == size
+    {
+        Repr::Scalar(scalar)
+    } else {
+        Repr::Memory
+    };
+    Ok(Layout {
+        size,
+        align,
+        repr,
+        offsets: vec![0; fields.len()],
+        variant: NONE,
         tag: None,
         variants: Vec::new(),
         flags: None,

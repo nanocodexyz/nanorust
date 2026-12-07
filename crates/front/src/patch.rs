@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::OpenOptions;
 use std::hash::Hasher;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -82,6 +82,7 @@ struct LocalSymtab {
     str_bytes: &'static [u8],
     entsize: usize,
     cache: HashMap<Vec<u8>, Option<u64>>,
+    v0_cache: HashMap<(Vec<u8>, Vec<u8>), Vec<u64>>,
 }
 
 impl LocalSymtab {
@@ -92,6 +93,7 @@ impl LocalSymtab {
             str_bytes: &[],
             entsize: 0,
             cache: HashMap::new(),
+            v0_cache: HashMap::new(),
         }
     }
 
@@ -136,32 +138,34 @@ impl LocalSymtab {
     }
 
     fn get_v0_instantiation(&mut self, image_path: &str, name: &[u8]) -> Option<u64> {
-        if !name.starts_with(b"_R") {
-            return None;
-        }
-        let mut key = Vec::with_capacity(name.len() + 2);
-        key.extend_from_slice(name);
-        key.extend_from_slice(b"Cs");
-        if let Some(&cached) = self.cache.get(&key) {
-            return cached;
+        self.get_all_v0_instantiations(image_path, name).first().copied()
+    }
+
+    fn get_all_v0_instantiations(&mut self, image_path: &str, name: &[u8]) -> Vec<u64> {
+        let Some((base, vendor)) = v0_base_and_suffix(name) else {
+            return Vec::new();
+        };
+        let cache_key = (base.to_vec(), vendor.to_vec());
+        if let Some(cached) = self.v0_cache.get(&cache_key) {
+            return cached.clone();
         }
         if !self.loaded {
             self.loaded = true;
             let _ = self.load(image_path);
         }
         if self.entsize == 0 || self.sym_bytes.is_empty() {
-            return None;
+            return Vec::new();
         }
         let count = self.sym_bytes.len() / self.entsize;
-        let prefix_len = key.len();
-        let mut found: Option<u64> = None;
+        let base_len = base.len();
+        let mut matches: Vec<(bool, &[u8], u64)> = Vec::new();
         for i in 0..count {
             let b = i * self.entsize;
             let st_name = u32_at(self.sym_bytes, b) as usize;
-            if st_name == 0 || st_name + prefix_len >= self.str_bytes.len() {
+            if st_name == 0 || st_name + base_len > self.str_bytes.len() {
                 continue;
             }
-            if &self.str_bytes[st_name..st_name + prefix_len] != key.as_slice() {
+            if &self.str_bytes[st_name..st_name + base_len] != base {
                 continue;
             }
             let st_shndx = u16_at(self.sym_bytes, b + 6);
@@ -169,11 +173,22 @@ impl LocalSymtab {
             if st_shndx == 0 || st_shndx >= 0xff00 || st_value == 0 {
                 continue;
             }
-            found = Some(st_value);
-            break;
+            let cand = cstr(self.str_bytes, st_name);
+            if let Some(cand_vendor) = v0_instantiating_suffix(&cand[base_len..])
+                && cand_vendor == vendor
+            {
+                matches.push((cand.len() != base_len, cand, st_value));
+            }
         }
-        self.cache.insert(key, found);
-        found
+        matches.sort_unstable();
+        let mut out: Vec<u64> = Vec::with_capacity(matches.len());
+        for (_, _, addr) in matches {
+            if !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+        self.v0_cache.insert(cache_key, out.clone());
+        out
     }
 
     fn load(&mut self, image_path: &str) -> Result<(), String> {
@@ -222,6 +237,285 @@ impl LocalSymtab {
         self.entsize = entsize;
         Ok(())
     }
+}
+
+fn v0_parse_base62(s: &[u8], mut i: usize) -> Option<usize> {
+    if i >= s.len() {
+        return None;
+    }
+    if s[i] == b'_' {
+        return Some(i + 1);
+    }
+    let start = i;
+    while i < s.len() && s[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    if i == start || i >= s.len() || s[i] != b'_' {
+        return None;
+    }
+    Some(i + 1)
+}
+
+fn v0_parse_ident(s: &[u8], mut i: usize) -> Option<usize> {
+    if i < s.len() && s[i] == b'u' {
+        i += 1;
+    }
+    if i >= s.len() || !s[i].is_ascii_digit() {
+        return None;
+    }
+    let len = if s[i] == b'0' {
+        i += 1;
+        0usize
+    } else {
+        let mut n = 0usize;
+        while i < s.len() && s[i].is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add((s[i] - b'0') as usize)?;
+            i += 1;
+        }
+        n
+    };
+    if len > 0 && i < s.len() && s[i] == b'_' {
+        i += 1;
+    }
+    let end = i.checked_add(len)?;
+    if end > s.len() {
+        return None;
+    }
+    Some(end)
+}
+
+fn v0_parse_disamb(s: &[u8], i: usize) -> Option<usize> {
+    if i < s.len() && s[i] == b's' {
+        v0_parse_base62(s, i + 1)
+    } else {
+        Some(i)
+    }
+}
+
+fn v0_parse_path(s: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > 256 || i >= s.len() {
+        return None;
+    }
+    match s[i] {
+        b'C' => {
+            let i = v0_parse_disamb(s, i + 1)?;
+            v0_parse_ident(s, i)
+        }
+        b'M' => {
+            let i = v0_parse_disamb(s, i + 1)?;
+            let i = v0_parse_path(s, i, depth + 1)?;
+            v0_parse_ty(s, i, depth + 1)
+        }
+        b'X' => {
+            let i = v0_parse_disamb(s, i + 1)?;
+            let i = v0_parse_path(s, i, depth + 1)?;
+            let i = v0_parse_ty(s, i, depth + 1)?;
+            v0_parse_path(s, i, depth + 1)
+        }
+        b'Y' => {
+            let i = v0_parse_ty(s, i + 1, depth + 1)?;
+            v0_parse_path(s, i, depth + 1)
+        }
+        b'N' => {
+            if i + 1 >= s.len() || !s[i + 1].is_ascii_alphabetic() {
+                return None;
+            }
+            let i = v0_parse_path(s, i + 2, depth + 1)?;
+            let i = v0_parse_disamb(s, i)?;
+            v0_parse_ident(s, i)
+        }
+        b'I' => {
+            let mut i = v0_parse_path(s, i + 1, depth + 1)?;
+            while i < s.len() && s[i] != b'E' {
+                i = v0_parse_generic_arg(s, i, depth + 1)?;
+            }
+            if i < s.len() && s[i] == b'E' { Some(i + 1) } else { None }
+        }
+        b'B' => v0_parse_base62(s, i + 1),
+        _ => None,
+    }
+}
+
+fn v0_parse_generic_arg(s: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if i >= s.len() {
+        return None;
+    }
+    match s[i] {
+        b'L' => v0_parse_base62(s, i + 1),
+        b'K' => v0_parse_const(s, i + 1, depth + 1),
+        _ => v0_parse_ty(s, i, depth + 1),
+    }
+}
+
+fn v0_parse_ty(s: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > 256 || i >= s.len() {
+        return None;
+    }
+    match s[i] {
+        b'a' | b'b' | b'c' | b'd' | b'e' | b'f' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b'p' | b's' | b't' | b'u' | b'v'
+        | b'x' | b'y' | b'z' => Some(i + 1),
+        b'A' => {
+            let i = v0_parse_ty(s, i + 1, depth + 1)?;
+            v0_parse_const(s, i, depth + 1)
+        }
+        b'S' | b'P' | b'O' => v0_parse_ty(s, i + 1, depth + 1),
+        b'T' => {
+            let mut i = i + 1;
+            while i < s.len() && s[i] != b'E' {
+                i = v0_parse_ty(s, i, depth + 1)?;
+            }
+            if i < s.len() && s[i] == b'E' { Some(i + 1) } else { None }
+        }
+        b'R' | b'Q' => {
+            let mut i = i + 1;
+            if i < s.len() && s[i] == b'L' {
+                i = v0_parse_base62(s, i + 1)?;
+            }
+            v0_parse_ty(s, i, depth + 1)
+        }
+        b'F' => {
+            let mut i = i + 1;
+            if i < s.len() && s[i] == b'G' {
+                i = v0_parse_base62(s, i + 1)?;
+            }
+            if i < s.len() && s[i] == b'U' {
+                i += 1;
+            }
+            if i < s.len() && s[i] == b'K' {
+                i += 1;
+                if i < s.len() && s[i] == b'C' {
+                    i += 1;
+                } else {
+                    i = v0_parse_ident(s, i)?;
+                }
+            }
+            while i < s.len() && s[i] != b'E' {
+                i = v0_parse_ty(s, i, depth + 1)?;
+            }
+            if i < s.len() && s[i] == b'E' {
+                v0_parse_ty(s, i + 1, depth + 1)
+            } else {
+                None
+            }
+        }
+        b'D' => {
+            let mut i = i + 1;
+            if i < s.len() && s[i] == b'G' {
+                i = v0_parse_base62(s, i + 1)?;
+            }
+            while i < s.len() && s[i] != b'E' {
+                i = v0_parse_path(s, i, depth + 1)?;
+                while i < s.len() && s[i] == b'p' {
+                    i = v0_parse_ident(s, i + 1)?;
+                    i = v0_parse_ty(s, i, depth + 1)?;
+                }
+            }
+            if i >= s.len() || s[i] != b'E' {
+                return None;
+            }
+            i += 1;
+            if i < s.len() && s[i] == b'L' {
+                v0_parse_base62(s, i + 1)
+            } else {
+                None
+            }
+        }
+        b'W' => {
+            let i = v0_parse_ty(s, i + 1, depth + 1)?;
+            let i = v0_parse_const(s, i, depth + 1)?;
+            v0_parse_const(s, i, depth + 1)
+        }
+        _ => v0_parse_path(s, i, depth + 1),
+    }
+}
+
+fn v0_parse_const(s: &[u8], i: usize, depth: usize) -> Option<usize> {
+    if depth > 256 || i >= s.len() {
+        return None;
+    }
+    match s[i] {
+        b'p' => Some(i + 1),
+        b'B' => v0_parse_base62(s, i + 1),
+        b'A' | b'T' => {
+            let mut i = i + 1;
+            while i < s.len() && s[i] != b'E' {
+                i = v0_parse_const(s, i, depth + 1)?;
+            }
+            if i < s.len() && s[i] == b'E' { Some(i + 1) } else { None }
+        }
+        b'V' => {
+            let i = v0_parse_path(s, i + 1, depth + 1)?;
+            if i >= s.len() {
+                return None;
+            }
+            match s[i] {
+                b'U' => Some(i + 1),
+                b'T' => {
+                    let mut i = i + 1;
+                    while i < s.len() && s[i] != b'E' {
+                        i = v0_parse_const(s, i, depth + 1)?;
+                    }
+                    if i < s.len() && s[i] == b'E' { Some(i + 1) } else { None }
+                }
+                b'S' => {
+                    let mut i = i + 1;
+                    while i < s.len() && s[i] != b'E' {
+                        i = v0_parse_disamb(s, i)?;
+                        i = v0_parse_ident(s, i)?;
+                        i = v0_parse_const(s, i, depth + 1)?;
+                    }
+                    if i < s.len() && s[i] == b'E' { Some(i + 1) } else { None }
+                }
+                _ => None,
+            }
+        }
+        b'R' | b'Q' => v0_parse_const(s, i + 1, depth + 1),
+        b'a' | b'b' | b'c' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b's' | b't' | b'x' | b'y' | b'e' => {
+            let mut i = i + 1;
+            if i < s.len() && s[i] == b'n' {
+                i += 1;
+            }
+            let start = i;
+            while i < s.len() && (s[i].is_ascii_digit() || matches!(s[i], b'a'..=b'f')) {
+                i += 1;
+            }
+            if i > start && i < s.len() && s[i] == b'_' {
+                Some(i + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn v0_instantiating_suffix(rem: &[u8]) -> Option<&[u8]> {
+    if rem.is_empty() || rem[0] == b'.' || rem[0] == b'$' {
+        return Some(rem);
+    }
+    if rem[0] != b'C' && rem[0] != b'B' {
+        return None;
+    }
+    let end = v0_parse_path(rem, 0, 0)?;
+    let tail = &rem[end..];
+    if tail.is_empty() || tail[0] == b'.' || tail[0] == b'$' {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn v0_base_and_suffix(sym: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !sym.starts_with(b"_R") {
+        return None;
+    }
+    let mut i = 2;
+    while i < sym.len() && sym[i].is_ascii_digit() {
+        i += 1;
+    }
+    let end_path = v0_parse_path(sym, i, 0)?;
+    let vendor = v0_instantiating_suffix(&sym[end_path..])?;
+    Some((&sym[..end_path], vendor))
 }
 
 pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
@@ -754,6 +1048,11 @@ pub fn patch_binary_with(
                 state.symbol(name, ver).is_some_and(|r| r.kind == SYMBOL_DEFINED)
                     || state.address(name, ver).is_some()
                     || symtab.get(&image_path, name).is_some()
+                    || v0_base_and_suffix(name).is_some_and(|(base, vendor)| {
+                        vendor.is_empty()
+                            && (state.symbol(base, ver).is_some_and(|r| r.kind == SYMBOL_DEFINED) || state.address(base, ver).is_some())
+                    })
+                    || symtab.get_v0_instantiation(&image_path, name).is_some()
             });
             if !any_in_binary {
                 skip_sec[idx] = true;
@@ -889,6 +1188,19 @@ pub fn patch_binary_with(
                     };
                     (Resolved::Address(addr), Some(synth))
                 } else if let Some(addr) = symtab.get(&image_path, name) {
+                    (Resolved::Address(addr), None)
+                } else if let Some((base, vendor)) = v0_base_and_suffix(name)
+                    && vendor.is_empty()
+                    && base != name
+                    && let Some(rec) = state.symbol(base, ver)
+                    && rec.kind == SYMBOL_DEFINED
+                {
+                    (Resolved::Address(rec.value), Some(rec))
+                } else if let Some((base, vendor)) = v0_base_and_suffix(name)
+                    && vendor.is_empty()
+                    && base != name
+                    && let Some((addr, _, _)) = state.address(base, ver)
+                {
                     (Resolved::Address(addr), None)
                 } else if let Some(addr) = symtab.get_v0_instantiation(&image_path, name) {
                     (Resolved::Address(addr), None)
@@ -1053,31 +1365,50 @@ pub fn patch_binary_with(
 
     let mut patched_count = 0usize;
     for (name, new_addr) in patched_funcs {
-        let old_addr = if let Some(rec) = state.symbol(name, b"")
+        let mut old_addrs: BTreeSet<u64> = BTreeSet::new();
+        if let Some(rec) = state.symbol(name, b"")
             && rec.kind == SYMBOL_DEFINED
         {
-            rec.value
+            old_addrs.insert(rec.value);
         } else if let Some((addr, _, _)) = state.address(name, b"") {
-            addr
+            old_addrs.insert(addr);
         } else if let Some(addr) = symtab.get(&image_path, name) {
-            addr
-        } else if !require_all_symbols {
-            continue;
-        } else {
+            old_addrs.insert(addr);
+        }
+        if let Some((base, vendor)) = v0_base_and_suffix(name) {
+            if vendor.is_empty() && base != name {
+                if let Some(rec) = state.symbol(base, b"")
+                    && rec.kind == SYMBOL_DEFINED
+                {
+                    old_addrs.insert(rec.value);
+                } else if let Some((addr, _, _)) = state.address(base, b"") {
+                    old_addrs.insert(addr);
+                }
+            }
+            for addr in symtab.get_all_v0_instantiations(&image_path, name) {
+                old_addrs.insert(addr);
+            }
+        }
+        if old_addrs.is_empty() {
+            if !require_all_symbols {
+                continue;
+            }
             return Err(format!(
                 "patched function symbol not found in binary: {}",
                 String::from_utf8_lossy(name)
             ));
-        };
-        let delta = (new_addr as i64) - (old_addr as i64 + 5);
-        if delta < i32::MIN as i64 || delta > i32::MAX as i64 {
-            return Err(format!("trampoline out of range for {}", String::from_utf8_lossy(name)));
         }
-        let mut jump = [0u8; 5];
-        jump[0] = OPCODE_JUMP;
-        jump[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
-        writes.push((old_addr, jump.to_vec()));
-        patched_count += 1;
+        for old_addr in old_addrs {
+            let delta = (new_addr as i64) - (old_addr as i64 + 5);
+            if delta < i32::MIN as i64 || delta > i32::MAX as i64 {
+                return Err(format!("trampoline out of range for {}", String::from_utf8_lossy(name)));
+            }
+            let mut jump = [0u8; 5];
+            jump[0] = OPCODE_JUMP;
+            jump[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+            writes.push((old_addr, jump.to_vec()));
+            patched_count += 1;
+        }
     }
 
     let new_dyn = dyn_relative.len() + dyn_symbolic.len();

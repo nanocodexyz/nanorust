@@ -25,6 +25,7 @@ pub struct Ext {
     pub dyn_index: HashMap<u128, u32>,
     pub krates: std::collections::HashSet<String>,
     pub scope_traits: HashMap<u32, Vec<u32>>,
+    pub blanket_cache: HashMap<u128, Vec<(u16, u32)>>,
     pub inherent: HashMap<u128, Vec<(u16, u32)>>,
     pub mono_index: HashMap<u128, HashMap<Ty, (u16, u32)>>,
     pub mono_recs: Vec<u16>,
@@ -323,6 +324,20 @@ impl World {
         Some(def)
     }
 
+    pub fn def_for_rec_def(&mut self, rec_id: u16, row: u32) -> Option<u32> {
+        let rec = self.ext.recs[rec_id as usize];
+        let hash = rec.def_hash(row);
+        if let Some(def) = self.def_for_hash(hash) {
+            return Some(def);
+        }
+        let kind = map_kind(rec.def_kind(row)).unwrap_or(DefKind::Foreign);
+        let name = self.syms.intern(rec.def_name(row));
+        let def = self.add_def(kind, name, NONE, NONE);
+        self.ext.def_of_hash.insert(hash, def);
+        self.def_hash.insert(def, hash);
+        Some(def)
+    }
+
     pub fn param_kinds(&self, def: u32) -> Option<Vec<u8>> {
         let (rec_id, row) = *self.ext.def_src.get(&def)?;
         let rec = self.ext.recs[rec_id as usize];
@@ -460,6 +475,7 @@ impl World {
                 let inner = self.rec_ty(rec_id, a)?;
                 self.tys.slice(inner)
             }
+            schema::Ty::Pat => self.rec_ty(rec_id, a)?,
             schema::Ty::Array => {
                 let inner = self.rec_ty(rec_id, a)?;
                 if rec.u8(S::ConstKind, b as usize) != schema::Const::Leaf as u8 {
@@ -469,12 +485,12 @@ impl World {
                 self.tys.array(inner, len)
             }
             schema::Ty::Adt => {
-                let def = self.def_for_hash(rec.def_hash(a))?;
+                let def = self.def_for_rec_def(rec_id, a)?;
                 let args = self.rec_args(rec_id, list)?;
                 self.tys.adt(def, &args)
             }
             schema::Ty::FnDef => {
-                let def = self.def_for_hash(rec.def_hash(a))?;
+                let def = self.def_for_rec_def(rec_id, a)?;
                 let args = self.rec_args(rec_id, list)?;
                 self.tys.fn_def(def, &args)
             }
@@ -484,43 +500,35 @@ impl World {
             }
             schema::Ty::Param => self.tys.param(a),
             schema::Ty::Dynamic => {
-                let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128;
-                let mix = |h: u128, v: u128| (h ^ v).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
                 let items: Vec<u32> = rec.list(list).collect();
+                let mut preds: Vec<(u8, u128, Vec<Ty>, Option<Ty>)> = Vec::with_capacity(items.len());
                 for item in items {
-                    let (tag, pid) = untag(item);
-                    hash = mix(hash, tag as u128);
+                    let (_, pid) = untag(item);
                     let pkind = rec.u8(S::PredKind, pid as usize);
-                    hash = mix(hash, pkind as u128);
                     let pdef = rec.u32(S::PredDef, pid as usize);
-                    hash = mix(hash, rec.def_hash(pdef));
+                    let pdef_hash = rec.def_hash(pdef);
                     let plist = rec.u32(S::PredList, pid as usize);
+                    let mut pargs = Vec::new();
                     if plist != 0
-                        && let Some(pargs) = self.rec_args(rec_id, plist)
+                        && let Some(args) = self.rec_args(rec_id, plist)
                     {
-                        for arg in pargs {
-                            hash = mix(hash, arg.0 as u128);
+                        for arg in args {
+                            if self.tys.kind(arg) != K::Region {
+                                pargs.push(arg);
+                            }
                         }
                     }
                     let pterm = rec.u32(S::PredTerm, pid as usize);
-                    if pkind == schema::Pred::ExProjection as u8 {
+                    let (canon_kind, term_ty) = if pkind == schema::Pred::ExProjection as u8 {
                         let (ttag, tid) = untag(pterm);
-                        if ttag == TAG_TY
-                            && let Some(tty) = self.rec_ty(rec_id, tid)
-                        {
-                            hash = mix(hash, tty.0 as u128);
-                        }
-                    }
+                        let tty = if ttag == TAG_TY { self.rec_ty(rec_id, tid) } else { None };
+                        (1u8, tty)
+                    } else {
+                        (0u8, None)
+                    };
+                    preds.push((canon_kind, pdef_hash, pargs, term_ty));
                 }
-                let dyn_id = if let Some(&existing) = self.ext.dyn_index.get(&hash) {
-                    existing
-                } else {
-                    let next = self.ext.dyn_hashes.len() as u32;
-                    self.ext.dyn_hashes.push(hash);
-                    self.ext.dyn_index.insert(hash, next);
-                    next
-                };
-                self.tys.intern(K::Dyn, dyn_id, 0, &[])
+                self.intern_dyn(preds)
             }
             schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
                 let def = self.def_for_hash(rec.def_hash(b))?;
@@ -531,6 +539,32 @@ impl World {
         };
         self.ext.ty_memo.insert((rec_id, id), ty);
         Some(ty)
+    }
+
+    pub fn intern_dyn(&mut self, mut preds: Vec<(u8, u128, Vec<Ty>, Option<Ty>)>) -> Ty {
+        preds.sort();
+        preds.dedup();
+        let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58du128;
+        let mix = |h: u128, v: u128| (h ^ v).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+        for (pkind, pdef_hash, pargs, term) in preds {
+            hash = mix(hash, pkind as u128);
+            hash = mix(hash, pdef_hash);
+            for arg in pargs {
+                hash = mix(hash, arg.0 as u128);
+            }
+            if let Some(tty) = term {
+                hash = mix(hash, tty.0 as u128);
+            }
+        }
+        let dyn_id = if let Some(&existing) = self.ext.dyn_index.get(&hash) {
+            existing
+        } else {
+            let next = self.ext.dyn_hashes.len() as u32;
+            self.ext.dyn_hashes.push(hash);
+            self.ext.dyn_index.insert(hash, next);
+            next
+        };
+        self.tys.intern(K::Dyn, dyn_id, 0, &[])
     }
 
     pub fn ext_def_ty(&mut self, def: u32) -> Ty {
@@ -613,7 +647,10 @@ impl World {
         self.trait_candidates_keyed(ty, name, trait_filter, true)
     }
 
-    fn blanket_rows(&self, trait_hash: u128) -> Vec<(u16, u32)> {
+    fn blanket_rows(&mut self, trait_hash: u128) -> Vec<(u16, u32)> {
+        if let Some(cached) = self.ext.blanket_cache.get(&trait_hash) {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         for (id, rec) in self.ext.recs.iter().enumerate() {
             for order in rec.trait_impls(trait_hash) {
@@ -624,6 +661,7 @@ impl World {
                 }
             }
         }
+        self.ext.blanket_cache.insert(trait_hash, out.clone());
         out
     }
 
@@ -730,6 +768,28 @@ impl World {
             return Some((self.tys.arg(ty, 0), false));
         }
         let deref_trait = *self.ext.lang.get("deref")?;
+        if let Some(deref_def) = self.def_for_hash(deref_trait) {
+            let target_sym = self.syms.intern("Target");
+            for imp in self.trait_impls.get(&deref_def).cloned().unwrap_or_default() {
+                let Some(&impl_self) = self.impl_self.get(&imp) else {
+                    continue;
+                };
+                let mut binds = Vec::new();
+                if !self.match_ty(impl_self, ty, &mut binds) {
+                    continue;
+                }
+                if let Some(&assoc) = self.impl_items.get(&(imp, target_sym)) {
+                    let target = self.def_ty[assoc as usize];
+                    if !target.is_none() {
+                        let count = self.def_params[imp as usize] as usize;
+                        binds.resize(count.max(binds.len()), Tys::REGION);
+                        if !binds.iter().any(|b| b.is_none()) {
+                            return Some((self.tys.subst(target, &binds), true));
+                        }
+                    }
+                }
+            }
+        }
         let candidates = self.trait_candidates(ty, "deref", Some(deref_trait));
         let mut found = None;
         for candidate in candidates {
@@ -846,6 +906,36 @@ impl World {
     }
 
     pub fn normalize_with(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
+        if let Some(trait_def) = self.def_for_hash(trait_hash) {
+            let assoc_sym = self.syms.intern(assoc);
+            for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+                let Some(&impl_self) = self.impl_self.get(&imp) else {
+                    continue;
+                };
+                let mut binds = Vec::new();
+                if !self.match_ty(impl_self, ty, &mut binds) {
+                    continue;
+                }
+                if !trait_args.is_empty() {
+                    let impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+                    if impl_args.len() != trait_args.len()
+                        || !impl_args.iter().zip(trait_args).all(|(p, c)| self.match_ty(*p, *c, &mut binds))
+                    {
+                        continue;
+                    }
+                }
+                if let Some(&item) = self.impl_items.get(&(imp, assoc_sym)) {
+                    let target = self.def_ty[item as usize];
+                    if !target.is_none() {
+                        let count = self.def_params[imp as usize] as usize;
+                        binds.resize(count.max(binds.len()), Tys::REGION);
+                        if !binds.iter().any(|b| b.is_none()) {
+                            return Some(self.tys.subst(target, &binds));
+                        }
+                    }
+                }
+            }
+        }
         let mut found = None;
         for blanket in [false, true] {
             let rows = if blanket {
@@ -1011,10 +1101,8 @@ impl World {
                 }
             }
         }
-        if out.is_empty() {
-            for (rec_id, row) in self.blanket_rows(trait_hash) {
-                out.push((rec_id, row, true));
-            }
+        for (rec_id, row) in self.blanket_rows(trait_hash) {
+            out.push((rec_id, row, true));
         }
         out
     }
@@ -1380,25 +1468,12 @@ impl World {
         for (tuple, loc) in pairs {
             entry.entry(tuple).or_insert(loc);
         }
-        let local = self.ext.local_rec;
-        let shards = &self.ext.local_shards;
         let mut found: Vec<Ty> = match self.ext.mono_index.get(&hash) {
-            Some(index) => {
-                let local_only: Vec<Ty> = index
-                    .iter()
-                    .filter(|(args, (rec_id, _))| **args != Tys::UNIT && (Some(*rec_id) == local || shards.contains(rec_id)))
-                    .map(|(args, _)| *args)
-                    .collect();
-                if local_only.is_empty() {
-                    index
-                        .iter()
-                        .filter(|(args, _)| **args != Tys::UNIT)
-                        .map(|(args, _)| *args)
-                        .collect()
-                } else {
-                    local_only
-                }
-            }
+            Some(index) => index
+                .iter()
+                .filter(|(args, _)| **args != Tys::UNIT)
+                .map(|(args, _)| *args)
+                .collect(),
             None => Vec::new(),
         };
         found.sort();
@@ -1420,7 +1495,7 @@ impl World {
         if let Some(found) = self.ext.drop_memo.get(&ty) {
             return Some(*found);
         }
-        if self.exported && !self.layout_of.contains_key(&ty) && matches!(self.tys.kind(ty), K::Adt | K::Closure) {
+        if !self.ext.layout_recs.is_empty() && !self.layout_of.contains_key(&ty) && matches!(self.tys.kind(ty), K::Adt | K::Closure) {
             let _ = crate::import::lookup_layout(self, ty);
         }
         if let Some(id) = self.layout_of.get(&ty)
@@ -1481,7 +1556,8 @@ impl World {
                     }
                 }
             }
-            K::Param | K::Var | K::IntVar | K::FloatVar | K::Dyn | K::Closure | K::Foreign | K::Error => return None,
+            K::Dyn => true,
+            K::Param | K::Var | K::IntVar | K::FloatVar | K::Closure | K::Foreign | K::Error => return None,
             _ => false,
         };
         self.ext.drop_memo.insert(ty, result);

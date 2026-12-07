@@ -191,13 +191,7 @@ pub fn splice_crate_with_upstream(
     }
     lap(&mut phases, "check");
     let mut module = Module::new();
-    let mut ctx = Ctx {
-        fns: HashMap::new(),
-        imports: HashMap::new(),
-        datas: HashMap::new(),
-        location_datas: HashMap::new(),
-        file_names: items.files.iter().map(|file| file.path.clone()).collect(),
-    };
+    let mut ctx = Ctx::new(items.files.iter().map(|file| file.path.clone()).collect());
     let unit = crate::ty::Tys::UNIT;
     for t in &checked {
         if world.def_params[t.def as usize] != 0 || !matches!(world.kind(t.def), DefKind::Fn | DefKind::AssocFn) {

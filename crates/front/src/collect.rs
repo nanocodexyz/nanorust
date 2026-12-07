@@ -1019,7 +1019,61 @@ impl TyCx<'_> {
                 inputs.push(output);
                 Ok(world.tys.fn_ptr(&inputs, 0))
             }
-            N::TyImplTrait | N::TyDynTrait | N::TyBareTrait => unsupported("trait object or impl trait type", node),
+            N::TyDynTrait => {
+                let mut preds: Vec<(u8, u128, Vec<Ty>, Option<Ty>)> = Vec::new();
+                for child in src.children(node) {
+                    if src.kind(child) != N::TraitBound {
+                        continue;
+                    }
+                    let Some(path) = src.children(child).into_iter().find(|c| src.kind(*c) == N::Path) else {
+                        continue;
+                    };
+                    let Some((PathRes::Def(trait_def), segs)) = self.resolve_path(world, path) else {
+                        return unsupported("unresolved dyn trait bound", child);
+                    };
+                    if world.kind(trait_def) != DefKind::Trait {
+                        return unsupported("non-trait dyn bound", child);
+                    }
+                    let trait_hash = world.def_hash.get(&trait_def).copied().unwrap_or(trait_def as u128);
+                    let mut pargs = Vec::new();
+                    let mut bindings: Vec<(u128, Ty)> = Vec::new();
+                    if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
+                        for arg in src.children(generic) {
+                            let ak = src.kind(arg);
+                            if ak.category() == nanorust_syntax::Category::Ty {
+                                pargs.push(self.lower_ty(world, arg)?);
+                            } else if ak == N::Constraint {
+                                let aname = src.ident(src.lo(arg));
+                                let Some(ty_node) = src
+                                    .children(arg)
+                                    .into_iter()
+                                    .find(|c| src.kind(*c).category() == nanorust_syntax::Category::Ty)
+                                else {
+                                    return unsupported("assoc binding without type", arg);
+                                };
+                                let rhs = self.lower_ty(world, ty_node)?;
+                                let asym = world.syms.intern(aname);
+                                let adef = world
+                                    .trait_items
+                                    .get(&(trait_def, asym))
+                                    .copied()
+                                    .or_else(|| world.trait_item(trait_def, aname).map(|(d, _)| d));
+                                let ahash = adef.and_then(|d| world.def_hash.get(&d).copied()).unwrap_or(asym as u128);
+                                bindings.push((ahash, rhs));
+                            }
+                        }
+                    }
+                    preds.push((0u8, trait_hash, pargs.clone(), None));
+                    for (ahash, rhs) in bindings {
+                        preds.push((1u8, ahash, pargs.clone(), Some(rhs)));
+                    }
+                }
+                if preds.is_empty() {
+                    return unsupported("empty dyn trait type", node);
+                }
+                Ok(world.intern_dyn(preds))
+            }
+            N::TyImplTrait | N::TyBareTrait => unsupported("trait object or impl trait type", node),
             N::TyInfer => unsupported("inferred type in an item signature", node),
             _ => unsupported("type syntax", node),
         }
@@ -1237,7 +1291,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             world.def_ty[def as usize] = cx.lower_ty(world, ty_node)?;
             items_body_const(def);
         }
-        DefKind::TyAlias => {
+        DefKind::TyAlias | DefKind::AssocTy => {
             let ty_node = src
                 .children(node)
                 .into_iter()
