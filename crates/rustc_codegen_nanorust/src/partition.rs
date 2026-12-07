@@ -176,11 +176,21 @@ fn copy<'tcx>(tcx: TyCtxt<'tcx>, from: &CodegenUnit<'tcx>) -> CodegenUnit<'tcx> 
 fn split<'tcx>(tcx: TyCtxt<'tcx>, from: &CodegenUnit<'tcx>, mode: Mode, count: usize) -> Vec<CodegenUnit<'tcx>> {
     assert!((2..=BUCKETS_MAX).contains(&count));
     let keeps_internal = std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_KEEPS_INTERNAL);
+    let dedup_inlined = !keeps_internal && tcx.sess.opts.optimize == rustc_session::config::OptLevel::No;
     let mut buckets: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = vec![Vec::new(); count];
     let mut inlined: Vec<(MonoItem<'tcx>, MonoItemData)> = Vec::new();
     for (item, data) in from.items() {
         if data.inlined {
-            inlined.push((*item, *data));
+            if dedup_inlined && matches!(item, MonoItem::Fn(_)) {
+                let mut data = *data;
+                data.linkage = Linkage::LinkOnceODR;
+                data.visibility = Visibility::Hidden;
+                data.inlined = false;
+                let index = (bucket_key(tcx, *item, mode) % count as u64) as usize;
+                buckets[index].push((*item, data));
+            } else {
+                inlined.push((*item, *data));
+            }
             continue;
         }
         let mut data = *data;

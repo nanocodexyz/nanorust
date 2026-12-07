@@ -208,8 +208,9 @@ fn lower_shard<'tcx>(
 ) -> Lowered {
     let start = std::time::Instant::now();
     let queries_before = crate::module::query_nanos();
+    let use_shared = frontend_threads(tcx) > 1;
     let mut mcx = match pool {
-        Some(pool) => ModuleCx::new_with_cache(tcx, pool.take(), Some(pool.shared())),
+        Some(pool) => ModuleCx::new_with_cache(tcx, pool.take(), use_shared.then(|| pool.shared())),
         None => ModuleCx::new(tcx),
     };
     if shard > 0 {
@@ -291,12 +292,14 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     } else {
         0
     };
+    let local_pool = (pool.is_none() && ranges.len() > 1).then(|| CachePool::new(tcx));
+    let active_pool = pool.or(local_pool.as_ref());
     let start = std::time::Instant::now();
     let lowered: Vec<Lowered> = if ranges.len() == 1 {
-        vec![lower_shard(tcx, &items, 0, primary, pool)]
+        vec![lower_shard(tcx, &items, 0, primary, active_pool)]
     } else {
         rustc_data_structures::sync::par_map(ranges.into_iter().enumerate().collect::<Vec<_>>(), |(shard, range)| {
-            lower_shard(tcx, &items[range], shard, primary, pool)
+            lower_shard(tcx, &items[range], shard, primary, active_pool)
         })
     };
     let mut parts = Vec::with_capacity(lowered.len());
@@ -692,7 +695,7 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
     let mut pending: Vec<(usize, Symbol)> = units
         .iter()
-        .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
+        .filter(|cgu| !incremental || !tcx.dep_graph.is_green(&cgu.codegen_dep_node(tcx)))
         .map(|cgu| (cgu.size_estimate(), cgu.name()))
         .collect();
     if pending.len() < 2 {

@@ -337,6 +337,8 @@ pub struct LowerScratch<'tcx> {
     pub entry_params: Vec<Value>,
     pub call_results: Vec<Value>,
     pub pads: FxHashMap<BasicBlock, Block>,
+    pub terminate_pads: FxHashMap<(u8, Option<rustc_span::Span>), Block>,
+    pub empty_cleanup: Vec<bool>,
     pub const_locals: FxHashMap<rustc_middle::mir::Local, &'tcx rustc_middle::mir::ConstOperand<'tcx>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,

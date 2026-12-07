@@ -37,7 +37,9 @@ pub struct FunctionCx<'m, 'tcx> {
     pub caller_location: Option<CValue<'tcx>>,
     pub exception: Option<Variable>,
     pub pads: FxHashMap<BasicBlock, Block>,
-    pub unwind_to: Option<Block>,
+    pub terminate_pads: FxHashMap<(u8, Option<Span>), Block>,
+    pub empty_cleanup: Vec<bool>,
+    pub pending_unwind: Option<(UnwindAction, Span)>,
     pub const_locals: FxHashMap<Local, &'tcx ConstOperand<'tcx>>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
@@ -137,7 +139,127 @@ impl<'tcx> BodyScan<'_, 'tcx> {
     }
 }
 
+fn is_noop_statement(kind: &StatementKind<'_>) -> bool {
+    matches!(
+        kind,
+        StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::ConstEvalCounter
+            | StatementKind::Nop
+            | StatementKind::FakeRead(_)
+            | StatementKind::PlaceMention(_)
+            | StatementKind::BackwardIncompatibleDropHint { .. }
+            | StatementKind::AscribeUserType(..)
+            | StatementKind::Coverage(_)
+    )
+}
+
+fn compute_empty_cleanup(mir: &Body<'_>, out: &mut Vec<bool>) {
+    let n = mir.basic_blocks.len();
+    out.clear();
+    out.resize(n, false);
+    for (bb, data) in mir.basic_blocks.iter_enumerated() {
+        if !data.is_cleanup {
+            continue;
+        }
+        let mut cur = bb;
+        let mut steps = 0usize;
+        while steps < n {
+            let cur_data = &mir.basic_blocks[cur];
+            if !cur_data.is_cleanup || !cur_data.statements.iter().all(|s| is_noop_statement(&s.kind)) {
+                break;
+            }
+            match cur_data.terminator().kind {
+                TerminatorKind::UnwindResume => {
+                    out[bb.index()] = true;
+                    break;
+                }
+                TerminatorKind::Goto { target, .. } => {
+                    if out[target.index()] {
+                        out[bb.index()] = true;
+                        break;
+                    }
+                    cur = target;
+                    steps += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+fn prune_elided_cleanup_reachability(
+    mir: &Body<'_>,
+    mono_reachable: &rustc_index::bit_set::DenseBitSet<BasicBlock>,
+    empty_cleanup: &[bool],
+) -> rustc_index::bit_set::DenseBitSet<BasicBlock> {
+    let mut visited = rustc_index::bit_set::DenseBitSet::new_empty(mir.basic_blocks.len());
+    if !mono_reachable.contains(START_BLOCK) {
+        return visited;
+    }
+    let mut worklist = Vec::with_capacity(mir.basic_blocks.len().min(64));
+    visited.insert(START_BLOCK);
+    worklist.push(START_BLOCK);
+    while let Some(bb) = worklist.pop() {
+        let data = &mir.basic_blocks[bb];
+        let term = data.terminator();
+        let elided_unwind = match term.unwind() {
+            Some(UnwindAction::Cleanup(target)) if empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
+            _ => None,
+        };
+        for succ in term.successors() {
+            if !mono_reachable.contains(succ) {
+                continue;
+            }
+            if elided_unwind == Some(succ) && !data.is_cleanup {
+                continue;
+            }
+            if elided_unwind == Some(succ) && data.is_cleanup {
+                let is_normal_succ = match &term.kind {
+                    TerminatorKind::Call { target: Some(t), .. }
+                    | TerminatorKind::Drop { target: t, .. }
+                    | TerminatorKind::Assert { target: t, .. } => *t == succ,
+                    TerminatorKind::InlineAsm { targets, .. } => targets.contains(&succ),
+                    _ => false,
+                };
+                if !is_normal_succ {
+                    continue;
+                }
+            }
+            if visited.insert(succ) {
+                worklist.push(succ);
+            }
+        }
+    }
+    visited
+}
+
 impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
+    fn visit_body(&mut self, body: &Body<'tcx>) {
+        for (bb, data) in body.basic_blocks.iter_enumerated() {
+            self.visit_basic_block_data(bb, data);
+        }
+    }
+
+    fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
+        if is_noop_statement(&statement.kind) {
+            return;
+        }
+        self.super_statement(statement, location);
+    }
+
+    fn visit_source_info(&mut self, _source_info: &SourceInfo) {}
+
+    fn visit_ty(&mut self, _ty: Ty<'tcx>, _context: rustc_middle::mir::visit::TyContext) {}
+
+    fn visit_const_operand(&mut self, _constant: &ConstOperand<'tcx>, _location: Location) {}
+
+    fn visit_ty_const(&mut self, _constant: ty::Const<'tcx>, _location: Location) {}
+
+    fn visit_region(&mut self, _region: ty::Region<'tcx>, _location: Location) {}
+
+    fn visit_span(&mut self, _span: Span) {}
+
     fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
         if self.track_const
             && place.projection.is_empty()
@@ -200,6 +322,8 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     scratch.locals.clear();
     scratch.locals.reserve(mir.local_decls.len());
     scratch.pads.clear();
+    scratch.terminate_pads.clear();
+    scratch.empty_cleanup.clear();
     scratch.const_locals.clear();
     scratch.mono_tys.clear();
     scratch.call_args.clear();
@@ -227,7 +351,9 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         caller_location: None,
         exception: None,
         pads: scratch.pads,
-        unwind_to: None,
+        terminate_pads: scratch.terminate_pads,
+        empty_cleanup: scratch.empty_cleanup,
+        pending_unwind: None,
         const_locals: scratch.const_locals,
         mono_tys: scratch.mono_tys,
         call_args: scratch.call_args,
@@ -249,6 +375,8 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         blocks,
         locals,
         pads,
+        terminate_pads,
+        empty_cleanup,
         const_locals,
         mono_tys,
         call_args,
@@ -276,6 +404,8 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         entry_params,
         call_results,
         pads,
+        terminate_pads,
+        empty_cleanup,
         const_locals,
         mono_tys,
         call_args,
@@ -503,10 +633,18 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
+        if self.mcx.unwind && mir.basic_blocks.len() > 1 {
+            compute_empty_cleanup(mir, &mut self.empty_cleanup);
+        }
         let reachable = if mir.basic_blocks.len() <= 1 {
             None
         } else {
-            Some(traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance))
+            let mono = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+            if self.mcx.unwind && self.empty_cleanup.iter().any(|&v| v) {
+                Some(prune_elided_cleanup_reachability(mir, &mono, &self.empty_cleanup))
+            } else {
+                Some(mono)
+            }
         };
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             let block = self.block(bb);
@@ -1297,6 +1435,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         }
     }
 
+    pub fn resolve_unwind_pad(&mut self) -> R<Option<Block>> {
+        let Some((action, span)) = self.pending_unwind else {
+            return Ok(None);
+        };
+        self.unwind_pad(action, span)
+    }
+
     pub fn unwind_pad(&mut self, action: UnwindAction, span: Span) -> R<Option<Block>> {
         if !self.mcx.unwind {
             return Ok(None);
@@ -1304,6 +1449,9 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         match action {
             UnwindAction::Continue | UnwindAction::Unreachable => Ok(None),
             UnwindAction::Cleanup(bb) => {
+                if self.empty_cleanup.get(bb.index()).copied().unwrap_or(false) {
+                    return Ok(None);
+                }
                 if let Some(pad) = self.pads.get(&bb) {
                     return Ok(Some(*pad));
                 }
@@ -1323,12 +1471,23 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 Ok(Some(pad))
             }
             UnwindAction::Terminate(reason) => {
+                let def_id = self.mcx.require_lang_item(reason.lang_item(), span);
+                let needs_span = self.mcx.requires_caller_location(ty::InstanceKind::Item(def_id));
+                let tag = match reason {
+                    UnwindTerminateReason::Abi => 0u8,
+                    UnwindTerminateReason::InCleanup => 1u8,
+                };
+                let key = (tag, needs_span.then_some(span));
+                if let Some(pad) = self.terminate_pads.get(&key) {
+                    return Ok(Some(*pad));
+                }
                 let saved = self.b.current_block();
                 let pad = self.b.create_block();
                 self.b.append_block_param(pad, Type::Ptr);
                 self.b.set_cold(pad);
                 self.b.switch_to_block(pad);
                 self.panic_lang_item(reason.lang_item(), &[], span)?;
+                self.terminate_pads.insert(key, pad);
                 if let Some(saved) = saved {
                     self.b.switch_to_block(saved);
                 }
@@ -1349,12 +1508,12 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
     fn lower_terminator(&mut self, data: &'tcx BasicBlockData<'tcx>) -> R<()> {
         let terminator = data.terminator();
         let source_info = terminator.source_info;
-        self.unwind_to = match &terminator.kind {
-            TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } => self.unwind_pad(*unwind, source_info.span)?,
+        self.pending_unwind = match &terminator.kind {
+            TerminatorKind::Call { unwind, .. } | TerminatorKind::Drop { unwind, .. } => Some((*unwind, source_info.span)),
             _ => None,
         };
         let result = self.lower_terminator_kind(terminator, source_info);
-        self.unwind_to = None;
+        self.pending_unwind = None;
         result
     }
 
@@ -1388,10 +1547,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 }
                 let span = source_info.span;
                 let ignores_unwind = assert_ignores_unwind();
-                let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
                 self.b.switch_to_block(failure);
                 match &**msg {
                     AssertKind::BoundsCheck { len, index } => {
+                        let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
                         let len = self.lower_operand(len)?.load_scalar(self)?;
                         let index = self.lower_operand(index)?.load_scalar(self)?;
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
@@ -1408,11 +1567,13 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                         self.panic_lang_item(LangItem::PanicNullPointerDereference, &[location], span)
                     }
                     AssertKind::InvalidEnumConstruction(source) => {
+                        let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
                         let source = self.lower_operand(source)?.load_scalar(self)?;
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
                         self.panic_lang_item_unwind(LangItem::PanicInvalidEnumConstruction, &[source, location], span, pad)
                     }
                     other => {
+                        let pad = if ignores_unwind { None } else { self.unwind_pad(*unwind, span)? };
                         let location = self.caller_location(source_info)?.load_scalar(self)?;
                         self.panic_lang_item_unwind(other.panic_function(), &[location], span, pad)
                     }

@@ -446,14 +446,16 @@ fn emit_call_returns<'tcx>(
     args: &[Value],
     can_unwind: bool,
     out: &mut Vec<Value>,
-) {
-    if let (Some(pad), true) = (fx.unwind_to, can_unwind) {
+) -> R<()> {
+    let pad = if can_unwind { fx.resolve_unwind_pad()? } else { None };
+    if let Some(pad) = pad {
         let next = fx.b.create_block();
         fx.b.invoke_into(callee, args, returns, (next, &[]), (pad, &[]), out);
         fx.b.switch_to_block(next);
-        return;
+        return Ok(());
     }
     fx.b.call_with_into(callee, args, returns, out);
+    Ok(())
 }
 
 fn return_types_inline(params: &[AbiParam]) -> ([Type; 4], usize, Option<Vec<Type>>) {
@@ -751,8 +753,12 @@ pub fn lower_call<'tcx>(
         None => &ret_inline[..ret_len],
     };
     let mut results = std::mem::take(&mut fx.call_results);
-    emit_call_returns(fx, callee, ret_slice, &call_args, fn_abi.can_unwind, &mut results);
+    let call_res = emit_call_returns(fx, callee, ret_slice, &call_args, fn_abi.can_unwind, &mut results);
     fx.call_args = call_args;
+    if let Err(e) = call_res {
+        fx.call_results = results;
+        return Err(e);
+    }
     match &ret_abi.mode {
         PassMode::Ignore => {}
         PassMode::Direct(_) if matches!(ret_abi.layout.backend_repr, BackendRepr::SimdVector { .. }) => {
@@ -852,8 +858,9 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
             let sig = fx.mcx.signature_of(fn_abi)?;
             let sig_id = fx.mcx.module.add_sig(sig);
             let mut results = std::mem::take(&mut fx.call_results);
-            emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind, &mut results);
+            let call_res = emit_call_returns(fx, Callee::Indirect(sig_id), &[], &[drop_fn, ptr], fn_abi.can_unwind, &mut results);
             fx.call_results = results;
+            call_res?;
             fx.b.jump(target, &[]);
             Ok(())
         }
@@ -888,9 +895,10 @@ pub fn lower_drop<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, source_info: mir::SourceI
                 }
             };
             let mut results = std::mem::take(&mut fx.call_results);
-            emit_call_returns(fx, Callee::Direct(func), &[], &call_args, fn_abi.can_unwind, &mut results);
+            let call_res = emit_call_returns(fx, Callee::Direct(func), &[], &call_args, fn_abi.can_unwind, &mut results);
             fx.call_args = call_args;
             fx.call_results = results;
+            call_res?;
             fx.b.jump(target, &[]);
             Ok(())
         }
