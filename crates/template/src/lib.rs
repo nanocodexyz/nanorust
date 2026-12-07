@@ -1676,29 +1676,45 @@ impl Function<'_> {
             }
             InstData::Return { args } => {
                 let sig = self.signature;
+                let values = self.body.list(args);
                 let mut locs = std::mem::take(&mut e.locs);
                 classify(&sig.returns, RETURNS_MAX, RETURNS_MAX, &mut locs);
-                for ((value, ret), loc) in self.body.list(args).iter().zip(&sig.returns).zip(&locs) {
+                for (value, loc) in values.iter().zip(&locs) {
                     match *loc {
-                        Loc::Int(r) => {
-                            self.load_reg_arg(e, if r == 0 { REG_RAX } else { REG_RDX }, *value, ret.kind)?;
+                        Loc::Int(_) => {
+                            if matches!(self.def(e, *value), Def::Add(..)) {
+                                self.materialize(e, *value);
+                            }
                         }
-                        Loc::IntPair(..) => {
+                        Loc::IntPair(..) | Loc::Float(_) | Loc::Vector(_) => {
                             self.materialize(e, *value);
-                            let from = self.v(*value);
-                            e.put(Shape::ArgLoad, REG_RAX, 3, [from, 0, 0, 0], 0, None);
-                            e.put(Shape::ArgLoad, REG_RDX, 3, [from + 8, 0, 0, 0], 0, None);
-                        }
-                        Loc::Float(x) => {
-                            self.materialize(e, *value);
-                            e.put(Shape::FloatLoad, x, 0, [self.v(*value), 0, 0, 0], 0, None);
-                        }
-                        Loc::Vector(x) => {
-                            self.materialize(e, *value);
-                            e.put(Shape::VecLoad, x, 0, [self.v(*value), 0, 0, 0], 0, None);
                         }
                         Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) | Loc::ByVal { .. } => {
                             unreachable!("two returns fit registers")
+                        }
+                    }
+                }
+                for pass in 0..2 {
+                    for ((value, ret), loc) in values.iter().zip(&sig.returns).zip(&locs) {
+                        match (*loc, pass) {
+                            (Loc::Int(r), 0) if r != 0 => {
+                                self.load_reg_arg(e, REG_RDX, *value, ret.kind)?;
+                            }
+                            (Loc::Float(x), 0) => {
+                                e.put(Shape::FloatLoad, x, 0, [self.v(*value), 0, 0, 0], 0, None);
+                            }
+                            (Loc::Vector(x), 0) => {
+                                e.put(Shape::VecLoad, x, 0, [self.v(*value), 0, 0, 0], 0, None);
+                            }
+                            (Loc::Int(0), 1) => {
+                                self.load_reg_arg(e, REG_RAX, *value, ret.kind)?;
+                            }
+                            (Loc::IntPair(..), 1) => {
+                                let from = self.v(*value);
+                                e.put(Shape::ArgLoad, REG_RAX, 3, [from, 0, 0, 0], 0, None);
+                                e.put(Shape::ArgLoad, REG_RDX, 3, [from + 8, 0, 0, 0], 0, None);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1706,12 +1722,11 @@ impl Function<'_> {
                 if let Some(sret) = self.sret {
                     e.put(Shape::ArgLoad, REG_RAX, 3, [self.slot(sret), 0, 0, 0], 0, None);
                 }
+                e.pending = None;
                 if e.frameless {
-                    e.settle();
                     e.code.push(RET);
                     e.rax = None;
                 } else {
-                    e.settle();
                     e.code.extend_from_slice(&[0xc9, 0xc3]);
                     e.rax = None;
                 }
