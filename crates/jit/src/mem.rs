@@ -1,7 +1,14 @@
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::JitError;
 
 pub const ARENA_BYTES_DEFAULT: usize = 256 * 1024 * 1024;
 pub const PAGE_BYTES_FALLBACK: usize = 4096;
+
+static CACHED_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 const PROT_NONE: i32 = 0x0;
 const PROT_READ: i32 = 0x1;
@@ -19,11 +26,61 @@ unsafe extern "C" {
 }
 
 pub fn page_bytes() -> usize {
+    let cached = CACHED_PAGE_BYTES.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
     let raw = unsafe { sysconf(SC_PAGESIZE) };
-    if raw > 0 && (raw as usize).is_power_of_two() {
+    let val = if raw > 0 && (raw as usize).is_power_of_two() {
         raw as usize
     } else {
         PAGE_BYTES_FALLBACK
+    };
+    CACHED_PAGE_BYTES.store(val, Ordering::Relaxed);
+    val
+}
+
+pub struct MappedFile {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for MappedFile {}
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    pub fn open(path: &Path) -> std::io::Result<MappedFile> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len == 0 {
+            return Ok(MappedFile {
+                ptr: std::ptr::null_mut(),
+                len: 0,
+            });
+        }
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr.is_null() || ptr as usize == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(MappedFile { ptr, len })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = munmap(self.ptr, self.len);
+            }
+        }
     }
 }
 

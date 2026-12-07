@@ -1,72 +1,179 @@
-use std::collections::BTreeMap;
-
 use crate::JitError;
 
-pub const ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
-const HEADER_BYTES: usize = 60;
-const NAME_FIELD_BYTES: usize = 16;
+const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+const ARCHIVE_MAGIC: &[u8; 8] = AR_MAGIC;
+const THIN_MAGIC: &[u8; 8] = b"!<thin>\n";
+const HEADER_LEN: usize = 60;
+const HEADER_BYTES: usize = HEADER_LEN;
 const SHORT_NAME_BYTES_MAX: usize = 15;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
+#[derive(Clone)]
 pub struct ArchiveMember<'a> {
     pub name: String,
-    pub header_offset: usize,
     pub bytes: &'a [u8],
+    pub header_offset: usize,
 }
 
 pub struct Archive<'a> {
     pub members: Vec<ArchiveMember<'a>>,
-    pub index: BTreeMap<String, usize>,
     pub indexed: bool,
+    symtab: Option<(&'a [u8], bool)>,
+    built: bool,
+    entries: Vec<(&'a [u8], u32)>,
+    slots: Vec<u32>,
 }
 
-fn archive_err(reason: impl Into<String>) -> JitError {
-    JitError::ElfInvalid { reason: reason.into() }
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+impl<'a> Archive<'a> {
+    pub fn lookup(&mut self, name: &str) -> Option<usize> {
+        if !self.built {
+            self.build_index();
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let key = name.as_bytes();
+        let mask = self.slots.len() - 1;
+        let mut slot = (fnv1a(key) as usize) & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == u32::MAX {
+                return None;
+            }
+            let (stored, member) = self.entries[entry as usize];
+            if stored == key {
+                return Some(member as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    pub fn insert_symbol(&mut self, key: &'a [u8], member: usize) {
+        self.built = true;
+        if self.slots.is_empty() {
+            self.slots = vec![u32::MAX; 64];
+        } else if (self.entries.len() + 1) * 2 > self.slots.len() {
+            let new_cap = (self.slots.len() * 2).max(64);
+            self.rehash(new_cap);
+        }
+        self.insert_raw(key, member as u32);
+    }
+
+    fn insert_raw(&mut self, key: &'a [u8], member: u32) {
+        let mask = self.slots.len() - 1;
+        let mut slot = (fnv1a(key) as usize) & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == u32::MAX {
+                let idx = self.entries.len() as u32;
+                self.entries.push((key, member));
+                self.slots[slot] = idx;
+                return;
+            }
+            if self.entries[entry as usize].0 == key {
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rehash(&mut self, cap: usize) {
+        let mut slots = vec![u32::MAX; cap];
+        let mask = cap - 1;
+        for (idx, &(key, _)) in self.entries.iter().enumerate() {
+            let mut slot = (fnv1a(key) as usize) & mask;
+            while slots[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = idx as u32;
+        }
+        self.slots = slots;
+    }
+
+    fn build_index(&mut self) {
+        self.built = true;
+        let Some((data, is_64)) = self.symtab else {
+            return;
+        };
+        let entry_len = if is_64 { 8 } else { 4 };
+        if data.len() < entry_len {
+            return;
+        }
+        let count = if is_64 {
+            u64::from_be_bytes(data[..8].try_into().expect("8")) as usize
+        } else {
+            u32::from_be_bytes(data[..4].try_into().expect("4")) as usize
+        };
+        let Some(offsets_end) = entry_len.checked_add(count.saturating_mul(entry_len)) else {
+            return;
+        };
+        if offsets_end > data.len() || count == 0 {
+            return;
+        }
+        let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
+        self.entries.reserve(count);
+        self.slots = vec![u32::MAX; cap];
+        let mut name_pos = offsets_end;
+        let mut last_off = usize::MAX;
+        let mut last_member = None;
+        for entry in 0..count {
+            let off_at = entry_len + entry * entry_len;
+            let member_off = if is_64 {
+                u64::from_be_bytes(data[off_at..off_at + 8].try_into().expect("8")) as usize
+            } else {
+                u32::from_be_bytes(data[off_at..off_at + 4].try_into().expect("4")) as usize
+            };
+            if name_pos >= data.len() {
+                break;
+            }
+            let nul = data[name_pos..].iter().position(|&b| b == 0).unwrap_or(data.len() - name_pos);
+            let name = &data[name_pos..name_pos + nul];
+            name_pos = (name_pos + nul + 1).min(data.len());
+            if name.is_empty() {
+                continue;
+            }
+            let member = if member_off == last_off {
+                last_member
+            } else {
+                last_off = member_off;
+                last_member = self.members.binary_search_by_key(&member_off, |m| m.header_offset).ok();
+                last_member
+            };
+            if let Some(m) = member {
+                self.insert_raw(name, m as u32);
+            }
+        }
+    }
 }
 
 pub fn is_archive(bytes: &[u8]) -> bool {
-    bytes.starts_with(ARCHIVE_MAGIC)
+    bytes.len() >= 8 && &bytes[..8] == AR_MAGIC
 }
 
-enum SymbolTable<'a> {
-    Gnu32(&'a [u8]),
-    Gnu64(&'a [u8]),
+fn ar_err(msg: impl Into<String>) -> JitError {
+    JitError::ElfInvalid { reason: msg.into() }
 }
 
-fn read_be(bytes: &[u8], at: usize, width: usize) -> Result<usize, JitError> {
-    let field = bytes
-        .get(at..at + width)
-        .ok_or_else(|| archive_err("archive symbol table truncated"))?;
-    let mut value = 0u64;
-    for &byte in field {
-        value = (value << 8) | u64::from(byte);
-    }
-    usize::try_from(value).map_err(|_| archive_err("archive symbol table offset overflow"))
+fn parse_decimal(field: &[u8]) -> Result<usize, JitError> {
+    let text = std::str::from_utf8(field)
+        .map_err(|_| ar_err("archive header field is not UTF-8".to_string()))?
+        .trim();
+    text.parse::<usize>()
+        .map_err(|_| ar_err(format!("invalid archive decimal field '{text}'")))
 }
 
-fn decode_symbol_table(table: &[u8], width: usize, by_offset: &BTreeMap<usize, usize>) -> Result<BTreeMap<String, usize>, JitError> {
-    let count = read_be(table, 0, width)?;
-    let names_at = width
-        .checked_add(
-            count
-                .checked_mul(width)
-                .ok_or_else(|| archive_err("archive symbol count overflow"))?,
-        )
-        .ok_or_else(|| archive_err("archive symbol count overflow"))?;
-    if names_at > table.len() {
-        return Err(archive_err("archive symbol table truncated"));
-    }
-    let mut names = table[names_at..].split(|&b| b == 0);
-    let mut index = BTreeMap::new();
-    for entry in 0..count {
-        let offset = read_be(table, width + entry * width, width)?;
-        let name = names.next().ok_or_else(|| archive_err("archive symbol names truncated"))?;
-        let Some(&member) = by_offset.get(&offset) else {
-            return Err(archive_err(format!("archive symbol points at offset {offset} with no member")));
-        };
-        let name = String::from_utf8_lossy(name).into_owned();
-        index.entry(name).or_insert(member);
-    }
-    Ok(index)
+fn is_elf_object(bytes: &[u8]) -> bool {
+    bytes.len() >= 18 && &bytes[..4] == b"ELF" && bytes[4] == 2 && bytes[5] == 1 && u16::from_le_bytes([bytes[16], bytes[17]]) == 1
 }
 
 pub fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchiveMember<'_>>, JitError> {
@@ -74,93 +181,104 @@ pub fn parse_archive(bytes: &[u8]) -> Result<Vec<ArchiveMember<'_>>, JitError> {
 }
 
 pub fn parse_archive_indexed(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
-    if !is_archive(bytes) {
-        return Err(archive_err("not a Unix archive"));
+    if bytes.len() >= 8 && &bytes[..8] == THIN_MAGIC {
+        return Err(ar_err("thin archives are not supported".to_string()));
     }
-    let mut pos = ARCHIVE_MAGIC.len();
-    let mut strtab: &[u8] = &[];
-    let mut symbols: Option<SymbolTable<'_>> = None;
+    if !is_archive(bytes) {
+        return Err(ar_err("not an ar archive".to_string()));
+    }
+    let mut pos = 8usize;
+    let mut long_names: Option<&[u8]> = None;
+    let mut symtab: Option<(&[u8], bool)> = None;
     let mut members = Vec::new();
-    while pos + HEADER_BYTES <= bytes.len() {
+    while pos + HEADER_LEN <= bytes.len() {
         let header_offset = pos;
-        let hdr = &bytes[pos..pos + HEADER_BYTES];
-        if &hdr[58..60] != b"\x60\n" {
-            return Err(archive_err(format!("invalid archive member header magic at offset {pos}")));
+        let hdr = &bytes[pos..pos + HEADER_LEN];
+        if &hdr[58..60] != b"`\n" {
+            return Err(ar_err(format!("corrupt ar member header magic at offset {pos}")));
         }
-        let raw_name = std::str::from_utf8(&hdr[0..NAME_FIELD_BYTES])
-            .map_err(|_| archive_err("non-UTF8 archive member name"))?
-            .trim_end_matches(' ');
-        let size_str = std::str::from_utf8(&hdr[48..58])
-            .map_err(|_| archive_err("non-UTF8 archive member size"))?
-            .trim();
-        let size = size_str
-            .parse::<usize>()
-            .map_err(|_| archive_err(format!("invalid archive member size {size_str:?}")))?;
-        let data_start = pos + HEADER_BYTES;
+        let raw_name = &hdr[0..16];
+        let size = parse_decimal(&hdr[48..58])?;
+        let data_start = pos + HEADER_LEN;
         let data_end = data_start
             .checked_add(size)
-            .ok_or_else(|| archive_err("archive member size overflow"))?;
+            .ok_or_else(|| ar_err("archive member size overflow".to_string()))?;
         if data_end > bytes.len() {
-            return Err(archive_err("truncated archive member"));
+            return Err(ar_err(format!("archive member extends past EOF ({data_end} > {})", bytes.len())));
         }
-        let mut payload = &bytes[data_start..data_end];
+        let mut data = &bytes[data_start..data_end];
         pos = data_end + (size & 1);
-        match raw_name {
-            "/" => {
-                symbols = Some(SymbolTable::Gnu32(payload));
-                continue;
+
+        let trimmed = std::str::from_utf8(raw_name)
+            .map_err(|_| ar_err("archive member name not UTF-8".to_string()))?
+            .trim_end_matches(' ');
+
+        if trimmed == "/" {
+            if symtab.is_none() {
+                symtab = Some((data, false));
             }
-            "/SYM64/" => {
-                symbols = Some(SymbolTable::Gnu64(payload));
-                continue;
-            }
-            "__.SYMDEF" | "__.SYMDEF SORTED" => continue,
-            "//" => {
-                strtab = payload;
-                continue;
-            }
-            _ => {}
+            continue;
         }
-        let name = if let Some(rest) = raw_name.strip_prefix("#1/") {
-            let name_len = rest
+        if trimmed == "/SYM64/" {
+            symtab = Some((data, true));
+            continue;
+        }
+        if trimmed == "//" {
+            long_names = Some(data);
+            continue;
+        }
+        if trimmed == "__.SYMDEF" || trimmed == "__.SYMDEF SORTED" {
+            continue;
+        }
+
+        let name = if let Some(rest) = trimmed.strip_prefix("#1/") {
+            let nlen = rest
                 .parse::<usize>()
-                .map_err(|_| archive_err(format!("invalid BSD archive extended name length {rest:?}")))?;
-            if name_len > payload.len() {
-                return Err(archive_err("truncated BSD archive extended name"));
+                .map_err(|_| ar_err(format!("bad BSD long name length '{trimmed}'")))?;
+            if nlen > data.len() {
+                return Err(ar_err("BSD long name past member end".to_string()));
             }
-            let name_bytes = &payload[..name_len];
-            payload = &payload[name_len..];
-            let trimmed = match name_bytes.iter().position(|&b| b == 0) {
-                Some(end) => &name_bytes[..end],
-                None => name_bytes,
-            };
-            String::from_utf8_lossy(trimmed).into_owned()
-        } else if let Some(rest) = raw_name.strip_prefix('/') {
+            let nbytes = &data[..nlen];
+            let end = nbytes.iter().position(|&b| b == 0).unwrap_or(nlen);
+            let s = String::from_utf8_lossy(&nbytes[..end]).into_owned();
+            data = &data[nlen..];
+            s
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
             let off = rest
+                .trim_end_matches('/')
                 .parse::<usize>()
-                .map_err(|_| archive_err(format!("invalid GNU archive name offset {rest:?}")))?;
-            if off >= strtab.len() {
-                return Err(archive_err("archive name offset past string table"));
+                .map_err(|_| ar_err(format!("bad GNU long name offset '{trimmed}'")))?;
+            let table = long_names.ok_or_else(|| ar_err("GNU long name without // table".to_string()))?;
+            if off >= table.len() {
+                return Err(ar_err("GNU long name offset out of range".to_string()));
             }
-            let tail = &strtab[off..];
-            let end = tail.iter().position(|&b| b == b'\n' || b == b'/').unwrap_or(tail.len());
-            String::from_utf8_lossy(&tail[..end]).into_owned()
+            let tail = &table[off..];
+            let end = tail.iter().position(|&b| b == b'\n' || b == 0).unwrap_or(tail.len());
+            let slice = &tail[..end];
+            let slice = slice.strip_suffix(b"/").unwrap_or(slice);
+            String::from_utf8_lossy(slice).into_owned()
         } else {
-            raw_name.trim_end_matches('/').to_string()
+            trimmed.trim_end_matches('/').to_string()
         };
+
+        if !is_elf_object(data) {
+            continue;
+        }
         members.push(ArchiveMember {
             name,
+            bytes: data,
             header_offset,
-            bytes: payload,
         });
     }
-    let by_offset: BTreeMap<usize, usize> = members.iter().enumerate().map(|(at, m)| (m.header_offset, at)).collect();
-    let (index, indexed) = match symbols {
-        Some(SymbolTable::Gnu32(table)) => (decode_symbol_table(table, 4, &by_offset)?, true),
-        Some(SymbolTable::Gnu64(table)) => (decode_symbol_table(table, 8, &by_offset)?, true),
-        None => (BTreeMap::new(), false),
-    };
-    Ok(Archive { members, index, indexed })
+    let indexed = symtab.is_some();
+    Ok(Archive {
+        members,
+        indexed,
+        symtab,
+        built: false,
+        entries: Vec::new(),
+        slots: Vec::new(),
+    })
 }
 
 pub fn build_archive(entries: &[(&str, &[u8])], symbols: &[(&str, usize)]) -> Vec<u8> {

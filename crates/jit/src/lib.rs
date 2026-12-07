@@ -27,7 +27,7 @@ use trampoline::{
 };
 
 pub use elf::{ElfModule, ElfStats, ElfSymbolInfo, PatchReport, is_relocatable_object, is_shared_object};
-pub use mem::ARENA_BYTES_DEFAULT;
+pub use mem::{ARENA_BYTES_DEFAULT, MappedFile};
 
 pub const DEFAULT_TIER_UP_THRESHOLD: u64 = 64;
 const IR_BINARY_MAGIC: &[u8; 8] = b"NRIRBIN1";
@@ -985,45 +985,46 @@ impl Engine {
         let funcs_len = module.funcs.len();
         let mut arena = Arena::reserve(config.arena_bytes)?;
         let tables_count = funcs_len.max(1);
-        let (slot_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicUsize>())?;
-        let (impl_slot_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicUsize>())?;
-        let (heat_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicU64>())?;
-        let (countdown_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicI64>())?;
-        let slot_table = slot_ptr as *mut AtomicUsize;
-        let impl_slot_table = impl_slot_ptr as *mut AtomicUsize;
-        let heat_table = heat_ptr as *mut AtomicU64;
-        let countdown_table = countdown_ptr as *mut AtomicI64;
+        let slot_bytes = tables_count * std::mem::size_of::<AtomicUsize>();
+        let impl_slot_off = slot_bytes.next_multiple_of(8);
+        let heat_off = (impl_slot_off + slot_bytes).next_multiple_of(8);
+        let heat_bytes = tables_count * std::mem::size_of::<AtomicU64>();
+        let countdown_off = (heat_off + heat_bytes).next_multiple_of(8);
+        let countdown_bytes = tables_count * std::mem::size_of::<AtomicI64>();
+        let (tables_ptr, _) = arena.alloc_rw(countdown_off + countdown_bytes)?;
+        let slot_table = tables_ptr as *mut AtomicUsize;
+        let impl_slot_table = unsafe { tables_ptr.add(impl_slot_off) } as *mut AtomicUsize;
+        let heat_table = unsafe { tables_ptr.add(heat_off) } as *mut AtomicU64;
+        let countdown_table = unsafe { tables_ptr.add(countdown_off) } as *mut AtomicI64;
+
         let stub_count = funcs_len.max(1);
+        let invoke_code = build_invoke_trampoline();
+        let error_code: [u8; 5] = [0x31, 0xc0, 0x31, 0xd2, 0xc3];
+        let error_off = invoke_code.len().next_multiple_of(16);
+        let entry_off = (error_off + error_code.len()).next_multiple_of(16);
         let entry_bytes = stub_count * ENTRY_STUB_BYTES;
-        let (entry_ptr, entry_aligned) = arena.alloc_rw(entry_bytes)?;
-        let entry_base = entry_ptr as usize;
+        let common_stub_reserve = 256usize;
+        let lazy_off = (entry_off + entry_bytes).next_multiple_of(16);
+        let lazy_region_bytes = common_stub_reserve + stub_count * LAZY_STUB_BYTES;
+        let gate_off = (lazy_off + lazy_region_bytes).next_multiple_of(16);
+        let gate_region_reserve = common_stub_reserve + stub_count * TIER_GATE_STUB_BYTES;
+        let stubs_total = gate_off + gate_region_reserve;
+        let (stubs_ptr, stubs_aligned) = arena.alloc_rw(stubs_total)?;
+        let stubs_base = stubs_ptr as usize;
+        let entry_base = stubs_base + entry_off;
+        let lazy_base = stubs_base + lazy_off;
+        let gate_base = stubs_base + gate_off;
         let mut stub_addrs = vec![0usize; funcs_len];
+        let mut tier_gate_stub_addrs = vec![0usize; funcs_len];
         for (idx, func) in module.funcs.iter().enumerate() {
             if func.body.is_some() {
                 stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
+                tier_gate_stub_addrs[idx] = gate_base + common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
             }
         }
-        let invoke_code = build_invoke_trampoline();
-        let error_code: [u8; 5] = [0x31, 0xc0, 0x31, 0xd2, 0xc3];
-        let (util_ptr, util_aligned) = arena.alloc_rw(invoke_code.len() + 16 + error_code.len())?;
-        let util_slice = unsafe { std::slice::from_raw_parts_mut(util_ptr, invoke_code.len() + 16 + error_code.len()) };
-        util_slice[..invoke_code.len()].copy_from_slice(&invoke_code);
-        let error_off = invoke_code.len().next_multiple_of(16);
-        util_slice[error_off..error_off + error_code.len()].copy_from_slice(&error_code);
-        arena.seal_rx(util_ptr, util_aligned)?;
-        let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(util_ptr as usize) };
-        let error_stub = util_ptr as usize + error_off;
+        let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(stubs_base) };
+        let error_stub = stubs_base + error_off;
         let (data_addrs, tls_desc_addrs) = materialize_datas(&module, &mut arena, &stub_addrs, &custom_symbols, engine_id)?;
-        let gate_region_reserve = 256 + stub_count * TIER_GATE_STUB_BYTES;
-        let (gate_ptr, gate_aligned) = arena.alloc_rw(gate_region_reserve)?;
-        let gate_base = gate_ptr as usize;
-        let mut tier_gate_stub_addrs = vec![0usize; funcs_len];
-        let common_enqueue_stub_off = 256usize;
-        for (idx, func) in module.funcs.iter().enumerate() {
-            if func.body.is_some() {
-                tier_gate_stub_addrs[idx] = gate_base + common_enqueue_stub_off + idx * TIER_GATE_STUB_BYTES;
-            }
-        }
         let generations = (0..funcs_len).map(|_| AtomicU64::new(0)).collect();
         let threshold = config.auto_tier_up_threshold.unwrap_or(0);
         let inner = Box::into_raw(Box::new(EngineInner {
@@ -1068,30 +1069,24 @@ impl Engine {
         let engine = Engine { inner };
         {
             let inner_ref = unsafe { &*engine.inner };
-            let mut state = inner_ref.state.lock().expect("jit engine lock");
+            let state = inner_ref.state.lock().expect("jit engine lock");
             let common_code = build_common_lazy_trampoline(engine.inner as usize, jit_resolve as *const () as usize);
             let common_enqueue_code = build_common_lazy_trampoline(engine.inner as usize, jit_enqueue_tier_up as *const () as usize);
-            assert!(
-                common_enqueue_code.len() <= common_enqueue_stub_off,
-                "enqueue trampoline fits reserve"
-            );
-            let gate_slice = unsafe { std::slice::from_raw_parts_mut(gate_ptr, gate_region_reserve) };
-            gate_slice[..common_enqueue_code.len()].copy_from_slice(&common_enqueue_code);
-            let lazy_region_bytes = common_code.len().next_multiple_of(16) + stub_count * LAZY_STUB_BYTES;
-            let (lazy_ptr, lazy_aligned) = state.arena.alloc_rw(lazy_region_bytes)?;
-            let lazy_base = lazy_ptr as usize;
-            let lazy_stubs_off = common_code.len().next_multiple_of(16);
-            let lazy_slice = unsafe { std::slice::from_raw_parts_mut(lazy_ptr, lazy_region_bytes) };
-            lazy_slice[..common_code.len()].copy_from_slice(&common_code);
-            let entry_slice = unsafe { std::slice::from_raw_parts_mut(entry_ptr, entry_bytes) };
+            assert!(common_code.len() <= common_stub_reserve, "lazy trampoline fits reserve");
+            assert!(common_enqueue_code.len() <= common_stub_reserve, "enqueue trampoline fits reserve");
+            let stubs_slice = unsafe { std::slice::from_raw_parts_mut(stubs_ptr, stubs_total) };
+            stubs_slice[..invoke_code.len()].copy_from_slice(&invoke_code);
+            stubs_slice[error_off..error_off + error_code.len()].copy_from_slice(&error_code);
+            stubs_slice[lazy_off..lazy_off + common_code.len()].copy_from_slice(&common_code);
+            stubs_slice[gate_off..gate_off + common_enqueue_code.len()].copy_from_slice(&common_enqueue_code);
             for idx in 0..funcs_len {
                 if inner_ref.stub_addrs[idx] == 0 {
                     continue;
                 }
-                let lazy_off = lazy_stubs_off + idx * LAZY_STUB_BYTES;
-                let lazy_addr = lazy_base + lazy_off;
+                let local_lazy_off = common_stub_reserve + idx * LAZY_STUB_BYTES;
+                let lazy_addr = lazy_base + local_lazy_off;
                 write_lazy_stub(
-                    &mut lazy_slice[lazy_off..lazy_off + LAZY_STUB_BYTES],
+                    &mut stubs_slice[lazy_off + local_lazy_off..lazy_off + local_lazy_off + LAZY_STUB_BYTES],
                     lazy_addr,
                     idx as u32,
                     lazy_base,
@@ -1107,14 +1102,14 @@ impl Engine {
                     (*countdown_table.add(idx)).store(0, Ordering::Relaxed);
                 }
                 write_entry_stub(
-                    &mut entry_slice[idx * ENTRY_STUB_BYTES..(idx + 1) * ENTRY_STUB_BYTES],
+                    &mut stubs_slice[entry_off + idx * ENTRY_STUB_BYTES..entry_off + (idx + 1) * ENTRY_STUB_BYTES],
                     inner_ref.stub_addrs[idx],
                     heat_addr,
                     slot_addr,
                 );
-                let gate_off = common_enqueue_stub_off + idx * TIER_GATE_STUB_BYTES;
+                let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
                 write_tier_gate_stub(
-                    &mut gate_slice[gate_off..gate_off + TIER_GATE_STUB_BYTES],
+                    &mut stubs_slice[gate_off + local_gate_off..gate_off + local_gate_off + TIER_GATE_STUB_BYTES],
                     inner_ref.tier_gate_stub_addrs[idx],
                     countdown_addr,
                     impl_slot_addr,
@@ -1122,9 +1117,7 @@ impl Engine {
                     idx as u32,
                 );
             }
-            state.arena.seal_rx(lazy_ptr, lazy_aligned)?;
-            state.arena.seal_rx(entry_ptr, entry_aligned)?;
-            state.arena.seal_rx(gate_ptr, gate_aligned)?;
+            state.arena.seal_rx(stubs_ptr, stubs_aligned)?;
         }
         Ok(engine)
     }

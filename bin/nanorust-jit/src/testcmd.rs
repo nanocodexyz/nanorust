@@ -7,7 +7,7 @@ use std::time::{Instant, UNIX_EPOCH};
 use nanorust_ir::{Module, decode_module, parse_module};
 use nanorust_jit::archive::is_archive;
 use nanorust_jit::testing::{ElfTestSuite, HashCache, IrTestSuite, TestCase, TestOutcome};
-use nanorust_jit::{ElfModule, Engine, is_relocatable_object, is_shared_object};
+use nanorust_jit::{ElfModule, Engine, MappedFile, is_relocatable_object, is_shared_object};
 
 #[derive(Clone, Debug, Default)]
 pub struct TestOptions {
@@ -120,29 +120,30 @@ fn collect_input_stamps(paths: &[PathBuf]) -> BTreeMap<String, (u64, u64)> {
 }
 
 pub fn run_inputs(inputs: &[Vec<u8>], cache: &mut HashCache, options: &TestOptions) -> Result<TestReport, String> {
-    let labeled: Vec<(String, Vec<u8>)> = inputs
+    let labels: Vec<String> = (0..inputs.len()).map(|idx| format!("input_{idx}")).collect();
+    let slices: Vec<(&str, &[u8])> = labels
         .iter()
-        .enumerate()
-        .map(|(idx, bytes)| (format!("input_{idx}"), bytes.clone()))
+        .zip(inputs.iter())
+        .map(|(label, bytes)| (label.as_str(), bytes.as_slice()))
         .collect();
-    run_labeled_inputs(&labeled, cache, options)
+    run_labeled_slices(&slices, cache, options)
 }
 
-pub fn run_labeled_inputs(inputs: &[(String, Vec<u8>)], cache: &mut HashCache, options: &TestOptions) -> Result<TestReport, String> {
+pub fn run_labeled_slices(inputs: &[(&str, &[u8])], cache: &mut HashCache, options: &TestOptions) -> Result<TestReport, String> {
     let started = Instant::now();
     if inputs.is_empty() {
         return Err("nanorust-jit test requires at least one input".to_string());
     }
-    if inputs.len() == 1 && !is_relocatable_object(&inputs[0].1) && !is_archive(&inputs[0].1) {
-        return run_ir_input(&inputs[0].1, cache, options, started);
+    if inputs.len() == 1 && !is_relocatable_object(inputs[0].1) && !is_archive(inputs[0].1) {
+        return run_ir_input(inputs[0].1, cache, options, started);
     }
     let mut objects: Vec<(&str, &[u8])> = Vec::new();
     let mut archives: Vec<(&str, &[u8])> = Vec::new();
-    for (label, bytes) in inputs {
+    for &(label, bytes) in inputs {
         if is_archive(bytes) {
-            archives.push((label.as_str(), bytes.as_slice()));
+            archives.push((label, bytes));
         } else if is_relocatable_object(bytes) {
-            objects.push((label.as_str(), bytes.as_slice()));
+            objects.push((label, bytes));
         } else {
             return Err(format!("input {label} is neither an ELF object nor an archive"));
         }
@@ -301,14 +302,14 @@ fn run_ir_input(bytes: &[u8], cache: &mut HashCache, options: &TestOptions, star
     })
 }
 
-fn run_entry_harness(inputs: &[(String, Vec<u8>)], shared_libs: &[PathBuf], entry: &str, filter: Option<&str>) -> Result<(), String> {
+fn run_entry_harness(inputs: &[(&str, &[u8])], shared_libs: &[PathBuf], entry: &str, filter: Option<&str>) -> Result<(), String> {
     let mut objects: Vec<&[u8]> = Vec::new();
     let mut archives: Vec<&[u8]> = Vec::new();
-    for (label, bytes) in inputs {
+    for &(label, bytes) in inputs {
         if is_archive(bytes) {
-            archives.push(bytes.as_slice());
+            archives.push(bytes);
         } else if is_relocatable_object(bytes) {
-            objects.push(bytes.as_slice());
+            objects.push(bytes);
         } else {
             return Err(format!("input {label} is neither an ELF object nor an archive"));
         }
@@ -421,15 +422,16 @@ pub fn cmd_test(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut inputs = Vec::with_capacity(input_paths.len());
+    let mut mapped = Vec::with_capacity(input_paths.len());
     for path in &input_paths {
-        let bytes = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
-        inputs.push((path.to_string_lossy().into_owned(), bytes));
+        let file = MappedFile::open(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        mapped.push((path.to_string_lossy().into_owned(), file));
     }
+    let inputs: Vec<(&str, &[u8])> = mapped.iter().map(|(label, file)| (label.as_str(), file.as_bytes())).collect();
     if let Some(entry) = options.entry.as_deref() {
         return run_entry_harness(&inputs, &options.shared_libs, entry, options.filter.as_deref());
     }
-    let report = run_labeled_inputs(&inputs, &mut cache, &options)?;
+    let report = run_labeled_slices(&inputs, &mut cache, &options)?;
     if let Some(path) = cache_path.as_deref()
         && !options.list_only
     {

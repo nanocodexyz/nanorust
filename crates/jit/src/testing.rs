@@ -279,7 +279,7 @@ impl HashCache {
     }
 }
 
-fn combine(name: &str, mut keys: Vec<Key>, mut leaves: Vec<String>) -> Key {
+fn combine(name: &str, mut keys: Vec<Key>, mut leaves: Vec<&str>) -> Key {
     keys.sort_unstable();
     leaves.sort_unstable();
     leaves.dedup();
@@ -331,7 +331,7 @@ impl IrTestSuite {
                     .clone();
                 match key {
                     Some(key) => keys.push(key),
-                    None => leaves.push(ir_symbol_name(module, node).to_string()),
+                    None => leaves.push(ir_symbol_name(module, node)),
                 }
                 for edge in edges {
                     if seen.insert(edge) {
@@ -429,35 +429,51 @@ fn ir_node(module: &Module, node: SymbolRef, keyer: &mut Keyer, context: &KeyCon
 
 type Node = (u32, u32);
 
-#[derive(Clone)]
-enum Edge {
+#[derive(Clone, Copy)]
+enum Edge<'a> {
     Node(Node),
-    Leaf(String),
+    Leaf(&'a str),
 }
 
 struct Unit<'a> {
     bytes: &'a [u8],
-    parsed: ParsedObject,
+    parsed: ParsedObject<'a>,
     relas_by_section: Vec<Vec<usize>>,
+    sec_global_syms: Vec<Vec<u32>>,
     eh_extra: BTreeMap<usize, Vec<usize>>,
 }
 
 impl<'a> Unit<'a> {
     fn new(bytes: &'a [u8]) -> Result<Unit<'a>, JitError> {
         let parsed = parse_elf(bytes)?;
-        let mut relas_by_section = vec![Vec::new(); parsed.sections.len()];
+        let sec_count = parsed.sections.len();
+        let mut relas_by_section = vec![Vec::new(); sec_count];
         for (idx, rela) in parsed.relas.iter().enumerate() {
             if let Some(list) = relas_by_section.get_mut(rela.target_section) {
                 list.push(idx);
             }
         }
         for list in &mut relas_by_section {
-            list.sort_by_key(|&idx| parsed.relas[idx].offset);
+            if list.len() > 1 && !list.is_sorted_by_key(|&idx| parsed.relas[idx].offset) {
+                list.sort_by_key(|&idx| parsed.relas[idx].offset);
+            }
+        }
+        let mut sec_global_syms = vec![Vec::new(); sec_count];
+        for (idx, sym) in parsed.symbols.iter().enumerate() {
+            if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+                && sym.shndx != SHN_UNDEF
+                && sym.shndx < SHN_LORESERVE
+                && !sym.name.is_empty()
+                && let Some(list) = sec_global_syms.get_mut(sym.shndx as usize)
+            {
+                list.push(idx as u32);
+            }
         }
         let mut unit = Unit {
             bytes,
             parsed,
             relas_by_section,
+            sec_global_syms,
             eh_extra: BTreeMap::new(),
         };
         unit.index_eh_frames();
@@ -487,6 +503,9 @@ impl<'a> Unit<'a> {
             }
             let data = self.section_bytes(sec);
             let relas = &self.relas_by_section[sec];
+            if relas.is_empty() {
+                continue;
+            }
             let mut records: Vec<(usize, usize, bool)> = Vec::new();
             let mut at = 0usize;
             while at + 8 <= data.len() {
@@ -499,17 +518,25 @@ impl<'a> Unit<'a> {
                 records.push((at, end.min(data.len()), id == EH_CIE_ID));
                 at = end;
             }
-            let record_of = |offset: usize| records.iter().position(|&(start, end, _)| offset >= start && offset < end);
+            if records.is_empty() {
+                continue;
+            }
             let mut cie_relas: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
             let mut fde_relas: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut cursor = 0usize;
             for &rela_idx in relas {
                 let offset = self.parsed.relas[rela_idx].offset;
-                let Some(record) = record_of(offset) else { continue };
-                let start = records[record].0;
-                if records[record].2 {
+                while cursor < records.len() && records[cursor].1 <= offset {
+                    cursor += 1;
+                }
+                if cursor >= records.len() || offset < records[cursor].0 {
+                    continue;
+                }
+                let (start, _, is_cie) = records[cursor];
+                if is_cie {
                     cie_relas.entry(start).or_default().push(rela_idx);
                 } else {
-                    fde_relas.entry(record).or_default().push(rela_idx);
+                    fde_relas.entry(cursor).or_default().push(rela_idx);
                 }
             }
             for (record, list) in fde_relas {
@@ -554,14 +581,18 @@ pub struct ElfTestSuite<'a> {
     archives: Vec<Archive<'a>>,
     archive_labels: Vec<String>,
     shared_libs: Vec<PathBuf>,
-    pulled: BTreeMap<(usize, usize), Option<usize>>,
-    defs: BTreeMap<String, Def>,
-    comdat_seen: BTreeSet<String>,
+    pulled: Vec<Vec<Option<usize>>>,
+    pulled_count: usize,
+    defs: BTreeMap<&'a str, Def>,
+    comdat_seen: BTreeSet<&'a str>,
     discarded: Vec<Vec<bool>>,
     init_nodes: Vec<Node>,
-    edges: BTreeMap<Node, Vec<Edge>>,
-    content: BTreeMap<Node, Key>,
-    own: BTreeMap<Node, Key>,
+    edges: Vec<Vec<Option<Vec<Edge<'a>>>>>,
+    content: Vec<Vec<Option<Key>>>,
+    own: Vec<Vec<Option<Key>>>,
+    own_count: usize,
+    seen_stamp: Vec<Vec<u32>>,
+    seen_gen: u32,
     tests: Vec<TestCase>,
     test_symbols: Vec<String>,
     reached: Vec<Vec<Node>>,
@@ -650,10 +681,10 @@ fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String
     if main_secs.is_empty() {
         return Vec::new();
     }
-    let mut sec_func_sym: BTreeMap<usize, String> = BTreeMap::new();
+    let mut sec_func_sym: BTreeMap<usize, &str> = BTreeMap::new();
     for sym in &unit.parsed.symbols {
         if sym.kind == STT_FUNC && sym.shndx != SHN_UNDEF && sym.shndx < SHN_LORESERVE && !sym.name.is_empty() && sym.value == 0 {
-            sec_func_sym.entry(sym.shndx as usize).or_insert_with(|| sym.name.clone());
+            sec_func_sym.entry(sym.shndx as usize).or_insert(sym.name);
         }
     }
     let mut found = Vec::new();
@@ -688,9 +719,9 @@ fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String
                     (name.starts_with(".text.") && !name.contains("assert_test_result")).then_some(target)
                 })
                 .unwrap_or(closure_sec);
-            if let Some(sym_name) = sec_func_sym.get(&target_sec) {
+            if let Some(&sym_name) = sec_func_sym.get(&target_sec) {
                 let display = demangle_rust_leaf(sym_name);
-                found.push((display, sym_name.clone(), (unit_idx as u32, target_sec as u32)));
+                found.push((display, sym_name.to_string(), (unit_idx as u32, target_sec as u32)));
             }
         }
     }
@@ -715,14 +746,18 @@ impl<'a> ElfTestSuite<'a> {
             archives: Vec::with_capacity(archives.len()),
             archive_labels: Vec::with_capacity(archives.len()),
             shared_libs: shared_libs.to_vec(),
-            pulled: BTreeMap::new(),
+            pulled: Vec::with_capacity(archives.len()),
+            pulled_count: 0,
             defs: BTreeMap::new(),
             comdat_seen: BTreeSet::new(),
             discarded: Vec::with_capacity(objects.len()),
             init_nodes: Vec::new(),
-            edges: BTreeMap::new(),
-            content: BTreeMap::new(),
-            own: BTreeMap::new(),
+            edges: Vec::with_capacity(objects.len()),
+            content: Vec::with_capacity(objects.len()),
+            own: Vec::with_capacity(objects.len()),
+            own_count: 0,
+            seen_stamp: Vec::with_capacity(objects.len()),
+            seen_gen: 0,
             tests: Vec::new(),
             test_symbols: Vec::new(),
             reached: Vec::new(),
@@ -730,15 +765,12 @@ impl<'a> ElfTestSuite<'a> {
             reached_inputs: Vec::new(),
         };
         for &(label, bytes) in objects {
-            suite.units.push(Unit::new(bytes)?);
-            suite.unit_labels.push(label.to_string());
-            let unit_idx = suite.units.len() - 1;
-            suite.register_unit_comdat_and_defs(unit_idx);
+            suite.push_unit(Unit::new(bytes)?, label.to_string());
         }
         for &(label, bytes) in archives {
             let mut parsed = archive::parse_archive_indexed(bytes)?;
             if !parsed.indexed {
-                let mut index = BTreeMap::new();
+                let mut syms: Vec<(&'a [u8], usize)> = Vec::new();
                 for (member_idx, member) in parsed.members.iter().enumerate() {
                     if !member.bytes.starts_with(&ELF_MAGIC) {
                         continue;
@@ -746,13 +778,16 @@ impl<'a> ElfTestSuite<'a> {
                     let object = parse_elf(member.bytes)?;
                     for sym in &object.symbols {
                         if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && sym.shndx != SHN_UNDEF && !sym.name.is_empty() {
-                            index.entry(sym.name.clone()).or_insert(member_idx);
+                            syms.push((sym.name.as_bytes(), member_idx));
                         }
                     }
                 }
-                parsed.index = index;
+                for (key, member_idx) in syms {
+                    parsed.insert_symbol(key, member_idx);
+                }
                 parsed.indexed = true;
             }
+            suite.pulled.push(vec![None; parsed.members.len()]);
             suite.archives.push(parsed);
             suite.archive_labels.push(label.to_string());
         }
@@ -770,12 +805,12 @@ impl<'a> ElfTestSuite<'a> {
             for sym in &unit.parsed.symbols {
                 if sym.bind == STB_GLOBAL
                     && sym.kind == STT_FUNC
-                    && is_test_name(&sym.name)
+                    && is_test_name(sym.name)
                     && sym.shndx != SHN_UNDEF
                     && sym.shndx < SHN_LORESERVE
                     && !suite.discarded[unit_idx][sym.shndx as usize]
                 {
-                    roots.push((sym.name.clone(), sym.name.clone(), (unit_idx as u32, sym.shndx)));
+                    roots.push((sym.name.to_string(), sym.name.to_string(), (unit_idx as u32, sym.shndx)));
                 }
             }
         }
@@ -832,40 +867,51 @@ impl<'a> ElfTestSuite<'a> {
             .collect()
     }
 
+    fn push_unit(&mut self, unit: Unit<'a>, label: String) -> usize {
+        let sec_count = unit.parsed.sections.len();
+        self.units.push(unit);
+        self.unit_labels.push(label);
+        self.edges.push(vec![None; sec_count]);
+        self.content.push(vec![None; sec_count]);
+        self.own.push(vec![None; sec_count]);
+        self.seen_stamp.push(vec![0; sec_count]);
+        let unit_idx = self.units.len() - 1;
+        self.register_unit_comdat_and_defs(unit_idx);
+        unit_idx
+    }
+
     fn collect_reach_metadata(&self, nodes: &[Node]) -> (Vec<String>, Vec<String>) {
-        let mut node_set: BTreeSet<Node> = nodes.iter().copied().collect();
-        let mut syms: BTreeSet<String> = BTreeSet::new();
-        let mut inputs: BTreeSet<String> = BTreeSet::new();
-        let mut touched_units: BTreeSet<usize> = BTreeSet::new();
-        for &(u, _) in &node_set {
-            touched_units.insert(u as usize);
-        }
-        for &u in &touched_units {
-            if let Some(label) = self.unit_labels.get(u)
-                && !label.is_empty()
-            {
-                inputs.insert(label.clone());
-            }
-            for sym in &self.units[u].parsed.symbols {
-                if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
-                    && sym.shndx != SHN_UNDEF
-                    && sym.shndx < SHN_LORESERVE
-                    && !sym.name.is_empty()
-                    && node_set.contains(&(u as u32, sym.shndx))
+        let mut syms: BTreeSet<&str> = BTreeSet::new();
+        let mut inputs: BTreeSet<&str> = BTreeSet::new();
+        let mut unit_seen = vec![false; self.units.len()];
+        for &(u, sec) in nodes {
+            let u = u as usize;
+            if !unit_seen[u] {
+                unit_seen[u] = true;
+                if let Some(label) = self.unit_labels.get(u)
+                    && !label.is_empty()
                 {
-                    syms.insert(sym.name.clone());
+                    inputs.insert(label.as_str());
+                }
+            }
+            let unit = &self.units[u];
+            if let Some(list) = unit.sec_global_syms.get(sec as usize) {
+                for &sym_idx in list {
+                    syms.insert(unit.parsed.symbols[sym_idx as usize].name);
                 }
             }
         }
-        node_set.clear();
-        (syms.into_iter().collect(), inputs.into_iter().collect())
+        (
+            syms.into_iter().map(str::to_string).collect(),
+            inputs.into_iter().map(str::to_string).collect(),
+        )
     }
 
     pub fn stats(&self) -> ElfSuiteStats {
         ElfSuiteStats {
             units: self.units.len(),
-            members_pulled: self.pulled.values().filter(|unit| unit.is_some()).count(),
-            sections_keyed: self.own.len(),
+            members_pulled: self.pulled_count,
+            sections_keyed: self.own_count,
         }
     }
 
@@ -876,7 +922,7 @@ impl<'a> ElfTestSuite<'a> {
             if !group.is_comdat || group.signature.is_empty() {
                 continue;
             }
-            if !self.comdat_seen.insert(group.signature.clone()) {
+            if !self.comdat_seen.insert(group.signature) {
                 for &member in &group.members {
                     if let Some(slot) = disc.get_mut(member) {
                         *slot = true;
@@ -901,10 +947,10 @@ impl<'a> ElfTestSuite<'a> {
                 node: (unit_idx as u32, sym.shndx),
                 strong,
             };
-            match self.defs.get(&sym.name) {
+            match self.defs.get(sym.name) {
                 Some(existing) if existing.strong || !strong => {}
                 _ => {
-                    self.defs.insert(sym.name.clone(), def);
+                    self.defs.insert(sym.name, def);
                 }
             }
         }
@@ -915,22 +961,21 @@ impl<'a> ElfTestSuite<'a> {
             return Ok(Some(def.node));
         }
         for archive_idx in 0..self.archives.len() {
-            let Some(&member_idx) = self.archives[archive_idx].index.get(name) else {
+            let Some(member_idx) = self.archives[archive_idx].lookup(name) else {
                 continue;
             };
-            if self.pulled.contains_key(&(archive_idx, member_idx)) {
+            if self.pulled[archive_idx][member_idx].is_some() {
                 continue;
             }
             let bytes = self.archives[archive_idx].members[member_idx].bytes;
             if !bytes.starts_with(&ELF_MAGIC) {
-                self.pulled.insert((archive_idx, member_idx), None);
+                self.pulled[archive_idx][member_idx] = Some(usize::MAX);
                 continue;
             }
-            self.units.push(Unit::new(bytes)?);
-            self.unit_labels.push(self.archive_labels[archive_idx].clone());
-            let unit_idx = self.units.len() - 1;
-            self.pulled.insert((archive_idx, member_idx), Some(unit_idx));
-            self.register_unit_comdat_and_defs(unit_idx);
+            let label = self.archive_labels[archive_idx].clone();
+            let unit_idx = self.push_unit(Unit::new(bytes)?, label);
+            self.pulled[archive_idx][member_idx] = Some(unit_idx);
+            self.pulled_count += 1;
             if let Some(def) = self.defs.get(name) {
                 return Ok(Some(def.node));
             }
@@ -938,13 +983,13 @@ impl<'a> ElfTestSuite<'a> {
         Ok(None)
     }
 
-    fn node_edges(&mut self, node: Node) -> Result<Vec<Edge>, JitError> {
-        if let Some(edges) = self.edges.get(&node) {
-            return Ok(edges.clone());
-        }
+    fn ensure_node_edges(&mut self, node: Node) -> Result<(), JitError> {
         let unit_idx = node.0 as usize;
         let sec = node.1 as usize;
-        let mut targets: Vec<(String, Option<usize>, bool)> = Vec::new();
+        if self.edges[unit_idx][sec].is_some() {
+            return Ok(());
+        }
+        let mut targets: Vec<(&'a str, Option<usize>, bool)> = Vec::new();
         {
             let unit = &self.units[unit_idx];
             let extra = unit.eh_extra.get(&sec).map(Vec::as_slice).unwrap_or(&[]);
@@ -956,18 +1001,18 @@ impl<'a> ElfTestSuite<'a> {
                 let local_sec = unit.symbol_section(rela.sym_idx);
                 let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
                 if sym.shndx == SHN_COMMON {
-                    targets.push((sym.name.clone(), None, false));
+                    targets.push((sym.name, None, false));
                 } else if global {
-                    targets.push((sym.name.clone(), local_sec, true));
+                    targets.push((sym.name, local_sec, true));
                 } else if let Some(local) = local_sec {
-                    targets.push((String::new(), Some(local), false));
+                    targets.push(("", Some(local), false));
                 }
             }
         }
         let mut edges = Vec::with_capacity(targets.len());
         for (name, local, global) in targets {
             if global {
-                match self.resolve(&name)? {
+                match self.resolve(name)? {
                     Some(target) => edges.push(Edge::Node(target)),
                     None => match local {
                         Some(local) => edges.push(Edge::Node((node.0, local as u32))),
@@ -982,24 +1027,26 @@ impl<'a> ElfTestSuite<'a> {
                 edges.push(Edge::Leaf(name));
             }
         }
-        self.edges.insert(node, edges.clone());
-        Ok(edges)
+        self.edges[unit_idx][sec] = Some(edges);
+        Ok(())
     }
 
     fn content_key(&mut self, node: Node) -> Key {
-        if let Some(&key) = self.content.get(&node) {
+        let u = node.0 as usize;
+        let s = node.1 as usize;
+        if let Some(key) = self.content[u][s] {
             return key;
         }
-        let unit = &self.units[node.0 as usize];
-        let section = &unit.parsed.sections[node.1 as usize];
+        let unit = &self.units[u];
+        let section = &unit.parsed.sections[s];
         let mut buf = Vec::with_capacity(section.size + 32);
         buf.extend_from_slice(&section.flags.to_le_bytes());
         buf.extend_from_slice(&section.kind.to_le_bytes());
         buf.extend_from_slice(&(section.align as u64).to_le_bytes());
         buf.extend_from_slice(&(section.size as u64).to_le_bytes());
-        buf.extend_from_slice(unit.section_bytes(node.1 as usize));
+        buf.extend_from_slice(unit.section_bytes(s));
         let key = digest(&buf);
-        self.content.insert(node, key);
+        self.content[u][s] = Some(key);
         key
     }
 
@@ -1032,28 +1079,32 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     fn own_key(&mut self, node: Node) -> Key {
-        if let Some(&key) = self.own.get(&node) {
+        let u = node.0 as usize;
+        let s = node.1 as usize;
+        if let Some(key) = self.own[u][s] {
             return key;
         }
         if self.is_merge(node) {
-            let flags = self.units[node.0 as usize].parsed.sections[node.1 as usize].flags;
+            let flags = self.units[u].parsed.sections[s].flags;
             let mut buf = b"merge".to_vec();
             buf.extend_from_slice(&flags.to_le_bytes());
             let key = digest(&buf);
-            self.own.insert(node, key);
+            self.own[u][s] = Some(key);
+            self.own_count += 1;
             return key;
         }
         let mut buf = Vec::new();
         buf.extend_from_slice(&self.content_key(node).to_bytes());
-        let relas = self.units[node.0 as usize].relas_by_section[node.1 as usize].clone();
-        for rela_idx in relas {
+        let rela_len = self.units[u].relas_by_section[s].len();
+        for pos in 0..rela_len {
+            let rela_idx = self.units[u].relas_by_section[s][pos];
             let (offset, r_type, addend, sym_idx) = {
-                let rela = &self.units[node.0 as usize].parsed.relas[rela_idx];
+                let rela = &self.units[u].parsed.relas[rela_idx];
                 (rela.offset, rela.r_type, rela.addend, rela.sym_idx)
             };
             buf.extend_from_slice(&(offset as u64).to_le_bytes());
             buf.extend_from_slice(&r_type.to_le_bytes());
-            let unit = &self.units[node.0 as usize];
+            let unit = &self.units[u];
             let Some(sym) = unit.parsed.symbols.get(sym_idx) else { continue };
             let local = unit.symbol_section(sym_idx);
             if sym.bind != STB_LOCAL && !sym.name.is_empty() {
@@ -1090,26 +1141,46 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         let key = digest(&buf);
-        self.own.insert(node, key);
+        self.own[u][s] = Some(key);
+        self.own_count += 1;
         key
     }
 
     fn reach(&mut self, name: &str, root: Node) -> Result<(Key, Vec<Node>), JitError> {
-        let mut seen: BTreeSet<Node> = BTreeSet::from([root]);
-        let mut queue = VecDeque::from([root]);
+        self.seen_gen = self.seen_gen.wrapping_add(1);
+        if self.seen_gen == 0 {
+            for row in &mut self.seen_stamp {
+                row.fill(0);
+            }
+            self.seen_gen = 1;
+        }
+        let stamp = self.seen_gen;
+        let mut nodes = Vec::new();
+        let mut queue = VecDeque::new();
+        self.seen_stamp[root.0 as usize][root.1 as usize] = stamp;
+        nodes.push(root);
+        queue.push_back(root);
         for &init_node in &self.init_nodes {
-            if seen.insert(init_node) {
+            let slot = &mut self.seen_stamp[init_node.0 as usize][init_node.1 as usize];
+            if *slot != stamp {
+                *slot = stamp;
+                nodes.push(init_node);
                 queue.push_back(init_node);
             }
         }
         let mut keys = Vec::new();
-        let mut leaves = Vec::new();
+        let mut leaves: Vec<&'a str> = Vec::new();
         while let Some(node) = queue.pop_front() {
             keys.push(self.own_key(node));
-            for edge in self.node_edges(node)? {
-                match edge {
+            self.ensure_node_edges(node)?;
+            let edge_count = self.edges[node.0 as usize][node.1 as usize].as_ref().expect("edges").len();
+            for idx in 0..edge_count {
+                match self.edges[node.0 as usize][node.1 as usize].as_ref().expect("edges")[idx] {
                     Edge::Node(next) => {
-                        if seen.insert(next) {
+                        let slot = &mut self.seen_stamp[next.0 as usize][next.1 as usize];
+                        if *slot != stamp {
+                            *slot = stamp;
+                            nodes.push(next);
                             queue.push_back(next);
                         }
                     }
@@ -1117,7 +1188,8 @@ impl<'a> ElfTestSuite<'a> {
                 }
             }
         }
-        Ok((combine(name, keys, leaves), seen.into_iter().collect()))
+        nodes.sort_unstable();
+        Ok((combine(name, keys, leaves), nodes))
     }
 
     pub fn load(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
