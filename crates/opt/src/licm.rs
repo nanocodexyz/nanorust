@@ -481,7 +481,8 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
         let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.calls, &candidates);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
-                && promote(body, &cfg, lp, &in_loop, pre, &defined_in)
+                && (promote(body, &cfg, lp, &in_loop, pre, &defined_in)
+                    || forward_loop_loads(body, &cfg, &memory, lp, &in_loop, pre, &defined_in, noalias, &params))
             {
                 return (true, true);
             }
@@ -506,7 +507,7 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
         insts.push(term);
         changed = true;
     }
-    (changed, false)
+    (changed, changed)
 }
 
 #[derive(Clone, Copy)]
@@ -696,6 +697,198 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             body.layout.push(exit);
         }
         return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_loop_loads(
+    body: &mut Body,
+    cfg: &Cfg,
+    memory: &Memory,
+    lp: &Loop,
+    in_loop: &[bool],
+    pre: Block,
+    defined_in: &[u32],
+    noalias: &[Option<u32>],
+    params: &[Value],
+) -> bool {
+    if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
+        return false;
+    }
+    let preds = cfg.preds(lp.header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let latch = if preds[0] == pre {
+        preds[1]
+    } else if preds[1] == pre {
+        preds[0]
+    } else {
+        return false;
+    };
+    if !in_loop[latch.index()] {
+        return false;
+    }
+    let pre_term = match body.terminator(pre) {
+        Some(t) if matches!(body.insts[t.index()], InstData::Jump { .. }) => t,
+        _ => return false,
+    };
+    let Some(latch_term) = body.terminator(latch) else {
+        return false;
+    };
+    if matches!(body.insts[latch_term.index()], InstData::Invoke { .. }) {
+        return false;
+    }
+    let mut pre_call = None;
+    crate::cfg::for_each_successor(body, pre_term, |call| {
+        if body.block_calls[call.index()].block == lp.header {
+            pre_call = Some(call);
+        }
+    });
+    let mut latch_call = None;
+    let mut latch_count = 0;
+    crate::cfg::for_each_successor(body, latch_term, |call| {
+        if body.block_calls[call.index()].block == lp.header {
+            latch_call = Some(call);
+            latch_count += 1;
+        }
+    });
+    let (Some(pre_call), Some(latch_call)) = (pre_call, latch_call) else {
+        return false;
+    };
+    if latch_count != 1 {
+        return false;
+    }
+    let mut stores: Vec<(Block, Inst, Loc, Type, Value)> = Vec::new();
+    let mut has_calls = false;
+    for &block in &lp.blocks {
+        for &inst in &body.blocks[block.index()].insts {
+            match body.insts[inst.index()] {
+                InstData::Store { flags, offset, args } => {
+                    if flags.volatile {
+                        return false;
+                    }
+                    let ty = body.value_type(args[0]);
+                    let (root, base) = root_of(body, args[1], i64::from(offset));
+                    stores.push((
+                        block,
+                        inst,
+                        Loc {
+                            root,
+                            offset: base,
+                            size: ty.bytes(),
+                        },
+                        ty,
+                        args[0],
+                    ));
+                }
+                InstData::Call { .. } | InstData::Invoke { .. } => {
+                    has_calls = true;
+                }
+                InstData::Memcpy { .. }
+                | InstData::Memmove { .. }
+                | InstData::Memset { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. } => return false,
+                InstData::Load { flags, .. } if flags.volatile => return false,
+                _ => {}
+            }
+        }
+    }
+    if stores.is_empty() {
+        return false;
+    }
+    let invariant = |value: Value| -> bool {
+        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+        block_of == u32::MAX || !in_loop[block_of as usize]
+    };
+    let header_insts = body.blocks[lp.header.index()].insts.clone();
+    let mut saw_trap = false;
+    for &inst in &header_insts {
+        let data = body.insts[inst.index()];
+        if let InstData::Load { ty, flags, offset, addr } = data
+            && !flags.volatile
+            && invariant(addr)
+        {
+            let (root, base) = root_of(body, addr, i64::from(offset));
+            let dereferenceable = match root {
+                Root::Value(value) => params.iter().zip(noalias).any(|(param, facts)| {
+                    *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
+                }),
+                Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+                _ => false,
+            };
+            if saw_trap && !dereferenceable {
+                continue;
+            }
+            let loc = Loc {
+                root,
+                offset: base,
+                size: ty.bytes(),
+            };
+            if has_calls && memory.call_clobbers(loc) {
+                continue;
+            }
+            let mut matched_store: Option<(Block, Value)> = None;
+            let mut ok = true;
+            for &(sblock, _, sloc, sty, sval) in &stores {
+                if !memory.may_alias(loc, sloc) {
+                    continue;
+                }
+                if sloc.root == loc.root && sloc.offset == loc.offset && sty == ty && matched_store.is_none() {
+                    matched_store = Some((sblock, sval));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let Some((sblock, sval)) = matched_store else {
+                continue;
+            };
+            if !cfg.dominates(sblock, latch) {
+                continue;
+            }
+            if sblock == lp.header {
+                let load_pos = header_insts.iter().position(|i| *i == inst).unwrap();
+                let store_pos = header_insts
+                    .iter()
+                    .position(|i| matches!(body.insts[i.index()], InstData::Store { .. }) && stores.iter().any(|(_, si, _, _, _)| si == i))
+                    .unwrap_or(usize::MAX);
+                if store_pos < load_pos {
+                    continue;
+                }
+            }
+            let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+            let init = body.append_inst(pre, InstData::Load { ty, flags, offset, addr }, &[ty]);
+            let init_val = body.inst_results(init)[0];
+            body.blocks[pre.index()].insts.push(term);
+            let phi = body.append_block_param(lp.header, ty);
+            let mut pre_args = body.block_call_args(pre_call).to_vec();
+            pre_args.push(init_val);
+            set_call(body, pre_call, lp.header, &pre_args);
+            let mut latch_args = body.block_call_args(latch_call).to_vec();
+            latch_args.push(sval);
+            set_call(body, latch_call, lp.header, &latch_args);
+            let old_val = body.inst_results(inst)[0];
+            body.blocks[lp.header.index()].insts.retain(|i| *i != inst);
+            let mut repl = crate::util::Repl::new(body);
+            repl.set(old_val, phi);
+            repl.apply(body);
+            return true;
+        }
+        if matches!(data, InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }) {
+            break;
+        }
+        if can_trap(body, &data) {
+            saw_trap = true;
+        }
     }
     false
 }

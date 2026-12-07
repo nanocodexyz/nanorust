@@ -1,6 +1,7 @@
+use crate::alias::{Root, root_of};
 use crate::cfg::Cfg;
-use crate::util::{Repl, iconst_of, new_value, remove_unreachable, zero};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Type, Value};
+use crate::util::{Repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
+use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, MemFlags, Module, ParamKind, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
@@ -298,6 +299,147 @@ pub fn run(body: &mut Body) -> bool {
     }
     rename(body, &cfg, &a2, &vars, &var_types, &promotable);
     true
+}
+
+pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Value>) -> bool {
+    let Some(sret) = sret_param else {
+        return false;
+    };
+    if body.slots.is_empty() {
+        return false;
+    }
+    let mut slot_of: Vec<Option<u32>> = vec![None; body.values.len()];
+    let mut slot_uses: Vec<u32> = vec![0; body.slots.len()];
+    let mut bad_slot: Vec<bool> = vec![false; body.slots.len()];
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            if let InstData::StackAddr { slot, offset } = body.insts[inst.index()] {
+                let res = body.inst_results(inst)[0];
+                if offset == 0 {
+                    slot_of[res.index()] = Some(slot.0);
+                } else {
+                    bad_slot[slot.0 as usize] = true;
+                }
+            }
+        }
+    }
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            body.for_each_arg(inst, |val| {
+                if let Some(slot) = slot_of.get(val.index()).copied().flatten() {
+                    slot_uses[slot as usize] = slot_uses[slot as usize].saturating_add(1);
+                }
+            });
+        }
+    }
+    let mut changed = false;
+    for block in body.layout.clone() {
+        let insts = body.blocks[block.index()].insts.clone();
+        let mut insertions: Vec<(Inst, Vec<Inst>)> = Vec::new();
+        let mut to_remove: Vec<Inst> = Vec::new();
+        for (pos, &inst) in insts.iter().enumerate() {
+            let InstData::Call {
+                callee: Callee::Direct(callee_id),
+                args,
+            } = body.insts[inst.index()]
+            else {
+                continue;
+            };
+            let Some(first_param) = module.func(callee_id).sig.params.first() else {
+                continue;
+            };
+            if !matches!(first_param.kind, ParamKind::Sret) {
+                continue;
+            }
+            let arg_list = body.list(args).to_vec();
+            if arg_list.is_empty() {
+                continue;
+            }
+            let Some(tmp_slot) = slot_of.get(arg_list[0].index()).copied().flatten() else {
+                continue;
+            };
+            if bad_slot[tmp_slot as usize] || slot_uses[tmp_slot as usize] != 2 {
+                continue;
+            }
+            if arg_list[1..]
+                .iter()
+                .any(|v| slot_of.get(v.index()).copied().flatten() == Some(tmp_slot))
+            {
+                continue;
+            }
+            let tmp_info = body.slots[tmp_slot as usize];
+            if tmp_info.size == 0 || tmp_info.align > 8 {
+                continue;
+            }
+            let mut found_memcpy: Option<(Inst, Value)> = None;
+            for &later in &insts[pos + 1..] {
+                let ldata = body.insts[later.index()];
+                if let InstData::Memcpy { args: margs } = ldata
+                    && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
+                    && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
+                {
+                    found_memcpy = Some((later, margs[0]));
+                    break;
+                }
+                if !is_pure(&ldata) {
+                    break;
+                }
+            }
+            let Some((memcpy_inst, dst)) = found_memcpy else {
+                continue;
+            };
+            let (dst_root, dst_off) = root_of(body, dst, 0);
+            if dst_root != Root::Value(sret) || dst_off < 0 || !(dst_off as u32).is_multiple_of(tmp_info.align) {
+                continue;
+            }
+            if arg_list[1..].iter().any(|&v| root_of(body, v, 0).0 == Root::Value(sret)) {
+                continue;
+            }
+            let mut pre: Vec<Inst> = Vec::new();
+            let target_dst = if dst_off == 0 {
+                sret
+            } else {
+                let k = crate::util::iconst(body, &mut pre, Type::I64, dst_off as u128);
+                new_value(
+                    body,
+                    &mut pre,
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [sret, k],
+                    },
+                    Type::Ptr,
+                )
+            };
+            if !pre.is_empty() {
+                insertions.push((inst, pre));
+            }
+            let mut new_args = arg_list;
+            new_args[0] = target_dst;
+            let new_list = body.make_list(&new_args);
+            body.insts[inst.index()] = InstData::Call {
+                callee: Callee::Direct(callee_id),
+                args: new_list,
+            };
+            to_remove.push(memcpy_inst);
+            bad_slot[tmp_slot as usize] = true;
+            changed = true;
+        }
+        if !to_remove.is_empty() || !insertions.is_empty() {
+            let old = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut next = Vec::with_capacity(old.len() + insertions.len() * 2);
+            for i in old {
+                if to_remove.contains(&i) {
+                    continue;
+                }
+                if let Some((_, pre)) = insertions.iter().find(|(at, _)| *at == i) {
+                    next.extend_from_slice(pre);
+                }
+                next.push(i);
+            }
+            body.blocks[block.index()].insts = next;
+        }
+    }
+    changed
 }
 
 fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {

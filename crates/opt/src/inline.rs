@@ -2,13 +2,19 @@ use nanorust_ir::{
     Block, BlockCall, Body, Callee, FuncId, Inst, InstData, JumpTable, Linkage, Module, ParamKind, StackSlot, Value, ValueDef,
 };
 use nanorust_sim_core::{Canary, armed};
+use std::collections::BTreeMap;
 
-pub const INLINE_COST_MAX: u32 = 80;
-pub const INLINE_HINT_COST_MAX: u32 = 150;
+pub const INLINE_COST_MAX: u32 = 100;
+pub const INLINE_HINT_COST_MAX: u32 = 180;
 pub const INLINE_ALWAYS_COST_MAX: u32 = 400;
 pub const INLINE_SITE_COST_FACTOR: u32 = 4;
-pub const INLINE_SLOT_ARG_BONUS: u32 = 8;
+pub const INLINE_SLOT_ARG_BONUS: u32 = 12;
+pub const INLINE_CONST_ARG_BONUS: u32 = 4;
+pub const INLINE_FUNC_ARG_BONUS: u32 = 16;
 pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 600;
+pub const INLINE_SCC_COST_MAX: u32 = 110;
+pub const INLINE_SCC_LOOP_COST_MAX: u32 = 140;
+pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_COLD_COST_MAX: u32 = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 50_000;
@@ -55,9 +61,14 @@ pub fn cost(body: &Body) -> u32 {
 fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
     let entry = callee.entry();
     let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
+    let const_args = known.iter().filter(|k| k.is_some()).count() as u32;
     let slot_args = args
         .iter()
         .filter(|arg| matches!(crate::util::def_data(caller, **arg), Some(InstData::StackAddr { .. })))
+        .count() as u32;
+    let func_args = args
+        .iter()
+        .filter(|arg| matches!(crate::util::def_data(caller, **arg), Some(InstData::FuncAddr { .. })))
         .count() as u32;
     let lookup = |value: Value| -> Option<u128> {
         match callee.values[value.index()].def {
@@ -118,7 +129,11 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
             _ => crate::cfg::for_each_successor(callee, term, &mut push),
         }
     }
-    total.saturating_sub(INLINE_SLOT_ARG_BONUS.saturating_mul(slot_args))
+    let bonus = INLINE_SLOT_ARG_BONUS
+        .saturating_mul(slot_args)
+        .saturating_add(INLINE_CONST_ARG_BONUS.saturating_mul(const_args))
+        .saturating_add(INLINE_FUNC_ARG_BONUS.saturating_mul(func_args));
+    total.saturating_sub(bonus)
 }
 
 pub fn resume_func(module: &Module) -> Option<FuncId> {
@@ -443,6 +458,59 @@ impl Source for Finished<'_> {
     }
 }
 
+struct WithScc<'a, S: Source> {
+    base: &'a S,
+    scc: &'a BTreeMap<FuncId, (Body, u32)>,
+}
+
+impl<S: Source> Source for WithScc<'_, S> {
+    fn body(&self, func: FuncId) -> Option<&Body> {
+        self.base.body(func).or_else(|| self.scc.get(&func).map(|(b, _)| b))
+    }
+
+    fn cost(&self, func: FuncId) -> u32 {
+        if let Some((_, c)) = self.scc.get(&func) {
+            *c
+        } else {
+            self.base.cost(func)
+        }
+    }
+}
+
+fn loop_blocks(body: &Body) -> Vec<bool> {
+    let mut in_loop = vec![false; body.blocks.len()];
+    if body.layout.len() <= 1 {
+        return in_loop;
+    }
+    let cfg = crate::cfg::Cfg::new(body);
+    let mut work: Vec<Block> = Vec::new();
+    for &header in &cfg.rpo {
+        let mut has_latch = false;
+        for &pred in cfg.preds(header) {
+            if cfg.dominates(header, pred) {
+                has_latch = true;
+                work.push(pred);
+            }
+        }
+        if !has_latch {
+            continue;
+        }
+        in_loop[header.index()] = true;
+        while let Some(block) = work.pop() {
+            if in_loop[block.index()] {
+                continue;
+            }
+            in_loop[block.index()] = true;
+            for &pred in cfg.preds(block) {
+                if !in_loop[pred.index()] {
+                    work.push(pred);
+                }
+            }
+        }
+    }
+    in_loop
+}
+
 fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
     let function = module.func(callee);
     matches!(function.linkage, Linkage::Local | Linkage::Export)
@@ -463,11 +531,27 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
     for scc in graph.order.clone() {
+        let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
+        if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
+            for &func in &scc {
+                if signature_inlinable(module, func)
+                    && costs[func.index()] <= INLINE_SCC_LOOP_COST_MAX
+                    && let Some(body) = &module.funcs[func.index()].body
+                {
+                    scc_snap.insert(func, (body.clone(), costs[func.index()]));
+                }
+            }
+        }
         for func in scc {
             let Some(mut body) = module.funcs[func.index()].body.take() else {
                 continue;
             };
-            inline_into(module, &graph, &InModule { module, costs: &costs }, func, &mut body);
+            let base = InModule { module, costs: &costs };
+            let wrapped = WithScc {
+                base: &base,
+                scc: &scc_snap,
+            };
+            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body);
             early(module, func, &mut body);
             costs[func.index()] = cost(&body);
             module.funcs[func.index()].body = Some(body);
@@ -540,11 +624,28 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
                 return;
             };
             let mut members = std::mem::take(&mut *tasks[scc as usize].lock().expect("each task has one owner"));
+            let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
+            if members.len() > 1 && members.len() <= INLINE_SCC_MEMBERS_MAX {
+                for (func, body) in &members {
+                    if let Some(body) = body
+                        && signature_inlinable(shared, *func)
+                    {
+                        let c = cost(body);
+                        if c <= INLINE_SCC_LOOP_COST_MAX {
+                            scc_snap.insert(*func, (body.clone(), c));
+                        }
+                    }
+                }
+            }
+            let wrapped = WithScc {
+                base: &source,
+                scc: &scc_snap,
+            };
             for (func, body) in members.iter_mut() {
                 let Some(body) = body else {
                     continue;
                 };
-                inline_into(shared, graph_ref, &source, *func, body);
+                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body);
                 early(shared, *func, body);
             }
             for (func, body) in members {
@@ -588,7 +689,14 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
     }
 }
 
-fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller: FuncId, body: &mut Body) {
+fn inline_into(
+    module: &Module,
+    graph: &CallGraph,
+    source: &impl Source,
+    scc_snap: &BTreeMap<FuncId, (Body, u32)>,
+    caller: FuncId,
+    body: &mut Body,
+) {
     let resume = resume_func(module);
     simplify_trivial_invokes(body, resume);
     let original = crate::util::placed_insts(body);
@@ -597,6 +705,7 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
         .min(CALLER_INSTS_MAX);
     let mut size = original;
     let mut reachable = reachable_blocks(body);
+    let mut in_loop = loop_blocks(body);
     let mut work: Vec<Block> = body.layout.clone();
     work.reverse();
     while let Some(block) = work.pop() {
@@ -623,16 +732,19 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
                 }
             };
             let args = body.inst_args(inst);
+            let block_in_loop = in_loop.get(block.index()).copied().unwrap_or(false);
             if !should_inline(
                 module,
                 graph,
                 source,
+                scc_snap,
                 caller,
                 callee,
                 is_invoke,
                 caller_cleanup_catch,
                 resume,
                 body.blocks[block.index()].cold,
+                block_in_loop,
                 body,
                 &args,
             ) {
@@ -652,6 +764,10 @@ fn inline_into(module: &Module, graph: &CallGraph, source: &impl Source, caller:
                     reachable.resize(cont.index() + 1, false);
                 }
                 reachable[cont.index()] = true;
+                if cont.index() >= in_loop.len() {
+                    in_loop.resize(cont.index() + 1, false);
+                }
+                in_loop[cont.index()] = block_in_loop;
                 work.push(cont);
             }
             break;
@@ -664,16 +780,22 @@ fn should_inline(
     module: &Module,
     graph: &CallGraph,
     source: &impl Source,
+    scc_snap: &BTreeMap<FuncId, (Body, u32)>,
     caller: FuncId,
     callee: FuncId,
     is_invoke: bool,
     caller_cleanup_catch: bool,
     resume: Option<FuncId>,
     cold: bool,
+    in_loop: bool,
     caller_body: &Body,
     args: &[Value],
 ) -> bool {
-    if callee == caller || graph.scc[callee.index()] == graph.scc[caller.index()] || !signature_inlinable(module, callee) {
+    if callee == caller || !signature_inlinable(module, callee) {
+        return false;
+    }
+    let same_scc = graph.scc[callee.index()] == graph.scc[caller.index()];
+    if same_scc && (cold || !scc_snap.contains_key(&callee)) {
         return false;
     }
     let Some(callee_body) = source.body(callee) else {
@@ -690,11 +812,20 @@ fn should_inline(
     if cold {
         return cost <= INLINE_COLD_COST_MAX;
     }
-    let limit = match callee_function.inline {
+    if same_scc {
+        let scc_limit = if in_loop { INLINE_SCC_LOOP_COST_MAX } else { INLINE_SCC_COST_MAX };
+        return cost <= scc_limit;
+    }
+    let base_limit = match callee_function.inline {
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
         nanorust_ir::InlineHint::Hint => INLINE_HINT_COST_MAX,
         nanorust_ir::InlineHint::None => INLINE_COST_MAX,
         nanorust_ir::InlineHint::Never => return false,
+    };
+    let limit = if in_loop {
+        base_limit.saturating_add(base_limit / 2)
+    } else {
+        base_limit
     };
     if cost <= limit {
         return true;

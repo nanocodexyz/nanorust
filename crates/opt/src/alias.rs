@@ -56,6 +56,8 @@ pub fn root_of(body: &Body, mut value: Value, mut offset: i64) -> (Root, i64) {
 pub struct Memory {
     pub escaped: Vec<bool>,
     pub owner: Vec<u32>,
+    entry_param: Vec<u32>,
+    entry_noalias: Vec<bool>,
 }
 
 impl Memory {
@@ -63,13 +65,27 @@ impl Memory {
         Memory {
             escaped,
             owner: Vec::new(),
+            entry_param: Vec::new(),
+            entry_noalias: Vec::new(),
         }
     }
 
     pub fn with_noalias(escaped: Vec<bool>, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
+        let entry = body.entry();
+        let params = &body.blocks[entry.index()].params;
+        let mut entry_param = vec![NO_OWNER; body.values.len()];
+        let mut entry_noalias = vec![false; params.len()];
+        for (index, param) in params.iter().enumerate() {
+            entry_param[param.index()] = index as u32;
+            if noalias.get(index).copied().flatten().is_some() {
+                entry_noalias[index] = true;
+            }
+        }
         Memory {
             escaped,
             owner: noalias_owners(body, cfg, noalias),
+            entry_param,
+            entry_noalias,
         }
     }
 
@@ -80,9 +96,20 @@ impl Memory {
         }
     }
 
+    fn entry_param_of(&self, loc: Loc) -> u32 {
+        match loc.root {
+            Root::Value(value) => self.entry_param.get(value.index()).copied().unwrap_or(NO_OWNER),
+            _ => NO_OWNER,
+        }
+    }
+
     pub fn may_alias(&self, a: Loc, b: Loc) -> bool {
         let (owner_a, owner_b) = (self.owner_of(a), self.owner_of(b));
         if owner_a != owner_b && (owner_a != NO_OWNER || owner_b != NO_OWNER) {
+            return false;
+        }
+        let (pa, pb) = (self.entry_param_of(a), self.entry_param_of(b));
+        if pa != NO_OWNER && pb != NO_OWNER && pa != pb && (self.entry_noalias[pa as usize] || self.entry_noalias[pb as usize]) {
             return false;
         }
         let overlap = a.offset < b.offset + i64::from(b.size) && b.offset < a.offset + i64::from(a.size);
@@ -92,7 +119,8 @@ impl Memory {
             | (Root::Data(_), Root::Data(_))
             | (Root::Slot(_), Root::Data(_))
             | (Root::Data(_), Root::Slot(_)) => false,
-            (Root::Slot(slot), Root::Value(_)) | (Root::Value(_), Root::Slot(slot)) => self.escaped[slot as usize],
+            (Root::Slot(slot), Root::Value(_)) => self.escaped[slot as usize] && pb == NO_OWNER,
+            (Root::Value(_), Root::Slot(slot)) => self.escaped[slot as usize] && pa == NO_OWNER,
             _ => true,
         }
     }

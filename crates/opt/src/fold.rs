@@ -869,6 +869,31 @@ impl Folder<'_> {
             if amount == 0 {
                 return self.replace(body, inst, a);
             }
+            if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
+                && let Some(InstData::Binary {
+                    op: inner_op,
+                    args: inner_args,
+                }) = def_data(body, a)
+                && inner_op == op
+                && let Some(c2) = iconst_of(body, inner_args[1])
+            {
+                let inner_amt_ty = body.value_type(inner_args[1]);
+                let amount2 = (c2 & inner_amt_ty.mask()) % u128::from(bits);
+                let total = amount + amount2;
+                if total < u128::from(bits) {
+                    let k = iconst(body, out, amount_ty, total);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op,
+                            args: [inner_args[0], k],
+                        },
+                    );
+                } else if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr) {
+                    return self.const_result(body, inst, ty, 0);
+                }
+            }
             return Action::Keep;
         }
         match op {
@@ -971,6 +996,33 @@ impl Folder<'_> {
                 if c == mask {
                     return self.replace(body, inst, a);
                 }
+                let (ones, _) = unsigned_bounds(body, a, 0);
+                if ones & c == 0 {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                if ones & !c == 0 {
+                    return self.replace(body, inst, a);
+                }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(c2) = iconst_of(body, inner[1])
+                {
+                    let combined = c & c2;
+                    if combined == 0 {
+                        return self.const_result(body, inst, ty, 0);
+                    }
+                    let k = iconst(body, out, ty, combined);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: [inner[0], k],
+                        },
+                    );
+                }
                 Action::Keep
             }
             BinaryOp::Bor => {
@@ -980,11 +1032,51 @@ impl Folder<'_> {
                 if c == mask {
                     return self.const_result(body, inst, ty, mask);
                 }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(c2) = iconst_of(body, inner[1])
+                {
+                    let combined = (c | c2) & mask;
+                    if combined == mask {
+                        return self.const_result(body, inst, ty, mask);
+                    }
+                    let k = iconst(body, out, ty, combined);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: [inner[0], k],
+                        },
+                    );
+                }
                 Action::Keep
             }
             BinaryOp::Bxor => {
                 if c == 0 {
                     return self.replace(body, inst, a);
+                }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Bxor,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(c2) = iconst_of(body, inner[1])
+                {
+                    let combined = (c ^ c2) & mask;
+                    if combined == 0 {
+                        return self.replace(body, inst, inner[0]);
+                    }
+                    let k = iconst(body, out, ty, combined);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Bxor,
+                            args: [inner[0], k],
+                        },
+                    );
                 }
                 Action::Keep
             }
@@ -1048,6 +1140,19 @@ impl Folder<'_> {
             }
         }
         if let Some(k) = cb {
+            if k == 0
+                && matches!(cond, IntCC::Eq | IntCC::Ne)
+                && matches!(
+                    def_data(body, args[0]),
+                    Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
+                )
+            {
+                return self.const_result(body, inst, Type::I8, u128::from(cond == IntCC::Ne));
+            }
+            let (_, u_max) = unsigned_bounds(body, args[0], 0);
+            if let Some(folded) = fold_icmp_umax(ty, cond, u_max, k) {
+                return self.const_result(body, inst, Type::I8, u128::from(folded));
+            }
             if let Some(InstData::Select { args: picks }) = def_data(body, args[0])
                 && let (Some(k1), Some(k2)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
             {
@@ -1165,6 +1270,21 @@ impl Folder<'_> {
                     return self.mutate(body, inst, InstData::Icmp { cond, args: [inner, rhs] });
                 }
             }
+        } else if matches!(cond, IntCC::Eq | IntCC::Ne | IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge)
+            && let (
+                Some(InstData::Cast {
+                    op: CastOp::Zext, arg: a1, ..
+                }),
+                Some(InstData::Cast {
+                    op: CastOp::Zext, arg: b1, ..
+                }),
+            ) = (def_data(body, args[0]), def_data(body, args[1]))
+        {
+            let ta = body.value_type(a1);
+            let tb = body.value_type(b1);
+            if ta == tb && ta.is_int() && ta != Type::Ptr {
+                return self.mutate(body, inst, InstData::Icmp { cond, args: [a1, b1] });
+            }
         }
         Action::Keep
     }
@@ -1255,6 +1375,23 @@ impl Folder<'_> {
             self.repl.set(results[0], kept);
             self.repl.set(results[1], flag);
             return Action::Remove;
+        }
+        if matches!(op, OverflowOp::Uadd | OverflowOp::Umul) {
+            let (_, ma) = unsigned_bounds(body, args[0], 0);
+            let (_, mb) = unsigned_bounds(body, args[1], 0);
+            let no_wrap = match op {
+                OverflowOp::Uadd => ma.checked_add(mb).is_some_and(|sum| sum <= ty.mask()),
+                OverflowOp::Umul => ma.checked_mul(mb).is_some_and(|prod| prod <= ty.mask()),
+                _ => false,
+            };
+            if no_wrap {
+                let bin = if op == OverflowOp::Uadd { BinaryOp::Iadd } else { BinaryOp::Imul };
+                let val = crate::util::new_value(body, out, InstData::Binary { op: bin, args }, ty);
+                let flag = iconst(body, out, Type::I8, 0);
+                self.repl.set(results[0], val);
+                self.repl.set(results[1], flag);
+                return Action::Remove;
+            }
         }
         Action::Keep
     }
@@ -1409,4 +1546,161 @@ fn add_parts(body: &Body, value: Value) -> (Value, u128) {
         return (args[0], k);
     }
     (value, 0)
+}
+
+fn mask_covering(value: u128) -> u128 {
+    if value == 0 { 0 } else { u128::MAX >> value.leading_zeros() }
+}
+
+pub fn unsigned_bounds(body: &Body, value: Value, depth: u32) -> (u128, u128) {
+    let value = body.resolve(value);
+    let ty = body.value_type(value);
+    if !ty.is_int() {
+        return (u128::MAX, u128::MAX);
+    }
+    let mask = ty.mask();
+    if let Some(imm) = iconst_of(body, value) {
+        let v = imm & mask;
+        return (v, v);
+    }
+    if depth >= 4 {
+        return (mask, mask);
+    }
+    let Some(data) = def_data(body, value) else {
+        return (mask, mask);
+    };
+    match data {
+        InstData::Icmp { .. } | InstData::Fcmp { .. } => (1, 1),
+        InstData::Unary {
+            op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
+            arg,
+        } => {
+            let m = u128::from(body.value_type(arg).bits());
+            (mask_covering(m) & mask, m.min(mask))
+        }
+        InstData::Cast { op, to, arg } => {
+            let from = body.value_type(arg);
+            if !from.is_int() {
+                return (mask, mask);
+            }
+            match op {
+                CastOp::Zext => {
+                    let (o, m) = unsigned_bounds(body, arg, depth + 1);
+                    let fm = from.mask();
+                    (o & fm, m.min(fm))
+                }
+                CastOp::Trunc => {
+                    let (o, m) = unsigned_bounds(body, arg, depth + 1);
+                    let tm = to.mask();
+                    (o & tm, m.min(tm))
+                }
+                CastOp::Bitcast => unsigned_bounds(body, arg, depth + 1),
+                _ => (mask, mask),
+            }
+        }
+        InstData::Binary { op, args } => match op {
+            BinaryOp::Band => {
+                let (oa, ma) = unsigned_bounds(body, args[0], depth + 1);
+                let (ob, mb) = unsigned_bounds(body, args[1], depth + 1);
+                let o = (oa & ob) & mask;
+                (o, ma.min(mb).min(o))
+            }
+            BinaryOp::Bor | BinaryOp::Bxor => {
+                let (oa, _) = unsigned_bounds(body, args[0], depth + 1);
+                let (ob, _) = unsigned_bounds(body, args[1], depth + 1);
+                let o = (oa | ob) & mask;
+                (o, o)
+            }
+            BinaryOp::Ushr => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    let shift = ((k & body.value_type(args[1]).mask()) % u128::from(ty.bits())) as u32;
+                    let (oa, ma) = unsigned_bounds(body, args[0], depth + 1);
+                    (oa >> shift, ma >> shift)
+                } else {
+                    (mask, mask)
+                }
+            }
+            BinaryOp::Ishl => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    let shift = ((k & body.value_type(args[1]).mask()) % u128::from(ty.bits())) as u32;
+                    let (oa, _) = unsigned_bounds(body, args[0], depth + 1);
+                    let o = (oa.wrapping_shl(shift)) & mask;
+                    (o, o)
+                } else {
+                    (mask, mask)
+                }
+            }
+            BinaryOp::Urem => {
+                if let Some(k) = iconst_of(body, args[1])
+                    && k > 0
+                {
+                    let (_, ma) = unsigned_bounds(body, args[0], depth + 1);
+                    let m = ma.min(k - 1);
+                    (mask_covering(m) & mask, m)
+                } else {
+                    (mask, mask)
+                }
+            }
+            BinaryOp::Udiv => {
+                if let Some(k) = iconst_of(body, args[1])
+                    && k > 0
+                {
+                    let (_, ma) = unsigned_bounds(body, args[0], depth + 1);
+                    let m = ma / k;
+                    (mask_covering(m) & mask, m)
+                } else {
+                    (mask, mask)
+                }
+            }
+            _ => (mask, mask),
+        },
+        InstData::Select { args } => {
+            let (ot, mt) = unsigned_bounds(body, args[1], depth + 1);
+            let (of, mf) = unsigned_bounds(body, args[2], depth + 1);
+            let o = (ot | of) & mask;
+            (o, mt.max(mf).min(o))
+        }
+        _ => (mask, mask),
+    }
+}
+
+fn fold_icmp_umax(ty: Type, cond: IntCC, u_max: u128, k: u128) -> Option<bool> {
+    if u_max < k {
+        match cond {
+            IntCC::Ult | IntCC::Ule | IntCC::Ne => return Some(true),
+            IntCC::Uge | IntCC::Ugt | IntCC::Eq => return Some(false),
+            _ => {}
+        }
+    } else if u_max == k {
+        match cond {
+            IntCC::Ule => return Some(true),
+            IntCC::Ugt => return Some(false),
+            _ => {}
+        }
+    }
+    let smax = ty.mask() >> 1;
+    if u_max <= smax {
+        if k > smax {
+            return match cond {
+                IntCC::Slt | IntCC::Sle | IntCC::Eq => Some(false),
+                IntCC::Sgt | IntCC::Sge | IntCC::Ne => Some(true),
+                _ => None,
+            };
+        }
+        if u_max < k {
+            return match cond {
+                IntCC::Slt | IntCC::Sle => Some(true),
+                IntCC::Sge | IntCC::Sgt => Some(false),
+                _ => None,
+            };
+        }
+        if u_max == k {
+            return match cond {
+                IntCC::Sle => Some(true),
+                IntCC::Sgt => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
 }
