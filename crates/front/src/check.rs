@@ -376,9 +376,34 @@ impl<'a> Cx<'a> {
         }
         let assoc = self.world.tys.a(ty);
         let args: Vec<Ty> = self.world.tys.args_of(ty).to_vec();
+        let parent = self.world.def_parent[assoc as usize];
+        if !args.is_empty() && parent != NONE && self.world.name(assoc) == "Output" && self.world.name(parent) == "SliceIndex" {
+            if self.kind_of(args[0]) == K::IntVar {
+                self.unify(args[0], Tys::USIZE);
+            }
+            self.unify_range_intvar(args[0]);
+        }
         let mut zonked = Vec::with_capacity(args.len());
         for arg in args {
             zonked.push(self.zonk(arg));
+        }
+        if !zonked.is_empty() && parent != NONE {
+            let assoc_sym = self.world.def_name[assoc as usize];
+            let mut scope = self.t.def;
+            while scope != NONE {
+                if let Some(list) = self.world.proj_bounds.get(&scope) {
+                    for &(param_ty, trait_def, sym, eq_ty) in list {
+                        if param_ty == zonked[0] && trait_def == parent && sym == assoc_sym {
+                            return self.normalize(eq_ty);
+                        }
+                    }
+                }
+                let next = self.world.def_parent[scope as usize];
+                if next == scope {
+                    break;
+                }
+                scope = next;
+            }
         }
         if zonked.is_empty() || self.has_unresolved(zonked[0]) || self.world.tys.has_param(zonked[0]) {
             return ty;
@@ -2505,16 +2530,33 @@ impl<'a> Cx<'a> {
                     {
                         let lz = self.zonk(l);
                         let rz = self.zonk(r);
-                        if !self.has_unresolved(lz) && !self.has_unresolved(rz) && self.implemented(trait_def, &[lz, rz], 0)? {
-                            let trait_hash = self.world.def_hash.get(&trait_def).copied();
-                            let out_ty = trait_hash
-                                .and_then(|h| self.world.normalize(h, lz, "Output"))
-                                .map(|t| self.world.normalize_deep(t))
-                                .unwrap_or(lz);
-                            let args = self.world.tys.tuple(&[lz, rz]);
-                            self.set_res(expr, Res::Def(method));
-                            self.set_args(expr, args);
-                            return Ok(out_ty);
+                        if !self.has_unresolved(lz) && !self.has_unresolved(rz) {
+                            let mut final_rz = if self.implemented(trait_def, &[lz, rz], 0)? {
+                                Some(rz)
+                            } else {
+                                None
+                            };
+                            if final_rz.is_none() && self.world.tys.kind(rz).is_ref() {
+                                let inner = self.world.tys.inner(rz);
+                                if let Some((target, _)) = self.world.deref_target(inner) {
+                                    let coerced_rhs = self.world.tys.reference(target, false);
+                                    if self.implemented(trait_def, &[lz, coerced_rhs], 0)? {
+                                        self.coerce(children[1], r, coerced_rhs)?;
+                                        final_rz = Some(coerced_rhs);
+                                    }
+                                }
+                            }
+                            if let Some(final_rz) = final_rz {
+                                let trait_hash = self.world.def_hash.get(&trait_def).copied();
+                                let out_ty = trait_hash
+                                    .and_then(|h| self.world.normalize_with(h, lz, &[final_rz], "Output"))
+                                    .map(|t| self.world.normalize_deep(t))
+                                    .unwrap_or(lz);
+                                let args = self.world.tys.tuple(&[lz, final_rz]);
+                                self.set_res(expr, Res::Def(method));
+                                self.set_args(expr, args);
+                                return Ok(out_ty);
+                            }
                         }
                     }
                     return unsupported("arithmetic through a trait", expr);
@@ -2973,6 +3015,12 @@ impl<'a> Cx<'a> {
             K::FnPtr => {
                 let inputs = self.world.tys.args_of(s).to_vec();
                 let (output, inputs) = inputs.split_last().expect("output");
+                if let Expect::Has(exp_ty) = expect {
+                    let snap = self.snapshot();
+                    if !self.unify(*output, exp_ty) {
+                        self.rollback(snap);
+                    }
+                }
                 self.check_args(args, inputs, expr)?;
                 if self.world.tys.b(s) == 1 {
                     self.set_res(expr, Res::Builtin);
@@ -4360,33 +4408,29 @@ impl<'a> Cx<'a> {
                 }
                 (41u8, vec_ty)
             }
-            "sum" => {
-                let target = if let Some(&exp) = turbo.first() {
-                    let _ = self.unify(exp, item);
-                    exp
+            "sum" | "product" => {
+                let item_s = self.shallow(item);
+                let item_val = if self.world.tys.kind(item_s) == K::Ref {
+                    self.world.tys.inner(item_s)
                 } else {
                     item
                 };
+                let target = if let Some(&exp) = turbo.first() {
+                    exp
+                } else if !expect.ty().is_none() {
+                    expect.ty()
+                } else {
+                    item_val
+                };
+                if !self.unify(target, item_val) {
+                    return Ok(None);
+                }
                 let s = self.shallow(target);
                 let k = self.world.tys.kind(s);
                 if !(k.is_int() || k.is_float() || k == K::IntVar || k == K::FloatVar) {
                     return Ok(None);
                 }
-                (44u8, target)
-            }
-            "product" => {
-                let target = if let Some(&exp) = turbo.first() {
-                    let _ = self.unify(exp, item);
-                    exp
-                } else {
-                    item
-                };
-                let s = self.shallow(target);
-                let k = self.world.tys.kind(s);
-                if !(k.is_int() || k.is_float() || k == K::IntVar || k == K::FloatVar) {
-                    return Ok(None);
-                }
-                (45u8, target)
+                (if name == "sum" { 44u8 } else { 45u8 }, target)
             }
             "any" => {
                 self.check_callable(args[0], &[item], Expect::Has(Tys::BOOL))?;

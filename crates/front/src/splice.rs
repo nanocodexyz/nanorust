@@ -91,29 +91,21 @@ pub fn compile_bodies_with_upstream(
     let edition = table.edition;
     let overflow = target.overflow_checks;
     let cfg = target.cfg.clone();
-    let expand_prefixes: Option<HashSet<String>> = only.map(|set| {
+    let expand_files: Option<HashSet<&str>> = only.map(|set| {
         let mut out = HashSet::new();
         for entry in &table.entries {
-            if set.contains(&entry.key) {
-                let prefix = entry.key.rsplit_once("::").map_or("", |(p, _)| p);
-                out.insert(prefix.to_string());
-                if let Some((parent, _)) = prefix.rsplit_once("::") {
-                    out.insert(parent.to_string());
-                }
+            if set.contains(&entry.key)
+                && let Some(file) = table.files.get(entry.file as usize)
+                && file.present
+            {
+                out.insert(file.path.as_str());
             }
         }
         out
     });
-    let only_fn_names: Option<HashSet<&str>> = only.map(|set| {
-        set.iter()
-            .map(|k| {
-                let tail = k.rsplit_once("::").map_or(k.as_str(), |(_, n)| n);
-                let tail = tail.strip_prefix("fn ").unwrap_or(tail);
-                tail.split_once('#').map_or(tail, |(n, _)| n)
-            })
-            .collect()
-    });
-    let root_expand = expand_prefixes.as_ref().is_none_or(|p| p.contains(""));
+    let fallback_expand = only.is_some_and(|set| !set.is_empty()) && expand_files.as_ref().is_some_and(HashSet::is_empty);
+    let only_fn_names: Option<HashSet<&str>> = only.map(|set| set.iter().map(|k| crate::collect::key_item_name(k)).collect());
+    let root_expand = fallback_expand || expand_files.as_ref().is_none_or(|f| f.contains(table.root.as_str()));
     let root = if root_expand {
         read_source(sources, &table.root, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
     } else {
@@ -122,9 +114,9 @@ pub fn compile_bodies_with_upstream(
     .ok_or(Error::Unsupported("crate root not readable", u32::MAX))?;
     let mut load = |_: &str, _: &str, prefix: &str| {
         let path = files.get(prefix)?;
-        let do_expand = expand_prefixes
-            .as_ref()
-            .is_none_or(|p| p.iter().any(|k| k == prefix || k.starts_with(&format!("{prefix}::"))));
+        let do_expand = fallback_expand
+            || expand_files.as_ref().is_none_or(|f| f.contains(*path))
+            || only.is_some_and(|set| set.iter().any(|k| !prefix.is_empty() && k.starts_with(prefix)));
         if do_expand {
             read_source(sources, path, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
         } else {
@@ -172,7 +164,7 @@ pub fn splice_crate_with_upstream(
     lap(&mut phases, "import local");
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
-    let only_names: Option<HashSet<&str>> = only.map(|set| set.iter().filter_map(|key| key.rsplit("::").next()).collect());
+    let only_names: Option<HashSet<&str>> = only.map(|set| set.iter().map(|key| crate::collect::key_item_name(key)).collect());
     let wanted = |world: &World, items: &Items, def: u32| match only {
         Some(only) => {
             only_names.as_ref().is_none_or(|names| names.contains(world.name(def)))

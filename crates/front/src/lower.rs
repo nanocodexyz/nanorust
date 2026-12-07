@@ -1113,8 +1113,9 @@ impl<'a> Lower<'a> {
                 let mut rest: Vec<Owned> = list[index + 1..].to_vec();
                 rest.extend(self.live_owned(0));
                 let pad = self.pad_for(&rest)?;
-                if let Owned::Local { addr, flag, ty, local } = list[index] {
-                    self.drop_local(addr, flag, ty, local, pad)?;
+                match list[index] {
+                    Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad)?,
+                    Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
                 }
                 index += 1;
             }
@@ -1140,16 +1141,39 @@ impl<'a> Lower<'a> {
                         .copied()
                         .find(|child| self.src.kind(*child).category() == nanorust_syntax::Category::Expr);
                     let extended = self.world.tys.kind(ty).is_ref();
-                    if extended {
-                        self.no_temps += 1;
-                    }
                     let else_block = children
                         .iter()
                         .copied()
                         .find(|child| self.src.kind(*child) == N::LetElse)
                         .and_then(|node| self.src.children(node).into_iter().find(|inner| self.src.kind(*inner) == N::Block));
                     let result = match (init, else_block) {
-                        (Some(init), Some(else_block)) => self.lower_let_else(pat, init, else_block, ty),
+                        (Some(init), Some(else_block)) => {
+                            if extended {
+                                self.no_temps += 1;
+                            }
+                            let res = self.lower_let_else(pat, init, else_block, ty);
+                            if extended {
+                                self.no_temps -= 1;
+                            }
+                            res
+                        }
+                        (Some(init), None) if extended => {
+                            let saved_temps = std::mem::take(&mut self.temps);
+                            let prev_no = self.no_temps;
+                            self.no_temps = 0;
+                            let value = self.operand(init);
+                            self.no_temps = prev_no;
+                            let ext_temps = std::mem::take(&mut self.temps);
+                            self.temps = saved_temps;
+                            match value {
+                                Ok(value) if !self.dead() => {
+                                    self.scopes.last_mut().expect("scope").extend(ext_temps);
+                                    self.bind_irrefutable(pat, value, ty)
+                                }
+                                Ok(_) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
                         (Some(init), None) => {
                             let value = self.operand(init);
                             match value {
@@ -1160,9 +1184,6 @@ impl<'a> Lower<'a> {
                         }
                         (None, _) => self.declare_uninit(pat, ty),
                     };
-                    if extended {
-                        self.no_temps -= 1;
-                    }
                     result?;
                     self.flush_temps()?;
                 }
@@ -1191,7 +1212,14 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_let_else(&mut self, pat: u32, init: u32, else_block: u32, ty: Ty) -> R<()> {
-        let value = self.operand(init)?;
+        let saved_temps = std::mem::take(&mut self.temps);
+        let prev_no = self.no_temps;
+        self.no_temps = 0;
+        let init_res = self.operand(init);
+        self.no_temps = prev_no;
+        let init_temps = std::mem::take(&mut self.temps);
+        self.temps = saved_temps;
+        let value = init_res?;
         if self.dead() {
             return Ok(());
         }
@@ -1205,6 +1233,9 @@ impl<'a> Lower<'a> {
         } else {
             (false, false)
         };
+        let scope_mark = self.scopes.last().expect("scope").len();
+        let temp_mark = self.temps.len();
+        let fail_moves = self.moves.clone();
         let prev_move = self.allow_pat_move;
         let prev_wild = self.drop_wild_in_pat;
         self.allow_pat_move = moved_all;
@@ -1229,17 +1260,42 @@ impl<'a> Lower<'a> {
             });
         }
         let cont = self.b.current_block();
-        let state = self.moves.clone();
+        let cont_moves = self.moves.clone();
+        let cont_scope = self.scopes.last_mut().expect("scope").split_off(scope_mark);
+        let cont_temps = self.temps.split_off(temp_mark);
+        let outer_temps = std::mem::take(&mut self.temps);
+        self.moves = fail_moves;
         self.b.switch_to_block(fail);
         if needs_drop && let Place::Mem(addr, _) = place {
             let pad = self.cleanup_pad()?;
             self.drop_glue(addr, ty, pad)?;
         }
-        self.lower_block(else_block)?;
-        if !self.dead() {
-            self.b.unreachable();
+        for item in init_temps.iter().rev().copied() {
+            if self.dead() {
+                break;
+            }
+            let pad = self.cleanup_pad()?;
+            match item {
+                Owned::Temp { addr, ty: ity } => self.drop_glue(addr, ity, pad)?,
+                Owned::Local {
+                    addr,
+                    flag,
+                    ty: ity,
+                    local,
+                } => self.drop_local(addr, flag, ity, local, pad)?,
+            }
         }
-        self.moves = state;
+        if !self.dead() {
+            self.lower_block(else_block)?;
+            if !self.dead() {
+                self.b.unreachable();
+            }
+        }
+        self.scopes.last_mut().expect("scope").extend(cont_scope);
+        self.temps = outer_temps;
+        self.temps.extend(init_temps);
+        self.temps.extend(cont_temps);
+        self.moves = cont_moves;
         if let Some(cont) = cont {
             self.b.switch_to_block(cont);
         }
@@ -1888,20 +1944,65 @@ impl<'a> Lower<'a> {
             N::ExprField => {
                 if self.needs_drop(ty)? {
                     let base = self.src.children(expr)[0];
-                    if self.src.kind(base) == N::ExprPath
-                        && self.t.adj(base).derefs == 0
-                        && let (Res::Local(local), Res::Field(index)) = (self.t.res(base), self.t.res(expr))
-                        && let Some(&(flag, key)) = self.field_flags.get(&(local, index))
+                    if self.t.adj(base).derefs == 0
+                        && let Res::Field(index) = self.t.res(expr)
                     {
-                        let place = self.place(expr)?;
-                        if self.dead() {
-                            return Ok(V::Zst);
+                        if self.src.kind(base) == N::ExprPath
+                            && let Res::Local(local) = self.t.res(base)
+                            && let Some(&(flag, key)) = self.field_flags.get(&(local, index))
+                        {
+                            let place = self.place(expr)?;
+                            if self.dead() {
+                                return Ok(V::Zst);
+                            }
+                            let value = self.read(place, ty)?;
+                            let zero = self.b.iconst(Type::I8, 0);
+                            self.b.def_var(flag, zero);
+                            self.moves.insert(key, 1);
+                            return Ok(value);
                         }
-                        let value = self.read(place, ty)?;
-                        let zero = self.b.iconst(Type::I8, 0);
-                        self.b.def_var(flag, zero);
-                        self.moves.insert(key, 1);
-                        return Ok(value);
+                        let base_is_place = matches!(self.src.kind(base), N::ExprPath | N::ExprField | N::ExprIndex | N::ExprUnary);
+                        let base_ty = self.adjusted_ty(base);
+                        let can_split_rvalue = !base_is_place
+                            && match self.world.tys.kind(base_ty) {
+                                K::Tuple => true,
+                                K::Adt => {
+                                    let def = self.world.tys.a(base_ty);
+                                    self.world.kind(def) == DefKind::Struct && !self.world.has_drop_impl(def)
+                                }
+                                _ => false,
+                            };
+                        if can_split_rvalue {
+                            let base_val = self.operand(base)?;
+                            if self.dead() {
+                                return Ok(V::Zst);
+                            }
+                            let base_place = self.spill(base_val, base_ty)?;
+                            let (_, fields) = self.field_layout(base_ty, expr)?;
+                            let fp = self.project_field(base_place, base_ty, NONE, index, expr)?;
+                            let value = self.read(fp, ty)?;
+                            let mut other_drops = Vec::new();
+                            for (fi, fty) in fields.into_iter().enumerate() {
+                                if fi as u32 != index && self.needs_drop(fty)? {
+                                    other_drops.push((fi as u32, fty));
+                                }
+                            }
+                            if other_drops.is_empty() {
+                                return Ok(value);
+                            }
+                            let held = self.hold_temp(value, ty)?;
+                            for (fi, fty) in other_drops {
+                                if self.dead() {
+                                    break;
+                                }
+                                let ofp = self.project_field(base_place, base_ty, NONE, fi, expr)?;
+                                let faddr = self.place_addr(ofp, fty, expr)?;
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(faddr, fty, pad)?;
+                            }
+                            self.temps.pop();
+                            return Ok(held);
+                        }
                     }
                     return unsupported("move out of a field or element", expr);
                 }
@@ -6443,7 +6544,17 @@ impl<'a> Lower<'a> {
                 44 | 45 => {
                     let acc_v = num_acc.unwrap();
                     let cur = self.b.use_var(acc_v);
-                    let item_sc = self.scalar(cur_val, cur_ty)?;
+                    let (val, val_ty) = if self.world.tys.kind(cur_ty) == K::Ref {
+                        let ptr = self.scalar(cur_val, cur_ty)?;
+                        let inner = self.world.tys.inner(cur_ty);
+                        (self.read(Place::Mem(ptr, None), inner)?, inner)
+                    } else {
+                        (cur_val, cur_ty)
+                    };
+                    if val_ty != ret_ty {
+                        return unsupported("iterator sum/product item type mismatch", expr);
+                    }
+                    let item_sc = self.scalar(val, val_ty)?;
                     let k = self.world.tys.kind(ret_ty);
                     let op = if tag == 44 {
                         if k.is_float() { BinaryOp::Fadd } else { BinaryOp::Iadd }
@@ -7806,6 +7917,7 @@ impl<'a> Lower<'a> {
             (false, false)
         };
         let fail = self.b.create_block();
+        let init_temps_len = init_temps.len();
         self.scopes.push(init_temps);
         let prev_move = self.allow_pat_move;
         let prev_wild = self.drop_wild_in_pat;
@@ -7839,7 +7951,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let fail_temps = self.scopes.pop().expect("while let scope");
+        let mut fail_temps = self.scopes.pop().expect("while let scope");
+        fail_temps.truncate(init_temps_len);
         self.b.switch_to_block(fail);
         if needs_drop && let Some(addr) = place_addr {
             let pad = self.cleanup_pad()?;
@@ -7847,12 +7960,13 @@ impl<'a> Lower<'a> {
         }
         if !self.dead() {
             for item in fail_temps.into_iter().rev() {
-                if let Owned::Local { addr, flag, ty, local } = item
-                    && local == NONE
-                    && Some(addr) != place_addr
-                {
-                    let pad = self.cleanup_pad()?;
-                    self.drop_local(addr, flag, ty, local, pad)?;
+                if self.dead() {
+                    break;
+                }
+                let pad = self.cleanup_pad()?;
+                match item {
+                    Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
+                    Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad)?,
                 }
             }
             if !self.dead() {
@@ -7867,15 +7981,28 @@ impl<'a> Lower<'a> {
     fn lower_if(&mut self, expr: u32, ty: Ty) -> R<V> {
         let children = self.src.children(expr);
         let (cond, then, els) = (children[0], children[1], children.get(2).copied());
-        if self.src.kind(cond) == N::ExprLet {
+        let (let_node, chain_rhs) = if self.src.kind(cond) == N::ExprLet {
+            (Some(cond), None)
+        } else if self.src.kind(cond) == N::ExprBinary && self.t.res(cond) == Res::Builtin {
             let parts = self.src.children(cond);
+            if self.src.kind(parts[0]) == N::ExprLet && !self.has_let(parts[1]) {
+                (Some(parts[0]), Some(parts[1]))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        if let Some(let_expr) = let_node {
+            let parts = self.src.children(let_expr);
             let (pat, init) = (parts[0], parts[1]);
             let init_ty = self.node_ty(init);
             let is_rvalue = !matches!(
                 self.src.kind(init),
                 N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
             );
-            let init_local = if self.src.kind(init) == N::ExprPath
+            let init_local = if chain_rhs.is_none()
+                && self.src.kind(init) == N::ExprPath
                 && self.t.adj(init).derefs == 0
                 && self.t.adj(init).autoref == 0
                 && let Res::Local(local) = self.t.res(init)
@@ -7888,12 +8015,9 @@ impl<'a> Lower<'a> {
             let move_plan = if init_needs_drop {
                 self.pat_moves_or_drops_all(pat, init_ty, true)?
             } else {
-                None
+                Some((false, false))
             };
-            if is_rvalue
-                && init_needs_drop
-                && let Some((moved_all, drop_wild)) = move_plan
-            {
+            if is_rvalue && let Some((moved_all, drop_wild)) = move_plan {
                 let saved_temps = std::mem::take(&mut self.temps);
                 let prev_no = self.no_temps;
                 self.no_temps = 0;
@@ -7906,23 +8030,33 @@ impl<'a> Lower<'a> {
                     return Ok(V::Zst);
                 }
                 let place = self.spill(value, init_ty)?;
-                let Place::Mem(place_addr, _) = place else {
-                    return unsupported("if let temp address", init);
+                let place_addr = match place {
+                    Place::Mem(addr, _) => Some(addr),
+                    _ if init_needs_drop => return unsupported("if let temp address", init),
+                    _ => None,
                 };
                 let else_block = self.b.create_block();
+                let chain_fail = chain_rhs.map(|_| self.b.create_block());
+                let else_body = self.b.create_block();
                 let join = self.b.create_block();
                 let dest = self.dest(ty)?;
                 let scope_depth = self.scopes.len();
+                let init_temps_len = init_temps.len();
                 self.scopes.push(init_temps);
                 let prev_move = self.allow_pat_move;
                 let prev_wild = self.drop_wild_in_pat;
-                self.allow_pat_move = moved_all;
-                self.drop_wild_in_pat = moved_all && drop_wild;
+                self.allow_pat_move = init_needs_drop && moved_all;
+                self.drop_wild_in_pat = init_needs_drop && moved_all && drop_wild;
                 let pat_res = self.test_pat(pat, place, init_ty, else_block);
                 self.allow_pat_move = prev_move;
                 self.drop_wild_in_pat = prev_wild;
                 pat_res?;
                 let start = self.moves.clone();
+                if let (Some(rhs), Some(cfail)) = (chain_rhs, chain_fail)
+                    && !self.dead()
+                {
+                    self.cond(rhs, cfail)?;
+                }
                 let mut reached = Vec::new();
                 if !self.dead() {
                     let saved_temps = std::mem::take(&mut self.temps);
@@ -7935,9 +8069,13 @@ impl<'a> Lower<'a> {
                         }
                         self.flush_temps()?;
                         self.drop_to(scope_depth)?;
-                        if !moved_all && !self.dead() {
+                        if init_needs_drop
+                            && !moved_all
+                            && !self.dead()
+                            && let Some(addr) = place_addr
+                        {
                             let pad = self.cleanup_pad()?;
-                            self.drop_glue(place_addr, init_ty, pad)?;
+                            self.drop_glue(addr, init_ty, pad)?;
                         }
                         if !self.dead() {
                             self.b.jump(join, &[]);
@@ -7946,42 +8084,65 @@ impl<'a> Lower<'a> {
                     }
                     self.temps = saved_temps;
                 }
-                let else_temps = self.scopes.pop().expect("if let scope");
+                if let Some(cfail) = chain_fail {
+                    self.moves = start.clone();
+                    self.b.switch_to_block(cfail);
+                    self.drop_to(scope_depth)?;
+                    if init_needs_drop
+                        && !moved_all
+                        && !self.dead()
+                        && let Some(addr) = place_addr
+                    {
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(addr, init_ty, pad)?;
+                    }
+                    if !self.dead() {
+                        self.b.jump(else_body, &[]);
+                    }
+                }
+                let mut else_temps = self.scopes.pop().expect("if let scope");
+                else_temps.truncate(init_temps_len);
                 self.moves = start.clone();
                 self.b.switch_to_block(else_block);
-                let pad = self.cleanup_pad()?;
-                self.drop_glue(place_addr, init_ty, pad)?;
+                if init_needs_drop && let Some(addr) = place_addr {
+                    let pad = self.cleanup_pad()?;
+                    self.drop_glue(addr, init_ty, pad)?;
+                }
                 for item in else_temps.into_iter().rev() {
-                    if !self.dead()
-                        && let Owned::Local {
+                    if self.dead() {
+                        break;
+                    }
+                    let pad = self.cleanup_pad()?;
+                    match item {
+                        Owned::Temp { addr, ty: ity } => self.drop_glue(addr, ity, pad)?,
+                        Owned::Local {
                             addr,
                             flag,
                             ty: ity,
                             local,
-                        } = item
-                        && local == NONE
-                    {
-                        let pad = self.cleanup_pad()?;
-                        self.drop_local(addr, flag, ity, local, pad)?;
+                        } => self.drop_local(addr, flag, ity, local, pad)?,
                     }
                 }
                 if !self.dead() {
-                    if let Some(els) = els {
-                        let saved_temps = std::mem::take(&mut self.temps);
-                        let value = self.operand(els)?;
-                        if !self.dead() {
-                            if let Some(dest) = dest {
-                                self.store(dest, value, ty)?;
-                            }
-                            self.flush_temps()?;
-                            self.b.jump(join, &[]);
-                            reached.push(self.moves.clone());
+                    self.b.jump(else_body, &[]);
+                }
+                self.moves = start.clone();
+                self.b.switch_to_block(else_body);
+                if let Some(els) = els {
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let value = self.operand(els)?;
+                    if !self.dead() {
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
                         }
-                        self.temps = saved_temps;
-                    } else {
+                        self.flush_temps()?;
                         self.b.jump(join, &[]);
                         reached.push(self.moves.clone());
                     }
+                    self.temps = saved_temps;
+                } else {
+                    self.b.jump(join, &[]);
+                    reached.push(self.moves.clone());
                 }
                 self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
                 self.b.switch_to_block(join);
@@ -8160,9 +8321,9 @@ impl<'a> Lower<'a> {
             let arm_scope = self.scopes.len();
             self.scopes.push(Vec::new());
             let saved_temps = std::mem::take(&mut self.temps);
-            let (moved_all, drop_wild) = if scrut_needs_drop && !has_guard {
+            let (moved_all, drop_wild) = if scrut_needs_drop {
                 match self.pat_moves_or_drops_all(parts[0], scrut_ty, true)? {
-                    Some((moved, wild)) if moved => (true, wild),
+                    Some((moved, wild)) if moved && (!has_guard || (!wild && !scrut_is_local)) => (true, wild),
                     _ => (false, false),
                 }
             } else {
@@ -8183,9 +8344,12 @@ impl<'a> Lower<'a> {
                     let value = self.operand(guard)?;
                     if !self.dead() {
                         let value = self.scalar(value, Tys::BOOL)?;
-                        let pass = self.b.create_block();
-                        self.b.brif(value, pass, &[], next, &[]);
-                        self.b.switch_to_block(pass);
+                        self.flush_temps()?;
+                        if !self.dead() {
+                            let pass = self.b.create_block();
+                            self.b.brif(value, pass, &[], next, &[]);
+                            self.b.switch_to_block(pass);
+                        }
                     }
                 }
                 body = parts[2];

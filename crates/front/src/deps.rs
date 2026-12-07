@@ -1102,6 +1102,40 @@ impl World {
         let trait_hash = *self.def_hash.get(&trait_def)?;
         let name = self.name(assoc).to_string();
         let self_ty = *args.first()?;
+        if name == "Output" && Some(trait_hash) == self.ext.lang.get("fn_once").copied() {
+            let mut f = self_ty;
+            while self.tys.kind(f).is_ref() {
+                f = self.tys.inner(f);
+            }
+            match self.tys.kind(f) {
+                K::FnDef => {
+                    let def = self.tys.a(f);
+                    let fargs = self.tys.args_of(f).to_vec();
+                    let sig = self.ext_def_ty(def);
+                    if !sig.is_none()
+                        && self.tys.kind(sig) == K::FnPtr
+                        && let Some(&ret) = self.tys.args_of(sig).last()
+                    {
+                        let ret = self.tys.subst(ret, &fargs);
+                        return Some(self.normalize_deep(ret));
+                    }
+                }
+                K::FnPtr => {
+                    if let Some(&ret) = self.tys.args_of(f).last() {
+                        return Some(self.normalize_deep(ret));
+                    }
+                }
+                K::Closure => {
+                    let id = self.tys.a(f) as usize;
+                    let cargs = self.tys.args_of(f).to_vec();
+                    if let Some(c) = self.closures.get(id) {
+                        let ret = self.tys.subst(c.ret, &cargs);
+                        return Some(self.normalize_deep(ret));
+                    }
+                }
+                _ => {}
+            }
+        }
         let value = self.normalize_with(trait_hash, self_ty, &args[1..], &name)?;
         let value = self.normalize_deep(value);
         if self.tys.kind(value) == K::Alias {
@@ -1162,6 +1196,11 @@ impl World {
     }
 
     pub fn normalize_with(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
+        let ty = if self.tys.kind(ty) == K::Alias && !self.tys.has_param(ty) {
+            self.normalize_deep(ty)
+        } else {
+            ty
+        };
         if let Some(trait_def) = self.def_for_hash(trait_hash) {
             let assoc_sym = self.syms.intern(assoc);
             for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
@@ -1172,14 +1211,22 @@ impl World {
                 if !self.match_ty(impl_self, ty, &mut binds) {
                     continue;
                 }
-                if !trait_args.is_empty() {
-                    let impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
-                    if impl_args.len() != trait_args.len()
-                        || !impl_args.iter().zip(trait_args).all(|(p, c)| self.match_ty(*p, *c, &mut binds))
+                let impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+                let gat_args: &[Ty] = if !trait_args.is_empty() {
+                    if trait_args.len() < impl_args.len()
+                        || !impl_args
+                            .iter()
+                            .zip(&trait_args[..impl_args.len()])
+                            .all(|(p, c)| self.match_ty(*p, *c, &mut binds))
                     {
                         continue;
                     }
-                }
+                    &trait_args[impl_args.len()..]
+                } else if !impl_args.is_empty() {
+                    continue;
+                } else {
+                    &[]
+                };
                 if let Some(&item) = self.impl_items.get(&(imp, assoc_sym)) {
                     let target = self.def_ty[item as usize];
                     if !target.is_none() {
@@ -1192,6 +1239,7 @@ impl World {
                             }
                         }
                         if !binds.iter().any(|b| b.is_none()) {
+                            binds.extend_from_slice(gat_args);
                             return Some(self.tys.subst(target, &binds));
                         }
                     }
@@ -1202,9 +1250,10 @@ impl World {
         for blanket in [false, true] {
             let rows = if blanket {
                 self.blanket_rows(trait_hash)
-            } else {
-                let key = self.simple_key(ty)?;
+            } else if let Some(key) = self.simple_key(ty) {
                 self.trait_impl_rows_by_self(key)
+            } else {
+                Vec::new()
             };
             for (rec_id, row) in rows {
                 let rec = self.ext.recs[rec_id as usize];
@@ -1222,117 +1271,36 @@ impl World {
                 if !self.match_ty(self_ty, ty, &mut binds) {
                     continue;
                 }
-                if !trait_args.is_empty() {
+                let gat_args: &[Ty] = if !trait_args.is_empty() {
                     let Some(impl_args) = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize)) else {
                         continue;
                     };
-                    if impl_args.len() != trait_args.len() + 1
+                    let trait_param_count = impl_args.len().saturating_sub(1);
+                    if trait_args.len() < trait_param_count
                         || !impl_args[1..]
                             .iter()
-                            .zip(trait_args)
+                            .zip(&trait_args[..trait_param_count])
                             .all(|(pattern, concrete)| self.match_ty(*pattern, *concrete, &mut binds))
                     {
                         continue;
                     }
-                }
-                let Some(impl_def) = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize))) else {
+                    &trait_args[trait_param_count..]
+                } else {
+                    &[]
+                };
+                let impl_row = rec.u32(S::ImplDef, row as usize);
+                let Some(impl_def) = self.def_for_hash(rec.def_hash(impl_row)) else {
                     continue;
                 };
-                let kinds = self.param_kinds(impl_def).unwrap_or_default();
-                binds.resize(kinds.len().max(binds.len()), Ty::NONE);
-                let mut complete = true;
-                for (index, bind) in binds.iter_mut().enumerate() {
-                    if bind.is_none() {
-                        if kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
-                            *bind = Tys::REGION;
-                        } else {
-                            complete = false;
-                        }
-                    }
+                if !self.fill_impl_binds(rec_id, impl_row, impl_def, &mut binds) {
+                    continue;
                 }
-                if !complete {
-                    let impl_row = rec.u32(S::ImplDef, row as usize);
-                    let generics = rec.def_generics(impl_row);
-                    if generics != NONE {
-                        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
-                        for _pass in 0..4 {
-                            let mut progress = false;
-                            for &item in &preds {
-                                let (_, pred) = untag(item);
-                                let pred = pred as usize;
-                                if rec.u8(S::PredKind, pred) != schema::Pred::Projection as u8 {
-                                    continue;
-                                }
-                                let Some(assoc_def) = self.def_for_hash(rec.def_hash(rec.u32(S::PredDef, pred))) else {
-                                    continue;
-                                };
-                                let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
-                                    continue;
-                                };
-                                let (term_tag, term_id) = untag(rec.u32(S::PredTerm, pred));
-                                if term_tag != TAG_TY {
-                                    continue;
-                                }
-                                let Some(term_ty) = self.rec_ty(rec_id, term_id) else {
-                                    continue;
-                                };
-                                let subst_args: Vec<Ty> = pred_args.iter().map(|arg| self.tys.subst(*arg, &binds)).collect();
-                                if subst_args.iter().any(|arg| arg.is_none() || self.tys.has_param(*arg)) {
-                                    continue;
-                                }
-                                if let Some(norm) = self.normalize_assoc(assoc_def, &subst_args) {
-                                    let before = binds.iter().filter(|b| !b.is_none()).count();
-                                    if self.match_ty(term_ty, norm, &mut binds) && binds.iter().filter(|b| !b.is_none()).count() > before {
-                                        progress = true;
-                                    }
-                                }
-                            }
-                            if !progress || binds.iter().all(|b| !b.is_none()) {
-                                break;
-                            }
-                        }
-                    }
-                    complete = binds.iter().all(|b| !b.is_none());
-                    if !complete {
-                        continue;
-                    }
+                if self.impl_disqualified_sized(rec_id, impl_row, &binds) {
+                    continue;
                 }
-                let impl_row = rec.u32(S::ImplDef, row as usize);
-                let generics = rec.def_generics(impl_row);
-                if generics != NONE {
-                    let sized_hash = self.ext.lang.get("sized").copied();
-                    let copy_hash = self.ext.lang.get("copy").copied();
-                    let clone_hash = self.ext.lang.get("clone").copied();
-                    let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
-                    let mut disqualified = false;
-                    for &item in &preds {
-                        let (_, pred) = untag(item);
-                        let pred = pred as usize;
-                        if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
-                            continue;
-                        }
-                        let pred_trait = rec.def_hash(rec.u32(S::PredDef, pred));
-                        let requires_sized =
-                            Some(pred_trait) == sized_hash || Some(pred_trait) == copy_hash || Some(pred_trait) == clone_hash;
-                        if !requires_sized {
-                            continue;
-                        }
-                        let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
-                            continue;
-                        };
-                        if let Some(&self_arg) = pred_args.first() {
-                            let sub = self.tys.subst(self_arg, &binds);
-                            if matches!(self.tys.kind(sub), K::Str | K::Slice | K::Dyn) {
-                                disqualified = true;
-                                break;
-                            }
-                        }
-                    }
-                    if disqualified {
-                        continue;
-                    }
-                }
-                let next = self.impl_assoc_type((rec_id, row), assoc, &binds);
+                let mut full_binds = binds;
+                full_binds.extend_from_slice(gat_args);
+                let next = self.impl_assoc_type((rec_id, row), assoc, &full_binds);
                 let next_ty = next?;
                 if let Some(prev) = found {
                     if prev != next_ty {
@@ -1347,6 +1315,111 @@ impl World {
             }
         }
         None
+    }
+
+    fn fill_impl_binds(&mut self, rec_id: u16, impl_row: u32, impl_def: u32, binds: &mut Vec<Ty>) -> bool {
+        let kinds = self.param_kinds(impl_def).unwrap_or_default();
+        let target_len = kinds.len().max(self.def_params[impl_def as usize] as usize).max(binds.len());
+        binds.resize(target_len, Ty::NONE);
+        let mut complete = true;
+        for (index, bind) in binds.iter_mut().enumerate() {
+            if bind.is_none() {
+                if kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
+                    *bind = Tys::REGION;
+                } else {
+                    complete = false;
+                }
+            }
+        }
+        if complete {
+            return true;
+        }
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(impl_row);
+        if generics != NONE {
+            let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+            for _pass in 0..4 {
+                let mut progress = false;
+                for &item in &preds {
+                    let (_, pred) = untag(item);
+                    let pred = pred as usize;
+                    if rec.u8(S::PredKind, pred) != schema::Pred::Projection as u8 {
+                        continue;
+                    }
+                    let Some(assoc_def) = self.def_for_hash(rec.def_hash(rec.u32(S::PredDef, pred))) else {
+                        continue;
+                    };
+                    let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
+                        continue;
+                    };
+                    let (term_tag, term_id) = untag(rec.u32(S::PredTerm, pred));
+                    if term_tag != TAG_TY {
+                        continue;
+                    }
+                    let Some(term_ty) = self.rec_ty(rec_id, term_id) else {
+                        continue;
+                    };
+                    let subst_args: Vec<Ty> = pred_args
+                        .iter()
+                        .map(|arg| {
+                            let sub = self.tys.subst(*arg, binds);
+                            if !sub.is_none() && !self.tys.has_param(sub) {
+                                self.normalize_deep(sub)
+                            } else {
+                                sub
+                            }
+                        })
+                        .collect();
+                    if subst_args.iter().any(|arg| arg.is_none() || self.tys.has_param(*arg)) {
+                        continue;
+                    }
+                    if let Some(norm) = self.normalize_assoc(assoc_def, &subst_args) {
+                        let before = binds.iter().filter(|b| !b.is_none()).count();
+                        if self.match_ty(term_ty, norm, binds) && binds.iter().filter(|b| !b.is_none()).count() > before {
+                            progress = true;
+                        }
+                    }
+                }
+                if !progress || binds.iter().all(|b| !b.is_none()) {
+                    break;
+                }
+            }
+        }
+        binds.iter().all(|b| !b.is_none())
+    }
+
+    fn impl_disqualified_sized(&mut self, rec_id: u16, impl_row: u32, binds: &[Ty]) -> bool {
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(impl_row);
+        if generics == NONE {
+            return false;
+        }
+        let sized_hash = self.ext.lang.get("sized").copied();
+        let copy_hash = self.ext.lang.get("copy").copied();
+        let clone_hash = self.ext.lang.get("clone").copied();
+        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+        for &item in &preds {
+            let (_, pred) = untag(item);
+            let pred = pred as usize;
+            if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
+                continue;
+            }
+            let pred_trait = rec.def_hash(rec.u32(S::PredDef, pred));
+            let requires_sized = Some(pred_trait) == sized_hash || Some(pred_trait) == copy_hash || Some(pred_trait) == clone_hash;
+            if !requires_sized {
+                continue;
+            }
+            let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
+                continue;
+            };
+            if let Some(&self_arg) = pred_args.first() {
+                let sub = self.tys.subst(self_arg, binds);
+                if matches!(self.tys.kind(sub), K::Str | K::Slice | K::Dyn) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn impl_rows_for(&mut self, trait_hash: u128, ty: Ty) -> Vec<(u16, u32, bool)> {
@@ -1531,6 +1604,7 @@ impl World {
         }
         if found.is_empty() && !self.ext.recs.is_empty() {
             let trait_hash = *self.def_hash.get(&trait_def)?;
+            let mut ext_found: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
             for candidate in self.trait_candidates(self_ty, &name, Some(trait_hash)) {
                 let mut binds = Vec::new();
                 if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
@@ -1545,28 +1619,72 @@ impl World {
                 {
                     continue;
                 }
+                let (rec_id, row) = candidate.impl_rec;
+                let impl_row = self.ext.recs[rec_id as usize].u32(S::ImplDef, row as usize);
                 if candidate.from_trait {
-                    found.push((method, args.to_vec()));
+                    if !self.fill_impl_binds(rec_id, impl_row, candidate.impl_def, &mut binds)
+                        || self.impl_disqualified_sized(rec_id, impl_row, &binds)
+                    {
+                        continue;
+                    }
+                    ext_found.push((method, args.to_vec(), candidate.trait_args, true));
                     continue;
                 }
                 let count = self.def_params[candidate.impl_def as usize] as usize;
                 if binds.len() > count {
                     continue;
                 }
-                let kinds = self.param_kinds(candidate.impl_def).unwrap_or_default();
-                binds.resize(count, Ty::NONE);
-                for (index, bind) in binds.iter_mut().enumerate() {
-                    if bind.is_none() {
-                        if kinds.get(index) == Some(&schema::PARAM_LIFETIME) {
-                            *bind = Tys::REGION;
-                        } else {
-                            return None;
-                        }
-                    }
+                if !self.fill_impl_binds(rec_id, impl_row, candidate.impl_def, &mut binds)
+                    || self.impl_disqualified_sized(rec_id, impl_row, &binds)
+                {
+                    continue;
                 }
                 let mut all = binds;
                 all.extend_from_slice(own);
-                found.push((candidate.method, all));
+                ext_found.push((candidate.method, all, candidate.trait_args, false));
+            }
+            let mut dedup: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
+            for item in ext_found {
+                if !dedup.iter().any(|p| p.0 == item.0 && p.1 == item.1) {
+                    dedup.push(item);
+                }
+            }
+            if dedup.len() > 1 && dedup.iter().any(|item| !item.3) {
+                dedup.retain(|item| !item.3);
+            }
+            if dedup.len() > 1 {
+                let mut best: Vec<usize> = Vec::new();
+                for i in 0..dedup.len() {
+                    let dominated = (0..dedup.len()).any(|j| {
+                        if i == j {
+                            return false;
+                        }
+                        let i_matches_j = dedup[i].2.len() == dedup[j].2.len() && {
+                            let mut b = Vec::new();
+                            dedup[i].2.iter().zip(&dedup[j].2).all(|(p, c)| self.match_ty(*p, *c, &mut b))
+                        };
+                        let j_matches_i = dedup[j].2.len() == dedup[i].2.len() && {
+                            let mut b = Vec::new();
+                            dedup[j].2.iter().zip(&dedup[i].2).all(|(p, c)| self.match_ty(*p, *c, &mut b))
+                        };
+                        i_matches_j && !j_matches_i
+                    });
+                    if !dominated {
+                        best.push(i);
+                    }
+                }
+                if best.len() == 1 {
+                    let (def, all, _, _) = dedup.swap_remove(best[0]);
+                    found.push((def, all));
+                } else {
+                    for (def, all, _, _) in dedup {
+                        found.push((def, all));
+                    }
+                }
+            } else {
+                for (def, all, _, _) in dedup {
+                    found.push((def, all));
+                }
             }
         }
         if found.len() != 1 {

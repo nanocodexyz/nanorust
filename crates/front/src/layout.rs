@@ -221,8 +221,19 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             flags: None,
         },
         K::Alias => {
+            let resolved = world.normalize_deep(ty);
+            if resolved != ty {
+                let id = layout(world, resolved)?;
+                return Ok(world.layouts[id as usize].clone());
+            }
             let def = world.tys.a(ty);
-            let args = world.tys.args_of(ty).to_vec();
+            let args: Vec<Ty> = world
+                .tys
+                .args_of(ty)
+                .to_vec()
+                .into_iter()
+                .map(|a| world.normalize_deep(a))
+                .collect();
             if !args.is_empty() {
                 let parent = world.def_parent[def as usize];
                 let name = world.name(def).to_string();

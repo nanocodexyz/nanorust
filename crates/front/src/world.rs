@@ -276,6 +276,7 @@ pub struct World {
     pub panic_symbols: HashMap<String, (String, Signature)>,
     pub ext: crate::deps::Ext,
     pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
+    pub proj_bounds: HashMap<u32, Vec<(Ty, u32, u32, Ty)>>,
     pub const_values: HashMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
     pub extern_symbols: HashMap<u32, String>,

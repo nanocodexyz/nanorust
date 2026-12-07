@@ -246,6 +246,14 @@ fn add_child(world: &mut World, parent: u32, name: u32, def: u32, types: bool) {
     table.entry((parent, name)).or_insert(def);
 }
 
+pub(crate) fn key_item_name(key: &str) -> &str {
+    let tail = key.rsplit_once("::").map_or(key, |(_, tail)| tail);
+    let tail = tail.split_once(" #").map_or(tail, |(head, _)| head);
+    let tail = tail.split_once(' ').map_or(tail, |(_, name)| name);
+    let tail = tail.strip_prefix("r#").unwrap_or(tail);
+    tail.split_once('#').map_or(tail, |(head, _)| head)
+}
+
 fn record_lazy_refs(items: &mut Items, file: u32) {
     let Some(ref only_set) = items.lazy_only else {
         return;
@@ -264,8 +272,7 @@ fn record_lazy_refs(items: &mut Items, file: u32) {
     let mut refs = Vec::new();
     {
         let src = items.files[file as usize].src();
-        let root = src.ast.root();
-        let impl_nodes: Vec<u32> = src.children(root).into_iter().filter(|c| src.kind(*c) == N::ItemImpl).collect();
+        let impl_nodes: Vec<u32> = (0..src.ast.kind.len() as u32).filter(|&c| src.kind(c) == N::ItemImpl).collect();
         for node in matched_nodes {
             for tok in src.lo(node)..src.hi(node) {
                 if src.tok(tok) == T::Ident {
@@ -1145,7 +1152,8 @@ impl TyCx<'_> {
                             }
                         }
                     } else {
-                        let fn_args = lower_trait_bound_args(world, self, &src, last_seg)?;
+                        let mut ignore_proj = Vec::new();
+                        let fn_args = lower_trait_bound_args(world, self, &src, last_seg, Ty::NONE, trait_def, &mut ignore_proj)?;
                         if !fn_args.is_empty() {
                             pargs.push(fn_args[0]);
                             if let Some(&out_ty) = fn_args.get(1) {
@@ -1183,7 +1191,7 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     if world.def_kind.len() > 500
         && let Some(ref only_set) = items.lazy_only
     {
-        let only_names: std::collections::HashSet<&str> = only_set.iter().filter_map(|k| k.rsplit("::").next()).collect();
+        let only_names: std::collections::HashSet<&str> = only_set.iter().map(|k| key_item_name(k)).collect();
         let mut keep_impls: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut keep_defs: std::collections::HashSet<u32> = std::collections::HashSet::new();
         for &(def, file) in &pending {
@@ -1353,6 +1361,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             let mut inputs = Vec::new();
             let mut output = Tys::UNIT;
             let mut extra_bounds: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
+            let mut extra_proj: Vec<(Ty, u32, u32, Ty)> = Vec::new();
             for child in src.children(node) {
                 match src.kind(child) {
                     N::SelfParam => {
@@ -1373,7 +1382,15 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     }
                     N::Param => {
                         let parts = src.children(child);
-                        let ty = lower_param_ty(world, &cx, &src, def, *parts.last().expect("parameter type"), &mut extra_bounds)?;
+                        let ty = lower_param_ty(
+                            world,
+                            &cx,
+                            &src,
+                            def,
+                            *parts.last().expect("parameter type"),
+                            &mut extra_bounds,
+                            &mut extra_proj,
+                        )?;
                         inputs.push(ty);
                     }
                     N::Variadic => return unsupported("variadic parameter", child),
@@ -1388,6 +1405,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, 0);
             if !extra_bounds.is_empty() {
                 world.bounds.entry(def).or_default().extend(extra_bounds);
+            }
+            if !extra_proj.is_empty() {
+                world.proj_bounds.entry(def).or_default().extend(extra_proj);
             }
         }
         DefKind::Struct | DefKind::Union => {
@@ -1917,12 +1937,32 @@ fn lower_fields(world: &mut World, cx: &TyCx, src: &Src, node: u32) -> R<Vec<Fie
     Ok(fields)
 }
 
-fn lower_trait_bound_args(world: &mut World, cx: &TyCx, src: &Src, last_seg: u32) -> R<Vec<Ty>> {
+fn lower_trait_bound_args(
+    world: &mut World,
+    cx: &TyCx,
+    src: &Src,
+    last_seg: u32,
+    self_ty: Ty,
+    trait_def: u32,
+    proj: &mut Vec<(Ty, u32, u32, Ty)>,
+) -> R<Vec<Ty>> {
     let mut args = Vec::new();
     if let Some(generic) = seg_generic_args(src, last_seg) {
         for arg in src.children(generic) {
             if src.kind(arg).category() == nanorust_syntax::Category::Ty {
                 args.push(cx.lower_ty(world, arg)?);
+            } else if src.kind(arg) == N::Constraint
+                && src.has_token(arg, T::Eq, 8)
+                && let Some(tok) = src.first_ident(arg)
+                && let Some(ty_node) = src
+                    .children(arg)
+                    .into_iter()
+                    .rev()
+                    .find(|c| src.kind(*c).category() == nanorust_syntax::Category::Ty)
+            {
+                let sym = world.syms.intern(src.ident(tok));
+                let eq_ty = cx.lower_ty(world, ty_node)?;
+                proj.push((self_ty, trait_def, sym, eq_ty));
             }
         }
     } else if let Some(paren) = src.children(last_seg).into_iter().find(|c| src.kind(*c) == N::ParenArgs) {
@@ -1966,7 +2006,15 @@ fn resolve_bound_trait(world: &mut World, cx: &TyCx, src: &Src, path: u32) -> Op
     None
 }
 
-fn lower_param_ty(world: &mut World, cx: &TyCx, src: &Src, def: u32, node: u32, extra_bounds: &mut Vec<(Ty, u32, Vec<Ty>)>) -> R<Ty> {
+fn lower_param_ty(
+    world: &mut World,
+    cx: &TyCx,
+    src: &Src,
+    def: u32,
+    node: u32,
+    extra_bounds: &mut Vec<(Ty, u32, Vec<Ty>)>,
+    extra_proj: &mut Vec<(Ty, u32, u32, Ty)>,
+) -> R<Ty> {
     match src.kind(node) {
         N::TyImplTrait => {
             let index = world.def_params[def as usize];
@@ -1982,7 +2030,7 @@ fn lower_param_ty(world: &mut World, cx: &TyCx, src: &Src, def: u32, node: u32, 
                 let Some((trait_def, last_seg)) = resolve_bound_trait(world, cx, src, path) else {
                     return unsupported("unresolved impl Trait bound", child);
                 };
-                let args = lower_trait_bound_args(world, cx, src, last_seg)?;
+                let args = lower_trait_bound_args(world, cx, src, last_seg, param_ty, trait_def, extra_proj)?;
                 extra_bounds.push((param_ty, trait_def, args));
             }
             Ok(param_ty)
@@ -1994,7 +2042,7 @@ fn lower_param_ty(world: &mut World, cx: &TyCx, src: &Src, def: u32, node: u32, 
             };
             if src.kind(inner_node) == N::TyImplTrait {
                 let mutable = (src.lo(node)..src.lo(inner_node)).any(|t| src.tok(t) == T::KwMut);
-                let inner = lower_param_ty(world, cx, src, def, inner_node, extra_bounds)?;
+                let inner = lower_param_ty(world, cx, src, def, inner_node, extra_bounds, extra_proj)?;
                 return Ok(world.tys.reference(inner, mutable));
             }
             cx.lower_ty(world, node)
@@ -2020,6 +2068,7 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         file,
     };
     let mut found: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
+    let mut found_proj: Vec<(Ty, u32, u32, Ty)> = Vec::new();
     let mut add = |world: &mut World, ty: Ty, bound: u32| -> R<()> {
         let Some(path) = src.children(bound).into_iter().find(|child| src.kind(*child) == N::Path) else {
             return Ok(());
@@ -2027,7 +2076,7 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         let Some((trait_def, last_seg)) = resolve_bound_trait(world, &cx, &src, path) else {
             return unsupported("unresolved bound", bound);
         };
-        let args = lower_trait_bound_args(world, &cx, &src, last_seg)?;
+        let args = lower_trait_bound_args(world, &cx, &src, last_seg, ty, trait_def, &mut found_proj)?;
         found.push((ty, trait_def, args));
         Ok(())
     };
@@ -2073,5 +2122,8 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         found.push((self_param, def, Vec::new()));
     }
     world.bounds.entry(def).or_default().extend(found);
+    if !found_proj.is_empty() {
+        world.proj_bounds.entry(def).or_default().extend(found_proj);
+    }
     Ok(())
 }
