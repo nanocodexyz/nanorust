@@ -116,8 +116,18 @@ fn new_module(
     precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
 ) -> NanoModule {
     let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+    static TIER_TEMPLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DUMP_IR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static LOWER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CODEGEN_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let tier_template = *TIER_TEMPLATE.get_or_init(|| std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "template"));
+    let dump = DUMP_IR
+        .get_or_init(|| std::env::var_os("NANORUST_DUMP_IR").map(PathBuf::from))
+        .clone();
+    let lower_only = *LOWER_ONLY.get_or_init(|| env_flag("NANORUST_LOWER_ONLY"));
+    let codegen = *CODEGEN_ON.get_or_init(|| std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"));
     let opt = match tcx.sess.opts.optimize {
-        rustc_session::config::OptLevel::No if std::env::var("NANORUST_TIER").is_ok_and(|tier| tier == "template") => OptLevel::Template,
+        rustc_session::config::OptLevel::No if tier_template => OptLevel::Template,
         rustc_session::config::OptLevel::No => OptLevel::None,
         _ => OptLevel::Speed,
     };
@@ -128,9 +138,9 @@ fn new_module(
         module,
         target,
         opt,
-        dump: std::env::var_os("NANORUST_DUMP_IR").map(PathBuf::from),
-        lower_only: env_flag("NANORUST_LOWER_ONLY"),
-        codegen: std::env::var("NANORUST_CODEGEN").map_or(true, |value| value != "0"),
+        dump,
+        lower_only,
+        codegen,
         precompiled,
         threads: 1,
         optimized: false,

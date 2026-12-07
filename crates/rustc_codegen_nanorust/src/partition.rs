@@ -62,7 +62,7 @@ fn roots(cgu: &CodegenUnit<'_>) -> usize {
 }
 
 fn partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
-    if !crate::monocache::enabled() {
+    if !crate::monocache::enabled() || !crate::monocache::active(tcx) {
         return split_partition(tcx, key);
     }
     let clock = std::time::Instant::now();

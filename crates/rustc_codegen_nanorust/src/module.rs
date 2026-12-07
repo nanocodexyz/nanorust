@@ -16,6 +16,43 @@ use rustc_middle::ty::{self, Instance, InstanceKind, Ty, TyCtxt};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, Target};
+use rustc_type_ir::Flags;
+use std::borrow::Cow;
+
+const ERASE_REGION_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_FREE_REGIONS
+    .union(ty::TypeFlags::HAS_RE_BOUND)
+    .union(ty::TypeFlags::HAS_RE_INFER)
+    .union(ty::TypeFlags::HAS_RE_PLACEHOLDER)
+    .union(ty::TypeFlags::HAS_RE_ERROR);
+
+#[derive(Clone, Copy)]
+pub struct FnAttrSummary {
+    pub features: u64,
+    pub inline: nanorust_ir::InlineHint,
+    pub cold: bool,
+    pub naked: bool,
+    pub track_caller: bool,
+}
+
+fn summarize_attrs(attrs: &CodegenFnAttrs) -> FnAttrSummary {
+    let mut features = 0u64;
+    for feature in attrs.target_features.iter() {
+        features |= feature_bit(feature.name.as_str());
+    }
+    let inline = match attrs.inline {
+        rustc_attr_ir::InlineAttr::None => nanorust_ir::InlineHint::None,
+        rustc_attr_ir::InlineAttr::Hint => nanorust_ir::InlineHint::Hint,
+        rustc_attr_ir::InlineAttr::Never => nanorust_ir::InlineHint::Never,
+        _ => nanorust_ir::InlineHint::Always,
+    };
+    FnAttrSummary {
+        features,
+        inline,
+        cold: attrs.flags.contains(CodegenFnAttrFlags::COLD),
+        naked: attrs.flags.contains(CodegenFnAttrFlags::NAKED),
+        track_caller: attrs.flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+    }
+}
 
 #[derive(Copy, Clone)]
 pub struct LayoutCx<'tcx>(pub TyCtxt<'tcx>);
@@ -179,6 +216,7 @@ fn build_prim_layouts<'tcx>(tcx: TyCtxt<'tcx>) -> [Option<rustc_abi::TyAndLayout
 #[derive(Default)]
 pub struct SharedQueryCache<'tcx> {
     pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
+    pub base_features: u64,
     pub layouts: ShardedMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub fn_abis: ShardedMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fn_abi_extra: ShardedMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
@@ -191,7 +229,7 @@ pub struct SharedQueryCache<'tcx> {
     pub has_meta: ShardedMap<Ty<'tcx>, bool>,
     pub vtables: ShardedMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
     pub signatures: ShardedMap<usize, Signature>,
-    pub attrs: ShardedMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
+    pub attrs: ShardedMap<InstanceKind<'tcx>, FnAttrSummary>,
     pub fn_attrs: ShardedMap<DefId, &'tcx CodegenFnAttrs>,
     pub fn_sig_info: ShardedMap<DefId, (bool, bool, usize)>,
     pub instance_mirs: ShardedMap<InstanceKind<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>>,
@@ -222,7 +260,7 @@ pub struct QueryCache<'tcx> {
     pub has_meta: FxHashMap<Ty<'tcx>, bool>,
     pub vtables: FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
     pub signatures: FxHashMap<usize, Signature>,
-    pub attrs: FxHashMap<InstanceKind<'tcx>, std::borrow::Cow<'tcx, CodegenFnAttrs>>,
+    pub attrs: FxHashMap<InstanceKind<'tcx>, FnAttrSummary>,
     pub fn_attrs: FxHashMap<DefId, &'tcx CodegenFnAttrs>,
     pub fn_sig_info: FxHashMap<DefId, (bool, bool, usize)>,
     pub instance_mirs: FxHashMap<InstanceKind<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>>,
@@ -237,6 +275,14 @@ pub struct QueryCache<'tcx> {
     pub struct_tails: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub lockstep_tails: FxHashMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
     pub caller_location_ty: Option<Ty<'tcx>>,
+    pub lower_scratch: LowerScratch<'tcx>,
+    pub verify: nanorust_ir::VerifyScratch,
+    pub instances: FxHashMap<Instance<'tcx>, FuncId>,
+    pub names: FxHashMap<Cow<'tcx, str>, SymbolRef>,
+    pub statics: FxHashMap<DefId, (DataId, bool)>,
+    pub allocs: FxHashMap<AllocId, DataId>,
+    pub todo: Vec<TodoItem>,
+    pub done: FxHashSet<TodoItem>,
 }
 
 pub struct CachePool<'tcx> {
@@ -246,8 +292,13 @@ pub struct CachePool<'tcx> {
 
 impl<'tcx> CachePool<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        let mut base_features = 0u64;
+        for feature in tcx.sess.internal_target_features.iter() {
+            base_features |= feature_bit(feature.as_str());
+        }
         let shared = SharedQueryCache {
             prim_layouts: build_prim_layouts(tcx),
+            base_features,
             ..Default::default()
         };
         Self {
@@ -298,7 +349,7 @@ pub struct ModuleCx<'tcx> {
     pub lcx: LayoutCx<'tcx>,
     pub module: Module,
     pub instances: FxHashMap<Instance<'tcx>, FuncId>,
-    pub names: FxHashMap<String, SymbolRef>,
+    pub names: FxHashMap<Cow<'tcx, str>, SymbolRef>,
     pub statics: FxHashMap<DefId, (DataId, bool)>,
     pub allocs: FxHashMap<AllocId, DataId>,
     pub todo: Vec<TodoItem>,
@@ -357,29 +408,43 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn new_with_cache(
         tcx: TyCtxt<'tcx>,
-        cache: QueryCache<'tcx>,
+        mut cache: QueryCache<'tcx>,
         shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
     ) -> ModuleCx<'tcx> {
-        let mut base_features = 0u64;
-        for feature in tcx.sess.internal_target_features.iter() {
-            base_features |= feature_bit(feature.as_str());
-        }
+        let base_features = match shared.as_ref() {
+            Some(s) => s.base_features,
+            None => {
+                let mut bits = 0u64;
+                for feature in tcx.sess.internal_target_features.iter() {
+                    bits |= feature_bit(feature.as_str());
+                }
+                bits
+            }
+        };
+        let lower_scratch = std::mem::take(&mut cache.lower_scratch);
+        let verify = std::mem::take(&mut cache.verify);
+        let instances = std::mem::take(&mut cache.instances);
+        let names = std::mem::take(&mut cache.names);
+        let statics = std::mem::take(&mut cache.statics);
+        let allocs = std::mem::take(&mut cache.allocs);
+        let todo = std::mem::take(&mut cache.todo);
+        let done = std::mem::take(&mut cache.done);
         ModuleCx {
             tcx,
             lcx: LayoutCx(tcx),
             module: Module::new(),
-            instances: FxHashMap::default(),
-            names: FxHashMap::default(),
-            statics: FxHashMap::default(),
-            allocs: FxHashMap::default(),
-            todo: Vec::new(),
-            done: FxHashSet::default(),
+            instances,
+            names,
+            statics,
+            allocs,
+            todo,
+            done,
             unwind: tcx.sess.panic_strategy().unwinds(),
             base_features,
             precompiled: std::collections::BTreeMap::new(),
             local_prefix: String::new(),
-            verify: nanorust_ir::VerifyScratch::default(),
-            lower_scratch: LowerScratch::default(),
+            verify,
+            lower_scratch,
             prim_layouts: match shared.as_ref() {
                 Some(s) => s.prim_layouts,
                 None => build_prim_layouts(tcx),
@@ -390,7 +455,22 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn into_cache(self) -> QueryCache<'tcx> {
-        self.cache.into_inner()
+        let mut cache = self.cache.into_inner();
+        cache.lower_scratch = self.lower_scratch;
+        cache.verify = self.verify;
+        cache.instances = self.instances;
+        cache.instances.clear();
+        cache.names = self.names;
+        cache.names.clear();
+        cache.statics = self.statics;
+        cache.statics.clear();
+        cache.allocs = self.allocs;
+        cache.allocs.clear();
+        cache.todo = self.todo;
+        cache.todo.clear();
+        cache.done = self.done;
+        cache.done.clear();
+        cache
     }
 
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
@@ -618,22 +698,22 @@ impl<'tcx> ModuleCx<'tcx> {
         alloc
     }
 
-    pub fn codegen_instance_attrs(&self, def: InstanceKind<'tcx>) -> std::borrow::Cow<'tcx, CodegenFnAttrs> {
-        if let Some(attrs) = self.cache.borrow().attrs.get(&def) {
-            return attrs.clone();
+    pub fn fn_attr_summary(&self, def: InstanceKind<'tcx>) -> FnAttrSummary {
+        if let Some(&summary) = self.cache.borrow().attrs.get(&def) {
+            return summary;
         }
         if let Some(shared) = &self.shared
-            && let Some(attrs) = shared.attrs.get(&def)
+            && let Some(summary) = shared.attrs.get(&def)
         {
-            self.cache.borrow_mut().attrs.insert(def, attrs.clone());
-            return attrs;
+            self.cache.borrow_mut().attrs.insert(def, summary);
+            return summary;
         }
-        let attrs = query(|| self.tcx.codegen_instance_attrs(def));
+        let summary = query(|| summarize_attrs(&self.tcx.codegen_instance_attrs(def)));
         if let Some(shared) = &self.shared {
-            shared.attrs.insert(def, attrs.clone());
+            shared.attrs.insert(def, summary);
         }
-        self.cache.borrow_mut().attrs.insert(def, attrs.clone());
-        attrs
+        self.cache.borrow_mut().attrs.insert(def, summary);
+        summary
     }
 
     pub fn codegen_fn_attrs(&self, def_id: DefId) -> &'tcx CodegenFnAttrs {
@@ -696,6 +776,9 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn erase_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        if !ty.flags().intersects(ERASE_REGION_FLAGS) {
+            return ty;
+        }
         if let Some(&mono) = self.cache.borrow().erased_tys.get(&ty) {
             return mono;
         }
@@ -924,7 +1007,7 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn requires_caller_location(&self, def: InstanceKind<'tcx>) -> bool {
         match def {
-            InstanceKind::Item(_) => self.codegen_instance_attrs(def).flags.contains(CodegenFnAttrFlags::TRACK_CALLER),
+            InstanceKind::Item(_) => self.fn_attr_summary(def).track_caller,
             InstanceKind::Shim(ty::ShimKind::ClosureOnce { track_caller, .. }) => track_caller,
             _ => def.requires_caller_location(self.tcx),
         }
@@ -950,7 +1033,11 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
-        match self.names.get(name) {
+        self.declare_func_cow(Cow::Owned(name.to_string()), sig, linkage, visibility)
+    }
+
+    fn declare_func_cow(&mut self, name: Cow<'tcx, str>, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
+        match self.names.get(name.as_ref()) {
             Some(SymbolRef::Func(existing)) => {
                 let existing = *existing;
                 let function = &mut self.module.funcs[existing.index()];
@@ -964,20 +1051,20 @@ impl<'tcx> ModuleCx<'tcx> {
             Some(SymbolRef::Data(_)) => return unsupported(format!("symbol {name} is both a function and data")),
             None => {}
         }
-        let id = self.module.declare_func(name, sig, linkage, visibility);
-        self.names.insert(name.to_string(), SymbolRef::Func(id));
+        let id = self.module.declare_func(name.as_ref(), sig, linkage, visibility);
+        self.names.insert(name, SymbolRef::Func(id));
         Ok(id)
     }
 
     pub fn declare_data(&mut self, data: Data) -> R<DataId> {
-        match self.names.get(&data.name) {
+        match self.names.get(data.name.as_str()) {
             Some(SymbolRef::Data(existing)) => return Ok(*existing),
             Some(SymbolRef::Func(_)) => return unsupported(format!("symbol {} is both a function and data", data.name)),
             None => {}
         }
         let name = data.name.clone();
         let id = self.module.declare_data(data);
-        self.names.insert(name, SymbolRef::Data(id));
+        self.names.insert(Cow::Owned(name), SymbolRef::Data(id));
         Ok(id)
     }
 
@@ -1005,25 +1092,27 @@ impl<'tcx> ModuleCx<'tcx> {
 
     pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
         let name = self.symbol_name_str(instance);
+        if linkage == Linkage::Import
+            && let Some(found) = self.names.get(name)
+        {
+            return match *found {
+                SymbolRef::Func(existing) => {
+                    self.instances.insert(instance, existing);
+                    Ok(existing)
+                }
+                SymbolRef::Data(_) => unsupported(format!("symbol {name} is both a function and data")),
+            };
+        }
         let fn_abi = self.fn_abi(instance);
         let sig = self.signature_of(fn_abi)?;
-        let id = self.declare_func(name, sig, linkage, visibility)?;
+        let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         if linkage != Linkage::Import {
-            let attrs = self.codegen_instance_attrs(instance.def);
-            let mut bits = self.base_features;
-            for feature in attrs.target_features.iter() {
-                bits |= feature_bit(feature.name.as_str());
-            }
+            let summary = self.fn_attr_summary(instance.def);
             let function = &mut self.module.funcs[id.index()];
-            function.target_features = bits;
-            function.inline = match attrs.inline {
-                rustc_attr_ir::InlineAttr::None => nanorust_ir::InlineHint::None,
-                rustc_attr_ir::InlineAttr::Hint => nanorust_ir::InlineHint::Hint,
-                rustc_attr_ir::InlineAttr::Never => nanorust_ir::InlineHint::Never,
-                _ => nanorust_ir::InlineHint::Always,
-            };
-            function.cold = attrs.flags.contains(CodegenFnAttrFlags::COLD);
+            function.target_features = self.base_features | summary.features;
+            function.inline = summary.inline;
+            function.cold = summary.cold;
         }
         Ok(id)
     }
@@ -1036,6 +1125,12 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn lib_func(&mut self, name: &str, params: &[Type], returns: &[Type]) -> R<FuncId> {
+        if let Some(found) = self.names.get(name) {
+            return match *found {
+                SymbolRef::Func(existing) => Ok(existing),
+                SymbolRef::Data(_) => unsupported(format!("symbol {name} is both a function and data")),
+            };
+        }
         let sig = Signature {
             call_conv: CallConv::C,
             params: params
@@ -1056,25 +1151,28 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
-        let mut naked = std::collections::BTreeSet::new();
+        self.instances.reserve(items.len());
+        self.names.reserve(items.len());
+        let mut naked: Vec<usize> = Vec::new();
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
-                let attrs = self.codegen_instance_attrs(instance.def);
+                let summary = self.fn_attr_summary(instance.def);
                 let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
-                if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                if summary.naked {
                     self.declare_instance(*instance, Linkage::Import, Visibility::Default)?;
-                    naked.insert(index);
+                    naked.push(index);
                     continue;
                 }
                 self.declare_instance(*instance, linkage, visibility)?;
             }
         }
-        let survey = std::env::var_os("NANORUST_SURVEY");
+        static SURVEY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        let survey = SURVEY.get_or_init(|| std::env::var_os("NANORUST_SURVEY"));
         let mut first_error: Option<Unsupported> = None;
         for (index, (item, data)) in items.iter().enumerate() {
             match item {
                 MonoItem::Fn(instance) => {
-                    let lowered = if naked.contains(&index) {
+                    let lowered = if !naked.is_empty() && naked.binary_search(&index).is_ok() {
                         let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                         crate::asm::lower_naked(self, *instance, linkage, visibility)
                     } else {
@@ -1084,7 +1182,7 @@ impl<'tcx> ModuleCx<'tcx> {
                         continue;
                     };
                     let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
-                    let Some(path) = &survey else {
+                    let Some(path) = survey else {
                         return Err(error);
                     };
                     survey_record(path, &error.0);

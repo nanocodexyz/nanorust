@@ -59,6 +59,13 @@ const MONO_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_PARAM
     .union(ty::TypeFlags::HAS_PLACEHOLDER)
     .union(ty::TypeFlags::HAS_ERROR);
 
+const INSTANTIATE_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_PARAM
+    .union(ty::TypeFlags::HAS_ALIAS)
+    .union(ty::TypeFlags::HAS_TY_INFER)
+    .union(ty::TypeFlags::HAS_CT_INFER)
+    .union(ty::TypeFlags::HAS_PLACEHOLDER)
+    .union(ty::TypeFlags::HAS_ERROR);
+
 fn assert_ignores_unwind() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_ASSERT_IGNORES_UNWIND))
@@ -326,7 +333,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if !value.has_type_flags(MONO_FLAGS) {
             return value;
         }
-        if self.instance.args.is_empty() && !value.has_type_flags(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+        if !value.has_type_flags(INSTANTIATE_FLAGS) {
             self.mcx.erase_const(value)
         } else {
             crate::module::query(|| {
@@ -346,7 +353,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if let Some(&cached) = self.mono_tys.get(&ty) {
             return cached;
         }
-        let mono = if self.instance.args.is_empty() && !ty.flags().intersects(ty::TypeFlags::HAS_PARAM | ty::TypeFlags::HAS_ALIAS) {
+        let mono = if !ty.flags().intersects(INSTANTIATE_FLAGS) {
             self.mcx.erase_ty(ty)
         } else {
             self.mcx.instantiate_ty(self.instance, ty)
@@ -408,9 +415,17 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         layouts_buf.reserve(local_count);
         needs_addr_buf.clear();
         needs_addr_buf.reserve(local_count);
+        let direct_args = mir.spread_arg.is_none() && matches!(self.instance.def, ty::InstanceKind::Item(_));
+        let abi_arg_limit = if direct_args {
+            mir.arg_count.min(self.fn_abi.args.len())
+        } else {
+            0
+        };
         for (local, decl) in mir.local_decls.iter_enumerated() {
             let layout = if local == RETURN_PLACE {
                 self.fn_abi.ret.layout
+            } else if local.as_usize() <= abi_arg_limit {
+                self.fn_abi.args[local.as_usize() - 1].layout
             } else {
                 let ty = self.monomorphize_ty(decl.ty);
                 self.layout_of(ty)
@@ -488,11 +503,15 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
-        let reachable = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+        let reachable = if mir.basic_blocks.len() <= 1 {
+            None
+        } else {
+            Some(traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance))
+        };
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             let block = self.block(bb);
             self.b.switch_to_block(block);
-            if !reachable.contains(bb) || (data.is_cleanup && !self.mcx.unwind) {
+            if reachable.as_ref().is_some_and(|set| !set.contains(bb)) || (data.is_cleanup && !self.mcx.unwind) {
                 self.b.set_cold(block);
                 self.b.trap();
                 continue;

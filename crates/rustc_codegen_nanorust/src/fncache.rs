@@ -28,7 +28,7 @@ pub const USED_STAMP: &str = "used";
 pub const SALT_DIRECTORY_BYTES: usize = 8;
 const WRITER_THREADS: usize = 2;
 const SHARD_COUNT: usize = 64;
-const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(25);
 const IDX_MAGIC: u32 = u32::from_le_bytes(*b"NRFI");
 const IDX_ENTRY_BYTES: usize = 32;
 const PROT_READ: i32 = 1;
@@ -745,7 +745,7 @@ pub fn compile_owned(
                         let mut record = Vec::new();
                         let mut scratch = Vec::new();
                         let mut local_stats = Stats::default();
-                        let mut local_raw: Vec<(Key, Arc<[u8]>)> = Vec::new();
+                        let mut pending_puts: Vec<PutEntry> = Vec::new();
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -798,7 +798,9 @@ pub fn compile_owned(
                                         }
                                         if !store.null {
                                             if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                                                local_raw.push((key, Arc::from(record.as_slice())));
+                                                if let Some(entry) = store.record_compiled(key, &record) {
+                                                    pending_puts.push(entry);
+                                                }
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
@@ -808,10 +810,14 @@ pub fn compile_owned(
                                     Err(err) => done.push((index, Err(err), fnid)),
                                 }
                             }
+                            if pending_puts.len() >= 16
+                                && let Some(writer) = &store.writer
+                            {
+                                writer.enqueue_batch(std::mem::take(&mut pending_puts));
+                            }
                         }
-                        let local_puts = store.record_compiled_batch(local_raw);
                         if let Some(writer) = &store.writer {
-                            writer.enqueue_batch(local_puts);
+                            writer.enqueue_batch(pending_puts);
                         }
                         (done, local_stats)
                     })

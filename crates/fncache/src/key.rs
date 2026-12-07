@@ -3,7 +3,7 @@ use nanorust_ir::{Callee, DataId, FuncId, InstData, Linkage, Module, SigId, Sign
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 4;
+pub const KEY_SCHEMA: u32 = 5;
 pub const SALT_BYTES: usize = 32;
 const SECRET: [u64; 5] = [
     0xa076_1d64_78bd_642f,
@@ -174,6 +174,7 @@ impl Hasher for StreamDigest {
 
 pub struct Keyer {
     refs: Vec<SymbolRef>,
+    addr_taken: Vec<bool>,
     slots: Vec<u32>,
     stamps: Vec<u32>,
     stamp: u32,
@@ -190,6 +191,7 @@ impl Keyer {
     pub fn new() -> Keyer {
         Keyer {
             refs: Vec::new(),
+            addr_taken: Vec::new(),
             slots: Vec::new(),
             stamps: Vec::new(),
             stamp: 0,
@@ -226,6 +228,7 @@ impl Keyer {
         self.stamps[slot] = self.stamp;
         self.slots[slot] = index;
         self.refs.push(target);
+        self.addr_taken.push(false);
         index
     }
 
@@ -241,13 +244,30 @@ impl Keyer {
         }
         self.stamp += 1;
         self.refs.clear();
+        self.addr_taken.clear();
     }
 
     pub fn key(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
         let body = self.body_hash(module, func, context);
         let refs = std::mem::take(&mut self.refs);
-        let key = self.finish(body, refs.iter().map(|target| Decl::of(module, *target)));
+        let addr_taken = std::mem::take(&mut self.addr_taken);
+        let key = self.finish(
+            body,
+            refs.iter().zip(addr_taken.iter()).map(|(target, taken)| match *target {
+                SymbolRef::Func(func) => {
+                    let function = module.func(func);
+                    Decl::Func {
+                        sig: &function.sig,
+                        linkage: function.linkage,
+                        visibility: function.visibility,
+                        defined: *taken && function.body.is_some(),
+                    }
+                }
+                SymbolRef::Data(data) => Decl::of(module, SymbolRef::Data(data)),
+            }),
+        );
         self.refs = refs;
+        self.addr_taken = addr_taken;
         key
     }
 
@@ -275,7 +295,20 @@ impl Keyer {
         body.shuffles.hash(&mut sink);
         body.insts.len().hash(&mut sink);
         let ignore_immediates = armed(Canary::FncacheIgnoresImmediates);
+        let ignore_decl = armed(Canary::FncacheIgnoresCalleeDecl);
         for inst in &body.insts {
+            if !ignore_decl
+                && let InstData::Call {
+                    callee: Callee::Direct(func),
+                    ..
+                }
+                | InstData::Invoke {
+                    callee: Callee::Direct(func),
+                    ..
+                } = *inst
+            {
+                module.func(func).cold.hash(&mut sink);
+            }
             let (canonical, indirect) = self.canonical(*inst);
             let canonical = match canonical {
                 InstData::Iconst { ty, .. } if ignore_immediates => InstData::Iconst { ty, imm: 0 },
@@ -303,12 +336,11 @@ impl Keyer {
 
     fn canonical(&mut self, inst: InstData) -> (InstData, Option<SigId>) {
         match inst {
-            InstData::FuncAddr { func } => (
-                InstData::FuncAddr {
-                    func: FuncId(self.reference(SymbolRef::Func(func))),
-                },
-                None,
-            ),
+            InstData::FuncAddr { func } => {
+                let index = self.reference(SymbolRef::Func(func));
+                self.addr_taken[index as usize] = true;
+                (InstData::FuncAddr { func: FuncId(index) }, None)
+            }
             InstData::DataAddr { data, offset } => (
                 InstData::DataAddr {
                     data: DataId(self.reference(SymbolRef::Data(data))),

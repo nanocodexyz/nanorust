@@ -273,6 +273,10 @@ pub fn enabled() -> bool {
     std::env::var("NANORUST_MONO_CACHE").map_or(true, |value| value != "0")
 }
 
+pub fn active(tcx: TyCtxt<'_>) -> bool {
+    old_path(tcx).is_some() || new_path(tcx).is_some()
+}
+
 pub fn session(tcx: TyCtxt<'_>) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write_u64(tcx.sess.opts.dep_tracking_hash(false).as_u64());
