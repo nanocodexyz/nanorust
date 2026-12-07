@@ -500,16 +500,23 @@ fn resolve(
     }
 }
 
-struct Sections {
+struct Sections<'a> {
     merged: bool,
-    shared: BTreeMap<String, SectionId>,
+    shared: Vec<(&'a str, SectionId)>,
 }
 
-impl Sections {
+impl<'a> Sections<'a> {
+    fn new(merged: bool) -> Sections<'a> {
+        Sections {
+            merged,
+            shared: Vec::new(),
+        }
+    }
+
     fn get(
         &mut self,
         object: &mut Object,
-        merged_name: &str,
+        merged_name: &'a str,
         own_name: impl FnOnce() -> String,
         kind: SectionKind,
         align: u64,
@@ -517,13 +524,15 @@ impl Sections {
         if !self.merged {
             return object.add_section_owned(own_name(), kind, align);
         }
-        if let Some(id) = self.shared.get(merged_name) {
-            let section = object.section_mut(*id);
-            section.align_bytes = section.align_bytes.max(align);
-            return *id;
+        for &(name, id) in &self.shared {
+            if name == merged_name {
+                let section = object.section_mut(id);
+                section.align_bytes = section.align_bytes.max(align);
+                return id;
+            }
         }
         let id = object.add_section(merged_name, kind, align);
-        self.shared.insert(merged_name.to_string(), id);
+        self.shared.push((merged_name, id));
         id
     }
 }
@@ -593,10 +602,7 @@ fn write_object_impl(
     let mut object = Object::new(target);
     let defined = module.funcs.len() + module.datas.len();
     object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
-    let mut sections = Sections {
-        merged,
-        shared: BTreeMap::new(),
-    };
+    let mut sections = Sections::new(merged);
     let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
     let mut func_sections: Vec<Option<(SectionId, u64, u64)>> = Vec::with_capacity(module.funcs.len());
     let mut precompiled_sections = Vec::new();
@@ -686,22 +692,32 @@ fn write_object_impl(
             (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
         };
-        let (section_name, section_kind) = match data.section.as_deref() {
-            None => (dotted(prefix, &data.name), section_kind),
-            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => (name.to_string(), SectionKind::InitArray),
-            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => (name.to_string(), SectionKind::FiniArray),
-            Some(name) if name.contains("__mod_init_func") => (name.to_string(), SectionKind::InitArray),
-            Some(name) if name.contains("__mod_term_func") => (name.to_string(), SectionKind::FiniArray),
+        let custom = data.section.as_deref();
+        let section_kind = match custom {
+            None => section_kind,
+            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => SectionKind::InitArray,
+            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => SectionKind::FiniArray,
+            Some(name) if name.contains("__mod_init_func") => SectionKind::InitArray,
+            Some(name) if name.contains("__mod_term_func") => SectionKind::FiniArray,
             Some(name) if section_kind.is_zero_fill() => {
                 return Err(BackendError::Unsupported {
                     symbol: data.name.clone(),
                     what: format!("zero-filled static in section {name}"),
                 });
             }
-            Some(name) => (name.to_string(), section_kind),
+            Some(_) => section_kind,
         };
-        let merged_name = data.section.as_deref().unwrap_or(prefix);
-        let section = sections.get(&mut object, merged_name, || section_name, section_kind, align);
+        let merged_name = custom.unwrap_or(prefix);
+        let section = sections.get(
+            &mut object,
+            merged_name,
+            || match custom {
+                None => dotted(prefix, &data.name),
+                Some(name) => name.to_string(),
+            },
+            section_kind,
+            align,
+        );
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
@@ -732,38 +748,42 @@ fn write_object_impl(
             extern_names.push(name);
         }
     }
-    let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
-    let mut long_names = false;
-    for name in &extern_names {
-        match lengths.get_mut(name.len() / 64) {
-            Some(word) => *word |= 1 << (name.len() % 64),
-            None => long_names = true,
+    let extern_symbols: Vec<SymbolId> = if extern_names.is_empty() {
+        Vec::new()
+    } else {
+        let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
+        let mut long_names = false;
+        for name in &extern_names {
+            match lengths.get_mut(name.len() / 64) {
+                Some(word) => *word |= 1 << (name.len() % 64),
+                None => long_names = true,
+            }
         }
-    }
-    let may_extern = |name: &str| {
-        lengths
-            .get(name.len() / 64)
-            .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
-    };
-    let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
-    let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
-    let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
-    for (name, symbol) in functions.chain(statics) {
-        let Some(symbol) = *symbol else {
-            continue;
+        let may_extern = |name: &str| {
+            lengths
+                .get(name.len() / 64)
+                .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
         };
-        if !may_extern(name) {
-            continue;
+        let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
+        let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
+        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
+        for (name, symbol) in functions.chain(statics) {
+            let Some(symbol) = *symbol else {
+                continue;
+            };
+            if !may_extern(name) {
+                continue;
+            }
+            if let Some(&at) = extern_index.get(name) {
+                matched[at] = matched[at].or(Some(symbol));
+            }
         }
-        if let Some(&at) = extern_index.get(name) {
-            matched[at] = matched[at].or(Some(symbol));
-        }
-    }
-    let extern_symbols: Vec<SymbolId> = extern_names
-        .iter()
-        .zip(&matched)
-        .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
-        .collect();
+        extern_names
+            .iter()
+            .zip(&matched)
+            .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
+            .collect()
+    };
     let extern_symbol = |name: &str| extern_symbols[extern_index[name]];
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
@@ -908,10 +928,7 @@ fn write_object_ref(
     let mut object = Object::new(target);
     let defined = module.funcs.len() + module.datas.len();
     object.reserve(defined + OBJECT_RESERVE_SLACK, defined + OBJECT_RESERVE_SLACK);
-    let mut sections = Sections {
-        merged,
-        shared: BTreeMap::new(),
-    };
+    let mut sections = Sections::new(merged);
     let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
     let mut func_sections = Vec::with_capacity(module.funcs.len());
     let mut precompiled_sections = Vec::new();
@@ -986,22 +1003,32 @@ fn write_object_ref(
             (DataInit::Bytes { relocs, .. }, false, false) if !relocs.is_empty() => (".data.rel.ro", SectionKind::ReadOnlyRelocated),
             (DataInit::Bytes { .. }, false, false) => (".rodata", SectionKind::ReadOnly),
         };
-        let (section_name, section_kind) = match data.section.as_deref() {
-            None => (dotted(prefix, &data.name), section_kind),
-            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => (name.to_string(), SectionKind::InitArray),
-            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => (name.to_string(), SectionKind::FiniArray),
-            Some(name) if name.contains("__mod_init_func") => (name.to_string(), SectionKind::InitArray),
-            Some(name) if name.contains("__mod_term_func") => (name.to_string(), SectionKind::FiniArray),
+        let custom = data.section.as_deref();
+        let section_kind = match custom {
+            None => section_kind,
+            Some(name) if name == ".init_array" || name.starts_with(".init_array.") => SectionKind::InitArray,
+            Some(name) if name == ".fini_array" || name.starts_with(".fini_array.") => SectionKind::FiniArray,
+            Some(name) if name.contains("__mod_init_func") => SectionKind::InitArray,
+            Some(name) if name.contains("__mod_term_func") => SectionKind::FiniArray,
             Some(name) if section_kind.is_zero_fill() => {
                 return Err(BackendError::Unsupported {
                     symbol: data.name.clone(),
                     what: format!("zero-filled static in section {name}"),
                 });
             }
-            Some(name) => (name.to_string(), section_kind),
+            Some(_) => section_kind,
         };
-        let merged_name = data.section.as_deref().unwrap_or(prefix);
-        let section = sections.get(&mut object, merged_name, || section_name, section_kind, align);
+        let merged_name = custom.unwrap_or(prefix);
+        let section = sections.get(
+            &mut object,
+            merged_name,
+            || match custom {
+                None => dotted(prefix, &data.name),
+                Some(name) => name.to_string(),
+            },
+            section_kind,
+            align,
+        );
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
@@ -1032,38 +1059,42 @@ fn write_object_ref(
             extern_names.push(name);
         }
     }
-    let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
-    let mut long_names = false;
-    for name in &extern_names {
-        match lengths.get_mut(name.len() / 64) {
-            Some(word) => *word |= 1 << (name.len() % 64),
-            None => long_names = true,
+    let extern_symbols: Vec<SymbolId> = if extern_names.is_empty() {
+        Vec::new()
+    } else {
+        let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
+        let mut long_names = false;
+        for name in &extern_names {
+            match lengths.get_mut(name.len() / 64) {
+                Some(word) => *word |= 1 << (name.len() % 64),
+                None => long_names = true,
+            }
         }
-    }
-    let may_extern = |name: &str| {
-        lengths
-            .get(name.len() / 64)
-            .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
-    };
-    let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
-    let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
-    let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
-    for (name, symbol) in functions.chain(statics) {
-        let Some(symbol) = *symbol else {
-            continue;
+        let may_extern = |name: &str| {
+            lengths
+                .get(name.len() / 64)
+                .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
         };
-        if !may_extern(name) {
-            continue;
+        let mut matched: Vec<Option<SymbolId>> = vec![None; extern_names.len()];
+        let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
+        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
+        for (name, symbol) in functions.chain(statics) {
+            let Some(symbol) = *symbol else {
+                continue;
+            };
+            if !may_extern(name) {
+                continue;
+            }
+            if let Some(&at) = extern_index.get(name) {
+                matched[at] = matched[at].or(Some(symbol));
+            }
         }
-        if let Some(&at) = extern_index.get(name) {
-            matched[at] = matched[at].or(Some(symbol));
-        }
-    }
-    let extern_symbols: Vec<SymbolId> = extern_names
-        .iter()
-        .zip(&matched)
-        .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
-        .collect();
+        extern_names
+            .iter()
+            .zip(&matched)
+            .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
+            .collect()
+    };
     let extern_symbol = |name: &str| extern_symbols[extern_index[name]];
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
