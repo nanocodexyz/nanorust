@@ -255,7 +255,6 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::Sext
         | Shape::ZextRax
         | Shape::SextRax
-        | Shape::Const64
         | Shape::StackAddr
         | Shape::StackAddrAligned
         | Shape::SymbolLocal
@@ -268,6 +267,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::AtomicXchg
         | Shape::AtomicAdd
         | Shape::Tls => true,
+        Shape::Const64 => a == 0,
         Shape::Div => a < 2,
         Shape::RegStore => a == 6,
         _ => false,
@@ -989,14 +989,17 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             dst: slot(2),
             imm: IMM32_SENTINEL,
         }],
-        Shape::Const64 => vec![
-            Inst::MovRI {
-                width: Width::W64,
-                dst: Gpr::Rax,
-                imm: IMM64_SENTINEL,
-            },
-            store(2, Gpr::Rax),
-        ],
+        Shape::Const64 => {
+            let reg = if a == 0 { Gpr::Rax } else { Gpr::Rcx };
+            vec![
+                Inst::MovRI {
+                    width: Width::W64,
+                    dst: reg,
+                    imm: IMM64_SENTINEL,
+                },
+                store(2, reg),
+            ]
+        }
         Shape::Load => vec![
             load_plain(Gpr::Rax, 3, slot(0)),
             load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, if a == 1 { 0 } else { disp(3) })),

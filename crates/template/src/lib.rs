@@ -408,6 +408,7 @@ struct Emitter {
     switch_pending: Vec<(u32, BlockCall)>,
     const_canary: i64,
     block_serial: u32,
+    forwarded_stamps: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -465,6 +466,7 @@ impl Emitter {
             switch_pending: Vec::new(),
             const_canary: 0,
             block_serial: 0,
+            forwarded_stamps: Vec::new(),
         }
     }
 
@@ -480,6 +482,8 @@ impl Emitter {
         };
         let take = stencil::chain_in(shape, a, b) && self.rax == Some(chain);
         let preserves_pending = matches!(shape, Shape::StoreSlotImm | Shape::RspStoreImm)
+            || (shape == Shape::Const32 && self.pending != Some(disps[2]))
+            || (shape == Shape::Const64 && a == 1 && self.pending != Some(disps[2]))
             || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr) && a < 6)
             || (matches!(shape, Shape::FloatLoad | Shape::VecLoad) && self.pending != Some(disps[0]))
             || (shape == Shape::ArgLoad && a < 6 && self.pending != Some(disps[0]))
@@ -516,27 +520,36 @@ impl Emitter {
             || matches!(shape, Shape::Overflow | Shape::OverflowFlags)
         {
             Some(disps[2])
-        } else if matches!(shape, Shape::Store | Shape::StoreSlot) {
+        } else if shape == Shape::Store {
             Some(disps[1])
+        } else if shape == Shape::StoreSlot {
+            if b < 3 && (disps[1] - disps[0]).abs() < 8 {
+                None
+            } else {
+                Some(disps[1])
+            }
         } else if matches!(shape, Shape::StoreImm | Shape::Test | Shape::IcmpFlags)
             || (matches!(shape, Shape::IcmpImmFlags | Shape::IcmpImmFlags8 | Shape::LoadRax) && b == 3)
             || (shape == Shape::ArgLoad && a == REG_RAX && b == 3)
         {
             Some(disps[0])
-        } else if matches!(
-            shape,
-            Shape::StoreSlotImm
-                | Shape::RspStore
-                | Shape::RspStoreImm
-                | Shape::ArgFromRax
-                | Shape::FloatLoad
-                | Shape::VecLoad
-                | Shape::CmpImm
-                | Shape::CmpImm8
-                | Shape::TestMem
-                | Shape::Store128
-                | Shape::RspStore128
-        ) || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr | Shape::ArgLoad) && a < 6)
+        } else if (shape == Shape::StoreSlotImm && !matches!(self.rax, Some(r) if (r - disps[0]).abs() < 8))
+            || (shape == Shape::Const32 && self.rax != Some(disps[2]))
+            || (shape == Shape::Const64 && a == 1 && self.rax != Some(disps[2]))
+            || matches!(
+                shape,
+                Shape::RspStore
+                    | Shape::RspStoreImm
+                    | Shape::ArgFromRax
+                    | Shape::FloatLoad
+                    | Shape::VecLoad
+                    | Shape::CmpImm
+                    | Shape::CmpImm8
+                    | Shape::TestMem
+                    | Shape::Store128
+                    | Shape::RspStore128
+            )
+            || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr | Shape::ArgLoad) && a < 6)
             || (matches!(shape, Shape::Copy128 | Shape::Load128 | Shape::Zero128)
                 && !matches!(self.rax, Some(r) if r == disps[2] || r == disps[2].wrapping_add(8)))
         {
@@ -624,7 +637,10 @@ impl Emitter {
     fn const64(&mut self, imm: i64, to: i32) {
         match imm32(imm) {
             Some(small) => self.put(Shape::Const32, 0, 0, [0, 0, to, 0], i64::from(small) ^ self.const_canary, None),
-            None => self.put(Shape::Const64, 0, 0, [0, 0, to, 0], imm, None),
+            None => {
+                let a = usize::from(self.keep != Some(to));
+                self.put(Shape::Const64, a, 0, [0, 0, to, 0], imm, None);
+            }
         }
     }
 }
@@ -768,18 +784,28 @@ impl Function<'_> {
         }
     }
 
-    fn bin_imm(&self, e: &Emitter, op: BinaryOp, args: [Value; 2]) -> Option<(usize, i64)> {
-        let index = match op {
-            BinaryOp::Iadd => 0,
-            BinaryOp::Isub => 1,
-            BinaryOp::Band => 2,
-            BinaryOp::Bor => 3,
-            BinaryOp::Bxor => 4,
-            BinaryOp::Imul => 5,
+    fn bin_imm(&self, e: &Emitter, op: BinaryOp, args: [Value; 2]) -> Option<(usize, i64, Value)> {
+        let (index, commutative) = match op {
+            BinaryOp::Iadd => (0, true),
+            BinaryOp::Isub => (1, false),
+            BinaryOp::Band => (2, true),
+            BinaryOp::Bor => (3, true),
+            BinaryOp::Bxor => (4, true),
+            BinaryOp::Imul => (5, true),
             _ => return None,
         };
-        let Def::Const(imm) = self.def(e, args[1]) else { return None };
-        imm32(imm).map(|small| (index, i64::from(small)))
+        if let Def::Const(imm) = self.def(e, args[1])
+            && let Some(small) = imm32(imm)
+        {
+            return Some((index, i64::from(small), args[0]));
+        }
+        if commutative
+            && let Def::Const(imm) = self.def(e, args[0])
+            && let Some(small) = imm32(imm)
+        {
+            return Some((index, i64::from(small), args[1]));
+        }
+        None
     }
 
     fn icmp_order(&self, e: &Emitter, cond: IntCC, args: [Value; 2]) -> (IntCC, [Value; 2]) {
@@ -805,7 +831,7 @@ impl Function<'_> {
     fn prepare(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
         let data = self.body.insts[inst.index()];
         let immediate = match data {
-            InstData::Binary { op, args } if self.ty(args[0]) != Type::I128 && self.bin_imm(e, op, args).is_some() => Some(args[0]),
+            InstData::Binary { op, args } if self.ty(args[0]) != Type::I128 => self.bin_imm(e, op, args).map(|(_, _, first)| first),
             InstData::Icmp { cond, args } if self.ty(args[0]) != Type::I128 => {
                 let w = width(self.ty(args[0]))?;
                 let (cond, args) = self.icmp_order(e, cond, args);
@@ -1166,10 +1192,10 @@ impl Function<'_> {
                 }
             }
             InstData::Binary { op, args } if self.bin_imm(e, op, args).is_some() => {
-                let (index, imm) = self.bin_imm(e, op, args).expect("checked");
-                let w = width(self.ty(args[0]))?;
+                let (index, imm, first) = self.bin_imm(e, op, args).expect("checked");
+                let w = width(self.ty(first))?;
                 let shape = if i8::try_from(imm).is_ok() { Shape::BinImm8 } else { Shape::BinImm };
-                e.put(shape, index, usize::from(w == 3), [self.v(args[0]), 0, result, 0], imm, None);
+                e.put(shape, index, usize::from(w == 3), [self.v(first), 0, result, 0], imm, None);
             }
             InstData::Binary {
                 op: op @ (BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr),
@@ -1487,6 +1513,9 @@ impl Function<'_> {
                 }
             },
             InstData::Load { ty, offset, addr, .. } => {
+                if e.forwarded_stamps.get(results[0].index()).copied() == Some(e.serial) {
+                    return Ok(());
+                }
                 let w = width(ty)?;
                 match self.addr(e, addr, offset) {
                     Addr::Slot(disp) => e.put(Shape::LoadSlot, 0, w, [disp, 0, result, 0], 0, None),
@@ -1992,11 +2021,19 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     slots.resize(body.values.len(), 0);
     e.order.clear();
     e.starts.clear();
+    let value_count = body.values.len();
+    if e.forwarded_stamps.len() < value_count {
+        e.forwarded_stamps.resize(value_count, 0);
+    }
     e.stacks.clear();
     let serial = e.serial;
     let mut pos = 0u32;
     let mut calls = false;
     let mut outgoing_align = 16u32;
+    let mut slot_escaped = vec![false; body.slots.len()];
+    let mut slot_stores: Vec<Vec<u32>> = vec![Vec::new(); body.slots.len()];
+    let mut stack_addr_of: Vec<Option<(usize, i32)>> = vec![None; value_count];
+    let mut load_candidates: Vec<(Value, usize, i32, u32)> = Vec::new();
     for block in &body.layout {
         e.block_serial = e.block_serial.wrapping_add(1).max(1);
         e.starts.push((e.order.len() as u32, pos + 1));
@@ -2071,27 +2108,71 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                 }
                 e.last[value.index()] = pos;
                 e.uses[value.index()] += 1;
+                if let Some((slot_idx, _)) = stack_addr_of[value.index()] {
+                    let ok = match inst_data {
+                        InstData::Load { flags, addr, .. } => {
+                            let r = if has_alias { body.resolve(addr) } else { addr };
+                            !flags.volatile && r == value
+                        }
+                        InstData::Store { flags, args, .. } => {
+                            let r_val = if has_alias { body.resolve(args[0]) } else { args[0] };
+                            let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
+                            !flags.volatile && r_addr == value && r_val != value
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        slot_escaped[slot_idx] = true;
+                    }
+                }
             });
             let results = body.inst_results(*inst);
+            match inst_data {
+                InstData::Store { flags, args, .. } if !flags.volatile => {
+                    let r_addr = if has_alias { body.resolve(args[1]) } else { args[1] };
+                    if let Some((slot_idx, _)) = stack_addr_of[r_addr.index()] {
+                        slot_stores[slot_idx].push(pos);
+                    }
+                }
+                InstData::Load { ty, flags, offset, addr } if !flags.volatile && matches!(ty, Type::I64 | Type::Ptr | Type::F64) => {
+                    let r_addr = if has_alias { body.resolve(addr) } else { addr };
+                    if let Some((slot_idx, base_off)) = stack_addr_of[r_addr.index()]
+                        && let Ok(total_off) = i32::try_from(i64::from(base_off) + i64::from(offset))
+                        && total_off >= 0
+                        && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
+                        && body.slots[slot_idx].align <= 16
+                    {
+                        load_candidates.push((results[0], slot_idx, total_off, pos));
+                    }
+                }
+                _ => {}
+            }
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
                 InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
                     e.stacks.push((results[0], stack.index(), offset));
+                    stack_addr_of[results[0].index()] = Some((stack.index(), offset));
                     Def::Stack(0)
                 }
                 InstData::Binary {
                     op: BinaryOp::Iadd,
-                    args: [base, delta],
-                } if matches!(body.value_type(base), Type::I64 | Type::Ptr) => {
-                    let r_delta = if has_alias { body.resolve(delta) } else { delta };
-                    let r_base = if has_alias { body.resolve(base) } else { base };
-                    match e.def_of(r_delta) {
-                        Def::Const(imm) => imm32(imm).map_or(Def::None, |small| {
-                            e.shared[r_base.index()] = serial;
-                            Def::Add(r_base, small)
-                        }),
-                        _ => Def::None,
+                    args: [a, b],
+                } if matches!(body.value_type(a), Type::I64 | Type::Ptr) => {
+                    let r_a = if has_alias { body.resolve(a) } else { a };
+                    let r_b = if has_alias { body.resolve(b) } else { b };
+                    if let Def::Const(imm) = e.def_of(r_b)
+                        && let Some(small) = imm32(imm)
+                    {
+                        e.shared[r_a.index()] = serial;
+                        Def::Add(r_a, small)
+                    } else if let Def::Const(imm) = e.def_of(r_a)
+                        && let Some(small) = imm32(imm)
+                    {
+                        e.shared[r_b.index()] = serial;
+                        Def::Add(r_b, small)
+                    } else {
+                        Def::None
                     }
                 }
                 _ => Def::None,
@@ -2186,6 +2267,23 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.frameless = !calls && frame.bytes <= RED_ZONE_BYTES && body.slots.iter().all(|slot| slot.align <= 8);
     for &(value, stack, offset) in &e.stacks {
         e.defs[value.index()] = Def::Stack(frame.slots[stack].0 + offset);
+    }
+    if !early {
+        for &(value, slot_idx, total_off, born_pos) in &load_candidates {
+            if slot_escaped[slot_idx] || e.shared[value.index()] == serial || e.uses[value.index()] == 0 || frame.slots[slot_idx].1 != 0 {
+                continue;
+            }
+            let last_pos = e.last[value.index()];
+            let stores = &slot_stores[slot_idx];
+            let next_store = stores.partition_point(|&p| p <= born_pos);
+            if next_store < stores.len() && stores[next_store] < last_pos {
+                continue;
+            }
+            if let Some(disp) = frame.slots[slot_idx].0.checked_add(total_off) {
+                slots[value.index()] = disp;
+                e.forwarded_stamps[value.index()] = serial;
+            }
+        }
     }
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
