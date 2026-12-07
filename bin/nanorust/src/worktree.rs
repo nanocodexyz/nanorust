@@ -182,8 +182,13 @@ fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: 
         return None;
     }
     let current = stamp_from_file_metadata(&metadata);
-    if recorded != Stamp::ABSENT && recorded.unchanged(current) {
-        return Some(current);
+    if recorded != Stamp::ABSENT {
+        if recorded.unchanged(current) {
+            return Some(current);
+        }
+        if current.size != recorded.size {
+            return None;
+        }
     }
     let mut hasher = Sha256::new();
     loop {
@@ -506,7 +511,10 @@ fn validate_and_stamp(view: &TreeView<'_>, index: usize, ws: &Path, store: &Stor
             let recorded = view.stamp(index);
             let current = stamp(path);
             let ok = recorded.unchanged(current)
-                || (current != Stamp::ABSENT && path.is_file() && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index)));
+                || (current != Stamp::ABSENT
+                    && (recorded == Stamp::ABSENT || current.size == recorded.size)
+                    && path.is_file()
+                    && store.file_digest(path).is_ok_and(|digest| digest == view.digest(index)));
             ok.then_some(current)
         }
         KIND_OUTPUT | KIND_EXECUTABLE => store.has_blob(&view.digest(index)).then_some(Stamp::ABSENT),
@@ -654,14 +662,14 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let next = AtomicUsize::new(0);
     let stage_next = AtomicUsize::new(0);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
-    let valid_threads = (if can_prestage && !relocated_outputs.is_empty() {
-        threads.min(16)
-    } else {
-        threads
-    })
-    .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
-    let stage_threads = if can_prestage && !relocated_outputs.is_empty() {
-        relocated_outputs.len().min(threads).min(STAGE_FILES_CONCURRENT_MAX)
+    let prestage_active = can_prestage && !relocated_outputs.is_empty();
+    let valid_threads =
+        (if prestage_active { (threads / 2).clamp(1, 16) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
+    let stage_threads = if prestage_active {
+        relocated_outputs
+            .len()
+            .min(threads.saturating_sub(valid_threads).max(1))
+            .min(STAGE_FILES_CONCURRENT_MAX)
     } else {
         0
     };

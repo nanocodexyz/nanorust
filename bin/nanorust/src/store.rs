@@ -25,6 +25,18 @@ const PROT_READ: i32 = 1;
 const MAP_PRIVATE: i32 = 2;
 #[cfg(target_os = "linux")]
 const FICLONE: u64 = 0x4004_9409;
+#[cfg(target_os = "linux")]
+const SEEK_DATA: i32 = 3;
+#[cfg(target_os = "linux")]
+const SEEK_HOLE: i32 = 4;
+#[cfg(target_os = "linux")]
+const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
+#[cfg(target_os = "linux")]
+const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
+#[cfg(target_os = "linux")]
+const SPARSE_PUNCH_MIN_FILE_BYTES: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const SPARSE_PUNCH_BLOCK_BYTES: usize = 64 * 1024;
 
 #[cfg(target_os = "linux")]
 unsafe extern "C" {
@@ -35,6 +47,7 @@ unsafe extern "C" {
     fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
     fn pwrite(fd: i32, buf: *const std::ffi::c_void, count: usize, offset: i64) -> isize;
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
 }
 
 pub fn bmh_table(needle: &[u8]) -> [usize; 256] {
@@ -270,6 +283,131 @@ fn copy_range_fallback(
 }
 
 #[cfg(target_os = "linux")]
+fn sparse_extents(fd: i32, total: i64) -> Option<Vec<(i64, i64)>> {
+    let first_hole = unsafe { lseek(fd, 0, SEEK_HOLE) };
+    if first_hole < 0 || first_hole >= total {
+        return None;
+    }
+    let mut extents: Vec<(i64, i64)> = Vec::new();
+    let mut pos = 0i64;
+    while pos < total {
+        let data = unsafe { lseek(fd, pos, SEEK_DATA) };
+        if data < 0 || data >= total {
+            break;
+        }
+        let hole = unsafe { lseek(fd, data, SEEK_HOLE) };
+        if hole <= data {
+            return None;
+        }
+        let end = hole.min(total);
+        extents.push((data, end));
+        pos = end;
+    }
+    Some(extents)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_extent_linux(
+    src_fd: i32,
+    dst_fd: i32,
+    start: i64,
+    end: i64,
+    abort: Option<&AtomicBool>,
+    stopped: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    let mut off_in = start;
+    let mut off_out = start;
+    while off_in < end {
+        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let step = ((end - off_in) as usize).min(PARALLEL_COPY_SLICE_BYTES);
+        let copied = unsafe { copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, step, 0) };
+        if copied > 0 {
+            continue;
+        }
+        if copied < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        copy_range_fallback(src_fd, dst_fd, off_in, end, abort, stopped, failed);
+        return;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn punch_zero_holes(path: &Path) {
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let size = meta.len();
+    if size < SPARSE_PUNCH_MIN_FILE_BYTES {
+        return;
+    }
+    let Ok(total) = i64::try_from(size) else {
+        return;
+    };
+    let fd = file.as_raw_fd();
+    let extents = sparse_extents(fd, total).unwrap_or_else(|| vec![(0, total)]);
+    let mut buf = vec![0u8; SPARSE_PUNCH_BLOCK_BYTES];
+    for (ext_start, ext_end) in extents {
+        let aligned_start = (ext_start + SPARSE_PUNCH_BLOCK_BYTES as i64 - 1) & !(SPARSE_PUNCH_BLOCK_BYTES as i64 - 1);
+        let aligned_end = ext_end & !(SPARSE_PUNCH_BLOCK_BYTES as i64 - 1);
+        if aligned_end <= aligned_start {
+            continue;
+        }
+        let mut pos = aligned_start;
+        let mut run_start: Option<i64> = None;
+        while pos < aligned_end {
+            let mut filled = 0usize;
+            let mut read_ok = true;
+            while filled < SPARSE_PUNCH_BLOCK_BYTES {
+                let n = unsafe {
+                    pread(
+                        fd,
+                        buf[filled..].as_mut_ptr().cast(),
+                        SPARSE_PUNCH_BLOCK_BYTES - filled,
+                        pos + filled as i64,
+                    )
+                };
+                if n > 0 {
+                    filled += n as usize;
+                } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                } else {
+                    read_ok = false;
+                    break;
+                }
+            }
+            if !read_ok {
+                break;
+            }
+            let all_zero = buf.iter().all(|&b| b == 0);
+            if all_zero {
+                run_start.get_or_insert(pos);
+            } else if let Some(start) = run_start.take() {
+                let _ = unsafe { fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, start, pos - start) };
+            }
+            pos += SPARSE_PUNCH_BLOCK_BYTES as i64;
+        }
+        if let Some(start) = run_start.take() {
+            let _ = unsafe { fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, start, pos - start) };
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_zero_holes(_path: &Path) {}
+
+#[cfg(target_os = "linux")]
 fn try_copy_and_patch_linux(
     source: &Path,
     destination: &Path,
@@ -322,12 +460,83 @@ fn try_copy_and_patch_linux(
         }
         return Some(Ok(size));
     }
+    let Ok(total) = i64::try_from(size) else {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+        return None;
+    };
+    let src_fd = src_file.as_raw_fd();
+    let dst_fd = dst_file.as_raw_fd();
+    if let Some(extents) = sparse_extents(src_fd, total) {
+        if let Err(error) = dst_file.set_len(size) {
+            drop(dst_file);
+            let _ = fs::remove_file(destination);
+            return Some(Err(error));
+        }
+        let data_bytes: i64 = extents.iter().map(|(s, e)| e - s).sum();
+        let stopped = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+        if data_bytes < PARALLEL_COPY_MIN_BYTES as i64 || max_threads <= 1 {
+            for (start, end) in extents {
+                copy_extent_linux(src_fd, dst_fd, start, end, abort, &stopped, &failed);
+                if stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        } else {
+            let mut slices: Vec<(i64, i64)> = Vec::new();
+            for (mut s, e) in extents {
+                while s < e {
+                    let end = (s + PARALLEL_COPY_SLICE_BYTES as i64).min(e);
+                    slices.push((s, end));
+                    s = end;
+                }
+            }
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |cores| cores.get())
+                .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX))
+                .min(slices.len().max(1));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let (slices, next, stopped, failed) = (&slices, &next, &stopped, &failed);
+                    scope.spawn(move || {
+                        loop {
+                            if stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(start, end)) = slices.get(idx) else {
+                                return;
+                            };
+                            copy_extent_linux(src_fd, dst_fd, start, end, abort, stopped, failed);
+                        }
+                    });
+                }
+            });
+        }
+        let outcome: io::Result<u64> = if stopped.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else if failed.load(Ordering::Relaxed) {
+            Err(io::Error::from(io::ErrorKind::UnexpectedEof))
+        } else if let Some((offsets, expected, replacement)) = patch {
+            patch_file_offsets(&mut dst_file, offsets, expected, replacement).map(|()| size)
+        } else {
+            Ok(size)
+        };
+        let outcome = match outcome {
+            Ok(copied) if preserve_permissions => dst_file.set_permissions(src_meta.permissions()).map(|()| copied),
+            other => other,
+        };
+        if outcome.is_err() {
+            drop(dst_file);
+            let _ = fs::remove_file(destination);
+        }
+        return Some(outcome);
+    }
     if size < PARALLEL_COPY_MIN_BYTES {
-        let src_fd = src_file.as_raw_fd();
-        let dst_fd = dst_file.as_raw_fd();
         let mut off_in = 0i64;
         let mut off_out = 0i64;
-        let total = i64::try_from(size).ok()?;
         let mut used_cfr = true;
         while off_in < total {
             if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -361,11 +570,6 @@ fn try_copy_and_patch_linux(
         let _ = fs::remove_file(destination);
         return None;
     }
-    let Ok(total) = i64::try_from(size) else {
-        drop(dst_file);
-        let _ = fs::remove_file(destination);
-        return None;
-    };
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
         .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
@@ -375,8 +579,6 @@ fn try_copy_and_patch_linux(
         return Some(Err(error));
     }
     let _ = unsafe { fallocate(dst_file.as_raw_fd(), 0, 0, total) };
-    let src_fd = src_file.as_raw_fd();
-    let dst_fd = dst_file.as_raw_fd();
     let chunk = ((size as usize).div_ceil(threads).next_multiple_of(4096)) as i64;
     let stopped = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
@@ -979,6 +1181,9 @@ impl Store {
             if blob.is_file() {
                 let _ = fs::remove_file(&temporary);
             } else {
+                if emitted >= SPARSE_PUNCH_MIN_FILE_BYTES {
+                    punch_zero_holes(&temporary);
+                }
                 self.ensure_intact(&blob)?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
                 let parent = blob.parent().expect("blob has a parent");
@@ -1094,6 +1299,7 @@ impl Store {
             };
             copy_and_patch_file(path, &temporary, Some(emitted), patch, None, PARALLEL_COPY_THREADS_MAX)
                 .map_err(|error| error.to_string())?;
+            punch_zero_holes(&temporary);
             let after = fs::metadata(path).map_err(|error| error.to_string())?;
             if after.len() != file_size || mtime_nanos(&after) != mtime {
                 return Err(format!("{} changed while storing", path.display()));
