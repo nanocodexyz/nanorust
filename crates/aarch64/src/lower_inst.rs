@@ -310,6 +310,17 @@ impl Lower<'_> {
                 shift12: false,
             };
             self.op(inst, &[use_(a)]);
+        } else if imm & 0xfff == 0 && (imm >> 12) < 4096 {
+            let inst = Inst::AddImm {
+                op: AddOp::Sub,
+                flags: true,
+                size,
+                rd: Hw::ZR,
+                rn: x(0),
+                imm12: (imm >> 12) as u16,
+                shift12: true,
+            };
+            self.op(inst, &[use_(a)]);
         } else {
             let b = self.imm_reg(imm, size);
             self.cmp_rr(size, a, b);
@@ -421,6 +432,11 @@ impl Lower<'_> {
                 return Ok(int_cond(cond));
             }
         }
+        let (cond, left, right) = if self.const_of(right).is_none() && self.const_of(left).is_some() {
+            (swap_cc(cond), right, left)
+        } else {
+            (cond, left, right)
+        };
         let signed = signed_cc(cond);
         let a = self.get_one(left)?;
         let a = if narrow { self.extended(a, ty, signed, Size::W) } else { a };
@@ -430,13 +446,14 @@ impl Lower<'_> {
             } else {
                 imm as u64 & bits_mask(ty)
             };
-            let value = value & if size == Size::W { 0xffff_ffff } else { u64::MAX };
-            let negated = value.wrapping_neg() & if size == Size::W { 0xffff_ffff } else { u64::MAX };
-            if value < 4096 {
+            let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+            let value = value & width_mask;
+            let negated = value.wrapping_neg() & width_mask;
+            if value < 4096 || (value & 0xfff == 0 && (value >> 12) < 4096) {
                 self.cmp_imm(size, a, value);
                 return Ok(int_cond(cond));
             }
-            if negated < 4096 && negated != 0 {
+            if negated != 0 && negated < 4096 {
                 let inst = Inst::AddImm {
                     op: AddOp::Add,
                     flags: true,
@@ -445,6 +462,19 @@ impl Lower<'_> {
                     rn: x(0),
                     imm12: negated as u16,
                     shift12: false,
+                };
+                self.op(inst, &[use_(a)]);
+                return Ok(int_cond(cond));
+            }
+            if negated != 0 && negated & 0xfff == 0 && (negated >> 12) < 4096 {
+                let inst = Inst::AddImm {
+                    op: AddOp::Add,
+                    flags: true,
+                    size,
+                    rd: Hw::ZR,
+                    rn: x(0),
+                    imm12: (negated >> 12) as u16,
+                    shift12: true,
                 };
                 self.op(inst, &[use_(a)]);
                 return Ok(int_cond(cond));
@@ -478,6 +508,23 @@ impl Lower<'_> {
     fn fcompare(&mut self, left: Value, right: Value) -> Lowered<()> {
         let ty = self.value_type(left);
         let a = self.get_one(left)?;
+        let is_zero = matches!(
+            self.defining(right),
+            Some(InstData::Fconst { bits, .. })
+                if (*bits & if ty == Type::F32 { 0x7fff_ffff } else { 0x7fff_ffff_ffff_ffff }) == 0
+        );
+        if is_zero {
+            self.op(
+                Inst::FpCompare {
+                    ty: fp_of(ty),
+                    rn: v(0),
+                    rm: None,
+                    signaling: false,
+                },
+                &[use_(a)],
+            );
+            return Ok(());
+        }
         let b = self.get_one(right)?;
         self.op(
             Inst::FpCompare {
@@ -1611,9 +1658,37 @@ impl Lower<'_> {
                 Fused::CondSelOp { .. } => unreachable!("CondSelOp only fuses onto Select"),
             }
         }
+        let args = if matches!(
+            op,
+            BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+        ) && self.const_of(args[1]).is_none()
+            && self.const_of(args[0]).is_some()
+        {
+            [args[1], args[0]]
+        } else {
+            args
+        };
         let constant = self.const_of(args[1]);
         match op {
             BinaryOp::Iadd | BinaryOp::Isub => {
+                if op == BinaryOp::Isub && constant.is_none() && self.const_of(args[0]).is_some_and(|imm| imm & ty.mask() == 0) {
+                    let b = self.get_one(args[1])?;
+                    self.rr(
+                        Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: false,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                        dst,
+                        b,
+                    );
+                    return Ok(());
+                }
                 let a = self.get_one(args[0])?;
                 if let Some(imm) = constant {
                     let value = ty.sign_extend(imm) as i64;
@@ -1833,6 +1908,39 @@ impl Lower<'_> {
                     _ => (LogicOp::Eor, LogicImmOp::Eor),
                 };
                 if let Some(imm) = constant {
+                    let mask = bits_mask(ty);
+                    let low = imm as u64 & mask;
+                    match (op, low == 0, low == mask) {
+                        (BinaryOp::Band, true, _) => {
+                            self.mov_imm(dst, 0, size);
+                            return Ok(());
+                        }
+                        (BinaryOp::Band, _, true) | (BinaryOp::Bor, true, _) | (BinaryOp::Bxor, true, _) => {
+                            self.copy(RegClass::Int, dst, a);
+                            return Ok(());
+                        }
+                        (BinaryOp::Bor, _, true) => {
+                            self.mov_imm(dst, mask, size);
+                            return Ok(());
+                        }
+                        (BinaryOp::Bxor, _, true) => {
+                            self.rr(
+                                Inst::Logical {
+                                    op: LogicOp::Orn,
+                                    size,
+                                    rd: x(0),
+                                    rn: Hw::ZR,
+                                    rm: x(1),
+                                    shift: Shift::Lsl,
+                                    amount: 0,
+                                },
+                                dst,
+                                a,
+                            );
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
                     let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
                     let value = ty.sign_extend(imm) as u64 & width_mask;
                     if logical_immediate(value, size).is_some() {
@@ -2669,7 +2777,16 @@ impl Lower<'_> {
                 let src = self.get_one(arg)?;
                 let loaded_clean = !signed
                     && matches!(from, Type::I8 | Type::I16 | Type::I32)
-                    && matches!(self.defining(arg), Some(InstData::Load { ty, .. }) if *ty == from);
+                    && match self.defining(arg) {
+                        Some(InstData::Load { ty, .. } | InstData::AtomicLoad { ty, .. }) => *ty == from,
+                        Some(InstData::Icmp { .. } | InstData::Fcmp { .. }) => from == Type::I8,
+                        Some(InstData::Cast {
+                            op: CastOp::Zext,
+                            to: prev_to,
+                            ..
+                        }) => *prev_to == from,
+                        _ => false,
+                    };
                 let from = if loaded_clean { Type::I64 } else { from };
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.extend_into(dst, src, from, signed, size_of(to)),

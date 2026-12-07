@@ -1,8 +1,8 @@
 use crate::encode::Sym;
-use crate::encode::{EncodeError, Encoder, Label};
+use crate::encode::{EncodeError, Encoder, Label, logical_immediate};
 use crate::inst::{
-    AddOp, Addr, BitfieldOp, CcmpOperand, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicOp, MemOp, MemSize, MovOp, PairClass, PairMode,
-    PairOp, Shift,
+    AddOp, Addr, BitfieldOp, CcmpOperand, CselOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MemSize, MovOp, PairClass,
+    PairMode, PairOp, Shift,
 };
 use crate::minst::{CallTarget, MInst, PAIR_LOOP_REGS, PairLoopOp, RmwKind};
 use crate::regmap::map_regs;
@@ -150,6 +150,45 @@ impl Emitter<'_> {
     }
 
     fn mov_imm(&mut self, rd: Hw, value: u64) -> Result<(), EncodeError> {
+        let mut pos_chunks = 0u8;
+        let mut neg_chunks = 0u8;
+        for index in 0..4u8 {
+            let half = (value >> (16 * u32::from(index))) as u16;
+            if half != 0 {
+                pos_chunks += 1;
+            }
+            if half != 0xffff {
+                neg_chunks += 1;
+            }
+        }
+        if pos_chunks > 1 && neg_chunks > 1 && rd != Hw::SP && rd != Hw::ZR && logical_immediate(value, Size::X).is_some() {
+            return self.put(Inst::LogicalImm {
+                op: LogicImmOp::Orr,
+                size: Size::X,
+                rd,
+                rn: Hw::ZR,
+                imm: value,
+            });
+        }
+        if neg_chunks < pos_chunks {
+            let mut first = true;
+            for index in 0..4u8 {
+                let half = (value >> (16 * u32::from(index))) as u16;
+                if half == 0xffff && !(first && index == 3) {
+                    continue;
+                }
+                let (op, imm16) = if first { (MovOp::Movn, !half) } else { (MovOp::Movk, half) };
+                self.put(Inst::MovWide {
+                    op,
+                    size: Size::X,
+                    rd,
+                    imm16,
+                    shift: 16 * index,
+                })?;
+                first = false;
+            }
+            return Ok(());
+        }
         let mut first = true;
         for index in 0..4u8 {
             let half = (value >> (16 * u32::from(index))) as u16;
@@ -263,7 +302,7 @@ impl Emitter<'_> {
         let frame = self.frame;
         if frame.leaf_frameless {
             let total = frame.leaf_frame_bytes();
-            if total <= 504 {
+            if total <= 504 && frame.body_bytes > 0 {
                 self.add_sp(Hw::SP, Hw::SP, u64::from(total), true)?;
                 self.mark(Cfi::DefCfaOffset(i64::from(total)));
                 let mut depth: u32 = 0;
@@ -550,7 +589,7 @@ impl Emitter<'_> {
         let frame = self.frame;
         if frame.leaf_frameless {
             let total = frame.leaf_frame_bytes();
-            if total <= 504 {
+            if total <= 504 && frame.body_bytes > 0 {
                 let int_count = frame.int_pairs.len() as u32;
                 for (idx, &(first, second)) in frame.float_pairs.iter().enumerate().rev() {
                     let depth = int_count + idx as u32;
@@ -1381,17 +1420,25 @@ pub struct Emitted {
     pub labels: Vec<Label>,
     pub cfi: Vec<(u32, Cfi)>,
     pub calls: Vec<(u32, u32, u32)>,
+    cold: Vec<bool>,
+    loop_header: Vec<bool>,
+    placed: Vec<bool>,
+    order: Vec<u32>,
 }
 
-fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
+fn fill_block_order(func: &MachFunction<MInst>, out: &mut Emitted) {
     let count = func.blocks.len();
+    out.cold.clear();
+    out.loop_header.clear();
+    out.placed.clear();
+    out.order.clear();
     if count == 0 {
-        return (Vec::new(), Vec::new());
+        return;
     }
-    let mut cold = vec![false; count];
+    out.cold.resize(count, false);
     for (index, &flag) in func.cold.iter().enumerate() {
         if index < count && flag {
-            cold[index] = true;
+            out.cold[index] = true;
         }
     }
     for block in &func.blocks {
@@ -1400,19 +1447,19 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
                 && landing_pad != crate::minst::LANDING_PAD_NONE
                 && (landing_pad as usize) < count
             {
-                cold[landing_pad as usize] = true;
+                out.cold[landing_pad as usize] = true;
             }
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
         if block.insts_start < block.insts_end && matches!(func.insts[(block.insts_end - 1) as usize], MInst::Trap) {
-            cold[index] = true;
+            out.cold[index] = true;
         }
     }
     for _ in 0..8 {
         let mut changed = false;
         for index in (1..count).rev() {
-            if cold[index] {
+            if out.cold[index] {
                 continue;
             }
             let block = func.blocks[index];
@@ -1420,14 +1467,14 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
                 continue;
             }
             let all_cold = match func.insts[(block.insts_end - 1) as usize] {
-                MInst::Jump { target } => cold[target as usize],
+                MInst::Jump { target } => out.cold[target as usize],
                 MInst::CondJump { taken, not_taken, .. }
                 | MInst::CbzJump { taken, not_taken, .. }
-                | MInst::TbzJump { taken, not_taken, .. } => cold[taken as usize] && cold[not_taken as usize],
+                | MInst::TbzJump { taken, not_taken, .. } => out.cold[taken as usize] && out.cold[not_taken as usize],
                 _ => false,
             };
             if all_cold {
-                cold[index] = true;
+                out.cold[index] = true;
                 changed = true;
             }
         }
@@ -1435,15 +1482,15 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
             break;
         }
     }
-    cold[0] = false;
-    let mut loop_header = vec![false; count];
+    out.cold[0] = false;
+    out.loop_header.resize(count, false);
     for (block_index, block) in func.blocks.iter().enumerate() {
         if block.insts_start < block.insts_end {
             let last = &func.insts[(block.insts_end - 1) as usize];
             let mut mark = |target: u32| {
                 let t = target as usize;
-                if t > 0 && t <= block_index && t < count && !cold[t] {
-                    loop_header[t] = true;
+                if t > 0 && t <= block_index && t < count && !out.cold[t] {
+                    out.loop_header[t] = true;
                 }
             };
             match *last {
@@ -1458,17 +1505,19 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
             }
         }
     }
-    let mut placed = vec![false; count];
-    let mut order = Vec::with_capacity(count);
+    out.placed.resize(count, false);
+    if out.order.capacity() < count {
+        out.order.reserve(count - out.order.len());
+    }
     for cold_pass in [false, true] {
         for seed in 0..count {
-            if placed[seed] || cold[seed] != cold_pass {
+            if out.placed[seed] || out.cold[seed] != cold_pass {
                 continue;
             }
             let mut current = seed as u32;
-            while !placed[current as usize] && cold[current as usize] == cold_pass {
-                placed[current as usize] = true;
-                order.push(current);
+            while !out.placed[current as usize] && out.cold[current as usize] == cold_pass {
+                out.placed[current as usize] = true;
+                out.order.push(current);
                 let block = func.blocks[current as usize];
                 if block.insts_start >= block.insts_end {
                     break;
@@ -1478,7 +1527,7 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
                     MInst::CondJump { taken, not_taken, .. }
                     | MInst::CbzJump { taken, not_taken, .. }
                     | MInst::TbzJump { taken, not_taken, .. } => {
-                        let ok = |t: u32| !placed[t as usize] && cold[t as usize] == cold_pass;
+                        let ok = |t: u32| !out.placed[t as usize] && out.cold[t as usize] == cold_pass;
                         if ok(not_taken) {
                             Some(not_taken)
                         } else if ok(taken) {
@@ -1490,13 +1539,12 @@ fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
                     _ => None,
                 };
                 match next {
-                    Some(t) if !placed[t as usize] && cold[t as usize] == cold_pass => current = t,
+                    Some(t) if !out.placed[t as usize] && out.cold[t as usize] == cold_pass => current = t,
                     _ => break,
                 }
             }
         }
     }
-    (order, loop_header)
 }
 
 pub fn emit_function(
@@ -1508,12 +1556,14 @@ pub fn emit_function(
 ) -> Result<(), EncodeError> {
     out.labels.clear();
     out.labels.extend((0..func.blocks.len()).map(|_| encoder.label()));
-    let labels = &out.labels;
+    fill_block_order(func, out);
     let mut cfi = std::mem::take(&mut out.cfi);
     cfi.clear();
     let mut calls = std::mem::take(&mut out.calls);
     calls.clear();
-    let (order, loop_header) = block_order(func);
+    let labels = &out.labels;
+    let order = &out.order;
+    let loop_header = &out.loop_header;
     let mut emitter = Emitter {
         encoder,
         frame,

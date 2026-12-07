@@ -8,10 +8,7 @@ use nanorust_ir::{
     Block, Body, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, ValueDef,
     Visibility,
 };
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, DefaultHasher};
-
-type SymbolIds = HashMap<RelocTarget, u32, BuildHasherDefault<DefaultHasher>>;
+type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
 
 pub const BLOCK_NONE: u32 = u32::MAX;
 pub const SLOT_ALIGN_MAX_BYTES: u32 = 4096;
@@ -199,6 +196,8 @@ pub struct Scratch {
     fused: Vec<Option<Fused>>,
     forward: Vec<Block>,
     reachable: Vec<bool>,
+    pinned: Vec<bool>,
+    def_block: Vec<u32>,
 }
 
 fn reset<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> Vec<T> {
@@ -255,6 +254,8 @@ pub struct Lower<'a> {
     pub fused: Vec<Option<Fused>>,
     forward: Vec<Block>,
     reachable: Vec<bool>,
+    pinned: Vec<bool>,
+    def_block: Vec<u32>,
 }
 
 impl<'a> Lower<'a> {
@@ -326,6 +327,8 @@ impl<'a> Lower<'a> {
             fused: reset(&mut spare.fused, body.insts.len(), None),
             forward: emptied(&mut spare.forward),
             reachable: reset(&mut spare.reachable, body.blocks.len(), false),
+            pinned: Vec::new(),
+            def_block: Vec::new(),
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         lower.forward.extend((0..body.blocks.len()).map(Block::new));
@@ -394,7 +397,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut pinned = vec![false; body.insts.len()];
+        let mut pinned = reset(&mut spare.pinned, body.insts.len(), false);
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -434,7 +437,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut def_block = vec![u32::MAX; body.insts.len()];
+        let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -960,6 +963,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        lower.pinned = pinned;
+        lower.def_block = def_block;
         Ok(lower)
     }
 
@@ -1384,6 +1389,8 @@ impl<'a> Lower<'a> {
                 fused: self.fused,
                 forward: self.forward,
                 reachable: self.reachable,
+                pinned: self.pinned,
+                def_block: self.def_block,
             },
         })
     }

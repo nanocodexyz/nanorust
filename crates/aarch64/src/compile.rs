@@ -57,6 +57,7 @@ pub enum Phase {
 pub struct Compiler {
     abi: Abi,
     env: MachineEnv,
+    narrow_env: MachineEnv,
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
@@ -69,9 +70,13 @@ pub struct Compiler {
 
 impl Compiler {
     pub fn new(abi: Abi) -> Compiler {
+        let env = machine_env();
+        let mut narrow_env = machine_env();
+        narrow_env.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
         Compiler {
             abi,
-            env: machine_env(),
+            env,
+            narrow_env,
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
@@ -121,12 +126,12 @@ impl Compiler {
             lowered.vector,
         );
         if !laid_out {
-            let mut narrow = machine_env();
-            narrow.order[0].retain(|preg| preg.hardware() != WIDE_SCRATCH);
             if self.local {
-                self.local_allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
+                self.local_allocator
+                    .allocate(&lowered.scratch.func, &self.narrow_env, &mut self.allocation);
             } else {
-                self.allocator.allocate(&lowered.scratch.func, &narrow, &mut self.allocation);
+                self.allocator
+                    .allocate(&lowered.scratch.func, &self.narrow_env, &mut self.allocation);
             }
             laid_out = self.frame.layout(
                 &lowered.scratch.slots,

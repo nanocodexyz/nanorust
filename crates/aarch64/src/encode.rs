@@ -894,6 +894,9 @@ pub struct Encoder {
     pub relocs: Vec<CodeReloc>,
     labels: Vec<Option<u32>>,
     fixups: Vec<Fixup>,
+    relax_work: Vec<(usize, u32, Inst)>,
+    relax_pos: Vec<u32>,
+    relax_buf: Vec<u8>,
 }
 
 impl Encoder {
@@ -979,7 +982,7 @@ impl Encoder {
             });
         }
         loop {
-            let mut to_relax: Vec<(usize, u32, Inst)> = Vec::new();
+            self.relax_work.clear();
             for (idx, fixup) in self.fixups.iter().enumerate() {
                 let Some(target) = self.labels[fixup.label.0 as usize] else {
                     return Err(EncodeError::UnboundLabel { label: fixup.label });
@@ -1005,32 +1008,38 @@ impl Encoder {
                     _ => None,
                 };
                 if let Some(inv) = inverted {
-                    to_relax.push((idx, fixup.offset, inv));
+                    self.relax_work.push((idx, fixup.offset, inv));
                 }
             }
-            if to_relax.is_empty() {
+            if self.relax_work.is_empty() {
                 break;
             }
-            to_relax.sort_unstable_by_key(|&(_, off, _)| off);
-            let positions: Vec<u32> = to_relax.iter().map(|&(_, off, _)| off).collect();
-            let shift = |off: u32| -> u32 { off + 4 * positions.partition_point(|&pos| pos < off) as u32 };
-            let mut rebuilt = Vec::with_capacity(self.bytes.len() + 4 * to_relax.len());
+            self.relax_work.sort_unstable_by_key(|&(_, off, _)| off);
+            self.relax_pos.clear();
+            self.relax_pos.extend(self.relax_work.iter().map(|&(_, off, _)| off));
+            let needed = self.bytes.len() + 4 * self.relax_work.len();
+            self.relax_buf.clear();
+            if self.relax_buf.capacity() < needed {
+                self.relax_buf.reserve(needed - self.relax_buf.len());
+            }
             let mut cursor = 0usize;
             let branch_placeholder = encode(&Inst::B { offset: 0 })?.to_le_bytes();
-            for &(_, off, inv) in &to_relax {
+            for &(_, off, inv) in &self.relax_work {
                 let at = off as usize;
-                rebuilt.extend_from_slice(&self.bytes[cursor..at]);
-                rebuilt.extend_from_slice(&encode(&inv)?.to_le_bytes());
-                rebuilt.extend_from_slice(&branch_placeholder);
+                self.relax_buf.extend_from_slice(&self.bytes[cursor..at]);
+                self.relax_buf.extend_from_slice(&encode(&inv)?.to_le_bytes());
+                self.relax_buf.extend_from_slice(&branch_placeholder);
                 cursor = at + 4;
             }
-            rebuilt.extend_from_slice(&self.bytes[cursor..]);
-            self.bytes = rebuilt;
+            self.relax_buf.extend_from_slice(&self.bytes[cursor..]);
+            std::mem::swap(&mut self.bytes, &mut self.relax_buf);
             if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
                 return Err(EncodeError::CodeTooLarge {
                     size_bytes: self.bytes.len() as u64,
                 });
             }
+            let positions = &self.relax_pos;
+            let shift = |off: u32| -> u32 { off + 4 * positions.partition_point(|&pos| pos < off) as u32 };
             for off in self.labels.iter_mut().flatten() {
                 *off = shift(*off);
             }
@@ -1047,7 +1056,7 @@ impl Encoder {
             for fixup in &mut self.fixups {
                 fixup.offset = shift(fixup.offset);
             }
-            for (idx, _, _) in to_relax {
+            for &(idx, _, _) in &self.relax_work {
                 self.fixups[idx].offset += 4;
                 self.fixups[idx].inst = Inst::B { offset: 0 };
             }
