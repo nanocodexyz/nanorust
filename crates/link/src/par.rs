@@ -12,6 +12,13 @@ pub const INPUT_BYTES_PER_THREAD: u64 = 2 << 20;
 const SPIN_ITERS: usize = 4096;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
+static USER_LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
+
+pub fn set_threads(limit: Option<usize>) {
+    let value = limit.map_or(THREADS_MAX, |count| count.clamp(1, THREADS_MAX));
+    USER_LIMIT.store(value, Ordering::Relaxed);
+    LIMIT.store(THREADS_MAX, Ordering::Relaxed);
+}
 
 pub fn limit_to_work(input_bytes: u64) {
     let wanted = (input_bytes / INPUT_BYTES_PER_THREAD).clamp(1, THREADS_MAX as u64) as usize;
@@ -23,6 +30,7 @@ pub fn threads() -> usize {
         .map_or(1, |count| count.get())
         .min(THREADS_MAX)
         .min(LIMIT.load(Ordering::Relaxed))
+        .min(USER_LIMIT.load(Ordering::Relaxed))
 }
 
 struct SyncPtr<T>(*mut T);

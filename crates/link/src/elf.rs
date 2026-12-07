@@ -38,8 +38,8 @@ pub const SHN_LORESERVE: u32 = 0xffff_ff00;
 pub const SHN_ABS: u32 = 0xffff_fff1;
 pub const SHN_COMMON: u32 = 0xffff_fff2;
 pub const SHN_XINDEX: u32 = 0xffff;
-const RAW_LORESERVE: u32 = 0xff00;
-const RAW_SPECIAL: u32 = 0xffff_0000;
+pub const RAW_LORESERVE: u32 = 0xff00;
+pub const RAW_SPECIAL: u32 = 0xffff_0000;
 
 pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;

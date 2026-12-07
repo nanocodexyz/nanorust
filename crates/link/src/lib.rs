@@ -207,6 +207,7 @@ pub fn link(
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
     }
+    par::set_threads(options.threads);
     match patch::try_patch(arguments, &options, files, output, mark) {
         Ok(outcome) => {
             mark("patch");

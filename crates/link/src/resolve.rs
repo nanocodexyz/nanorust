@@ -111,23 +111,43 @@ struct Parsed<'a> {
     shared: Option<Shared<'a>>,
     error: Option<LinkError>,
     entries: Vec<Entry<'a>>,
-    starts: Vec<u32>,
+    starts: [u32; SHARDS + 1],
 }
 
+const META_SHARED_DEFINED: u8 = 1;
+const META_DSO_REF: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct ShardMeta {
+    provider: u32,
+    provider_symbol: u32,
+    bits: u8,
+}
+
+#[derive(Clone, Copy)]
+struct ResolveState {
+    strong: u32,
+    strong_symbol: u32,
+    weak: u32,
+    weak_symbol: u32,
+    flags: u8,
+}
+
+const EMPTY_RESOLVE: ResolveState = ResolveState {
+    strong: NONE,
+    strong_symbol: NONE,
+    weak: NONE,
+    weak_symbol: NONE,
+    flags: 0,
+};
+
 struct Shard<'a> {
-    slots: Vec<u32>,
+    slots: Vec<u64>,
     names: Vec<&'a [u8]>,
     versions: Vec<&'a [u8]>,
     hashes: Vec<u64>,
-    provider: Vec<u32>,
-    provider_symbol: Vec<u32>,
-    shared_defined: Vec<bool>,
-    dso_ref: Vec<bool>,
-    flags: Vec<u8>,
-    strong: Vec<u32>,
-    strong_symbol: Vec<u32>,
-    weak: Vec<u32>,
-    weak_symbol: Vec<u32>,
+    meta: Vec<ShardMeta>,
+    res: Vec<ResolveState>,
     touched: Vec<u32>,
     requests: Vec<u32>,
     duplicate: Option<(u32, u32, u32)>,
@@ -136,22 +156,15 @@ struct Shard<'a> {
 
 impl<'a> Shard<'a> {
     fn new(capacity: usize) -> Shard<'a> {
-        let initial = (capacity / 4).max(PROBE_SLOTS_MIN);
+        let initial = (capacity / 2).max(PROBE_SLOTS_MIN);
         let slots = (initial * 2).max(PROBE_SLOTS_MIN).next_power_of_two();
         Shard {
             slots: vec![0; slots],
             names: Vec::with_capacity(initial),
             versions: Vec::with_capacity(initial),
             hashes: Vec::with_capacity(initial),
-            provider: Vec::with_capacity(initial),
-            provider_symbol: Vec::with_capacity(initial),
-            shared_defined: Vec::with_capacity(initial),
-            dso_ref: Vec::with_capacity(initial),
-            flags: Vec::new(),
-            strong: Vec::new(),
-            strong_symbol: Vec::new(),
-            weak: Vec::new(),
-            weak_symbol: Vec::new(),
+            meta: Vec::with_capacity(initial),
+            res: Vec::new(),
             touched: Vec::new(),
             requests: Vec::new(),
             duplicate: None,
@@ -162,18 +175,19 @@ impl<'a> Shard<'a> {
     fn grow(&mut self) {
         let new_len = self.slots.len() * 2;
         let mask = new_len - 1;
-        let mut slots = vec![0u32; new_len];
+        let mut slots = vec![0u64; new_len];
         for (id, &hash) in self.hashes.iter().enumerate() {
             let mut slot = hash as usize & mask;
             while slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            slots[slot] = id as u32 + 1;
+            slots[slot] = (hash & !0xffff_ffff) | (id as u64 + 1);
         }
         self.slots = slots;
     }
 
     fn find(&self, hash: u64, name: &[u8], version: &[u8]) -> Result<u32, usize> {
+        let tag = hash & !0xffff_ffff;
         let mask = self.slots.len() - 1;
         let mut slot = hash as usize & mask;
         loop {
@@ -181,9 +195,11 @@ impl<'a> Shard<'a> {
             if value == 0 {
                 return Err(slot);
             }
-            let id = (value - 1) as usize;
-            if self.hashes[id] == hash && self.names[id] == name && self.versions[id] == version {
-                return Ok(id as u32);
+            if (value & !0xffff_ffff) == tag {
+                let id = (value as u32 - 1) as usize;
+                if self.hashes[id] == hash && self.names[id] == name && self.versions[id] == version {
+                    return Ok(id as u32);
+                }
             }
             slot = (slot + 1) & mask;
         }
@@ -202,14 +218,15 @@ impl<'a> Shard<'a> {
                     }
                 }
                 let id = self.names.len() as u32;
-                self.slots[slot] = id + 1;
+                self.slots[slot] = (hash & !0xffff_ffff) | (id as u64 + 1);
                 self.names.push(name);
                 self.versions.push(version);
                 self.hashes.push(hash);
-                self.provider.push(NONE);
-                self.provider_symbol.push(NONE);
-                self.shared_defined.push(false);
-                self.dso_ref.push(false);
+                self.meta.push(ShardMeta {
+                    provider: NONE,
+                    provider_symbol: NONE,
+                    bits: 0,
+                });
                 id
             }
         }
@@ -217,24 +234,21 @@ impl<'a> Shard<'a> {
 
     fn reset_resolution(&mut self) {
         let count = self.names.len();
-        self.flags.clear();
-        self.flags.resize(count, 0);
-        self.strong.clear();
-        self.strong.resize(count, NONE);
-        self.strong_symbol.clear();
-        self.strong_symbol.resize(count, NONE);
-        self.weak.clear();
-        self.weak.resize(count, NONE);
-        self.weak_symbol.clear();
-        self.weak_symbol.resize(count, NONE);
+        self.res.clear();
+        self.res.resize(count, EMPTY_RESOLVE);
     }
 }
 
 type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
-type ArchiveMembers<'a> = Option<Result<Vec<(&'a [u8], &'a [u8])>, LinkError>>;
+enum PreRead<'a> {
+    Object(&'a [u8]),
+    Archive(Vec<(&'a [u8], &'a [u8])>),
+}
+
+type ArchiveMembers<'a> = Option<Result<PreRead<'a>, LinkError>>;
 
 pub struct LookupShard<'a> {
-    slots: Vec<u32>,
+    slots: Vec<u64>,
     names: Vec<&'a [u8]>,
     versions: Vec<&'a [u8]>,
     hashes: Vec<u64>,
@@ -349,16 +363,16 @@ fn shared_entries<'a>(shared: &Shared<'a>) -> Vec<Entry<'a>> {
     entries
 }
 
-fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, Vec<u32>) {
+fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, [u32; SHARDS + 1]) {
     let count = entries.len();
-    let mut starts = vec![0u32; SHARDS + 1];
+    let mut starts = [0u32; SHARDS + 1];
     for entry in &entries {
         starts[shard_of(entry.hash) + 1] += 1;
     }
     for shard in 0..SHARDS {
         starts[shard + 1] += starts[shard];
     }
-    let mut cursor = starts.clone();
+    let mut cursor = starts;
     let mut sorted: Vec<MaybeUninit<Entry<'a>>> = Vec::with_capacity(count);
     sorted.resize_with(count, MaybeUninit::uninit);
     for entry in entries {
@@ -403,6 +417,7 @@ impl<'a> Linker<'a> {
         let hash = symbol_hash(name, b"");
         let shard = shard_of(hash);
         let table = self.lookup.get(shard)?;
+        let tag = hash & !0xffff_ffff;
         let mask = table.slots.len() - 1;
         let mut slot = hash as usize & mask;
         loop {
@@ -410,9 +425,11 @@ impl<'a> Linker<'a> {
             if value == 0 {
                 return None;
             }
-            let id = (value - 1) as usize;
-            if table.hashes[id] == hash && table.names[id] == name && table.versions[id].is_empty() {
-                return Some(self.bases[shard] + id as u32);
+            if (value & !0xffff_ffff) == tag {
+                let id = (value as u32 - 1) as usize;
+                if table.hashes[id] == hash && table.names[id] == name && table.versions[id].is_empty() {
+                    return Some(self.bases[shard] + id as u32);
+                }
             }
             slot = (slot + 1) & mask;
         }
@@ -645,7 +662,7 @@ impl<'a> Linker<'a> {
                 shared: None,
                 error: None,
                 entries: Vec::new(),
-                starts: vec![0; SHARDS + 1],
+                starts: [0; SHARDS + 1],
             };
             let result = match &self.sources[index] {
                 Source::Object { bytes, .. } => match Object::parse(index as u32, bytes) {
@@ -702,6 +719,9 @@ impl<'a> Linker<'a> {
                 return None;
             };
             let bytes = files.read(path)?;
+            if elf::is_elf(bytes) && elf::kind(bytes) != Some(elf::ET_DYN) {
+                return Some(Ok(PreRead::Object(bytes)));
+            }
             if !archive::is_archive(bytes) {
                 return None;
             }
@@ -723,27 +743,38 @@ impl<'a> Linker<'a> {
                     Err(what) => return Some(Err(Self::malformed(path, what))),
                 }
             }
-            Some(Ok(members))
+            Some(Ok(PreRead::Archive(members)))
         });
         for (input, ready) in options.inputs.iter().zip(pre) {
             match (&input.kind, ready) {
-                (InputKind::Path(path), Some(members)) => {
-                    let members = members?;
-                    self.resolved.push(ResolvedInput {
-                        path: path.clone(),
-                        kind: crate::state::INPUT_OTHER,
-                        source: NONE,
-                    });
-                    let archive_index = self.archive_paths.len() as u32;
-                    self.archive_paths.push(path.clone());
-                    for (name, data) in members {
-                        self.names.push(Name::Member(archive_index, name));
-                        self.sources.push(Source::Object {
-                            bytes: data,
-                            member: !input.whole_archive,
+                (InputKind::Path(path), Some(ready)) => match ready? {
+                    PreRead::Object(bytes) => {
+                        let source = self.sources.len() as u32;
+                        self.resolved.push(ResolvedInput {
+                            path: path.clone(),
+                            kind: crate::state::INPUT_OBJECT,
+                            source,
                         });
+                        self.names.push(Name::Path(path.clone()));
+                        self.sources.push(Source::Object { bytes, member: false });
                     }
-                }
+                    PreRead::Archive(members) => {
+                        self.resolved.push(ResolvedInput {
+                            path: path.clone(),
+                            kind: crate::state::INPUT_OTHER,
+                            source: NONE,
+                        });
+                        let archive_index = self.archive_paths.len() as u32;
+                        self.archive_paths.push(path.clone());
+                        for (name, data) in members {
+                            self.names.push(Name::Member(archive_index, name));
+                            self.sources.push(Source::Object {
+                                bytes: data,
+                                member: !input.whole_archive,
+                            });
+                        }
+                    }
+                },
                 (InputKind::Path(path), None) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
                 (InputKind::Library(library), _) => {
                     let path = self.find_library(library, input.static_only, &[])?;
@@ -835,14 +866,15 @@ impl<'a> Linker<'a> {
                     *slot = id;
                     let defined = entry.kind & ENTRY_DEFINED != 0;
                     let shared = entry.kind & ENTRY_SHARED != 0;
-                    if defined && (member || shared) && shard.provider[id as usize] == NONE {
-                        shard.provider[id as usize] = *file;
-                        shard.provider_symbol[id as usize] = entry.symbol;
+                    let m = &mut shard.meta[id as usize];
+                    if defined && (member || shared) && m.provider == NONE {
+                        m.provider = *file;
+                        m.provider_symbol = entry.symbol;
                     }
                     if shared && defined {
-                        shard.shared_defined[id as usize] = true;
+                        m.bits |= META_SHARED_DEFINED;
                     } else if shared {
-                        shard.dso_ref[id as usize] = true;
+                        m.bits |= META_DSO_REF;
                     }
                 }
             }
@@ -862,7 +894,7 @@ impl<'a> Linker<'a> {
             if shard_of(hash) == shard_index
                 && let Ok(id) = shard.find(hash, name.as_bytes(), b"")
             {
-                shard.flags[id as usize] |= STRONG_REF;
+                shard.res[id as usize].flags |= STRONG_REF;
                 shard.touched.push(id);
             }
         }
@@ -887,16 +919,17 @@ impl<'a> Linker<'a> {
                     for at in start..end {
                         let entry = file_parsed.entries[at];
                         let id = file_ids[at] as usize;
+                        let state = &mut shard.res[id];
                         if entry.kind & ENTRY_DEFINED != 0 {
                             if entry.kind & ENTRY_WEAK != 0 {
-                                if shard.weak[id] == NONE {
-                                    shard.weak[id] = file;
+                                if state.weak == NONE {
+                                    state.weak = file;
                                 }
-                            } else if shard.strong[id] == NONE {
-                                shard.strong[id] = file;
+                            } else if state.strong == NONE {
+                                state.strong = file;
                             }
                         } else {
-                            shard.flags[id] |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                            state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
                             shard.touched.push(id as u32);
                         }
                     }
@@ -904,10 +937,11 @@ impl<'a> Linker<'a> {
                 let touched = std::mem::take(&mut shard.touched);
                 for id in touched {
                     let id = id as usize;
-                    let provider = shard.provider[id];
-                    if shard.flags[id] & STRONG_REF != 0
-                        && shard.strong[id] == NONE
-                        && shard.weak[id] == NONE
+                    let state = shard.res[id];
+                    let provider = shard.meta[id].provider;
+                    if state.flags & STRONG_REF != 0
+                        && state.strong == NONE
+                        && state.weak == NONE
                         && provider != NONE
                         && self.is_member(provider)
                         && !current[provider as usize]
@@ -999,28 +1033,26 @@ impl<'a> Linker<'a> {
                         defined = false;
                     }
                 }
+                let state = &mut shard.res[id];
                 if !defined {
-                    shard.flags[id] |= if weak { WEAK_REF } else { STRONG_REF };
+                    state.flags |= if weak { WEAK_REF } else { STRONG_REF };
                 } else if weak {
-                    if shard.weak[id] == NONE {
-                        shard.weak[id] = file;
-                        shard.weak_symbol[id] = entry.symbol;
+                    if state.weak == NONE {
+                        state.weak = file;
+                        state.weak_symbol = entry.symbol;
                     }
-                } else if shard.strong[id] == NONE {
-                    shard.strong[id] = file;
-                    shard.strong_symbol[id] = entry.symbol;
+                } else if state.strong == NONE {
+                    state.strong = file;
+                    state.strong_symbol = entry.symbol;
                 } else if shard.duplicate.is_none() {
-                    shard.duplicate = Some((id as u32, shard.strong[id], file));
+                    shard.duplicate = Some((id as u32, state.strong, file));
                 }
             }
         }
         for id in 0..shard.names.len() {
-            let provider = shard.provider[id];
-            if shard.strong[id] == NONE
-                && shard.weak[id] == NONE
-                && provider != NONE
-                && !self.is_member(provider)
-                && shard.flags[id] & STRONG_REF != 0
+            let state = shard.res[id];
+            let provider = shard.meta[id].provider;
+            if state.strong == NONE && state.weak == NONE && provider != NONE && !self.is_member(provider) && state.flags & STRONG_REF != 0
             {
                 shard.needed.push(provider);
             }
@@ -1093,18 +1125,20 @@ impl<'a> Linker<'a> {
         crate::par::for_each_mut(&mut slices, |_, (shard_index, out)| {
             let shard = &shared_shards[*shard_index];
             for (id, slot) in out.iter_mut().enumerate() {
-                let mut flags = shard.flags[id];
-                let provider = shard.provider[id];
-                let state = if shard.strong[id] != NONE {
+                let res = shard.res[id];
+                let meta = shard.meta[id];
+                let mut flags = res.flags;
+                let provider = meta.provider;
+                let state = if res.strong != NONE {
                     State::Defined {
-                        object: obj_idx[shard.strong[id] as usize],
-                        index: shard.strong_symbol[id],
+                        object: obj_idx[res.strong as usize],
+                        index: res.strong_symbol,
                     }
-                } else if shard.weak[id] != NONE {
+                } else if res.weak != NONE {
                     flags |= WEAK_DEF;
                     State::Defined {
-                        object: obj_idx[shard.weak[id] as usize],
-                        index: shard.weak_symbol[id],
+                        object: obj_idx[res.weak as usize],
+                        index: res.weak_symbol,
                     }
                 } else if provider != NONE
                     && !matches!(sources[provider as usize], Source::Object { member: true, .. })
@@ -1112,15 +1146,15 @@ impl<'a> Linker<'a> {
                 {
                     State::Shared {
                         file: sh_idx[provider as usize],
-                        index: shard.provider_symbol[id],
+                        index: meta.provider_symbol,
                     }
                 } else {
                     State::Undefined
                 };
-                if shard.dso_ref[id] {
+                if meta.bits & META_DSO_REF != 0 {
                     flags |= DSO_REF;
                 }
-                if matches!(state, State::Defined { .. }) && (shard.dso_ref[id] || shard.shared_defined[id]) {
+                if matches!(state, State::Defined { .. }) && meta.bits & (META_DSO_REF | META_SHARED_DEFINED) != 0 {
                     flags |= EXPORT;
                 }
                 slot.write(Symbol {

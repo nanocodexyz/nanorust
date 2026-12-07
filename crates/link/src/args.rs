@@ -43,6 +43,7 @@ pub struct Options {
     pub undefined: Vec<String>,
     pub runpath: Vec<String>,
     pub print_version: bool,
+    pub threads: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +92,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         undefined: Vec::new(),
         runpath: Vec::new(),
         print_version: false,
+        threads: None,
     };
     let mut mode = Mode {
         as_needed: false,
@@ -139,7 +141,14 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             "-u" | "-undefined" => options.undefined.push(take(inline)?),
             "-dynamic-linker" | "-I" => options.dynamic_linker = Some(take(inline)?),
             "-rpath" | "-R" => options.runpath.push(take(inline)?),
-            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-icf" | "-threads" | "-sysroot" | "-build-id-style" => {
+            "-threads" => {
+                let value = take(inline)?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| LinkError::Usage(format!("invalid --threads value {value}")))?;
+                options.threads = Some(parsed.max(1));
+            }
+            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-icf" | "-sysroot" | "-build-id-style" => {
                 take(inline)?;
             }
             "-pie" | "-pic-executable" => options.pie = true,

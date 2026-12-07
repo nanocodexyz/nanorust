@@ -766,6 +766,36 @@ pub fn content_hashes(blobs: &[&[u8]]) -> Vec<u64> {
     hashes
 }
 
+pub fn content_hashes_serial(blobs: &[&[u8]]) -> Vec<u64> {
+    if blobs.is_empty() {
+        return Vec::new();
+    }
+    let total_bytes: usize = blobs.iter().map(|blob| blob.len()).sum();
+    if total_bytes < HASH_PARALLEL_MIN_BYTES {
+        return blobs
+            .iter()
+            .map(|bytes| (fast_chunk_hash(bytes) ^ bytes.len() as u64) & HASH_HIGH_MASK)
+            .collect();
+    }
+    blobs
+        .iter()
+        .map(|bytes| {
+            let mut acc = M0 ^ bytes.len() as u64;
+            let mut start = 0;
+            loop {
+                let end = (start + HASH_CHUNK_BYTES).min(bytes.len());
+                let digest = fast_chunk_hash(&bytes[start.min(bytes.len())..end]);
+                acc = (acc ^ digest).wrapping_mul(M3).rotate_left(29);
+                start += HASH_CHUNK_BYTES;
+                if start >= bytes.len() {
+                    break;
+                }
+            }
+            (acc ^ (acc >> 31)) & HASH_HIGH_MASK
+        })
+        .collect()
+}
+
 pub fn symbol_key(name: &[u8], version: &[u8]) -> u64 {
     hash_bytes(&[name, version])
 }

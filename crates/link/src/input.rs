@@ -72,13 +72,36 @@ impl<'a> Object<'a> {
         if !shndx.is_empty() && shndx.len() < symbol_count * 4 {
             return Err("extended section index table too short");
         }
-        for index in 0..symbol_count {
-            let sym = elf::sym_at(symtab, shndx, index);
-            if sym.name as usize >= strtab.len().max(1) {
-                return Err("symbol name out of range");
+        let str_limit = strtab.len().max(1);
+        if shndx.is_empty() {
+            for (index, raw_sym) in symtab.as_chunks::<{ elf::SYM_BYTES }>().0.iter().enumerate() {
+                let _ = index;
+                let name = u32::from_le_bytes([raw_sym[0], raw_sym[1], raw_sym[2], raw_sym[3]]) as usize;
+                if name >= str_limit {
+                    return Err("symbol name out of range");
+                }
+                let raw_sh = u16::from_le_bytes([raw_sym[6], raw_sym[7]]) as u32;
+                if raw_sh != elf::SHN_UNDEF && raw_sh < elf::RAW_LORESERVE && raw_sh as usize >= count {
+                    return Err("symbol section index out of range");
+                }
             }
-            if sym.regular() && sym.shndx as usize >= count {
-                return Err("symbol section index out of range");
+        } else {
+            for (index, raw_sym) in symtab.as_chunks::<{ elf::SYM_BYTES }>().0.iter().enumerate() {
+                let name = u32::from_le_bytes([raw_sym[0], raw_sym[1], raw_sym[2], raw_sym[3]]) as usize;
+                if name >= str_limit {
+                    return Err("symbol name out of range");
+                }
+                let raw_sh = u16::from_le_bytes([raw_sym[6], raw_sym[7]]) as u32;
+                let resolved = if raw_sh == elf::SHN_XINDEX {
+                    elf::u32_at(shndx, index * 4)
+                } else if raw_sh >= elf::RAW_LORESERVE {
+                    elf::RAW_SPECIAL | raw_sh
+                } else {
+                    raw_sh
+                };
+                if resolved != elf::SHN_UNDEF && resolved < elf::SHN_LORESERVE && resolved as usize >= count {
+                    return Err("symbol section index out of range");
+                }
             }
         }
         let state = vec![STATE_IGNORED; count];
@@ -104,6 +127,32 @@ impl<'a> Object<'a> {
     pub fn symbol(&self, index: u32) -> Sym {
         assert!(index < self.symbol_count());
         elf::sym_at(self.symtab, self.shndx, index as usize)
+    }
+
+    pub fn symbol_shndx(&self, index: u32) -> u32 {
+        let idx = index as usize;
+        let raw = elf::u16_at(self.symtab, idx * elf::SYM_BYTES + 6) as u32;
+        if raw == elf::SHN_XINDEX && !self.shndx.is_empty() {
+            elf::u32_at(self.shndx, idx * 4)
+        } else if raw >= elf::RAW_LORESERVE {
+            elf::RAW_SPECIAL | raw
+        } else {
+            raw
+        }
+    }
+
+    pub fn symbol_shndx_value(&self, index: u32) -> (u32, u64) {
+        let idx = index as usize;
+        let at = idx * elf::SYM_BYTES;
+        let raw = elf::u16_at(self.symtab, at + 6) as u32;
+        let shndx = if raw == elf::SHN_XINDEX && !self.shndx.is_empty() {
+            elf::u32_at(self.shndx, idx * 4)
+        } else if raw >= elf::RAW_LORESERVE {
+            elf::RAW_SPECIAL | raw
+        } else {
+            raw
+        };
+        (shndx, elf::u64_at(self.symtab, at + 8))
     }
 
     pub fn symbol_name(&self, sym: &Sym) -> &'a [u8] {

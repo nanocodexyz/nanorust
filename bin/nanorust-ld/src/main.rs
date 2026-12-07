@@ -12,6 +12,7 @@ use std::sync::Mutex;
 unsafe extern "C" {
     fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn fallocate(descriptor: i32, mode: i32, offset: i64, length: i64) -> i32;
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
     fn getauxval(kind: u64) -> u64;
 }
@@ -140,6 +141,7 @@ const OUTPUT_MODE: u32 = 0o777;
 struct Mapping {
     address: usize,
     length: usize,
+    identity: [u64; 3],
 }
 
 struct Disk {
@@ -147,14 +149,23 @@ struct Disk {
 }
 
 fn map_file(path: &str) -> Option<Mapping> {
+    use std::os::unix::fs::MetadataExt;
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() {
         return None;
     }
+    let mtime = (metadata.mtime() as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(metadata.mtime_nsec() as u64);
+    let identity = [metadata.len(), mtime, metadata.ino()];
     let length = metadata.len() as usize;
     if length == 0 {
-        return Some(Mapping { address: 0, length: 0 });
+        return Some(Mapping {
+            address: 0,
+            length: 0,
+            identity,
+        });
     }
     let address = unsafe { mmap(std::ptr::null_mut(), length, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
     if address as usize == MAP_FAILED {
@@ -163,6 +174,7 @@ fn map_file(path: &str) -> Option<Mapping> {
     Some(Mapping {
         address: address as usize,
         length,
+        identity,
     })
 }
 
@@ -184,6 +196,9 @@ impl Files for Disk {
     }
 
     fn identity(&self, path: &str) -> Option<[u64; 3]> {
+        if let Some(mapping) = self.maps.lock().expect("file map lock").get(path).copied() {
+            return mapping.map(|entry| entry.identity);
+        }
         identity_of(path)
     }
 
@@ -311,6 +326,7 @@ impl OutputFile for MappedOutput {
         self.mapping = Some(Mapping {
             address: address as usize,
             length,
+            identity: [0; 3],
         });
         Some(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
     }
@@ -332,7 +348,14 @@ impl OutputFile for MappedOutput {
             .open(path)
             .map_err(|error| format!("cannot create {path}: {error}"))?;
         self.created = Some(path.to_string());
-        file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
+        if bytes > 0 {
+            let preallocated = unsafe { fallocate(file.as_raw_fd(), 0, 0, bytes as i64) };
+            if preallocated != 0 {
+                file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
+            }
+        } else {
+            file.set_len(0).map_err(|error| format!("cannot size {path}: {error}"))?;
+        }
         let length = bytes as usize;
         if length == 0 {
             self.file = Some(file);
@@ -355,6 +378,7 @@ impl OutputFile for MappedOutput {
         self.mapping = Some(Mapping {
             address: address as usize,
             length,
+            identity: [0; 3],
         });
         Ok(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
     }

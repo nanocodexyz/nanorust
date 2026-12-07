@@ -19,47 +19,63 @@ pub fn classify(linker: &mut Linker) {
                 continue;
             }
             let section = object.sections[index];
-            object.state[index] = if section.flags & elf::SHF_ALLOC == 0 && object.name_is(index as u32, b".rustc") {
-                initial
-            } else if section.flags & elf::SHF_ALLOC == 0
-                || section.flags & SHF_EXCLUDE != 0
+            if section.flags & elf::SHF_ALLOC == 0 {
+                object.state[index] = if object.name_is(index as u32, b".rustc") {
+                    initial
+                } else {
+                    STATE_IGNORED
+                };
+            } else if section.flags & SHF_EXCLUDE != 0
                 || matches!(
                     section.kind,
                     elf::SHT_GROUP | elf::SHT_SYMTAB | elf::SHT_STRTAB | elf::SHT_RELA | elf::SHT_REL
                 )
             {
-                STATE_IGNORED
-            } else if object.name_is(index as u32, b".eh_frame") {
-                STATE_EH_FRAME
-            } else if object.name_is(index as u32, b".note.gnu.property") || object.name_starts(index as u32, b".note.GNU-stack") {
-                STATE_IGNORED
+                object.state[index] = STATE_IGNORED;
             } else {
-                initial
-            };
+                let second = object.shstrtab.get(section.name as usize + 1).copied().unwrap_or(0);
+                object.state[index] = match second {
+                    b'e' if object.name_is(index as u32, b".eh_frame") => STATE_EH_FRAME,
+                    b'n' if object.name_is(index as u32, b".note.gnu.property") || object.name_starts(index as u32, b".note.GNU-stack") => {
+                        STATE_IGNORED
+                    }
+                    _ => initial,
+                };
+            }
         }
     });
 }
 
 fn root_section(object: &crate::input::Object, index: u32) -> bool {
     let section = object.sections[index as usize];
-    matches!(
+    if matches!(
         section.kind,
         elf::SHT_INIT_ARRAY | elf::SHT_FINI_ARRAY | elf::SHT_PREINIT_ARRAY | elf::SHT_NOTE
     ) || section.flags & elf::SHF_GNU_RETAIN != 0
-        || object.name_is(index, b".init")
-        || object.name_is(index, b".fini")
-        || object.name_is(index, b".jcr")
-        || object.name_starts(index, b".ctors")
-        || object.name_starts(index, b".dtors")
-        || object.name_starts(index, b".init_array")
-        || object.name_starts(index, b".fini_array")
-        || object.name_starts(index, b".preinit_array")
+    {
+        return true;
+    }
+    let start = section.name as usize;
+    if object.shstrtab.get(start).copied() != Some(b'.') {
+        return false;
+    }
+    match object.shstrtab.get(start + 1).copied().unwrap_or(0) {
+        b'i' => object.name_is(index, b".init") || object.name_starts(index, b".init_array"),
+        b'f' => object.name_is(index, b".fini") || object.name_starts(index, b".fini_array"),
+        b'j' => object.name_is(index, b".jcr"),
+        b'c' => object.name_starts(index, b".ctors"),
+        b'd' => object.name_starts(index, b".dtors"),
+        b'p' => object.name_starts(index, b".preinit_array"),
+        _ => false,
+    }
 }
 
 struct Marker<'l, 'a> {
     linker: &'l Linker<'a>,
     eh: &'l [EhFrame],
     eh_of: Vec<Vec<u32>>,
+    has_fde: Vec<u64>,
+    global_def: Vec<(u32, u32)>,
     named: FastMap<&'a [u8], Vec<(u32, u32)>>,
     base: Vec<usize>,
     flags: Vec<AtomicU8>,
@@ -82,38 +98,17 @@ impl Marker<'_, '_> {
     }
 
     fn global(&self, id: u32, work: &mut Vec<(u32, u32)>) {
-        let symbol = &self.linker.symbols[id as usize];
-        match symbol.state {
-            State::Defined { object, index } => {
-                let sym = self.linker.objects[object as usize].symbol(index);
-                if sym.regular() {
-                    self.section(object, sym.shndx, work);
+        let (object, section) = self.global_def[id as usize];
+        if object != u32::MAX {
+            self.section(object, section, work);
+        } else if section == 0 {
+            let name = self.linker.symbols[id as usize].name;
+            let bounded = name.strip_prefix(b"__start_").or_else(|| name.strip_prefix(b"__stop_"));
+            if let Some(sections) = bounded.and_then(|bounded| self.named.get(bounded)) {
+                for &(object, section) in sections {
+                    self.section(object, section, work);
                 }
             }
-            State::Synthetic => {
-                let name = symbol.name;
-                let bounded = name.strip_prefix(b"__start_").or_else(|| name.strip_prefix(b"__stop_"));
-                if let Some(sections) = bounded.and_then(|bounded| self.named.get(bounded)) {
-                    for &(object, section) in sections {
-                        self.section(object, section, work);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn symbol(&self, object: u32, index: u32, work: &mut Vec<(u32, u32)>) {
-        let file = &self.linker.objects[object as usize];
-        if let Some(id) = file.global(index)
-            && id != u32::MAX
-        {
-            self.global(id, work);
-            return;
-        }
-        let sym = file.symbol(index);
-        if sym.regular() {
-            self.section(object, sym.shndx, work);
         }
     }
 
@@ -128,19 +123,38 @@ impl Marker<'_, '_> {
         let file = &self.linker.objects[object as usize];
         let table = file.relocations(section);
         let count = file.symbol_count();
+        let first_global = file.first_global;
+        let globals = file.globals.as_slice();
+        let global_def = self.global_def.as_slice();
         for index in range.0..range.1 {
             if index == skip {
                 continue;
             }
-            let rela = elf::rela_at(table, index);
-            if rela.symbol >= count {
+            let symbol = elf::u32_at(table, index * elf::RELA_BYTES + 12);
+            if symbol >= count {
                 return Err(LinkError::Malformed {
                     file: self.linker.name(file.file),
                     what: "relocation symbol out of range".to_string(),
                 });
             }
-            if rela.symbol != 0 {
-                self.symbol(object, rela.symbol, work);
+            if symbol == 0 {
+                continue;
+            }
+            if symbol >= first_global {
+                let id = globals[(symbol - first_global) as usize];
+                if id != u32::MAX {
+                    let (target_obj, target_sec) = global_def[id as usize];
+                    if target_obj != u32::MAX {
+                        self.section(target_obj, target_sec, work);
+                    } else if target_sec == 0 {
+                        self.global(id, work);
+                    }
+                    continue;
+                }
+            }
+            let shndx = file.symbol_shndx(symbol);
+            if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                self.section(object, shndx, work);
             }
         }
         Ok(())
@@ -149,12 +163,15 @@ impl Marker<'_, '_> {
     fn visit(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) -> Result<(), LinkError> {
         let count = self.linker.objects[object as usize].relocations(section).len() / elf::RELA_BYTES;
         self.relocations(object, section, (0, count), usize::MAX, work)?;
-        for &frame_index in &self.eh_of[object as usize] {
-            let frame = &self.eh[frame_index as usize];
-            for &(_, record) in frame.fdes_of(section) {
-                let record = frame.records[record as usize];
-                let first = record.relocation_first as usize;
-                self.relocations(object, frame.section, (first, record.relocation_end as usize), first, work)?;
+        let bit = self.base[object as usize] + section as usize;
+        if (self.has_fde[bit >> 6] >> (bit & 63)) & 1 != 0 {
+            for &frame_index in &self.eh_of[object as usize] {
+                let frame = &self.eh[frame_index as usize];
+                for &(_, record) in frame.fdes_of(section) {
+                    let record = frame.records[record as usize];
+                    let first = record.relocation_first as usize;
+                    self.relocations(object, frame.section, (first, record.relocation_end as usize), first, work)?;
+                }
             }
         }
         Ok(())
@@ -165,6 +182,7 @@ impl Marker<'_, '_> {
         loop {
             if work.is_empty() {
                 let mut idle = false;
+                let mut spins = 0u32;
                 loop {
                     if self.stop.load(Ordering::Relaxed) {
                         return;
@@ -191,7 +209,12 @@ impl Marker<'_, '_> {
                     } else if self.idle.load(Ordering::SeqCst) == workers && self.queued.load(Ordering::SeqCst) == 0 {
                         return;
                     }
-                    std::hint::spin_loop();
+                    spins = spins.wrapping_add(1);
+                    if spins & 63 == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
                 }
             }
             let Some((object, section)) = work.pop() else { continue };
@@ -261,7 +284,46 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         base.push(total);
         total += object.sections.len();
     }
-    let flags: Vec<AtomicU8> = (0..total).map(|_| AtomicU8::new(0)).collect();
+    let mut has_fde = vec![0u64; total.div_ceil(64).max(1)];
+    for frame in eh {
+        let obj_base = base[frame.object as usize];
+        for &(target, _) in &frame.by_target {
+            let bit = obj_base + target as usize;
+            has_fde[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+    const SYM_CHUNK: usize = 1 << 14;
+    let sym_count = shared.symbols.len();
+    let sym_parts = crate::par::map(sym_count.div_ceil(SYM_CHUNK), |part| {
+        let start = part * SYM_CHUNK;
+        let end = (start + SYM_CHUNK).min(sym_count);
+        let mut out = Vec::with_capacity(end - start);
+        for id in start..end {
+            let entry = match shared.symbols[id].state {
+                State::Defined { object, index } => {
+                    let shndx = shared.objects[object as usize].symbol_shndx(index);
+                    if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                        (object, shndx)
+                    } else {
+                        (u32::MAX, u32::MAX)
+                    }
+                }
+                State::Synthetic => (u32::MAX, 0),
+                _ => (u32::MAX, u32::MAX),
+            };
+            out.push(entry);
+        }
+        out
+    });
+    let mut global_def = Vec::with_capacity(sym_count);
+    for part in sym_parts {
+        global_def.extend(part);
+    }
+    let mut raw_flags = vec![0u8; total];
+    let raw_ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
+    let raw_cap = raw_flags.capacity();
+    std::mem::forget(raw_flags);
+    let flags: Vec<AtomicU8> = unsafe { Vec::from_raw_parts(raw_ptr, total, raw_cap) };
     let mut work = Vec::new();
     for (object_index, (roots, names)) in per_object.iter().enumerate() {
         for &(name, section) in names {
@@ -277,6 +339,8 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         linker: shared,
         eh,
         eh_of,
+        has_fde,
+        global_def,
         named,
         base,
         flags,
