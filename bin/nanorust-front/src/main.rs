@@ -1,6 +1,6 @@
 mod patch;
 
-use nanorust_front::program::{build, parse_file};
+use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, expand_file, parse_file};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_syntax::{Edition, File};
@@ -60,7 +60,9 @@ impl Host for TestHost {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1) else {
-        eprintln!("usage: nanorust-front dump FILE | check FILE [-v] | run FILE ENTRY | ir FILE");
+        eprintln!(
+            "usage: nanorust-front dump FILE | check FILE [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-obj OUT.o] [-v]"
+        );
         return ExitCode::from(2);
     };
     match command.as_str() {
@@ -473,7 +475,206 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "compile-crate" => cmd_compile_crate(&args[2..]),
         _ => ExitCode::from(2),
+    }
+}
+
+fn default_host_cfg() -> Vec<(String, Option<String>)> {
+    vec![
+        ("unix".to_string(), None),
+        ("debug_assertions".to_string(), None),
+        ("overflow_checks".to_string(), None),
+        ("target_os".to_string(), Some(std::env::consts::OS.to_string())),
+        ("target_family".to_string(), Some(std::env::consts::FAMILY.to_string())),
+        ("target_arch".to_string(), Some(std::env::consts::ARCH.to_string())),
+        ("target_env".to_string(), Some("gnu".to_string())),
+        ("target_endian".to_string(), Some("little".to_string())),
+        ("target_pointer_width".to_string(), Some("64".to_string())),
+    ]
+}
+
+fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'static [u8]> {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("nrx") {
+                        files.push(p);
+                    }
+                }
+            }
+        } else if path.is_file() {
+            files.push(path.clone());
+        }
+    }
+    files.sort();
+    let mut seen_crates: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in files {
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let Ok(rec) = nanorust_export::Record::parse(leaked) else {
+            continue;
+        };
+        let krate = rec.krate().to_string();
+        if !skip_crate.is_empty() && krate == skip_crate {
+            continue;
+        }
+        if !seen_crates.insert(krate) {
+            continue;
+        }
+        out.push(leaked);
+    }
+    out
+}
+
+fn cmd_compile_crate(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!(
+            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-obj OUT.o] [-v]"
+        );
+        return ExitCode::from(2);
+    }
+    let root_path = std::path::PathBuf::from(&args[0]);
+    let mut crate_name = String::new();
+    let mut dep_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut emit_obj: Option<std::path::PathBuf> = None;
+    let mut edition = Edition::E2024;
+    let mut verbose = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--crate" if i + 1 < args.len() => {
+                crate_name = args[i + 1].clone();
+                i += 2;
+            }
+            "--deps" if i + 1 < args.len() => {
+                dep_paths.push(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-obj" if i + 1 < args.len() => {
+                emit_obj = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--edition" if i + 1 < args.len() => {
+                edition = match args[i + 1].as_str() {
+                    "2021" => Edition::E2021,
+                    _ => Edition::E2024,
+                };
+                i += 2;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
+            _ => {
+                eprintln!("unknown option: {}", args[i]);
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let start = Instant::now();
+    let deps = load_cold_deps(&dep_paths, &crate_name);
+    let deps_count = deps.len();
+    let load_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let cfg = default_host_cfg();
+    let source = match std::fs::read_to_string(&root_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{}: {e}", root_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let root_str = root_path.to_string_lossy().into_owned();
+    let root = expand_file(&root_str, &source, edition, true, Some(&cfg));
+    let cfg_clone = cfg.clone();
+    let mut load = move |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+        let parent_path = std::path::Path::new(parent);
+        let dir = parent_path.parent()?;
+        let stem = parent_path.file_stem()?.to_str()?;
+        let mut candidates = Vec::new();
+        if matches!(stem, "lib" | "main" | "mod") {
+            candidates.push(dir.join(format!("{name}.rs")));
+            candidates.push(dir.join(name).join("mod.rs"));
+        } else {
+            candidates.push(dir.join(stem).join(format!("{name}.rs")));
+            candidates.push(dir.join(stem).join(name).join("mod.rs"));
+        }
+        for candidate in candidates {
+            if let Ok(text) = std::fs::read_to_string(&candidate) {
+                let path_str = candidate.to_string_lossy().into_owned();
+                return Some(expand_file(&path_str, &text, edition, true, Some(&cfg_clone)));
+            }
+        }
+        None
+    };
+    let compile_start = Instant::now();
+    let config = ColdConfig {
+        crate_name,
+        cfg: Some(cfg),
+        overflow_checks: true,
+        panic_symbols: std::collections::HashMap::new(),
+    };
+    match build_crate_with_deps(root, &mut load, deps, config) {
+        Ok(built) => {
+            let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+            let mut obj_info = String::new();
+            if let Some(obj_path) = emit_obj {
+                let obj_start = Instant::now();
+                match nanorust_front::patch::compile_object(&built.module) {
+                    Ok(bytes) => {
+                        std::fs::write(&obj_path, &bytes).expect("write object");
+                        obj_info = format!(" obj={} bytes ({:.2} ms)", bytes.len(), obj_start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Err(err) => {
+                        eprintln!("compile_object error: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            println!(
+                "cold-crate deps={} bodies={} checked={} lowered={} monomorphized={} unresolved_ext={} sig_err={} refused={} load={:.2}ms compile={:.2}ms total={:.2}ms{}",
+                deps_count,
+                built.bodies,
+                built.checked,
+                built.lowered,
+                built.monomorphized,
+                built.unresolved_extern_calls,
+                built.signature_errors,
+                built.refused.len(),
+                load_ms,
+                compile_ms,
+                start.elapsed().as_secs_f64() * 1000.0,
+                obj_info
+            );
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (_, err) in &built.refused {
+                let key = match err {
+                    Error::Unsupported(what, _) => format!("unsupported: {what}"),
+                    Error::Type(what, _) => format!("type: {what}"),
+                    Error::Missing(what) => format!("missing: {what}"),
+                };
+                *counts.entry(key).or_insert(0) += 1;
+            }
+            let mut sorted: Vec<(String, usize)> = counts.into_iter().collect();
+            sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (reason, count) in sorted.iter().take(20) {
+                println!("  {:4}  {reason}", count);
+            }
+            if verbose {
+                for (path, err) in &built.refused {
+                    println!("  refused {path}: {err:?}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error:?}");
+            ExitCode::from(1)
+        }
     }
 }
 
