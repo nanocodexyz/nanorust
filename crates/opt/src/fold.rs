@@ -226,6 +226,13 @@ enum Folded {
     Float(u64),
 }
 
+enum ConstLoad {
+    Int(u128),
+    Float(u64),
+    Func(nanorust_ir::FuncId),
+    Data(nanorust_ir::DataId, i32),
+}
+
 fn eval_cast(op: CastOp, from: Type, to: Type, value: u128) -> Option<Folded> {
     let f32_of = |bits: u128| f32::from_bits(bits as u32);
     let f64_of = |bits: u128| f64::from_bits(bits as u64);
@@ -537,8 +544,10 @@ impl Folder<'_> {
                     && let Some(folded) = self.const_load(body, ty, flags, base, total)
                 {
                     return match folded {
-                        Folded::Int(imm) => self.const_result(body, inst, ty, imm),
-                        Folded::Float(bits) => self.mutate(body, inst, InstData::Fconst { ty, bits }),
+                        ConstLoad::Int(imm) => self.const_result(body, inst, ty, imm),
+                        ConstLoad::Float(bits) => self.mutate(body, inst, InstData::Fconst { ty, bits }),
+                        ConstLoad::Func(func) => self.mutate(body, inst, InstData::FuncAddr { func }),
+                        ConstLoad::Data(data, offset) => self.mutate(body, inst, InstData::DataAddr { data, offset }),
                     };
                 }
                 if base != addr
@@ -696,7 +705,7 @@ impl Folder<'_> {
         Some((nanorust_ir::Callee::Direct(func), rest))
     }
 
-    fn const_load(&self, body: &Body, ty: Type, flags: MemFlags, base: Value, offset: i64) -> Option<Folded> {
+    fn const_load(&self, body: &Body, ty: Type, flags: MemFlags, base: Value, offset: i64) -> Option<ConstLoad> {
         let Some(InstData::DataAddr { data, offset: data_offset }) = def_data(body, base) else {
             return None;
         };
@@ -722,11 +731,28 @@ impl Folder<'_> {
                 if end > bytes.len() as u64 {
                     return None;
                 }
+                let mut hit: Option<&nanorust_ir::Reloc> = None;
                 for reloc in relocs {
                     let reloc_start = u64::from(reloc.offset);
                     if reloc_start < end && start < reloc_start + 8 {
+                        if hit.is_some() {
+                            return None;
+                        }
+                        hit = Some(reloc);
+                    }
+                }
+                if let Some(reloc) = hit {
+                    if ty != Type::Ptr || size != 8 || u64::from(reloc.offset) != start || bytes[start as usize..end as usize] != [0u8; 8] {
                         return None;
                     }
+                    return match reloc.target {
+                        nanorust_ir::SymbolRef::Func(func) if reloc.addend == 0 => Some(ConstLoad::Func(func)),
+                        nanorust_ir::SymbolRef::Data(target) if !self.module.data(target).tls => {
+                            let addend = i32::try_from(reloc.addend).ok()?;
+                            Some(ConstLoad::Data(target, addend))
+                        }
+                        _ => None,
+                    };
                 }
                 bytes[start as usize..end as usize].to_vec()
             }
@@ -743,9 +769,9 @@ impl Folder<'_> {
             if nan {
                 return None;
             }
-            return Some(Folded::Float(value as u64));
+            return Some(ConstLoad::Float(value as u64));
         }
-        Some(Folded::Int(value))
+        Some(ConstLoad::Int(value))
     }
 
     fn unary(&mut self, body: &mut Body, inst: Inst, _out: &mut [Inst], op: UnaryOp, arg: Value) -> Action {
@@ -860,6 +886,36 @@ impl Folder<'_> {
                     && inner[1] == x
                 {
                     return self.replace(body, inst, inner[0]);
+                }
+            }
+        }
+        if matches!(op, BinaryOp::Bor | BinaryOp::Iadd)
+            && cb.is_none()
+            && matches!(ty, Type::I32 | Type::I64)
+            && let (Some(InstData::Binary { op: op_a, args: args_a }), Some(InstData::Binary { op: op_b, args: args_b })) =
+                (def_data(body, a), def_data(body, b))
+            && args_a[0] == args_b[0]
+        {
+            let pair = match (op_a, op_b) {
+                (BinaryOp::Ushr, BinaryOp::Ishl) => Some((args_a[1], args_b[1])),
+                (BinaryOp::Ishl, BinaryOp::Ushr) => Some((args_b[1], args_a[1])),
+                _ => None,
+            };
+            if let Some((r_val, l_val)) = pair
+                && let (Some(rk), Some(lk)) = (iconst_of(body, r_val), iconst_of(body, l_val))
+            {
+                let r_amt = (rk & body.value_type(r_val).mask()) % u128::from(bits);
+                let l_amt = (lk & body.value_type(l_val).mask()) % u128::from(bits);
+                if r_amt > 0 && l_amt > 0 && r_amt + l_amt == u128::from(bits) {
+                    let k = iconst(body, out, ty, r_amt);
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Binary {
+                            op: BinaryOp::Rotr,
+                            args: [args_a[0], k],
+                        },
+                    );
                 }
             }
         }
@@ -1314,6 +1370,11 @@ impl Folder<'_> {
         match (inner, op) {
             (CastOp::Bitcast, CastOp::Bitcast) if original == to => self.replace(body, inst, inner_arg),
             (CastOp::Zext | CastOp::Sext, CastOp::Trunc) if original == to => self.replace(body, inst, inner_arg),
+            (CastOp::Trunc, CastOp::Zext)
+                if original == to && original.is_int() && original != Type::Ptr && unsigned_bounds(body, inner_arg, 0).1 <= from.mask() =>
+            {
+                self.replace(body, inst, inner_arg)
+            }
             (CastOp::Zext | CastOp::Sext, CastOp::Trunc) if original.bits() < to.bits() => self.mutate(
                 body,
                 inst,

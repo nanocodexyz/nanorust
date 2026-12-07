@@ -217,11 +217,12 @@ fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
-fn early(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], sret: Option<nanorust_ir::Value>) {
+fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
     if branchy(body) {
         step(module, body, Pass::Cfg, observer, noalias);
     }
     step(module, body, Pass::Fold, observer, noalias);
+    let sret = sret_param_of(module, func, body);
     if sroa::elide_sret_copies(module, body, sret) {
         step(module, body, Pass::Fold, observer, noalias);
     }
@@ -269,20 +270,21 @@ fn has_cycle(body: &Body) -> bool {
     false
 }
 
-fn late(module: &Module, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], sret: Option<nanorust_ir::Value>) {
+fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer, noalias);
     if step(module, body, Pass::Thread, observer, noalias) {
-        early(module, body, observer, noalias, sret);
+        early(module, func, body, observer, noalias);
         step(module, body, Pass::Cond, observer, noalias);
         changed = true;
     }
     if has_cycle(body) {
         if step(module, body, Pass::Unroll, observer, noalias) {
-            early(module, body, observer, noalias, sret);
-            changed = step(module, body, Pass::Cond, observer, noalias);
+            early(module, func, body, observer, noalias);
+            step(module, body, Pass::Cond, observer, noalias);
+            changed = true;
         }
         let hoisted = step(module, body, Pass::Licm, observer, noalias);
         changed |= hoisted;
@@ -329,9 +331,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     resolve_all(module);
     inline::run_parallel(module, threads, &|module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
-        let sret = sret_param_of(module, func, body);
         enter(&module.func(func).name);
-        early(module, body, &mut Quiet, &noalias, sret);
+        early(module, func, body, &mut Quiet, &noalias);
     });
     inline::strip_dead_locals(module);
     after_inline();
@@ -356,9 +357,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             };
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
-                            let sret = sret_param_of(shared, func, body);
                             enter(&shared.func(func).name);
-                            late(shared, body, &mut Quiet, &noalias, sret);
+                            late(shared, func, body, &mut Quiet, &noalias);
                         }
                     }
                 });
@@ -374,9 +374,8 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
     inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
-        let sret = sret_param_of(module, func, body);
         enter(&module.func(func).name);
-        early(module, body, observer, &noalias, sret);
+        early(module, func, body, observer, &noalias);
     });
     inline::strip_dead_locals(module);
     for index in 0..module.funcs.len() {
@@ -384,9 +383,8 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             continue;
         };
         let noalias = noalias_params(module, FuncId::new(index));
-        let sret = sret_param_of(module, FuncId::new(index), &body);
         enter(&module.funcs[index].name);
-        late(module, &mut body, observer, &noalias, sret);
+        late(module, FuncId::new(index), &mut body, observer, &noalias);
         module.funcs[index].body = Some(body);
     }
 }

@@ -1,6 +1,6 @@
 use crate::cfg::Cfg;
 use crate::util::{Repl, iconst_of, incoming_edges, remove_block, remove_unreachable, set_call};
-use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, InstData, IntCC, StackSlot, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, InstData, IntCC, StackSlot, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROUNDS_MAX: u32 = 8;
@@ -20,6 +20,10 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
+        if if_convert(body) {
+            round = true;
+            remove_unreachable(body);
+        }
         let mut demoted_round = false;
         if has_forwarders(body) && thread(body, repair, &mut demoted_round) {
             round = true;
@@ -42,6 +46,191 @@ fn run_with(body: &mut Body, repair: bool) -> bool {
         .any(|block| !body.blocks[block.index()].params.is_empty())
     {
         changed |= forward_params(body);
+    }
+    changed
+}
+
+fn select_supported(ty: Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64)
+}
+
+fn simple_jump_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], block: Block) -> Option<(Block, Vec<Value>)> {
+    if block == body.entry()
+        || edges_in[block.index()] != 1
+        || body.blocks[block.index()].cold
+        || body.blocks[block.index()].catch
+        || !body.blocks[block.index()].params.is_empty()
+        || used_elsewhere[block.index()]
+    {
+        return None;
+    }
+    let insts = &body.blocks[block.index()].insts;
+    let (term, rest) = insts.split_last()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let InstData::Jump { dest } = body.insts[term.index()] else {
+        return None;
+    };
+    let call = body.block_call(dest);
+    Some((call.block, body.list(call.args).to_vec()))
+}
+
+fn is_min_max_select(body: &Body, cond: Value, va: Value, vb: Value) -> bool {
+    let Some(InstData::Icmp { cond: cc, args }) = crate::util::def_data(body, cond) else {
+        return false;
+    };
+    if !matches!(
+        cc,
+        IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge | IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge
+    ) {
+        return false;
+    }
+    let same = |u: Value, v: Value| -> bool { u == v || (iconst_of(body, u).is_some() && iconst_of(body, u) == iconst_of(body, v)) };
+    (same(args[0], va) && same(args[1], vb)) || (same(args[0], vb) && same(args[1], va))
+}
+
+fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_single: bool) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diffs = 0usize;
+    let mut pair: Option<(Value, Value)> = None;
+    for (&va, &vb) in a.iter().zip(b) {
+        if va != vb {
+            let ty = body.value_type(va);
+            if ty != body.value_type(vb) || !select_supported(ty) {
+                return false;
+            }
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            pair = Some((va, vb));
+        }
+    }
+    match pair {
+        None => true,
+        Some((va, vb)) => allow_any_single || is_min_max_select(body, cond, va, vb),
+    }
+}
+
+fn emit_select_jump(body: &mut Body, block: Block, cond: Value, target: Block, then_args: &[Value], else_args: &[Value]) {
+    let _term = body.blocks[block.index()].insts.pop().expect("brif terminator");
+    let mut out_args: Vec<Value> = Vec::with_capacity(then_args.len());
+    for (&va, &vb) in then_args.iter().zip(else_args) {
+        if va == vb {
+            out_args.push(va);
+        } else {
+            let ty = body.value_type(va);
+            let sel = body.append_inst(block, InstData::Select { args: [cond, va, vb] }, &[ty]);
+            out_args.push(body.inst_results(sel)[0]);
+        }
+    }
+    let dest = body.make_block_call(target, &out_args);
+    body.append_inst(block, InstData::Jump { dest }, &[]);
+}
+
+fn if_convert(body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let edges_in = edge_counts(body);
+    let mut arm_candidates: Vec<Block> = Vec::new();
+    for &block in &body.layout {
+        let Some(term) = body.terminator(block) else { continue };
+        if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+            let tb = body.block_call(then_dest).block;
+            let eb = body.block_call(else_dest).block;
+            if tb != block && edges_in[tb.index()] == 1 && !arm_candidates.contains(&tb) {
+                arm_candidates.push(tb);
+            }
+            if eb != block && edges_in[eb.index()] == 1 && !arm_candidates.contains(&eb) {
+                arm_candidates.push(eb);
+            }
+        }
+    }
+    let used_elsewhere = if arm_candidates.is_empty() {
+        vec![false; body.blocks.len()]
+    } else {
+        values_used_elsewhere(body, &arm_candidates)
+    };
+    let mut changed = false;
+    let mut consumed = vec![false; body.blocks.len()];
+    for block in body.layout.clone() {
+        if consumed[block.index()] {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else { continue };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[term.index()]
+        else {
+            continue;
+        };
+        let tc = body.block_call(then_dest);
+        let ec = body.block_call(else_dest);
+        let tb = tc.block;
+        let eb = ec.block;
+        if tb == eb {
+            let t_args = body.list(tc.args).to_vec();
+            let e_args = body.list(ec.args).to_vec();
+            if selects_ok(body, cond, &t_args, &e_args, true) {
+                emit_select_jump(body, block, cond, tb, &t_args, &e_args);
+                changed = true;
+            }
+            continue;
+        }
+        if tb == block || eb == block {
+            continue;
+        }
+        let t_arm = (!consumed[tb.index()])
+            .then(|| simple_jump_arm(body, &edges_in, &used_elsewhere, tb))
+            .flatten();
+        let e_arm = (!consumed[eb.index()])
+            .then(|| simple_jump_arm(body, &edges_in, &used_elsewhere, eb))
+            .flatten();
+        if let Some((t_target, t_args)) = &t_arm
+            && *t_target == eb
+            && !body.blocks[eb.index()].cold
+        {
+            let e_args = body.list(ec.args).to_vec();
+            if selects_ok(body, cond, t_args, &e_args, false) {
+                emit_select_jump(body, block, cond, eb, t_args, &e_args);
+                consumed[tb.index()] = true;
+                remove_block(body, tb);
+                changed = true;
+                continue;
+            }
+        }
+        if let Some((e_target, e_args)) = &e_arm
+            && *e_target == tb
+            && !body.blocks[tb.index()].cold
+        {
+            let t_args = body.list(tc.args).to_vec();
+            if selects_ok(body, cond, &t_args, e_args, false) {
+                emit_select_jump(body, block, cond, tb, &t_args, e_args);
+                consumed[eb.index()] = true;
+                remove_block(body, eb);
+                changed = true;
+                continue;
+            }
+        }
+        if let (Some((t_target, t_args)), Some((e_target, e_args))) = (t_arm, e_arm)
+            && t_target == e_target
+            && t_target != block
+            && !body.blocks[t_target.index()].cold
+            && selects_ok(body, cond, &t_args, &e_args, false)
+        {
+            emit_select_jump(body, block, cond, t_target, &t_args, &e_args);
+            consumed[tb.index()] = true;
+            consumed[eb.index()] = true;
+            remove_block(body, tb);
+            remove_block(body, eb);
+            changed = true;
+        }
     }
     changed
 }

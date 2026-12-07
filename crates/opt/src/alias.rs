@@ -61,15 +61,6 @@ pub struct Memory {
 }
 
 impl Memory {
-    pub fn new(escaped: Vec<bool>) -> Memory {
-        Memory {
-            escaped,
-            owner: Vec::new(),
-            entry_param: Vec::new(),
-            entry_noalias: Vec::new(),
-        }
-    }
-
     pub fn with_noalias(escaped: Vec<bool>, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
         let entry = body.entry();
         let params = &body.blocks[entry.index()].params;

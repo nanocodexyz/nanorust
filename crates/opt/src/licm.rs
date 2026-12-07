@@ -184,6 +184,7 @@ fn select_candidates(
         }
     }
     for block in &lp.blocks {
+        let cold = body.blocks[block.index()].cold;
         for inst in &body.blocks[block.index()].insts {
             let non_cand = !is_cand_inst[inst.index()];
             body.for_each_arg(*inst, |value| {
@@ -199,7 +200,7 @@ fn select_candidates(
                     if non_cand {
                         outside_non_cand_uses[value.index()] = outside_non_cand_uses[value.index()].saturating_add(1);
                     }
-                    if !live_in_seen[value.index()] {
+                    if !cold && !live_in_seen[value.index()] {
                         live_in_seen[value.index()] = true;
                         let trivial = crate::util::def_data(body, value).is_some_and(|d| is_trivial_materializable(&d));
                         if !trivial {
@@ -329,7 +330,8 @@ fn hoistable(body: &Body, data: &InstData) -> bool {
 pub fn run(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
-    for _ in 0..ROUNDS_MAX {
+    let max_rounds = if body.blocks.len() > 256 { 2 } else { ROUNDS_MAX };
+    for _ in 0..max_rounds {
         let (round, restart) = round(body, noalias);
         changed |= round;
         if !restart {
@@ -342,6 +344,7 @@ pub fn run(body: &mut Body, noalias: &[Option<u32>]) -> bool {
 struct Writes {
     locs: Vec<Loc>,
     calls: bool,
+    hot_calls: bool,
     unknown: bool,
 }
 
@@ -349,6 +352,7 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
     let mut writes = Writes {
         locs: Vec::new(),
         calls: false,
+        hot_calls: false,
         unknown: false,
     };
     let span = |body: &Body, pointer: Value, len: Value| -> Loc {
@@ -357,6 +361,7 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
         Loc { root, offset, size }
     };
     for block in &lp.blocks {
+        let cold = body.blocks[block.index()].cold;
         for inst in &body.blocks[block.index()].insts {
             let data = body.insts[inst.index()];
             match data {
@@ -371,7 +376,12 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
                     writes.locs.push(span(body, args[0], args[2]));
                 }
-                InstData::Call { .. } | InstData::Invoke { .. } => writes.calls = true,
+                InstData::Call { .. } | InstData::Invoke { .. } => {
+                    writes.calls = true;
+                    if !cold {
+                        writes.hot_calls = true;
+                    }
+                }
                 InstData::Load { flags, .. } if !flags.volatile => {}
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } => {}
                 InstData::Trap | InstData::Unreachable => {}
@@ -429,6 +439,9 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
     let mut changed = false;
     let cfg = Cfg::new(body);
     let loops = find_loops(body, &cfg);
+    if loops.is_empty() {
+        return (false, false);
+    }
     let memory = Memory::with_noalias(escaped_slots(body, &cfg), body, &cfg, noalias);
     let params = body.blocks[body.entry().index()].params.clone();
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
@@ -478,10 +491,10 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
                 candidates.push((*block, *inst));
             }
         }
-        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.calls, &candidates);
+        let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
-                && (promote(body, &cfg, lp, &in_loop, pre, &defined_in)
+                && (promote(body, &cfg, lp, &in_loop, pre, &defined_in, noalias, &params)
                     || forward_loop_loads(body, &cfg, &memory, lp, &in_loop, pre, &defined_in, noalias, &params))
             {
                 return (true, true);
@@ -495,11 +508,21 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
             continue;
         };
         let moved: Vec<Inst> = candidates.iter().map(|(_, inst)| *inst).collect();
+        let mut moved_flag = vec![false; body.insts.len()];
+        let mut touched: Vec<Block> = Vec::new();
         for (block, inst) in &candidates {
-            body.blocks[block.index()].insts.retain(|candidate| candidate != inst);
+            if !moved_flag[inst.index()] {
+                moved_flag[inst.index()] = true;
+                if !touched.contains(block) {
+                    touched.push(*block);
+                }
+            }
             for result in body.inst_results(*inst).to_vec() {
                 defined_in[result.index()] = pre.0;
             }
+        }
+        for block in touched {
+            body.blocks[block.index()].insts.retain(|candidate| !moved_flag[candidate.index()]);
         }
         let insts = &mut body.blocks[pre.index()].insts;
         let term = insts.pop().expect("preheader has a terminator");
@@ -521,10 +544,17 @@ struct Access {
     loc: Loc,
 }
 
-fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, defined_in: &[u32]) -> bool {
-    if body.slots.is_empty() {
-        return false;
-    }
+#[allow(clippy::too_many_arguments)]
+fn promote(
+    body: &mut Body,
+    cfg: &Cfg,
+    lp: &Loop,
+    in_loop: &[bool],
+    pre: Block,
+    defined_in: &[u32],
+    noalias: &[Option<u32>],
+    params: &[Value],
+) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     for block in &lp.blocks {
         for inst in &body.blocks[block.index()].insts {
@@ -580,23 +610,45 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             early[slot as usize] = true;
         }
     });
-    let memory = Memory::new(early);
+    let memory = Memory::with_noalias(early, body, cfg, noalias);
     let invariant = |value: Value| -> bool {
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
     for candidate in &accesses {
-        let Root::Slot(slot) = candidate.loc.root else { continue };
-        if !escaped[slot as usize] || !invariant(candidate.addr) {
+        if !invariant(candidate.addr) {
             continue;
         }
-        let size = i64::from(body.slots[slot as usize].size);
-        if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
-            continue;
+        let mut needs_dirty = false;
+        match candidate.loc.root {
+            Root::Slot(slot) => {
+                if !escaped[slot as usize] {
+                    continue;
+                }
+                let size = i64::from(body.slots[slot as usize].size);
+                if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
+                    continue;
+                }
+            }
+            Root::Value(value) => {
+                let deref = params.iter().zip(noalias).any(|(param, facts)| {
+                    *param == value
+                        && facts.is_some_and(|bytes| {
+                            bytes > 0
+                                && candidate.loc.offset >= 0
+                                && candidate.loc.offset + i64::from(candidate.ty.bytes()) <= i64::from(bytes)
+                        })
+                });
+                if !deref {
+                    continue;
+                }
+                needs_dirty = true;
+            }
+            _ => continue,
         }
         let same = |other: &Access| other.addr == candidate.addr && other.offset == candidate.offset && other.ty == candidate.ty;
         let group: Vec<Access> = accesses.iter().copied().filter(|other| same(other)).collect();
-        if !group.iter().any(|access| access.store) || !group.iter().any(|access| !access.store) {
+        if !group.iter().any(|access| access.store) {
             continue;
         }
         if accesses
@@ -604,6 +656,21 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             .any(|other| !same(other) && memory.may_alias(other.loc, candidate.loc))
         {
             continue;
+        }
+        if needs_dirty {
+            let mut uncond_header_store = false;
+            for &inst in &body.blocks[lp.header.index()].insts {
+                if group.iter().any(|a| a.store && a.inst == inst) {
+                    uncond_header_store = true;
+                    break;
+                }
+                if can_trap(body, &body.insts[inst.index()]) {
+                    break;
+                }
+            }
+            if uncond_header_store {
+                needs_dirty = false;
+            }
         }
         let align_log2 = group.iter().map(|access| access.flags.align_log2).min().expect("non-empty group");
         let outer = MemFlags {
@@ -613,6 +680,7 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
         let ty = candidate.ty;
         let inner = MemFlags::aligned(ty.bytes());
         let shadow = body.make_slot(ty.bytes(), ty.bytes());
+        let dirty_slot = needs_dirty.then(|| body.make_slot(1, 1));
         let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
         let shadow_addr = body.append_inst(pre, InstData::StackAddr { slot: shadow, offset: 0 }, &[Type::Ptr]);
         let shadow_addr = body.inst_results(shadow_addr)[0];
@@ -636,6 +704,22 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             },
             &[],
         );
+        let dirty_addr = dirty_slot.map(|slot| {
+            let addr = body.append_inst(pre, InstData::StackAddr { slot, offset: 0 }, &[Type::Ptr]);
+            let addr = body.inst_results(addr)[0];
+            let zero = body.append_inst(pre, InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
+            let zero = body.inst_results(zero)[0];
+            body.append_inst(
+                pre,
+                InstData::Store {
+                    flags: MemFlags::aligned(1),
+                    offset: 0,
+                    args: [zero, addr],
+                },
+                &[],
+            );
+            addr
+        });
         body.blocks[pre.index()].insts.push(term);
         for access in &group {
             body.insts[access.inst.index()] = match body.insts[access.inst.index()] {
@@ -652,6 +736,38 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
                 },
                 other => other,
             };
+        }
+        if let Some(d_addr) = dirty_addr {
+            let one_flags = MemFlags::aligned(1);
+            for &block in &lp.blocks {
+                if !body.blocks[block.index()]
+                    .insts
+                    .iter()
+                    .any(|i| group.iter().any(|a| a.store && a.inst == *i))
+                {
+                    continue;
+                }
+                let old = std::mem::take(&mut body.blocks[block.index()].insts);
+                let mut next = Vec::with_capacity(old.len() + 4);
+                for inst in old {
+                    next.push(inst);
+                    if group.iter().any(|a| a.store && a.inst == inst) {
+                        let one_inst = body.make_inst(InstData::Iconst { ty: Type::I8, imm: 1 }, &[Type::I8]);
+                        let one_val = body.inst_results(one_inst)[0];
+                        let st = body.make_inst(
+                            InstData::Store {
+                                flags: one_flags,
+                                offset: 0,
+                                args: [one_val, d_addr],
+                            },
+                            &[],
+                        );
+                        next.push(one_inst);
+                        next.push(st);
+                    }
+                }
+                body.blocks[block.index()].insts = next;
+            }
         }
         let mut exits: Vec<nanorust_ir::BlockCall> = Vec::new();
         for block in &lp.blocks {
@@ -670,31 +786,84 @@ fn promote(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, 
             body.blocks[exit.index()].cold = body.blocks[target.index()].cold;
             let types: Vec<Type> = body.block_params(target).iter().map(|param| body.value_type(*param)).collect();
             let params: Vec<Value> = types.iter().map(|ty| body.append_block_param(exit, *ty)).collect();
-            let value = body.append_inst(
-                exit,
-                InstData::Load {
-                    ty,
-                    flags: inner,
-                    offset: 0,
-                    addr: shadow_addr,
-                },
-                &[ty],
-            );
-            let value = body.inst_results(value)[0];
-            let stored = if armed(Canary::OptLicm) { first } else { value };
-            body.append_inst(
-                exit,
-                InstData::Store {
-                    flags: outer,
-                    offset: candidate.offset,
-                    args: [stored, candidate.addr],
-                },
-                &[],
-            );
-            let dest = body.make_block_call(target, &params);
-            body.append_inst(exit, InstData::Jump { dest }, &[]);
-            set_call(body, call, exit, &args);
-            body.layout.push(exit);
+            if let Some(d_addr) = dirty_addr {
+                let wb = body.make_block();
+                body.blocks[wb.index()].cold = body.blocks[target.index()].cold;
+                let flag = body.append_inst(
+                    exit,
+                    InstData::Load {
+                        ty: Type::I8,
+                        flags: MemFlags::aligned(1),
+                        offset: 0,
+                        addr: d_addr,
+                    },
+                    &[Type::I8],
+                );
+                let flag = body.inst_results(flag)[0];
+                let then_dest = body.make_block_call(wb, &[]);
+                let else_dest = body.make_block_call(target, &params);
+                body.append_inst(
+                    exit,
+                    InstData::Brif {
+                        cond: flag,
+                        then_dest,
+                        else_dest,
+                    },
+                    &[],
+                );
+                let value = body.append_inst(
+                    wb,
+                    InstData::Load {
+                        ty,
+                        flags: inner,
+                        offset: 0,
+                        addr: shadow_addr,
+                    },
+                    &[ty],
+                );
+                let value = body.inst_results(value)[0];
+                let stored = if armed(Canary::OptLicm) { first } else { value };
+                body.append_inst(
+                    wb,
+                    InstData::Store {
+                        flags: outer,
+                        offset: candidate.offset,
+                        args: [stored, candidate.addr],
+                    },
+                    &[],
+                );
+                let wb_dest = body.make_block_call(target, &params);
+                body.append_inst(wb, InstData::Jump { dest: wb_dest }, &[]);
+                set_call(body, call, exit, &args);
+                body.layout.push(exit);
+                body.layout.push(wb);
+            } else {
+                let value = body.append_inst(
+                    exit,
+                    InstData::Load {
+                        ty,
+                        flags: inner,
+                        offset: 0,
+                        addr: shadow_addr,
+                    },
+                    &[ty],
+                );
+                let value = body.inst_results(value)[0];
+                let stored = if armed(Canary::OptLicm) { first } else { value };
+                body.append_inst(
+                    exit,
+                    InstData::Store {
+                        flags: outer,
+                        offset: candidate.offset,
+                        args: [stored, candidate.addr],
+                    },
+                    &[],
+                );
+                let dest = body.make_block_call(target, &params);
+                body.append_inst(exit, InstData::Jump { dest }, &[]);
+                set_call(body, call, exit, &args);
+                body.layout.push(exit);
+            }
         }
         return true;
     }
@@ -807,6 +976,8 @@ fn forward_loop_loads(
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
     let header_insts = body.blocks[lp.header.index()].insts.clone();
+    let mut removed: Vec<Inst> = Vec::new();
+    let mut pairs: Vec<(Value, Value)> = Vec::new();
     let mut saw_trap = false;
     for &inst in &header_insts {
         let data = body.insts[inst.index()];
@@ -877,11 +1048,8 @@ fn forward_loop_loads(
             latch_args.push(sval);
             set_call(body, latch_call, lp.header, &latch_args);
             let old_val = body.inst_results(inst)[0];
-            body.blocks[lp.header.index()].insts.retain(|i| *i != inst);
-            let mut repl = crate::util::Repl::new(body);
-            repl.set(old_val, phi);
-            repl.apply(body);
-            return true;
+            removed.push(inst);
+            pairs.push((old_val, phi));
         }
         if matches!(data, InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }) {
             break;
@@ -890,5 +1058,14 @@ fn forward_loop_loads(
             saw_trap = true;
         }
     }
-    false
+    if pairs.is_empty() {
+        return false;
+    }
+    body.blocks[lp.header.index()].insts.retain(|i| !removed.contains(i));
+    let mut repl = crate::util::Repl::new(body);
+    for (old_val, phi) in pairs {
+        repl.set(old_val, phi);
+    }
+    repl.apply(body);
+    true
 }

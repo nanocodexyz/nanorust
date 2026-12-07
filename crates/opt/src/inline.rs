@@ -15,6 +15,7 @@ pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 600;
 pub const INLINE_SCC_COST_MAX: u32 = 110;
 pub const INLINE_SCC_LOOP_COST_MAX: u32 = 140;
 pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
+pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_COST_MAX: u32 = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 50_000;
@@ -68,7 +69,12 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value]) -> u32 {
         .count() as u32;
     let func_args = args
         .iter()
-        .filter(|arg| matches!(crate::util::def_data(caller, **arg), Some(InstData::FuncAddr { .. })))
+        .filter(|arg| {
+            matches!(
+                crate::util::def_data(caller, **arg),
+                Some(InstData::FuncAddr { .. } | InstData::DataAddr { .. })
+            )
+        })
         .count() as u32;
     let lookup = |value: Value| -> Option<u128> {
         match callee.values[value.index()].def {
@@ -477,9 +483,50 @@ impl<S: Source> Source for WithScc<'_, S> {
     }
 }
 
+fn has_direct_call(body: &Body) -> bool {
+    for block in &body.layout {
+        for inst in &body.blocks[block.index()].insts {
+            if matches!(
+                body.insts[inst.index()],
+                InstData::Call {
+                    callee: Callee::Direct(_),
+                    ..
+                } | InstData::Invoke {
+                    callee: Callee::Direct(_),
+                    ..
+                }
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn indirect_calls(body: &Body) -> usize {
+    let mut count = 0usize;
+    for block in &body.layout {
+        for inst in &body.blocks[block.index()].insts {
+            if matches!(
+                body.insts[inst.index()],
+                InstData::Call {
+                    callee: Callee::Indirect(_),
+                    ..
+                } | InstData::Invoke {
+                    callee: Callee::Indirect(_),
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 fn loop_blocks(body: &Body) -> Vec<bool> {
     let mut in_loop = vec![false; body.blocks.len()];
-    if body.layout.len() <= 1 {
+    if body.layout.len() <= 1 || !has_direct_call(body) {
         return in_loop;
     }
     let cfg = crate::cfg::Cfg::new(body);
@@ -530,6 +577,7 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
         .iter()
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
+    let mut devirt: Vec<FuncId> = Vec::new();
     for scc in graph.order.clone() {
         let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
@@ -552,8 +600,30 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
                 scc: &scc_snap,
             };
             inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body);
+            let ind_before = indirect_calls(&body);
             early(module, func, &mut body);
+            if ind_before > 0 && indirect_calls(&body) < ind_before {
+                devirt.push(func);
+            }
             costs[func.index()] = cost(&body);
+            module.funcs[func.index()].body = Some(body);
+        }
+    }
+    if !devirt.is_empty() {
+        devirt.sort();
+        let empty_scc: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
+        let mut updated: Vec<(FuncId, Body)> = Vec::new();
+        for &func in &devirt {
+            let Some(mut body) = module.funcs[func.index()].body.clone() else {
+                continue;
+            };
+            let base = InModule { module, costs: &costs };
+            if inline_into(module, &graph, &base, &empty_scc, func, &mut body) {
+                early(module, func, &mut body);
+                updated.push((func, body));
+            }
+        }
+        for (func, body) in updated {
             module.funcs[func.index()].body = Some(body);
         }
     }
@@ -594,6 +664,8 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
         .map(|members| std::sync::Mutex::new(members.iter().map(|func| (*func, module.funcs[func.index()].body.take())).collect()))
         .collect();
     let done: Vec<std::sync::OnceLock<(Body, u32)>> = (0..module.funcs.len()).map(|_| std::sync::OnceLock::new()).collect();
+    let devirt_flags: Vec<std::sync::atomic::AtomicBool> =
+        (0..module.funcs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     let ready: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(
         (0..scc_count as u32)
             .rev()
@@ -646,7 +718,11 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
                     continue;
                 };
                 inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body);
+                let ind_before = indirect_calls(body);
                 early(shared, *func, body);
+                if ind_before > 0 && indirect_calls(body) < ind_before {
+                    devirt_flags[func.index()].store(true, Ordering::Relaxed);
+                }
             }
             for (func, body) in members {
                 if let Some(body) = body {
@@ -687,6 +763,55 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
             module.funcs[index].body = Some(body);
         }
     }
+    let devirt: Vec<FuncId> = devirt_flags
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, flag)| flag.into_inner().then_some(FuncId::new(index)))
+        .collect();
+    if !devirt.is_empty() {
+        let costs: Vec<u32> = module
+            .funcs
+            .iter()
+            .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
+            .collect();
+        let empty_scc: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
+        let results: Vec<std::sync::Mutex<Option<Body>>> = (0..devirt.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        {
+            let shared: &Module = module;
+            let source = InModule {
+                module: shared,
+                costs: &costs,
+            };
+            let work = || loop {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&func) = devirt.get(pos) else {
+                    break;
+                };
+                let Some(mut body) = shared.funcs[func.index()].body.clone() else {
+                    continue;
+                };
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body) {
+                    early(shared, func, &mut body);
+                    *results[pos].lock().expect("unique slot") = Some(body);
+                }
+            };
+            if threads == 1 || devirt.len() == 1 {
+                work();
+            } else {
+                std::thread::scope(|scope| {
+                    for _ in 0..threads.min(devirt.len()) {
+                        scope.spawn(work);
+                    }
+                });
+            }
+        }
+        for (func, slot) in devirt.into_iter().zip(results) {
+            if let Some(body) = slot.into_inner().expect("unique slot") {
+                module.funcs[func.index()].body = Some(body);
+            }
+        }
+    }
 }
 
 fn inline_into(
@@ -696,9 +821,13 @@ fn inline_into(
     scc_snap: &BTreeMap<FuncId, (Body, u32)>,
     caller: FuncId,
     body: &mut Body,
-) {
+) -> bool {
     let resume = resume_func(module);
     simplify_trivial_invokes(body, resume);
+    if !has_direct_call(body) {
+        return false;
+    }
+    let mut did_inline = false;
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -706,6 +835,7 @@ fn inline_into(
     let mut size = original;
     let mut reachable = reachable_blocks(body);
     let mut in_loop = loop_blocks(body);
+    let mut scc_inlined = 0usize;
     let mut work: Vec<Block> = body.layout.clone();
     work.reverse();
     while let Some(block) = work.pop() {
@@ -732,6 +862,11 @@ fn inline_into(
                 }
             };
             let args = body.inst_args(inst);
+            let same_scc = graph.scc[callee.index()] == graph.scc[caller.index()];
+            if same_scc && scc_inlined >= INLINE_SCC_SITES_MAX {
+                position += 1;
+                continue;
+            }
             let block_in_loop = in_loop.get(block.index()).copied().unwrap_or(false);
             if !should_inline(
                 module,
@@ -758,6 +893,10 @@ fn inline_into(
                 continue;
             }
             size += added;
+            if same_scc {
+                scc_inlined += 1;
+            }
+            did_inline = true;
             let (cont, cont_reachable) = inline_site(body, block, position, callee_body, resume);
             if cont_reachable {
                 if cont.index() >= reachable.len() {
@@ -773,6 +912,7 @@ fn inline_into(
             break;
         }
     }
+    did_inline
 }
 
 #[allow(clippy::too_many_arguments)]

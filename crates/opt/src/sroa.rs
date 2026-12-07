@@ -308,6 +308,9 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     if body.slots.is_empty() {
         return false;
     }
+    if body.value_type(sret) != Type::Ptr {
+        return false;
+    }
     let mut slot_of: Vec<Option<u32>> = vec![None; body.values.len()];
     let mut slot_uses: Vec<u32> = vec![0; body.slots.len()];
     let mut bad_slot: Vec<bool> = vec![false; body.slots.len()];
@@ -323,6 +326,23 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             }
         }
     }
+    let mut sret_derived = vec![false; body.values.len()];
+    sret_derived[sret.index()] = true;
+    let mut sret_escaped = false;
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            if let InstData::Binary {
+                op: BinaryOp::Iadd | BinaryOp::Isub,
+                args: [a, b],
+            } = body.insts[inst.index()]
+                && ((sret_derived[a.index()] && iconst_of(body, b).is_some()) || (sret_derived[b.index()] && iconst_of(body, a).is_some()))
+            {
+                for res in body.inst_results(inst) {
+                    sret_derived[res.index()] = true;
+                }
+            }
+        }
+    }
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
             body.for_each_arg(inst, |val| {
@@ -330,7 +350,49 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                     slot_uses[slot as usize] = slot_uses[slot as usize].saturating_add(1);
                 }
             });
+            if !sret_escaped {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Load { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => {}
+                    InstData::Store { args, .. } => {
+                        if sret_derived[args[0].index()] {
+                            sret_escaped = true;
+                        }
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args: [a, b],
+                    } if (sret_derived[a.index()] && iconst_of(body, b).is_some())
+                        || (sret_derived[b.index()] && iconst_of(body, a).is_some()) => {}
+                    InstData::Call {
+                        callee: Callee::Direct(cid),
+                        args,
+                    } => {
+                        let list = body.list(args);
+                        let first_sret = module
+                            .func(cid)
+                            .sig
+                            .params
+                            .first()
+                            .is_some_and(|p| matches!(p.kind, ParamKind::Sret));
+                        let start = usize::from(first_sret);
+                        if list.get(start..).is_some_and(|rest| rest.iter().any(|v| sret_derived[v.index()])) {
+                            sret_escaped = true;
+                        }
+                    }
+                    _ => {
+                        body.for_each_arg(inst, |val| {
+                            if sret_derived.get(val.index()).copied().unwrap_or(false) {
+                                sret_escaped = true;
+                            }
+                        });
+                    }
+                }
+            }
         }
+    }
+    if sret_escaped {
+        return false;
     }
     let mut changed = false;
     for block in body.layout.clone() {
@@ -389,7 +451,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                 continue;
             };
             let (dst_root, dst_off) = root_of(body, dst, 0);
-            if dst_root != Root::Value(sret) || dst_off < 0 || !(dst_off as u32).is_multiple_of(tmp_info.align) {
+            if dst_root != Root::Value(sret) || dst_off < 0 || !(dst_off as u64).is_multiple_of(u64::from(tmp_info.align)) {
                 continue;
             }
             if arg_list[1..].iter().any(|&v| root_of(body, v, 0).0 == Root::Value(sret)) {
@@ -399,7 +461,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             let target_dst = if dst_off == 0 {
                 sret
             } else {
-                let k = crate::util::iconst(body, &mut pre, Type::I64, dst_off as u128);
+                let k = crate::util::iconst(body, &mut pre, Type::Ptr, dst_off as u128);
                 new_value(
                     body,
                     &mut pre,
