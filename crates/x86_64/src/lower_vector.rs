@@ -167,8 +167,10 @@ impl Lower<'_> {
         let a = self.get_one(args[0])?;
         let b = self.get_one(args[1])?;
         let result = self.vector_op(op, lanes, a, b)?;
-        let dst = self.result(inst, 0).one();
-        self.copy(RegClass::Float, dst, result);
+        if !self.alias_result(inst, Vals::One(result)) {
+            let dst = self.result(inst, 0).one();
+            self.copy(RegClass::Float, dst, result);
+        }
         Ok(())
     }
 
@@ -397,6 +399,20 @@ impl Lower<'_> {
 
     pub fn lower_splat(&mut self, inst: Inst, lanes: Lanes, arg: Value) -> Lowered<()> {
         let dst = self.result(inst, 0).one();
+        let constant = match self.defining(arg) {
+            Some(nanorust_ir::InstData::Iconst { imm, .. }) => Some(*imm),
+            Some(nanorust_ir::InstData::Fconst { bits, .. }) => Some(u128::from(*bits)),
+            _ => None,
+        };
+        if let Some(lane) = constant {
+            let pattern = Self::lane_pattern(lanes, lane);
+            if pattern == 0 {
+                self.push(MInst::FloatZero { dst: virt(dst) });
+            } else {
+                self.load_vector_const(dst, pattern);
+            }
+            return Ok(());
+        }
         let scalar = self.get_one(arg)?;
         match lanes {
             Lanes::F32x4 => {
@@ -429,12 +445,11 @@ impl Lower<'_> {
                 });
             }
             _ => {
-                let wide = self.widen32(false, lanes.lane(), scalar);
                 let moved = self.float();
                 self.push(MInst::MovToXmm {
                     width: Width::W32,
                     dst: virt(moved),
-                    src: virt(wide),
+                    src: virt(scalar),
                 });
                 if lanes == Lanes::I8x16 {
                     self.push(MInst::Packed {

@@ -94,6 +94,7 @@ pub struct Encoder {
     aligns: Vec<AlignPoint>,
     added_through: Vec<u32>,
     finished: bool,
+    scratch: Vec<u8>,
 }
 
 fn fits_i8(value: i64) -> bool {
@@ -1068,9 +1069,14 @@ impl Encoder {
         self.added_through.clear();
         self.added_through.push(0);
         let mut added = 0u32;
+        let mut branch_cursor = 0usize;
+        let branch_len = self.branches.len();
         for index in 0..self.aligns.len() {
             let align = self.aligns[index];
-            let at = align.at - self.removed_until(align.at) + added;
+            while branch_cursor < branch_len && self.branches[branch_cursor].start < align.at {
+                branch_cursor += 1;
+            }
+            let at = align.at - self.removed_before[branch_cursor] + added;
             let pad_bytes = at.next_multiple_of(align.align_bytes) - at;
             self.aligns[index].pad_bytes = pad_bytes;
             added += pad_bytes;
@@ -1085,18 +1091,30 @@ impl Encoder {
     }
 
     fn relax(&mut self) {
+        if self.branches.is_empty() && self.aligns.is_empty() {
+            self.removed_before.clear();
+            self.removed_before.push(0);
+            self.added_through.clear();
+            self.added_through.push(0);
+            return;
+        }
         for branch in &mut self.branches {
             branch.short = true;
         }
         loop {
             self.compute_removed();
             let mut changed = false;
+            let mut align_cursor = 0usize;
+            let align_len = self.aligns.len();
             for index in 0..self.branches.len() {
                 let branch = self.branches[index];
                 if !branch.short {
                     continue;
                 }
-                let start = self.branch_start(index);
+                while align_cursor < align_len && self.aligns[align_cursor].at <= branch.start {
+                    align_cursor += 1;
+                }
+                let start = branch.start - self.removed_before[index] + self.added_through[align_cursor];
                 let target = self.moved(self.target_offset(branch.label));
                 let rel = target as i64 - (start + BRANCH_SHORT_BYTES) as i64;
                 if !fits_i8(rel) {
@@ -1115,9 +1133,14 @@ impl Encoder {
     }
 
     fn rebuild(&mut self) {
-        let old = std::mem::take(&mut self.bytes);
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
         let added = self.added_through.last().copied().unwrap_or(0) as usize;
-        let mut bytes = Vec::with_capacity(old.len() + added);
+        let need = self.bytes.len() + added;
+        if bytes.capacity() < need {
+            bytes.reserve(need - bytes.len());
+        }
+        let old = &self.bytes;
         let mut cursor = 0usize;
         let mut branch_index = 0usize;
         let mut align_index = 0usize;
@@ -1153,7 +1176,7 @@ impl Encoder {
         }
         bytes.extend_from_slice(&old[cursor..]);
         assert!(bytes.len() == old.len() + added - self.removed_before.last().copied().unwrap_or(0) as usize);
-        self.bytes = bytes;
+        self.scratch = std::mem::replace(&mut self.bytes, bytes);
         for index in 0..self.relocs.len() {
             let offset = self.relocs[index].offset;
             self.relocs[index].offset = self.moved(offset);

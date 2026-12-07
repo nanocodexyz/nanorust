@@ -324,6 +324,19 @@ pub struct LowerScratch {
     hoisted: Vec<bool>,
     cold_blocks: Vec<bool>,
     pub recent_stores: Vec<(StoreBase, i32, Type, Value)>,
+    hc_succs_start: Vec<u32>,
+    hc_succs: Vec<u32>,
+    hc_preds_start: Vec<u32>,
+    hc_preds: Vec<u32>,
+    hc_state: Vec<u8>,
+    hc_stack: Vec<(u32, u32)>,
+    hc_backedges: Vec<(u32, u32)>,
+    hc_has_call: Vec<bool>,
+    hc_loop_depth: Vec<u16>,
+    hc_leaf_loop: Vec<bool>,
+    hc_seen: Vec<u32>,
+    hc_bfs: Vec<u32>,
+    hc_def_block: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -419,29 +432,14 @@ impl<'a> Lower<'a> {
                 return unsupported(format!("stack slot aligned to {} bytes", slot.align));
             }
         }
+        let mut addresses = std::mem::take(&mut lower.s.addresses);
+        addresses.clear();
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
                     let value = body.resolve(value);
                     lower.s.use_counts[value.index()] += 1;
                 });
-            }
-            if let Some(terminator) = body.terminator(*block) {
-                body.for_each_successor(terminator, |call| {
-                    let target = body.block_call(call).block;
-                    lower.s.incoming[target.index()] += 1;
-                    lower.s.incoming_call[target.index()] = Some(call);
-                });
-                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
-                    let target = body.block_call(cleanup).block;
-                    lower.s.cleanup_targets[target.index()] = true;
-                }
-            }
-        }
-        lower.assign_block_ids();
-        let mut addresses = std::mem::take(&mut lower.s.addresses);
-        for block in &body.layout {
-            for inst in &body.blocks[block.index()].insts {
                 match body.insts[inst.index()] {
                     InstData::Load { offset, addr, .. } => addresses.push((addr, offset)),
                     InstData::Store { offset, args, .. } => addresses.push((args[1], offset)),
@@ -457,23 +455,52 @@ impl<'a> Lower<'a> {
                     _ => {}
                 }
             }
-        }
-        for &(addr, offset) in &addresses {
-            if lower.fold_plan(addr, offset).overflowed {
-                lower.s.address_overflow[body.resolve(addr).index()] = true;
+            if let Some(terminator) = body.terminator(*block) {
+                body.for_each_successor(terminator, |call| {
+                    let target = body.block_call(call).block;
+                    lower.s.incoming[target.index()] += 1;
+                    lower.s.incoming_call[target.index()] = Some(call);
+                });
+                if let InstData::Invoke { cleanup, .. } = body.insts[terminator.index()] {
+                    let target = body.block_call(cleanup).block;
+                    lower.s.cleanup_targets[target.index()] = true;
+                }
             }
         }
-        for &(addr, _) in &addresses {
-            lower.s.address_uses[body.resolve(addr).index()] += 1;
+        lower.assign_block_ids();
+        for &(addr, offset) in &addresses {
+            let resolved = body.resolve(addr);
+            lower.s.address_uses[resolved.index()] += 1;
+            if matches!(
+                lower.defining(resolved),
+                Some(InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    ..
+                })
+            ) && lower.fold_plan(resolved, offset).overflowed
+            {
+                lower.s.address_overflow[resolved.index()] = true;
+            }
         }
         for &(addr, offset) in &addresses {
-            let plan = lower.fold_plan(addr, offset);
-            lower.s.plan_operands[body.resolve(plan.base).index()] = true;
-            if let Some((index, _)) = plan.index {
-                lower.s.plan_operands[body.resolve(index).index()] = true;
-            }
-            for inst in plan.absorbed.into_iter().flatten() {
-                lower.s.absorbed[inst.index()] = true;
+            let resolved = body.resolve(addr);
+            if matches!(
+                lower.defining(resolved),
+                Some(InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    ..
+                })
+            ) {
+                let plan = lower.fold_plan(resolved, offset);
+                lower.s.plan_operands[body.resolve(plan.base).index()] = true;
+                if let Some((index, _)) = plan.index {
+                    lower.s.plan_operands[body.resolve(index).index()] = true;
+                }
+                for inst in plan.absorbed.into_iter().flatten() {
+                    lower.s.absorbed[inst.index()] = true;
+                }
+            } else {
+                lower.s.plan_operands[resolved.index()] = true;
             }
         }
         lower.s.addresses = addresses;
@@ -483,22 +510,21 @@ impl<'a> Lower<'a> {
                     lower.s.scaled_adds[inst.index()] = Some((base, index, scale));
                     lower.s.absorbed[shift.index()] = true;
                 }
-            }
-        }
-        for block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                let InstData::Icmp { cond, args } = body.insts[inst.index()] else {
-                    continue;
-                };
-                if !matches!(cond, nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne) {
-                    continue;
-                }
-                let other = if lower.const_of(args[1]) == Some(0) {
-                    args[0]
-                } else if lower.const_of(args[0]) == Some(0) {
-                    args[1]
-                } else {
-                    continue;
+                let other = match body.insts[inst.index()] {
+                    InstData::Icmp {
+                        cond: nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne,
+                        args,
+                    } => {
+                        if lower.const_of(args[1]) == Some(0) {
+                            args[0]
+                        } else if lower.const_of(args[0]) == Some(0) {
+                            args[1]
+                        } else {
+                            continue;
+                        }
+                    }
+                    InstData::Brif { cond, .. } => cond,
+                    _ => continue,
                 };
                 let other = body.resolve(other);
                 let ValueDef::Result(band_inst, 0) = body.values[other.index()].def else {
@@ -516,6 +542,9 @@ impl<'a> Lower<'a> {
                 }
                 let ty = lower.value_type(other);
                 if ty == Type::I128 {
+                    if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+                        continue;
+                    }
                     let mask = lower.const_of(band_args[1]).or_else(|| lower.const_of(band_args[0]));
                     let fits = mask.is_some_and(|c| {
                         let lo = c as u64;
@@ -539,34 +568,51 @@ impl<'a> Lower<'a> {
         if block_count <= 1 || body.layout.is_empty() {
             return;
         }
-        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); block_count];
-        let mut backedges: Vec<(u32, u32)> = Vec::new();
-        let mut state = vec![0u8; block_count];
-        let mut stack: Vec<(u32, usize)> = Vec::with_capacity(block_count);
-        let mut succs: Vec<Vec<u32>> = vec![Vec::new(); block_count];
+        let mut succs_start = std::mem::take(&mut self.s.hc_succs_start);
+        let mut succs = std::mem::take(&mut self.s.hc_succs);
+        refill(&mut succs_start, block_count + 1, 0);
+        succs.clear();
         for &block in &body.layout {
             if let Some(term) = body.terminator(block) {
-                let mut list = Vec::new();
-                body.for_each_successor(term, |call| {
-                    let target = body.block_call(call).block.index() as u32;
-                    list.push(target);
-                    preds[target as usize].push(block.index() as u32);
-                });
-                succs[block.index()] = list;
+                let mut count = 0u32;
+                body.for_each_successor(term, |_| count += 1);
+                succs_start[block.index() + 1] = count;
             }
         }
+        for i in 0..block_count {
+            succs_start[i + 1] += succs_start[i];
+        }
+        let edge_count = succs_start[block_count] as usize;
+        refill(&mut succs, edge_count, 0);
+        for &block in &body.layout {
+            if let Some(term) = body.terminator(block) {
+                let mut pos = succs_start[block.index()] as usize;
+                body.for_each_successor(term, |call| {
+                    let target = body.block_call(call).block.index() as u32;
+                    succs[pos] = target;
+                    pos += 1;
+                });
+            }
+        }
+        let mut state = std::mem::take(&mut self.s.hc_state);
+        let mut stack = std::mem::take(&mut self.s.hc_stack);
+        let mut backedges = std::mem::take(&mut self.s.hc_backedges);
+        refill(&mut state, block_count, 0);
+        stack.clear();
+        backedges.clear();
         let entry = body.entry().index() as u32;
         state[entry as usize] = 1;
-        stack.push((entry, 0));
+        stack.push((entry, succs_start[entry as usize]));
         while let Some((b, idx)) = stack.last_mut() {
             let b_idx = *b as usize;
-            if *idx < succs[b_idx].len() {
-                let next = succs[b_idx][*idx];
+            let end = succs_start[b_idx + 1];
+            if *idx < end {
+                let next = succs[*idx as usize];
                 *idx += 1;
                 match state[next as usize] {
                     0 => {
                         state[next as usize] = 1;
-                        stack.push((next, 0));
+                        stack.push((next, succs_start[next as usize]));
                     }
                     1 => backedges.push((*b, next)),
                     _ => {}
@@ -577,11 +623,35 @@ impl<'a> Lower<'a> {
             }
         }
         if backedges.is_empty() {
+            self.s.hc_succs_start = succs_start;
+            self.s.hc_succs = succs;
+            self.s.hc_state = state;
+            self.s.hc_stack = stack;
+            self.s.hc_backedges = backedges;
             return;
         }
-        let mut block_has_call = vec![false; block_count];
+        let mut preds_start = std::mem::take(&mut self.s.hc_preds_start);
+        let mut preds = std::mem::take(&mut self.s.hc_preds);
+        refill(&mut preds_start, block_count + 1, 0);
+        for &target in &succs {
+            preds_start[target as usize + 1] += 1;
+        }
+        for i in 0..block_count {
+            preds_start[i + 1] += preds_start[i];
+        }
+        refill(&mut preds, edge_count, 0);
+        let mut block_has_call = std::mem::take(&mut self.s.hc_has_call);
+        refill(&mut block_has_call, block_count, false);
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
+            let b = block.index();
+            let s_start = succs_start[b] as usize;
+            let s_end = succs_start[b + 1] as usize;
+            for &target in &succs[s_start..s_end] {
+                let slot = &mut preds_start[target as usize];
+                preds[*slot as usize] = b as u32;
+                *slot += 1;
+            }
+            for &inst in &body.blocks[b].insts {
                 if matches!(
                     body.insts[inst.index()],
                     InstData::Call { .. }
@@ -590,17 +660,24 @@ impl<'a> Lower<'a> {
                         | InstData::Memmove { .. }
                         | InstData::Memset { .. }
                 ) {
-                    block_has_call[block.index()] = true;
+                    block_has_call[b] = true;
                     break;
                 }
             }
         }
-        let mut loop_depth = vec![0u16; block_count];
-        let mut leaf_loop = vec![false; block_count];
-        let mut seen = vec![0u32; block_count];
-        let mut bfs = Vec::new();
+        for i in (1..=block_count).rev() {
+            preds_start[i] = preds_start[i - 1];
+        }
+        preds_start[0] = 0;
+        let mut loop_depth = std::mem::take(&mut self.s.hc_loop_depth);
+        let mut leaf_loop = std::mem::take(&mut self.s.hc_leaf_loop);
+        let mut seen = std::mem::take(&mut self.s.hc_seen);
+        let mut bfs = std::mem::take(&mut self.s.hc_bfs);
+        refill(&mut loop_depth, block_count, 0);
+        refill(&mut leaf_loop, block_count, false);
+        refill(&mut seen, block_count, 0);
         let mut gen_id = 0u32;
-        for (latch, header) in backedges {
+        for &(latch, header) in &backedges {
             gen_id += 1;
             bfs.clear();
             seen[header as usize] = gen_id;
@@ -612,7 +689,9 @@ impl<'a> Lower<'a> {
             while cursor < bfs.len() {
                 let cur = bfs[cursor];
                 cursor += 1;
-                for &pred in &preds[cur as usize] {
+                let p_start = preds_start[cur as usize] as usize;
+                let p_end = preds_start[cur as usize + 1] as usize;
+                for &pred in &preds[p_start..p_end] {
                     if state[pred as usize] == 2 && seen[pred as usize] != gen_id {
                         seen[pred as usize] = gen_id;
                         bfs.push(pred);
@@ -634,7 +713,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut def_block = vec![u32::MAX; body.values.len()];
+        let mut def_block = std::mem::take(&mut self.s.hc_def_block);
+        refill(&mut def_block, body.values.len(), u32::MAX);
         for &block in &body.layout {
             let b = block.index() as u32;
             for &inst in &body.blocks[block.index()].insts {
@@ -676,6 +756,19 @@ impl<'a> Lower<'a> {
                 });
             }
         }
+        self.s.hc_succs_start = succs_start;
+        self.s.hc_succs = succs;
+        self.s.hc_preds_start = preds_start;
+        self.s.hc_preds = preds;
+        self.s.hc_state = state;
+        self.s.hc_stack = stack;
+        self.s.hc_backedges = backedges;
+        self.s.hc_has_call = block_has_call;
+        self.s.hc_loop_depth = loop_depth;
+        self.s.hc_leaf_loop = leaf_loop;
+        self.s.hc_seen = seen;
+        self.s.hc_bfs = bfs;
+        self.s.hc_def_block = def_block;
     }
 
     fn forwards_to(&self, block: Block) -> Option<Block> {
@@ -1195,6 +1288,10 @@ impl<'a> Lower<'a> {
             let mut arg_regs = std::mem::take(&mut self.s.regs);
             for &(id, target, call) in &pending {
                 self.begin(id, &[]);
+                let target_block = body.block_call(call).block;
+                if self.block_is_cold(target_block) {
+                    *self.s.cold_blocks.last_mut().expect("started block") = true;
+                }
                 arg_regs.clear();
                 for &arg in body.list(body.block_call(call).args) {
                     let vals = self.get(arg)?;

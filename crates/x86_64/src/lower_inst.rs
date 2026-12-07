@@ -349,27 +349,60 @@ impl Lower<'_> {
             Some((code, args)) => self.emit_icmp(code, args)?,
             None => {
                 let ty = self.value_type(cond);
-                let reg = if ty == Type::I128 {
-                    let (lo, hi) = self.get_two(cond)?;
-                    let merged = self.int();
-                    self.copy(RegClass::Int, merged, lo);
-                    self.push(MInst::Alu {
-                        op: AluOp::Or,
-                        width: Width::W64,
-                        dst: virt(merged),
-                        src: virt(hi),
-                    });
-                    merged
+                let resolved = self.body.resolve(cond);
+                if ty != Type::I128
+                    && let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                    && self.is_absorbed(band_inst)
+                    && let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: band_args,
+                    } = self.body.insts[band_inst.index()]
+                {
+                    let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
+                        (band_args[1], band_args[0])
+                    } else {
+                        (band_args[0], band_args[1])
+                    };
+                    let left = self.get_one(lhs)?;
+                    let width = int_width(ty);
+                    if let Some(imm) = self.imm32_of(rhs) {
+                        self.push(MInst::TestImm {
+                            width,
+                            left: virt(left),
+                            imm,
+                        });
+                    } else {
+                        let right = self.get_one(rhs)?;
+                        self.push(MInst::Test {
+                            width,
+                            left: virt(left),
+                            right: virt(right),
+                        });
+                    }
+                    Cond::Ne
                 } else {
-                    self.get_one(cond)?
-                };
-                let width = if ty == Type::I128 { Width::W64 } else { int_width(ty) };
-                self.push(MInst::Test {
-                    width,
-                    left: virt(reg),
-                    right: virt(reg),
-                });
-                Cond::Ne
+                    let reg = if ty == Type::I128 {
+                        let (lo, hi) = self.get_two(cond)?;
+                        let merged = self.int();
+                        self.copy(RegClass::Int, merged, lo);
+                        self.push(MInst::Alu {
+                            op: AluOp::Or,
+                            width: Width::W64,
+                            dst: virt(merged),
+                            src: virt(hi),
+                        });
+                        merged
+                    } else {
+                        self.get_one(cond)?
+                    };
+                    let width = if ty == Type::I128 { Width::W64 } else { int_width(ty) };
+                    self.push(MInst::Test {
+                        width,
+                        left: virt(reg),
+                        right: virt(reg),
+                    });
+                    Cond::Ne
+                }
             }
         };
         for &inst in &deferred {
@@ -811,11 +844,39 @@ impl Lower<'_> {
         let mut moves: SmallList<(Reg, VReg, RegClass), ABI_LOCS_INLINE> = SmallList::new((Reg::Virtual(VReg(0)), VReg(0), RegClass::Int));
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(layout.locs.iter()).enumerate() {
-            let vals = self.get(*arg)?;
             let ty = self.value_type(*arg);
+            let kind = sig.params[index].kind;
+            if matches!(*loc, ArgLoc::Int(_) | ArgLoc::Stack { .. })
+                && matches!(kind, ParamKind::Zext | ParamKind::Sext)
+                && matches!(ty, Type::I8 | Type::I16)
+                && let Some(raw) = self.const_of(*arg)
+            {
+                let imm = if kind == ParamKind::Sext {
+                    ty.sign_extend(raw) as i64
+                } else {
+                    (raw & ty.mask()) as i64
+                };
+                let reg = self.imm_reg(imm);
+                match *loc {
+                    ArgLoc::Int(gpr) => {
+                        moves.push((gpr_reg(gpr), reg, RegClass::Int));
+                        uses.insert(gpr_preg(gpr));
+                    }
+                    ArgLoc::Stack { offset } => {
+                        self.push(MInst::Store {
+                            width: Width::W64,
+                            src: virt(reg),
+                            dst: Amode::Outgoing { offset: offset as i32 },
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            let vals = self.get(*arg)?;
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(reg)) => {
-                    let reg = self.extend_for_abi(sig.params[index].kind, ty, reg);
+                    let reg = self.extend_for_abi(kind, ty, reg);
                     moves.push((gpr_reg(gpr), reg, RegClass::Int));
                     uses.insert(gpr_preg(gpr));
                 }
@@ -849,7 +910,7 @@ impl Lower<'_> {
                             dst,
                         });
                     } else {
-                        let reg = self.extend_for_abi(sig.params[index].kind, ty, reg);
+                        let reg = self.extend_for_abi(kind, ty, reg);
                         self.push(MInst::Store {
                             width: Width::W64,
                             src: virt(reg),
@@ -1321,18 +1382,24 @@ impl Lower<'_> {
         let mut offset = 0u32;
         while offset < len {
             let rest = len - offset;
-            let size = if rest >= 16 {
-                16
+            let (chunk_offset, size) = if rest >= 16 {
+                (offset, 16)
+            } else if len > 16 && !rest.is_power_of_two() {
+                (len - 16, 16)
             } else if rest >= 8 {
-                8
+                (offset, 8)
+            } else if len > 8 && !rest.is_power_of_two() {
+                (len - 8, 8)
             } else if rest >= 4 {
-                4
+                (offset, 4)
+            } else if len > 4 && !rest.is_power_of_two() {
+                (len - 4, 4)
             } else if rest >= 2 {
-                2
+                (offset, 2)
             } else {
-                1
+                (offset, 1)
             };
-            let from = Self::offset_amode(src, offset as i32);
+            let from = Self::offset_amode(src, chunk_offset as i32);
             let reg = if size == 16 {
                 let reg = self.float();
                 self.push(MInst::VectorLoad { dst: virt(reg), src: from });
@@ -1353,8 +1420,8 @@ impl Lower<'_> {
                 });
                 reg
             };
-            chunks.push((offset, size, reg));
-            offset += size;
+            chunks.push((chunk_offset, size, reg));
+            offset = chunk_offset + size;
         }
         for &(offset, size, reg) in &chunks {
             let to = Self::offset_amode(dst, offset as i32);
@@ -1382,19 +1449,26 @@ impl Lower<'_> {
         let const_byte = self.const_of(byte).map(|value| value as u8);
         let dst = self.amode(dst, 0)?;
         let mut offset = 0u32;
-        if const_byte == Some(0) && len >= 16 {
-            let zero = self.float();
-            self.push(MInst::FloatZero { dst: virt(zero) });
+        if let Some(byte_val) = const_byte
+            && ((byte_val == 0 && len >= 16) || (byte_val != 0 && len >= 32))
+        {
+            let vec = self.float();
+            if byte_val == 0 {
+                self.push(MInst::FloatZero { dst: virt(vec) });
+            } else {
+                let pat = u128::from(byte_val).wrapping_mul(0x0101_0101_0101_0101_0101_0101_0101_0101);
+                self.load_vector_const(vec, pat);
+            }
             while len - offset >= 16 {
                 self.push(MInst::VectorStore {
-                    src: virt(zero),
+                    src: virt(vec),
                     dst: Self::offset_amode(dst, offset as i32),
                 });
                 offset += 16;
             }
             if offset < len && len > 16 {
                 self.push(MInst::VectorStore {
-                    src: virt(zero),
+                    src: virt(vec),
                     dst: Self::offset_amode(dst, (len - 16) as i32),
                 });
                 return Ok(());
@@ -1737,6 +1811,23 @@ impl Lower<'_> {
             UnaryOp::Clz => {
                 let wide = self.widen32(false, ty, src);
                 let width = op_width(ty);
+                if self.features & nanorust_ir::features::LZCNT != 0 {
+                    self.push(MInst::BitScan {
+                        op: BitCountOp::Lzcnt,
+                        width,
+                        dst: virt(dst),
+                        src: virt(wide),
+                    });
+                    if bits < 32 {
+                        self.push(MInst::AluImm {
+                            op: AluOp::Sub,
+                            width: Width::W32,
+                            dst: virt(dst),
+                            imm: 32 - bits as i32,
+                        });
+                    }
+                    return Ok(());
+                }
                 let scan = self.int();
                 let fallback = self.imm_reg(if width == Width::W64 { 127 } else { 63 });
                 self.push(MInst::BitScan {
@@ -1786,6 +1877,15 @@ impl Lower<'_> {
                         src: virt(wide),
                     });
                 } else {
+                    if self.features & nanorust_ir::features::BMI1 != 0 {
+                        self.push(MInst::BitScan {
+                            op: BitCountOp::Tzcnt,
+                            width,
+                            dst: virt(dst),
+                            src: virt(src),
+                        });
+                        return Ok(());
+                    }
                     let fallback = self.imm_reg(bits as i64);
                     self.push(MInst::BitScan {
                         op: BitCountOp::Bsf,
@@ -1802,6 +1902,17 @@ impl Lower<'_> {
                 }
             }
             UnaryOp::Popcnt => {
+                if self.features & nanorust_ir::features::POPCNT != 0 {
+                    let width = op_width(ty);
+                    let wide = self.widen32(false, ty, src);
+                    self.push(MInst::BitScan {
+                        op: BitCountOp::Popcnt,
+                        width,
+                        dst: virt(dst),
+                        src: virt(wide),
+                    });
+                    return Ok(());
+                }
                 let wide = self.widen(false, ty, src);
                 self.popcount64(dst, wide);
             }

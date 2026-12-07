@@ -185,6 +185,7 @@ pub struct Compiler {
     allocator: Allocator,
     allocation: Allocation,
     encoder: Encoder,
+    frame: Frame,
 }
 
 impl Default for Compiler {
@@ -204,6 +205,7 @@ impl Compiler {
             allocator: Allocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
+            frame: Frame::default(),
         }
     }
 
@@ -286,7 +288,7 @@ impl Compiler {
             self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
         }
         observe(Phase::Allocated);
-        let Some(mut frame) = Frame::layout(
+        if !self.frame.layout_with_scratch(
             &lowered.slots,
             self.allocation.spill_slots,
             &self.allocation.edits,
@@ -298,27 +300,34 @@ impl Compiler {
                 .insts
                 .iter()
                 .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. })),
-        ) else {
+            &mut self.emit_scratch,
+        ) {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
-        };
+        }
         if let Some(markers) = slot_markers {
             if !lowered.constants.is_empty() {
                 return unsupported("stencil needs a vector constant pool");
             }
-            if self.allocation.spill_slots > 0 || !frame.saved.is_empty() || lowered.outgoing_bytes > 0 || frame.frame_pointer {
+            if self.allocation.spill_slots > 0 || !self.frame.saved.is_empty() || lowered.outgoing_bytes > 0 || self.frame.frame_pointer {
                 return unsupported("stencil needs spill slots, callee-saved registers or stack arguments");
             }
-            assert!(markers.len() == frame.slot_offsets.len(), "one marker per stencil slot");
-            frame.slot_offsets.copy_from_slice(markers);
-            frame.frame_bytes = 0;
+            assert!(markers.len() == self.frame.slot_offsets.len(), "one marker per stencil slot");
+            self.frame.slot_offsets.copy_from_slice(markers);
+            self.frame.frame_bytes = 0;
         }
         self.emit_scratch.stencil = slot_markers.is_some();
         self.encoder.clear();
-        let mut cfi = Vec::with_capacity(3 + frame.saved.len());
+        let cfi_cap = if slot_markers.is_none() && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
+        {
+            3 + self.frame.saved.len() * 2
+        } else {
+            0
+        };
+        let mut cfi = Vec::with_capacity(cfi_cap);
         emit_function(
             &lowered,
             &self.allocation,
-            &frame,
+            &self.frame,
             &mut self.encoder,
             &mut cfi,
             &mut self.emit_scratch,

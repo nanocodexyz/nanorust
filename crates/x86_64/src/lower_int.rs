@@ -634,13 +634,20 @@ impl Lower<'_> {
         }
         let width = int_width(ty);
         let dst = self.result(inst, 0).one();
-        let left = self.get_one(args[0])?;
-        let right_imm = if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub) {
-            self.imm32_of(args[1])
+        let commutative = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Umul | OverflowOp::Smul);
+        let imm_allowed = matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub)
+            || (op == OverflowOp::Smul && width != Width::W8);
+        let (lhs_val, rhs_val) = if commutative
+            && ((imm_allowed && self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_none())
+                || (self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1))
+        {
+            (args[1], args[0])
         } else {
-            None
+            (args[0], args[1])
         };
-        let right = if right_imm.is_some() { left } else { self.get_one(args[1])? };
+        let left = self.get_one(lhs_val)?;
+        let right_imm = if imm_allowed { self.imm32_of(rhs_val) } else { None };
+        let right = if right_imm.is_some() { left } else { self.get_one(rhs_val)? };
         match op {
             OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub => {
                 let alu = if matches!(op, OverflowOp::Uadd | OverflowOp::Sadd) {
@@ -707,12 +714,22 @@ impl Lower<'_> {
                         src: gpr_reg(Gpr::Rax),
                     });
                 } else {
-                    self.copy(RegClass::Int, dst, left);
-                    self.push(MInst::Imul {
-                        width,
-                        dst: virt(dst),
-                        src: virt(right),
-                    });
+                    match right_imm {
+                        Some(imm) => self.push(MInst::ImulImm {
+                            width,
+                            dst: virt(dst),
+                            src: virt(left),
+                            imm,
+                        }),
+                        None => {
+                            self.copy(RegClass::Int, dst, left);
+                            self.push(MInst::Imul {
+                                width,
+                                dst: virt(dst),
+                                src: virt(right),
+                            });
+                        }
+                    }
                     self.emit_flag(inst, 1, Cond::O);
                 }
             }
@@ -1225,12 +1242,17 @@ impl Lower<'_> {
                     });
                 }
                 (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                    self.copy(RegClass::Int, dst, when_false);
+                    let (base, alt, cond) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
+                        (when_true, when_false, flag.invert())
+                    } else {
+                        (when_false, when_true, flag)
+                    };
+                    self.copy(RegClass::Int, dst, base);
                     self.push(MInst::Cmov {
-                        cond: flag,
+                        cond,
                         width: op_width(ty),
                         dst: virt(dst),
-                        src: virt(when_true),
+                        src: virt(alt),
                     });
                 }
                 _ => unreachable!("select operands share a shape"),
