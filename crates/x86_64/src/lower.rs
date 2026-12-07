@@ -111,11 +111,11 @@ pub struct AbiLayout {
     pub stack_bytes: u32,
 }
 
-pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
+pub fn classify_params_into(params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
+    locs.clear();
     let mut next_int = 0usize;
     let mut next_float = 0u8;
     let mut stack: u32 = 0;
-    let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
     for param in params {
         if let ParamKind::ByVal { size, align } = param.kind {
             if align > FRAME_ALIGN_BYTES_MAX {
@@ -177,10 +177,17 @@ pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
         };
         locs.push(loc);
     }
-    Ok(AbiLayout {
-        locs,
-        stack_bytes: stack.next_multiple_of(16),
-    })
+    Ok(stack.next_multiple_of(16))
+}
+
+pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
+    let mut vec = Vec::with_capacity(params.len());
+    let stack_bytes = classify_params_into(params, &mut vec)?;
+    let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
+    for loc in vec {
+        locs.push(loc);
+    }
+    Ok(AbiLayout { locs, stack_bytes })
 }
 
 pub fn classify_returns(returns: &[AbiParam]) -> Lowered<ArgLocs> {
@@ -306,10 +313,16 @@ pub struct LowerScratch {
     pub block_positions: Vec<u32>,
     pending_edges: Vec<(u32, u32, nanorust_ir::BlockCall)>,
     regs: Vec<VReg>,
+    pub(crate) allow_tail_calls: bool,
+    pub(crate) arg_locs: Vec<ArgLoc>,
+    pub(crate) call_moves: Vec<(Reg, VReg, RegClass)>,
     pub chunks: Vec<(u32, u32, VReg)>,
     sunk: Vec<Inst>,
     pub deferred_sunk: Vec<Inst>,
     pending_pads: Vec<(u32, nanorust_ir::BlockCall)>,
+    empty_cleanup_pads: Vec<u32>,
+    keyed_cleanup_pads: Vec<(Block, u32, u32, u32)>,
+    keyed_cleanup_args: Vec<Value>,
     cleanup_targets: Vec<bool>,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
@@ -400,6 +413,9 @@ impl<'a> Lower<'a> {
         scratch.block_positions.clear();
         scratch.pending_edges.clear();
         scratch.pending_pads.clear();
+        refill(&mut scratch.empty_cleanup_pads, body.blocks.len(), BLOCK_NONE);
+        scratch.keyed_cleanup_pads.clear();
+        scratch.keyed_cleanup_args.clear();
         refill(&mut scratch.cleanup_targets, body.blocks.len(), false);
         scratch.catch_pads.clear();
         refill(&mut scratch.incoming_call, body.blocks.len(), None);
@@ -438,8 +454,15 @@ impl<'a> Lower<'a> {
         let mut cand_insts = std::mem::take(&mut lower.s.cand_insts);
         cand_insts.clear();
         let mut has_expensive_const = false;
+        let mut has_backedge = false;
         let multi_block = body.blocks.len() > 1;
+        if multi_block {
+            refill(&mut lower.s.hc_state, body.blocks.len(), 0);
+        }
         for block in &body.layout {
+            if multi_block {
+                lower.s.hc_state[block.index()] = 1;
+            }
             for inst in &body.blocks[block.index()].insts {
                 body.for_each_arg(*inst, |value| {
                     let value = body.resolve(value);
@@ -480,6 +503,9 @@ impl<'a> Lower<'a> {
             if let Some(terminator) = body.terminator(*block) {
                 body.for_each_successor(terminator, |call| {
                     let target = body.block_call(call).block;
+                    if multi_block && lower.s.hc_state[target.index()] != 0 {
+                        has_backedge = true;
+                    }
                     lower.s.incoming[target.index()] += 1;
                     lower.s.incoming_call[target.index()] = Some(call);
                 });
@@ -500,6 +526,13 @@ impl<'a> Lower<'a> {
                 && (offset != 0
                     || matches!(
                         lower.defining(args[0]),
+                        Some(InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Iadd,
+                            ..
+                        })
+                    )
+                    || matches!(
+                        lower.defining(args[1]),
                         Some(InstData::Binary {
                             op: nanorust_ir::BinaryOp::Iadd,
                             ..
@@ -586,7 +619,7 @@ impl<'a> Lower<'a> {
             lower.s.absorbed[band_inst.index()] = true;
         }
         lower.s.cand_insts = cand_insts;
-        if has_expensive_const {
+        if has_expensive_const && has_backedge {
             lower.mark_hoisted_constants();
         }
         Ok(lower)
@@ -1156,7 +1189,8 @@ impl<'a> Lower<'a> {
             absorbed_count += 1;
         };
         let mut chain = true;
-        for _ in 0..ADDRESS_FOLD_DEPTH_MAX {
+        let mut peeled = 0u32;
+        while peeled < ADDRESS_FOLD_DEPTH_MAX {
             let Some((
                 inst,
                 InstData::Binary {
@@ -1168,10 +1202,14 @@ impl<'a> Lower<'a> {
             else {
                 break;
             };
-            let Some(imm) = self.imm32_of(args[1]) else {
+            let Some((other, imm)) = self
+                .imm32_of(args[1])
+                .map(|imm| (args[0], imm))
+                .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], imm)))
+            else {
                 break;
             };
-            if self.folded_load_of(args[0]).is_some() {
+            if self.folded_load_of(other).is_some() {
                 break;
             }
             chain &= single;
@@ -1179,7 +1217,8 @@ impl<'a> Lower<'a> {
                 absorb(inst);
             }
             disp += i64::from(imm);
-            current = self.body.resolve(args[0]);
+            current = self.body.resolve(other);
+            peeled += 1;
         }
         let mut base = current;
         let mut index: Option<(Value, Scale)> = None;
@@ -1200,8 +1239,15 @@ impl<'a> Lower<'a> {
             if chain {
                 absorb(inst);
             }
-            let stack_first = matches!(self.defining(args[1]), Some(InstData::StackAddr { .. }));
-            let mut chosen = if stack_first {
+            let base_add_right = matches!(self.defining(args[1]), Some(InstData::StackAddr { .. }))
+                || matches!(
+                    self.defining(args[1]),
+                    Some(InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        args: inner,
+                    }) if self.imm32_of(inner[1]).is_some() || self.imm32_of(inner[0]).is_some()
+                );
+            let mut chosen = if base_add_right {
                 (args[1], args[0], Scale::S1)
             } else {
                 (args[0], args[1], Scale::S1)
@@ -1229,6 +1275,37 @@ impl<'a> Lower<'a> {
             }
             base = self.body.resolve(chosen.0);
             index = Some((self.body.resolve(chosen.1), chosen.2));
+            let mut base_chain = chain;
+            while peeled < ADDRESS_FOLD_DEPTH_MAX {
+                let Some((
+                    inst,
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        args,
+                    },
+                    single,
+                )) = self.def_of(base)
+                else {
+                    break;
+                };
+                let Some((other, imm)) = self
+                    .imm32_of(args[1])
+                    .map(|imm| (args[0], imm))
+                    .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], imm)))
+                else {
+                    break;
+                };
+                if self.folded_load_of(other).is_some() {
+                    break;
+                }
+                base_chain &= single;
+                if base_chain {
+                    absorb(inst);
+                }
+                disp += i64::from(imm);
+                base = self.body.resolve(other);
+                peeled += 1;
+            }
         }
         match i32::try_from(disp) {
             Ok(disp) => AddressPlan {
@@ -1319,12 +1396,6 @@ impl<'a> Lower<'a> {
                 continue;
             }
             self.lower_block(self.s.block_ids[block.index()], *block)?;
-            let mut pads = std::mem::take(&mut self.s.pending_pads);
-            for &(pad, cleanup) in &pads {
-                self.lower_landing_pad(pad, cleanup)?;
-            }
-            pads.clear();
-            self.s.pending_pads = pads;
             let mut pending = std::mem::take(&mut self.s.pending_edges);
             let mut arg_regs = std::mem::take(&mut self.s.regs);
             for &(id, target, call) in &pending {
@@ -1346,6 +1417,12 @@ impl<'a> Lower<'a> {
             self.s.pending_edges = pending;
             self.s.regs = arg_regs;
         }
+        let mut pads = std::mem::take(&mut self.s.pending_pads);
+        for &(pad, cleanup) in &pads {
+            self.lower_landing_pad(pad, cleanup)?;
+        }
+        pads.clear();
+        self.s.pending_pads = pads;
         self.patch_blocks();
         for index in 0..self.s.catch_pads.len() {
             self.s.catch_pads[index] = self.s.block_positions[self.s.catch_pads[index] as usize];
@@ -1451,6 +1528,25 @@ impl<'a> Lower<'a> {
             } else if self.sinks_to_terminator(*inst, insts[insts.len() - 1]) {
                 sunk.push(*inst);
                 continue;
+            }
+            if index + 2 == insts.len()
+                && self.s.allow_tail_calls
+                && let InstData::Call {
+                    callee: Callee::Direct(callee_id),
+                    args,
+                } = body.insts[inst.index()]
+                && let InstData::Return { args: ret_args } = body.insts[insts[index + 1].index()]
+            {
+                if !sunk.is_empty() {
+                    self.sunk_order(&mut sunk);
+                    for &deferred in &sunk {
+                        self.lower_sunk_add(deferred)?;
+                    }
+                    sunk.clear();
+                }
+                if self.try_lower_tail_call(*inst, callee_id, body.list(args), body.list(ret_args))? {
+                    break;
+                }
             }
             self.lower_inst(*inst)?;
         }
@@ -1723,11 +1819,16 @@ impl<'a> Lower<'a> {
         self.sinks_to_terminator(inst, terminator)
     }
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
-        let layout = classify_params(&self.sig.params)?;
+        let mut locs = std::mem::take(&mut self.s.arg_locs);
+        let result = classify_params_into(&self.sig.params, &mut locs);
+        if let Err(err) = result {
+            self.s.arg_locs = locs;
+            return Err(err);
+        }
         let body = self.body;
         let params = body.block_params(block);
-        assert!(params.len() == layout.locs.len());
-        for (param, loc) in params.iter().zip(layout.locs.iter()) {
+        assert!(params.len() == locs.len());
+        for (param, loc) in params.iter().zip(locs.iter()) {
             let vals = self.result_vals(*param);
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(dst)) => self.push(MInst::Copy {
@@ -1849,9 +1950,44 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    pub fn defer_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) {
+    pub fn defer_landing_pad(&mut self, cleanup: nanorust_ir::BlockCall) -> u32 {
         self.has_landing_pads = true;
+        let data = self.body.block_call(cleanup);
+        let args = self.body.list(data.args);
+        if args.is_empty() {
+            let existing = self.s.empty_cleanup_pads[data.block.index()];
+            if existing != BLOCK_NONE {
+                return existing;
+            }
+            let pad = self.new_block_id();
+            self.s.empty_cleanup_pads[data.block.index()] = pad;
+            self.s.pending_pads.push((pad, cleanup));
+            return pad;
+        }
+        let arg_len = args.len() as u32;
+        for &(block, start, len, pad) in &self.s.keyed_cleanup_pads {
+            if block == data.block && len == arg_len {
+                let stored = &self.s.keyed_cleanup_args[start as usize..(start + len) as usize];
+                let mut same = true;
+                for (i, &arg) in args.iter().enumerate() {
+                    if stored[i] != self.body.resolve(arg) {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    return pad;
+                }
+            }
+        }
+        let pad = self.new_block_id();
+        let start = self.s.keyed_cleanup_args.len() as u32;
+        for &arg in args {
+            self.s.keyed_cleanup_args.push(self.body.resolve(arg));
+        }
+        self.s.keyed_cleanup_pads.push((data.block, start, arg_len, pad));
         self.s.pending_pads.push((pad, cleanup));
+        pad
     }
 
     fn block_is_cold(&self, block: Block) -> bool {

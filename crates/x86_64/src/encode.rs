@@ -768,6 +768,17 @@ impl Encoder {
                 self.op_rm(&[], false, &[0xff], 4, &target, false, 0);
                 self.relax_got(before, RelocKind::GotPcRelX);
             }
+            Inst::JmpSym { target } => {
+                self.put(0xe9);
+                let offset = self.offset();
+                self.put_slice(&[0; 4]);
+                self.relocs.push(Reloc {
+                    offset,
+                    kind: RelocKind::Plt32,
+                    symbol: target,
+                    addend: -4,
+                });
+            }
             Inst::Call { target } => {
                 self.put(0xe8);
                 let offset = self.offset();

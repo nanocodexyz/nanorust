@@ -151,17 +151,58 @@ impl Lower<'_> {
     }
 
     fn add_three_address(&mut self, dst: VReg, left: Value, right: Value) -> Lowered<()> {
-        let base = self.get_one(left)?;
-        let src = match self.imm32_of(right) {
-            Some(imm) => Amode::base(virt(base), imm),
-            None => {
-                let index = self.get_one(right)?;
-                Amode::Base {
-                    base: virt(base),
-                    index: Some((virt(index), Scale::S1)),
-                    disp: 0,
-                }
+        if let Some(imm) = self.imm32_of(right) {
+            if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(left).copied()
+                && let Some(total) = base.checked_add(imm)
+            {
+                self.push(MInst::Lea {
+                    dst: virt(dst),
+                    src: Amode::Slot {
+                        slot: slot.0,
+                        offset: total,
+                    },
+                });
+                return Ok(());
             }
+            let base = self.get_one(left)?;
+            self.push(MInst::Lea {
+                dst: virt(dst),
+                src: Amode::base(virt(base), imm),
+            });
+            return Ok(());
+        }
+        if let Some(InstData::StackAddr { slot, offset }) = self.defining(left).copied() {
+            let index = self.get_one(right)?;
+            self.push(MInst::Lea {
+                dst: virt(dst),
+                src: Amode::SlotIndexed {
+                    slot: slot.0,
+                    offset,
+                    index: virt(index),
+                    scale: Scale::S1,
+                },
+            });
+            return Ok(());
+        }
+        if let Some(InstData::StackAddr { slot, offset }) = self.defining(right).copied() {
+            let index = self.get_one(left)?;
+            self.push(MInst::Lea {
+                dst: virt(dst),
+                src: Amode::SlotIndexed {
+                    slot: slot.0,
+                    offset,
+                    index: virt(index),
+                    scale: Scale::S1,
+                },
+            });
+            return Ok(());
+        }
+        let base = self.get_one(left)?;
+        let index = self.get_one(right)?;
+        let src = Amode::Base {
+            base: virt(base),
+            index: Some((virt(index), Scale::S1)),
+            disp: 0,
         };
         self.push(MInst::Lea { dst: virt(dst), src });
         Ok(())
@@ -1414,6 +1455,25 @@ impl Lower<'_> {
     pub fn lower_select(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
         let ty = self.value_type(args[1]);
         let cond_ty = self.value_type(args[0]);
+        if self.body.resolve(args[1]) == self.body.resolve(args[2]) {
+            let val = self.get(args[1])?;
+            match (self.result(inst, 0), val) {
+                (Vals::One(dst), Vals::One(src)) => {
+                    let class = if ty.is_float() || ty.is_vector() {
+                        RegClass::Float
+                    } else {
+                        RegClass::Int
+                    };
+                    self.copy(class, dst, src);
+                }
+                (Vals::Two(lo, hi), Vals::Two(slo, shi)) => {
+                    self.copy(RegClass::Int, lo, slo);
+                    self.copy(RegClass::Int, hi, shi);
+                }
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
         let fused = match self.defining(args[0]) {
             Some(InstData::Icmp {
                 cond: code,
@@ -1421,6 +1481,28 @@ impl Lower<'_> {
             }) if ty.is_int() && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
             _ => None,
         };
+        if let Some((code, compared)) = fused
+            && ty != Type::I128
+            && matches!(code, IntCC::Ne | IntCC::Eq)
+        {
+            let zero_other = if self.const_of(compared[1]) == Some(0) {
+                Some(self.body.resolve(compared[0]))
+            } else if self.const_of(compared[0]) == Some(0) {
+                Some(self.body.resolve(compared[1]))
+            } else {
+                None
+            };
+            if let Some(x) = zero_other
+                && self.value_type(x) == ty
+                && ((code == IntCC::Ne && self.body.resolve(args[1]) == x && self.const_of(args[2]) == Some(0))
+                    || (code == IntCC::Eq && self.const_of(args[1]) == Some(0) && self.body.resolve(args[2]) == x))
+            {
+                let src = self.get_one(x)?;
+                let dst = self.result(inst, 0).one();
+                self.copy(RegClass::Int, dst, src);
+                return Ok(());
+            }
+        }
         if let Some((code, compared)) = fused
             && ty != Type::I128
             && let (Some(ct), Some(cf)) = (self.const_of(args[1]), self.const_of(args[2]))

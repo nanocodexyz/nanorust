@@ -239,6 +239,10 @@ pub enum MInst {
         clobbers: PRegSet,
         landing_pad: u32,
     },
+    TailCall {
+        target: Symbol,
+        uses: PRegSet,
+    },
     Ret {
         uses: PRegSet,
     },
@@ -508,6 +512,7 @@ impl MInst {
                 set_operands(f, *uses, Use);
                 set_operands(f, *defs, Def);
             }
+            MInst::TailCall { uses, .. } => set_operands(f, *uses, Use),
             MInst::Ret { uses } => set_operands(f, *uses, Use),
             MInst::JumpTable { target, .. } => f(target, Use),
             MInst::Packed { op, dst, src } => {
@@ -603,7 +608,7 @@ impl MachInst for MInst {
     fn is_terminator(&self) -> bool {
         matches!(
             self,
-            MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::Ret { .. } | MInst::Trap | MInst::JumpTable { .. }
+            MInst::Jmp { .. } | MInst::Jcc { .. } | MInst::TailCall { .. } | MInst::Ret { .. } | MInst::Trap | MInst::JumpTable { .. }
         )
     }
 }

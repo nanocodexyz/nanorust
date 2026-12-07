@@ -1,7 +1,7 @@
 use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
-    ABI_LOCS_INLINE, ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params, classify_returns, int_cond, int_width, op_width,
-    precision, swap_int_cond, unsupported,
+    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params_into, classify_returns, int_cond, int_width, op_width, precision,
+    swap_int_cond, unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -13,7 +13,7 @@ pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
 pub const VECTOR_CONSTANT_LABEL_BASE: u32 = 1 << 29;
-use nanorust_codegen::{PRegSet, Reg, RegClass, SmallList, VReg};
+use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, Type, UnaryOp, Value};
 
 fn virt(reg: VReg) -> Reg {
@@ -157,11 +157,10 @@ impl Lower<'_> {
                 self.s.recent_stores.clear();
                 let body = self.body;
                 let args = body.list(args);
-                let pad = self.new_block_id();
+                let pad = self.defer_landing_pad(cleanup);
                 self.lower_call(inst, callee, args, pad)?;
                 let target = self.block_target(normal, false)?;
                 self.s.func.edge(pad, &[]);
-                self.defer_landing_pad(pad, cleanup);
                 self.push(MInst::Jmp { target });
                 self.end();
                 Ok(())
@@ -836,14 +835,34 @@ impl Lower<'_> {
 
     fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value], landing_pad: u32) -> Lowered<()> {
         let sig = self.callee_signature(callee);
-        let layout = classify_params(&sig.params)?;
-        let returns = classify_returns(&sig.returns)?;
-        let (target, skip) = self.call_target(callee, args)?;
+        let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
+        let stack_bytes = match classify_params_into(&sig.params, &mut arg_locs) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.s.arg_locs = arg_locs;
+                return Err(err);
+            }
+        };
+        let returns = match classify_returns(&sig.returns) {
+            Ok(returns) => returns,
+            Err(err) => {
+                self.s.arg_locs = arg_locs;
+                return Err(err);
+            }
+        };
+        let (target, skip) = match self.call_target(callee, args) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.s.arg_locs = arg_locs;
+                return Err(err);
+            }
+        };
         let args = &args[skip..];
-        assert!(args.len() == layout.locs.len());
-        let mut moves: SmallList<(Reg, VReg, RegClass), ABI_LOCS_INLINE> = SmallList::new((Reg::Virtual(VReg(0)), VReg(0), RegClass::Int));
+        assert!(args.len() == arg_locs.len());
+        let mut moves = std::mem::take(&mut self.s.call_moves);
+        moves.clear();
         let mut uses = PRegSet::EMPTY;
-        for (index, (arg, loc)) in args.iter().zip(layout.locs.iter()).enumerate() {
+        for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
             let ty = self.value_type(*arg);
             let kind = sig.params[index].kind;
             if matches!(*loc, ArgLoc::Int(_) | ArgLoc::Stack { .. })
@@ -960,16 +979,17 @@ impl Lower<'_> {
                 _ => unreachable!("argument shape matches its location"),
             }
         }
-        self.note_outgoing(layout.stack_bytes);
-        for &(dst, src, class) in moves.iter() {
+        self.note_outgoing(stack_bytes);
+        for &(dst, src, class) in &moves {
             self.push(MInst::Copy {
                 class,
                 dst,
                 src: virt(src),
             });
         }
+        self.s.call_moves = moves;
         if sig.variadic.is_some() {
-            let vector_registers = layout.locs.iter().filter(|loc| matches!(loc, ArgLoc::Float(_))).count();
+            let vector_registers = arg_locs.iter().filter(|loc| matches!(loc, ArgLoc::Float(_))).count();
             self.push(MInst::MovImm {
                 width: Width::W32,
                 dst: gpr_reg(Gpr::Rax),
@@ -977,6 +997,7 @@ impl Lower<'_> {
             });
             uses.insert(gpr_preg(Gpr::Rax));
         }
+        self.s.arg_locs = arg_locs;
         let mut defs = PRegSet::EMPTY;
         for loc in &returns {
             match *loc {
@@ -1037,12 +1058,115 @@ impl Lower<'_> {
         Ok(())
     }
 
+    pub(crate) fn try_lower_tail_call(
+        &mut self,
+        call_inst: Inst,
+        callee_id: nanorust_ir::FuncId,
+        args: &[Value],
+        ret_args: &[Value],
+    ) -> Lowered<bool> {
+        if !self.body.slots.is_empty()
+            || self.sig.variadic.is_some()
+            || self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret)
+        {
+            return Ok(false);
+        }
+        let callee_sig = self.callee_signature(nanorust_ir::Callee::Direct(callee_id));
+        if callee_sig.variadic.is_some() || callee_sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. })) {
+            return Ok(false);
+        }
+        let returns_match = if ret_args.is_empty() && self.sig.returns.is_empty() {
+            true
+        } else {
+            let call_results = self.body.inst_results(call_inst);
+            ret_args.len() == call_results.len()
+                && self.sig.returns == callee_sig.returns
+                && ret_args
+                    .iter()
+                    .zip(call_results)
+                    .all(|(&r, &c)| self.body.resolve(r) == self.body.resolve(c))
+        };
+        if !returns_match {
+            return Ok(false);
+        }
+        let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
+        let stack_bytes = match classify_params_into(&callee_sig.params, &mut arg_locs) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.s.arg_locs = arg_locs;
+                return Err(err);
+            }
+        };
+        if stack_bytes != 0 {
+            self.s.arg_locs = arg_locs;
+            return Ok(false);
+        }
+        assert!(args.len() == arg_locs.len());
+        let mut moves = std::mem::take(&mut self.s.call_moves);
+        moves.clear();
+        let mut uses = PRegSet::EMPTY;
+        for (index, (arg, loc)) in args.iter().zip(arg_locs.iter()).enumerate() {
+            let vals = match self.get(*arg) {
+                Ok(vals) => vals,
+                Err(err) => {
+                    self.s.arg_locs = arg_locs;
+                    self.s.call_moves = moves;
+                    return Err(err);
+                }
+            };
+            let ty = self.value_type(*arg);
+            match (*loc, vals) {
+                (ArgLoc::Int(gpr), Vals::One(reg)) => {
+                    let reg = self.extend_for_abi(callee_sig.params[index].kind, ty, reg);
+                    moves.push((gpr_reg(gpr), reg, RegClass::Int));
+                    uses.insert(gpr_preg(gpr));
+                }
+                (ArgLoc::IntPair(lo_gpr, hi_gpr), Vals::Two(lo, hi)) => {
+                    moves.push((gpr_reg(lo_gpr), lo, RegClass::Int));
+                    moves.push((gpr_reg(hi_gpr), hi, RegClass::Int));
+                    uses.insert(gpr_preg(lo_gpr));
+                    uses.insert(gpr_preg(hi_gpr));
+                }
+                (ArgLoc::Vector(number), vals) => {
+                    let packed = self.pack_vector(vals);
+                    moves.push((xmm_reg(number), packed, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                (ArgLoc::Float(number), Vals::One(reg)) => {
+                    moves.push((xmm_reg(number), reg, RegClass::Float));
+                    uses.insert(xmm_preg(number));
+                }
+                _ => unreachable!("register tail-call argument matches its location"),
+            }
+        }
+        for &(dst, src, class) in &moves {
+            self.push(MInst::Copy {
+                class,
+                dst,
+                src: virt(src),
+            });
+        }
+        self.s.call_moves = moves;
+        self.s.arg_locs = arg_locs;
+        let symbol = self.func_symbol(callee_id);
+        self.push(MInst::TailCall { target: symbol, uses });
+        self.end();
+        Ok(true)
+    }
+
     fn lower_return(&mut self, args: &[Value]) -> Lowered<()> {
         let returns = classify_returns(&self.sig.returns)?;
-        let mut moves: SmallList<(Reg, VReg, RegClass), ABI_LOCS_INLINE> = SmallList::new((Reg::Virtual(VReg(0)), VReg(0), RegClass::Int));
+        let mut moves = std::mem::take(&mut self.s.call_moves);
+        moves.clear();
         let mut uses = PRegSet::EMPTY;
         for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
-            let vals = self.get(*arg)?;
+            let vals = match self.get(*arg) {
+                Ok(vals) => vals,
+                Err(err) => {
+                    self.s.call_moves = moves;
+                    return Err(err);
+                }
+            };
             let ty = self.value_type(*arg);
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(reg)) => {
@@ -1071,17 +1195,24 @@ impl Lower<'_> {
         if returns.is_empty() && self.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret) {
             let entry = self.body.entry();
             let pointer = self.body.block_params(entry)[0];
-            let reg = self.get_one(pointer)?;
+            let reg = match self.get_one(pointer) {
+                Ok(reg) => reg,
+                Err(err) => {
+                    self.s.call_moves = moves;
+                    return Err(err);
+                }
+            };
             moves.push((gpr_reg(Gpr::Rax), reg, RegClass::Int));
             uses.insert(gpr_preg(Gpr::Rax));
         }
-        for &(dst, src, class) in moves.iter() {
+        for &(dst, src, class) in &moves {
             self.push(MInst::Copy {
                 class,
                 dst,
                 src: virt(src),
             });
         }
+        self.s.call_moves = moves;
         self.push(MInst::Ret { uses });
         self.end();
         Ok(())
@@ -1663,9 +1794,20 @@ impl Lower<'_> {
             return self.atomic_rmw_wide(inst, op, args);
         }
         let width = int_width(ty);
-        let value = self.get_one(args[1])?;
         let amode = self.amode(args[0], 0)?;
         let dst = self.result(inst, 0).one();
+        if op == RmwOp::Sub
+            && let Some(imm) = self.const_of(args[1])
+        {
+            self.mov_imm(dst, (imm as i64).wrapping_neg());
+            self.push(MInst::LockXadd {
+                width,
+                src: virt(dst),
+                dst: amode,
+            });
+            return Ok(());
+        }
+        let value = self.get_one(args[1])?;
         match op {
             RmwOp::Xchg | RmwOp::Add | RmwOp::Sub => {
                 self.copy(RegClass::Int, dst, value);

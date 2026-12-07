@@ -368,6 +368,9 @@ pub enum Inst {
     Jmp {
         target: Label,
     },
+    JmpSym {
+        target: Symbol,
+    },
     Jcc {
         cond: Cond,
         target: Label,

@@ -100,6 +100,7 @@ struct X86Generator {
 
 impl CodeGenerator for X86Generator {
     fn compile_function(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        self.compiler.local = matches!(opt, OptLevel::None | OptLevel::Template);
         let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             nanorust_template::compile_function(module, func).ok()
         } else {

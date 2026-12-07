@@ -7,7 +7,7 @@ use crate::lower::{
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
-use nanorust_codegen::{Allocation, Allocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
+use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, PReg, PRegSet, Reg, RegClass};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
@@ -64,6 +64,26 @@ pub fn machine_env() -> MachineEnv {
         order: [ints, floats],
         scratch: [None, None],
     }
+}
+
+pub fn local_machine_env() -> MachineEnv {
+    let ints = ALLOCATABLE_GPRS
+        .iter()
+        .copied()
+        .filter(|&gpr| gpr != Gpr::R11)
+        .map(gpr_preg)
+        .collect();
+    let floats = (0..XMM_COUNT - 1).map(xmm_preg).collect();
+    MachineEnv {
+        order: [ints, floats],
+        scratch: [Some(gpr_preg(Gpr::R11)), Some(xmm_preg(XMM_COUNT - 1))],
+    }
+}
+
+pub fn local_frameless_env() -> MachineEnv {
+    let mut env = local_machine_env();
+    env.order[RegClass::Int.index()].push(gpr_preg(Gpr::Rbp));
+    env
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,12 +197,16 @@ fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &
 }
 
 pub struct Compiler {
+    pub local: bool,
     pub stencil_writes: PRegSet,
     scratch: LowerScratch,
     emit_scratch: EmitScratch,
     env: MachineEnv,
     env_frameless: MachineEnv,
+    local_env: MachineEnv,
+    local_env_frameless: MachineEnv,
     allocator: Allocator,
+    local_allocator: LocalAllocator,
     allocation: Allocation,
     encoder: Encoder,
     frame: Frame,
@@ -197,12 +221,16 @@ impl Default for Compiler {
 impl Compiler {
     pub fn new() -> Compiler {
         Compiler {
+            local: false,
             stencil_writes: PRegSet::EMPTY,
             scratch: LowerScratch::default(),
             emit_scratch: EmitScratch::default(),
             env: machine_env(),
             env_frameless: frameless_env(),
+            local_env: local_machine_env(),
+            local_env_frameless: local_frameless_env(),
             allocator: Allocator::new(),
+            local_allocator: LocalAllocator::new(),
             allocation: Allocation::default(),
             encoder: Encoder::new(),
             frame: Frame::default(),
@@ -249,6 +277,7 @@ impl Compiler {
         stencil: Option<(&[u32], &StencilRewire)>,
     ) -> Lowered<CompiledCode> {
         let slot_markers = stencil.map(|(markers, _)| markers);
+        self.scratch.allow_tail_calls = stencil.is_none();
         let mut lowered = Lower::new(module, func, &mut self.scratch)?.lower_function()?;
         observe(Phase::Lowered);
         let mut stencil_env: Option<MachineEnv> = None;
@@ -277,13 +306,20 @@ impl Compiler {
             }
         }
         let realigned = lowered.outgoing_align > STACK_ALIGN_BYTES || lowered.slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
+        let use_local = self.local && stencil.is_none();
         let env = if realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer) {
-            &self.env
+            if use_local { &self.local_env } else { &self.env }
+        } else if use_local {
+            &self.local_env_frameless
         } else {
             &self.env_frameless
         };
         let env = stencil_env.as_ref().unwrap_or(env);
-        self.allocator.allocate(&lowered.func, env, &mut self.allocation);
+        if use_local {
+            self.local_allocator.allocate(&lowered.func, env, &mut self.allocation);
+        } else {
+            self.allocator.allocate(&lowered.func, env, &mut self.allocation);
+        }
         if stencil.is_some() {
             self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
         }
@@ -338,7 +374,8 @@ impl Compiler {
         for entry in &mut cfi {
             entry.0 = self.encoder.final_offset(entry.0);
         }
-        let mut call_sites = Vec::new();
+        let mut call_sites: Vec<CallSite> = Vec::new();
+        let mut any_landing_pad = false;
         if lowered.has_landing_pads {
             call_sites.reserve(self.emit_scratch.calls.len());
             for &(start, end, pad) in &self.emit_scratch.calls {
@@ -347,19 +384,34 @@ impl Compiler {
                 let landing_pad = if pad == LANDING_PAD_NONE {
                     None
                 } else {
-                    Some(self.encoder.label_offset(Label(pad)))
+                    any_landing_pad = true;
+                    let resolved = self.emit_scratch.forward_of(pad);
+                    Some(self.encoder.label_offset(Label(resolved)))
                 };
-                let action = if lowered.catch_pads.binary_search(&pad).is_ok() {
+                let action = if landing_pad.is_none() {
+                    Action::Cleanup
+                } else if lowered.catch_pads.binary_search(&pad).is_ok() {
                     Action::CatchAll
                 } else {
                     Action::Cleanup
                 };
+                if let Some(last) = call_sites.last_mut()
+                    && last.landing_pad == landing_pad
+                    && last.action == action
+                    && start >= last.start + last.length
+                {
+                    last.length = end - last.start;
+                    continue;
+                }
                 call_sites.push(CallSite {
                     start,
                     length: end - start,
                     landing_pad,
                     action,
                 });
+            }
+            if !any_landing_pad {
+                call_sites.clear();
             }
         }
         let relocs = self
@@ -373,7 +425,7 @@ impl Compiler {
                 addend: reloc.addend,
             })
             .collect();
-        let personality = lowered.has_landing_pads;
+        let personality = any_landing_pad;
         self.scratch.reclaim(lowered);
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
