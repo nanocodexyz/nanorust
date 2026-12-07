@@ -79,28 +79,36 @@ fn uleb_len(value: u64) -> usize {
 
 pub fn lsda_into(call_sites: &[CallSite], out: &mut Vec<u8>) {
     assert!(call_sites.len() <= CALL_SITE_COUNT_MAX);
-    let catches = call_sites
-        .iter()
-        .any(|site| site.landing_pad.is_some() && site.action == Action::CatchAll);
-    let fields = |site: &CallSite| {
+    let mut merged: Vec<[u64; 4]> = Vec::with_capacity(call_sites.len());
+    let mut catches = false;
+    for site in call_sites {
+        let lp = site.landing_pad.map_or(0, u64::from);
         let action = match (site.landing_pad, site.action) {
-            (Some(_), Action::CatchAll) => 1,
-            _ => 0,
+            (Some(_), Action::CatchAll) => {
+                catches = true;
+                1u64
+            }
+            _ => 0u64,
         };
-        [
-            u64::from(site.start),
-            u64::from(site.length),
-            site.landing_pad.map_or(0, u64::from),
-            action,
-        ]
-    };
-    let table_len: usize = call_sites
+        let start = u64::from(site.start);
+        let end = start + u64::from(site.length);
+        if let Some(prev) = merged.last_mut()
+            && prev[2] == lp
+            && prev[3] == action
+            && start >= prev[0] + prev[1]
+        {
+            prev[1] = end - prev[0];
+        } else {
+            merged.push([start, end - start, lp, action]);
+        }
+    }
+    let table_len: usize = merged
         .iter()
-        .map(|site| fields(site).iter().map(|&field| uleb_len(field)).sum::<usize>())
+        .map(|fields| fields.iter().map(|&field| uleb_len(field)).sum::<usize>())
         .sum();
     let table = |out: &mut Vec<u8>| {
-        for site in call_sites {
-            for field in fields(site) {
+        for fields in &merged {
+            for &field in fields {
                 uleb(out, field);
             }
         }
