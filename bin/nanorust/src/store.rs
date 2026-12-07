@@ -277,16 +277,18 @@ fn try_copy_and_patch_linux(
     patch: Option<(&[u64], &[u8], &[u8])>,
     abort: Option<&AtomicBool>,
     max_threads: usize,
+    preserve_permissions: bool,
 ) -> Option<io::Result<u64>> {
     use std::os::unix::io::AsRawFd;
     let src_file = match fs::File::open(source) {
         Ok(file) => file,
         Err(error) => return Some(Err(error)),
     };
-    let size = match src_file.metadata() {
-        Ok(meta) => meta.len(),
+    let src_meta = match src_file.metadata() {
+        Ok(meta) => meta,
         Err(error) => return Some(Err(error)),
     };
+    let size = src_meta.len();
     if let Some(expected) = expected_bytes
         && size != expected
     {
@@ -313,6 +315,9 @@ fn try_copy_and_patch_linux(
         if let Some((offsets, expected, replacement)) = patch
             && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
         {
+            return Some(Err(error));
+        }
+        if preserve_permissions && let Err(error) = dst_file.set_permissions(src_meta.permissions()) {
             return Some(Err(error));
         }
         return Some(Ok(size));
@@ -345,6 +350,9 @@ fn try_copy_and_patch_linux(
             if let Some((offsets, expected, replacement)) = patch
                 && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
             {
+                return Some(Err(error));
+            }
+            if preserve_permissions && let Err(error) = dst_file.set_permissions(src_meta.permissions()) {
                 return Some(Err(error));
             }
             return Some(Ok(size));
@@ -414,6 +422,14 @@ fn try_copy_and_patch_linux(
     } else {
         Ok(size)
     };
+    let outcome = match outcome {
+        Ok(copied) if preserve_permissions => dst_file.set_permissions(src_meta.permissions()).map(|()| copied),
+        other => other,
+    };
+    if outcome.is_err() {
+        drop(dst_file);
+        let _ = fs::remove_file(destination);
+    }
     Some(outcome)
 }
 
@@ -425,12 +441,13 @@ fn try_copy_and_patch_linux(
     _patch: Option<(&[u64], &[u8], &[u8])>,
     _abort: Option<&AtomicBool>,
     _max_threads: usize,
+    _preserve_permissions: bool,
 ) -> Option<io::Result<u64>> {
     None
 }
 
 pub fn copy_file_fast(source: &Path, destination: &Path) -> io::Result<u64> {
-    if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None, PARALLEL_COPY_THREADS_MAX) {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None, PARALLEL_COPY_THREADS_MAX, true) {
         return result;
     }
     fs::copy(source, destination)
@@ -444,7 +461,7 @@ fn copy_and_patch_file(
     abort: Option<&AtomicBool>,
     max_threads: usize,
 ) -> io::Result<u64> {
-    if let Some(result) = try_copy_and_patch_linux(source, destination, expected_bytes, patch, abort, max_threads) {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, expected_bytes, patch, abort, max_threads, false) {
         return result;
     }
     if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
