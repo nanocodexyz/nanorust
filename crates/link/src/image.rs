@@ -1,6 +1,8 @@
 use crate::ehframe::{EhFrame, NONE};
 use crate::elf::{self, align_up, put_u16, put_u32, put_u64};
+use crate::icf::{self, IcfMap};
 use crate::input::STATE_LIVE;
+use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, STRONG_REF, State};
 use crate::{FastMap, LinkError, state};
 
@@ -83,6 +85,7 @@ enum Synthetic {
     Dynamic,
     EhFrame,
     EhFrameHdr,
+    Merge,
     GrowText,
     GrowRodata,
     GrowData,
@@ -210,6 +213,10 @@ pub struct Image<'l, 'a> {
     global_got_tlsgd: Vec<u32>,
     global_got_tpoff: Vec<u32>,
     tls_ld_slot: u32,
+    merge: MergeTable,
+    merge_addr: u64,
+    merge_out_index: u32,
+    icf: IcfMap,
 }
 
 fn output_name(name: &[u8], kind: u32, flags: u64) -> &[u8] {
@@ -411,6 +418,10 @@ impl<'l, 'a> Image<'l, 'a> {
             global_got_tlsgd: Vec::new(),
             global_got_tpoff: Vec::new(),
             tls_ld_slot: u32::MAX,
+            merge: MergeTable::default(),
+            merge_addr: 0,
+            merge_out_index: u32::MAX,
+            icf: IcfMap::default(),
         }
     }
 
@@ -420,10 +431,13 @@ impl<'l, 'a> Image<'l, 'a> {
         mark: &mut dyn FnMut(&'static str),
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
+        let incremental = output.wants_incremental() && !self.linker.options.strip_all;
+        self.merge = MergeTable::build(self.linker);
+        self.icf = icf::fold(self.linker, self.frames, self.linker.options.icf, &self.merge);
         self.scan()?;
         mark("scan");
         self.dynamic_symbols();
-        self.layout(mark)?;
+        self.layout(incremental, mark)?;
         self.prepare_reloc_tables();
         mark("layout");
         let bytes = self.file_bytes;
@@ -432,7 +446,7 @@ impl<'l, 'a> Image<'l, 'a> {
             .map_err(LinkError::Output)?
         {
             mark("allocate");
-            if crate::par::threads() > 1 {
+            if incremental && crate::par::threads() > 1 {
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
                     let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
@@ -443,14 +457,18 @@ impl<'l, 'a> Image<'l, 'a> {
                 (relative_total, parts, state)
             } else {
                 let (relative_total, parts) = self.write_stream(sink, mark)?;
-                let state = self.state_serial(fingerprint).finish();
+                let state = if incremental {
+                    self.state_serial(fingerprint).finish()
+                } else {
+                    Vec::new()
+                };
                 (relative_total, parts, state)
             }
         } else {
             let out = output.buffer(&self.linker.options.output, bytes).map_err(LinkError::Output)?;
             assert_eq!(out.len() as u64, bytes);
             mark("allocate");
-            if crate::par::threads() > 1 {
+            if incremental && crate::par::threads() > 1 {
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
                     let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
@@ -461,51 +479,80 @@ impl<'l, 'a> Image<'l, 'a> {
                 (relative_total, parts, state)
             } else {
                 let (relative_total, parts) = self.write(out, mark)?;
-                let state = self.state_serial(fingerprint).finish();
+                let state = if incremental {
+                    self.state_serial(fingerprint).finish()
+                } else {
+                    Vec::new()
+                };
                 (relative_total, parts, state)
             }
         };
-        state::set_relative_total(&mut state, relative_total);
-        state::set_digests(&mut state, &parts);
-        mark("state");
+        if incremental {
+            state::set_relative_total(&mut state, relative_total);
+            state::set_digests(&mut state, &parts);
+            mark("state");
+        }
         Ok((bytes, state))
     }
 
     fn prepare_reloc_tables(&mut self) {
         let count = self.linker.symbols.len();
-        let mut values = vec![0u64; count];
-        let mut kinds = vec![GK_ZERO; count];
-        for id in 0..count {
-            let target = self.global_target(id as u32);
-            match target {
-                Target::Section { object, section, offset } => {
-                    let base = self.addresses[object as usize][section as usize];
-                    if base == u64::MAX {
-                        kinds[id] = GK_DISCARDED;
-                    } else {
-                        values[id] = base.wrapping_add(offset);
-                        kinds[id] = GK_SECTION;
+        const SYM_CHUNK: usize = 16384;
+        let chunks = count.div_ceil(SYM_CHUNK);
+        let parts: Vec<(Vec<u64>, Vec<u8>)> = crate::par::map(chunks, |chunk_index| {
+            let start = chunk_index * SYM_CHUNK;
+            let end = (start + SYM_CHUNK).min(count);
+            let mut local_values = vec![0u64; end - start];
+            let mut local_kinds = vec![GK_ZERO; end - start];
+            for id in start..end {
+                let pos = id - start;
+                let target = self.global_target(id as u32);
+                match target {
+                    Target::Section { object, section, offset } => {
+                        if self.merge.is_merged(object, section) {
+                            if let Some(addr) = self.merge.resolve(object, section, offset, self.merge_addr) {
+                                local_values[pos] = addr;
+                                local_kinds[pos] = GK_SECTION;
+                            } else {
+                                local_kinds[pos] = GK_DISCARDED;
+                            }
+                        } else {
+                            let base = self.addresses[object as usize][section as usize];
+                            if base == u64::MAX {
+                                local_kinds[pos] = GK_DISCARDED;
+                            } else {
+                                local_values[pos] = base.wrapping_add(offset);
+                                local_kinds[pos] = GK_SECTION;
+                            }
+                        }
+                    }
+                    Target::Synthetic(sym_id) => {
+                        local_values[pos] = self.synthetic_values.get(&sym_id).copied().unwrap_or(0);
+                        local_kinds[pos] = GK_SYNTHETIC;
+                    }
+                    Target::Shared(sym_id) => {
+                        local_values[pos] = self
+                            .plt_index
+                            .get(&sym_id)
+                            .map_or(0, |&slot| self.plt_addr + slot as u64 * PLT_ENTRY_BYTES);
+                        local_kinds[pos] = GK_SHARED;
+                    }
+                    Target::Absolute(value) => {
+                        local_values[pos] = value;
+                        local_kinds[pos] = GK_ABSOLUTE;
+                    }
+                    Target::Undefined(_) | Target::Zero => {
+                        local_kinds[pos] = GK_ZERO;
                     }
                 }
-                Target::Synthetic(sym_id) => {
-                    values[id] = self.synthetic_values.get(&sym_id).copied().unwrap_or(0);
-                    kinds[id] = GK_SYNTHETIC;
-                }
-                Target::Shared(sym_id) => {
-                    values[id] = self
-                        .plt_index
-                        .get(&sym_id)
-                        .map_or(0, |&slot| self.plt_addr + slot as u64 * PLT_ENTRY_BYTES);
-                    kinds[id] = GK_SHARED;
-                }
-                Target::Absolute(value) => {
-                    values[id] = value;
-                    kinds[id] = GK_ABSOLUTE;
-                }
-                Target::Undefined(_) | Target::Zero => {
-                    kinds[id] = GK_ZERO;
-                }
             }
+            (local_values, local_kinds)
+        });
+        let mut values = Vec::with_capacity(count);
+        let mut kinds = Vec::with_capacity(count);
+        for (lv, lk) in parts {
+            values.extend(lv);
+            kinds.extend(lk);
         }
         let mut dynsym = vec![0u32; count];
         for (&id, &index) in &self.dynsym_index {
@@ -757,7 +804,10 @@ impl<'l, 'a> Image<'l, 'a> {
         let count = object.symbol_count();
         let mut sections: Vec<(u32, bool)> = Vec::new();
         for section in 0..object.sections.len() {
-            if object.state[section] == STATE_LIVE {
+            if object.state[section] == STATE_LIVE
+                && !self.merge.is_merged(object_index as u32, section as u32)
+                && !self.icf.is_folded(object_index as u32, section as u32)
+            {
                 sections.push((section as u32, object.sections[section].flags & elf::SHF_WRITE != 0));
             }
         }
@@ -779,7 +829,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let frame = &self.frames[frame_index as usize];
             let table = object.relocations(frame.section);
             let data = object.data(frame.section);
-            for record in frame.records.iter().filter(|record| record.live) {
+            for record in frame.records.iter().filter(|record| record.live && !record.duplicate) {
                 for index in record.relocation_first..record.relocation_end {
                     self.scan_rela(object_index as u32, elf::rela_at(table, index as usize), data, false, &mut out)?;
                 }
@@ -788,7 +838,98 @@ impl<'l, 'a> Image<'l, 'a> {
         Ok(out)
     }
 
+    fn dedup_cies(&mut self) -> Result<(), LinkError> {
+        type CieRela = (u32, u32, i64, Target);
+        type CieKey = (Vec<u8>, Vec<CieRela>);
+        let mut canonical: FastMap<CieKey, u32> = FastMap::default();
+        let mut eh_bytes = 0u64;
+        let mut eh_fdes = 0u64;
+        let linker = self.linker;
+        for frame in self.frames.iter_mut() {
+            let file = &linker.objects[frame.object as usize];
+            let data = file.data(frame.section);
+            let table = file.relocations(frame.section);
+            for record in frame.records.iter_mut().filter(|record| record.live) {
+                if record.cie == NONE {
+                    let input = record.input as usize;
+                    let size = record.size as usize;
+                    let mut normalized = data[input + 4..input + size].to_vec();
+                    let mut relas = Vec::new();
+                    for index in record.relocation_first..record.relocation_end {
+                        let rela = elf::rela_at(table, index as usize);
+                        let delta = (rela.offset - record.input as u64) as usize;
+                        let width = relocation_bytes(rela.kind);
+                        if delta >= 4 && delta + width <= size {
+                            normalized[delta - 4..delta - 4 + width].fill(0);
+                        }
+                        let target = if rela.symbol == 0 {
+                            Target::Zero
+                        } else if let Some(id) = file.global(rela.symbol)
+                            && id != u32::MAX
+                        {
+                            match linker.symbols[id as usize].state {
+                                State::Defined { object, index } => {
+                                    let (shndx, value) = linker.objects[object as usize].symbol_shndx_value(index);
+                                    if shndx == elf::SHN_ABS {
+                                        Target::Absolute(value)
+                                    } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                                        Target::Section {
+                                            object,
+                                            section: shndx,
+                                            offset: value,
+                                        }
+                                    } else {
+                                        Target::Zero
+                                    }
+                                }
+                                State::Shared { .. } => Target::Shared(id),
+                                State::Synthetic => Target::Synthetic(id),
+                                State::Undefined => Target::Undefined(id),
+                            }
+                        } else {
+                            let (shndx, value) = file.symbol_shndx_value(rela.symbol);
+                            if shndx == elf::SHN_ABS {
+                                Target::Absolute(value)
+                            } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                                Target::Section {
+                                    object: frame.object,
+                                    section: shndx,
+                                    offset: value,
+                                }
+                            } else {
+                                Target::Zero
+                            }
+                        };
+                        relas.push((delta as u32, rela.kind, rela.addend, target));
+                    }
+                    let key = (normalized, relas);
+                    if let Some(&existing) = canonical.get(&key) {
+                        record.output = existing;
+                        record.duplicate = true;
+                    } else {
+                        record.output = eh_bytes as u32;
+                        record.duplicate = false;
+                        canonical.insert(key, record.output);
+                        eh_bytes += record.size as u64;
+                    }
+                } else {
+                    record.output = eh_bytes as u32;
+                    record.duplicate = false;
+                    eh_bytes += record.size as u64;
+                    eh_fdes += 1;
+                }
+            }
+        }
+        if eh_bytes + 4 > u32::MAX as u64 {
+            return Err(LinkError::Overflow(".eh_frame larger than 4 GiB".to_string()));
+        }
+        self.eh_bytes = if self.frames.is_empty() || eh_bytes == 0 { 0 } else { eh_bytes + 4 };
+        self.eh_fdes = eh_fdes;
+        Ok(())
+    }
+
     fn scan(&mut self) -> Result<(), LinkError> {
+        self.dedup_cies()?;
         let linker = self.linker;
         let mut frames_of: Vec<Vec<u32>> = vec![Vec::new(); linker.objects.len()];
         for (index, frame) in self.frames.iter().enumerate() {
@@ -820,22 +961,6 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
-        let mut eh_bytes = 0u64;
-        let mut eh_fdes = 0u64;
-        for frame in self.frames.iter_mut() {
-            for record in frame.records.iter_mut().filter(|record| record.live) {
-                record.output = eh_bytes as u32;
-                eh_bytes += record.size as u64;
-                if record.cie != NONE {
-                    eh_fdes += 1;
-                }
-            }
-        }
-        if eh_bytes + 4 > u32::MAX as u64 {
-            return Err(LinkError::Overflow(".eh_frame larger than 4 GiB".to_string()));
-        }
-        self.eh_bytes = if self.frames.is_empty() { 0 } else { eh_bytes + 4 };
-        self.eh_fdes = eh_fdes;
         if !undefined.is_empty() {
             if self.linker.options.shared {
                 return Err(LinkError::Unsupported(format!(
@@ -1001,6 +1126,9 @@ impl<'l, 'a> Image<'l, 'a> {
                 if object.state[section] != STATE_LIVE {
                     continue;
                 }
+                if self.merge.is_merged(object_index as u32, section as u32) || self.icf.is_folded(object_index as u32, section as u32) {
+                    continue;
+                }
                 let header = object.sections[section];
                 let name = output_name(object.section_name(section as u32), header.kind, header.flags);
                 if last == usize::MAX || groups[last].name != name {
@@ -1019,7 +1147,8 @@ impl<'l, 'a> Image<'l, 'a> {
                     };
                 }
                 let group = &mut groups[last];
-                group.align = group.align.max(header.align);
+                let align = self.icf.section_align(object_index as u32, section as u32, header.align);
+                group.align = group.align.max(align);
                 group.flags |= header.flags & SHF_EXCLUDE_ALLOC_MASK;
                 if header.kind != elf::SHT_NOBITS {
                     group.kind = header.kind;
@@ -1097,7 +1226,7 @@ impl<'l, 'a> Image<'l, 'a> {
 }
 
 impl<'l, 'a> Image<'l, 'a> {
-    fn layout(&mut self, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
+    fn layout(&mut self, incremental: bool, mark: &mut dyn FnMut(&'static str)) -> Result<(), LinkError> {
         self.collect();
         mark("layout_collect");
         let linker = self.linker;
@@ -1127,15 +1256,15 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let dynsym_bytes = self.dynsym_count() * elf::SYM_BYTES as u64;
         self.add_synthetic(b".dynsym", elf::SHT_DYNSYM, alloc, 8, dynsym_bytes, Synthetic::Dynsym);
-        self.add_synthetic(
-            b".gnu.version",
-            elf::SHT_GNU_VERSYM,
-            alloc,
-            2,
-            self.dynsym_count() * 2,
-            Synthetic::Versym,
-        );
         if !self.verneed.is_empty() {
+            self.add_synthetic(
+                b".gnu.version",
+                elf::SHT_GNU_VERSYM,
+                alloc,
+                2,
+                self.dynsym_count() * 2,
+                Synthetic::Versym,
+            );
             self.add_synthetic(
                 b".gnu.version_r",
                 elf::SHT_GNU_VERNEED,
@@ -1146,34 +1275,45 @@ impl<'l, 'a> Image<'l, 'a> {
             );
         }
         self.add_synthetic(b".gnu.hash", elf::SHT_GNU_HASH, alloc, 8, self.gnu_hash_bytes(), Synthetic::GnuHash);
-        self.plan_growth();
+        self.plan_growth(incremental);
         let rela_bytes = (self.section_dynamic + self.got_dynamic + self.growth.relas) * elf::RELA_BYTES as u64;
         self.add_synthetic(b".rela.dyn", elf::SHT_RELA, alloc, 8, rela_bytes, Synthetic::RelaDyn);
         let growth = self.growth;
-        self.add_synthetic(
-            b".nanorust.text",
-            elf::SHT_PROGBITS,
-            alloc | elf::SHF_EXECINSTR,
-            GROWTH_ALIGN_BYTES,
-            growth.text,
-            Synthetic::GrowText,
-        );
-        self.add_synthetic(
-            b".nanorust.rodata",
-            elf::SHT_PROGBITS,
-            alloc,
-            GROWTH_ALIGN_BYTES,
-            growth.rodata,
-            Synthetic::GrowRodata,
-        );
-        self.add_synthetic(
-            b".nanorust.data",
-            elf::SHT_PROGBITS,
-            alloc | write,
-            GROWTH_ALIGN_BYTES,
-            growth.data,
-            Synthetic::GrowData,
-        );
+        if growth.text != 0 {
+            self.add_synthetic(
+                b".nanorust.text",
+                elf::SHT_PROGBITS,
+                alloc | elf::SHF_EXECINSTR,
+                GROWTH_ALIGN_BYTES,
+                growth.text,
+                Synthetic::GrowText,
+            );
+        }
+        if growth.rodata != 0 {
+            self.add_synthetic(
+                b".nanorust.rodata",
+                elf::SHT_PROGBITS,
+                alloc,
+                GROWTH_ALIGN_BYTES,
+                growth.rodata,
+                Synthetic::GrowRodata,
+            );
+        }
+        if growth.data != 0 {
+            self.add_synthetic(
+                b".nanorust.data",
+                elf::SHT_PROGBITS,
+                alloc | write,
+                GROWTH_ALIGN_BYTES,
+                growth.data,
+                Synthetic::GrowData,
+            );
+        }
+        if !self.merge.bytes.is_empty() {
+            let align = self.merge.align;
+            let len = self.merge.bytes.len() as u64;
+            self.add_synthetic(b".rodata.merge", elf::SHT_PROGBITS, alloc, align, len, Synthetic::Merge);
+        }
         if !self.plt.is_empty() {
             let plt_bytes = self.plt.len() as u64 * PLT_ENTRY_BYTES;
             self.add_synthetic(
@@ -1249,8 +1389,12 @@ impl<'l, 'a> Image<'l, 'a> {
         self.command_line = command_line;
     }
 
-    fn plan_growth(&mut self) {
+    fn plan_growth(&mut self, incremental: bool) {
         self.mark_command_line();
+        if !incremental {
+            self.growth = Growth::default();
+            return;
+        }
         let linker = self.linker;
         let (mut text, mut rodata, mut data, mut fdes) = (0u64, 0u64, 0u64, 0u64);
         let mut totals = [0u64; 3];
@@ -1261,6 +1405,9 @@ impl<'l, 'a> Image<'l, 'a> {
             let (mut object_text, mut object_rodata, mut object_data) = (0u64, 0u64, 0u64);
             for (section, header) in object.sections.iter().enumerate() {
                 if object.state[section] != STATE_LIVE || header.flags & elf::SHF_TLS != 0 {
+                    continue;
+                }
+                if self.merge.is_merged(index as u32, section as u32) || self.icf.is_folded(index as u32, section as u32) {
                     continue;
                 }
                 let bytes = align_up(header.size, header.align);
@@ -1298,20 +1445,26 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         self.growth = Growth {
             text: align_up(
-                (GROWTH_FACTOR * text).max(totals[0] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                (GROWTH_FACTOR * text)
+                    .max(totals[0] / GROWTH_TOTAL_DIVISOR)
+                    .clamp(GROWTH_TEXT_MIN_BYTES, GROWTH_TEXT_MAX_BYTES),
                 GROWTH_ALIGN_BYTES,
             ),
             rodata: align_up(
-                (GROWTH_FACTOR * rodata).max(totals[1] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                (GROWTH_FACTOR * rodata)
+                    .max(totals[1] / GROWTH_TOTAL_DIVISOR)
+                    .clamp(GROWTH_RODATA_MIN_BYTES, GROWTH_RODATA_MAX_BYTES),
                 GROWTH_ALIGN_BYTES,
             ),
             data: align_up(
-                (GROWTH_FACTOR * data).max(totals[2] / GROWTH_TOTAL_DIVISOR).max(GROWTH_MIN_BYTES),
+                (GROWTH_FACTOR * data)
+                    .max(totals[2] / GROWTH_TOTAL_DIVISOR)
+                    .clamp(GROWTH_DATA_MIN_BYTES, GROWTH_DATA_MAX_BYTES),
                 GROWTH_ALIGN_BYTES,
             ),
-            fdes: (GROWTH_FACTOR * fdes).max(GROWTH_FDES_MIN),
-            relas: (GROWTH_FACTOR * data / 8).max(GROWTH_RELAS_MIN),
-            got: (self.got_slots / GROWTH_GOT_DIVISOR).max(GROWTH_GOT_MIN),
+            fdes: (GROWTH_FACTOR * fdes).clamp(GROWTH_FDES_MIN, GROWTH_FDES_MAX),
+            relas: (GROWTH_FACTOR * data / 8).clamp(GROWTH_RELAS_MIN, GROWTH_RELAS_MAX),
+            got: (self.got_slots / GROWTH_GOT_DIVISOR).clamp(GROWTH_GOT_MIN, GROWTH_GOT_MAX),
         };
     }
 
@@ -1359,9 +1512,8 @@ impl<'l, 'a> Image<'l, 'a> {
         if has(b".fini_array") {
             tags.extend_from_slice(&[elf::DT_FINI_ARRAY, elf::DT_FINI_ARRAYSZ]);
         }
-        tags.push(elf::DT_VERSYM);
         if !self.verneed.is_empty() {
-            tags.extend_from_slice(&[elf::DT_VERNEED, elf::DT_VERNEEDNUM]);
+            tags.extend_from_slice(&[elf::DT_VERSYM, elf::DT_VERNEED, elf::DT_VERNEEDNUM]);
         }
         if linker.options.bind_now {
             tags.push(elf::DT_FLAGS);
@@ -1380,7 +1532,8 @@ impl<'l, 'a> Image<'l, 'a> {
             let mut cursor = 0u64;
             for &(object, section) in &out.members {
                 let header = linker.objects[object as usize].sections[section as usize];
-                cursor = align_up(cursor, header.align);
+                let align = self.icf.section_align(object, section, header.align);
+                cursor = align_up(cursor, align);
                 self.addresses[object as usize][section as usize] = cursor;
                 self.out_index[object as usize][section as usize] = out_index as u32;
                 let step = if header.flags & elf::SHF_EXECINSTR != 0 && header.size > 0 && header.size < 5 {
@@ -1508,6 +1661,34 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         });
+        self.merge_addr = 0;
+        self.merge_out_index = u32::MAX;
+        for (out_index, out) in self.outputs.iter().enumerate() {
+            if out.synthetic == Synthetic::Merge {
+                self.merge_addr = out.address;
+                self.merge_out_index = out_index as u32;
+            }
+        }
+        if self.merge_out_index != u32::MAX {
+            for (object_index, row) in self.merge.map.iter().enumerate() {
+                for (section_index, &merged_id) in row.iter().enumerate() {
+                    if merged_id != u32::MAX {
+                        self.out_index[object_index][section_index] = self.merge_out_index;
+                    }
+                }
+            }
+        }
+        for (object_index, row) in self.icf.folded.iter().enumerate() {
+            for (section_index, &packed) in row.iter().enumerate() {
+                if packed != u64::MAX {
+                    let rep_obj = (packed >> 32) as usize;
+                    let rep_sec = packed as u32 as usize;
+                    self.addresses[object_index][section_index] = self.addresses[rep_obj][rep_sec];
+                    self.out_index[object_index][section_index] = self.out_index[rep_obj][rep_sec];
+                    self.section_slots[object_index][section_index] = self.section_slots[rep_obj][rep_sec];
+                }
+            }
+        }
         self.segments = self.program_headers(loads, relro, tls);
         assert_eq!(self.segments.len() as u64, self.phdr_count);
         for out in &self.outputs {
@@ -1560,6 +1741,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let file = &self.linker.objects[object as usize];
         let live = |shndx: u32| file.state[shndx as usize] == STATE_LIVE;
         if index < file.first_global {
+            if self.linker.options.discard_all {
+                return false;
+            }
             if !matches!(sym.kind(), elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_TLS)
                 || sym.name == 0
                 || !sym.regular()
@@ -1568,7 +1752,15 @@ impl<'l, 'a> Image<'l, 'a> {
                 return false;
             }
             let name = file.symbol_name(sym);
-            return !name.is_empty() && !name.starts_with(b".L");
+            if name.is_empty() || name.starts_with(b".L") {
+                return false;
+            }
+            if (self.linker.options.discard_locals || self.linker.options.strip_debug)
+                && (name.starts_with(b".l") || name.starts_with(b"$"))
+            {
+                return false;
+            }
+            return true;
         }
         let Some(id) = file.global(index) else { return false };
         if id == u32::MAX {
@@ -1634,6 +1826,9 @@ impl<'l, 'a> Image<'l, 'a> {
             strings[name..name + text.len()].copy_from_slice(text);
             let (shndx, mut value) = if sym.shndx == elf::SHN_ABS {
                 (elf::SHN_ABS as u16, sym.value)
+            } else if self.merge.is_merged(unit.object, sym.shndx) {
+                let addr = self.merge.resolve(unit.object, sym.shndx, sym.value, self.merge_addr).unwrap_or(0);
+                ((self.out_index[object_index][sym.shndx as usize] + 1) as u16, addr)
             } else {
                 let base = self.addresses[object_index][sym.shndx as usize];
                 (
@@ -1860,6 +2055,15 @@ impl<'l, 'a> Image<'l, 'a> {
     fn value(&self, target: Target) -> Result<u64, LinkError> {
         Ok(match target {
             Target::Section { object, section, offset } => {
+                if self.merge.is_merged(object, section) {
+                    return self
+                        .merge
+                        .resolve(object, section, offset, self.merge_addr)
+                        .ok_or_else(|| LinkError::Malformed {
+                            file: self.linker.name(self.linker.objects[object as usize].file),
+                            what: "relocation references a merged section out of range".to_string(),
+                        });
+                }
                 let base = self.addresses[object as usize][section as usize];
                 if base == u64::MAX {
                     let file = &self.linker.objects[object as usize];
@@ -1891,13 +2095,21 @@ impl<'l, 'a> Image<'l, 'a> {
 
 const WRITE_JOB_BYTES: u64 = 1 << 20;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 4;
-const GROWTH_TOTAL_DIVISOR: u64 = 1;
-const GROWTH_MIN_BYTES: u64 = 1 << 20;
-const GROWTH_FDES_MIN: u64 = 1024;
-const GROWTH_RELAS_MIN: u64 = 1024;
-const GROWTH_GOT_MIN: u32 = 1024;
-const GROWTH_GOT_DIVISOR: u32 = 8;
+const GROWTH_FACTOR: u64 = 2;
+const GROWTH_TOTAL_DIVISOR: u64 = 16;
+const GROWTH_TEXT_MIN_BYTES: u64 = 64 << 10;
+const GROWTH_RODATA_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_DATA_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
+const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
+const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
+const GROWTH_FDES_MIN: u64 = 256;
+const GROWTH_FDES_MAX: u64 = 16384;
+const GROWTH_RELAS_MIN: u64 = 256;
+const GROWTH_RELAS_MAX: u64 = 16384;
+const GROWTH_GOT_MIN: u32 = 256;
+const GROWTH_GOT_MAX: u32 = 8192;
+const GROWTH_GOT_DIVISOR: u32 = 16;
 
 #[derive(Clone, Copy, Default)]
 struct Growth {
@@ -2206,6 +2418,104 @@ impl<'l, 'a> Image<'l, 'a> {
             if shndx == elf::SHN_ABS {
                 (value as i64, GK_ABSOLUTE, u32::MAX, Target::Absolute(value))
             } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                if self.merge.is_merged(object, shndx) {
+                    let sym = file.symbol(rela.symbol);
+                    let (resolved, adjusted_addend) = if sym.kind() == elf::STT_SECTION {
+                        let addr = self
+                            .merge
+                            .resolve(object, shndx, rela.addend as u64, self.merge_addr)
+                            .ok_or_else(|| LinkError::Malformed {
+                                file: self.linker.name(file.file),
+                                what: "relocation references a merged section out of range".to_string(),
+                            })?;
+                        (addr, 0i64)
+                    } else {
+                        let addr = self
+                            .merge
+                            .resolve(object, shndx, value, self.merge_addr)
+                            .ok_or_else(|| LinkError::Malformed {
+                                file: self.linker.name(file.file),
+                                what: "relocation references a merged section out of range".to_string(),
+                            })?;
+                        (addr, rela.addend)
+                    };
+                    let (s, a) = (resolved as i64, adjusted_addend);
+                    let p = place as i64;
+                    let got_start = self.got_addr as i64;
+                    let target = Target::Section {
+                        object,
+                        section: shndx,
+                        offset: if sym.kind() == elf::STT_SECTION {
+                            rela.addend as u64
+                        } else {
+                            value
+                        },
+                    };
+                    let result = match rela.kind {
+                        R_X86_64_64 => {
+                            dynamics.relative.push(Dyn {
+                                offset: place,
+                                info: R_X86_64_RELATIVE as u64,
+                                addend: s.wrapping_add(a),
+                            });
+                            put_u64(bytes, at, s.wrapping_add(a) as u64);
+                            Ok(())
+                        }
+                        R_X86_64_32 => u32::try_from(s.wrapping_add(a))
+                            .map(|v| put_u32(bytes, at, v))
+                            .map_err(|_| self.overflow(object, rela)),
+                        R_X86_64_32S => i32::try_from(s.wrapping_add(a))
+                            .map(|v| put_u32(bytes, at, v as u32))
+                            .map_err(|_| self.overflow(object, rela)),
+                        R_X86_64_PC32 | R_X86_64_PLT32 => {
+                            let v = s.wrapping_add(a).wrapping_sub(p);
+                            if fits_i32(v) {
+                                put_u32(bytes, at, v as i32 as u32);
+                                Ok(())
+                            } else {
+                                Err(self.overflow(object, rela))
+                            }
+                        }
+                        R_X86_64_PC64 => {
+                            put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(p) as u64);
+                            Ok(())
+                        }
+                        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                            match relaxation(rela.kind, bytes, at as u64, true) {
+                                Relaxation::MovToLea => {
+                                    bytes[at - 2] = 0x8d;
+                                    let v = s.wrapping_add(a).wrapping_sub(p);
+                                    if fits_i32(v) {
+                                        put_u32(bytes, at, v as i32 as u32);
+                                        Ok(())
+                                    } else {
+                                        Err(self.overflow(object, rela))
+                                    }
+                                }
+                                _ => {
+                                    let slot = self.got_address(GotKey::Address(target)) as i64;
+                                    let v = slot.wrapping_add(a).wrapping_sub(p);
+                                    if fits_i32(v) {
+                                        put_u32(bytes, at, v as i32 as u32);
+                                        Ok(())
+                                    } else {
+                                        Err(self.overflow(object, rela))
+                                    }
+                                }
+                            }
+                        }
+                        R_X86_64_GOTOFF64 => {
+                            put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(got_start) as u64);
+                            Ok(())
+                        }
+                        _ => Err(LinkError::Unsupported(format!(
+                            "relocation kind {} against merged section",
+                            rela.kind
+                        ))),
+                    };
+                    result?;
+                    return Ok(s as u64);
+                }
                 let base = self.addresses[object as usize][shndx as usize];
                 if base == u64::MAX {
                     return Err(LinkError::Malformed {
@@ -2483,10 +2793,15 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut offset = 0u32;
         let mut jobs: Vec<EhJob> = Vec::new();
         for (frame_index, frame) in self.frames.iter().enumerate() {
-            let Some(first) = frame.records.iter().find(|record| record.live) else {
+            let Some(first) = frame.records.iter().find(|record| record.live && !record.duplicate) else {
                 continue;
             };
-            let last = frame.records.iter().rev().find(|record| record.live).unwrap_or(first);
+            let last = frame
+                .records
+                .iter()
+                .rev()
+                .find(|record| record.live && !record.duplicate)
+                .unwrap_or(first);
             let (start, end) = (first.output, last.output + last.size);
             let (_, tail) = std::mem::take(&mut rest).split_at_mut((start - offset) as usize);
             let (bytes, tail) = tail.split_at_mut((end - start) as usize);
@@ -2526,6 +2841,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut fdes = Vec::new();
         let mut dynamics = Dynamics::default();
         for record in frame.records.iter().filter(|record| record.live) {
+            if record.duplicate {
+                continue;
+            }
             let at = (record.output - start) as usize;
             let address = eh_address + record.output as u64;
             let input = record.input as usize;
@@ -2847,6 +3165,12 @@ impl<'l, 'a> Image<'l, 'a> {
         let (interp, interp_bytes) = self.synthetic_address(Synthetic::Interp);
         if interp_bytes != 0 {
             out.range_mut(interp, interpreter.len()).copy_from_slice(interpreter.as_bytes());
+        }
+        if !self.merge.bytes.is_empty() {
+            let (addr, size) = self.synthetic_address(Synthetic::Merge);
+            if size != 0 {
+                out.range_mut(addr, self.merge.bytes.len()).copy_from_slice(&self.merge.bytes);
+            }
         }
         self.write_dynsym(out);
         let (dynstr, dynstr_size) = self.synthetic_address(Synthetic::Dynstr);
@@ -3402,8 +3726,23 @@ impl<'l, 'a> Image<'l, 'a> {
                 .range_mut(note + NOTE_HEADER_BYTES as u64, BUILD_ID_BYTES)
                 .copy_from_slice(&id);
         }
-        for span in &spans.0 {
-            sink.write_at(span.start, &span.bytes).map_err(LinkError::Output)?;
+        let mut write_tasks: Vec<(usize, usize, usize)> = Vec::new();
+        for (s_idx, span) in spans.0.iter().enumerate() {
+            let mut pos = 0usize;
+            while pos < span.bytes.len() {
+                let end = (pos + DIGEST_CHUNK_BYTES).min(span.bytes.len());
+                write_tasks.push((s_idx, pos, end));
+                pos = end;
+            }
+        }
+        let write_results: Vec<Result<(), LinkError>> = crate::par::map(write_tasks.len(), |i| {
+            let (s_idx, pos, end) = write_tasks[i];
+            let span = &spans.0[s_idx];
+            sink.write_at(span.start + pos as u64, &span.bytes[pos..end])
+                .map_err(LinkError::Output)
+        });
+        for res in write_results {
+            res?;
         }
         mark("build_id");
         Ok((relative_total, parts))
@@ -3597,6 +3936,12 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut groups: Vec<u64> = Vec::new();
         let mut functions: Vec<state::FunctionRecord> = Vec::new();
         let mut wanted = vec![false; linker.symbols.len()];
+        for &id in &self.imports {
+            wanted[id as usize] = true;
+        }
+        for &id in &self.exports {
+            wanted[id as usize] = true;
+        }
         let mut per_object = per_object.into_iter();
         for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
             let mut record = state::NONE;

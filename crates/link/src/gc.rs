@@ -13,6 +13,7 @@ const SHARE_IDLE_MIN: usize = 8;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
+    let strip_debug = linker.options.strip_debug || linker.options.strip_all;
     crate::par::for_each_mut(&mut linker.objects, |_, object| {
         for index in 0..object.sections.len() {
             if object.state[index] == STATE_DISCARDED {
@@ -20,7 +21,7 @@ pub fn classify(linker: &mut Linker) {
             }
             let section = object.sections[index];
             if section.flags & elf::SHF_ALLOC == 0 {
-                object.state[index] = if object.name_is(index as u32, b".rustc") {
+                object.state[index] = if !strip_debug && object.name_is(index as u32, b".rustc") {
                     initial
                 } else {
                     STATE_IGNORED

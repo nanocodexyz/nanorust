@@ -13,6 +13,7 @@ use crate::state::{self, Header, InputRecord, State, SymbolRecord};
 use crate::{FastMap, Files, Outcome, OutputFile};
 
 const GOT_ENTRY_BYTES: u64 = 8;
+const PLT_STUB_BYTES: u64 = 16;
 const NOTE_DESC_OFFSET: usize = 16;
 const R_X86_64_DTPMOD64: u32 = 16;
 const R_X86_64_TPOFF64: u32 = 18;
@@ -111,16 +112,30 @@ impl Patcher<'_, '_> {
                 }
             },
             R_X86_64_PC32 | R_X86_64_PLT32 => {
-                if shared && s == 0 {
-                    return None;
-                }
-                write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(p))
+                let target = if shared && s == 0 {
+                    let Resolved::Shared { dynsym, .. } = resolved else {
+                        return None;
+                    };
+                    if dynsym == state::NONE {
+                        return None;
+                    }
+                    self.plt_or_new(record?, dynsym)? as i64
+                } else {
+                    s
+                };
+                write_i32(bytes, at, target.wrapping_add(a).wrapping_sub(p))
             }
             R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
                 let local = matches!(resolved, Resolved::Address(_));
                 match relaxation(kind, bytes, at as u64, local) {
                     Relaxation::None => {
-                        let got = self.got_or_new(record?, resolved)?;
+                        let got = match record {
+                            Some(rec) => self.got_or_new(rec, resolved)?,
+                            None => match resolved {
+                                Resolved::Address(addr) => self.got_for_address(addr)?,
+                                _ => return None,
+                            },
+                        };
                         write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
                     }
                     relaxed => relax(relaxed, bytes, at, s.wrapping_add(a).wrapping_sub(p)).ok(),
@@ -187,6 +202,9 @@ struct Patcher<'s, 'a> {
     new_slots: std::cell::RefCell<Vec<(u32, Resolved, u64)>>,
     tls_assigned: std::cell::RefCell<FastMap<(u64, u64, bool), u32>>,
     new_tls_slots: std::cell::RefCell<Vec<(u32, Resolved, bool)>>,
+    text_used: std::cell::Cell<u64>,
+    plt_assigned: std::cell::RefCell<FastMap<u32, u64>>,
+    new_plts: std::cell::RefCell<Vec<(u64, u64)>>,
 }
 
 struct Changed<'a> {
@@ -262,6 +280,41 @@ impl<'s, 'a> Patcher<'s, 'a> {
         Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
     }
 
+    fn got_for_address(&self, address: u64) -> Option<i64> {
+        let key = (0u64, address);
+        let slot = self.assigned.borrow().get(&key).copied();
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                let slot = self.got_used.get();
+                if slot >= self.header.got_capacity {
+                    return None;
+                }
+                self.got_used.set(slot + 1);
+                self.assigned.borrow_mut().insert(key, slot);
+                self.new_slots.borrow_mut().push((slot, Resolved::Address(address), 0));
+                slot
+            }
+        };
+        Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
+    }
+
+    fn plt_or_new(&self, record: SymbolRecord, dynsym: u32) -> Option<u64> {
+        if let Some(&stub) = self.plt_assigned.borrow().get(&dynsym) {
+            return Some(stub);
+        }
+        let got = self.got_or_new(record, Resolved::Shared { plt: 0, dynsym })? as u64;
+        let offset = align_up(self.text_used.get(), PLT_STUB_BYTES);
+        if offset + PLT_STUB_BYTES > self.header.grow_text[1] {
+            return None;
+        }
+        self.text_used.set(offset + PLT_STUB_BYTES);
+        let stub = self.header.grow_text[0] + offset;
+        self.plt_assigned.borrow_mut().insert(dynsym, stub);
+        self.new_plts.borrow_mut().push((stub, got));
+        Some(stub)
+    }
+
     fn got(&self, slot: u32) -> Option<i64> {
         if slot == state::NONE || slot >= self.header.got_slots {
             return None;
@@ -299,6 +352,9 @@ impl<'s, 'a> Patcher<'s, 'a> {
             ));
         }
         region[2] = offset + size;
+        if class == 0 {
+            self.text_used.set(region[2]);
+        }
         Ok(region[0] + offset)
     }
 
@@ -935,6 +991,18 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         patcher.frames(changed, &definitions, &mut cache, owner, &mut patch)?;
     }
     patcher.trampolines(changed, &mut patch)?;
+    patcher.header.grow_text[2] = patcher.text_used.get();
+    for (stub_addr, got_addr) in patcher.new_plts.borrow().iter().copied() {
+        let disp = got_addr as i64 - (stub_addr as i64 + 6);
+        if !fits_i32(disp) {
+            return Err("synthetic PLT stub displacement out of range".to_string());
+        }
+        let mut stub = [0xccu8; PLT_STUB_BYTES as usize];
+        stub[0] = 0xff;
+        stub[1] = 0x25;
+        put_u32(&mut stub, 2, disp as i32 as u32);
+        patch.push_write(stub_addr, &stub);
+    }
     for (slot, resolved, offset) in patcher.new_slots.borrow().iter().copied() {
         let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
         let value = match resolved {
@@ -1173,6 +1241,9 @@ pub fn try_patch(
         new_slots: std::cell::RefCell::new(Vec::new()),
         tls_assigned: std::cell::RefCell::new(FastMap::default()),
         new_tls_slots: std::cell::RefCell::new(Vec::new()),
+        text_used: std::cell::Cell::new(old.header.grow_text[2]),
+        plt_assigned: std::cell::RefCell::new(FastMap::default()),
+        new_plts: std::cell::RefCell::new(Vec::new()),
     };
     if !changed.is_empty() {
         let object_bytes = |index: usize| identities[index].0[0];
@@ -1296,6 +1367,9 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         new_slots: std::cell::RefCell::new(Vec::new()),
         tls_assigned: std::cell::RefCell::new(FastMap::default()),
         new_tls_slots: std::cell::RefCell::new(Vec::new()),
+        text_used: std::cell::Cell::new(old.header.grow_text[2]),
+        plt_assigned: std::cell::RefCell::new(FastMap::default()),
+        new_plts: std::cell::RefCell::new(Vec::new()),
     };
     let mut entries = vec![Changed {
         object: parsed,

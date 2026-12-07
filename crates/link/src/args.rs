@@ -6,6 +6,13 @@ pub enum Machine {
     Aarch64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icf {
+    None,
+    Safe,
+    All,
+}
+
 #[derive(Clone, Debug)]
 pub enum InputKind {
     Path(String),
@@ -40,6 +47,10 @@ pub struct Options {
     pub relro: bool,
     pub execstack: bool,
     pub strip_all: bool,
+    pub strip_debug: bool,
+    pub discard_locals: bool,
+    pub discard_all: bool,
+    pub icf: Icf,
     pub export_dynamic: bool,
     pub undefined: Vec<String>,
     pub runpath: Vec<String>,
@@ -90,6 +101,10 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         relro: false,
         execstack: false,
         strip_all: false,
+        strip_debug: false,
+        discard_locals: false,
+        discard_all: false,
+        icf: Icf::None,
         export_dynamic: false,
         undefined: Vec::new(),
         runpath: Vec::new(),
@@ -150,7 +165,16 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
                     .map_err(|_| LinkError::Usage(format!("invalid --threads value {value}")))?;
                 options.threads = Some(parsed.max(1));
             }
-            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-icf" | "-sysroot" | "-build-id-style" | "-exclude-libs" => {
+            "-icf" => {
+                let value = take(inline)?;
+                options.icf = match value.as_str() {
+                    "none" => Icf::None,
+                    "safe" => Icf::Safe,
+                    "all" => Icf::All,
+                    _ => return Err(LinkError::Usage(format!("invalid --icf value {value}"))),
+                };
+            }
+            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-sysroot" | "-build-id-style" | "-exclude-libs" => {
                 take(inline)?;
             }
             "-pie" | "-pic-executable" => options.pie = true,
@@ -184,6 +208,10 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             "-no-eh-frame-hdr" => options.eh_frame_hdr = false,
             "-build-id" => options.build_id = inline.as_deref() != Some("none"),
             "-s" | "-strip-all" => options.strip_all = true,
+            "-S" | "-strip-debug" => options.strip_debug = true,
+            "-X" | "-discard-locals" => options.discard_locals = true,
+            "-x" | "-discard-all" => options.discard_all = true,
+            "-no-icf" => options.icf = Icf::None,
             "-E" | "-export-dynamic" => options.export_dynamic = true,
             "-no-export-dynamic" => options.export_dynamic = false,
             "-v" | "-version" | "-V" => options.print_version = true,
@@ -191,18 +219,12 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             | "-("
             | "-end-group"
             | "-)"
-            | "-S"
-            | "-strip-debug"
             | "-nostdlib"
             | "-fatal-warnings"
             | "-no-fatal-warnings"
             | "-color-diagnostics"
             | "-sort-common"
             | "-no-allow-shlib-undefined"
-            | "-X"
-            | "-discard-locals"
-            | "-x"
-            | "-discard-all"
             | "-warn-common"
             | "-no-undefined-version"
             | "-undefined-version"

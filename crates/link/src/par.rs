@@ -48,6 +48,7 @@ struct Job {
     run: unsafe fn(*const (), usize),
     ctx: *const (),
     count: usize,
+    chunk: usize,
     next: AtomicUsize,
     pending: AtomicUsize,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
@@ -112,12 +113,16 @@ fn worker_loop(slot: &'static WorkerSlot) {
         seen = current;
         let job = unsafe { &*slot.job.load(Ordering::Relaxed) };
         let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let chunk = job.chunk;
             loop {
-                let index = job.next.fetch_add(1, Ordering::Relaxed);
-                if index >= job.count {
+                let start = job.next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= job.count {
                     break;
                 }
-                unsafe { (job.run)(job.ctx, index) };
+                let end = (start + chunk).min(job.count);
+                for index in start..end {
+                    unsafe { (job.run)(job.ctx, index) };
+                }
             }
         }));
         if let Err(payload) = outcome {
@@ -211,6 +216,7 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
         run: trampoline::<F>,
         ctx: (&work as *const F) as *const (),
         count,
+        chunk: (count / (workers * 8)).clamp(1, 64),
         next: AtomicUsize::new(0),
         pending: AtomicUsize::new(bg),
         panic: Mutex::new(None),
@@ -225,12 +231,16 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
         }
     }
     let local = catch_unwind(AssertUnwindSafe(|| {
+        let chunk = job.chunk;
         loop {
-            let index = job.next.fetch_add(1, Ordering::Relaxed);
-            if index >= count {
+            let start = job.next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= count {
                 break;
             }
-            work(index);
+            let end = (start + chunk).min(count);
+            for index in start..end {
+                work(index);
+            }
         }
     }));
     let mut spins = 0usize;

@@ -4,9 +4,11 @@ mod ehframe;
 mod elf;
 mod fnid;
 mod gc;
+mod icf;
 mod image;
 mod input;
 mod load;
+mod merge;
 mod par;
 mod patch;
 mod resolve;
@@ -18,7 +20,7 @@ pub use image::build_id_holds;
 pub use patch::{DeltaPatch, patch_delta, state_path};
 pub use state::IDENTITY_BYTES;
 
-pub use args::{Machine, Options};
+pub use args::{Icf, Machine, Options};
 pub use load::{Loaded, load_objects, load_objects_from, redirect};
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +49,10 @@ pub trait OutputSink: Sync {
 
 pub trait OutputFile {
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String>;
+
+    fn wants_incremental(&self) -> bool {
+        true
+    }
 
     fn create_stream(&mut self, _path: &str, _bytes: u64) -> Result<Option<&dyn OutputSink>, String> {
         Ok(None)
@@ -216,12 +222,14 @@ pub fn link(
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
     }
     par::set_threads(options.threads);
-    match patch::try_patch(arguments, &options, files, output, mark) {
-        Ok(outcome) => {
-            mark("patch");
-            return Ok(outcome);
+    if output.wants_incremental() && !options.strip_all {
+        match patch::try_patch(arguments, &options, files, output, mark) {
+            Ok(outcome) => {
+                mark("patch");
+                return Ok(outcome);
+            }
+            Err(why) => notes.push(format!("full link: {why}")),
         }
-        Err(why) => notes.push(format!("full link: {why}")),
     }
     let mut linker = resolve::Linker::new(&options, files);
     linker.load(mark)?;

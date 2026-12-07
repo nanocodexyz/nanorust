@@ -280,11 +280,10 @@ fn advance(delta: u32, out: &mut Vec<u8>) {
     }
 }
 
-fn finish_entry(entry: &mut Vec<u8>) {
-    let body = entry.len() - 4;
-    let padded = body.div_ceil(8) * 8;
-    entry.resize(4 + padded, 0);
-    let length = padded as u32;
+fn finish_entry(entry: &mut Vec<u8>, align: usize) {
+    let total = entry.len().next_multiple_of(align);
+    entry.resize(total, 0);
+    let length = (total - 4) as u32;
     entry[..4].copy_from_slice(&length.to_le_bytes());
 }
 
@@ -563,8 +562,8 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
                 for &cfi in &conventions.initial {
                     encode_cfi(object, frame, cfi, conventions.data_align, &mut entry)?;
                 }
-                finish_entry(&mut entry);
-                let at = object.append(eh_frame, &entry, 4);
+                finish_entry(&mut entry, conventions.pointer_bytes as usize);
+                let at = object.append(eh_frame, &entry, conventions.pointer_bytes);
                 if let (Some(personality), Some(field)) = (frame.personality, personality_field) {
                     let target = personality_pointer(object, personality, &mut refs);
                     let kind = if darwin { RelocKind::PointerToGotPc32 } else { RelocKind::Pc32 };
@@ -589,7 +588,7 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
                 at
             }
         };
-        let fde_at = crate::align_up(object.sections[eh_frame.index()].bytes.len() as u64, 4);
+        let fde_at = crate::align_up(object.sections[eh_frame.index()].bytes.len() as u64, conventions.pointer_bytes);
         entry.clear();
         entry.resize(4, 0);
         let cie_pointer = (fde_at + 4 - cie_at) as u32;
@@ -616,8 +615,8 @@ pub(crate) fn lower_frames_in(object: &mut Object) -> Result<(), ObjectError> {
             location = offset;
             encode_cfi(object, frame, cfi, conventions.data_align, &mut entry)?;
         }
-        finish_entry(&mut entry);
-        let at = object.append(eh_frame, &entry, 4);
+        finish_entry(&mut entry, conventions.pointer_bytes as usize);
+        let at = object.append(eh_frame, &entry, conventions.pointer_bytes);
         assert_eq!(at, fde_at);
         let begin = local_alias(object, frame.function, &mut aliases);
         object.add_relocation(

@@ -1,0 +1,519 @@
+use crate::args::Icf;
+use crate::ehframe::{self, EhFrame, NONE};
+use crate::elf;
+use crate::input::STATE_LIVE;
+use crate::merge::MergeTable;
+use crate::resolve::{EXPORT, Linker, State};
+use crate::{FastHasher, FastMap};
+use std::hash::Hasher;
+
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_PLT32: u32 = 4;
+const REFINE_ROUNDS_MAX: usize = 12;
+
+#[derive(Default)]
+pub struct IcfMap {
+    pub folded: Vec<Vec<u64>>,
+    pub align: Vec<Vec<u64>>,
+}
+
+impl IcfMap {
+    pub fn empty(linker: &Linker) -> IcfMap {
+        IcfMap {
+            folded: linker.objects.iter().map(|o| vec![u64::MAX; o.sections.len()]).collect(),
+            align: linker.objects.iter().map(|o| vec![0; o.sections.len()]).collect(),
+        }
+    }
+
+    pub fn is_folded(&self, object: u32, section: u32) -> bool {
+        self.folded
+            .get(object as usize)
+            .and_then(|row| row.get(section as usize))
+            .is_some_and(|&v| v != u64::MAX)
+    }
+
+    pub fn section_align(&self, object: u32, section: u32, default: u64) -> u64 {
+        let raised = self
+            .align
+            .get(object as usize)
+            .and_then(|row| row.get(section as usize))
+            .copied()
+            .unwrap_or(0);
+        default.max(raised)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    object: u32,
+    section: u32,
+    lsda: u32,
+    is_exec: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelocTarget {
+    Candidate { class: u32, offset: u64 },
+    Section { object: u32, section: u32, offset: u64 },
+    Global(u32),
+    Absolute(u64),
+    Zero,
+}
+
+fn direct_branch(data: &[u8], offset: u64) -> bool {
+    let at = offset as usize;
+    if at >= 1 && matches!(data.get(at - 1), Some(0xe8 | 0xe9)) {
+        return true;
+    }
+    if at >= 2 && data.get(at - 2) == Some(&0x0f) && matches!(data.get(at - 1), Some(0x80..=0x8f)) {
+        return true;
+    }
+    false
+}
+
+fn resolve_symbol_section(linker: &Linker, object_index: usize, sym_index: u32) -> Option<(u32, u32)> {
+    let object = &linker.objects[object_index];
+    if sym_index == 0 {
+        return None;
+    }
+    if sym_index < object.first_global {
+        let shndx = object.symbol_shndx(sym_index);
+        if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+            Some((object_index as u32, shndx))
+        } else {
+            None
+        }
+    } else if let Some(id) = object.global(sym_index)
+        && id != u32::MAX
+        && let State::Defined {
+            object: def_obj,
+            index: def_sym,
+        } = linker.symbols[id as usize].state
+    {
+        let shndx = linker.objects[def_obj as usize].symbol_shndx(def_sym);
+        if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+            Some((def_obj, shndx))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn reloc_target(linker: &Linker, object_index: u32, rela: elf::Rela, cand_of: &[Vec<u32>], class_of: &[u32]) -> RelocTarget {
+    let object = &linker.objects[object_index as usize];
+    if rela.symbol == 0 {
+        return RelocTarget::Zero;
+    }
+    if let Some(id) = object.global(rela.symbol)
+        && id != u32::MAX
+    {
+        if let State::Defined {
+            object: def_obj,
+            index: def_sym,
+        } = linker.symbols[id as usize].state
+        {
+            let (shndx, value) = linker.objects[def_obj as usize].symbol_shndx_value(def_sym);
+            if shndx == elf::SHN_ABS {
+                return RelocTarget::Absolute(value);
+            }
+            if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                let cid = cand_of[def_obj as usize][shndx as usize];
+                if cid != u32::MAX {
+                    return RelocTarget::Candidate {
+                        class: class_of[cid as usize],
+                        offset: value,
+                    };
+                }
+                return RelocTarget::Section {
+                    object: def_obj,
+                    section: shndx,
+                    offset: value,
+                };
+            }
+            return RelocTarget::Zero;
+        }
+        return RelocTarget::Global(id);
+    }
+    let (shndx, value) = object.symbol_shndx_value(rela.symbol);
+    if shndx == elf::SHN_ABS {
+        RelocTarget::Absolute(value)
+    } else if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+        let cid = cand_of[object_index as usize][shndx as usize];
+        if cid != u32::MAX {
+            RelocTarget::Candidate {
+                class: class_of[cid as usize],
+                offset: value,
+            }
+        } else {
+            RelocTarget::Section {
+                object: object_index,
+                section: shndx,
+                offset: value,
+            }
+        }
+    } else {
+        RelocTarget::Zero
+    }
+}
+
+fn hash_target(hasher: &mut FastHasher, target: RelocTarget) {
+    match target {
+        RelocTarget::Candidate { class, offset } => {
+            hasher.write_u8(1);
+            hasher.write_u32(class);
+            hasher.write_u64(offset);
+        }
+        RelocTarget::Section { object, section, offset } => {
+            hasher.write_u8(2);
+            hasher.write_u32(object);
+            hasher.write_u32(section);
+            hasher.write_u64(offset);
+        }
+        RelocTarget::Global(id) => {
+            hasher.write_u8(3);
+            hasher.write_u32(id);
+        }
+        RelocTarget::Absolute(val) => {
+            hasher.write_u8(4);
+            hasher.write_u64(val);
+        }
+        RelocTarget::Zero => {
+            hasher.write_u8(5);
+        }
+    }
+}
+
+fn sections_equal(linker: &Linker, a: Candidate, b: Candidate, cand_of: &[Vec<u32>], class_of: &[u32]) -> bool {
+    if a.is_exec != b.is_exec {
+        return false;
+    }
+    let oa = &linker.objects[a.object as usize];
+    let ob = &linker.objects[b.object as usize];
+    if oa.data(a.section) != ob.data(b.section) {
+        return false;
+    }
+    let lsda_a: &[u8] = if a.lsda != NONE { oa.data(a.lsda) } else { &[] };
+    let lsda_b: &[u8] = if b.lsda != NONE { ob.data(b.lsda) } else { &[] };
+    if (a.lsda != NONE) != (b.lsda != NONE) || lsda_a != lsda_b {
+        return false;
+    }
+    let ra = oa.relocations(a.section);
+    let rb = ob.relocations(b.section);
+    if ra.len() != rb.len() {
+        return false;
+    }
+    let ca = ra.as_chunks::<{ elf::RELA_BYTES }>().0;
+    let cb = rb.as_chunks::<{ elf::RELA_BYTES }>().0;
+    for (ea, eb) in ca.iter().zip(cb.iter()) {
+        let xa = elf::rela_at(ea, 0);
+        let xb = elf::rela_at(eb, 0);
+        if xa.offset != xb.offset || xa.kind != xb.kind || xa.addend != xb.addend {
+            return false;
+        }
+        if reloc_target(linker, a.object, xa, cand_of, class_of) != reloc_target(linker, b.object, xb, cand_of, class_of) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, merge: &MergeTable) -> IcfMap {
+    let mut result = IcfMap::empty(linker);
+    if mode == Icf::None {
+        return result;
+    }
+    let obj_count = linker.objects.len();
+    let mut excluded: Vec<Vec<bool>> = linker.objects.iter().map(|o| vec![false; o.sections.len()]).collect();
+    let mut lsda_of: Vec<Vec<u32>> = linker.objects.iter().map(|o| vec![NONE; o.sections.len()]).collect();
+    let mut fde_seen: Vec<Vec<bool>> = linker.objects.iter().map(|o| vec![false; o.sections.len()]).collect();
+    for frame in frames.iter() {
+        let object = &linker.objects[frame.object as usize];
+        let table = object.relocations(frame.section);
+        for record in frame.records.iter().filter(|r| r.live && r.cie != NONE && r.target != NONE) {
+            let sec = record.target as usize;
+            if fde_seen[frame.object as usize][sec] {
+                excluded[frame.object as usize][sec] = true;
+                continue;
+            }
+            fde_seen[frame.object as usize][sec] = true;
+            if record.relocation_end > record.relocation_first + 1 {
+                if record.relocation_end > record.relocation_first + 2 {
+                    excluded[frame.object as usize][sec] = true;
+                    continue;
+                }
+                let lsda_rela = elf::rela_at(table, (record.relocation_first + 1) as usize);
+                if lsda_rela.symbol < object.first_global {
+                    let sym = object.symbol(lsda_rela.symbol);
+                    if sym.regular() && sym.value == 0 && lsda_rela.addend == 0 && object.relocations(sym.shndx).is_empty() {
+                        lsda_of[frame.object as usize][sec] = sym.shndx;
+                    } else {
+                        excluded[frame.object as usize][sec] = true;
+                    }
+                } else {
+                    excluded[frame.object as usize][sec] = true;
+                }
+            }
+        }
+    }
+    let mut synthetic_bounds: Vec<&[u8]> = Vec::new();
+    for symbol in &linker.symbols {
+        if symbol.state == State::Synthetic {
+            if let Some(name) = symbol.name.strip_prefix(b"__start_") {
+                synthetic_bounds.push(name);
+            } else if let Some(name) = symbol.name.strip_prefix(b"__stop_") {
+                synthetic_bounds.push(name);
+            }
+        }
+        if let State::Defined { object, index } = symbol.state {
+            let is_entry = symbol.name == linker.options.entry.as_bytes();
+            let is_export = symbol.flags & EXPORT != 0 || linker.options.export_dynamic;
+            if is_entry || is_export {
+                let shndx = linker.objects[object as usize].symbol_shndx(index);
+                if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
+                    excluded[object as usize][shndx as usize] = true;
+                }
+            }
+        }
+    }
+    if mode == Icf::Safe {
+        let taken = crate::par::map(obj_count, |object_index| {
+            let object = &linker.objects[object_index];
+            let mut marked: Vec<(u32, u32)> = Vec::new();
+            for section_index in 0..object.sections.len() {
+                if object.state[section_index] != STATE_LIVE {
+                    continue;
+                }
+                let header = object.sections[section_index];
+                let exec = header.flags & elf::SHF_EXECINSTR != 0;
+                let data = object.data(section_index as u32);
+                let table = object.relocations(section_index as u32);
+                for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
+                    let rela = elf::rela_at(chunk, 0);
+                    if rela.kind == R_X86_64_NONE {
+                        continue;
+                    }
+                    let safe_call = rela.kind == R_X86_64_PLT32 || (rela.kind == R_X86_64_PC32 && exec && direct_branch(data, rela.offset));
+                    if !safe_call && let Some((target_obj, target_sec)) = resolve_symbol_section(linker, object_index, rela.symbol) {
+                        marked.push((target_obj, target_sec));
+                    }
+                }
+            }
+            marked
+        });
+        for batch in taken {
+            for (object_index, section_index) in batch {
+                excluded[object_index as usize][section_index as usize] = true;
+            }
+        }
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut cand_of: Vec<Vec<u32>> = linker.objects.iter().map(|o| vec![u32::MAX; o.sections.len()]).collect();
+    for (object_index, object) in linker.objects.iter().enumerate() {
+        for (section_index, header) in object.sections.iter().enumerate() {
+            if object.state[section_index] != STATE_LIVE
+                || excluded[object_index][section_index]
+                || merge.is_merged(object_index as u32, section_index as u32)
+                || header.kind != elf::SHT_PROGBITS
+                || header.size == 0
+                || header.flags & elf::SHF_ALLOC == 0
+                || header.flags & (elf::SHF_WRITE | elf::SHF_TLS | elf::SHF_GNU_RETAIN) != 0
+            {
+                continue;
+            }
+            let is_exec = header.flags & elf::SHF_EXECINSTR != 0;
+            if mode == Icf::Safe && !is_exec {
+                continue;
+            }
+            let name = object.section_name(section_index as u32);
+            if matches!(name, b".init" | b".fini" | b".eh_frame" | b".interp" | b".plt")
+                || name.starts_with(b".note")
+                || name.starts_with(b".gcc_except_table")
+                || synthetic_bounds.contains(&name)
+            {
+                continue;
+            }
+            let id = candidates.len() as u32;
+            cand_of[object_index][section_index] = id;
+            candidates.push(Candidate {
+                object: object_index as u32,
+                section: section_index as u32,
+                lsda: lsda_of[object_index][section_index],
+                is_exec,
+            });
+        }
+    }
+    if candidates.len() < 2 {
+        return result;
+    }
+    let initial_hashes: Vec<u64> = crate::par::map(candidates.len(), |idx| {
+        let cand = candidates[idx];
+        let object = &linker.objects[cand.object as usize];
+        let data = object.data(cand.section);
+        let relas = object.relocations(cand.section);
+        let mut hasher = FastHasher::default();
+        hasher.write_u8(cand.is_exec as u8);
+        hasher.write_usize(data.len());
+        hasher.write(data);
+        if cand.lsda != NONE {
+            let lsda = object.data(cand.lsda);
+            hasher.write_u8(1);
+            hasher.write_usize(lsda.len());
+            hasher.write(lsda);
+        } else {
+            hasher.write_u8(0);
+        }
+        hasher.write_usize(relas.len());
+        for chunk in relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
+            let rela = elf::rela_at(chunk, 0);
+            hasher.write_u64(rela.offset);
+            hasher.write_u32(rela.kind);
+            hasher.write_u64(rela.addend as u64);
+        }
+        hasher.finish()
+    });
+    let mut class_of: Vec<u32> = (0..candidates.len() as u32).collect();
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    {
+        let mut by_hash: FastMap<u64, Vec<u32>> = FastMap::default();
+        let mut order: Vec<u64> = Vec::new();
+        for (idx, &hash) in initial_hashes.iter().enumerate() {
+            let entry = by_hash.entry(hash).or_insert_with(|| {
+                order.push(hash);
+                Vec::new()
+            });
+            entry.push(idx as u32);
+        }
+        for (next_class, hash) in order.into_iter().enumerate() {
+            let members = by_hash.remove(&hash).expect("bucket exists");
+            for &m in &members {
+                class_of[m as usize] = next_class as u32;
+            }
+            if members.len() > 1 {
+                groups.push(members);
+            }
+        }
+    }
+    for _ in 0..REFINE_ROUNDS_MAX {
+        if groups.is_empty() {
+            return result;
+        }
+        let active: Vec<u32> = groups.iter().flat_map(|g| g.iter().copied()).collect();
+        let refined_hashes = crate::par::map(active.len(), |pos| {
+            let idx = active[pos] as usize;
+            let cand = candidates[idx];
+            let object = &linker.objects[cand.object as usize];
+            let relas = object.relocations(cand.section);
+            let mut hasher = FastHasher::default();
+            hasher.write_u32(class_of[idx]);
+            for chunk in relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
+                let rela = elf::rela_at(chunk, 0);
+                let target = reloc_target(linker, cand.object, rela, &cand_of, &class_of);
+                hash_target(&mut hasher, target);
+            }
+            hasher.finish()
+        });
+        let mut next_groups: Vec<Vec<u32>> = Vec::new();
+        let mut next_class = class_of.iter().copied().max().unwrap_or(0) + 1;
+        let mut changed = false;
+        let mut cursor = 0usize;
+        for group in &groups {
+            let slice = &refined_hashes[cursor..cursor + group.len()];
+            cursor += group.len();
+            let first_hash = slice[0];
+            if slice.iter().all(|&h| h == first_hash) {
+                next_groups.push(group.clone());
+                continue;
+            }
+            changed = true;
+            let mut sub: FastMap<u64, Vec<u32>> = FastMap::default();
+            let mut sub_order: Vec<u64> = Vec::new();
+            for (&member, &hash) in group.iter().zip(slice.iter()) {
+                let bucket = sub.entry(hash).or_insert_with(|| {
+                    sub_order.push(hash);
+                    Vec::new()
+                });
+                bucket.push(member);
+            }
+            for (sub_index, hash) in sub_order.into_iter().enumerate() {
+                let members = sub.remove(&hash).expect("sub-bucket exists");
+                if sub_index > 0 {
+                    for &m in &members {
+                        class_of[m as usize] = next_class;
+                    }
+                    next_class += 1;
+                }
+                if members.len() > 1 {
+                    next_groups.push(members);
+                }
+            }
+        }
+        groups = next_groups;
+        if !changed {
+            break;
+        }
+    }
+    loop {
+        let split_results: Vec<Vec<Vec<u32>>> = crate::par::map(groups.len(), |gi| {
+            let group = &groups[gi];
+            let mut bins: Vec<Vec<u32>> = Vec::new();
+            for &member in group {
+                let cand = candidates[member as usize];
+                if let Some(bin) = bins
+                    .iter_mut()
+                    .find(|bin| sections_equal(linker, candidates[bin[0] as usize], cand, &cand_of, &class_of))
+                {
+                    bin.push(member);
+                } else {
+                    bins.push(vec![member]);
+                }
+            }
+            bins
+        });
+        let mut split = false;
+        let mut next_class = class_of.iter().copied().max().unwrap_or(0) + 1;
+        let mut verified: Vec<Vec<u32>> = Vec::new();
+        for bins in split_results {
+            if bins.len() > 1 {
+                split = true;
+                for (bin_index, bin) in bins.into_iter().enumerate() {
+                    if bin_index > 0 {
+                        for &m in &bin {
+                            class_of[m as usize] = next_class;
+                        }
+                        next_class += 1;
+                    }
+                    if bin.len() > 1 {
+                        verified.push(bin);
+                    }
+                }
+            } else if let Some(bin) = bins.into_iter().next()
+                && bin.len() > 1
+            {
+                verified.push(bin);
+            }
+        }
+        groups = verified;
+        if !split {
+            break;
+        }
+    }
+    let mut any_folded = false;
+    for group in groups {
+        let rep = candidates[group[0] as usize];
+        let mut max_align = linker.objects[rep.object as usize].sections[rep.section as usize].align;
+        for &member in &group[1..] {
+            let cand = candidates[member as usize];
+            max_align = max_align.max(linker.objects[cand.object as usize].sections[cand.section as usize].align);
+            result.folded[cand.object as usize][cand.section as usize] = ((rep.object as u64) << 32) | rep.section as u64;
+            any_folded = true;
+        }
+        result.align[rep.object as usize][rep.section as usize] = max_align;
+    }
+    if any_folded {
+        ehframe::drop_folded(frames, &result.folded);
+    }
+    result
+}

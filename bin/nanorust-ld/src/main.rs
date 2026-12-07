@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
-use std::sync::Mutex;
+use std::sync::RwLock;
 
 unsafe extern "C" {
     fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
@@ -35,7 +35,7 @@ fn jit(arguments: &[String]) -> ExitCode {
     let paths: Vec<&String> = arguments.iter().skip(1).take_while(|argument| *argument != "--call").collect();
     let patches: Vec<&String> = arguments.iter().skip_while(|argument| *argument != "--patch").skip(1).collect();
     let disk = Disk {
-        maps: Mutex::new(HashMap::new()),
+        maps: RwLock::new(HashMap::new()),
     };
     let read_all =
         |list: &[&String]| -> Option<Vec<(String, &[u8])>> { list.iter().map(|path| Some((path.to_string(), disk.read(path)?))).collect() };
@@ -145,7 +145,7 @@ struct Mapping {
 }
 
 struct Disk {
-    maps: Mutex<HashMap<String, Option<Mapping>>>,
+    maps: RwLock<HashMap<String, Option<Mapping>>>,
 }
 
 fn map_file(path: &str) -> Option<Mapping> {
@@ -196,7 +196,7 @@ impl Files for Disk {
     }
 
     fn identity(&self, path: &str) -> Option<[u64; 3]> {
-        if let Some(mapping) = self.maps.lock().expect("file map lock").get(path).copied() {
+        if let Some(mapping) = self.maps.read().expect("file map lock").get(path).copied() {
             return mapping.map(|entry| entry.identity);
         }
         identity_of(path)
@@ -210,7 +210,7 @@ impl Files for Disk {
     }
 
     fn read(&self, path: &str) -> Option<&[u8]> {
-        if let Some(mapping) = self.maps.lock().expect("file map lock").get(path).copied() {
+        if let Some(mapping) = self.maps.read().expect("file map lock").get(path).copied() {
             let mapping = mapping?;
             if mapping.length == 0 {
                 return Some(&[]);
@@ -219,7 +219,7 @@ impl Files for Disk {
         }
         let fresh = map_file(path);
         let mapping = {
-            let mut maps = self.maps.lock().expect("file map lock");
+            let mut maps = self.maps.write().expect("file map lock");
             match maps.get(path).copied() {
                 Some(existing) => {
                     if let Some(dup) = fresh
@@ -307,6 +307,10 @@ fn incremental_enabled() -> bool {
 }
 
 impl OutputFile for MappedOutput {
+    fn wants_incremental(&self) -> bool {
+        incremental_enabled()
+    }
+
     fn state_path(&self, path: &str) -> String {
         stable_path(path, "nanorust-link")
     }
@@ -463,7 +467,8 @@ fn save_edits(path: &str, edits: &[(u64, Vec<u8>)]) {
     use std::os::unix::fs::FileExt;
     let state_path = stable_path(path, "nanorust-link");
     let image = image_path(path);
-    if !std::path::Path::new(path).exists() {
+    if !std::path::Path::new(path).exists() || identity_of(&image) != identity_of(path) {
+        let _ = std::fs::remove_file(path);
         let _ = std::fs::hard_link(&image, path);
     }
     let updated = (|| -> Option<()> {
@@ -484,7 +489,7 @@ fn save_edits(path: &str, edits: &[(u64, Vec<u8>)]) {
 fn save_state(path: &str, mut state: Vec<u8>) {
     let state_path = stable_path(path, "nanorust-link");
     let image = image_path(path);
-    if !incremental_enabled() {
+    if !incremental_enabled() || state.is_empty() {
         return;
     }
     if !std::path::Path::new(path).exists() {
@@ -535,7 +540,7 @@ fn main() -> ExitCode {
         nanorust_sim_core::arm(canary);
     }
     let disk = Disk {
-        maps: Mutex::new(HashMap::new()),
+        maps: RwLock::new(HashMap::new()),
     };
     let mut output = MappedOutput {
         created: None,

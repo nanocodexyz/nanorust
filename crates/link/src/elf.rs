@@ -30,6 +30,8 @@ pub const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
 pub const SHF_EXECINSTR: u64 = 0x4;
+pub const SHF_MERGE: u64 = 0x10;
+pub const SHF_STRINGS: u64 = 0x20;
 pub const SHF_TLS: u64 = 0x400;
 pub const SHF_GNU_RETAIN: u64 = 0x20_0000;
 
@@ -153,6 +155,7 @@ pub struct Section {
     pub link: u32,
     pub info: u32,
     pub align: u64,
+    pub entsize: u64,
     pub relocations: u32,
 }
 
@@ -294,6 +297,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, &'static str> {
             link: u32_at(bytes, at + 40),
             info: u32_at(bytes, at + 44),
             align: u64_at(bytes, at + 48).max(1),
+            entsize: u64_at(bytes, at + 56),
             relocations: 0,
         };
         if section.kind != SHT_NOBITS && section.offset.checked_add(section.size).is_none_or(|end| end > bytes.len() as u64) {

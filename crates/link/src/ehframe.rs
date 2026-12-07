@@ -13,6 +13,7 @@ pub struct Record {
     pub relocation_first: u32,
     pub relocation_end: u32,
     pub live: bool,
+    pub duplicate: bool,
     pub output: u32,
 }
 
@@ -72,6 +73,7 @@ impl EhFrame {
                 relocation_first: first as u32,
                 relocation_end: relocation as u32,
                 live: false,
+                duplicate: false,
                 output: 0,
             };
             if id == 0 {
@@ -132,6 +134,26 @@ impl EhFrame {
             self.records[index].live = live;
             if live {
                 self.records[record.cie as usize].live = true;
+            }
+        }
+    }
+}
+
+pub fn drop_folded(frames: &mut [EhFrame], folded: &[Vec<u64>]) {
+    for frame in frames {
+        let object_folded = &folded[frame.object as usize];
+        for record in &mut frame.records {
+            if record.cie == NONE || (record.live && record.target != NONE && object_folded[record.target as usize] != u64::MAX) {
+                record.live = false;
+            }
+        }
+        for index in 0..frame.records.len() {
+            if !frame.records[index].live {
+                continue;
+            }
+            let cie = frame.records[index].cie;
+            if cie != NONE {
+                frame.records[cie as usize].live = true;
             }
         }
     }
