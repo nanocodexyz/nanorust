@@ -1812,6 +1812,11 @@ pub fn unsigned_bounds(body: &Body, value: Value, depth: u32) -> (u128, u128) {
                     let tm = to.mask();
                     (o & tm, m.min(tm))
                 }
+                CastOp::Sext => {
+                    let (o, m) = unsigned_bounds(body, arg, depth + 1);
+                    let sign_bit = 1u128 << (from.bits() - 1);
+                    if m < sign_bit { (o & from.mask(), m) } else { (mask, mask) }
+                }
                 CastOp::Bitcast => unsigned_bounds(body, arg, depth + 1),
                 _ => (mask, mask),
             }
@@ -1868,6 +1873,22 @@ pub fn unsigned_bounds(body: &Body, value: Value, depth: u32) -> (u128, u128) {
                     (mask_covering(m) & mask, m)
                 } else {
                     (mask, mask)
+                }
+            }
+            BinaryOp::Iadd => {
+                let (_, ma) = unsigned_bounds(body, args[0], depth + 1);
+                let (_, mb) = unsigned_bounds(body, args[1], depth + 1);
+                match ma.checked_add(mb) {
+                    Some(sum) if sum <= mask => (mask_covering(sum) & mask, sum),
+                    _ => (mask, mask),
+                }
+            }
+            BinaryOp::Imul => {
+                let (_, ma) = unsigned_bounds(body, args[0], depth + 1);
+                let (_, mb) = unsigned_bounds(body, args[1], depth + 1);
+                match ma.checked_mul(mb) {
+                    Some(prod) if prod <= mask => (mask_covering(prod) & mask, prod),
+                    _ => (mask, mask),
                 }
             }
             _ => (mask, mask),
