@@ -104,8 +104,15 @@ pub fn compile_bodies_with_upstream(
         }
         out
     });
-    let only_fn_names: Option<HashSet<&str>> =
-        only.map(|set| set.iter().map(|k| k.rsplit_once("::").map_or(k.as_str(), |(_, n)| n)).collect());
+    let only_fn_names: Option<HashSet<&str>> = only.map(|set| {
+        set.iter()
+            .map(|k| {
+                let tail = k.rsplit_once("::").map_or(k.as_str(), |(_, n)| n);
+                let tail = tail.strip_prefix("fn ").unwrap_or(tail);
+                tail.split_once('#').map_or(tail, |(n, _)| n)
+            })
+            .collect()
+    });
     let root_expand = expand_prefixes.as_ref().is_none_or(|p| p.contains(""));
     let root = if root_expand {
         read_source(sources, &table.root, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())

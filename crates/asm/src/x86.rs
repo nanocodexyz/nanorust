@@ -736,6 +736,7 @@ fn fixed(mnemonic: &str) -> Option<&'static [u8]> {
         "syscall" => &[0x0f, 0x05],
         "cpuid" => &[0x0f, 0xa2],
         "rdtsc" => &[0x0f, 0x31],
+        "rdpmc" => &[0x0f, 0x33],
         "rdtscp" => &[0x0f, 0x01, 0xf9],
         "xgetbv" => &[0x0f, 0x01, 0xd0],
         "pause" => &[0xf3, 0x90],

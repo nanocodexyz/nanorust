@@ -42,6 +42,32 @@ pub fn expand_only(
     expand_inner(source, path, edition, overflow_checks, cfg, &MacroEnv::default(), Some(only_fns))
 }
 
+pub fn expand_only_parsed(
+    mut current: String,
+    mut file: File,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    only_fns: &HashSet<&str>,
+) -> (String, File) {
+    let menv = MacroEnv::default();
+    for _pass in 0..4 {
+        let edits = collect_edits(&current, &file, path, overflow_checks, cfg, &menv, Some(only_fns));
+        if edits.is_empty() {
+            break;
+        }
+        let next = apply_edits(&current, edits);
+        let mut next_file = File::default();
+        if next_file.parse(&next, edition).is_some() {
+            break;
+        }
+        current = next;
+        file = next_file;
+    }
+    (current, file)
+}
+
 fn expand_inner(
     source: &str,
     path: &str,

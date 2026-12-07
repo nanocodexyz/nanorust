@@ -550,6 +550,7 @@ fn compile_delta_object(
     trace: bool,
     start: Instant,
 ) -> DeltaResult {
+    let cfg_ref = cfg.clone();
     let target_cfg = Target {
         record: local_static,
         deps: deps_static,
@@ -560,8 +561,28 @@ fn compile_delta_object(
     let splice = match full_table {
         Some(table) => compile_bodies_with_upstream(table, &mut DiskSources, target_cfg, upstream_shard_dirs, Some(only)),
         None => {
+            let only_fn_names = extract_only_fn_names(only);
+            let expand_sf = |sf: SourceFile| -> SourceFile {
+                if only_fn_names.is_empty() || !sf.source.contains('!') {
+                    return sf;
+                }
+                let (source, file) = nanorust_front::macros::expand_only_parsed(
+                    sf.source,
+                    sf.file,
+                    &sf.path,
+                    edition,
+                    overflow_checks,
+                    Some(&cfg_ref),
+                    &only_fn_names,
+                );
+                SourceFile {
+                    path: sf.path,
+                    source,
+                    file,
+                }
+            };
             let norm_root = crate_table::normalize(root_file);
-            let root_sf = match parsed_cache.remove(&norm_root) {
+            let root_sf = expand_sf(match parsed_cache.remove(&norm_root) {
                 Some(sf) => sf,
                 None => {
                     let Ok(source) = fs::read_to_string(&norm_root) else {
@@ -577,7 +598,7 @@ fn compile_delta_object(
                         file,
                     }
                 }
-            };
+            });
             let mut load = |parent_path: &str, name: &str, _prefix: &str| -> Option<SourceFile> {
                 let dir = Path::new(parent_path).parent().unwrap_or(Path::new(""));
                 let stem = Path::new(parent_path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -595,14 +616,14 @@ fn compile_delta_object(
                 for cand in candidates {
                     let norm = crate_table::normalize(&cand.to_string_lossy());
                     if let Some(sf) = parsed_cache.remove(&norm) {
-                        return Some(sf);
+                        return Some(expand_sf(sf));
                     }
                     if let Ok(source) = fs::read_to_string(&norm) {
                         let mut file = nanorust_syntax::File::default();
                         if file.parse(&source, edition).is_some() {
                             return None;
                         }
-                        return Some(SourceFile { path: norm, source, file });
+                        return Some(expand_sf(SourceFile { path: norm, source, file }));
                     }
                 }
                 None
@@ -689,7 +710,12 @@ fn has_inline_always_near(source_path: &str, fn_name: &str) -> bool {
 type MappedSession = (Vec<&'static [u8]>, Option<(&'static [u8], (String, u64))>);
 
 fn extract_only_fn_names(only: &HashSet<String>) -> HashSet<&str> {
-    only.iter().filter_map(|key| last_segment(key).strip_prefix("fn ")).collect()
+    only.iter()
+        .filter_map(|key| {
+            let name = last_segment(key).strip_prefix("fn ")?;
+            Some(name.split_once('#').map_or(name, |(n, _)| n))
+        })
+        .collect()
 }
 
 fn matching_mono_symbols(bufs: &[&[u8]], local_krate: &str, only_names: &HashSet<&str>) -> BTreeSet<String> {
