@@ -257,12 +257,43 @@ fn changed(plan: &Plan) -> Option<Vec<String>> {
     if view.environment != plan.environment {
         return None;
     }
-    let mut out = Vec::new();
-    for index in 0..view.len() {
-        let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
-        if !view.stamp(index).unchanged(stamp(path)) {
-            out.push(path.to_string_lossy().into_owned());
+    let count = view.len();
+    if count < 128 {
+        let mut out = Vec::new();
+        for index in 0..count {
+            let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
+            if !view.stamp(index).unchanged(stamp(path)) {
+                out.push(path.to_string_lossy().into_owned());
+            }
         }
+        return Some(out);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(8)
+        .min(count.div_ceil(64))
+        .max(1);
+    let chunk = count.div_ceil(threads);
+    let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for part in 0..threads {
+            let view = &view;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                for index in part * chunk..((part + 1) * chunk).min(count) {
+                    let path = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
+                    if !view.stamp(index).unchanged(stamp(path)) {
+                        local.push(path.to_string_lossy().into_owned());
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend(part);
     }
     Some(out)
 }
@@ -345,23 +376,85 @@ pub fn rebuild(plan: &Plan) -> Outcome {
         .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
         .collect();
     let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (index, unit) in units.units.iter().enumerate() {
-        let Some(dep_info) = unit.dep_info() else {
-            return Outcome::Cargo("a unit has no dep-info".to_string());
-        };
-        let Ok(text) = fs::read_to_string(dep_info) else {
-            return Outcome::Cargo(format!("{dep_info} unreadable"));
-        };
-        if !change_names.iter().any(|name| text.contains(name)) {
-            continue;
+    if units.units.len() < 16 {
+        for (index, unit) in units.units.iter().enumerate() {
+            let Some(dep_info) = unit.dep_info() else {
+                return Outcome::Cargo("a unit has no dep-info".to_string());
+            };
+            let Ok(raw) = fs::read(dep_info) else {
+                return Outcome::Cargo(format!("{dep_info} unreadable"));
+            };
+            if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                return Outcome::Cargo(format!("{dep_info} unreadable"));
+            };
+            let Ok(parsed) = nanorust::depinfo::parse(text) else {
+                return Outcome::Cargo(format!("{dep_info} unparsable"));
+            };
+            for file in &parsed.files {
+                let resolved = resolve(file, &unit.cwd);
+                if change_set.contains(resolved.as_str()) {
+                    readers.entry(resolved).or_default().push(index);
+                }
+            }
         }
-        let Ok(parsed) = nanorust::depinfo::parse(&text) else {
-            return Outcome::Cargo(format!("{dep_info} unparsable"));
-        };
-        for file in &parsed.files {
-            let resolved = resolve(file, &unit.cwd);
-            if change_set.contains(resolved.as_str()) {
-                readers.entry(resolved).or_default().push(index);
+    } else {
+        let unit_count = units.units.len();
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .min(8)
+            .min(unit_count.div_ceil(4))
+            .max(1);
+        let chunk = unit_count.div_ceil(threads);
+        let scan_results: Vec<Result<Vec<(String, usize)>, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for part in 0..threads {
+                let (units_slice, change_names, change_set) = (&units.units, &change_names, &change_set);
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    let end = ((part + 1) * chunk).min(unit_count);
+                    for (offset, unit) in units_slice[part * chunk..end].iter().enumerate() {
+                        let index = part * chunk + offset;
+                        let Some(dep_info) = unit.dep_info() else {
+                            return Err("a unit has no dep-info".to_string());
+                        };
+                        let Ok(raw) = fs::read(dep_info) else {
+                            return Err(format!("{dep_info} unreadable"));
+                        };
+                        if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
+                            continue;
+                        }
+                        let Ok(text) = std::str::from_utf8(&raw) else {
+                            return Err(format!("{dep_info} unreadable"));
+                        };
+                        let Ok(parsed) = nanorust::depinfo::parse(text) else {
+                            return Err(format!("{dep_info} unparsable"));
+                        };
+                        for file in &parsed.files {
+                            let resolved = resolve(file, &unit.cwd);
+                            if change_set.contains(resolved.as_str()) {
+                                local.push((resolved, index));
+                            }
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("dep-info scan panicked".to_string())))
+                .collect()
+        });
+        for result in scan_results {
+            match result {
+                Ok(list) => {
+                    for (resolved, index) in list {
+                        readers.entry(resolved).or_default().push(index);
+                    }
+                }
+                Err(reason) => return Outcome::Cargo(reason),
             }
         }
     }
@@ -536,26 +629,30 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
 }
 
 fn update_journals_live(plan: &Plan, changes: &[String], target: Option<&Path>) {
-    let bytes = fs::read(&plan.path).unwrap_or_default();
-    let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
-    let mut entries: Vec<(String, Stamp)> = Vec::new();
-    if let Some(view) = View::open(&bytes) {
-        entries.reserve(view.len());
-        for index in 0..view.len() {
-            let path = String::from_utf8_lossy(view.path(index)).into_owned();
-            let current = if change_set.contains(path.as_str()) {
-                let mut s = stamp(Path::new(&path));
-                if s != Stamp::ABSENT && target.is_some_and(|t| Path::new(&path).starts_with(t)) {
-                    s.ctime = journal::CTIME_ANY;
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(mut bytes) = fs::read(&plan.path) {
+        let change_bytes: BTreeSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
+        let mut patches: Vec<(usize, Stamp)> = Vec::new();
+        if let Some(view) = View::open(&bytes) {
+            for index in 0..view.len() {
+                let raw = view.path(index);
+                if change_bytes.contains(raw) {
+                    let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+                    let mut s = stamp(path);
+                    if s != Stamp::ABSENT && target.is_some_and(|t| path.starts_with(t)) {
+                        s.ctime = journal::CTIME_ANY;
+                    }
+                    patches.push((index, s));
                 }
-                s
-            } else {
-                view.stamp(index)
-            };
-            entries.push((path, current));
+            }
+        }
+        if !patches.is_empty() {
+            for (index, current) in patches {
+                journal::patch_stamp(&mut bytes, index, current);
+            }
+            let _ = crate::store::write_atomic(&plan.path, &bytes, 0o644);
         }
     }
-    let _ = crate::store::write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
     let neutral_file = crate::noop::neutral_path(plan);
     if let Ok(existing_bytes) = fs::read(&neutral_file)
         && let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes)
