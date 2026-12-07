@@ -264,10 +264,6 @@ fn run_indexed<F: Fn(usize) + Sync>(workers: usize, count: usize, work: F) {
     }
 }
 
-pub fn run_workers<F: Fn(usize) + Sync>(workers: usize, work: F) {
-    run_indexed(workers, workers, work);
-}
-
 pub fn map_limited<T: Send, F: Fn(usize) -> T + Sync>(count: usize, max_workers: usize, work: F) -> Vec<T> {
     if count == 0 {
         return Vec::new();

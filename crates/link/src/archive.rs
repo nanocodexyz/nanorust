@@ -2,9 +2,25 @@ const MAGIC: &[u8] = b"!<arch>\n";
 const THIN_MAGIC: &[u8] = b"!<thin>\n";
 const MEMBER_HEADER_BYTES: usize = 60;
 
+#[derive(Clone, Copy)]
+pub struct Symtab<'a> {
+    bytes: &'a [u8],
+    count: usize,
+    wide: bool,
+    names_start: usize,
+}
+
+pub struct SymtabIter<'a> {
+    symtab: Symtab<'a>,
+    index: usize,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy)]
 pub struct Archive<'a> {
     pub bytes: &'a [u8],
     long_names: &'a [u8],
+    symtab: Option<Symtab<'a>>,
 }
 
 pub fn is_archive(bytes: &[u8]) -> bool {
@@ -28,12 +44,21 @@ fn decimal(field: &[u8]) -> Option<u64> {
 
 impl<'a> Archive<'a> {
     pub fn parse_headers(bytes: &'a [u8]) -> Result<Archive<'a>, &'static str> {
-        let mut archive = Archive { bytes, long_names: &[] };
+        let mut archive = Archive {
+            bytes,
+            long_names: &[],
+            symtab: None,
+        };
         let mut at = MAGIC.len();
         while at < bytes.len() {
             let member = archive.member_at(at)?;
             match member.name {
-                b"/" | b"/SYM64/" => {}
+                b"/" => {
+                    archive.symtab = parse_symtab(member.data, false);
+                }
+                b"/SYM64/" => {
+                    archive.symtab = parse_symtab(member.data, true);
+                }
                 b"//" => archive.long_names = member.data,
                 _ => break,
             }
@@ -42,8 +67,20 @@ impl<'a> Archive<'a> {
         Ok(archive)
     }
 
+    pub fn symtab(&self) -> Option<Symtab<'a>> {
+        self.symtab
+    }
+
     pub fn first_member(&self) -> usize {
         MAGIC.len()
+    }
+
+    pub fn member_at_offset(&self, offset: u64) -> Result<Member<'a>, &'static str> {
+        let at = usize::try_from(offset).map_err(|_| "archive member offset overflow")?;
+        if at < MAGIC.len() || at + MEMBER_HEADER_BYTES > self.bytes.len() {
+            return Err("archive member offset out of range");
+        }
+        self.member_at(at)
     }
 
     pub fn member_at(&self, at: usize) -> Result<Member<'a>, &'static str> {
@@ -83,4 +120,63 @@ impl<'a> Archive<'a> {
             next,
         })
     }
+}
+
+impl<'a> Symtab<'a> {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn iter(&self) -> SymtabIter<'a> {
+        SymtabIter {
+            symtab: *self,
+            index: 0,
+            cursor: self.names_start,
+        }
+    }
+}
+
+impl<'a> Iterator for SymtabIter<'a> {
+    type Item = (u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.symtab.count {
+            return None;
+        }
+        let offset = if self.symtab.wide {
+            let at = 8 + self.index * 8;
+            u64::from_be_bytes(self.symtab.bytes[at..at + 8].try_into().ok()?)
+        } else {
+            let at = 4 + self.index * 4;
+            u64::from(u32::from_be_bytes(self.symtab.bytes[at..at + 4].try_into().ok()?))
+        };
+        let tail = self.symtab.bytes.get(self.cursor..)?;
+        let nul = tail.iter().position(|&byte| byte == 0)?;
+        let name = &tail[..nul];
+        self.cursor += nul + 1;
+        self.index += 1;
+        Some((offset, name))
+    }
+}
+
+fn parse_symtab(data: &[u8], wide: bool) -> Option<Symtab<'_>> {
+    let stride = if wide { 8usize } else { 4usize };
+    if data.len() < stride {
+        return None;
+    }
+    let count = if wide {
+        usize::try_from(u64::from_be_bytes(data[..8].try_into().ok()?)).ok()?
+    } else {
+        u32::from_be_bytes(data[..4].try_into().ok()?) as usize
+    };
+    let names_start = stride.checked_add(count.checked_mul(stride)?)?;
+    if names_start > data.len() {
+        return None;
+    }
+    Some(Symtab {
+        bytes: data,
+        count,
+        wide,
+        names_start,
+    })
 }

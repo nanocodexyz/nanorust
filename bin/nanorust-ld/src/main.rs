@@ -34,9 +34,7 @@ fn jit(arguments: &[String]) -> ExitCode {
     };
     let paths: Vec<&String> = arguments.iter().skip(1).take_while(|argument| *argument != "--call").collect();
     let patches: Vec<&String> = arguments.iter().skip_while(|argument| *argument != "--patch").skip(1).collect();
-    let disk = Disk {
-        maps: RwLock::new(HashMap::new()),
-    };
+    let disk = Disk::new();
     let read_all =
         |list: &[&String]| -> Option<Vec<(String, &[u8])>> { list.iter().map(|path| Some((path.to_string(), disk.read(path)?))).collect() };
     let (Some(objects), Some(patch_objects)) = (read_all(&paths), read_all(&patches)) else {
@@ -144,8 +142,27 @@ struct Mapping {
     identity: [u64; 3],
 }
 
+const DISK_SHARDS: usize = 32;
+
 struct Disk {
-    maps: RwLock<HashMap<String, Option<Mapping>>>,
+    shards: Vec<RwLock<HashMap<String, Option<Mapping>>>>,
+}
+
+impl Disk {
+    fn new() -> Disk {
+        Disk {
+            shards: (0..DISK_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
+        }
+    }
+
+    fn shard(&self, path: &str) -> &RwLock<HashMap<String, Option<Mapping>>> {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in path.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        &self.shards[(hash as usize) & (DISK_SHARDS - 1)]
+    }
 }
 
 fn map_file(path: &str) -> Option<Mapping> {
@@ -196,7 +213,7 @@ impl Files for Disk {
     }
 
     fn identity(&self, path: &str) -> Option<[u64; 3]> {
-        if let Some(mapping) = self.maps.read().expect("file map lock").get(path).copied() {
+        if let Some(mapping) = self.shard(path).read().expect("file map lock").get(path).copied() {
             return mapping.map(|entry| entry.identity);
         }
         identity_of(path)
@@ -210,7 +227,8 @@ impl Files for Disk {
     }
 
     fn read(&self, path: &str) -> Option<&[u8]> {
-        if let Some(mapping) = self.maps.read().expect("file map lock").get(path).copied() {
+        let shard = self.shard(path);
+        if let Some(mapping) = shard.read().expect("file map lock").get(path).copied() {
             let mapping = mapping?;
             if mapping.length == 0 {
                 return Some(&[]);
@@ -219,7 +237,7 @@ impl Files for Disk {
         }
         let fresh = map_file(path);
         let mapping = {
-            let mut maps = self.maps.write().expect("file map lock");
+            let mut maps = shard.write().expect("file map lock");
             match maps.get(path).copied() {
                 Some(existing) => {
                     if let Some(dup) = fresh
@@ -539,9 +557,7 @@ fn main() -> ExitCode {
     {
         nanorust_sim_core::arm(canary);
     }
-    let disk = Disk {
-        maps: RwLock::new(HashMap::new()),
-    };
+    let disk = Disk::new();
     let mut output = MappedOutput {
         created: None,
         file: None,

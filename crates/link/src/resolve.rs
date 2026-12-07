@@ -1,4 +1,4 @@
-use crate::archive::{self, Archive};
+use crate::archive::{self, Archive, Symtab};
 use crate::args::{InputKind, Options};
 use crate::elf;
 use crate::input::{Object, STATE_DISCARDED, Shared};
@@ -55,7 +55,7 @@ pub const SYNTHETIC_NAMES: &[&[u8]] = &[
 ];
 
 const SCRIPT_DEPTH_MAX: u32 = 8;
-const SHARD_BITS: u32 = 6;
+const SHARD_BITS: u32 = 7;
 const SHARDS: usize = 1 << SHARD_BITS;
 const NONE: u32 = u32::MAX;
 const ENTRY_DEFINED: u8 = 1;
@@ -116,11 +116,14 @@ struct Parsed<'a> {
 
 const META_SHARED_DEFINED: u8 = 1;
 const META_DSO_REF: u8 = 2;
+const META_LAZY_PROVIDER: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct ShardMeta {
     provider: u32,
     provider_symbol: u32,
+    provider_order: u32,
+    provider_offset: u64,
     bits: u8,
 }
 
@@ -150,6 +153,7 @@ struct Shard<'a> {
     res: Vec<ResolveState>,
     touched: Vec<u32>,
     requests: Vec<u32>,
+    lazy_requests: Vec<(u32, u64)>,
     duplicate: Option<(u32, u32, u32)>,
     needed: Vec<u32>,
 }
@@ -167,6 +171,7 @@ impl<'a> Shard<'a> {
             res: Vec::new(),
             touched: Vec::new(),
             requests: Vec::new(),
+            lazy_requests: Vec::new(),
             duplicate: None,
             needed: Vec::new(),
         }
@@ -225,10 +230,18 @@ impl<'a> Shard<'a> {
                 self.meta.push(ShardMeta {
                     provider: NONE,
                     provider_symbol: NONE,
+                    provider_order: u32::MAX,
+                    provider_offset: u64::MAX,
                     bits: 0,
                 });
                 id
             }
+        }
+    }
+
+    fn ensure_resolution(&mut self) {
+        if self.res.len() < self.names.len() {
+            self.res.resize(self.names.len(), EMPTY_RESOLVE);
         }
     }
 
@@ -239,10 +252,38 @@ impl<'a> Shard<'a> {
     }
 }
 
+struct LazyArchive<'a> {
+    order: u32,
+    archive_path: u32,
+    archive: Archive<'a>,
+    symtab: Symtab<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct LazyEntry<'a> {
+    hash: u64,
+    name: &'a [u8],
+    offset: u64,
+}
+
+struct ParsedLazy<'a> {
+    entries: Vec<LazyEntry<'a>>,
+    starts: [u32; SHARDS + 1],
+}
+
+struct LoadedLazy<'a> {
+    name: Name<'a>,
+    bytes: &'a [u8],
+    order: (u32, u64),
+    item: Parsed<'a>,
+}
+
 type ShardWork<'b, 'a> = (&'b mut Shard<'a>, Vec<(u32, &'b mut [u32])>);
 enum PreRead<'a> {
-    Object(&'a [u8]),
-    Archive(Vec<(&'a [u8], &'a [u8])>),
+    Object(String, &'a [u8]),
+    Archive(String, Vec<(&'a [u8], &'a [u8], u64)>),
+    LazyArchive(String, Archive<'a>, Symtab<'a>),
+    Fallback(String),
 }
 
 type ArchiveMembers<'a> = Option<Result<PreRead<'a>, LinkError>>;
@@ -265,6 +306,9 @@ pub struct Linker<'a> {
     lookup: Vec<LookupShard<'a>>,
     bases: Vec<u32>,
     sources: Vec<Source<'a>>,
+    source_order: Vec<(u32, u64)>,
+    lazy_archives: Vec<LazyArchive<'a>>,
+    next_order: u32,
     loaded_shared: FastSet<String>,
     pub resolved: Vec<ResolvedInput>,
 }
@@ -388,6 +432,31 @@ fn by_shard<'a>(entries: Vec<Entry<'a>>) -> (Vec<Entry<'a>>, [u32; SHARDS + 1]) 
     (sorted, starts)
 }
 
+fn lazy_by_shard<'a>(entries: Vec<LazyEntry<'a>>) -> (Vec<LazyEntry<'a>>, [u32; SHARDS + 1]) {
+    let count = entries.len();
+    let mut starts = [0u32; SHARDS + 1];
+    for entry in &entries {
+        starts[shard_of(entry.hash) + 1] += 1;
+    }
+    for shard in 0..SHARDS {
+        starts[shard + 1] += starts[shard];
+    }
+    let mut cursor = starts;
+    let mut sorted: Vec<MaybeUninit<LazyEntry<'a>>> = Vec::with_capacity(count);
+    sorted.resize_with(count, MaybeUninit::uninit);
+    for entry in entries {
+        let shard = shard_of(entry.hash);
+        let at = cursor[shard] as usize;
+        sorted[at].write(entry);
+        cursor[shard] += 1;
+    }
+    let raw = sorted.as_mut_ptr() as *mut LazyEntry<'a>;
+    let cap = sorted.capacity();
+    std::mem::forget(sorted);
+    let sorted = unsafe { Vec::from_raw_parts(raw, count, cap) };
+    (sorted, starts)
+}
+
 impl<'a> Linker<'a> {
     pub fn new(options: &'a Options, files: &'a dyn Files) -> Linker<'a> {
         Linker {
@@ -401,9 +470,18 @@ impl<'a> Linker<'a> {
             lookup: Vec::new(),
             bases: Vec::new(),
             sources: Vec::new(),
+            source_order: Vec::new(),
+            lazy_archives: Vec::new(),
+            next_order: 0,
             loaded_shared: FastSet::default(),
             resolved: Vec::new(),
         }
+    }
+
+    fn alloc_order(&mut self) -> u32 {
+        let order = self.next_order;
+        self.next_order += 1;
+        order
     }
 
     pub fn name(&self, file: u32) -> String {
@@ -498,6 +576,7 @@ impl<'a> Linker<'a> {
             source: if command_line_object { self.sources.len() as u32 } else { NONE },
         });
         if elf::is_elf(bytes) {
+            let order = self.alloc_order();
             if elf::kind(bytes) == Some(elf::ET_DYN) {
                 if self.loaded_shared.insert(path.to_string()) {
                     self.names.push(Name::Path(path.to_string()));
@@ -506,27 +585,41 @@ impl<'a> Linker<'a> {
                         path: path.to_string(),
                         as_needed,
                     });
+                    self.source_order.push((order, 0));
                 }
             } else {
                 self.names.push(Name::Path(path.to_string()));
                 self.sources.push(Source::Object { bytes, member: false });
+                self.source_order.push((order, 0));
             }
         } else if archive::is_archive(bytes) {
             let archive = Archive::parse_headers(bytes).map_err(|what| Self::malformed(path, what))?;
             let archive_index = self.archive_paths.len() as u32;
             self.archive_paths.push(path.to_string());
-            let mut at = archive.first_member();
-            while at < bytes.len() {
-                let entry = archive.member_at(at).map_err(|what| Self::malformed(path, what))?;
-                at = entry.next;
-                if !elf::is_elf(entry.data) {
-                    continue;
-                }
-                self.names.push(Name::Member(archive_index, entry.name));
-                self.sources.push(Source::Object {
-                    bytes: entry.data,
-                    member: !whole_archive,
+            let order = self.alloc_order();
+            if !whole_archive && let Some(symtab) = archive.symtab() {
+                self.lazy_archives.push(LazyArchive {
+                    order,
+                    archive_path: archive_index,
+                    archive,
+                    symtab,
                 });
+            } else {
+                let mut at = archive.first_member();
+                while at < bytes.len() {
+                    let offset = at as u64;
+                    let entry = archive.member_at(at).map_err(|what| Self::malformed(path, what))?;
+                    at = entry.next;
+                    if !elf::is_elf(entry.data) {
+                        continue;
+                    }
+                    self.names.push(Name::Member(archive_index, entry.name));
+                    self.sources.push(Source::Object {
+                        bytes: entry.data,
+                        member: !whole_archive,
+                    });
+                    self.source_order.push((order, offset));
+                }
             }
         } else if archive::is_thin(bytes) {
             return Err(LinkError::Unsupported(format!("thin archive {path}")));
@@ -690,18 +783,29 @@ impl<'a> Linker<'a> {
         })
     }
 
+    fn parse_lazy_archives(&self) -> Vec<ParsedLazy<'a>> {
+        crate::par::map(self.lazy_archives.len(), |index| {
+            let lazy = &self.lazy_archives[index];
+            let mut entries = Vec::with_capacity(lazy.symtab.len());
+            for (offset, name) in lazy.symtab.iter() {
+                entries.push(LazyEntry {
+                    hash: symbol_hash(name, b""),
+                    name,
+                    offset,
+                });
+            }
+            let (entries, starts) = lazy_by_shard(entries);
+            ParsedLazy { entries, starts }
+        })
+    }
+
     fn is_member(&self, index: u32) -> bool {
         matches!(self.sources[index as usize], Source::Object { member: true, .. })
     }
 
     pub fn expand_inputs(&mut self) -> Result<(), LinkError> {
         let options = self.options;
-        let path_count = options
-            .inputs
-            .iter()
-            .filter(|input| matches!(input.kind, InputKind::Path(_)))
-            .count();
-        if path_count < PARALLEL_PREMAP_MIN {
+        if options.inputs.len() < PARALLEL_PREMAP_MIN {
             for input in &options.inputs {
                 match &input.kind {
                     InputKind::Path(path) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
@@ -715,71 +819,107 @@ impl<'a> Linker<'a> {
         }
         let files = self.files;
         let pre: Vec<ArchiveMembers<'a>> = crate::par::map_limited(options.inputs.len(), 32, |index| {
-            let InputKind::Path(path) = &options.inputs[index].kind else {
-                return None;
+            let input = &options.inputs[index];
+            let path = match &input.kind {
+                InputKind::Path(path) => path.clone(),
+                InputKind::Library(library) => match self.find_library(library, input.static_only, &[]) {
+                    Ok(path) => path,
+                    Err(error) => return Some(Err(error)),
+                },
             };
-            let bytes = files.read(path)?;
+            let Some(bytes) = files.read(&path) else {
+                return Some(Ok(PreRead::Fallback(path)));
+            };
             if elf::is_elf(bytes) && elf::kind(bytes) != Some(elf::ET_DYN) {
-                return Some(Ok(PreRead::Object(bytes)));
+                return Some(Ok(PreRead::Object(path, bytes)));
             }
             if !archive::is_archive(bytes) {
-                return None;
+                return Some(Ok(PreRead::Fallback(path)));
             }
-            let parsed = Archive::parse_headers(bytes).map_err(|what| Self::malformed(path, what));
+            let parsed = Archive::parse_headers(bytes).map_err(|what| Self::malformed(&path, what));
             let archive = match parsed {
                 Ok(archive) => archive,
                 Err(error) => return Some(Err(error)),
             };
+            if !input.whole_archive
+                && let Some(symtab) = archive.symtab()
+            {
+                return Some(Ok(PreRead::LazyArchive(path, archive, symtab)));
+            }
             let mut members = Vec::new();
             let mut at = archive.first_member();
             while at < bytes.len() {
+                let offset = at as u64;
                 match archive.member_at(at) {
                     Ok(entry) => {
                         at = entry.next;
                         if elf::is_elf(entry.data) {
-                            members.push((entry.name, entry.data));
+                            members.push((entry.name, entry.data, offset));
                         }
                     }
-                    Err(what) => return Some(Err(Self::malformed(path, what))),
+                    Err(what) => return Some(Err(Self::malformed(&path, what))),
                 }
             }
-            Some(Ok(PreRead::Archive(members)))
+            Some(Ok(PreRead::Archive(path, members)))
         });
         for (input, ready) in options.inputs.iter().zip(pre) {
-            match (&input.kind, ready) {
-                (InputKind::Path(path), Some(ready)) => match ready? {
-                    PreRead::Object(bytes) => {
+            match ready {
+                Some(ready) => match ready? {
+                    PreRead::Object(path, bytes) => {
                         let source = self.sources.len() as u32;
                         self.resolved.push(ResolvedInput {
                             path: path.clone(),
                             kind: crate::state::INPUT_OBJECT,
                             source,
                         });
-                        self.names.push(Name::Path(path.clone()));
+                        let order = self.alloc_order();
+                        self.names.push(Name::Path(path));
                         self.sources.push(Source::Object { bytes, member: false });
+                        self.source_order.push((order, 0));
                     }
-                    PreRead::Archive(members) => {
+                    PreRead::LazyArchive(path, archive, symtab) => {
                         self.resolved.push(ResolvedInput {
                             path: path.clone(),
                             kind: crate::state::INPUT_OTHER,
                             source: NONE,
                         });
                         let archive_index = self.archive_paths.len() as u32;
-                        self.archive_paths.push(path.clone());
-                        for (name, data) in members {
+                        self.archive_paths.push(path);
+                        let order = self.alloc_order();
+                        self.lazy_archives.push(LazyArchive {
+                            order,
+                            archive_path: archive_index,
+                            archive,
+                            symtab,
+                        });
+                    }
+                    PreRead::Archive(path, members) => {
+                        self.resolved.push(ResolvedInput {
+                            path: path.clone(),
+                            kind: crate::state::INPUT_OTHER,
+                            source: NONE,
+                        });
+                        let archive_index = self.archive_paths.len() as u32;
+                        self.archive_paths.push(path);
+                        let order = self.alloc_order();
+                        for (name, data, offset) in members {
                             self.names.push(Name::Member(archive_index, name));
                             self.sources.push(Source::Object {
                                 bytes: data,
                                 member: !input.whole_archive,
                             });
+                            self.source_order.push((order, offset));
                         }
                     }
+                    PreRead::Fallback(path) => self.expand(&path, input.as_needed, input.whole_archive, 0)?,
                 },
-                (InputKind::Path(path), None) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
-                (InputKind::Library(library), _) => {
-                    let path = self.find_library(library, input.static_only, &[])?;
-                    self.expand(&path, input.as_needed, input.whole_archive, 0)?;
-                }
+                None => match &input.kind {
+                    InputKind::Path(path) => self.expand(path, input.as_needed, input.whole_archive, 0)?,
+                    InputKind::Library(library) => {
+                        let path = self.find_library(library, input.static_only, &[])?;
+                        self.expand(&path, input.as_needed, input.whole_archive, 0)?;
+                    }
+                },
             }
         }
         Ok(())
@@ -793,10 +933,12 @@ impl<'a> Linker<'a> {
             .map(|source| match source {
                 Source::Object { bytes, .. } | Source::Shared { bytes, .. } => bytes.len() as u64,
             })
-            .sum();
+            .sum::<u64>()
+            + self.lazy_archives.iter().map(|lazy| lazy.archive.bytes.len() as u64).sum::<u64>();
         crate::par::limit_to_work(input_bytes);
         mark("load_expand");
         let mut parsed = self.parse_sources();
+        let lazy_parsed = self.parse_lazy_archives();
         mark("load_parse");
         for (index, source) in self.sources.iter().enumerate() {
             if let Source::Object { member: false, .. } | Source::Shared { .. } = source
@@ -806,7 +948,8 @@ impl<'a> Linker<'a> {
             }
         }
         let mut ids: Vec<Vec<u32>> = crate::par::map(parsed.len(), |index| vec![0u32; parsed[index].entries.len()]);
-        let mut shards = self.intern(&parsed, &mut ids);
+        let mut shards = self.intern(&parsed, &lazy_parsed, &mut ids);
+        drop(lazy_parsed);
         mark("load_intern");
         let mut live = vec![false; self.sources.len()];
         let mut frontier: Vec<u32> = Vec::new();
@@ -816,7 +959,7 @@ impl<'a> Linker<'a> {
                 frontier.push(index as u32);
             }
         }
-        self.fetch_members(&parsed, &ids, &mut shards, &mut live, frontier);
+        self.fetch_members(&mut parsed, &mut ids, &mut shards, &mut live, frontier);
         mark("load_fetch");
         for (index, file) in parsed.iter_mut().enumerate() {
             if live[index]
@@ -825,19 +968,28 @@ impl<'a> Linker<'a> {
                 return Err(error);
             }
         }
-        self.discard_groups(&mut parsed, &live)?;
+        let mut live_files: Vec<u32> = (0..parsed.len() as u32)
+            .filter(|&index| live[index as usize] && parsed[index as usize].object.is_some())
+            .collect();
+        live_files.sort_unstable_by_key(|&file| self.source_order[file as usize]);
+        self.discard_groups(&mut parsed, &live_files)?;
         mark("load_groups");
-        self.finish(parsed, ids, shards, &live)
+        self.finish(parsed, ids, shards, live_files)
     }
 }
 
 impl<'a> Linker<'a> {
-    fn intern(&self, parsed: &[Parsed<'a>], ids: &mut [Vec<u32>]) -> Vec<Shard<'a>> {
+    fn intern(&self, parsed: &[Parsed<'a>], lazy_parsed: &[ParsedLazy<'a>], ids: &mut [Vec<u32>]) -> Vec<Shard<'a>> {
         let undefined = &self.options.undefined;
         let mut capacity = vec![undefined.len(); SHARDS];
         for file in parsed {
             for (shard, slots) in capacity.iter_mut().enumerate() {
                 *slots += (file.starts[shard + 1] - file.starts[shard]) as usize;
+            }
+        }
+        for lazy in lazy_parsed {
+            for (shard, slots) in capacity.iter_mut().enumerate() {
+                *slots += ((lazy.starts[shard + 1] - lazy.starts[shard]) as usize) * 3;
             }
         }
         let mut shards: Vec<Shard<'a>> = crate::par::map(SHARDS, |index| Shard::new(capacity[index]));
@@ -860,6 +1012,7 @@ impl<'a> Linker<'a> {
                 let file_parsed = &parsed[*file as usize];
                 let start = file_parsed.starts[shard_index] as usize;
                 let member = self.is_member(*file);
+                let (order, file_offset) = self.source_order[*file as usize];
                 for (offset, slot) in out.iter_mut().enumerate() {
                     let entry = file_parsed.entries[start + offset];
                     let id = shard.intern(entry.hash, entry.name, entry.version);
@@ -867,14 +1020,36 @@ impl<'a> Linker<'a> {
                     let defined = entry.kind & ENTRY_DEFINED != 0;
                     let shared = entry.kind & ENTRY_SHARED != 0;
                     let m = &mut shard.meta[id as usize];
-                    if defined && (member || shared) && m.provider == NONE {
+                    if defined && (member || shared) && (order, file_offset) < (m.provider_order, m.provider_offset) {
                         m.provider = *file;
                         m.provider_symbol = entry.symbol;
+                        m.provider_order = order;
+                        m.provider_offset = file_offset;
+                        m.bits &= !META_LAZY_PROVIDER;
                     }
                     if shared && defined {
                         m.bits |= META_SHARED_DEFINED;
                     } else if shared {
                         m.bits |= META_DSO_REF;
+                    }
+                }
+            }
+            for (lazy_index, lazy) in lazy_parsed.iter().enumerate() {
+                let start = lazy.starts[shard_index] as usize;
+                let end = lazy.starts[shard_index + 1] as usize;
+                if start == end {
+                    continue;
+                }
+                let order = self.lazy_archives[lazy_index].order;
+                for entry in &lazy.entries[start..end] {
+                    let id = shard.intern(entry.hash, entry.name, b"");
+                    let m = &mut shard.meta[id as usize];
+                    if (order, entry.offset) < (m.provider_order, m.provider_offset) {
+                        m.provider = lazy_index as u32;
+                        m.provider_symbol = NONE;
+                        m.provider_order = order;
+                        m.provider_offset = entry.offset;
+                        m.bits |= META_LAZY_PROVIDER;
                     }
                 }
             }
@@ -900,61 +1075,255 @@ impl<'a> Linker<'a> {
         }
     }
 
-    fn fetch_members(&self, parsed: &[Parsed<'a>], ids: &[Vec<u32>], shards: &mut [Shard<'a>], live: &mut [bool], mut frontier: Vec<u32>) {
+    fn fetch_members(
+        &mut self,
+        parsed: &mut Vec<Parsed<'a>>,
+        ids: &mut Vec<Vec<u32>>,
+        shards: &mut [Shard<'a>],
+        live: &mut Vec<bool>,
+        mut frontier: Vec<u32>,
+    ) {
         crate::par::for_each_mut(shards, |shard_index, shard| self.mark_undefined_options(shard_index, shard));
+        let mut pulled_lazy: FastSet<(u32, u64)> = FastSet::default();
+        let mut first_wave = true;
         while !frontier.is_empty() {
-            let current: &[bool] = live;
-            crate::par::for_each_mut(shards, |shard_index, shard| {
-                for &file in &frontier {
-                    let file_parsed = &parsed[file as usize];
-                    if file_parsed.object.is_none() {
-                        continue;
-                    }
-                    let start = file_parsed.starts[shard_index] as usize;
-                    let end = file_parsed.starts[shard_index + 1] as usize;
-                    if start == end {
-                        continue;
-                    }
-                    let file_ids = &ids[file as usize];
-                    for at in start..end {
-                        let entry = file_parsed.entries[at];
-                        let id = file_ids[at] as usize;
-                        let state = &mut shard.res[id];
-                        if entry.kind & ENTRY_DEFINED != 0 {
-                            if entry.kind & ENTRY_WEAK != 0 {
-                                if state.weak == NONE {
-                                    state.weak = file;
+            let current: &[bool] = live.as_slice();
+            let sources: &[Source<'a>] = self.sources.as_slice();
+            let parsed_ref: &[Parsed<'a>] = parsed.as_slice();
+            let ids_ref: &[Vec<u32>] = ids.as_slice();
+            if first_wave {
+                first_wave = false;
+                crate::par::for_each_mut(shards, |shard_index, shard| {
+                    for &file in &frontier {
+                        let file_parsed = &parsed_ref[file as usize];
+                        if file_parsed.object.is_none() {
+                            continue;
+                        }
+                        let start = file_parsed.starts[shard_index] as usize;
+                        let end = file_parsed.starts[shard_index + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+                        let file_ids = &ids_ref[file as usize];
+                        for at in start..end {
+                            let entry = file_parsed.entries[at];
+                            let id = file_ids[at] as usize;
+                            let state = &mut shard.res[id];
+                            if entry.kind & ENTRY_DEFINED != 0 {
+                                if entry.kind & ENTRY_WEAK != 0 {
+                                    if state.weak == NONE {
+                                        state.weak = file;
+                                    }
+                                } else if state.strong == NONE {
+                                    state.strong = file;
                                 }
-                            } else if state.strong == NONE {
-                                state.strong = file;
+                            } else {
+                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                shard.touched.push(id as u32);
                             }
-                        } else {
-                            state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
-                            shard.touched.push(id as u32);
                         }
                     }
-                }
-                let touched = std::mem::take(&mut shard.touched);
-                for id in touched {
-                    let id = id as usize;
-                    let state = shard.res[id];
-                    let provider = shard.meta[id].provider;
-                    if state.flags & STRONG_REF != 0
-                        && state.strong == NONE
-                        && state.weak == NONE
-                        && provider != NONE
-                        && self.is_member(provider)
-                        && !current[provider as usize]
-                    {
-                        shard.requests.push(provider);
+                    let touched = std::mem::take(&mut shard.touched);
+                    for id in touched {
+                        let id = id as usize;
+                        let state = shard.res[id];
+                        let meta = shard.meta[id];
+                        let provider = meta.provider;
+                        if state.flags & STRONG_REF != 0 && state.strong == NONE && state.weak == NONE && provider != NONE {
+                            if meta.bits & META_LAZY_PROVIDER != 0 {
+                                shard.lazy_requests.push((provider, meta.provider_offset));
+                            } else if matches!(sources[provider as usize], Source::Object { member: true, .. })
+                                && !current[provider as usize]
+                            {
+                                shard.requests.push(provider);
+                            }
+                        }
                     }
-                }
-            });
+                });
+            }
             let mut next: Vec<u32> = shards.iter_mut().flat_map(|shard| std::mem::take(&mut shard.requests)).collect();
             next.sort_unstable();
             next.dedup();
             for &file in &next {
                 live[file as usize] = true;
+            }
+            let mut lazy_next: Vec<(u32, u64)> = shards
+                .iter_mut()
+                .flat_map(|shard| std::mem::take(&mut shard.lazy_requests))
+                .collect();
+            lazy_next.sort_unstable();
+            lazy_next.dedup();
+            lazy_next.retain(|key| pulled_lazy.insert(*key));
+            if next.is_empty() && lazy_next.is_empty() {
+                break;
+            }
+            let eager_count = next.len();
+            if !lazy_next.is_empty() {
+                let base_file = self.sources.len() as u32;
+                let lazy_archives = &self.lazy_archives;
+                let archive_paths = &self.archive_paths;
+                let mut loaded: Vec<LoadedLazy<'a>> = crate::par::map(lazy_next.len(), |index| {
+                    let (lazy_idx, offset) = lazy_next[index];
+                    let lazy = &lazy_archives[lazy_idx as usize];
+                    let file_id = base_file + index as u32;
+                    let mut item = Parsed {
+                        object: None,
+                        shared: None,
+                        error: None,
+                        entries: Vec::new(),
+                        starts: [0; SHARDS + 1],
+                    };
+                    match lazy.archive.member_at_offset(offset) {
+                        Ok(member) => {
+                            let name = Name::Member(lazy.archive_path, member.name);
+                            if elf::is_elf(member.data) {
+                                match Object::parse(file_id, member.data) {
+                                    Ok(object) => match object_entries(&object) {
+                                        Ok(entries) => {
+                                            let (entries, starts) = by_shard(entries);
+                                            item.object = Some(object);
+                                            item.entries = entries;
+                                            item.starts = starts;
+                                        }
+                                        Err(error) => item.error = Some(error),
+                                    },
+                                    Err(what) => {
+                                        let label = format!(
+                                            "{}({})",
+                                            archive_paths[lazy.archive_path as usize],
+                                            String::from_utf8_lossy(member.name)
+                                        );
+                                        item.error = Some(Self::malformed(&label, what));
+                                    }
+                                }
+                            }
+                            LoadedLazy {
+                                name,
+                                bytes: member.data,
+                                order: (lazy.order, offset),
+                                item,
+                            }
+                        }
+                        Err(what) => {
+                            let label = archive_paths[lazy.archive_path as usize].clone();
+                            item.error = Some(Self::malformed(&label, what));
+                            LoadedLazy {
+                                name: Name::Member(lazy.archive_path, b""),
+                                bytes: &[][..],
+                                order: (lazy.order, offset),
+                                item,
+                            }
+                        }
+                    }
+                });
+                let new_count = loaded.len();
+                let mut new_ids: Vec<Vec<u32>> = Vec::with_capacity(new_count);
+                for (index, LoadedLazy { name, bytes, order, item }) in loaded.drain(..).enumerate() {
+                    let file_id = base_file + index as u32;
+                    new_ids.push(vec![0u32; item.entries.len()]);
+                    self.names.push(name);
+                    self.sources.push(Source::Object { bytes, member: true });
+                    self.source_order.push(order);
+                    parsed.push(item);
+                    live.push(true);
+                    next.push(file_id);
+                }
+                let mut per_shard: Vec<Vec<(u32, &mut [u32])>> = (0..SHARDS).map(|_| Vec::new()).collect();
+                for (offset, file_ids) in new_ids.iter_mut().enumerate() {
+                    let file_id = base_file + offset as u32;
+                    let starts = &parsed[file_id as usize].starts;
+                    let mut rest: &mut [u32] = file_ids;
+                    for (shard, list) in per_shard.iter_mut().enumerate() {
+                        let count = (starts[shard + 1] - starts[shard]) as usize;
+                        let (mine, tail) = std::mem::take(&mut rest).split_at_mut(count);
+                        rest = tail;
+                        if count > 0 {
+                            list.push((file_id, mine));
+                        }
+                    }
+                }
+                let eager_files = &next[..eager_count];
+                let current_live: &[bool] = live.as_slice();
+                let sources_slice: &[Source<'a>] = self.sources.as_slice();
+                let parsed_slice: &[Parsed<'a>] = parsed.as_slice();
+                let ids_slice: &[Vec<u32>] = ids.as_slice();
+                let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
+                crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+                    for &file in eager_files {
+                        let file_parsed = &parsed_slice[file as usize];
+                        if file_parsed.object.is_none() {
+                            continue;
+                        }
+                        let start = file_parsed.starts[shard_index] as usize;
+                        let end = file_parsed.starts[shard_index + 1] as usize;
+                        if start == end {
+                            continue;
+                        }
+                        let file_ids = &ids_slice[file as usize];
+                        for at in start..end {
+                            let entry = file_parsed.entries[at];
+                            let id = file_ids[at] as usize;
+                            let state = &mut shard.res[id];
+                            if entry.kind & ENTRY_DEFINED != 0 {
+                                if entry.kind & ENTRY_WEAK != 0 {
+                                    if state.weak == NONE {
+                                        state.weak = file;
+                                    }
+                                } else if state.strong == NONE {
+                                    state.strong = file;
+                                }
+                            } else {
+                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                shard.touched.push(id as u32);
+                            }
+                        }
+                    }
+                    for (file, out) in files.iter_mut() {
+                        let file_parsed = &parsed_slice[*file as usize];
+                        if file_parsed.object.is_none() {
+                            continue;
+                        }
+                        let start = file_parsed.starts[shard_index] as usize;
+                        for (offset, slot) in out.iter_mut().enumerate() {
+                            let entry = file_parsed.entries[start + offset];
+                            let id = shard.intern(entry.hash, entry.name, entry.version);
+                            *slot = id;
+                            shard.ensure_resolution();
+                            let state = &mut shard.res[id as usize];
+                            if entry.kind & ENTRY_DEFINED != 0 {
+                                if entry.kind & ENTRY_WEAK != 0 {
+                                    if state.weak == NONE {
+                                        state.weak = *file;
+                                    }
+                                } else if state.strong == NONE {
+                                    state.strong = *file;
+                                }
+                            } else {
+                                state.flags |= if entry.kind & ENTRY_WEAK != 0 { WEAK_REF } else { STRONG_REF };
+                                shard.touched.push(id);
+                            }
+                        }
+                    }
+                    let touched = std::mem::take(&mut shard.touched);
+                    for id in touched {
+                        let id = id as usize;
+                        let state = shard.res[id];
+                        let meta = shard.meta[id];
+                        let provider = meta.provider;
+                        if state.flags & STRONG_REF != 0 && state.strong == NONE && state.weak == NONE && provider != NONE {
+                            if meta.bits & META_LAZY_PROVIDER != 0 {
+                                shard.lazy_requests.push((provider, meta.provider_offset));
+                            } else if matches!(sources_slice[provider as usize], Source::Object { member: true, .. })
+                                && !current_live[provider as usize]
+                            {
+                                shard.requests.push(provider);
+                            }
+                        }
+                    }
+                });
+                ids.extend(new_ids);
+            } else {
+                first_wave = true;
             }
             frontier = next;
         }
@@ -987,15 +1356,20 @@ impl<'a> Linker<'a> {
         Ok(records)
     }
 
-    fn discard_groups(&self, parsed: &mut [Parsed<'a>], live: &[bool]) -> Result<(), LinkError> {
-        let records = crate::par::map(parsed.len(), |index| match &parsed[index].object {
-            Some(object) if live[index] => self.group_records(index, object),
-            _ => Ok(Vec::new()),
+    fn discard_groups(&self, parsed: &mut [Parsed<'a>], live_files: &[u32]) -> Result<(), LinkError> {
+        let records = crate::par::map(live_files.len(), |pos| {
+            let index = live_files[pos] as usize;
+            match &parsed[index].object {
+                Some(object) => self.group_records(index, object),
+                None => Ok(Vec::new()),
+            }
         });
         let mut winners: FastSet<&'a [u8]> = FastSet::default();
-        for (index, groups) in records.into_iter().enumerate() {
+        for (&file, groups) in live_files.iter().zip(records) {
             let groups = groups?;
-            let Some(object) = parsed[index].object.as_mut() else { continue };
+            let Some(object) = parsed[file as usize].object.as_mut() else {
+                continue;
+            };
             for (signature, section) in groups {
                 if winners.insert(signature) {
                     continue;
@@ -1051,8 +1425,15 @@ impl<'a> Linker<'a> {
         }
         for id in 0..shard.names.len() {
             let state = shard.res[id];
-            let provider = shard.meta[id].provider;
-            if state.strong == NONE && state.weak == NONE && provider != NONE && !self.is_member(provider) && state.flags & STRONG_REF != 0
+            let meta = shard.meta[id];
+            let provider = meta.provider;
+            let is_lazy = meta.bits & META_LAZY_PROVIDER != 0;
+            if state.strong == NONE
+                && state.weak == NONE
+                && provider != NONE
+                && !is_lazy
+                && !self.is_member(provider)
+                && state.flags & STRONG_REF != 0
             {
                 shard.needed.push(provider);
             }
@@ -1064,12 +1445,9 @@ impl<'a> Linker<'a> {
         mut parsed: Vec<Parsed<'a>>,
         ids: Vec<Vec<u32>>,
         mut shards: Vec<Shard<'a>>,
-        live: &[bool],
+        live_files: Vec<u32>,
     ) -> Result<(), LinkError> {
         let count = parsed.len();
-        let live_files: Vec<u32> = (0..count as u32)
-            .filter(|&index| live[index as usize] && parsed[index as usize].object.is_some())
-            .collect();
         let mut object_index = vec![NONE; count];
         for (position, &file) in live_files.iter().enumerate() {
             object_index[file as usize] = position as u32;
@@ -1141,6 +1519,7 @@ impl<'a> Linker<'a> {
                         index: res.weak_symbol,
                     }
                 } else if provider != NONE
+                    && meta.bits & META_LAZY_PROVIDER == 0
                     && !matches!(sources[provider as usize], Source::Object { member: true, .. })
                     && flags & (STRONG_REF | WEAK_REF) != 0
                 {

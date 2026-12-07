@@ -3,13 +3,10 @@ use crate::elf;
 use crate::input::{STATE_DEAD, STATE_DISCARDED, STATE_EH_FRAME, STATE_IGNORED, STATE_LIVE};
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastMap, LinkError};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const SHF_EXCLUDE: u64 = 0x8000_0000;
-const LOCAL_WORK_MAX: usize = 512;
-const SHARE_BATCH: usize = 128;
-const SHARE_IDLE_MIN: usize = 8;
+const PARALLEL_FRONTIER_MIN: usize = 128;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
@@ -79,11 +76,6 @@ struct Marker<'l, 'a> {
     named: FastMap<&'a [u8], Vec<(u32, u32)>>,
     base: Vec<usize>,
     flags: Vec<AtomicU8>,
-    queue: Mutex<Vec<(u32, u32)>>,
-    queued: AtomicUsize,
-    idle: AtomicUsize,
-    failed: Mutex<Option<LinkError>>,
-    stop: AtomicBool,
 }
 
 impl Marker<'_, '_> {
@@ -176,62 +168,6 @@ impl Marker<'_, '_> {
         }
         Ok(())
     }
-
-    fn worker(&self, workers: usize) {
-        let mut work: Vec<(u32, u32)> = Vec::with_capacity(LOCAL_WORK_MAX);
-        loop {
-            if work.is_empty() {
-                let mut idle = false;
-                let mut spins = 0u32;
-                loop {
-                    if self.stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if !idle || self.queued.load(Ordering::SeqCst) > 0 {
-                        let mut queue = self.queue.lock().expect("gc queue lock");
-                        if !queue.is_empty() {
-                            let take = queue.len().min(SHARE_BATCH);
-                            let start = queue.len() - take;
-                            work.extend(queue.drain(start..));
-                            self.queued.store(queue.len(), Ordering::SeqCst);
-                            if idle {
-                                self.idle.fetch_sub(1, Ordering::SeqCst);
-                            }
-                            break;
-                        }
-                        if !idle {
-                            idle = true;
-                            self.idle.fetch_add(1, Ordering::SeqCst);
-                        }
-                        if self.idle.load(Ordering::SeqCst) == workers {
-                            return;
-                        }
-                    } else if self.idle.load(Ordering::SeqCst) == workers && self.queued.load(Ordering::SeqCst) == 0 {
-                        return;
-                    }
-                    spins = spins.wrapping_add(1);
-                    if spins & 63 == 0 {
-                        std::thread::yield_now();
-                    } else {
-                        std::hint::spin_loop();
-                    }
-                }
-            }
-            let Some((object, section)) = work.pop() else { continue };
-            if let Err(error) = self.visit(object, section, &mut work) {
-                *self.failed.lock().expect("gc error lock") = Some(error);
-                self.stop.store(true, Ordering::Relaxed);
-                work.clear();
-                continue;
-            }
-            if work.len() > LOCAL_WORK_MAX || (work.len() > SHARE_IDLE_MIN && self.idle.load(Ordering::Relaxed) > 0) {
-                let half = work.len() / 2;
-                let mut queue = self.queue.lock().expect("gc queue lock");
-                queue.extend(work.drain(..half));
-                self.queued.store(queue.len(), Ordering::SeqCst);
-            }
-        }
-    }
 }
 
 fn wanted_bounds<'a>(linker: &Linker<'a>) -> Vec<&'a [u8]> {
@@ -294,12 +230,16 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     }
     const SYM_CHUNK: usize = 1 << 14;
     let sym_count = shared.symbols.len();
-    let sym_parts = crate::par::map(sym_count.div_ceil(SYM_CHUNK), |part| {
-        let start = part * SYM_CHUNK;
-        let end = (start + SYM_CHUNK).min(sym_count);
-        let mut out = Vec::with_capacity(end - start);
-        for id in start..end {
-            let entry = match shared.symbols[id].state {
+    let mut global_def = vec![(u32::MAX, u32::MAX); sym_count];
+    let mut sym_slices: Vec<(usize, &mut [(u32, u32)])> = global_def
+        .chunks_mut(SYM_CHUNK)
+        .enumerate()
+        .map(|(part, slice)| (part * SYM_CHUNK, slice))
+        .collect();
+    crate::par::for_each_mut(&mut sym_slices, |_, (start, out)| {
+        for (offset, slot) in out.iter_mut().enumerate() {
+            let id = *start + offset;
+            *slot = match shared.symbols[id].state {
                 State::Defined { object, index } => {
                     let shndx = shared.objects[object as usize].symbol_shndx(index);
                     if shndx != elf::SHN_UNDEF && shndx < elf::SHN_LORESERVE {
@@ -311,14 +251,8 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
                 State::Synthetic => (u32::MAX, 0),
                 _ => (u32::MAX, u32::MAX),
             };
-            out.push(entry);
         }
-        out
     });
-    let mut global_def = Vec::with_capacity(sym_count);
-    for part in sym_parts {
-        global_def.extend(part);
-    }
     let mut raw_flags = vec![0u8; total];
     let raw_ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
     let raw_cap = raw_flags.capacity();
@@ -344,11 +278,6 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         named,
         base,
         flags,
-        queue: Mutex::new(Vec::new()),
-        queued: AtomicUsize::new(0),
-        idle: AtomicUsize::new(0),
-        failed: Mutex::new(None),
-        stop: AtomicBool::new(false),
     };
     for name in [options.entry.as_str(), "_init", "_fini"]
         .into_iter()
@@ -371,13 +300,47 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             }
         }
     }
-    let initial = work.len();
-    *marker.queue.lock().expect("gc queue lock") = work;
-    marker.queued.store(initial, Ordering::SeqCst);
     let workers = crate::par::threads();
-    crate::par::run_workers(workers, |_| marker.worker(workers));
-    if let Some(error) = marker.failed.lock().expect("gc error lock").take() {
-        return Err(error);
+    let mut frontier = work;
+    while !frontier.is_empty() {
+        if frontier.len() < PARALLEL_FRONTIER_MIN || workers <= 1 {
+            let mut next = Vec::new();
+            for &(object, section) in &frontier {
+                marker.visit(object, section, &mut next)?;
+            }
+            frontier = next;
+            continue;
+        }
+        let chunks = (workers * 4).min(frontier.len().div_ceil(64)).max(1);
+        let step = frontier.len().div_ceil(chunks);
+        let frontier_ref: &[(u32, u32)] = &frontier;
+        let marker_ref = &marker;
+        let parts: Vec<Result<Vec<(u32, u32)>, LinkError>> = crate::par::map(chunks, |chunk| {
+            let start = chunk * step;
+            if start >= frontier_ref.len() {
+                return Ok(Vec::new());
+            }
+            let end = (start + step).min(frontier_ref.len());
+            let mut local = Vec::new();
+            for &(object, section) in &frontier_ref[start..end] {
+                marker_ref.visit(object, section, &mut local)?;
+            }
+            Ok(local)
+        });
+        let mut total_next = 0usize;
+        let mut ready = Vec::with_capacity(parts.len());
+        for part in parts {
+            let local = part?;
+            total_next += local.len();
+            if !local.is_empty() {
+                ready.push(local);
+            }
+        }
+        frontier.clear();
+        frontier.reserve(total_next);
+        for local in ready {
+            frontier.extend_from_slice(&local);
+        }
     }
     let Marker { base, flags, .. } = marker;
     crate::par::for_each_mut(&mut linker.objects, |object_index, object| {
