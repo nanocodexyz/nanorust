@@ -1,6 +1,7 @@
 pub mod check;
 pub mod collect;
 pub mod deps;
+pub mod derive;
 pub mod dump;
 pub mod import;
 pub mod layout;

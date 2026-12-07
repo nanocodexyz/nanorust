@@ -1222,6 +1222,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
         DefKind::Fn | DefKind::AssocFn => {
             let mut inputs = Vec::new();
             let mut output = Tys::UNIT;
+            let mut extra_bounds: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
             for child in src.children(node) {
                 match src.kind(child) {
                     N::SelfParam => {
@@ -1242,7 +1243,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     }
                     N::Param => {
                         let parts = src.children(child);
-                        let ty = cx.lower_ty(world, *parts.last().expect("parameter type"))?;
+                        let ty = lower_param_ty(world, &cx, &src, def, *parts.last().expect("parameter type"), &mut extra_bounds)?;
                         inputs.push(ty);
                     }
                     N::Variadic => return unsupported("variadic parameter", child),
@@ -1255,6 +1256,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             }
             inputs.push(output);
             world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, 0);
+            if !extra_bounds.is_empty() {
+                world.bounds.entry(def).or_default().extend(extra_bounds);
+            }
         }
         DefKind::Struct | DefKind::Union => {
             world.def_fields[def as usize] = lower_fields(world, &cx, &src, node)?;
@@ -1389,6 +1393,26 @@ pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
         (K::Isize, "MIN") => (i64::MIN as i128) as u128,
         (K::Isize, "MAX") => i64::MAX as u128,
         (K::Isize, "BITS") => return Some((Tys::U32, ConstVal::Int(64))),
+        (K::F32, "INFINITY") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::INFINITY as f64).to_bits()))),
+        (K::F32, "NEG_INFINITY") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::NEG_INFINITY as f64).to_bits()))),
+        (K::F32, "NAN") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::NAN as f64).to_bits()))),
+        (K::F32, "MIN") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::MIN as f64).to_bits()))),
+        (K::F32, "MAX") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::MAX as f64).to_bits()))),
+        (K::F32, "MIN_POSITIVE") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::MIN_POSITIVE as f64).to_bits()))),
+        (K::F32, "EPSILON") => return Some((Tys::prim(K::F32), ConstVal::Float((f32::EPSILON as f64).to_bits()))),
+        (K::F32, "RADIX") => return Some((Tys::U32, ConstVal::Int(f32::RADIX as u128))),
+        (K::F32, "MANTISSA_DIGITS") => return Some((Tys::U32, ConstVal::Int(f32::MANTISSA_DIGITS as u128))),
+        (K::F32, "DIGITS") => return Some((Tys::U32, ConstVal::Int(f32::DIGITS as u128))),
+        (K::F64, "INFINITY") => return Some((Tys::F64, ConstVal::Float(f64::INFINITY.to_bits()))),
+        (K::F64, "NEG_INFINITY") => return Some((Tys::F64, ConstVal::Float(f64::NEG_INFINITY.to_bits()))),
+        (K::F64, "NAN") => return Some((Tys::F64, ConstVal::Float(f64::NAN.to_bits()))),
+        (K::F64, "MIN") => return Some((Tys::F64, ConstVal::Float(f64::MIN.to_bits()))),
+        (K::F64, "MAX") => return Some((Tys::F64, ConstVal::Float(f64::MAX.to_bits()))),
+        (K::F64, "MIN_POSITIVE") => return Some((Tys::F64, ConstVal::Float(f64::MIN_POSITIVE.to_bits()))),
+        (K::F64, "EPSILON") => return Some((Tys::F64, ConstVal::Float(f64::EPSILON.to_bits()))),
+        (K::F64, "RADIX") => return Some((Tys::U32, ConstVal::Int(f64::RADIX as u128))),
+        (K::F64, "MANTISSA_DIGITS") => return Some((Tys::U32, ConstVal::Int(f64::MANTISSA_DIGITS as u128))),
+        (K::F64, "DIGITS") => return Some((Tys::U32, ConstVal::Int(f64::DIGITS as u128))),
         _ => return None,
     };
     Some((ty, ConstVal::Int(val)))
@@ -1624,6 +1648,92 @@ fn lower_fields(world: &mut World, cx: &TyCx, src: &Src, node: u32) -> R<Vec<Fie
     Ok(fields)
 }
 
+fn lower_trait_bound_args(world: &mut World, cx: &TyCx, src: &Src, last_seg: u32) -> R<Vec<Ty>> {
+    let mut args = Vec::new();
+    if let Some(generic) = seg_generic_args(src, last_seg) {
+        for arg in src.children(generic) {
+            if src.kind(arg).category() == nanorust_syntax::Category::Ty {
+                args.push(cx.lower_ty(world, arg)?);
+            }
+        }
+    } else if let Some(paren) = src.children(last_seg).into_iter().find(|c| src.kind(*c) == N::ParenArgs) {
+        let mut inputs = Vec::new();
+        let mut output = Tys::UNIT;
+        for child in src.children(paren) {
+            if src.kind(child).category() == nanorust_syntax::Category::Ty {
+                inputs.push(cx.lower_ty(world, child)?);
+            } else if src.kind(child) == N::RetTy
+                && let Some(ret_node) = src.children(child).first().copied()
+            {
+                output = cx.lower_ty(world, ret_node)?;
+            }
+        }
+        args.push(world.tys.tuple(&inputs));
+        args.push(output);
+    }
+    Ok(args)
+}
+
+fn resolve_bound_trait(world: &mut World, cx: &TyCx, src: &Src, path: u32) -> Option<(u32, u32)> {
+    if let Some((PathRes::Def(trait_def), segs)) = cx.resolve_path(world, path)
+        && world.kind(trait_def) == DefKind::Trait
+    {
+        return Some((trait_def, *segs.last().expect("segment")));
+    }
+    let segs = segments(src, path);
+    let last = *segs.last()?;
+    let name = seg_name(src, last);
+    if matches!(name, "Fn" | "FnMut" | "FnOnce") {
+        if let Some(def) = world
+            .path_def(&format!("core::ops::function::{name}"))
+            .or_else(|| world.path_def(name))
+        {
+            return Some((def, last));
+        }
+        let sym = world.syms.intern(name);
+        let def = world.add_def(DefKind::Trait, sym, 0, NONE);
+        return Some((def, last));
+    }
+    None
+}
+
+fn lower_param_ty(world: &mut World, cx: &TyCx, src: &Src, def: u32, node: u32, extra_bounds: &mut Vec<(Ty, u32, Vec<Ty>)>) -> R<Ty> {
+    match src.kind(node) {
+        N::TyImplTrait => {
+            let index = world.def_params[def as usize];
+            world.def_params[def as usize] = index + 1;
+            let param_ty = world.tys.param(index);
+            for child in src.children(node) {
+                if src.kind(child) != N::TraitBound {
+                    continue;
+                }
+                let Some(path) = src.children(child).into_iter().find(|c| src.kind(*c) == N::Path) else {
+                    continue;
+                };
+                let Some((trait_def, last_seg)) = resolve_bound_trait(world, cx, src, path) else {
+                    return unsupported("unresolved impl Trait bound", child);
+                };
+                let args = lower_trait_bound_args(world, cx, src, last_seg)?;
+                extra_bounds.push((param_ty, trait_def, args));
+            }
+            Ok(param_ty)
+        }
+        N::TyRef => {
+            let children = src.children(node);
+            let Some(&inner_node) = children.last() else {
+                return cx.lower_ty(world, node);
+            };
+            if src.kind(inner_node) == N::TyImplTrait {
+                let mutable = (src.lo(node)..src.lo(inner_node)).any(|t| src.tok(t) == T::KwMut);
+                let inner = lower_param_ty(world, cx, src, def, inner_node, extra_bounds)?;
+                return Ok(world.tys.reference(inner, mutable));
+            }
+            cx.lower_ty(world, node)
+        }
+        _ => cx.lower_ty(world, node),
+    }
+}
+
 fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()> {
     let node = world.def_node[def as usize];
     let src = items.files[file as usize].src();
@@ -1645,20 +1755,10 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         let Some(path) = src.children(bound).into_iter().find(|child| src.kind(*child) == N::Path) else {
             return Ok(());
         };
-        let Some((PathRes::Def(trait_def), segs)) = cx.resolve_path(world, path) else {
+        let Some((trait_def, last_seg)) = resolve_bound_trait(world, &cx, &src, path) else {
             return unsupported("unresolved bound", bound);
         };
-        if world.kind(trait_def) != DefKind::Trait {
-            return Ok(());
-        }
-        let mut args = Vec::new();
-        if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
-            for arg in src.children(generic) {
-                if src.kind(arg).category() == nanorust_syntax::Category::Ty {
-                    args.push(cx.lower_ty(world, arg)?);
-                }
-            }
-        }
+        let args = lower_trait_bound_args(world, &cx, &src, last_seg)?;
         found.push((ty, trait_def, args));
         Ok(())
     };
@@ -1703,6 +1803,6 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         let self_param = world.tys.param(0);
         found.push((self_param, def, Vec::new()));
     }
-    world.bounds.insert(def, found);
+    world.bounds.entry(def).or_default().extend(found);
     Ok(())
 }

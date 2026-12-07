@@ -337,6 +337,46 @@ fn expand_one(
                 .collect();
             expand_fmt_call("__nr_format", source, file, &non_empty, false)
         }
+        "format_args" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            expand_fmt_call("__nr_format_args", source, file, &non_empty, false)
+        }
+        "dbg" => {
+            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+            let non_empty: Vec<(usize, usize)> = parts
+                .into_iter()
+                .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
+                .collect();
+            let line = source[..span_start].bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = match source[..span_start].rfind('\n') {
+                Some(pos) => source[pos + 1..span_start].chars().count() + 1,
+                None => source[..span_start].chars().count() + 1,
+            };
+            if non_empty.is_empty() {
+                let msg = string_literal(&format!("[{path}:{line}:{col}]\n"));
+                return Some(format!("__nr_eprint({msg})"));
+            }
+            if non_empty.len() == 1 {
+                let expr = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+                let tpl = string_literal(&format!("[{path}:{line}:{col}] {expr} = {{:#?}}\n"));
+                return Some(format!("{{ let __nr_dbg = ({expr}); __nr_eprint({tpl}, &__nr_dbg); __nr_dbg }}"));
+            }
+            let mut block = String::from("{ (");
+            for (idx, &(a, b)) in non_empty.iter().enumerate() {
+                let expr = slice_text(source, file, a, b);
+                let tpl = string_literal(&format!("[{path}:{line}:{col}] {expr} = {{:#?}}\n"));
+                if idx > 0 {
+                    block.push_str(", ");
+                }
+                block.push_str(&format!("{{ let __nr_dbg = ({expr}); __nr_eprint({tpl}, &__nr_dbg); __nr_dbg }}"));
+            }
+            block.push_str(") }");
+            Some(block)
+        }
         "print" | "println" | "eprint" | "eprintln" => {
             let newline = name.ends_with("ln");
             let helper = if name.starts_with('e') { "__nr_eprint" } else { "__nr_print" };
@@ -546,17 +586,10 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                 }
             }
             Piece::Argument(arg_ref, spec) => {
-                if spec.fill.is_some()
-                    || spec.align.is_some()
-                    || spec.sign.is_some()
-                    || spec.alternate
-                    || spec.zero
-                    || spec.width != Count::Implied
-                    || spec.precision != Count::Implied
-                {
+                if !matches!(spec.width, Count::Implied | Count::Is(_)) || !matches!(spec.precision, Count::Implied | Count::Is(_)) {
                     return None;
                 }
-                if !matches!(spec.ty.as_str(), "" | "?" | "x" | "X" | "b" | "o" | "p") {
+                if !matches!(spec.ty.as_str(), "" | "?" | "x?" | "X?" | "x" | "X" | "b" | "o" | "p" | "e" | "E") {
                     return None;
                 }
                 let expr_str = match arg_ref {
@@ -575,10 +608,34 @@ fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline:
                         }
                     }
                 };
-                if spec.ty.is_empty() {
+                let mut spec_out = String::new();
+                if let Some(fill) = spec.fill {
+                    spec_out.push(fill);
+                }
+                if let Some(align) = spec.align {
+                    spec_out.push(align);
+                }
+                if let Some(sign) = spec.sign {
+                    spec_out.push(sign);
+                }
+                if spec.alternate {
+                    spec_out.push('#');
+                }
+                if spec.zero {
+                    spec_out.push('0');
+                }
+                if let Count::Is(ref w) = spec.width {
+                    spec_out.push_str(w);
+                }
+                if let Count::Is(ref p) = spec.precision {
+                    spec_out.push('.');
+                    spec_out.push_str(p);
+                }
+                spec_out.push_str(&spec.ty);
+                if spec_out.is_empty() {
                     normalized.push_str("{}");
                 } else {
-                    normalized.push_str(&format!("{{:{}}}", spec.ty));
+                    normalized.push_str(&format!("{{:{spec_out}}}"));
                 }
                 out_args.push(format!("&({expr_str})"));
             }

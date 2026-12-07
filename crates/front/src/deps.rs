@@ -1495,7 +1495,7 @@ impl World {
         if let Some(found) = self.ext.drop_memo.get(&ty) {
             return Some(*found);
         }
-        if !self.ext.layout_recs.is_empty() && !self.layout_of.contains_key(&ty) && matches!(self.tys.kind(ty), K::Adt | K::Closure) {
+        if !self.ext.layout_recs.is_empty() && !self.layout_of.contains_key(&ty) && self.tys.kind(ty) == K::Adt {
             let _ = crate::import::lookup_layout(self, ty);
         }
         if let Some(id) = self.layout_of.get(&ty)
@@ -1514,6 +1514,19 @@ impl World {
                 let mut any = false;
                 for elem in elems {
                     any |= self.needs_drop(elem)?;
+                }
+                any
+            }
+            K::Closure => {
+                let id = self.tys.a(ty) as usize;
+                let args = self.tys.args_of(ty).to_vec();
+                let captures = self.closures[id].captures.clone();
+                let mut any = false;
+                for cap in captures {
+                    if cap.mode == crate::world::CaptureMode::ByValue {
+                        let field_ty = self.tys.subst(cap.ty, &args);
+                        any |= self.needs_drop(field_ty)?;
+                    }
                 }
                 any
             }
@@ -1557,7 +1570,7 @@ impl World {
                 }
             }
             K::Dyn => true,
-            K::Param | K::Var | K::IntVar | K::FloatVar | K::Closure | K::Foreign | K::Error => return None,
+            K::Param | K::Var | K::IntVar | K::FloatVar | K::Foreign | K::Error => return None,
             _ => false,
         };
         self.ext.drop_memo.insert(ty, result);

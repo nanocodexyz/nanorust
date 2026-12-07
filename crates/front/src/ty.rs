@@ -320,6 +320,10 @@ impl Tys {
         self.intern(K::FnPtr, 0, flags, inputs_and_output)
     }
 
+    pub fn closure(&mut self, id: u32, args: &[Ty]) -> Ty {
+        self.intern(K::Closure, id, 0, args)
+    }
+
     pub fn param(&mut self, index: u32) -> Ty {
         self.intern(K::Param, index, 0, &[])
     }

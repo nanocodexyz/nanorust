@@ -531,17 +531,47 @@ fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> Vec<&'stati
     out
 }
 
+fn discover_sysroot_export() -> Option<std::path::PathBuf> {
+    if let Ok(env_dir) = std::env::var("NANORUST_SYSROOT_EXPORT") {
+        let p = std::path::PathBuf::from(env_dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    let base = std::path::PathBuf::from(home).join(".nanorust").join("sysroot-export");
+    let entries = std::fs::read_dir(&base).ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && std::fs::read_dir(p).is_ok_and(|it| {
+                    it.flatten().any(|f| {
+                        f.file_name()
+                            .to_str()
+                            .is_some_and(|n| n.ends_with(".nrx") && (n.starts_with("core") || n.starts_with("std")))
+                    })
+                })
+        })
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
 fn cmd_compile_crate(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-obj OUT.o] [-v]"
+            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--extern [NAME=]NRX]... [--no-sysroot] [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [-v]"
         );
         return ExitCode::from(2);
     }
     let root_path = std::path::PathBuf::from(&args[0]);
     let mut crate_name = String::new();
     let mut dep_paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut emit_ir: Option<std::path::PathBuf> = None;
     let mut emit_obj: Option<std::path::PathBuf> = None;
+    let mut use_sysroot = true;
     let mut edition = Edition::E2024;
     let mut verbose = false;
     let mut i = 1usize;
@@ -553,6 +583,23 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             }
             "--deps" if i + 1 < args.len() => {
                 dep_paths.push(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--extern" if i + 1 < args.len() => {
+                let spec = &args[i + 1];
+                let path = match spec.split_once('=') {
+                    Some((_, p)) => p,
+                    None => spec.as_str(),
+                };
+                dep_paths.push(std::path::PathBuf::from(path));
+                i += 2;
+            }
+            "--no-sysroot" => {
+                use_sysroot = false;
+                i += 1;
+            }
+            "--emit-ir" if i + 1 < args.len() => {
+                emit_ir = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--emit-obj" if i + 1 < args.len() => {
@@ -577,6 +624,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         }
     }
     let start = Instant::now();
+    if use_sysroot && let Some(sysroot_dir) = discover_sysroot_export() {
+        dep_paths.push(sysroot_dir);
+    }
     let deps = load_cold_deps(&dep_paths, &crate_name);
     let deps_count = deps.len();
     let load_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -621,6 +671,10 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     match build_crate_with_deps(root, &mut load, deps, config) {
         Ok(built) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ir_path) = emit_ir {
+                let ir_text = nanorust_ir::print_module(&built.module);
+                std::fs::write(&ir_path, ir_text).expect("write ir");
+            }
             let mut obj_info = String::new();
             if let Some(obj_path) = emit_obj {
                 let obj_start = Instant::now();

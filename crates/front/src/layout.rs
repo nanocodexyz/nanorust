@@ -38,7 +38,7 @@ fn exact_without_export(world: &World, ty: Ty) -> bool {
         }
         K::Tuple => world.tys.args_of(ty).is_empty(),
         K::Array => exact_without_export(world, world.tys.inner(ty)),
-        K::FnDef | K::FnPtr | K::Never | K::Str | K::Slice => true,
+        K::FnDef | K::FnPtr | K::Closure | K::Never | K::Str | K::Slice => true,
         _ => kind.is_scalar_prim(),
     }
 }
@@ -178,6 +178,12 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::Tuple => {
             let elems = world.tys.args_of(ty).to_vec();
             univariant(world, &elems, NONE, 0)?
+        }
+        K::Closure => {
+            let id = world.tys.a(ty) as usize;
+            let args = world.tys.args_of(ty).to_vec();
+            let fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| world.tys.subst(c.ty, &args)).collect();
+            univariant(world, &fields, NONE, 0)?
         }
         K::Adt => {
             let def = world.tys.a(ty);

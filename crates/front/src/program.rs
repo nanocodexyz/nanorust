@@ -59,12 +59,10 @@ pub fn expand_file(
     cfg: Option<&[(String, Option<String>)]>,
 ) -> SourceFile {
     let (mut source, mut file) = crate::macros::expand(text, path, edition, overflow_checks, cfg);
-    let extra = synthesize_derives(&source, &file);
-    if !extra.is_empty() {
-        source.push('\n');
-        source.push_str(&extra);
+    if let Some(derived) = crate::derive::synthesize(&source, &file) {
         let mut reparsed = nanorust_syntax::File::default();
-        if reparsed.parse(&source, edition).is_none() {
+        if reparsed.parse(&derived, edition).is_none() {
+            source = derived;
             file = reparsed;
         }
     }
@@ -73,138 +71,6 @@ pub fn expand_file(
         source,
         file,
     }
-}
-
-fn synthesize_derives(source: &str, file: &nanorust_syntax::File) -> String {
-    use nanorust_syntax::{N, T};
-    let src = crate::syn::Src {
-        source,
-        tokens: &file.tokens,
-        ast: &file.ast,
-    };
-    let mut out = String::new();
-    let root = src.ast.root();
-    for child in src.children(root) {
-        if src.kind(child) != N::ItemStruct {
-            continue;
-        }
-        let mut wants_default = false;
-        let mut wants_clone = false;
-        let mut wants_eq = false;
-        let mut has_generics = false;
-        let mut named_fields: Vec<String> = Vec::new();
-        let mut tuple_fields = 0usize;
-        for part in src.children(child) {
-            match src.kind(part) {
-                N::Attr => {
-                    let s = &source[src.tokens.start[src.lo(part) as usize] as usize..src.tokens.end[src.hi(part) as usize - 1] as usize];
-                    if s.contains("derive") {
-                        if s.contains("Default") {
-                            wants_default = true;
-                        }
-                        if s.contains("Clone") {
-                            wants_clone = true;
-                        }
-                        if s.contains("PartialEq") {
-                            wants_eq = true;
-                        }
-                    }
-                }
-                N::Generics => has_generics = true,
-                N::NamedField => {
-                    let mut tok = src.lo(part);
-                    let hi = src.hi(part);
-                    while tok < hi {
-                        if src.tok(tok) == T::Colon && tok > src.lo(part) {
-                            named_fields.push(src.text(tok - 1).to_string());
-                            break;
-                        }
-                        tok += 1;
-                    }
-                }
-                N::TupleField => tuple_fields += 1,
-                _ => {}
-            }
-        }
-        if has_generics || (!wants_default && !wants_clone && !wants_eq) {
-            continue;
-        }
-        let mut struct_name = None;
-        let mut tok = src.lo(child);
-        let hi = src.hi(child);
-        while tok + 1 < hi {
-            if src.tok(tok) == T::KwStruct && src.tok(tok + 1) == T::Ident {
-                struct_name = Some(src.text(tok + 1).to_string());
-                break;
-            }
-            tok += 1;
-        }
-        let Some(name) = struct_name else { continue };
-        let is_unit = named_fields.is_empty() && tuple_fields == 0;
-        if wants_default {
-            if is_unit {
-                out.push_str(&format!(
-                    "impl core::default::Default for {name} {{ fn default() -> Self {{ Self }} }}\n"
-                ));
-            } else if !named_fields.is_empty() {
-                let inits: Vec<String> = named_fields
-                    .iter()
-                    .map(|f| format!("{f}: core::default::Default::default()"))
-                    .collect();
-                out.push_str(&format!(
-                    "impl core::default::Default for {name} {{ fn default() -> Self {{ Self {{ {} }} }} }}\n",
-                    inits.join(", ")
-                ));
-            } else {
-                let inits = vec!["core::default::Default::default()"; tuple_fields].join(", ");
-                out.push_str(&format!(
-                    "impl core::default::Default for {name} {{ fn default() -> Self {{ Self({inits}) }} }}\n"
-                ));
-            }
-        }
-        if wants_clone {
-            if is_unit {
-                out.push_str(&format!(
-                    "impl core::clone::Clone for {name} {{ fn clone(&self) -> Self {{ Self }} }}\n"
-                ));
-            } else if !named_fields.is_empty() {
-                let inits: Vec<String> = named_fields
-                    .iter()
-                    .map(|f| format!("{f}: core::clone::Clone::clone(&self.{f})"))
-                    .collect();
-                out.push_str(&format!(
-                    "impl core::clone::Clone for {name} {{ fn clone(&self) -> Self {{ Self {{ {} }} }} }}\n",
-                    inits.join(", ")
-                ));
-            } else {
-                let inits: Vec<String> = (0..tuple_fields).map(|i| format!("core::clone::Clone::clone(&self.{i})")).collect();
-                out.push_str(&format!(
-                    "impl core::clone::Clone for {name} {{ fn clone(&self) -> Self {{ Self({}) }} }}\n",
-                    inits.join(", ")
-                ));
-            }
-        }
-        if wants_eq {
-            if is_unit {
-                out.push_str(&format!(
-                    "impl core::cmp::PartialEq for {name} {{ fn eq(&self, _other: &Self) -> bool {{ true }} }}\n"
-                ));
-            } else if !named_fields.is_empty() {
-                let checks: Vec<String> = named_fields.iter().map(|f| format!("self.{f} == other.{f}")).collect();
-                out.push_str(&format!(
-                    "impl core::cmp::PartialEq for {name} {{ fn eq(&self, other: &Self) -> bool {{ {} }} }}\n",
-                    checks.join(" && ")
-                ));
-            } else {
-                let checks: Vec<String> = (0..tuple_fields).map(|i| format!("self.{i} == other.{i}")).collect();
-                out.push_str(&format!(
-                    "impl core::cmp::PartialEq for {name} {{ fn eq(&self, other: &Self) -> bool {{ {} }} }}\n",
-                    checks.join(" && ")
-                ));
-            }
-        }
-    }
-    out
 }
 
 pub fn parse_file(path: &str, source: String) -> Result<SourceFile, String> {
@@ -243,6 +109,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
     }
     let check_ns = clock() - start;
     let mut ctx = Ctx::new(items.files.iter().map(|file| file.path.clone()).collect());
+    ctx.allow_cold_mono = true;
     for def in items.bodies.clone() {
         if !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn)
             || world.def_ty[def as usize].is_none()
@@ -272,7 +139,15 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         );
     }
     let start = clock();
+    let checked_map: BTreeMap<u32, usize> = checked.iter().enumerate().map(|(i, t)| (t.def, i)).collect();
     for t in &checked {
+        if world.def_params[t.def as usize] != 0 {
+            outcomes.push(Outcome {
+                def: t.def,
+                result: Ok(()),
+            });
+            continue;
+        }
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
         let result = Lower::new(&mut world, src, t, &mut module, &mut ctx).and_then(|lower| lower.lower_fn());
@@ -294,6 +169,21 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
                     result: Err(error),
                 });
             }
+        }
+    }
+    let mut cursor = 0usize;
+    while cursor < ctx.mono_queue.len() {
+        let (def, subst, abi) = ctx.mono_queue[cursor].clone();
+        cursor += 1;
+        let Some(&idx) = checked_map.get(&def) else {
+            continue;
+        };
+        let t = &checked[idx];
+        let file = items.def_file[&def];
+        let src = items.files[file as usize].src();
+        if let Ok(body) = Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|l| l.lower_fn()) {
+            module.funcs[abi.func.index()].linkage = Linkage::Export;
+            module.funcs[abi.func.index()].body = Some(body);
         }
     }
     let lower_ns = clock() - start;
@@ -468,6 +358,21 @@ pub fn build_crate_with_deps(
                 module.funcs[abi.func.index()].linkage = Linkage::Import;
                 refused.push((world.path(def), error));
             }
+        }
+    }
+
+    let closure_ab: Vec<(u32, FnAbi)> = ctx.closure_fns.iter().map(|((id, _), abi)| (*id, abi.clone())).collect();
+    for (cid, abi) in closure_ab {
+        if module.funcs[abi.func.index()].body.is_some()
+            && let Err(error) = nanorust_ir::verify_function(&module, abi.func)
+        {
+            module.funcs[abi.func.index()].body = None;
+            module.funcs[abi.func.index()].linkage = Linkage::Import;
+            let parent = world.closures[cid as usize].parent_def;
+            refused.push((
+                format!("{}::__closure_{cid}", world.path(parent)),
+                Error::Missing(format!("ir verify: {error:?}")),
+            ));
         }
     }
 

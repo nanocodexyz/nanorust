@@ -194,11 +194,46 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstVal {
     Int(u128),
+    Float(u64),
     Bool(bool),
     Char(u32),
     Str(String),
     Bytes(Vec<u8>),
     Array(Vec<ConstVal>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    ByValue,
+    ByRef,
+    ByMutRef,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClosureKind {
+    Fn,
+    FnMut,
+    FnOnce,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClosureCapture {
+    pub local: u32,
+    pub mode: CaptureMode,
+    pub ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureInfo {
+    pub parent_def: u32,
+    pub node: u32,
+    pub kind: ClosureKind,
+    pub is_move: bool,
+    pub captures: Vec<ClosureCapture>,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub body: u32,
+    pub param_nodes: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -239,6 +274,7 @@ pub struct World {
     pub ext: crate::deps::Ext,
     pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
     pub const_values: HashMap<u32, ConstVal>,
+    pub closures: Vec<ClosureInfo>,
 }
 
 impl World {
@@ -350,6 +386,15 @@ impl World {
                 let args = tys.args_of(ty);
                 let (output, inputs) = args.split_last().expect("fn pointer output");
                 format!("fn({}) -> {}", list(self, inputs), self.ty_name(*output))
+            }
+            K::Closure => {
+                let args = tys.args_of(ty);
+                let head = format!("closure#{}", tys.a(ty));
+                if args.is_empty() {
+                    head
+                } else {
+                    format!("{head}<{}>", list(self, args))
+                }
             }
             K::Param => format!("P{}", tys.a(ty)),
             K::Region => "'_".to_string(),
