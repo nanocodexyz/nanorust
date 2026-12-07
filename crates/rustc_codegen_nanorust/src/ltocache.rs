@@ -176,6 +176,7 @@ pub fn fat_lto(
             precompiled,
             threads,
             optimized: true,
+            merged_sections: true,
         }));
     }
     let start = Instant::now();

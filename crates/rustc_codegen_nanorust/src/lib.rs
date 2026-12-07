@@ -98,7 +98,10 @@ impl CodegenBackend for NanorustBackend {
             global_backend_features: vec![],
             replaced_intrinsics: vec![],
             fallback_intrinsics: vec![sym::type_id_eq],
-            thin_lto_supported: sess.opts.cg.lto == rustc_session::config::LtoCli::Thin,
+            thin_lto_supported: sess.opts.cg.lto == rustc_session::config::LtoCli::Thin
+                || (sess.opts.cg.lto == rustc_session::config::LtoCli::Unspecified
+                    && sess.opts.optimize != rustc_session::config::OptLevel::No
+                    && sess.opts.incremental.is_none()),
         }
     }
 

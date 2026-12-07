@@ -29,6 +29,7 @@ pub struct NanoModule {
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub threads: usize,
     pub optimized: bool,
+    pub merged_sections: bool,
 }
 
 pub const LTO_THREADS_MAX: usize = 64;
@@ -133,6 +134,7 @@ fn new_module(
         precompiled,
         threads: 1,
         optimized: false,
+        merged_sections: false,
     }
 }
 
@@ -375,6 +377,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                 opt,
                 precompiled,
                 threads,
+                merged_sections,
                 ..
             } = module;
             let start = std::time::Instant::now();
@@ -409,7 +412,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     component("codegen", start, instructions(&ir) * BOUND_NS_PER_INST_GENERATE / thread_count);
                 }
                 let start = std::time::Instant::now();
-                let bytes = nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, true);
+                let bytes = nanorust_backend::write_object_owned_sections(&ir, target, compiled, &precompiled, merged_sections);
                 timing("write object", start);
                 if let Ok(bytes) = &bytes {
                     component("object", start, object_bound_ns(bytes));
@@ -520,13 +523,6 @@ pub(crate) fn merge_for_lto(
     let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
     let threads = lto_threads();
     since_start("crate modules lowered");
-    let start = std::time::Instant::now();
-    let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
-    timing(&format!("load {} upstream IR units", upstream.units.len()), start);
-    if components() {
-        let insts: u64 = upstream.units.iter().map(|(module, _)| instructions(module)).sum();
-        component("lto-load", start, insts * BOUND_NS_PER_INST_LOAD / threads as u64);
-    }
     let mut precompiled = std::collections::BTreeMap::new();
     let mut own: Vec<Module> = Vec::with_capacity(parts.len());
     for part in parts {
@@ -536,6 +532,49 @@ pub(crate) fn merge_for_lto(
     let start = std::time::Instant::now();
     let mut own =
         nanorust_ir::link_modules_owned(own).map_err(|error| format!("nanorust: linking the crate's modules for -C lto: {error}"))?;
+    if each_linked_rlib_for_lto.is_empty() {
+        if std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
+            let prune_start = std::time::Instant::now();
+            let exported: std::collections::BTreeSet<&str> = exported_symbols_for_lto.iter().map(String::as_str).collect();
+            let keep = |name: &str| exported.contains(name) || crate::lto::always_kept(name);
+            let roots: Vec<String> = precompiled
+                .iter()
+                .filter(|(name, helper)| helper.linkage != nanorust_ir::Linkage::Local && keep(name))
+                .map(|(name, _)| name.clone())
+                .collect();
+            let insts = if components() { instructions(&own) } else { 0 };
+            nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
+            component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
+        }
+        let opt_start = std::time::Instant::now();
+        let own_insts = if components() { instructions(&own) } else { 0 };
+        if crate::lower::verify_ir_enabled() {
+            nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+        } else {
+            nanorust_backend::optimize_module_unchecked(&mut own, opt, threads, &mut || {});
+        }
+        timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
+        component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
+        return Ok(NanoModule {
+            module: own,
+            target,
+            opt,
+            dump,
+            lower_only,
+            codegen,
+            precompiled,
+            threads,
+            optimized: true,
+            merged_sections: false,
+        });
+    }
+    let load_start = std::time::Instant::now();
+    let upstream = crate::lto::load_upstream(each_linked_rlib_for_lto, threads)?;
+    timing(&format!("load {} upstream IR units", upstream.units.len()), load_start);
+    if components() {
+        let insts: u64 = upstream.units.iter().map(|(module, _)| instructions(module)).sum();
+        component("lto-load", load_start, insts * BOUND_NS_PER_INST_LOAD / threads as u64);
+    }
     let own_insts = if components() { instructions(&own) } else { 0 };
     if crate::lower::verify_ir_enabled() {
         nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
@@ -592,6 +631,7 @@ pub(crate) fn merge_for_lto(
         precompiled,
         threads,
         optimized: true,
+        merged_sections: true,
     })
 }
 
