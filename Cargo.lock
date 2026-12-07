@@ -129,6 +129,8 @@ dependencies = [
 name = "nanorust-jit"
 version = "0.1.0"
 dependencies = [
+ "nanorust-backend",
+ "nanorust-fncache",
  "nanorust-ir",
  "nanorust-opt",
  "nanorust-template",

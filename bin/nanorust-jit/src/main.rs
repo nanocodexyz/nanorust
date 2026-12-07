@@ -1,5 +1,7 @@
 mod bench;
 mod cases;
+mod testcmd;
+mod testverify;
 mod verify_ext;
 
 use cases::{GeneratedCase, generate_op_coverage_cases, generate_random_module};
@@ -11,7 +13,7 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 use std::time::Instant;
-use verify_ext::{generate_wave5_cases, verify_auto_tier_up, verify_elf_loader};
+use verify_ext::{generate_extended_cases, verify_auto_tier_up, verify_elf_loader};
 
 const INTERP_FUEL: u64 = 50_000_000;
 
@@ -318,7 +320,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let mut cases = generate_op_coverage_cases();
-    cases.extend(generate_wave5_cases());
+    cases.extend(generate_extended_cases());
     for seed in seed_start..seed_end {
         cases.push(generate_random_module(seed));
     }
@@ -357,6 +359,9 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     println!("{auto_report}");
     let elf_report = verify_elf_loader()?;
     println!("{elf_report}");
+    println!("{}", testverify::verify_ir_tests()?);
+    println!("{}", testverify::verify_elf_tests()?);
+    println!("{}", testverify::verify_rust_unwind()?);
     Ok(())
 }
 
@@ -383,7 +388,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    bench::run_benchmarks(total_functions, patch_iters, loop_iters)
+    bench::run_benchmarks(total_functions, patch_iters, loop_iters)?;
+    println!("{}", testverify::bench_test_loop()?);
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -393,7 +400,8 @@ fn main() -> ExitCode {
         Some("run-elf") => cmd_run_elf(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
-        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|verify|bench> ...".to_string()),
+        Some("test") => testcmd::cmd_test(&args[1..]),
+        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|test|verify|bench> ...".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -199,6 +199,10 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
         "memmove" => jit_memmove as *const () as usize,
         "memset" => jit_memset as *const () as usize,
         "__tls_get_addr" => jit_tls_get_addr as *const () as usize,
+        "__nanorust_jit_panic" => crate::eh::jit_panic_hook as *const () as usize,
+        "__nanorust_jit_abort" => crate::eh::jit_abort_hook as *const () as usize,
+        "__nanorust_jit_unwind" => crate::eh::jit_unwind_hook as *const () as usize,
+        "rust_eh_personality" => return dlsym_default(name).or_else(|| dlsym_default("__gcc_personality_v0")),
         _ => return None,
     };
     Some(addr)

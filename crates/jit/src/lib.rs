@@ -1,6 +1,9 @@
+pub mod archive;
+pub mod eh;
 pub mod elf;
 mod mem;
 mod runtime;
+pub mod testing;
 mod trampoline;
 
 use mem::Arena;

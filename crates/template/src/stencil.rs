@@ -3,7 +3,10 @@ use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Precision, RelocKind, Symbo
 
 pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4a5b_0404];
 pub const IMM32_SENTINEL: i32 = 0x4a5b_0505;
+pub const IMM32_NEG_SENTINEL: i32 = -0x4a5b_0505;
 pub const IMM64_SENTINEL: i64 = 0x4a5b_0606_4a5b_0707;
+pub const IMM8_PROBES: [i32; 2] = [2, 3];
+pub const IMM16_PROBES: [i32; 2] = [0x1234, 0x5678];
 pub const DISP8_SENTINELS: [[i32; 4]; 2] = [[0x11, 0x22, 0x33, 0x44], [0x55, 0x66, 0x77, 0x08]];
 pub const IN_RAX: usize = 1;
 pub const KEEP: usize = 2;
@@ -33,6 +36,7 @@ pub enum HoleKind {
     Disp8(u8),
     Imm32,
     Imm64,
+    Imm16,
     Imm8,
     Reloc(RelocKind, i64, u8),
 }
@@ -145,6 +149,21 @@ pub enum Shape {
     WideAtomicStore,
     WideAtomicRmw,
     WideAtomicCas,
+    OverflowFlags,
+    BinImm8,
+    IcmpImm8,
+    IcmpImmFlags8,
+    CmpImm8,
+    ArgImm,
+    ArgStackAddr,
+    ArgFromRax,
+    RspStoreImm,
+    ByValCopy,
+    SetAl,
+    ZextRax,
+    SextRax,
+    TestMem,
+    SetZeroSmall,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -193,6 +212,7 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
     match shape {
         Shape::Bin
         | Shape::BinImm
+        | Shape::BinImm8
         | Shape::Icmp
         | Shape::IcmpFlags
         | Shape::Unary
@@ -200,9 +220,11 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         | Shape::Load
         | Shape::Store
         | Shape::StoreSlot
+        | Shape::StoreImm
         | Shape::Test
-        | Shape::Overflow => true,
-        Shape::IcmpImm | Shape::IcmpImmFlags => b >= 2,
+        | Shape::Overflow
+        | Shape::OverflowFlags => true,
+        Shape::IcmpImm | Shape::IcmpImmFlags | Shape::IcmpImm8 | Shape::IcmpImmFlags8 => b >= 2,
         Shape::Shift | Shape::ShiftImm => a == 0 || a >= 3 || b >= 2,
         Shape::Div | Shape::MulHi => b >= 2,
         _ => false,
@@ -213,7 +235,9 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
     match shape {
         Shape::Bin
         | Shape::BinImm
+        | Shape::BinImm8
         | Shape::IcmpImm
+        | Shape::IcmpImm8
         | Shape::LoadSlot
         | Shape::Icmp
         | Shape::Shift
@@ -223,6 +247,8 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::Load
         | Shape::Zext
         | Shape::Sext
+        | Shape::ZextRax
+        | Shape::SextRax
         | Shape::Const64
         | Shape::StackAddr
         | Shape::StackAddrAligned
@@ -237,6 +263,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::AtomicAdd
         | Shape::Tls => true,
         Shape::Div => a < 2,
+        Shape::RegStore => a == 6,
         _ => false,
     }
 }
@@ -441,6 +468,77 @@ fn slot_rcx_zero() -> Mem {
     Mem::base(Gpr::Rcx, 0)
 }
 
+fn bin_imm8_insts(a: usize, b: usize, imm: i32) -> Vec<Inst> {
+    let width = if b == 0 { Width::W32 } else { Width::W64 };
+    let op = if a < BIN_OPS.len() {
+        Inst::AluRI {
+            op: BIN_OPS[a],
+            width,
+            dst: Gpr::Rax,
+            imm,
+        }
+    } else {
+        Inst::ImulRRI {
+            width,
+            dst: Gpr::Rax,
+            src: Gpr::Rax,
+            imm,
+        }
+    };
+    vec![load_plain(Gpr::Rax, if b == 0 { 2 } else { 3 }, slot(0)), op, store(2, Gpr::Rax)]
+}
+
+fn icmp_imm8_insts(shape: Shape, a: usize, b: usize, imm: i32) -> Vec<Inst> {
+    let signed = (2..6).contains(&a);
+    let load = if b < 2 && signed {
+        load_signed(Gpr::Rax, b, slot(0))
+    } else {
+        load_plain(Gpr::Rax, b, slot(0))
+    };
+    let mut insts = vec![
+        load,
+        Inst::AluRI {
+            op: AluOp::Cmp,
+            width: reg_width(b),
+            dst: Gpr::Rax,
+            imm,
+        },
+    ];
+    if shape == Shape::IcmpImm8 {
+        insts.push(Inst::Setcc {
+            cond: CONDS[a],
+            dst: Gpr::Rax,
+        });
+        insts.push(store(2, Gpr::Rax));
+    }
+    insts
+}
+
+fn cmp_imm8_insts(imm: i32) -> Vec<Inst> {
+    vec![Inst::AluRI {
+        op: AluOp::Cmp,
+        width: Width::W64,
+        dst: Gpr::Rax,
+        imm,
+    }]
+}
+
+fn store_imm_insts(shape: Shape, a: usize, b: usize, imm: i32) -> Vec<Inst> {
+    let w = WIDTHS[b];
+    let (dst, mut insts) = if shape == Shape::StoreSlotImm {
+        (slot(0), Vec::new())
+    } else {
+        let mem = if a == 1 {
+            Mem::base(Gpr::Rax, 0)
+        } else {
+            Mem::base(Gpr::Rax, disp(3))
+        };
+        (mem, vec![load_plain(Gpr::Rax, 3, slot(0))])
+    };
+    insts.push(Inst::StoreI { width: w, dst, imm });
+    insts
+}
+
 fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
     let w = WIDTHS.get(b).copied().unwrap_or(Width::W64);
     match shape {
@@ -448,25 +546,20 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             let width = if b == 0 { Width::W32 } else { Width::W64 };
             let wide = if b == 0 { 2 } else { 3 };
             let op = if a < BIN_OPS.len() {
-                Inst::AluRR {
+                Inst::AluRM {
                     op: BIN_OPS[a],
                     width,
                     dst: Gpr::Rax,
-                    src: Gpr::Rcx,
+                    src: slot(1),
                 }
             } else {
-                Inst::ImulRR {
+                Inst::ImulRM {
                     width,
                     dst: Gpr::Rax,
-                    src: Gpr::Rcx,
+                    src: slot(1),
                 }
             };
-            vec![
-                load_plain(Gpr::Rax, wide, slot(0)),
-                load_plain(Gpr::Rcx, wide, slot(1)),
-                op,
-                store(2, Gpr::Rax),
-            ]
+            vec![load_plain(Gpr::Rax, wide, slot(0)), op, store(2, Gpr::Rax)]
         }
         Shape::Shift => {
             let op = SHIFT_OPS[a];
@@ -857,12 +950,11 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         }
         Shape::Icmp => vec![
             load_plain(Gpr::Rax, 3, slot(0)),
-            load_plain(Gpr::Rcx, 3, slot(1)),
-            Inst::AluRR {
+            Inst::AluRM {
                 op: AluOp::Cmp,
                 width: w,
                 dst: Gpr::Rax,
-                src: Gpr::Rcx,
+                src: slot(1),
             },
             Inst::Setcc {
                 cond: CONDS[a],
@@ -901,7 +993,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         ],
         Shape::Load => vec![
             load_plain(Gpr::Rax, 3, slot(0)),
-            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, disp(3))),
+            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, if a == 1 { 0 } else { disp(3) })),
             store(2, Gpr::Rax),
         ],
         Shape::Store => vec![
@@ -909,7 +1001,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             load_plain(Gpr::Rcx, 3, slot(0)),
             Inst::Store {
                 width: w,
-                dst: slot_rcx(),
+                dst: if a == 1 { slot_rcx_zero() } else { slot_rcx() },
                 src: Gpr::Rax,
             },
         ],
@@ -943,39 +1035,49 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             insts.push(store(2, Gpr::Rax));
             insts
         }
-        Shape::Overflow => {
-            let mut insts = vec![load_plain(Gpr::Rax, 3, slot(0)), load_plain(Gpr::Rcx, 3, slot(1))];
+        Shape::Overflow | Shape::OverflowFlags => {
+            let mut insts = vec![load_plain(Gpr::Rax, 3, slot(0))];
             let cond = match a {
                 0 | 2 => Cond::B,
                 _ => Cond::O,
             };
             match a {
-                0 | 1 => insts.push(Inst::AluRR {
+                0 | 1 => insts.push(Inst::AluRM {
                     op: AluOp::Add,
                     width: w,
                     dst: Gpr::Rax,
-                    src: Gpr::Rcx,
+                    src: slot(1),
                 }),
-                2 | 3 => insts.push(Inst::AluRR {
+                2 | 3 => insts.push(Inst::AluRM {
                     op: AluOp::Sub,
                     width: w,
                     dst: Gpr::Rax,
-                    src: Gpr::Rcx,
+                    src: slot(1),
                 }),
-                4 => insts.push(Inst::Unary {
-                    op: UnaryOp::Mul,
-                    width: w,
-                    dst: Gpr::Rcx,
-                }),
-                _ => insts.push(Inst::Unary {
-                    op: UnaryOp::Imul,
-                    width: w,
-                    dst: Gpr::Rcx,
-                }),
+                4 => {
+                    insts.push(load_plain(Gpr::Rcx, 3, slot(1)));
+                    insts.push(Inst::Unary {
+                        op: UnaryOp::Mul,
+                        width: w,
+                        dst: Gpr::Rcx,
+                    });
+                }
+                _ => {
+                    insts.push(load_plain(Gpr::Rcx, 3, slot(1)));
+                    insts.push(Inst::Unary {
+                        op: UnaryOp::Imul,
+                        width: w,
+                        dst: Gpr::Rcx,
+                    });
+                }
             }
-            insts.push(Inst::Setcc { cond, dst: Gpr::Rcx });
+            if shape == Shape::Overflow {
+                insts.push(Inst::Setcc { cond, dst: Gpr::Rcx });
+            }
             insts.push(store(2, Gpr::Rax));
-            insts.push(store(3, Gpr::Rcx));
+            if shape == Shape::Overflow {
+                insts.push(store(3, Gpr::Rcx));
+            }
             insts
         }
         Shape::StackAddr => vec![
@@ -998,8 +1100,8 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
             store(2, Gpr::Rax),
         ],
-        Shape::SymbolGot => vec![
-            Inst::Load {
+        Shape::SymbolGot => {
+            let mut insts = vec![Inst::Load {
                 width: Width::W64,
                 dst: Gpr::Rax,
                 src: Mem::Symbol {
@@ -1007,15 +1109,18 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                     addend: 0,
                     access: SymbolAccess::Got,
                 },
-            },
-            Inst::AluRI {
-                op: AluOp::Add,
-                width: Width::W64,
-                dst: Gpr::Rax,
-                imm: IMM32_SENTINEL,
-            },
-            store(2, Gpr::Rax),
-        ],
+            }];
+            if a != 0 {
+                insts.push(Inst::AluRI {
+                    op: AluOp::Add,
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    imm: IMM32_SENTINEL,
+                });
+            }
+            insts.push(store(2, Gpr::Rax));
+            insts
+        }
         Shape::ArgLoad => {
             let dst = if a < ARG_REGS.len() { ARG_REGS[a] } else { Gpr::Rax };
             match b {
@@ -1484,12 +1589,11 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         }
         Shape::IcmpFlags => vec![
             load_plain(Gpr::Rax, 3, slot(0)),
-            load_plain(Gpr::Rcx, 3, slot(1)),
-            Inst::AluRR {
+            Inst::AluRM {
                 op: AluOp::Cmp,
                 width: w,
                 dst: Gpr::Rax,
-                src: Gpr::Rcx,
+                src: slot(1),
             },
         ],
         Shape::LoadSlot => vec![load_plain(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
@@ -1502,35 +1606,110 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
         ],
         Shape::StoreSlotImm | Shape::StoreImm => {
-            let (dst, mut insts) = if shape == Shape::StoreSlotImm {
-                (slot(0), Vec::new())
-            } else {
-                (slot_rcx(), vec![load_plain(Gpr::Rcx, 3, slot(0))])
+            let imm = match b {
+                0 => IMM8_PROBES[0],
+                1 => IMM16_PROBES[0],
+                _ => IMM32_SENTINEL,
             };
-            if b >= 2 {
-                insts.push(Inst::StoreI {
-                    width: w,
+            store_imm_insts(shape, a, b, imm)
+        }
+        Shape::BinImm8 => bin_imm8_insts(a, b, IMM8_PROBES[0]),
+        Shape::IcmpImm8 | Shape::IcmpImmFlags8 => icmp_imm8_insts(shape, a, b, IMM8_PROBES[0]),
+        Shape::CmpImm8 => cmp_imm8_insts(IMM8_PROBES[0]),
+        Shape::ArgImm => {
+            let dst = if a < ARG_REGS.len() { ARG_REGS[a] } else { Gpr::Rax };
+            match b {
+                0 => vec![Inst::AluRR {
+                    op: AluOp::Xor,
+                    width: Width::W32,
                     dst,
-                    imm: IMM32_SENTINEL,
-                });
-            } else {
-                insts.push(Inst::MovRI {
+                    src: dst,
+                }],
+                1 => vec![Inst::MovRI {
+                    width: Width::W32,
+                    dst,
+                    imm: i64::from(IMM32_SENTINEL),
+                }],
+                2 => vec![Inst::MovRI {
+                    width: Width::W64,
+                    dst,
+                    imm: i64::from(IMM32_NEG_SENTINEL),
+                }],
+                _ => vec![Inst::MovRI {
+                    width: Width::W64,
+                    dst,
+                    imm: IMM64_SENTINEL,
+                }],
+            }
+        }
+        Shape::ArgStackAddr => {
+            let dst = if a < ARG_REGS.len() { ARG_REGS[a] } else { Gpr::Rax };
+            vec![Inst::Lea {
+                width: Width::W64,
+                dst,
+                src: slot(0),
+            }]
+        }
+        Shape::ArgFromRax => vec![Inst::MovRR {
+            width: Width::W64,
+            dst: ARG_REGS[a],
+            src: Gpr::Rax,
+        }],
+        Shape::RspStoreImm => vec![Inst::StoreI {
+            width: Width::W64,
+            dst: Mem::base(Gpr::Rsp, disp(2)),
+            imm: IMM32_SENTINEL,
+        }],
+        Shape::ByValCopy => vec![
+            Inst::Lea {
+                width: Width::W64,
+                dst: Gpr::Rdi,
+                src: Mem::base(Gpr::Rsp, disp(2)),
+            },
+            Inst::MovRI {
+                width: Width::W32,
+                dst: Gpr::Rcx,
+                imm: i64::from(IMM32_SENTINEL),
+            },
+            Inst::RepMovsb,
+        ],
+        Shape::SetAl => {
+            if a == 0 {
+                vec![Inst::AluRR {
+                    op: AluOp::Xor,
                     width: Width::W32,
                     dst: Gpr::Rax,
-                    imm: i64::from(IMM32_SENTINEL),
-                });
-                insts.push(Inst::Store {
-                    width: w,
-                    dst,
                     src: Gpr::Rax,
-                });
+                }]
+            } else {
+                vec![Inst::MovRI {
+                    width: Width::W32,
+                    dst: Gpr::Rax,
+                    imm: a as i64,
+                }]
             }
-            insts
         }
-        Shape::CopySmall | Shape::SetSmall => {
+        Shape::CopySmall | Shape::SetSmall | Shape::SetZeroSmall => {
             let mut insts = vec![load_plain(Gpr::Rdi, 3, slot(0))];
             if shape == Shape::CopySmall {
                 insts.push(load_plain(Gpr::Rsi, 3, slot(1)));
+            } else if shape == Shape::SetZeroSmall {
+                let len = 8 * a + b;
+                if len >= 16 {
+                    insts.push(Inst::Packed {
+                        op: nanorust_x86_64::packed::PackedOp::Pxor,
+                        dst: Xmm::new(0),
+                        src: Xmm::new(0),
+                    });
+                }
+                if len % 16 != 0 {
+                    insts.push(Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: Gpr::Rax,
+                        src: Gpr::Rax,
+                    });
+                }
             } else {
                 insts.push(load_plain(Gpr::Rax, 0, slot(1)));
                 insts.push(Inst::MovRI {
@@ -1543,9 +1722,34 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                     dst: Gpr::Rax,
                     src: Gpr::Rdx,
                 });
+                if 8 * a + b >= 16 {
+                    insts.push(Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: Xmm::new(0),
+                        src: Gpr::Rax,
+                    });
+                    insts.push(Inst::Packed {
+                        op: nanorust_x86_64::packed::PackedOp::Punpcklqdq,
+                        dst: Xmm::new(0),
+                        src: Xmm::new(0),
+                    });
+                }
             }
             let len = 8 * a + b;
             let mut at = 0;
+            while len - at >= 16 {
+                if shape == Shape::CopySmall {
+                    insts.push(Inst::LoadVector {
+                        dst: Xmm::new(0),
+                        src: Mem::base(Gpr::Rsi, at as i32),
+                    });
+                }
+                insts.push(Inst::StoreVector {
+                    dst: Mem::base(Gpr::Rdi, at as i32),
+                    src: Xmm::new(0),
+                });
+                at += 16;
+            }
             for (size, width) in [(8, Width::W64), (4, Width::W32), (2, Width::W16), (1, Width::W8)] {
                 while len - at >= size {
                     if shape == Shape::CopySmall {
@@ -1569,6 +1773,50 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             }
             insts
         }
+        Shape::ZextRax => {
+            let op = match b {
+                0 => Inst::MovzxRR {
+                    from: ExtendFrom::W8,
+                    to: Width::W32,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                },
+                1 => Inst::MovzxRR {
+                    from: ExtendFrom::W16,
+                    to: Width::W32,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                },
+                _ => Inst::MovRR {
+                    width: Width::W32,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                },
+            };
+            vec![op, store(2, Gpr::Rax)]
+        }
+        Shape::SextRax => {
+            let from = match b {
+                0 => ExtendFrom::W8,
+                1 => ExtendFrom::W16,
+                _ => ExtendFrom::W32,
+            };
+            vec![
+                Inst::MovsxRR {
+                    from,
+                    to: Width::W64,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                },
+                store(2, Gpr::Rax),
+            ]
+        }
+        Shape::TestMem => vec![Inst::AluMI {
+            op: AluOp::Cmp,
+            width: w,
+            dst: slot(0),
+            imm: 0,
+        }],
         Shape::RspStore => vec![Inst::Store {
             width: Width::W64,
             dst: Mem::base(Gpr::Rsp, disp(2)),
@@ -3818,12 +4066,27 @@ impl Table {
         }
         self.encoder.finish().expect("stencils are small");
         let mut imm8: Option<usize> = None;
-        if matches!(shape, Shape::ShiftImm | Shape::VectorShiftImm | Shape::X86VecImm) {
+        let mut imm16: Option<usize> = None;
+        if matches!(
+            shape,
+            Shape::ShiftImm
+                | Shape::VectorShiftImm
+                | Shape::X86VecImm
+                | Shape::BinImm8
+                | Shape::IcmpImm8
+                | Shape::IcmpImmFlags8
+                | Shape::CmpImm8
+        ) || (matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 0)
+        {
             let mut probe = Encoder::new();
             let mut other = match shape {
                 Shape::ShiftImm => shift_imm(a, b, SHIFT_PROBES[1]),
                 Shape::VectorShiftImm => crate::stencil_vec::vector_shift_imm_insts(a, b, SHIFT_PROBES[1]),
                 Shape::X86VecImm => crate::stencil_vec::x86_vec_imm_insts(a, SHIFT_PROBES[1]),
+                Shape::BinImm8 => bin_imm8_insts(a, b, IMM8_PROBES[1]),
+                Shape::IcmpImm8 | Shape::IcmpImmFlags8 => icmp_imm8_insts(shape, a, b, IMM8_PROBES[1]),
+                Shape::CmpImm8 => cmp_imm8_insts(IMM8_PROBES[1]),
+                Shape::StoreSlotImm | Shape::StoreImm => store_imm_insts(shape, a, b, IMM8_PROBES[1]),
                 _ => unreachable!(),
             };
             if variant & KEEP != 0 {
@@ -3844,6 +4107,24 @@ impl Table {
                 "shift amount is one byte"
             );
             imm8 = Some(differs[0]);
+        } else if matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 1 {
+            let mut probe = Encoder::new();
+            let mut other = store_imm_insts(shape, a, b, IMM16_PROBES[1]);
+            if variant & IN_RAX != 0 {
+                other.remove(0);
+            }
+            for inst in &other {
+                probe.emit(inst);
+            }
+            probe.finish().expect("stencils are small");
+            let differs: Vec<usize> = (0..probe.bytes.len())
+                .filter(|&at| probe.bytes[at] != self.encoder.bytes[at])
+                .collect();
+            assert!(
+                differs.len() == 2 && differs[1] == differs[0] + 1 && probe.bytes.len() == self.encoder.bytes.len(),
+                "imm16 is two contiguous bytes"
+            );
+            imm16 = Some(differs[0]);
         }
         let code = &self.encoder.bytes;
         let start = self.bytes.len() as u32;
@@ -3855,7 +4136,7 @@ impl Table {
                 .iter()
                 .position(|sentinel| *sentinel == word)
                 .map(|k| HoleKind::Disp(k as u8));
-            if kind.is_none() && word == IMM32_SENTINEL {
+            if kind.is_none() && (word == IMM32_SENTINEL || word == IMM32_NEG_SENTINEL) {
                 kind = Some(HoleKind::Imm32);
             }
             if kind.is_none()
@@ -3881,6 +4162,12 @@ impl Table {
             self.holes.push(Hole {
                 at: at as u16,
                 kind: HoleKind::Imm8,
+            });
+        }
+        if let Some(at) = imm16 {
+            self.holes.push(Hole {
+                at: at as u16,
+                kind: HoleKind::Imm16,
             });
         }
         for reloc in &self.encoder.relocs {

@@ -641,7 +641,7 @@ fn make_atomic_case(ty: Type) -> GeneratedCase {
     }
 }
 
-pub fn generate_wave5_cases() -> Vec<GeneratedCase> {
+pub fn generate_extended_cases() -> Vec<GeneratedCase> {
     vec![
         make_vector_ops_case(Lanes::I8x16),
         make_vector_ops_case(Lanes::I16x8),

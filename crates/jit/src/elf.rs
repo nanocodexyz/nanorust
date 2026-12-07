@@ -1,15 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nanorust_ir::{Signature, Type};
 
+use crate::archive;
+use crate::eh::RegisteredEhFrames;
 use crate::mem::{ARENA_BYTES_DEFAULT, Arena};
 use crate::runtime::{TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
 use crate::trampoline::{CallFrame, PLT_STUB_BYTES, build_invoke_trampoline, write_plt_stub};
 use crate::{JitError, check_call_signature, pack_call_frame, unpack_call_frame};
 
-const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+pub(crate) const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_REL: u16 = 1;
@@ -17,26 +19,27 @@ const EM_X86_64: u16 = 62;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
-const SHT_NOBITS: u32 = 8;
+pub(crate) const SHT_NOBITS: u32 = 8;
 const SHT_SYMTAB_SHNDX: u32 = 18;
 
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
-const SHF_EXECINSTR: u64 = 0x4;
-const SHF_TLS: u64 = 0x400;
+pub(crate) const SHF_WRITE: u64 = 0x1;
+pub(crate) const SHF_ALLOC: u64 = 0x2;
+pub(crate) const SHF_EXECINSTR: u64 = 0x4;
+pub(crate) const SHF_TLS: u64 = 0x400;
 
-const SHN_UNDEF: u32 = 0;
-const SHN_ABS: u32 = 0xfff1;
-const SHN_COMMON: u32 = 0xfff2;
+pub(crate) const SHN_UNDEF: u32 = 0;
+pub(crate) const SHN_ABS: u32 = 0xfff1;
+pub(crate) const SHN_COMMON: u32 = 0xfff2;
 const SHN_XINDEX: u32 = 0xffff;
+const SHN_LORESERVE: u32 = 0xff00;
 
-const STB_LOCAL: u8 = 0;
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
+pub(crate) const STB_LOCAL: u8 = 0;
+pub(crate) const STB_GLOBAL: u8 = 1;
+pub(crate) const STB_WEAK: u8 = 2;
 
-const STT_FUNC: u8 = 2;
-const STT_SECTION: u8 = 3;
-const STT_FILE: u8 = 4;
+pub(crate) const STT_FUNC: u8 = 2;
+pub(crate) const STT_SECTION: u8 = 3;
+pub(crate) const STT_FILE: u8 = 4;
 
 const R_X86_64_NONE: u32 = 0;
 const R_X86_64_64: u32 = 1;
@@ -73,45 +76,47 @@ pub struct ElfStats {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PermGroup {
+pub(crate) enum PermGroup {
     Rx,
     Ro,
     Rw,
     Tls,
 }
 
-struct ParsedSection {
-    kind: u32,
-    flags: u64,
-    offset: usize,
-    size: usize,
-    link: u32,
-    info: u32,
-    align: usize,
-    group: Option<PermGroup>,
+pub(crate) struct ParsedSection {
+    pub kind: u32,
+    pub flags: u64,
+    pub offset: usize,
+    pub size: usize,
+    pub link: u32,
+    pub info: u32,
+    pub align: usize,
+    pub entsize: usize,
+    pub group: Option<PermGroup>,
+    pub is_eh_frame: bool,
 }
 
-struct ParsedSymbol {
-    name: String,
-    bind: u8,
-    kind: u8,
-    shndx: u32,
-    value: u64,
-    size: u64,
+pub(crate) struct ParsedSymbol {
+    pub name: String,
+    pub bind: u8,
+    pub kind: u8,
+    pub shndx: u32,
+    pub value: u64,
+    pub size: u64,
 }
 
-struct ParsedRela {
-    target_section: usize,
-    offset: usize,
-    sym_idx: usize,
-    r_type: u32,
-    addend: i64,
+pub(crate) struct ParsedRela {
+    pub target_section: usize,
+    pub offset: usize,
+    pub sym_idx: usize,
+    pub r_type: u32,
+    pub addend: i64,
 }
 
-struct ParsedObject {
-    sections: Vec<ParsedSection>,
-    symbols: Vec<ParsedSymbol>,
-    relas: Vec<ParsedRela>,
+pub(crate) struct ParsedObject {
+    pub sections: Vec<ParsedSection>,
+    pub symbols: Vec<ParsedSymbol>,
+    pub relas: Vec<ParsedRela>,
 }
 
 fn elf_err(msg: impl Into<String>) -> JitError {
@@ -146,7 +151,7 @@ fn read_cstr(table: &[u8], off: usize) -> Result<String, JitError> {
     String::from_utf8(tail[..end].to_vec()).map_err(|_| elf_err("non-utf8 symbol name"))
 }
 
-fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
+pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
     if data.len() < 64 || data[0..4] != ELF_MAGIC {
         return Err(elf_err("bad ELF magic"));
     }
@@ -168,9 +173,15 @@ fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
     if shnum == 0 && shoff != 0 {
         shnum = read_u64(data, shoff + 32)? as usize;
     }
+    let mut shstrndx = u32::from(read_u16(data, 62)?);
+    if shstrndx == SHN_XINDEX && shoff != 0 {
+        shstrndx = read_u32(data, shoff + 40)?;
+    }
+    let mut raw_name_offs = Vec::with_capacity(shnum);
     let mut sections = Vec::with_capacity(shnum);
     for idx in 0..shnum {
         let at = shoff + idx * shentsize;
+        let name_off = read_u32(data, at)? as usize;
         let kind = read_u32(data, at + 4)?;
         let flags = read_u64(data, at + 8)?;
         let offset = read_u64(data, at + 24)? as usize;
@@ -178,6 +189,7 @@ fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
         let link = read_u32(data, at + 40)?;
         let info = read_u32(data, at + 44)?;
         let align = (read_u64(data, at + 48)? as usize).max(1);
+        let entsize = read_u64(data, at + 56)? as usize;
         let group = if flags & SHF_ALLOC != 0 {
             if flags & SHF_TLS != 0 {
                 Some(PermGroup::Tls)
@@ -194,6 +206,7 @@ fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
         if kind != SHT_NOBITS && group.is_some() && offset.checked_add(size).is_none_or(|end| end > data.len()) {
             return Err(elf_err("section bytes out of bounds"));
         }
+        raw_name_offs.push(name_off);
         sections.push(ParsedSection {
             kind,
             flags,
@@ -202,8 +215,20 @@ fn parse_elf(data: &[u8]) -> Result<ParsedObject, JitError> {
             link,
             info,
             align,
+            entsize,
             group,
+            is_eh_frame: false,
         });
+    }
+    if let Some(shstr) = sections.get(shstrndx as usize)
+        && let Some(end) = shstr.offset.checked_add(shstr.size)
+        && let Some(table) = data.get(shstr.offset..end)
+    {
+        for (sec, &name_off) in sections.iter_mut().zip(&raw_name_offs) {
+            if let Ok(name) = read_cstr(table, name_off) {
+                sec.is_eh_frame = name == ".eh_frame";
+            }
+        }
     }
     let mut symbols = Vec::new();
     if let Some(symtab_idx) = sections.iter().position(|s| s.kind == SHT_SYMTAB) {
@@ -283,7 +308,49 @@ fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
+pub(crate) struct LoadUnit<'a> {
+    pub bytes: &'a [u8],
+    pub parsed: &'a ParsedObject,
+    pub keep: Option<&'a [bool]>,
+}
+
+impl LoadUnit<'_> {
+    fn live_sections(&self) -> Vec<bool> {
+        self.parsed
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(idx, sec)| {
+                sec.group.is_some() && (sec.is_eh_frame || self.keep.is_none_or(|keep| keep.get(idx).copied().unwrap_or(false)))
+            })
+            .collect()
+    }
+}
+
+fn symbol_live(sym: &ParsedSymbol, live: &[bool]) -> bool {
+    if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
+        return true;
+    }
+    live.get(sym.shndx as usize).copied().unwrap_or(false)
+}
+
+fn write_dead_frame_pointer(r_type: u32, place: usize) {
+    match r_type {
+        R_X86_64_32 | R_X86_64_32S => unsafe { std::ptr::write_bytes(place as *mut u8, 0, 4) },
+        R_X86_64_PC32 | R_X86_64_PLT32 => {
+            let val = (place as u32).wrapping_neg();
+            unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4) };
+        }
+        R_X86_64_PC64 => {
+            let val = (place as u64).wrapping_neg();
+            unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8) };
+        }
+        _ => unsafe { std::ptr::write_bytes(place as *mut u8, 0, 8) },
+    }
+}
+
 pub struct ElfModule {
+    _eh_frames: RegisteredEhFrames,
     _arena: Arena,
     invoke_fn: extern "C" fn(*mut CallFrame),
     symbols: BTreeMap<String, ElfSymbolInfo>,
@@ -309,14 +376,93 @@ impl ElfModule {
         Self::load(&bytes)
     }
 
-    pub fn load_objects(objects: &[&[u8]], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
-        if objects.is_empty() {
-            return Err(elf_err("no ELF objects provided"));
+    pub fn load_archives_and_objects(
+        objects: &[&[u8]],
+        archives: &[&[u8]],
+        entry_roots: &[&str],
+        custom_symbols: &BTreeMap<String, usize>,
+    ) -> Result<ElfModule, JitError> {
+        let mut archive_members: Vec<&[u8]> = Vec::new();
+        for archive_bytes in archives {
+            let members = archive::parse_archive(archive_bytes)?;
+            for member in members {
+                if member.bytes.len() >= 4 && member.bytes[0..4] == ELF_MAGIC {
+                    archive_members.push(member.bytes);
+                }
+            }
         }
+        let mut parsed_members = Vec::with_capacity(archive_members.len());
+        let mut provider: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, bytes) in archive_members.iter().enumerate() {
+            let obj = parse_elf(bytes)?;
+            for sym in &obj.symbols {
+                if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && sym.shndx != SHN_UNDEF && !sym.name.is_empty() {
+                    provider.entry(sym.name.clone()).or_insert(idx);
+                }
+            }
+            parsed_members.push(obj);
+        }
+        let mut selected: Vec<&[u8]> = objects.to_vec();
+        let mut defined: BTreeSet<String> = BTreeSet::new();
+        let mut worklist: VecDeque<String> = VecDeque::new();
+        for &root in entry_roots {
+            worklist.push_back(root.to_string());
+        }
+        for obj_bytes in objects {
+            let obj = parse_elf(obj_bytes)?;
+            for sym in &obj.symbols {
+                if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && !sym.name.is_empty() {
+                    if sym.shndx != SHN_UNDEF {
+                        defined.insert(sym.name.clone());
+                    } else {
+                        worklist.push_back(sym.name.clone());
+                    }
+                }
+            }
+        }
+        let mut pulled: BTreeSet<usize> = BTreeSet::new();
+        while let Some(sym_name) = worklist.pop_front() {
+            if defined.contains(&sym_name) || custom_symbols.contains_key(&sym_name) {
+                continue;
+            }
+            if let Some(&member_idx) = provider.get(&sym_name)
+                && pulled.insert(member_idx)
+            {
+                selected.push(archive_members[member_idx]);
+                for sym in &parsed_members[member_idx].symbols {
+                    if matches!(sym.bind, STB_GLOBAL | STB_WEAK) && !sym.name.is_empty() {
+                        if sym.shndx != SHN_UNDEF {
+                            defined.insert(sym.name.clone());
+                        } else {
+                            worklist.push_back(sym.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Self::load_objects(&selected, custom_symbols)
+    }
+
+    pub fn load_objects(objects: &[&[u8]], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
         let mut parsed = Vec::with_capacity(objects.len());
         for obj_bytes in objects {
             parsed.push(parse_elf(obj_bytes)?);
         }
+        let units: Vec<LoadUnit<'_>> = objects
+            .iter()
+            .zip(&parsed)
+            .map(|(bytes, parsed)| LoadUnit { bytes, parsed, keep: None })
+            .collect();
+        Self::load_units(&units, custom_symbols)
+    }
+
+    pub(crate) fn load_units(units: &[LoadUnit<'_>], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
+        if units.is_empty() {
+            return Err(elf_err("no ELF objects provided"));
+        }
+        let parsed: Vec<&ParsedObject> = units.iter().map(|unit| unit.parsed).collect();
+        let objects: Vec<&[u8]> = units.iter().map(|unit| unit.bytes).collect();
+        let live: Vec<Vec<bool>> = units.iter().map(LoadUnit::live_sections).collect();
         let mut arena = Arena::reserve(ARENA_BYTES_DEFAULT)?;
         let invoke_code = build_invoke_trampoline();
         let mut rx_size = align_up(invoke_code.len(), 16);
@@ -328,9 +474,13 @@ impl ElfModule {
         let mut sections_loaded = 0usize;
         for obj in &parsed {
             total_relas += obj.relas.len();
+            let obj_idx = section_offsets.len();
             let mut offsets = vec![usize::MAX; obj.sections.len()];
             for (sec_idx, sec) in obj.sections.iter().enumerate() {
                 let Some(group) = sec.group else { continue };
+                if !live[obj_idx][sec_idx] {
+                    continue;
+                }
                 sections_loaded += 1;
                 match group {
                     PermGroup::Rx => {
@@ -341,7 +491,8 @@ impl ElfModule {
                     PermGroup::Ro => {
                         ro_size = align_up(ro_size, sec.align);
                         offsets[sec_idx] = ro_size;
-                        ro_size += sec.size.max(1);
+                        let extra = if sec.is_eh_frame { 4 } else { 0 };
+                        ro_size += sec.size.max(1) + extra;
                     }
                     PermGroup::Rw => {
                         rw_size = align_up(rw_size, sec.align);
@@ -358,17 +509,38 @@ impl ElfModule {
             }
             section_offsets.push(offsets);
         }
-        let mut common_offsets: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-        for obj in &parsed {
+        let mut strong_defined: BTreeSet<String> = BTreeSet::new();
+        for (obj_idx, obj) in parsed.iter().enumerate() {
             for sym in &obj.symbols {
-                if sym.shndx == SHN_COMMON && !sym.name.is_empty() && !common_offsets.contains_key(&sym.name) {
-                    let align = (sym.value as usize).max(1);
-                    rw_size = align_up(rw_size, align);
-                    let off = rw_size;
-                    rw_size += (sym.size as usize).max(1);
-                    common_offsets.insert(sym.name.clone(), (off, sym.size));
+                if !symbol_live(sym, &live[obj_idx]) {
+                    continue;
+                }
+                if sym.bind == STB_GLOBAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_COMMON && !sym.name.is_empty() {
+                    strong_defined.insert(sym.name.clone());
                 }
             }
+        }
+        let mut common_specs: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        for obj in &parsed {
+            for sym in &obj.symbols {
+                if sym.shndx == SHN_COMMON && !sym.name.is_empty() && !strong_defined.contains(&sym.name) {
+                    let align = (sym.value as usize).max(1);
+                    common_specs
+                        .entry(sym.name.clone())
+                        .and_modify(|(a, s)| {
+                            *a = (*a).max(align);
+                            *s = (*s).max(sym.size);
+                        })
+                        .or_insert((align, sym.size));
+                }
+            }
+        }
+        let mut common_offsets: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        for (name, (align, size)) in common_specs {
+            rw_size = align_up(rw_size, align);
+            let off = rw_size;
+            rw_size += (size as usize).max(1);
+            common_offsets.insert(name, (off, size));
         }
         let tls_desc_cap = if has_tls { total_relas.max(1) } else { 0 };
         let tls_desc_off = align_up(rw_size, std::mem::align_of::<TlsDesc>());
@@ -384,12 +556,16 @@ impl ElfModule {
         }
         let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(rx_ptr as usize) };
         let mut section_addrs: Vec<Vec<usize>> = Vec::with_capacity(parsed.len());
+        let mut eh_sections: Vec<(usize, usize)> = Vec::new();
         let mut code_bytes = 0usize;
         let mut data_bytes = 0usize;
         for (obj_idx, (obj, raw)) in parsed.iter().zip(objects.iter()).enumerate() {
             let mut addrs = vec![0usize; obj.sections.len()];
             for (sec_idx, sec) in obj.sections.iter().enumerate() {
                 let Some(group) = sec.group else { continue };
+                if !live[obj_idx][sec_idx] {
+                    continue;
+                }
                 let off = section_offsets[obj_idx][sec_idx];
                 let dst = match group {
                     PermGroup::Rx => {
@@ -398,7 +574,11 @@ impl ElfModule {
                     }
                     PermGroup::Ro => {
                         data_bytes += sec.size;
-                        unsafe { ro_region.expect("ro region").0.add(off) }
+                        let ptr = unsafe { ro_region.expect("ro region").0.add(off) };
+                        if sec.is_eh_frame && sec.size >= 4 {
+                            eh_sections.push((ptr as usize, sec.size + 4));
+                        }
+                        ptr
                     }
                     PermGroup::Rw | PermGroup::Tls => {
                         data_bytes += sec.size;
@@ -408,6 +588,11 @@ impl ElfModule {
                 if sec.kind != SHT_NOBITS && sec.size > 0 {
                     unsafe {
                         std::ptr::copy_nonoverlapping(raw.as_ptr().add(sec.offset), dst, sec.size);
+                    }
+                }
+                if sec.is_eh_frame && sec.size >= 4 {
+                    unsafe {
+                        std::ptr::write_bytes(dst.add(sec.size), 0, 4);
                     }
                 }
                 addrs[sec_idx] = dst as usize;
@@ -431,6 +616,9 @@ impl ElfModule {
             for (obj_idx, obj) in parsed.iter().enumerate() {
                 for sym in &obj.symbols {
                     if sym.bind != bind_pass || sym.shndx == SHN_UNDEF || sym.shndx == SHN_COMMON || sym.name.is_empty() {
+                        continue;
+                    }
+                    if !symbol_live(sym, &live[obj_idx]) {
                         continue;
                     }
                     if bind_pass == STB_WEAK && global_symbols.contains_key(&sym.name) {
@@ -521,7 +709,7 @@ impl ElfModule {
 
         for (obj_idx, obj) in parsed.iter().enumerate() {
             for rela in &obj.relas {
-                if rela.r_type == R_X86_64_NONE {
+                if rela.r_type == R_X86_64_NONE || !live[obj_idx][rela.target_section] {
                     continue;
                 }
                 let target_base = section_addrs[obj_idx][rela.target_section];
@@ -534,6 +722,11 @@ impl ElfModule {
                     .symbols
                     .get(rela.sym_idx)
                     .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
+                if target_sec.is_eh_frame && !symbol_live(sym, &live[obj_idx]) {
+                    write_dead_frame_pointer(rela.r_type, place);
+                    relocs_applied += 1;
+                    continue;
+                }
                 let (sym_addr, is_external, tls_len) =
                     resolve_elf_symbol(sym, &section_addrs[obj_idx], &obj.sections, &global_symbols, custom_symbols)?;
                 match rela.r_type {
@@ -662,8 +855,9 @@ impl ElfModule {
         }
         arena.seal_rx(rx_ptr, rx_aligned)?;
         arena.seal_rx(plt_ptr, plt_aligned)?;
+        let eh_frames = RegisteredEhFrames::register_sections(&eh_sections);
         let stats = ElfStats {
-            objects_loaded: objects.len(),
+            objects_loaded: units.len(),
             sections_loaded,
             symbols_defined: all_symbols.len(),
             relocs_applied,
@@ -673,6 +867,7 @@ impl ElfModule {
             data_bytes,
         };
         Ok(ElfModule {
+            _eh_frames: eh_frames,
             _arena: arena,
             invoke_fn,
             symbols: all_symbols,
@@ -689,8 +884,22 @@ impl ElfModule {
         &self.symbols
     }
 
+    pub fn symbol_map(&self) -> BTreeMap<String, usize> {
+        self.symbols.iter().map(|(k, v)| (k.clone(), v.addr)).collect()
+    }
+
+    pub fn eh_frame_count(&self) -> usize {
+        self._eh_frames.count()
+    }
+
     pub fn stats(&self) -> ElfStats {
         self.stats
+    }
+
+    pub fn call_void(&self, name: &str) -> Result<(), JitError> {
+        let sig = Signature::new(&[], &[]);
+        self.call_with_sig(name, &sig, &[])?;
+        Ok(())
     }
 
     pub fn call_i64(&self, name: &str, args: &[i64]) -> Result<i64, JitError> {
