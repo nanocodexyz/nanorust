@@ -77,7 +77,7 @@ fn c_value(ty: Type, bits: u128) -> String {
 
 pub fn harness_source(module: &Module, calls: &[(String, Vec<u128>)]) -> String {
     let mut out = String::from(
-        "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\nstatic float f32_of(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }\nstatic double f64_of(uint64_t b) { double f; memcpy(&f, &b, 8); return f; }\nstatic uint64_t bits_f32(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }\nstatic uint64_t bits_f64(double f) { uint64_t b; memcpy(&b, &f, 8); return b; }\n\n",
+        "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\nint rust_eh_personality(void) { return 0; }\nstatic float f32_of(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }\nstatic double f64_of(uint64_t b) { double f; memcpy(&f, &b, 8); return f; }\nstatic uint64_t bits_f32(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }\nstatic uint64_t bits_f64(double f) { uint64_t b; memcpy(&b, &f, 8); return b; }\n\n",
     );
     let mut declared: Vec<String> = Vec::new();
     for (name, _) in calls {

@@ -1,7 +1,7 @@
 use nanorust_ir::{
-    AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC, Lanes,
-    Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp, VectorShiftOp,
-    Visibility, X86Op,
+    AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, Callee, CastOp, Data, DataId, DataInit, FloatCC, FuncId, FunctionBuilder, IntCC,
+    Lanes, Linkage, MemFlags, Module, OverflowOp, ParamKind, RmwOp, SigId, Signature, StackSlot, Type, UnaryOp, Value, VectorOp,
+    VectorShiftOp, Visibility, X86Op,
 };
 use nanorust_sim_core::Prng;
 
@@ -19,6 +19,8 @@ pub const SLOT_BYTES: u32 = 64;
 pub const RECORD_BYTES: u32 = 32;
 pub const NOALIAS_PER_MILLE: u64 = 300;
 pub const NOALIAS_SEED_SALT: u64 = 0x6e6f_616c_6961_7300;
+pub const INVOKE_SEED_SALT: u64 = 0x696e_766f_6b65_0001;
+pub const INVOKE_PER_MILLE: u64 = 750;
 pub const FILL_PER_MILLE: u64 = 300;
 pub const ROTATE_PER_MILLE: u64 = 400;
 pub const MERGE_PARAMS_MAX: u64 = 3;
@@ -143,6 +145,7 @@ pub fn generate(seed: u64) -> Generated {
         }),
     });
     let mut side = Prng::new(seed ^ NOALIAS_SEED_SALT);
+    let mut invoke_prng = Prng::new(seed ^ INVOKE_SEED_SALT);
     let mut exports = Vec::new();
     for index in 0..count {
         let export = index + 1 == count || prng.chance(400);
@@ -210,7 +213,13 @@ pub fn generate(seed: u64) -> Generated {
             Vec::new()
         };
         function.region(&mut builder, 0);
+        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) {
+            function.emit_invoke_patterns(&mut builder, &mut invoke_prng)
+        } else {
+            Vec::new()
+        };
         let mut observed = function.pool.clone();
+        observed.extend(invoke_vals);
         observed.extend(filled);
         for (slot, align) in function.slots.clone().into_iter().zip(aligns) {
             if align > 16 {
@@ -1196,6 +1205,217 @@ impl FunctionGen<'_> {
         }
         builder.seal_block(header);
         self.land(builder, exit, saved);
+    }
+
+    fn pick_invoke_callee(&self, prng: &mut Prng) -> Option<(FuncId, Signature, u64, SigId)> {
+        let mut choices = Vec::new();
+        for (id, sig, cost, sig_id) in self.callees {
+            if self.cost + *cost * 4 <= FUNCTION_COST_MAX {
+                choices.push((*id, sig.clone(), *cost, *sig_id));
+            }
+        }
+        if choices.is_empty() {
+            return None;
+        }
+        Some(choices.swap_remove(prng.index(choices.len())))
+    }
+
+    fn make_cleanup(&mut self, builder: &mut FunctionBuilder, tag: u64) -> Block {
+        let cleanup = builder.create_block();
+        builder.set_catch(cleanup);
+        let _exc = builder.append_block_param(cleanup, Type::Ptr);
+        let saved_block = builder.current_block();
+        builder.switch_to_block(cleanup);
+        let addr = builder.data_addr(self.cell, 0);
+        let marker = builder.iconst(Type::I64, u128::from(tag));
+        builder.store(MemFlags::aligned(8), marker, addr, 0);
+        builder.trap();
+        if let Some(prev) = saved_block {
+            builder.switch_to_block(prev);
+        }
+        cleanup
+    }
+
+    fn emit_single_invoke(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        prng: &mut Prng,
+        callee_info: &(FuncId, Signature, u64, SigId),
+        cleanup: Block,
+        pass_result_as_param: bool,
+    ) -> (Block, Value) {
+        let (callee_id, sig, cost, sig_id) = callee_info;
+        let indirect = prng.chance(700);
+        let mut args = Vec::with_capacity(sig.params.len() + usize::from(indirect));
+        let callee = if indirect {
+            let fn_slot = builder.create_slot(8, 8);
+            let fn_addr = builder.stack_addr(fn_slot, 0);
+            let fptr = builder.func_addr(*callee_id);
+            builder.atomic_store(AtomicOrdering::Relaxed, fptr, fn_addr);
+            let opaque_fptr = builder.atomic_load(Type::Ptr, AtomicOrdering::Relaxed, fn_addr);
+            args.push(opaque_fptr);
+            Callee::Indirect(*sig_id)
+        } else {
+            Callee::Direct(*callee_id)
+        };
+        for param in &sig.params {
+            if matches!(param.kind, ParamKind::NoAlias { .. }) {
+                let slot = builder.create_slot(SLOT_BYTES, 8);
+                let addr = builder.stack_addr(slot, 0);
+                let zero = builder.iconst(Type::I8, 0);
+                let len = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+                builder.memset(addr, zero, len);
+                args.push(addr);
+            } else {
+                args.push(self.value(builder, param.ty));
+            }
+        }
+        let normal = builder.create_block();
+        let ret_ty = sig.returns[0].ty;
+        let ret_types: Vec<Type> = sig.returns.iter().map(|p| p.ty).collect();
+        let results = builder.invoke(callee, &args, &ret_types, (normal, &[]), (cleanup, &[]));
+        if pass_result_as_param {
+            let raw0 = results[0];
+            let next_block = builder.create_block();
+            let next_param = builder.append_block_param(next_block, ret_ty);
+            builder.switch_to_block(normal);
+            builder.seal_block(normal);
+            builder.jump(next_block, &[raw0]);
+            builder.switch_to_block(next_block);
+            builder.seal_block(next_block);
+            self.cost += *cost;
+            let value = if ret_ty.is_float() {
+                self.canonical(builder, next_param)
+            } else {
+                next_param
+            };
+            return (next_block, value);
+        }
+        self.cost += *cost;
+        builder.switch_to_block(normal);
+        builder.seal_block(normal);
+        let value = results[0];
+        let value = if ret_ty.is_float() { self.canonical(builder, value) } else { value };
+        (normal, value)
+    }
+
+    fn emit_invoke_patterns(&mut self, builder: &mut FunctionBuilder, prng: &mut Prng) -> Vec<Value> {
+        let Some(callee_info) = self.pick_invoke_callee(prng) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut cleanups = Vec::new();
+        let shared_cleanup = self.make_cleanup(builder, 0x1001);
+        cleanups.push(shared_cleanup);
+
+        let cond = self.condition(builder);
+        let left = builder.create_block();
+        let right = builder.create_block();
+        let merge = builder.create_block();
+        let merge_param = builder.append_block_param(merge, Type::I64);
+        builder.brif(cond, left, &[], right, &[]);
+
+        let saved_diamond = self.pool.len();
+        builder.switch_to_block(left);
+        builder.seal_block(left);
+        let (_, left_val) = self.emit_single_invoke(builder, prng, &callee_info, shared_cleanup, false);
+        let left_wide = self.widen(builder, left_val);
+        builder.jump(merge, &[left_wide]);
+        self.pool.truncate(saved_diamond);
+
+        builder.switch_to_block(right);
+        builder.seal_block(right);
+        if prng.chance(600) {
+            let right_cleanup = if prng.chance(500) {
+                shared_cleanup
+            } else {
+                let c = self.make_cleanup(builder, 0x1002);
+                cleanups.push(c);
+                c
+            };
+            let (_, right_val) = self.emit_single_invoke(builder, prng, &callee_info, right_cleanup, false);
+            let right_wide = self.widen(builder, right_val);
+            builder.jump(merge, &[right_wide]);
+        } else {
+            let fallback = self.value(builder, Type::I64);
+            builder.jump(merge, &[fallback]);
+        }
+        self.pool.truncate(saved_diamond);
+        builder.switch_to_block(merge);
+        builder.seal_block(merge);
+        out.push(merge_param);
+
+        if self.cost + callee_info.2 * 4 <= FUNCTION_COST_MAX {
+            let pre_cleanup = self.make_cleanup(builder, 0x1003);
+            cleanups.push(pre_cleanup);
+            let (_, init_val) = self.emit_single_invoke(builder, prng, &callee_info, pre_cleanup, false);
+            let init_wide = self.widen(builder, init_val);
+            let header = builder.create_block();
+            let counter = builder.append_block_param(header, Type::I32);
+            let acc = builder.append_block_param(header, Type::I64);
+            let body = builder.create_block();
+            let exit = builder.create_block();
+            let exit_val = builder.append_block_param(exit, Type::I64);
+            let zero = builder.iconst(Type::I32, 0);
+            builder.jump(header, &[zero, init_wide]);
+
+            builder.switch_to_block(header);
+            let limit = builder.iconst(Type::I32, 2);
+            let more = builder.icmp(IntCC::Ult, counter, limit);
+            builder.brif(more, body, &[], exit, &[acc]);
+
+            let saved_loop = self.pool.len();
+            builder.switch_to_block(body);
+            builder.seal_block(body);
+            let body_cleanup = if prng.chance(500) { shared_cleanup } else { pre_cleanup };
+            let (_, step_val) = self.emit_single_invoke(builder, prng, &callee_info, body_cleanup, false);
+            let step_wide = self.widen(builder, step_val);
+            let next_acc = builder.binary(BinaryOp::Bxor, acc, step_wide);
+            let one = builder.iconst(Type::I32, 1);
+            let next_counter = builder.binary(BinaryOp::Iadd, counter, one);
+            builder.jump(header, &[next_counter, next_acc]);
+            builder.seal_block(header);
+            self.pool.truncate(saved_loop);
+
+            builder.switch_to_block(exit);
+            builder.seal_block(exit);
+            out.push(exit_val);
+        }
+
+        if self.cost + callee_info.2 * 3 <= FUNCTION_COST_MAX {
+            let ft_cond = self.condition(builder);
+            let fast_arm = builder.create_block();
+            let invoke_arm = builder.create_block();
+            let cont = builder.create_block();
+            let cont_val = builder.append_block_param(cont, Type::I64);
+            builder.brif(ft_cond, fast_arm, &[], invoke_arm, &[]);
+
+            let saved_ft = self.pool.len();
+            builder.switch_to_block(fast_arm);
+            builder.seal_block(fast_arm);
+            let base = self.value(builder, Type::I64);
+            builder.jump(cont, &[base]);
+            self.pool.truncate(saved_ft);
+
+            builder.switch_to_block(invoke_arm);
+            builder.seal_block(invoke_arm);
+            let (_, first_val) = self.emit_single_invoke(builder, prng, &callee_info, shared_cleanup, true);
+            let first_wide = self.widen(builder, first_val);
+            let (_, second_val) = self.emit_single_invoke(builder, prng, &callee_info, shared_cleanup, false);
+            let second_wide = self.widen(builder, second_val);
+            let combined = builder.binary(BinaryOp::Iadd, first_wide, second_wide);
+            builder.jump(cont, &[combined]);
+            self.pool.truncate(saved_ft);
+
+            builder.switch_to_block(cont);
+            builder.seal_block(cont);
+            out.push(cont_val);
+        }
+
+        for cleanup in cleanups {
+            builder.seal_block(cleanup);
+        }
+        out
     }
 }
 

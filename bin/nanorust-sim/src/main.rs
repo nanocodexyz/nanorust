@@ -193,6 +193,7 @@ struct Options {
     checks: Vec<Check>,
     jobs: usize,
     canary: Canary,
+    sim_canary: Option<&'static str>,
     canaries: bool,
     child: bool,
     emit: Option<PathBuf>,
@@ -244,6 +245,7 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         ],
         jobs,
         canary: Canary::None,
+        sim_canary: None,
         canaries: false,
         child: false,
         emit: None,
@@ -294,7 +296,13 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .map(|name| Check::from_name(name).ok_or_else(|| format!("unknown check {name}")))
                     .collect::<Result<Vec<_>, _>>()?;
             }
-            "--canary" => options.canary = Canary::from_name(&value).ok_or_else(|| format!("unknown canary {value}"))?,
+            "--canary" => {
+                if value == ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME {
+                    options.sim_canary = Some(ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME);
+                } else {
+                    options.canary = Canary::from_name(&value).ok_or_else(|| format!("unknown canary {value}"))?;
+                }
+            }
             "--emit" => options.emit = Some(PathBuf::from(&value)),
             "--reduce-budget" => options.reduce_budget = usize::try_from(parse_number(&value)?).map_err(|_| "budget too large")?,
             "--rustc" => options.rustc = Some(PathBuf::from(&value)),
@@ -428,15 +436,19 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
     Ok(stats)
 }
 
-fn violation_block(violation: Violation, canary: Canary) -> String {
+fn active_canary_name(options: &Options) -> &'static str {
+    options.sim_canary.unwrap_or_else(|| options.canary.name())
+}
+
+fn violation_block(violation: Violation, canary_name: &str) -> String {
     let mut out = format!(
         "violation check={:?} kind={} seed={} canary={}: {}\nreplay: {}\n",
         violation.check,
         violation.kind,
         violation.seed,
-        canary.name(),
+        canary_name,
         violation.detail,
-        replay(violation.seed, violation.check, canary.name())
+        replay(violation.seed, violation.check, canary_name)
     );
     if let Some(reproducer) = violation.reproducer {
         let path = std::env::temp_dir().join(format!("nanorust-sim-reproducer-{}-{}.txt", violation.check.name(), violation.seed));
@@ -471,9 +483,9 @@ fn run_inline(options: &Options) -> ExitCode {
             Ok(stats) => total.add(stats),
             Err(violation) => {
                 failures += 1;
-                print!("{}", violation_block(violation, options.canary));
+                print!("{}", violation_block(violation, active_canary_name(options)));
                 println!("end-violation");
-                if options.canary != Canary::None {
+                if options.canary != Canary::None || options.sim_canary.is_some() {
                     break;
                 }
             }
@@ -576,7 +588,7 @@ fn orchestrate(options: &Options) -> ExitCode {
                     collected.violations.entry(failed).or_insert_with(|| {
                         format!(
                             "violation check=Harness kind=ChildDied seed={failed} canary={}: child ended with {}\nreplay: cargo run --release -p nanorust-sim -- --seed {failed} {}\n",
-                            options.canary.name(),
+                            active_canary_name(options),
                             outcome.status,
                             options.passthrough.join(" ")
                         )
@@ -681,52 +693,58 @@ fn emit(options: &Options, dir: &PathBuf) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_canaries() -> ExitCode {
+fn run_canaries(jobs: usize) -> ExitCode {
     let executable = std::env::current_exe().expect("current executable");
-    let children: Vec<_> = Canary::PLANTED
-        .iter()
-        .map(|canary| {
-            let seeds = match canary.check() {
-                Check::RustPrograms | Check::RustCrates => 3,
-                Check::Incremental => 2,
-                Check::Native => CANARY_NATIVE_SEEDS_MAX,
-                Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
-                _ => CANARY_CHEAP_SEEDS_MAX,
-            };
-            Command::new(&executable)
-                .args([
-                    "--canary",
-                    canary.name(),
-                    "--check",
-                    canary.check().name(),
-                    "--no-reduce",
-                    "--no-forge",
-                    "--jobs",
-                    "1",
-                ])
-                .args(["--seeds", &format!("0..{seeds}")])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn canary run")
-        })
-        .collect();
+    let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED.iter().map(|canary| (canary.name(), canary.check())).collect();
+    specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
+    let total = specs.len();
+    let concurrency = jobs.max(1);
     let mut survived = 0;
-    for (canary, child) in Canary::PLANTED.iter().zip(children) {
-        let output = child.wait_with_output().expect("canary run output");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let wanted = format!("violation check={:?} ", canary.check());
-        let caught = !output.status.success() && stdout.contains(&wanted);
-        let line = stdout.lines().find(|line| line.starts_with("violation")).unwrap_or("no violation");
-        if caught {
-            println!("canary {} caught by {:?}: {line}", canary.name(), canary.check());
-        } else {
-            survived += 1;
-            println!("canary {} SURVIVED (wanted {:?}): {line}", canary.name(), canary.check());
-            print!("{}", String::from_utf8_lossy(&output.stderr));
+    for chunk in specs.chunks(concurrency) {
+        let children: Vec<_> = chunk
+            .iter()
+            .map(|&(name, check)| {
+                let seeds = match check {
+                    Check::RustPrograms | Check::RustCrates => 3,
+                    Check::Incremental => 2,
+                    Check::Native => CANARY_NATIVE_SEEDS_MAX,
+                    Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                    _ => CANARY_CHEAP_SEEDS_MAX,
+                };
+                Command::new(&executable)
+                    .args([
+                        "--canary",
+                        name,
+                        "--check",
+                        check.name(),
+                        "--no-reduce",
+                        "--no-forge",
+                        "--jobs",
+                        "1",
+                    ])
+                    .args(["--seeds", &format!("0..{seeds}")])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn canary run")
+            })
+            .collect();
+        for (&(name, check), child) in chunk.iter().zip(children) {
+            let output = child.wait_with_output().expect("canary run output");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let wanted = format!("violation check={check:?} ");
+            let caught = !output.status.success() && stdout.contains(&wanted);
+            let line = stdout.lines().find(|line| line.starts_with("violation")).unwrap_or("no violation");
+            if caught {
+                println!("canary {name} caught by {check:?}: {line}");
+            } else {
+                survived += 1;
+                println!("canary {name} SURVIVED (wanted {check:?}): {line}");
+                print!("{}", String::from_utf8_lossy(&output.stderr));
+            }
         }
     }
-    println!("canaries: {} caught, {survived} survived", Canary::PLANTED.len() - survived);
+    println!("canaries: {} caught, {survived} survived", total - survived);
     if survived == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
@@ -762,10 +780,18 @@ fn main() -> ExitCode {
         }
     };
     if options.canaries {
-        return run_canaries();
+        return run_canaries(options.jobs);
     }
     arm(options.canary);
-    *CANARY_NAME.lock().expect("canary name") = options.canary.name();
+    let canary_name = if let Some(name) = options.sim_canary {
+        if name == ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME {
+            ir::opt::arm_invoke_normal_shared(true);
+        }
+        name
+    } else {
+        options.canary.name()
+    };
+    *CANARY_NAME.lock().expect("canary name") = canary_name;
     if let Some(dir) = &options.emit {
         return emit(&options, dir);
     }

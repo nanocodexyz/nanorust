@@ -183,6 +183,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 
 enum Outcome {
     Ran { passed: bool, compiled: u64 },
+    OfflineCacheMissing(String),
+    NetworkUnavailable(String),
     NotBuilt(String),
 }
 
@@ -192,15 +194,57 @@ pub struct Driver {
     pub toolchain: String,
 }
 
-fn probe_build(driver: &Driver, ws: &Path, package: &str, home: &Path, target: &Path) -> Result<Outcome, String> {
+fn has_compiler_or_test_error(stderr: &str) -> bool {
+    stderr.contains("error[E")
+        || stderr.contains("could not compile")
+        || stderr.contains("aborting due to")
+        || stderr.contains("panicked at")
+        || stderr.contains("linking with")
+        || stderr.contains("internal compiler error")
+}
+
+fn is_offline_cache_error(stderr: &str) -> bool {
+    if has_compiler_or_test_error(stderr) {
+        return false;
+    }
+    stderr.contains("perhaps you meant to omit --offline")
+        || stderr.contains("cannot access the network")
+        || stderr.contains("not found in the offline cache")
+        || (stderr.contains("--offline")
+            && (stderr.contains("no matching package named")
+                || stderr.contains("failed to get")
+                || stderr.contains("failed to select a version")))
+}
+
+fn is_network_fetch_error(stderr: &str) -> bool {
+    if has_compiler_or_test_error(stderr) {
+        return false;
+    }
+    stderr.contains("failed to download")
+        || stderr.contains("Could not resolve host")
+        || stderr.contains("spurious network error")
+        || stderr.contains("failed to fetch")
+        || stderr.contains("failed to query replaced source")
+        || stderr.contains("Unable to update registry")
+        || (stderr.contains("failed to get") && stderr.contains("as a dependency of package"))
+}
+
+fn probe_build(driver: &Driver, ws: &Path, package: &str, home: &Path, target: &Path, offline: bool) -> Result<Outcome, String> {
     let mut command = Command::new(&driver.nanorust);
     if let Some(backend) = &driver.backend {
         command.env("NANORUST_BACKEND", backend).env("NANORUST_BACKEND_BY_PATH", "1");
     }
+    let mut args = vec!["test"];
+    if offline {
+        args.push("--offline");
+    } else if ws.join("Cargo.lock").is_file() {
+        args.push("--locked");
+    }
+    args.extend(["-p", package, "--lib", "--", "sim_probe::probe", "--exact"]);
     command
         .env("NANORUST_TOOLCHAIN", &driver.toolchain)
         .current_dir(ws)
-        .args(["test", "--offline", "-p", package, "--lib", "--", "sim_probe::probe", "--exact"])
+        .args(&args)
         .env("NANORUST_HOME", home)
         .env("NANORUST_REMOTE", "off")
         .env("CARGO_TARGET_DIR", target)
@@ -214,16 +258,47 @@ fn probe_build(driver: &Driver, ws: &Path, package: &str, home: &Path, target: &
     let failed = outcome.stdout.contains("test sim_probe::probe ... FAILED");
     if !passed && !failed {
         let tail: Vec<&str> = outcome.stderr.lines().rev().take(12).collect();
-        return Ok(Outcome::NotBuilt(format!(
-            "{}: {}",
-            outcome.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        )));
+        let detail = format!("{}: {}", outcome.status, tail.into_iter().rev().collect::<Vec<_>>().join(" | "));
+        if offline && is_offline_cache_error(&outcome.stderr) {
+            return Ok(Outcome::OfflineCacheMissing(detail));
+        }
+        if !offline && is_network_fetch_error(&outcome.stderr) {
+            return Ok(Outcome::NetworkUnavailable(detail));
+        }
+        return Ok(Outcome::NotBuilt(detail));
     }
     Ok(Outcome::Ran {
         passed,
         compiled: crate::incr::compiled_crates(&outcome.stderr),
     })
+}
+
+fn candidate_order(all: &[Package], pairs: &[(usize, usize)], prng: &mut Prng) -> Vec<(usize, usize)> {
+    let mut order = Vec::with_capacity(pairs.len() + all.len());
+    if !pairs.is_empty() && prng.chance(700) {
+        let start = prng.index(pairs.len());
+        for offset in 0..pairs.len() {
+            order.push(pairs[(start + offset) % pairs.len()]);
+        }
+        let solo_start = prng.index(all.len());
+        for offset in 0..all.len() {
+            let only = (solo_start + offset) % all.len();
+            order.push((only, only));
+        }
+    } else {
+        let solo_start = prng.index(all.len());
+        for offset in 0..all.len() {
+            let only = (solo_start + offset) % all.len();
+            order.push((only, only));
+        }
+        if !pairs.is_empty() {
+            let start = prng.index(pairs.len());
+            for offset in 0..pairs.len() {
+                order.push(pairs[(start + offset) % pairs.len()]);
+            }
+        }
+    }
+    order
 }
 
 fn neutral_edit(edit: Edit, file: &Path, prng: &mut Prng, step: u64) -> Result<(), String> {
@@ -282,41 +357,108 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
     let mut failures = 0;
     let mut summary = String::new();
     let mut per_edit: BTreeMap<Edit, (u64, u64)> = BTreeMap::new();
+    let mut uncached_packages: Vec<bool> = vec![false; all.len()];
     for seed in seeds.0..seeds.1 {
         let mut prng = Prng::new(seed ^ 0x51ce_c0a5_0000_0001);
-        let (dependency, dependent) = if !pairs.is_empty() && prng.chance(700) {
-            pairs[prng.index(pairs.len())]
-        } else {
-            let only = prng.index(all.len());
-            (only, only)
-        };
+        let candidates = candidate_order(&all, &pairs, &mut prng);
         let inline = prng.chance(500);
+        let work = std::env::temp_dir().join(format!("nanorust-sim-incr-corpus-{}-{seed}", std::process::id()));
+        let mut chosen_pair: Option<(usize, usize)> = None;
+        let mut last_offline_detail = String::new();
+        let mut seed_error: Option<(String, String, String)> = None;
+        let mut checkout = 0usize;
+        let mut ws = work.join("ws0");
+        let mut target = work.join("target0");
+        let home = work.join("home");
+        for &(dependency, dependent) in &candidates {
+            if uncached_packages[dependent] {
+                continue;
+            }
+            let (source, tested) = (&all[dependency], &all[dependent]);
+            let source_dir = source.directory.strip_prefix(repo).unwrap_or(Path::new("")).to_path_buf();
+            let tested_dir = tested.directory.strip_prefix(repo).unwrap_or(Path::new("")).to_path_buf();
+            let path = if dependency == dependent {
+                "super".to_string()
+            } else {
+                source.name.replace('-', "_")
+            };
+            let _ = std::fs::remove_dir_all(&work);
+            let _ = std::fs::create_dir_all(&work);
+            checkout = 0;
+            ws = work.join("ws0");
+            target = work.join("target0");
+            let setup = (|| -> Result<Outcome, String> {
+                copy_tree(repo, &ws)?;
+                set_value(&ws.join(&source_dir).join("src/lib.rs"), 0, inline)?;
+                set_test(&ws.join(&tested_dir).join("src/lib.rs"), &path)?;
+                let first = probe_build(driver, &ws, &tested.name, &home, &target, true)?;
+                if let Outcome::OfflineCacheMissing(detail) = first {
+                    let _ = writeln!(
+                        summary,
+                        "note seed={seed} {} missing from offline cache, retrying with online fetch: {detail}",
+                        tested.name
+                    );
+                    probe_build(driver, &ws, &tested.name, &home, &target, false)
+                } else {
+                    Ok(first)
+                }
+            })();
+            match setup {
+                Ok(Outcome::Ran { passed: true, .. }) => {
+                    chosen_pair = Some((dependency, dependent));
+                    break;
+                }
+                Ok(Outcome::Ran { passed: false, .. }) => {
+                    seed_error = Some((source.name.clone(), tested.name.clone(), "initial probe failed".to_string()));
+                    break;
+                }
+                Ok(Outcome::OfflineCacheMissing(detail)) | Ok(Outcome::NetworkUnavailable(detail)) => {
+                    uncached_packages[dependent] = true;
+                    last_offline_detail = detail;
+                    let _ = writeln!(
+                        summary,
+                        "note seed={seed} skipping {} (offline cache incomplete and network unavailable)",
+                        tested.name
+                    );
+                }
+                Ok(Outcome::NotBuilt(detail)) => {
+                    seed_error = Some((source.name.clone(), tested.name.clone(), format!("initial build: {detail}")));
+                    break;
+                }
+                Err(detail) => {
+                    seed_error = Some((source.name.clone(), tested.name.clone(), detail));
+                    break;
+                }
+            }
+        }
+        if let Some((source_name, tested_name, detail)) = seed_error {
+            failures += 1;
+            println!(
+                "violation check=Incremental kind=CorpusIncremental seed={seed} canary=none: {} {} -> {}: {detail}\nkept: {}",
+                repo.display(),
+                source_name,
+                tested_name,
+                work.display()
+            );
+            continue;
+        }
+        let Some((dependency, dependent)) = chosen_pair else {
+            let _ = writeln!(
+                summary,
+                "note seed={seed} skipped {}: no package has offline-cached dependencies ({last_offline_detail})",
+                repo.display()
+            );
+            if !keep {
+                let _ = std::fs::remove_dir_all(&work);
+            }
+            continue;
+        };
         let (source, tested) = (&all[dependency], &all[dependent]);
         let source_dir = source.directory.strip_prefix(repo).unwrap_or(Path::new("")).to_path_buf();
         let tested_dir = tested.directory.strip_prefix(repo).unwrap_or(Path::new("")).to_path_buf();
-        let path = if dependency == dependent {
-            "super".to_string()
-        } else {
-            source.name.replace('-', "_")
-        };
-        let work = std::env::temp_dir().join(format!("nanorust-sim-incr-corpus-{}-{seed}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&work);
-        let _ = std::fs::create_dir_all(&work);
-        let home = work.join("home");
-        let mut checkout = 0;
-        let mut ws = work.join("ws0");
-        let mut target = work.join("target0");
         let mut history = vec![format!("initial ({} -> {}, inline {inline})", source.name, tested.name)];
         let result = (|| -> Result<(), String> {
-            copy_tree(repo, &ws)?;
             let mut value = 0u64;
-            set_value(&ws.join(&source_dir).join("src/lib.rs"), value, inline)?;
-            set_test(&ws.join(&tested_dir).join("src/lib.rs"), &path)?;
-            match probe_build(driver, &ws, &tested.name, &home, &target)? {
-                Outcome::Ran { passed: true, .. } => {}
-                Outcome::Ran { passed: false, .. } => return Err("initial probe failed".to_string()),
-                Outcome::NotBuilt(detail) => return Err(format!("initial build: {detail}")),
-            }
             let steps = prng.between(STEPS_MIN, STEPS_MAX);
             for step in 1..=steps {
                 let edit = *prng.pick(&Edit::RANDOM);
@@ -343,9 +485,9 @@ pub fn run(repo: &Path, seeds: (u64, u64), driver: &Driver, keep: bool) -> ExitC
                     }
                 }
                 history.push(format!("{edit:?}"));
-                let (passed, compiled) = match probe_build(driver, &ws, &tested.name, &home, &target)? {
+                let (passed, compiled) = match probe_build(driver, &ws, &tested.name, &home, &target, true)? {
                     Outcome::Ran { passed, compiled } => (passed, compiled),
-                    Outcome::NotBuilt(detail) => {
+                    Outcome::NotBuilt(detail) | Outcome::OfflineCacheMissing(detail) | Outcome::NetworkUnavailable(detail) => {
                         let Some((file, bytes)) = undo.filter(|_| edit == Edit::Body) else {
                             return Err(format!("after {}: the build failed: {detail}", history.join(" > ")));
                         };
