@@ -395,7 +395,7 @@ impl Lower<'_> {
             let clamped = amount.min(u128::from(bits)) as u8;
             let result = match op {
                 _ if clamped == 0 => a,
-                VectorShiftOp::Shl if u32::from(clamped) == bits => self.vector_const(0),
+                VectorShiftOp::Shl | VectorShiftOp::ShrU if u32::from(clamped) == bits => self.vector_const(0),
                 VectorShiftOp::Shl => self.shift_imm(ShiftOp::Shl, arr, a, clamped),
                 VectorShiftOp::ShrU => self.shift_imm(ShiftOp::Ushr, arr, a, clamped),
                 VectorShiftOp::ShrS => self.shift_imm(ShiftOp::Sshr, arr, a, clamped),
@@ -446,9 +446,15 @@ impl Lower<'_> {
     }
 
     pub fn lower_splat(&mut self, inst: IrInst, lanes: Lanes, arg: Value) -> Lowered<()> {
-        let src = self.get_one(arg)?;
         let dst = self.result(inst, 0).one();
         let arr = arr_of(lanes);
+        if let Some(imm) = self.const_of(arg) {
+            let mask = self.value_type(arg).mask();
+            let lane = (imm & mask) as u64;
+            self.vector_const_into(dst, lane_pattern(arr.elem, lane));
+            return Ok(());
+        }
+        let src = self.get_one(arg)?;
         if lanes.is_float() {
             self.neon(
                 Neon::DupElem {
@@ -492,8 +498,7 @@ impl Lower<'_> {
         let value = self.get_one(args[1])?;
         let dst = self.result(inst, 0).one();
         let elem = elem_of(lanes);
-        let built = self.float();
-        self.copy(RegClass::Float, built, vector);
+        self.copy(RegClass::Float, dst, vector);
         if lanes.is_float() {
             self.neon(
                 Neon::InsElem {
@@ -503,12 +508,11 @@ impl Lower<'_> {
                     rn: v(1),
                     from: 0,
                 },
-                &[mod_(built), use_(value)],
+                &[mod_(dst), use_(value)],
             );
         } else {
-            self.ins_gpr(elem, built, lane, value);
+            self.ins_gpr(elem, dst, lane, value);
         }
-        self.copy(RegClass::Float, dst, built);
         Ok(())
     }
 

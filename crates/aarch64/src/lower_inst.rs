@@ -1128,8 +1128,32 @@ impl Lower<'_> {
                 );
             }
             UnaryOp::Popcnt => {
-                let wide = self.extended(src, ty, false, size);
-                self.popcount(dst, wide, size);
+                if bits == 8 {
+                    let vector = self.float();
+                    self.op(
+                        Inst::FmovFromGpr {
+                            ty: crate::regs::Fp::S,
+                            size: Size::W,
+                            rd: v(0),
+                            rn: x(1),
+                        },
+                        &[def(vector), use_(src)],
+                    );
+                    let counted = self.float();
+                    self.op(Inst::Cnt8 { rd: v(0), rn: v(1) }, &[def(counted), use_(vector)]);
+                    self.op(
+                        Inst::Neon(crate::neon::Neon::Umov {
+                            elem: crate::neon::Elem::B,
+                            rd: x(0),
+                            rn: v(1),
+                            index: 0,
+                        }),
+                        &[def(dst), use_(counted)],
+                    );
+                } else {
+                    let wide = self.extended(src, ty, false, size);
+                    self.popcount(dst, wide, size);
+                }
             }
             UnaryOp::Bswap => match bits {
                 8 => self.copy(RegClass::Int, dst, src),
@@ -1454,6 +1478,7 @@ impl Lower<'_> {
                     );
                     return Ok(());
                 }
+                Fused::CondSelOp { .. } => unreachable!("CondSelOp only fuses onto Select"),
             }
         }
         let constant = self.const_of(args[1]);
@@ -2284,6 +2309,38 @@ impl Lower<'_> {
     }
 
     fn lower_select(&mut self, inst: IrInst, args: [Value; 3]) -> Lowered<()> {
+        if let Some(Fused::CondSelOp {
+            op,
+            cond: cond_val,
+            rn,
+            rm,
+            invert,
+        }) = self.fused[inst.index()]
+        {
+            let size = size_of(self.value_type(args[1]));
+            let rn_reg = self.get_one(rn)?;
+            let rm_reg = self.get_one(rm)?;
+            let cond = match self.deferred_condition(cond_val)? {
+                Some(cond) => cond,
+                None => self.test_nonzero(cond_val)?,
+            };
+            let cond = if invert { cond.invert() } else { cond };
+            let dst = self.result(inst, 0).one();
+            self.rrr(
+                Inst::CondSel {
+                    op,
+                    size,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                    cond,
+                },
+                dst,
+                rn_reg,
+                rm_reg,
+            );
+            return Ok(());
+        }
         let cond = match self.deferred_condition(args[0])? {
             Some(cond) => cond,
             None => self.test_nonzero(args[0])?,

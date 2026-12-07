@@ -150,6 +150,13 @@ pub enum Fused {
         shift: Shift,
         amount: u8,
     },
+    CondSelOp {
+        op: crate::inst::CselOp,
+        cond: Value,
+        rn: Value,
+        rm: Value,
+        invert: bool,
+    },
 }
 
 #[derive(Default)]
@@ -458,6 +465,72 @@ impl<'a> Lower<'a> {
                     {
                         lower.absorbed[prod.index()] = true;
                         lower.fused[inst.index()] = Some(Fused::Mneg { a: margs[0], b: margs[1] });
+                    }
+                    continue;
+                }
+                if let InstData::Select { args } = body.insts[inst.index()] {
+                    let ty = lower.value_type(args[1]);
+                    if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+                        let match_csel = |lower: &Lower, cand: Value, other: Value, invert: bool| -> Option<(IrInst, Fused)> {
+                            let prod = can_absorb(lower, cand)?;
+                            match body.insts[prod.index()] {
+                                InstData::Unary {
+                                    op: nanorust_ir::UnaryOp::Ineg,
+                                    arg,
+                                } => Some((
+                                    prod,
+                                    Fused::CondSelOp {
+                                        op: crate::inst::CselOp::Csneg,
+                                        cond: args[0],
+                                        rn: other,
+                                        rm: arg,
+                                        invert,
+                                    },
+                                )),
+                                InstData::Unary {
+                                    op: nanorust_ir::UnaryOp::Bnot,
+                                    arg,
+                                } => Some((
+                                    prod,
+                                    Fused::CondSelOp {
+                                        op: crate::inst::CselOp::Csinv,
+                                        cond: args[0],
+                                        rn: other,
+                                        rm: arg,
+                                        invert,
+                                    },
+                                )),
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Iadd,
+                                    args: add_args,
+                                } => {
+                                    let base = if lower.const_of(add_args[1]).is_some_and(|imm| imm & ty.mask() == 1) {
+                                        Some(add_args[0])
+                                    } else if lower.const_of(add_args[0]).is_some_and(|imm| imm & ty.mask() == 1) {
+                                        Some(add_args[1])
+                                    } else {
+                                        None
+                                    }?;
+                                    Some((
+                                        prod,
+                                        Fused::CondSelOp {
+                                            op: crate::inst::CselOp::Csinc,
+                                            cond: args[0],
+                                            rn: other,
+                                            rm: base,
+                                            invert,
+                                        },
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((prod, fused)) =
+                            match_csel(&lower, args[2], args[1], false).or_else(|| match_csel(&lower, args[1], args[2], true))
+                        {
+                            lower.absorbed[prod.index()] = true;
+                            lower.fused[inst.index()] = Some(fused);
+                        }
                     }
                     continue;
                 }
@@ -1089,6 +1162,9 @@ impl<'a> Lower<'a> {
             }
         }
         self.begin(id, &params);
+        if !is_entry && self.block_is_cold(block) {
+            *self.func.cold.last_mut().expect("started block") = true;
+        }
         self.regs = params;
         if is_entry {
             self.lower_entry_params(block)?;
@@ -1244,8 +1320,33 @@ impl<'a> Lower<'a> {
         self.pending_pads.push((pad, cleanup));
     }
 
+    fn block_is_cold(&self, block: Block) -> bool {
+        let data = &self.body.blocks[block.index()];
+        if data.cold || data.catch {
+            return true;
+        }
+        if matches!(
+            self.body.terminator(block).map(|inst| self.body.insts[inst.index()]),
+            Some(InstData::Trap | InstData::Unreachable)
+        ) {
+            return true;
+        }
+        data.insts.iter().any(|&inst| match self.body.insts[inst.index()] {
+            InstData::Call {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            }
+            | InstData::Invoke {
+                callee: nanorust_ir::Callee::Direct(func),
+                ..
+            } => self.module.func(func).cold,
+            _ => false,
+        })
+    }
+
     fn lower_landing_pad(&mut self, pad: u32, cleanup: nanorust_ir::BlockCall) -> Lowered<()> {
         self.begin(pad, &[]);
+        *self.func.cold.last_mut().expect("started block") = true;
         if self.body.blocks[self.body.block_call(cleanup).block.index()].catch {
             self.catch_pads.push(pad);
         }

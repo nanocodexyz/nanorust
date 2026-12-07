@@ -34,6 +34,7 @@ pub struct Frame {
     pub body_bytes: u32,
     pub realign_bytes: u32,
     pub frameless: bool,
+    pub leaf_frameless: bool,
     pub wide: bool,
     pub vector: bool,
 }
@@ -92,6 +93,7 @@ impl Frame {
             return false;
         }
         let realign_bytes = if max_align > STACK_ALIGN_BYTES { max_align } else { 0 };
+        self.leaf_frameless = !has_calls && realign_bytes == 0;
         self.frameless = !has_calls && body == 0 && realign_bytes == 0 && self.int_pairs.is_empty() && self.float_pairs.is_empty();
         self.spill_base = spill_base as u32;
         self.slot_base = slot_base as u32;
@@ -104,6 +106,18 @@ impl Frame {
 
     fn pair_count(&self) -> u32 {
         (self.int_pairs.len() + self.float_pairs.len()) as u32
+    }
+
+    fn leaf_frame_bytes(&self) -> u32 {
+        self.body_bytes + 16 * self.pair_count()
+    }
+
+    fn compact_frame_bytes(&self) -> Option<u32> {
+        if self.realign_bytes != 0 {
+            return None;
+        }
+        let total = 16 + 16 * self.pair_count() + self.body_bytes;
+        (total <= 504).then_some(total)
     }
 
     fn spill_offset(&self, slot: u32) -> u64 {
@@ -246,6 +260,187 @@ impl Emitter<'_> {
         if self.frame.frameless {
             return Ok(());
         }
+        let frame = self.frame;
+        if frame.leaf_frameless {
+            let total = frame.leaf_frame_bytes();
+            if total <= 504 {
+                self.add_sp(Hw::SP, Hw::SP, u64::from(total), true)?;
+                self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                let mut depth: u32 = 0;
+                for &(first, second) in &frame.int_pairs {
+                    let off = (total - 16 * (depth + 1)) as i16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset: off,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: u16::from(first),
+                        cfa_offset: -8 - 16 * i64::from(depth),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: u16::from(second),
+                        cfa_offset: -16 - 16 * i64::from(depth),
+                    });
+                    depth += 1;
+                }
+                for &(first, second) in &frame.float_pairs {
+                    let off = (total - 16 * (depth + 1)) as i16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset: off,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: DWARF_V0 + u16::from(first),
+                        cfa_offset: -8 - 16 * i64::from(depth),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: DWARF_V0 + u16::from(second),
+                        cfa_offset: -16 - 16 * i64::from(depth),
+                    });
+                    depth += 1;
+                }
+            } else {
+                let mut depth: u32 = 0;
+                for &(first, second) in &frame.int_pairs {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset: -16,
+                        mode: PairMode::PreIndex,
+                    })?;
+                    depth += 1;
+                    self.mark(Cfi::DefCfaOffset(16 * i64::from(depth)));
+                    self.mark(Cfi::Offset {
+                        register: u16::from(first),
+                        cfa_offset: -8 - 16 * i64::from(depth - 1),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: u16::from(second),
+                        cfa_offset: -16 - 16 * i64::from(depth - 1),
+                    });
+                }
+                for &(first, second) in &frame.float_pairs {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset: -16,
+                        mode: PairMode::PreIndex,
+                    })?;
+                    depth += 1;
+                    self.mark(Cfi::DefCfaOffset(16 * i64::from(depth)));
+                    self.mark(Cfi::Offset {
+                        register: DWARF_V0 + u16::from(first),
+                        cfa_offset: -8 - 16 * i64::from(depth - 1),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: DWARF_V0 + u16::from(second),
+                        cfa_offset: -16 - 16 * i64::from(depth - 1),
+                    });
+                }
+                if frame.body_bytes > 0 {
+                    self.add_sp(Hw::SP, Hw::SP, u64::from(frame.body_bytes), true)?;
+                    self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(total) = frame.compact_frame_bytes()
+            && total > 16
+        {
+            self.add_sp(Hw::SP, Hw::SP, u64::from(total), true)?;
+            self.mark(Cfi::DefCfaOffset(i64::from(total)));
+            let fp_off = (total - 16) as i16;
+            self.put(Inst::Pair {
+                op: PairOp::Stp,
+                class: PairClass::X,
+                rt: Hw::FP,
+                rt2: Hw::LR,
+                base: Hw::SP,
+                offset: fp_off,
+                mode: PairMode::Offset,
+            })?;
+            self.mark(Cfi::Offset {
+                register: DWARF_FP,
+                cfa_offset: -16,
+            });
+            self.mark(Cfi::Offset {
+                register: DWARF_LR,
+                cfa_offset: -8,
+            });
+            self.put(Inst::AddImm {
+                op: AddOp::Add,
+                flags: false,
+                size: Size::X,
+                rd: Hw::FP,
+                rn: Hw::SP,
+                imm12: (total - 16) as u16,
+                shift12: false,
+            })?;
+            self.mark(Cfi::DefCfa {
+                register: DWARF_FP,
+                offset: 16,
+            });
+            let mut depth: u32 = 0;
+            for &(first, second) in &frame.int_pairs {
+                let off = (total - 32 - 16 * depth) as i16;
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset: off,
+                    mode: PairMode::Offset,
+                })?;
+                self.mark(Cfi::Offset {
+                    register: u16::from(first),
+                    cfa_offset: -24 - 16 * i64::from(depth),
+                });
+                self.mark(Cfi::Offset {
+                    register: u16::from(second),
+                    cfa_offset: -32 - 16 * i64::from(depth),
+                });
+                depth += 1;
+            }
+            for &(first, second) in &frame.float_pairs {
+                let off = (total - 32 - 16 * depth) as i16;
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::D,
+                    rt: Hw::v(second),
+                    rt2: Hw::v(first),
+                    base: Hw::SP,
+                    offset: off,
+                    mode: PairMode::Offset,
+                })?;
+                self.mark(Cfi::Offset {
+                    register: DWARF_V0 + u16::from(first),
+                    cfa_offset: -24 - 16 * i64::from(depth),
+                });
+                self.mark(Cfi::Offset {
+                    register: DWARF_V0 + u16::from(second),
+                    cfa_offset: -32 - 16 * i64::from(depth),
+                });
+                depth += 1;
+            }
+            return Ok(());
+        }
         let pair = Inst::Pair {
             op: PairOp::Stp,
             class: PairClass::X,
@@ -350,6 +545,119 @@ impl Emitter<'_> {
 
     pub fn epilogue(&mut self) -> Result<(), EncodeError> {
         if self.frame.frameless {
+            return self.put(Inst::Ret { rn: Hw::LR });
+        }
+        let frame = self.frame;
+        if frame.leaf_frameless {
+            let total = frame.leaf_frame_bytes();
+            if total <= 504 {
+                let int_count = frame.int_pairs.len() as u32;
+                for (idx, &(first, second)) in frame.float_pairs.iter().enumerate().rev() {
+                    let depth = int_count + idx as u32;
+                    let off = (total - 16 * (depth + 1)) as i16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset: off,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                for (idx, &(first, second)) in frame.int_pairs.iter().enumerate().rev() {
+                    let depth = idx as u32;
+                    let off = (total - 16 * (depth + 1)) as i16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset: off,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                self.add_sp(Hw::SP, Hw::SP, u64::from(total), false)?;
+            } else {
+                if frame.body_bytes > 0 {
+                    self.add_sp(Hw::SP, Hw::SP, u64::from(frame.body_bytes), false)?;
+                }
+                for &(first, second) in frame.float_pairs.iter().rev() {
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset: 16,
+                        mode: PairMode::PostIndex,
+                    })?;
+                }
+                for &(first, second) in frame.int_pairs.iter().rev() {
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset: 16,
+                        mode: PairMode::PostIndex,
+                    })?;
+                }
+            }
+            return self.put(Inst::Ret { rn: Hw::LR });
+        }
+        if let Some(total) = frame.compact_frame_bytes() {
+            if total == 16 {
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::FP,
+                    rt2: Hw::LR,
+                    base: Hw::SP,
+                    offset: 16,
+                    mode: PairMode::PostIndex,
+                })?;
+                return self.put(Inst::Ret { rn: Hw::LR });
+            }
+            let int_count = frame.int_pairs.len() as u32;
+            for (idx, &(first, second)) in frame.float_pairs.iter().enumerate().rev() {
+                let depth = int_count + idx as u32;
+                let off = (total - 32 - 16 * depth) as i16;
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::D,
+                    rt: Hw::v(second),
+                    rt2: Hw::v(first),
+                    base: Hw::SP,
+                    offset: off,
+                    mode: PairMode::Offset,
+                })?;
+            }
+            for (idx, &(first, second)) in frame.int_pairs.iter().enumerate().rev() {
+                let depth = idx as u32;
+                let off = (total - 32 - 16 * depth) as i16;
+                self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::x(second),
+                    rt2: Hw::x(first),
+                    base: Hw::SP,
+                    offset: off,
+                    mode: PairMode::Offset,
+                })?;
+            }
+            self.put(Inst::Pair {
+                op: PairOp::Ldp,
+                class: PairClass::X,
+                rt: Hw::FP,
+                rt2: Hw::LR,
+                base: Hw::SP,
+                offset: (total - 16) as i16,
+                mode: PairMode::Offset,
+            })?;
+            self.add_sp(Hw::SP, Hw::SP, u64::from(total), false)?;
             return self.put(Inst::Ret { rn: Hw::LR });
         }
         let pairs = self.frame.pair_count();
@@ -901,6 +1209,8 @@ impl Emitter<'_> {
             MInst::ArgMem { op, rt, offset, incoming } => {
                 if incoming && self.frame.frameless {
                     self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
+                } else if incoming && self.frame.leaf_frameless {
+                    self.base_mem(op, phys(rt), Hw::SP, i64::from(self.frame.leaf_frame_bytes()) + i64::from(offset))
                 } else if incoming {
                     self.base_mem(op, phys(rt), Hw::FP, 16 + i64::from(offset))
                 } else {
@@ -910,6 +1220,13 @@ impl Emitter<'_> {
             MInst::ArgAddr { dst, offset, incoming } => {
                 if incoming && self.frame.frameless {
                     self.add_sp(phys(dst), Hw::SP, u64::from(offset), false)
+                } else if incoming && self.frame.leaf_frameless {
+                    self.add_sp(
+                        phys(dst),
+                        Hw::SP,
+                        u64::from(self.frame.leaf_frame_bytes()) + u64::from(offset),
+                        false,
+                    )
                 } else if incoming {
                     self.add_sp(phys(dst), Hw::FP, 16 + u64::from(offset), false)
                 } else {
@@ -1066,27 +1383,66 @@ pub struct Emitted {
     pub calls: Vec<(u32, u32, u32)>,
 }
 
-pub fn emit_function(
-    func: &MachFunction<MInst>,
-    allocation: &Allocation,
-    frame: &Frame,
-    encoder: &mut Encoder,
-    out: &mut Emitted,
-) -> Result<(), EncodeError> {
-    out.labels.clear();
-    out.labels.extend((0..func.blocks.len()).map(|_| encoder.label()));
-    let labels = &out.labels;
-    let mut cfi = std::mem::take(&mut out.cfi);
-    cfi.clear();
-    let mut calls = std::mem::take(&mut out.calls);
-    calls.clear();
-    let mut loop_header = vec![false; func.blocks.len()];
+fn block_order(func: &MachFunction<MInst>) -> (Vec<u32>, Vec<bool>) {
+    let count = func.blocks.len();
+    if count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut cold = vec![false; count];
+    for (index, &flag) in func.cold.iter().enumerate() {
+        if index < count && flag {
+            cold[index] = true;
+        }
+    }
+    for block in &func.blocks {
+        for inst in block.insts_start..block.insts_end {
+            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                && landing_pad != crate::minst::LANDING_PAD_NONE
+                && (landing_pad as usize) < count
+            {
+                cold[landing_pad as usize] = true;
+            }
+        }
+    }
+    for (index, block) in func.blocks.iter().enumerate() {
+        if block.insts_start < block.insts_end && matches!(func.insts[(block.insts_end - 1) as usize], MInst::Trap) {
+            cold[index] = true;
+        }
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for index in (1..count).rev() {
+            if cold[index] {
+                continue;
+            }
+            let block = func.blocks[index];
+            if block.insts_start >= block.insts_end {
+                continue;
+            }
+            let all_cold = match func.insts[(block.insts_end - 1) as usize] {
+                MInst::Jump { target } => cold[target as usize],
+                MInst::CondJump { taken, not_taken, .. }
+                | MInst::CbzJump { taken, not_taken, .. }
+                | MInst::TbzJump { taken, not_taken, .. } => cold[taken as usize] && cold[not_taken as usize],
+                _ => false,
+            };
+            if all_cold {
+                cold[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    cold[0] = false;
+    let mut loop_header = vec![false; count];
     for (block_index, block) in func.blocks.iter().enumerate() {
         if block.insts_start < block.insts_end {
             let last = &func.insts[(block.insts_end - 1) as usize];
             let mut mark = |target: u32| {
                 let t = target as usize;
-                if t > 0 && t <= block_index && t < loop_header.len() {
+                if t > 0 && t <= block_index && t < count && !cold[t] {
                     loop_header[t] = true;
                 }
             };
@@ -1102,6 +1458,62 @@ pub fn emit_function(
             }
         }
     }
+    let mut placed = vec![false; count];
+    let mut order = Vec::with_capacity(count);
+    for cold_pass in [false, true] {
+        for seed in 0..count {
+            if placed[seed] || cold[seed] != cold_pass {
+                continue;
+            }
+            let mut current = seed as u32;
+            while !placed[current as usize] && cold[current as usize] == cold_pass {
+                placed[current as usize] = true;
+                order.push(current);
+                let block = func.blocks[current as usize];
+                if block.insts_start >= block.insts_end {
+                    break;
+                }
+                let next = match func.insts[(block.insts_end - 1) as usize] {
+                    MInst::Jump { target } => Some(target),
+                    MInst::CondJump { taken, not_taken, .. }
+                    | MInst::CbzJump { taken, not_taken, .. }
+                    | MInst::TbzJump { taken, not_taken, .. } => {
+                        let ok = |t: u32| !placed[t as usize] && cold[t as usize] == cold_pass;
+                        if ok(not_taken) {
+                            Some(not_taken)
+                        } else if ok(taken) {
+                            Some(taken)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match next {
+                    Some(t) if !placed[t as usize] && cold[t as usize] == cold_pass => current = t,
+                    _ => break,
+                }
+            }
+        }
+    }
+    (order, loop_header)
+}
+
+pub fn emit_function(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    frame: &Frame,
+    encoder: &mut Encoder,
+    out: &mut Emitted,
+) -> Result<(), EncodeError> {
+    out.labels.clear();
+    out.labels.extend((0..func.blocks.len()).map(|_| encoder.label()));
+    let labels = &out.labels;
+    let mut cfi = std::mem::take(&mut out.cfi);
+    cfi.clear();
+    let mut calls = std::mem::take(&mut out.calls);
+    calls.clear();
+    let (order, loop_header) = block_order(func);
     let mut emitter = Emitter {
         encoder,
         frame,
@@ -1109,22 +1521,20 @@ pub fn emit_function(
         calls,
     };
     emitter.prologue()?;
-    let mut edits = allocation.edits.iter().peekable();
-    for (block_index, block) in func.blocks.iter().enumerate() {
+    for (pos, &block_id) in order.iter().enumerate() {
+        let block_index = block_id as usize;
+        let block = func.blocks[block_index];
         if loop_header[block_index] {
             while !emitter.encoder.offset().is_multiple_of(16) {
                 emitter.put(Inst::Nop)?;
             }
         }
         emitter.encoder.bind(labels[block_index]);
-        let next_block = if block_index + 1 < func.blocks.len() {
-            Some(block_index as u32 + 1)
-        } else {
-            None
-        };
+        let next_block = order.get(pos + 1).copied();
         let mut inst = block.insts_start;
         while inst < block.insts_end {
-            emit_edits(&mut emitter, &mut edits, inst, false)?;
+            let inst_edits = allocation.inst_edits(inst);
+            emit_edits(&mut emitter, inst_edits, false)?;
             let mut physical = func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
             let mut cursor = 0usize;
@@ -1133,11 +1543,11 @@ pub fn emit_function(
                 cursor += 1;
             });
             assert!(cursor == pregs.len(), "operand order is stable");
-            let has_after_edit = edits.peek().is_some_and(|e| e.inst == inst && e.after);
+            let has_after_edit = inst_edits.iter().any(|e| e.after);
             let mut paired = false;
             if !has_after_edit
                 && inst + 1 < block.insts_end
-                && !edits.peek().is_some_and(|e| e.inst == inst + 1 && !e.after)
+                && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after)
                 && let Some(first) = pair_mem_of(&physical, pregs, frame)
             {
                 let mut next_phys = func.insts[(inst + 1) as usize];
@@ -1158,11 +1568,10 @@ pub fn emit_function(
             if !paired {
                 emitter.inst(&physical, pregs, labels, next_block)?;
             }
-            emit_edits(&mut emitter, &mut edits, inst, true)?;
+            emit_edits(&mut emitter, allocation.inst_edits(inst), true)?;
             inst += 1;
         }
     }
-    assert!(edits.next().is_none(), "every edit is placed");
     out.cfi = emitter.cfi;
     out.calls = emitter.calls;
     Ok(())
@@ -1223,7 +1632,11 @@ fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
         MInst::ArgMem { op, rt, offset, incoming } => {
             let (load, class) = pair_class_of(op)?;
             let (base, total) = if incoming && !frame.frameless {
-                (Hw::FP, 16 + i64::from(offset))
+                if frame.leaf_frameless {
+                    (Hw::SP, i64::from(frame.leaf_frame_bytes()) + i64::from(offset))
+                } else {
+                    (Hw::FP, 16 + i64::from(offset))
+                }
             } else {
                 (Hw::SP, i64::from(offset))
             };
@@ -1320,30 +1733,27 @@ fn edit_pair_mem(edit: &nanorust_codegen::Edit, frame: &Frame) -> Option<PairMem
     }
 }
 
-fn emit_edits<'a>(
-    emitter: &mut Emitter<'_>,
-    edits: &mut std::iter::Peekable<std::slice::Iter<'a, nanorust_codegen::Edit>>,
-    inst: u32,
-    after: bool,
-) -> Result<(), EncodeError> {
-    while let Some(&first) = edits.peek()
-        && first.inst == inst
-        && first.after == after
-    {
-        edits.next();
-        if let Some(&second) = edits.peek()
-            && second.inst == inst
-            && second.after == after
-            && first.class == second.class
+fn emit_edits(emitter: &mut Emitter<'_>, edits: &[nanorust_codegen::Edit], after: bool) -> Result<(), EncodeError> {
+    let mut index = 0usize;
+    while index < edits.len() {
+        let first = &edits[index];
+        if first.after != after {
+            index += 1;
+            continue;
+        }
+        if index + 1 < edits.len()
+            && edits[index + 1].after == after
+            && first.class == edits[index + 1].class
             && let Some(m1) = edit_pair_mem(first, emitter.frame)
-            && let Some(m2) = edit_pair_mem(second, emitter.frame)
+            && let Some(m2) = edit_pair_mem(&edits[index + 1], emitter.frame)
             && let Some(pair) = combine_pair(m1, m2)
         {
-            edits.next();
             emitter.put(pair)?;
+            index += 2;
             continue;
         }
         emitter.location_move(first.class, first.from, first.to)?;
+        index += 1;
     }
     Ok(())
 }
