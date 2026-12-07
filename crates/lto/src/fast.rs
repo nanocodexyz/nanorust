@@ -306,8 +306,9 @@ impl Worker {
         let (mini, mini_refs) = match (fin.srcs[index], input.upstream) {
             (Src::Own(source), _) => {
                 self.own_misses += 1;
-                let own_refs = self.keyer.refs().to_vec();
-                mini_module(fin, input.own, source as usize, index, &own_refs, &|target| fin.own_to_m(target))
+                mini_module(fin, input.own, source as usize, index, self.keyer.refs(), &|target| {
+                    fin.own_to_m(target)
+                })
             }
             (Src::Image(source), Some(upstream)) => {
                 self.image_misses += 1;
@@ -327,7 +328,17 @@ impl Worker {
         let code = generator
             .compile_function(&mini, FuncId(0), input.context.opt)
             .map_err(LtoError::Backend)?;
-        let position = |target: SymbolRef| mini_refs.iter().position(|candidate| *candidate == target).map(|at| at as u32);
+        let mini_pos: Option<HashMap<SymbolRef, u32, crate::FxBuild>> = (mini_refs.len() > 16).then(|| {
+            let mut map = HashMap::with_capacity_and_hasher(mini_refs.len(), crate::FxBuild);
+            for (at, &sym) in mini_refs.iter().enumerate() {
+                map.entry(sym).or_insert(at as u32);
+            }
+            map
+        });
+        let position = |target: SymbolRef| match &mini_pos {
+            Some(map) => map.get(&target).copied(),
+            None => mini_refs.iter().position(|candidate| *candidate == target).map(|at| at as u32),
+        };
         if encode(key, &code, position, &mut self.record) {
             input.store.put(key, &self.record);
         }
@@ -500,7 +511,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut stats = FastStats::default();
     let mut names = Names {
         image,
-        own: HashMap::default(),
+        own: HashMap::with_capacity_and_hasher(own.funcs.len() + own.datas.len(), crate::FxBuild),
     };
     let mut funcs: Vec<MFunc<'_>> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
     for (index, function) in image.funcs.iter().enumerate() {
@@ -669,12 +680,21 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         data.init = init;
     }
     let keep_name = |name: &str| input.exported.contains(name) || (input.always_kept)(name);
-    let exported: BTreeSet<SymbolRef> = input.exported.iter().filter_map(|name| names.get(name)).collect();
+    let mut exported_funcs = vec![false; funcs.len()];
+    let mut exported_datas = vec![false; datas.len()];
+    for name in input.exported {
+        if let Some(target) = names.get(name) {
+            match target {
+                SymbolRef::Func(func) => exported_funcs[func.index()] = true,
+                SymbolRef::Data(data) => exported_datas[data.index()] = true,
+            }
+        }
+    }
     for (index, function) in funcs.iter_mut().enumerate() {
         if function.src == Src::None || function.linkage == Linkage::Local {
             continue;
         }
-        let kept = exported.contains(&SymbolRef::Func(FuncId::new(index)))
+        let kept = exported_funcs[index]
             || match image.func_kept.get(index) {
                 Some(kept) => *kept,
                 None => (input.always_kept)(&function.name),
@@ -689,7 +709,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         if data.init.is_none() || item.linkage == Linkage::Local || data.section.is_some() {
             continue;
         }
-        let kept = exported.contains(&SymbolRef::Data(DataId::new(index)))
+        let kept = exported_datas[index]
             || match image.data_kept.get(index) {
                 Some(kept) => *kept,
                 None => (input.always_kept)(&data.name),
@@ -701,21 +721,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
     let mut precompiled = image.precompiled.clone();
     precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
-    let mut roots: BTreeSet<&str> = precompiled
-        .iter()
-        .filter(|(name, helper)| helper.linkage != Linkage::Local && keep_name(name))
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if !armed(Canary::LtoRootsSkipHelperRelocs) {
-        roots.extend(
-            precompiled
-                .values()
-                .flat_map(|helper| helper.relocs.iter().map(|reloc| reloc.symbol.as_str())),
-        );
-    }
     let mut live_funcs = vec![false; funcs.len()];
     let mut live_datas = vec![false; datas.len()];
-    let mut work: Vec<SymbolRef> = Vec::new();
+    let mut work: Vec<SymbolRef> = Vec::with_capacity((funcs.len() / 4).max(64));
     let mut visit = |target: SymbolRef, work: &mut Vec<SymbolRef>| {
         let live = match target {
             SymbolRef::Func(func) => &mut live_funcs[func.index()],
@@ -736,9 +744,21 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             visit(SymbolRef::Data(DataId::new(index)), &mut work);
         }
     }
-    for name in &roots {
-        if let Some(target) = names.get(name) {
+    for (name, helper) in &precompiled {
+        if helper.linkage != Linkage::Local
+            && keep_name(name)
+            && let Some(target) = names.get(name)
+        {
             visit(target, &mut work);
+        }
+    }
+    if !armed(Canary::LtoRootsSkipHelperRelocs) {
+        for helper in precompiled.values() {
+            for reloc in &helper.relocs {
+                if let Some(target) = names.get(&reloc.symbol) {
+                    visit(target, &mut work);
+                }
+            }
         }
     }
     while let Some(item) = work.pop() {
@@ -770,10 +790,10 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut func_of_m = vec![DEAD; funcs.len()];
     let mut data_of_m = vec![DEAD; datas.len()];
     let mut shell = Module::new();
-    let mut srcs: Vec<Src> = Vec::new();
-    let mut defined: Vec<bool> = Vec::new();
-    let mut sigs: Vec<&Signature> = Vec::new();
-    let mut live_func_list: Vec<usize> = Vec::new();
+    let mut srcs: Vec<Src> = Vec::with_capacity(funcs.len());
+    let mut defined: Vec<bool> = Vec::with_capacity(funcs.len());
+    let mut sigs: Vec<&Signature> = Vec::with_capacity(funcs.len());
+    let mut live_func_list: Vec<usize> = Vec::with_capacity(funcs.len());
     for (index, function) in funcs.iter().enumerate() {
         if !live_funcs[index] {
             stats.removed_funcs += 1;

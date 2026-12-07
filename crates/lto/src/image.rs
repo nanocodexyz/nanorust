@@ -153,10 +153,11 @@ pub fn summarize(
         let hash = keyer.body_hash(module, FuncId::new(index), context);
         Some((hash, keyer.refs().to_vec()))
     });
+    let total_refs: usize = hashed.iter().flatten().map(|(_, r)| r.len()).sum();
     let mut sigs: Vec<Signature> = Vec::new();
-    let mut sig_ids: HashMap<&Signature, u32, crate::FxBuild> = HashMap::default();
+    let mut sig_ids: HashMap<&Signature, u32, crate::FxBuild> = HashMap::with_capacity_and_hasher(module.funcs.len() / 4, crate::FxBuild);
     let mut funcs = Vec::with_capacity(module.funcs.len());
-    let mut refs: Vec<SymbolRef> = Vec::new();
+    let mut refs: Vec<SymbolRef> = Vec::with_capacity(total_refs);
     for (index, function) in module.funcs.iter().enumerate() {
         let sig = *sig_ids.entry(&function.sig).or_insert_with(|| {
             sigs.push(function.sig.clone());

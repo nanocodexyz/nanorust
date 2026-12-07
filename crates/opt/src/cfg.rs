@@ -48,12 +48,15 @@ impl Cfg {
         let mut succ_start: Vec<u32> = vec![0; count + 1];
         let mut succ_list: Vec<Block> = Vec::with_capacity(body.layout.len() * 2);
         let mut edges_in = vec![0u32; count];
+        let mut seen_succ: Vec<u32> = vec![0; count];
         for (block, start) in succ_start.iter_mut().enumerate().take(count) {
             *start = succ_list.len() as u32;
             let b = Block::new(block);
-            let first = succ_list.len();
+            let stamp = (block as u32) + 1;
             for_each_successor_block(body, b, |succ| {
-                if !succ_list[first..].contains(&succ) {
+                let s = succ.index();
+                if seen_succ[s] != stamp {
+                    seen_succ[s] = stamp;
                     succ_list.push(succ);
                 }
             });

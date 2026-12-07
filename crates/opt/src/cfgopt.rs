@@ -292,15 +292,18 @@ fn if_convert(body: &mut Body) -> bool {
     }
     let edges_in = edge_counts(body);
     let mut arm_candidates: Vec<Block> = Vec::new();
+    let mut is_cand = vec![false; body.blocks.len()];
     for &block in &body.layout {
         let Some(term) = body.terminator(block) else { continue };
         if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
-            if tb != block && edges_in[tb.index()] == 1 && !arm_candidates.contains(&tb) {
+            if tb != block && edges_in[tb.index()] == 1 && !is_cand[tb.index()] {
+                is_cand[tb.index()] = true;
                 arm_candidates.push(tb);
             }
-            if eb != block && edges_in[eb.index()] == 1 && !arm_candidates.contains(&eb) {
+            if eb != block && edges_in[eb.index()] == 1 && !is_cand[eb.index()] {
+                is_cand[eb.index()] = true;
                 arm_candidates.push(eb);
             }
         }
@@ -727,10 +730,16 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
 }
 
 fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
-    let mut locals: Vec<Value> = body.blocks[block.index()].params.clone();
-    for inst in &body.blocks[block.index()].insts {
-        locals.extend_from_slice(body.inst_results(*inst));
+    let mut is_local = vec![false; body.values.len()];
+    for &p in &body.blocks[block.index()].params {
+        is_local[p.index()] = true;
     }
+    for inst in &body.blocks[block.index()].insts {
+        for &r in body.inst_results(*inst) {
+            is_local[r.index()] = true;
+        }
+    }
+    let mut is_escaping = vec![false; body.values.len()];
     let mut escaping: Vec<Value> = Vec::new();
     for other in &body.layout {
         if *other == block {
@@ -738,13 +747,15 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
         }
         for inst in &body.blocks[other.index()].insts {
             body.for_each_arg(*inst, |value| {
-                if locals.contains(&value) && !escaping.contains(&value) {
+                if is_local[value.index()] && !is_escaping[value.index()] {
+                    is_escaping[value.index()] = true;
                     escaping.push(value);
                 }
             });
         }
     }
-    let mut slots: Vec<(Value, StackSlot)> = Vec::new();
+    let mut slots: Vec<(Value, StackSlot)> = Vec::with_capacity(escaping.len());
+    let mut slot_of_val: Vec<u32> = vec![u32::MAX; is_local.len()];
     let term = body.blocks[block.index()].insts.pop().expect("block has a terminator");
     for value in &escaping {
         let ty = body.value_type(*value);
@@ -760,6 +771,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
             },
             &[],
         );
+        slot_of_val[value.index()] = slot.0;
         slots.push((*value, slot));
     }
     body.blocks[block.index()].insts.push(term);
@@ -772,14 +784,14 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
         for inst in insts {
             let mut used: Vec<Value> = Vec::new();
             body.for_each_arg(inst, |value| {
-                if escaping.contains(&value) && !used.contains(&value) {
+                if value.index() < is_escaping.len() && is_escaping[value.index()] && !used.contains(&value) {
                     used.push(value);
                 }
             });
             let mut map: Vec<(Value, Value)> = Vec::new();
             for value in used {
                 let ty = body.value_type(value);
-                let slot = slots.iter().find(|(from, _)| *from == value).expect("demoted").1;
+                let slot = StackSlot(slot_of_val[value.index()]);
                 let addr = body.make_inst(
                     InstData::StackAddr {
                         slot: nanorust_ir::StackSlot(slot.0),
