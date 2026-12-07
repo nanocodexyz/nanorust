@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 pub const RUNNER: &str = "nanorust-runner";
 pub const RECORD_VARIABLE: &str = "NANORUST_RUN_RECORD";
-pub const MAGIC: &str = "NRR1";
+pub const MAGIC: &str = "NRR2";
 pub const FIELD: char = '\u{1f}';
 pub const INVOCATIONS_MAX: usize = 4096;
 pub const STATUS_WIDTH: usize = 12;
@@ -145,27 +145,59 @@ fn shape_paths(captured: &[Captured], cwd: &Path) -> Vec<String> {
     paths.into_iter().collect()
 }
 
+fn escape_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            FIELD => out.push_str("\\u"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_field(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                'u' => out.push(FIELD),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 fn encode(paths: &[String], invocations: &[Invocation]) -> Option<String> {
     let field = FIELD.to_string();
-    let mut out = format!("{MAGIC}\n{}\n{}\n", shape(paths), paths.join(&field));
+    let encoded_paths: Vec<String> = paths.iter().map(|path| escape_field(path)).collect();
+    let mut out = format!("{MAGIC}\n{}\n{}\n", shape(paths), encoded_paths.join(&field));
     for invocation in invocations {
         let mut fields = vec![
             if invocation.doc { "1" } else { "0" }.to_string(),
-            invocation.label.clone(),
-            invocation.hint.clone(),
-            invocation.program.clone(),
-            invocation.cwd.clone(),
+            escape_field(&invocation.label),
+            escape_field(&invocation.hint),
+            escape_field(&invocation.program),
+            escape_field(&invocation.cwd),
             invocation.args.len().to_string(),
         ];
-        fields.extend(invocation.args.iter().cloned());
+        fields.extend(invocation.args.iter().map(|arg| escape_field(arg)));
         for (name, value) in &invocation.env {
-            fields.push(match value {
+            let entry = match value {
                 Some(value) => format!("{name}={value}"),
                 None => name.clone(),
-            });
-        }
-        if fields.iter().any(|text| text.contains(FIELD) || text.contains('\n')) {
-            return None;
+            };
+            fields.push(escape_field(&entry));
         }
         out.push_str(&fields.join(&field));
         out.push('\n');
@@ -179,33 +211,38 @@ fn decode(text: &str) -> Option<Vec<Invocation>> {
         return None;
     }
     let digest = lines.next()?;
-    let paths: Vec<String> = lines.next()?.split(FIELD).map(str::to_string).collect();
+    let paths_line = lines.next()?;
+    let paths: Vec<String> = if paths_line.is_empty() {
+        Vec::new()
+    } else {
+        paths_line.split(FIELD).map(unescape_field).collect::<Option<Vec<String>>>()?
+    };
     if shape(&paths) != digest && !nanorust_sim_core::armed(nanorust_sim_core::Canary::RunIgnoresShape) {
         return None;
     }
     let mut invocations = Vec::new();
     for line in lines {
-        let fields: Vec<&str> = line.split(FIELD).collect();
+        let fields: Vec<String> = line.split(FIELD).map(unescape_field).collect::<Option<Vec<String>>>()?;
         if fields.len() < 6 {
             return None;
         }
         let count: usize = fields[5].parse().ok()?;
         let args_end = 6 + count;
-        if fields.len() < args_end || !Path::new(fields[3]).is_file() {
+        if fields.len() < args_end || !Path::new(&fields[3]).is_file() {
             return None;
         }
         invocations.push(Invocation {
             doc: fields[0] == "1",
-            label: fields[1].to_string(),
-            hint: fields[2].to_string(),
-            program: fields[3].to_string(),
-            cwd: fields[4].to_string(),
-            args: fields[6..args_end].iter().map(|arg| (*arg).to_string()).collect(),
+            label: fields[1].clone(),
+            hint: fields[2].clone(),
+            program: fields[3].clone(),
+            cwd: fields[4].clone(),
+            args: fields[6..args_end].to_vec(),
             env: fields[args_end..]
                 .iter()
                 .map(|entry| match entry.split_once('=') {
                     Some((name, value)) => (name.to_string(), Some(value.to_string())),
-                    None => ((*entry).to_string(), None),
+                    None => (entry.clone(), None),
                 })
                 .collect(),
         });
@@ -223,20 +260,21 @@ pub fn capture(doc: bool, program: &str, args: &[String]) {
         .unwrap_or_default();
     let mut fields = vec![
         if doc { "doc" } else { "exec" }.to_string(),
-        program.to_string(),
-        cwd,
+        escape_field(program),
+        escape_field(&cwd),
         args.len().to_string(),
     ];
-    fields.extend(args.iter().cloned());
+    fields.extend(args.iter().map(|arg| escape_field(arg)));
     let mut clean = true;
     for (name, value) in std::env::vars_os() {
         match (name.into_string(), value.into_string()) {
-            (Ok(name), Ok(value)) if name != RECORD_VARIABLE => fields.push(format!("{name}={value}")),
+            (Ok(name), Ok(value)) if name != RECORD_VARIABLE => {
+                fields.push(escape_field(&format!("{name}={value}")));
+            }
             (Ok(_), Ok(_)) => {}
             _ => clean = false,
         }
     }
-    clean = clean && fields.iter().all(|text| !text.contains(FIELD) && !text.contains('\n'));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -260,7 +298,7 @@ fn collect(directory: &Path) -> Option<Vec<Captured>> {
     let mut captured = Vec::new();
     for name in names {
         let text = fs::read_to_string(directory.join(&name)).ok()?;
-        let fields: Vec<&str> = text.split(FIELD).collect();
+        let fields: Vec<String> = text.split(FIELD).map(unescape_field).collect::<Option<Vec<String>>>()?;
         if fields.len() < 4 {
             return None;
         }
@@ -271,9 +309,9 @@ fn collect(directory: &Path) -> Option<Vec<Captured>> {
         }
         captured.push(Captured {
             doc: fields[0] == "doc",
-            program: fields[1].to_string(),
-            cwd: fields[2].to_string(),
-            args: fields[4..args_end].iter().map(|arg| (*arg).to_string()).collect(),
+            program: fields[1].clone(),
+            cwd: fields[2].clone(),
+            args: fields[4..args_end].to_vec(),
             env: fields[args_end..]
                 .iter()
                 .filter_map(|entry| entry.split_once('='))
