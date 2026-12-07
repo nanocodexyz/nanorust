@@ -68,6 +68,30 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                         }
                     }
                 }
+                InstData::Binary { op: BinaryOp::Isub, args } => {
+                    let result = body.inst_results(*inst)[0];
+                    match (a.addr[args[0].index()], a.addr[args[1].index()]) {
+                        (Some((slot, off)), None) if iconst_of(body, args[1]).is_some() => {
+                            let imm = Type::Ptr.sign_extend(iconst_of(body, args[1]).expect("checked")) as i64;
+                            a.addr[result.index()] = Some((slot, off.wrapping_sub(imm)));
+                        }
+                        (x, y) => {
+                            for (slot, _) in [x, y].into_iter().flatten() {
+                                a.escaped[slot as usize] = true;
+                            }
+                        }
+                    }
+                }
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg,
+                } => {
+                    if let Some(entry) = a.addr[arg.index()] {
+                        let result = body.inst_results(*inst)[0];
+                        a.addr[result.index()] = Some(entry);
+                    }
+                }
                 InstData::Load { ty, flags, offset, addr } => {
                     if let Some((slot, off)) = a.addr[addr.index()] {
                         a.access(body, slot, off + i64::from(offset), ty, flags.volatile, false);
@@ -100,12 +124,6 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                     if is_set && a.addr[args[1].index()].is_some() {
                         let (slot, _) = a.addr[args[1].index()].expect("checked");
                         a.escaped[slot as usize] = true;
-                    }
-                    if !is_set
-                        && let (Some((s1, _)), Some((s2, _))) = (a.addr[args[0].index()], a.addr[args[1].index()])
-                        && s1 == s2
-                    {
-                        a.escaped[s1 as usize] = true;
                     }
                     if involved && len.is_some() {
                         a.memops.push(if is_set {
@@ -153,18 +171,97 @@ impl Analysis {
 
 fn normalize(fields: &mut Vec<Field>) -> bool {
     fields.sort();
-    let mut out: Vec<Field> = Vec::with_capacity(fields.len());
-    for field in fields.iter() {
-        if let Some(last) = out.last_mut() {
-            if last.offset == field.offset && last.size == field.size {
+    let mut has_overlap = false;
+    let mut prev_off = 0u32;
+    let mut prev_end = 0u32;
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 && !(field.offset == prev_off && field.offset + field.size == prev_end) && field.offset < prev_end {
+            has_overlap = true;
+            break;
+        }
+        if i == 0 || field.offset + field.size > prev_end {
+            prev_off = field.offset;
+            prev_end = field.offset + field.size;
+        }
+    }
+    if !has_overlap {
+        let mut out: Vec<Field> = Vec::with_capacity(fields.len());
+        for field in fields.iter() {
+            if let Some(last) = out.last_mut()
+                && last.offset == field.offset
+                && last.size == field.size
+            {
                 last.stored |= field.stored;
                 continue;
             }
-            if field.offset < last.offset + last.size {
+            out.push(*field);
+        }
+        *fields = out;
+        return true;
+    }
+    let mut expanded: Vec<Field> = Vec::with_capacity(fields.len());
+    for field in fields.iter() {
+        if field.ty == Type::I128 {
+            expanded.push(Field {
+                offset: field.offset,
+                size: 8,
+                ty: Type::I64,
+                stored: field.stored,
+            });
+            expanded.push(Field {
+                offset: field.offset + 8,
+                size: 8,
+                ty: Type::I64,
+                stored: field.stored,
+            });
+        } else {
+            expanded.push(*field);
+        }
+    }
+    expanded.sort();
+    let mut out: Vec<Field> = Vec::with_capacity(expanded.len());
+    let mut i = 0;
+    while i < expanded.len() {
+        let start = expanded[i].offset;
+        let mut end = start + expanded[i].size;
+        let first_ty = expanded[i].ty;
+        let first_size = expanded[i].size;
+        let mut stored = expanded[i].stored;
+        let mut overlap = false;
+        let mut has_v128 = first_ty == Type::V128;
+        let mut j = i + 1;
+        while j < expanded.len() && expanded[j].offset < end {
+            let f = expanded[j];
+            if !(f.offset == start && f.size == first_size && !overlap) {
+                overlap = true;
+            }
+            end = end.max(f.offset + f.size);
+            stored |= f.stored;
+            has_v128 |= f.ty == Type::V128;
+            j += 1;
+        }
+        let span = end - start;
+        let ty = if !overlap {
+            first_ty
+        } else {
+            if has_v128 || span == 0 || span > 8 {
                 return false;
             }
-        }
-        out.push(*field);
+            if span <= 2 {
+                Type::I16
+            } else if span <= 4 {
+                Type::I32
+            } else {
+                Type::I64
+            }
+        };
+        out.push(Field {
+            offset: start,
+            size: span,
+            ty,
+            stored,
+        });
+        i = j;
     }
     *fields = out;
     true
@@ -203,6 +300,22 @@ fn fill(fields: &mut Vec<Field>, start: u32, len: u32) {
     }
 }
 
+fn push_chunks(out: &mut Vec<Field>, mut from: u32, to: u32, stored: bool) {
+    while from < to {
+        let mut size = 8u32;
+        while size > 1 && (!from.is_multiple_of(size) || from + size > to) {
+            size /= 2;
+        }
+        out.push(Field {
+            offset: from,
+            size,
+            ty: int_of_size(size).expect("power of two up to 8"),
+            stored,
+        });
+        from += size;
+    }
+}
+
 fn tiles(fields: &[Field], start: u32, len: u32) -> Option<Vec<Field>> {
     let end = start + len;
     let mut out = Vec::new();
@@ -211,13 +324,61 @@ fn tiles(fields: &[Field], start: u32, len: u32) -> Option<Vec<Field>> {
         if field_end <= start || field.offset >= end {
             continue;
         }
-        if field.offset < start || field_end > end {
+        let exact_fit = field.offset >= start && field_end <= end && field.size == field.ty.bytes();
+        if exact_fit {
+            out.push(Field {
+                offset: field.offset - start,
+                ..*field
+            });
+            continue;
+        }
+        if field.ty.is_vector() || field.ty.is_float() || field.ty == Type::Ptr || field.size > 8 {
             return None;
         }
-        out.push(Field {
-            offset: field.offset - start,
-            ..*field
-        });
+        let lo = field.offset.max(start) - start;
+        let hi = field_end.min(end) - start;
+        push_chunks(&mut out, lo, hi, field.stored);
+    }
+    Some(out)
+}
+
+fn refine_tiles(dst: &[Field], src: &[Field], len: u32) -> Option<Vec<Field>> {
+    if same_shape(dst, src) {
+        return Some(dst.iter().zip(src).map(|(d, s)| Field { stored: s.stored, ..*d }).collect());
+    }
+    let mut cuts: Vec<u32> = Vec::with_capacity((dst.len() + src.len()) * 2 + 2);
+    cuts.push(0);
+    cuts.push(len);
+    for t in dst.iter().chain(src.iter()) {
+        cuts.push(t.offset);
+        cuts.push(t.offset + t.size);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let find_in = |list: &[Field], from: u32, to: u32| -> Option<Field> {
+        list.iter().find(|t| t.offset <= from && to <= t.offset + t.size).copied()
+    };
+    let mut out: Vec<Field> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if from >= to {
+            continue;
+        }
+        let dt = find_in(dst, from, to)?;
+        let st = find_in(src, from, to)?;
+        let exact_dst = dt.offset == from && dt.offset + dt.size == to && dt.size == dt.ty.bytes();
+        let exact_src = st.offset == from && st.offset + st.size == to && st.size == st.ty.bytes();
+        if (dt.ty.is_vector() || dt.ty.is_float() || dt.ty == Type::Ptr || dt.size > 8) && !exact_dst {
+            return None;
+        }
+        if (st.ty.is_vector() || st.ty.is_float() || st.ty == Type::Ptr || st.size > 8) && !exact_src {
+            return None;
+        }
+        if exact_dst && exact_src {
+            out.push(Field { stored: st.stored, ..dt });
+        } else {
+            push_chunks(&mut out, from, to, st.stored);
+        }
     }
     Some(out)
 }
@@ -263,7 +424,8 @@ pub fn run(body: &mut Body) -> bool {
             if !is_set && let (Some((s1, d, n)), Some((s2, s, _))) = (a.range(body, args[0], len), a.range(body, args[1], len)) {
                 let dst = tiles(&a.fields[s1 as usize], d, n);
                 let src = tiles(&a.fields[s2 as usize], s, n);
-                if !matches!((&dst, &src), (Some(x), Some(y)) if same_shape(x, y)) {
+                let ok = matches!((&dst, &src), (Some(x), Some(y)) if refine_tiles(x, y, n).is_some());
+                if !ok {
                     a.escaped[s2 as usize] = true;
                     demoted = true;
                 }
@@ -283,22 +445,206 @@ pub fn run(body: &mut Body) -> bool {
     if var_count == 0 || var_count > VARS_MAX {
         return vec_changed;
     }
+    split_wide_ops(body, &a, &promotable);
     mark_stored(body, &mut a, &promotable);
     expand_memops(body, &a, &promotable);
     let a2 = analyze(body, &cfg.rpo);
-    let mut vars: Vec<Vec<(u32, usize)>> = vec![Vec::new(); body.slots.len()];
+    let mut vars: Vec<Vec<(u32, u32, usize)>> = vec![Vec::new(); body.slots.len()];
     let mut var_types: Vec<Type> = Vec::new();
     for slot in 0..body.slots.len() {
         if !promotable[slot] {
             continue;
         }
         for field in &a.fields[slot] {
-            vars[slot].push((field.offset, var_types.len()));
+            vars[slot].push((field.offset, field.size, var_types.len()));
             var_types.push(field.ty);
         }
     }
     rename(body, &cfg, &a2, &vars, &var_types, &promotable);
     true
+}
+
+fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
+    let has_split_i128 = |slot: u32, at: u32| -> bool {
+        !a.fields[slot as usize]
+            .iter()
+            .any(|f| f.offset == at && f.size == 16 && f.ty == Type::I128)
+    };
+    let mut repl = Repl::new(body);
+    let mut any = false;
+    let mut scratch: Vec<Inst> = Vec::new();
+    for block in body.layout.clone() {
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
+            match body.insts[inst.index()] {
+                InstData::Load {
+                    ty: Type::I128,
+                    flags,
+                    offset,
+                    addr,
+                } if !flags.volatile => {
+                    if let Some((slot, off)) = a.addr.get(addr.index()).copied().flatten()
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_i128(slot, at)
+                        && let Some(hi_off) = offset.checked_add(8)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I64,
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                addr,
+                            },
+                            Type::I64,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I64,
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                addr,
+                            },
+                            Type::I64,
+                        );
+                        let lo128 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: Type::I128,
+                                arg: lo,
+                            },
+                            Type::I128,
+                        );
+                        let hi128 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: Type::I128,
+                                arg: hi,
+                            },
+                            Type::I128,
+                        );
+                        let sh = crate::util::iconst(body, &mut out, Type::I128, 64);
+                        let hi_s = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: [hi128, sh],
+                            },
+                            Type::I128,
+                        );
+                        let combined = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Bor,
+                                args: [lo128, hi_s],
+                            },
+                            Type::I128,
+                        );
+                        repl.set(body.inst_results(inst)[0], combined);
+                        any = true;
+                        continue;
+                    }
+                }
+                InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::I128 => {
+                    if let Some((slot, off)) = a.addr.get(args[1].index()).copied().flatten()
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_i128(slot, at)
+                        && let Some(hi_off) = offset.checked_add(8)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: Type::I64,
+                                arg: args[0],
+                            },
+                            Type::I64,
+                        );
+                        let sh = crate::util::iconst(body, &mut out, Type::I128, 64);
+                        let shifted = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Ushr,
+                                args: [args[0], sh],
+                            },
+                            Type::I128,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: Type::I64,
+                                arg: shifted,
+                            },
+                            Type::I64,
+                        );
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                args: [lo, args[1]],
+                            },
+                            &[],
+                        ));
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                args: [hi, args[1]],
+                            },
+                            &[],
+                        ));
+                        any = true;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            out.push(inst);
+        }
+        body.blocks[block.index()].insts = out;
+    }
+    if any {
+        repl.apply(body);
+    }
+}
+
+fn cleanup_reaches_return(body: &Body, start: Block) -> bool {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut stack = vec![start];
+    seen[start.index()] = true;
+    while let Some(b) = stack.pop() {
+        if let Some(term) = body.terminator(b) {
+            if matches!(body.insts[term.index()], InstData::Return { .. }) {
+                return true;
+            }
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_call(call).block;
+                if !seen[target.index()] {
+                    seen[target.index()] = true;
+                    stack.push(target);
+                }
+            });
+        }
+    }
+    false
 }
 
 pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Value>) -> bool {
@@ -329,6 +675,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     let mut sret_derived = vec![false; body.values.len()];
     sret_derived[sret.index()] = true;
     let mut sret_escaped = false;
+    let mut sret_loaded = false;
     for &block in &body.layout {
         for &inst in &body.blocks[block.index()].insts {
             if let InstData::Binary {
@@ -353,7 +700,17 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             if !sret_escaped {
                 let data = body.insts[inst.index()];
                 match data {
-                    InstData::Load { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => {}
+                    InstData::Load { addr, .. } => {
+                        if sret_derived[addr.index()] {
+                            sret_loaded = true;
+                        }
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } => {
+                        if sret_derived[args[1].index()] {
+                            sret_loaded = true;
+                        }
+                    }
+                    InstData::Memset { .. } => {}
                     InstData::Store { args, .. } => {
                         if sret_derived[args[0].index()] {
                             sret_escaped = true;
@@ -367,6 +724,11 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                     InstData::Call {
                         callee: Callee::Direct(cid),
                         args,
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Direct(cid),
+                        args,
+                        ..
                     } => {
                         let list = body.list(args);
                         let first_sret = module
@@ -394,18 +756,34 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     if sret_escaped {
         return false;
     }
+    let mut edges_in = vec![0u32; body.blocks.len()];
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block) {
+            crate::cfg::for_each_successor(body, term, |call| {
+                let t = body.block_call(call).block.index();
+                edges_in[t] = edges_in[t].saturating_add(1);
+            });
+        }
+    }
     let mut changed = false;
+    let mut remove_in_block: Vec<(Block, Inst)> = Vec::new();
     for block in body.layout.clone() {
         let insts = body.blocks[block.index()].insts.clone();
         let mut insertions: Vec<(Inst, Vec<Inst>)> = Vec::new();
         let mut to_remove: Vec<Inst> = Vec::new();
         for (pos, &inst) in insts.iter().enumerate() {
-            let InstData::Call {
-                callee: Callee::Direct(callee_id),
-                args,
-            } = body.insts[inst.index()]
-            else {
-                continue;
+            let (callee_id, args, invoke_dests) = match body.insts[inst.index()] {
+                InstData::Call {
+                    callee: Callee::Direct(callee_id),
+                    args,
+                } => (callee_id, args, None),
+                InstData::Invoke {
+                    callee: Callee::Direct(callee_id),
+                    args,
+                    normal,
+                    cleanup,
+                } => (callee_id, args, Some((normal, cleanup))),
+                _ => continue,
             };
             let Some(first_param) = module.func(callee_id).sig.params.first() else {
                 continue;
@@ -433,21 +811,49 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             if tmp_info.size == 0 || tmp_info.align > 8 {
                 continue;
             }
-            let mut found_memcpy: Option<(Inst, Value)> = None;
-            for &later in &insts[pos + 1..] {
-                let ldata = body.insts[later.index()];
-                if let InstData::Memcpy { args: margs } = ldata
-                    && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
-                    && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
-                {
-                    found_memcpy = Some((later, margs[0]));
-                    break;
+            let mut found_memcpy: Option<(Block, Inst, Value)> = None;
+            if let Some((normal, cleanup)) = invoke_dests {
+                if sret_loaded {
+                    continue;
                 }
-                if !is_pure(&ldata) {
-                    break;
+                let normal_block = body.block_call(normal).block;
+                let cleanup_block = body.block_call(cleanup).block;
+                if normal_block == block
+                    || edges_in[normal_block.index()] != 1
+                    || !body.blocks[normal_block.index()].params.is_empty()
+                    || cleanup_reaches_return(body, cleanup_block)
+                {
+                    continue;
+                }
+                for &later in &body.blocks[normal_block.index()].insts {
+                    let ldata = body.insts[later.index()];
+                    if let InstData::Memcpy { args: margs } = ldata
+                        && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
+                        && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
+                    {
+                        found_memcpy = Some((normal_block, later, margs[0]));
+                        break;
+                    }
+                    if !is_pure(&ldata) {
+                        break;
+                    }
+                }
+            } else {
+                for &later in &insts[pos + 1..] {
+                    let ldata = body.insts[later.index()];
+                    if let InstData::Memcpy { args: margs } = ldata
+                        && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
+                        && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
+                    {
+                        found_memcpy = Some((block, later, margs[0]));
+                        break;
+                    }
+                    if !is_pure(&ldata) {
+                        break;
+                    }
                 }
             }
-            let Some((memcpy_inst, dst)) = found_memcpy else {
+            let Some((memcpy_block, memcpy_inst, dst)) = found_memcpy else {
                 continue;
             };
             let (dst_root, dst_off) = root_of(body, dst, 0);
@@ -478,11 +884,23 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             let mut new_args = arg_list;
             new_args[0] = target_dst;
             let new_list = body.make_list(&new_args);
-            body.insts[inst.index()] = InstData::Call {
-                callee: Callee::Direct(callee_id),
-                args: new_list,
+            body.insts[inst.index()] = match invoke_dests {
+                None => InstData::Call {
+                    callee: Callee::Direct(callee_id),
+                    args: new_list,
+                },
+                Some((normal, cleanup)) => InstData::Invoke {
+                    callee: Callee::Direct(callee_id),
+                    args: new_list,
+                    normal,
+                    cleanup,
+                },
             };
-            to_remove.push(memcpy_inst);
+            if memcpy_block == block {
+                to_remove.push(memcpy_inst);
+            } else {
+                remove_in_block.push((memcpy_block, memcpy_inst));
+            }
             bad_slot[tmp_slot as usize] = true;
             changed = true;
         }
@@ -500,6 +918,9 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             }
             body.blocks[block.index()].insts = next;
         }
+    }
+    for (blk, rm) in remove_in_block {
+        body.blocks[blk.index()].insts.retain(|&i| i != rm);
     }
     changed
 }
@@ -553,21 +974,27 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                 }
                 MemOp::Copy { .. } => {
                     let source = promoted_range(args[1], len);
-                    let tiles = match promoted_range(args[0], len) {
-                        Some(tiles) => tiles,
-                        None => match promoted_range(args[1], len) {
-                            Some(tiles) => tiles,
+                    let dest = promoted_range(args[0], len);
+                    let tiles = match (&dest, &source) {
+                        (Some(d), Some(s)) => match refine_tiles(d, s, len) {
+                            Some(r) => r,
                             None => {
                                 out.push(inst);
                                 continue;
                             }
                         },
+                        (Some(d), None) => d.clone(),
+                        (None, Some(s)) => s.clone(),
+                        (None, None) => {
+                            out.push(inst);
+                            continue;
+                        }
                     };
-                    let keep: Vec<bool> = match &source {
-                        Some(source) => source.iter().map(|tile| tile.stored != armed(Canary::OptSroaCopy)).collect(),
-                        _ => vec![true; tiles.len()],
+                    let tiles: Vec<Field> = if source.is_some() {
+                        tiles.into_iter().filter(|tile| tile.stored != armed(Canary::OptSroaCopy)).collect()
+                    } else {
+                        tiles
                     };
-                    let tiles: Vec<Field> = tiles.iter().zip(&keep).filter(|(_, keep)| **keep).map(|(tile, _)| *tile).collect();
                     let mut loaded = Vec::with_capacity(tiles.len());
                     for tile in &tiles {
                         let offset = i32::try_from(tile.offset).expect("small offset");
@@ -701,9 +1128,9 @@ fn convert(body: &mut Body, out: &mut Vec<Inst>, value: Value, to: Type) -> Valu
     )
 }
 
-fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, usize)>], var_types: &[Type], promotable: &[bool]) {
+fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize)>], var_types: &[Type], promotable: &[bool]) {
     let var_count = var_types.len();
-    let lookup = |body: &Body, addr: Value, offset: i32| -> Option<usize> {
+    let lookup = |body: &Body, addr: Value, offset: i32, access_size: u32| -> Option<(usize, u32)> {
         let (slot, off) = a.addr.get(addr.index()).copied().flatten()?;
         if !promotable[slot as usize] {
             return None;
@@ -712,7 +1139,16 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, usize)>], 
         let _ = body;
         let fields = &vars[slot as usize];
         let at = u32::try_from(at).ok()?;
-        fields.binary_search_by_key(&at, |entry| entry.0).ok().map(|index| fields[index].1)
+        let idx = fields.partition_point(|entry| entry.0 <= at);
+        if idx == 0 {
+            return None;
+        }
+        let (f_off, f_size, var) = fields[idx - 1];
+        if at + access_size <= f_off + f_size {
+            Some((var, at - f_off))
+        } else {
+            None
+        }
     };
     let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); var_count];
     let mut global = vec![false; var_count];
@@ -724,15 +1160,20 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, usize)>], 
         }
         for inst in &body.blocks[block.index()].insts {
             match body.insts[inst.index()] {
-                InstData::Load { addr, offset, .. } => {
-                    if let Some(var) = lookup(body, addr, offset)
+                InstData::Load { addr, offset, ty, .. } => {
+                    if let Some((var, _)) = lookup(body, addr, offset, ty.bytes())
                         && !stored[var]
                     {
                         global[var] = true;
                     }
                 }
                 InstData::Store { offset, args, .. } => {
-                    if let Some(var) = lookup(body, args[1], offset) {
+                    let sz = body.value_type(args[0]).bytes();
+                    if let Some((var, rel)) = lookup(body, args[1], offset, sz) {
+                        let full_overwrite = rel == 0 && sz == var_types[var].bytes();
+                        if !full_overwrite && !stored[var] {
+                            global[var] = true;
+                        }
                         if !stored[var] {
                             touched.push(var);
                         }
@@ -817,16 +1258,106 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, usize)>], 
             repl.rewrite_inst(body, inst);
             match body.insts[inst.index()] {
                 InstData::Load { addr, offset, ty, .. } => {
-                    if let Some(var) = lookup(body, addr, offset) {
-                        let value = convert(body, &mut out, current[var], ty);
+                    if let Some((var, rel)) = lookup(body, addr, offset, ty.bytes()) {
+                        let var_ty = var_types[var];
+                        let value = if rel == 0 && ty.bytes() == var_ty.bytes() {
+                            convert(body, &mut out, current[var], ty)
+                        } else {
+                            let shifted = if rel == 0 {
+                                current[var]
+                            } else {
+                                let sh = crate::util::iconst(body, &mut out, var_ty, u128::from(rel * 8));
+                                new_value(
+                                    body,
+                                    &mut out,
+                                    InstData::Binary {
+                                        op: BinaryOp::Ushr,
+                                        args: [current[var], sh],
+                                    },
+                                    var_ty,
+                                )
+                            };
+                            let int_ty = int_of_size(ty.bytes()).expect("scalar size");
+                            let narrow = if int_ty == var_ty {
+                                shifted
+                            } else {
+                                new_value(
+                                    body,
+                                    &mut out,
+                                    InstData::Cast {
+                                        op: CastOp::Trunc,
+                                        to: int_ty,
+                                        arg: shifted,
+                                    },
+                                    int_ty,
+                                )
+                            };
+                            convert(body, &mut out, narrow, ty)
+                        };
                         let result = body.inst_results(inst)[0];
                         repl.set(result, value);
                         continue;
                     }
                 }
                 InstData::Store { offset, args, .. } => {
-                    if let Some(var) = lookup(body, args[1], offset) {
-                        let value = convert(body, &mut out, args[0], var_types[var]);
+                    let ty = body.value_type(args[0]);
+                    if let Some((var, rel)) = lookup(body, args[1], offset, ty.bytes()) {
+                        let var_ty = var_types[var];
+                        let value = if rel == 0 && ty.bytes() == var_ty.bytes() {
+                            convert(body, &mut out, args[0], var_ty)
+                        } else {
+                            let int_ty = int_of_size(ty.bytes()).expect("scalar size");
+                            let as_int = convert(body, &mut out, args[0], int_ty);
+                            let wide = if int_ty == var_ty {
+                                as_int
+                            } else {
+                                new_value(
+                                    body,
+                                    &mut out,
+                                    InstData::Cast {
+                                        op: CastOp::Zext,
+                                        to: var_ty,
+                                        arg: as_int,
+                                    },
+                                    var_ty,
+                                )
+                            };
+                            let shifted = if rel == 0 {
+                                wide
+                            } else {
+                                let sh = crate::util::iconst(body, &mut out, var_ty, u128::from(rel * 8));
+                                new_value(
+                                    body,
+                                    &mut out,
+                                    InstData::Binary {
+                                        op: BinaryOp::Ishl,
+                                        args: [wide, sh],
+                                    },
+                                    var_ty,
+                                )
+                            };
+                            let field_mask = int_ty.mask() << (rel * 8);
+                            let clear_mask = var_ty.mask() ^ field_mask;
+                            let cm = crate::util::iconst(body, &mut out, var_ty, clear_mask);
+                            let cleared = new_value(
+                                body,
+                                &mut out,
+                                InstData::Binary {
+                                    op: BinaryOp::Band,
+                                    args: [current[var], cm],
+                                },
+                                var_ty,
+                            );
+                            new_value(
+                                body,
+                                &mut out,
+                                InstData::Binary {
+                                    op: BinaryOp::Bor,
+                                    args: [cleared, shifted],
+                                },
+                                var_ty,
+                            )
+                        };
                         undo.push((var, current[var]));
                         current[var] = value;
                         if armed(Canary::OptSroa) && var_types[var].is_int() && var_types[var] != Type::Ptr {
@@ -944,7 +1475,7 @@ fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
         let len = iconst_of(body, args[2]).expect("memop length is constant") as u32;
         if let Some((slot, start)) = promoted(a, args[0]) {
             for field in a.fields[slot as usize].iter_mut() {
-                if field.offset >= start && field.offset + field.size <= start + len {
+                if field.offset < start + len && field.offset + field.size > start {
                     field.stored = true;
                 }
             }
@@ -962,12 +1493,15 @@ fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
             };
             let len = iconst_of(body, args[2]).expect("memop length is constant") as u32;
             for source in a.fields[s2 as usize].clone() {
-                if !source.stored || source.offset < s || source.offset + source.size > s + len {
+                if !source.stored || source.offset + source.size <= s || source.offset >= s + len {
                     continue;
                 }
-                let offset = source.offset - s + d;
+                let rel_lo = source.offset.max(s) - s;
+                let rel_hi = (source.offset + source.size).min(s + len) - s;
+                let dst_lo = d + rel_lo;
+                let dst_hi = d + rel_hi;
                 for field in a.fields[s1 as usize].iter_mut() {
-                    if field.offset == offset && field.size == source.size && !field.stored {
+                    if field.offset < dst_hi && field.offset + field.size > dst_lo && !field.stored {
                         field.stored = true;
                         grew = true;
                     }

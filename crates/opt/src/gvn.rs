@@ -48,6 +48,14 @@ struct Avail {
     store: Option<Inst>,
 }
 
+#[derive(Clone, Copy)]
+struct MemsetAvail {
+    loc: Loc,
+    byte: u8,
+}
+
+const MEMSET_AVAIL_MAX: usize = 16;
+
 fn commutative(op: BinaryOp) -> bool {
     matches!(
         op,
@@ -236,6 +244,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     let mut undo: Vec<(InstData, Option<Inst>)> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
     let mut exit_state: Vec<Option<Vec<Avail>>> = vec![None; body.blocks.len()];
+    let mut exit_memsets: Vec<Option<Vec<MemsetAvail>>> = vec![None; body.blocks.len()];
     let mut inst_block: Option<Vec<u32>> = None;
     let mut changed = false;
     let mut scratch: Vec<Inst> = Vec::new();
@@ -258,6 +267,13 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
         }
         marks.push(undo.len());
         let mut avail = merge_avail(body, &cfg, block, &exit_state, &memory, &mut func_writes);
+        let mut memsets: Vec<MemsetAvail> = if cfg.edges_in[block.index()] == 1 {
+            cfg.idom_of(block)
+                .and_then(|parent| exit_memsets[parent.index()].clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let join_preds: Option<(Block, Block)> =
             if cfg.edges_in[block.index()] == 2 && !body.blocks[block.index()].catch && !body.blocks[block.index()].cold {
                 let preds = cfg.preds(block);
@@ -275,7 +291,9 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
             } else {
                 None
             };
-        let mut block_clean_mem = true;
+        let mut block_writes: Vec<Loc> = Vec::new();
+        let mut block_had_call = false;
+        let mut block_had_unknown = false;
         let mut block_had_trap = false;
         let mut phis_added = 0usize;
         let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
@@ -334,7 +352,10 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         changed = true;
                         continue;
                     }
-                    if block_clean_mem
+                    let loc_clean = !block_had_unknown
+                        && !(block_had_call && memory.call_clobbers(loc))
+                        && !block_writes.iter().any(|w| memory.may_alias(*w, loc));
+                    if loc_clean
                         && phis_added < PHI_PROMOTE_MAX
                         && let Some((p0, p1)) = join_preds
                     {
@@ -448,6 +469,99 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             continue;
                         }
                     }
+                    if ty != Type::V128
+                        && let Some(ms) = memsets.iter().rev().find(|entry| {
+                            entry.loc.root == loc.root
+                                && entry.loc.offset <= loc.offset
+                                && loc.offset + i64::from(ty.bytes()) <= entry.loc.offset + i64::from(entry.loc.size)
+                        })
+                    {
+                        let mut val = 0u128;
+                        for _ in 0..ty.bytes() {
+                            val = (val << 8) | u128::from(ms.byte);
+                        }
+                        if ty.is_int() {
+                            let imm = crate::util::iconst(body, &mut out, ty, val);
+                            let result = body.inst_results(inst)[0];
+                            repl.set(result, imm);
+                            changed = true;
+                            continue;
+                        } else if ty.is_float() {
+                            let nan = if ty == Type::F32 {
+                                f32::from_bits(val as u32).is_nan()
+                            } else {
+                                f64::from_bits(val as u64).is_nan()
+                            };
+                            if !nan {
+                                let f = crate::util::new_value(body, &mut out, InstData::Fconst { ty, bits: val as u64 }, ty);
+                                let result = body.inst_results(inst)[0];
+                                repl.set(result, f);
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if ty.is_int()
+                        && ty != Type::Ptr
+                        && let Some(entry) = avail
+                            .iter()
+                            .rev()
+                            .find(|entry| {
+                                entry.ty.is_int()
+                                    && entry.ty != Type::Ptr
+                                    && entry.loc.root == loc.root
+                                    && entry.loc.offset <= loc.offset
+                                    && loc.offset + i64::from(ty.bytes()) <= entry.loc.offset + i64::from(entry.loc.size)
+                                    && ty.bytes() < entry.loc.size
+                            })
+                            .copied()
+                    {
+                        let src = repl.get(entry.value);
+                        if body.value_type(src) == entry.ty {
+                            let delta = (loc.offset - entry.loc.offset) as u32;
+                            let forwarded = if let Some(imm) = iconst_of(body, src) {
+                                crate::util::iconst(body, &mut out, ty, (imm >> (delta * 8)) & ty.mask())
+                            } else {
+                                let shifted = if delta == 0 {
+                                    src
+                                } else {
+                                    let sh = crate::util::iconst(body, &mut out, entry.ty, u128::from(delta * 8));
+                                    crate::util::new_value(
+                                        body,
+                                        &mut out,
+                                        InstData::Binary {
+                                            op: BinaryOp::Ushr,
+                                            args: [src, sh],
+                                        },
+                                        entry.ty,
+                                    )
+                                };
+                                crate::util::new_value(
+                                    body,
+                                    &mut out,
+                                    InstData::Cast {
+                                        op: CastOp::Trunc,
+                                        to: ty,
+                                        arg: shifted,
+                                    },
+                                    ty,
+                                )
+                            };
+                            let result = body.inst_results(inst)[0];
+                            repl.set(result, forwarded);
+                            push_avail(
+                                &mut avail,
+                                Avail {
+                                    ty,
+                                    value: forwarded,
+                                    loc,
+                                    store: None,
+                                },
+                            );
+                            changed = true;
+                            continue;
+                        }
+                    }
                     for entry in avail.iter_mut() {
                         if entry.store.is_some() && memory.may_alias(entry.loc, loc) {
                             entry.store = None;
@@ -465,7 +579,6 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     block_had_trap = true;
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile => {
-                    block_clean_mem = false;
                     block_had_trap = true;
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
@@ -474,6 +587,12 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         offset: base,
                         size: ty.bytes(),
                     };
+                    if block_writes.len() < 32 {
+                        block_writes.push(loc);
+                    } else {
+                        block_had_unknown = true;
+                    }
+                    memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
                     let redundant = avail
                         .iter()
                         .rev()
@@ -506,12 +625,13 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     );
                 }
                 InstData::Load { .. } => {
-                    block_clean_mem = false;
+                    block_had_unknown = true;
                     block_had_trap = true;
                     avail.clear();
+                    memsets.clear();
                 }
                 InstData::Store { args, offset, .. } => {
-                    block_clean_mem = false;
+                    block_had_unknown = true;
                     block_had_trap = true;
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
@@ -521,12 +641,12 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         size: ty.bytes(),
                     };
                     avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc));
+                    memsets.retain(|entry| !memory.may_alias(entry.loc, loc));
                     for entry in avail.iter_mut() {
                         entry.store = None;
                     }
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
-                    block_clean_mem = false;
                     block_had_trap = true;
                     let is_set = matches!(data, InstData::Memset { .. });
                     match iconst_of(body, args[2]) {
@@ -537,7 +657,25 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                 offset: base,
                                 size: len as u32,
                             };
+                            if block_writes.len() < 32 {
+                                block_writes.push(dst);
+                            } else {
+                                block_had_unknown = true;
+                            }
                             avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, dst));
+                            memsets.retain(|entry| !memory.may_alias(entry.loc, dst));
+                            if is_set
+                                && len > 0
+                                && let Some(byte) = iconst_of(body, args[1])
+                            {
+                                if memsets.len() >= MEMSET_AVAIL_MAX {
+                                    memsets.remove(0);
+                                }
+                                memsets.push(MemsetAvail {
+                                    loc: dst,
+                                    byte: byte as u8,
+                                });
+                            }
                             if !is_set {
                                 let (root, base) = root_of(body, args[1], 0);
                                 let src = Loc {
@@ -552,13 +690,18 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                 }
                             }
                         }
-                        _ => avail.clear(),
+                        _ => {
+                            block_had_unknown = true;
+                            avail.clear();
+                            memsets.clear();
+                        }
                     }
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
-                    block_clean_mem = false;
+                    block_had_call = true;
                     block_had_trap = true;
                     avail.retain(|entry| !memory.call_clobbers(entry.loc));
+                    memsets.retain(|entry| !memory.call_clobbers(entry.loc));
                     for entry in avail.iter_mut() {
                         entry.store = None;
                     }
@@ -568,9 +711,10 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
                 | InstData::Fence { .. } => {
-                    block_clean_mem = false;
+                    block_had_unknown = true;
                     block_had_trap = true;
                     avail.clear();
+                    memsets.clear();
                 }
                 InstData::Return { .. } => {}
                 _ => {
@@ -592,6 +736,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
             entry.store = None;
         }
         exit_state[block.index()] = Some(avail);
+        exit_memsets[block.index()] = Some(memsets);
         stack.push((block, true));
         let mut children: Vec<Block> = cfg.children(block).to_vec();
         children.sort_unstable_by_key(|child| cfg.order[child.index()]);

@@ -950,6 +950,67 @@ impl Folder<'_> {
                     return self.const_result(body, inst, ty, 0);
                 }
             }
+            if op == BinaryOp::Ushr {
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: inner,
+                }) = def_data(body, a)
+                {
+                    if (unsigned_bounds(body, inner[0], 0).0 >> amount) == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Ushr,
+                                args: [inner[1], b],
+                            },
+                        );
+                    }
+                    if (unsigned_bounds(body, inner[1], 0).0 >> amount) == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Ushr,
+                                args: [inner[0], b],
+                            },
+                        );
+                    }
+                }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(k2) = iconst_of(body, inner[1])
+                    && (k2 >> amount) == 0
+                {
+                    return self.const_result(body, inst, ty, 0);
+                }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Ishl,
+                    args: inner,
+                }) = def_data(body, a)
+                    && let Some(c2) = iconst_of(body, inner[1])
+                {
+                    let inner_amt_ty = body.value_type(inner[1]);
+                    let amount2 = (c2 & inner_amt_ty.mask()) % u128::from(bits);
+                    if amount2 == amount {
+                        let keep = mask >> amount;
+                        if unsigned_bounds(body, inner[0], 0).0 & !keep == 0 {
+                            return self.replace(body, inst, inner[0]);
+                        }
+                        let k = iconst(body, out, ty, keep);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [inner[0], k],
+                            },
+                        );
+                    }
+                }
+            }
             return Action::Keep;
         }
         match op {
@@ -1079,6 +1140,32 @@ impl Folder<'_> {
                         },
                     );
                 }
+                if let Some(InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: inner,
+                }) = def_data(body, a)
+                {
+                    if unsigned_bounds(body, inner[0], 0).0 & c == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [inner[1], b],
+                            },
+                        );
+                    }
+                    if unsigned_bounds(body, inner[1], 0).0 & c == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [inner[0], b],
+                            },
+                        );
+                    }
+                }
                 Action::Keep
             }
             BinaryOp::Bor => {
@@ -1196,14 +1283,25 @@ impl Folder<'_> {
             }
         }
         if let Some(k) = cb {
-            if k == 0
-                && matches!(cond, IntCC::Eq | IntCC::Ne)
-                && matches!(
-                    def_data(body, args[0]),
-                    Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
-                )
-            {
-                return self.const_result(body, inst, Type::I8, u128::from(cond == IntCC::Ne));
+            if k == 0 && matches!(cond, IntCC::Eq | IntCC::Ne) {
+                let non_null = match def_data(body, args[0]) {
+                    Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. }) => true,
+                    _ => {
+                        let (base, off) = address_base(body, args[0], 0);
+                        if base != args[0]
+                            && let Some(InstData::StackAddr { slot, offset: base_off }) = def_data(body, base)
+                        {
+                            let sz = body.slots[slot.index()].size;
+                            let total = off.wrapping_add(i64::from(base_off));
+                            sz > 0 && total >= 0 && (total as u64) <= u64::from(sz)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if non_null {
+                    return self.const_result(body, inst, Type::I8, u128::from(cond == IntCC::Ne));
+                }
             }
             let (_, u_max) = unsigned_bounds(body, args[0], 0);
             if let Some(folded) = fold_icmp_umax(ty, cond, u_max, k) {
@@ -1359,6 +1457,65 @@ impl Folder<'_> {
                 Folded::Int(imm) => self.const_result(body, inst, to, imm),
                 Folded::Float(bits) => self.mutate(body, inst, InstData::Fconst { ty: to, bits }),
             };
+        }
+        if op == CastOp::Trunc && from.is_int() && to.is_int() {
+            match def_data(body, arg) {
+                Some(InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: inner,
+                }) => {
+                    if unsigned_bounds(body, inner[1], 0).0 & to.mask() == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to,
+                                arg: inner[0],
+                            },
+                        );
+                    }
+                    if unsigned_bounds(body, inner[0], 0).0 & to.mask() == 0 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to,
+                                arg: inner[1],
+                            },
+                        );
+                    }
+                }
+                Some(InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: inner,
+                }) => {
+                    if iconst_of(body, inner[1]).is_some_and(|k| (k & to.mask()) == to.mask()) {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to,
+                                arg: inner[0],
+                            },
+                        );
+                    }
+                }
+                Some(InstData::Binary {
+                    op: BinaryOp::Ishl,
+                    args: inner,
+                }) => {
+                    if let Some(k) = iconst_of(body, inner[1]) {
+                        let shift = (k & body.value_type(inner[1]).mask()) % u128::from(from.bits());
+                        if shift >= u128::from(to.bits()) {
+                            return self.const_result(body, inst, to, 0);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         let Some(InstData::Cast {
             op: inner, arg: inner_arg, ..
