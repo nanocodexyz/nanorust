@@ -440,6 +440,7 @@ fn encode_sig(out: &mut Vec<u8>, sig: &Signature) -> bool {
     out.push(match sig.call_conv {
         CallConv::C => 0,
         CallConv::PreserveMost => 1,
+        CallConv::PreserveNone => 2,
     });
     match sig.variadic {
         None => push_u32(out, u32::MAX),
@@ -465,6 +466,7 @@ fn decode_sig(cursor: &mut Cursor<'_>) -> Option<Signature> {
     let call_conv = match cursor.u8()? {
         0 => CallConv::C,
         1 => CallConv::PreserveMost,
+        2 => CallConv::PreserveNone,
         _ => return None,
     };
     let variadic_raw = cursor.u32()?;
