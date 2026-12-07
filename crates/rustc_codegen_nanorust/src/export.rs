@@ -63,6 +63,12 @@ pub fn session(tcx: TyCtxt<'_>) {
             return;
         }
     }
+    if let Some(dir) = requested() {
+        let exported = dir.join(record_name(tcx, LOCAL_CRATE));
+        if unchanged(&exported, crate_hash, exporter) && std::fs::hard_link(&exported, &path).is_ok() {
+            return;
+        }
+    }
     let out = local_bytes(tcx, crate_hash, exporter);
     let out = out.as_slice();
     let temporary = incremental
@@ -431,9 +437,9 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             }
             _claim = Some(guard);
         }
+        let mut local_arc: Option<std::sync::Arc<Vec<u8>>> = None;
         let (defs, side) = if cnum == LOCAL_CRATE && !check {
-            out.clear();
-            out.extend_from_slice(&local_bytes(tcx, crate_hash, exporter));
+            local_arc = Some(local_bytes(tcx, crate_hash, exporter));
             (
                 0,
                 crate::export_check::Side {
@@ -444,10 +450,11 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         } else {
             export_crate(tcx, cnum, crate_hash, exporter, &mut out)
         };
+        let written_bytes: &[u8] = local_arc.as_deref().map_or(out.as_slice(), Vec::as_slice);
         let elapsed = start.elapsed();
         if check {
             let mut mismatches = Vec::new();
-            let compared = crate::export_check::check(tcx, &out, &side, &mut mismatches);
+            let compared = crate::export_check::check(tcx, written_bytes, &side, &mut mismatches);
             eprintln!(
                 "nanorust-export: check {} compared={compared} mismatches={}",
                 tcx.crate_name(cnum),
@@ -470,7 +477,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
         {
             let cached = cache_dir.join(&name);
             let tmp_cached = cache_dir.join(format!(".{name}.{}", std::process::id()));
-            if std::fs::write(&tmp_cached, &out)
+            if std::fs::write(&tmp_cached, written_bytes)
                 .and_then(|()| std::fs::rename(&tmp_cached, &cached))
                 .is_ok()
                 && std::fs::hard_link(&cached, &path).is_ok()
@@ -479,7 +486,7 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
                     eprintln!(
                         "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
                         tcx.crate_name(cnum),
-                        out.len(),
+                        written_bytes.len(),
                         elapsed.as_secs_f64() * 1000.0
                     );
                 }
@@ -487,14 +494,14 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
             }
         }
         let temporary = dir.join(format!(".{name}.{}", std::process::id()));
-        if let Err(error) = std::fs::write(&temporary, &out).and_then(|()| std::fs::rename(&temporary, &path)) {
+        if let Err(error) = std::fs::write(&temporary, written_bytes).and_then(|()| std::fs::rename(&temporary, &path)) {
             tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
         }
         if check || timing || !missing_mode {
             eprintln!(
                 "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
                 tcx.crate_name(cnum),
-                out.len(),
+                written_bytes.len(),
                 elapsed.as_secs_f64() * 1000.0
             );
         }
@@ -584,8 +591,13 @@ pub struct Cx<'tcx> {
     side: crate::export_check::Side<'tcx>,
 }
 
+fn skip_bodies_mode(check: bool) -> bool {
+    !check && std::env::var("NANORUST_EXPORT_EXTERN").as_deref() == Ok("missing")
+}
+
 fn exporter_key(tcx: TyCtxt<'_>) -> u128 {
-    let flags = (all_monos() as u128) | ((shard_mode(tcx) as u128) << 1);
+    let skip_bodies = skip_bodies_mode(crate::env_flag("NANORUST_EXPORT_CHECK"));
+    let flags = (all_monos() as u128) | ((shard_mode(tcx) as u128) << 1) | ((skip_bodies as u128) << 2);
     mix(backend_key(tcx), flags)
 }
 
@@ -699,8 +711,10 @@ fn export_crate<'tcx>(
     let start = Instant::now();
     let incremental = tcx.dep_graph.is_fully_enabled();
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
+    let skip_bodies = skip_bodies_mode(check);
     let prev_bytes = if cnum == LOCAL_CRATE
         && incremental
+        && !skip_bodies
         && !check
         && !nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportMirMove)
         && !nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportFieldOffset)
@@ -747,8 +761,7 @@ fn export_crate<'tcx>(
         .collect();
     cx.children(&modules);
     let items_done = start.elapsed();
-    let skip_extern_bodies = cnum != LOCAL_CRATE && !check && std::env::var("NANORUST_EXPORT_EXTERN").as_deref() == Ok("missing");
-    if !skip_extern_bodies {
+    if !skip_bodies {
         cx.bodies(&defs, prev_record.as_ref());
     }
     let bodies_done = start.elapsed();

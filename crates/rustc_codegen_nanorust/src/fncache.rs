@@ -3,14 +3,17 @@ use nanorust_fncache::{
     CHUNK_FUNCTIONS, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, SALT_BYTES, Stats, decode, encode, encode_fnids, link_id,
 };
 use nanorust_ir::{FuncId, Module};
+use rustc_data_structures::fx::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 pub const ENV_ROOT: &str = "NANORUST_FNCACHE";
@@ -23,10 +26,15 @@ pub const BACKEND_NAME_PREFIX: &str = "nanorust_";
 pub const NULL_ROOT: &str = "null";
 pub const USED_STAMP: &str = "used";
 pub const SALT_DIRECTORY_BYTES: usize = 8;
-const WRITER_THREADS: usize = 4;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+const WRITER_THREADS: usize = 2;
+const SHARD_COUNT: usize = 64;
+const IDX_MAGIC: u32 = u32::from_le_bytes(*b"NRFI");
+const IDX_ENTRY_BYTES: usize = 32;
+const PROT_READ: i32 = 1;
+const MAP_PRIVATE: i32 = 2;
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+const LOCK_EX: i32 = 2;
+const LOCK_UN: i32 = 8;
 #[cfg(target_os = "linux")]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 #[cfg(target_os = "macos")]
@@ -40,6 +48,9 @@ struct Timespec {
 
 unsafe extern "C" {
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
+    fn munmap(address: *mut c_void, length: usize) -> i32;
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 fn thread_cpu_nanos() -> u64 {
@@ -52,68 +63,144 @@ fn thread_cpu_nanos() -> u64 {
 }
 
 fn bucket_of(key: Key) -> usize {
-    (key.0[0] >> 56) as usize
+    (key.0[0] >> 58) as usize
 }
 
-fn format_hex_into(key: Key, buf: &mut [u8; 32]) {
-    let mut v = key.0[0];
-    for i in (0..16).rev() {
-        buf[i] = HEX_DIGITS[(v & 0xf) as usize];
-        v >>= 4;
-    }
-    let mut v = key.0[1];
-    for i in (16..32).rev() {
-        buf[i] = HEX_DIGITS[(v & 0xf) as usize];
-        v >>= 4;
-    }
+fn shard_path(root: &Path, bucket: usize) -> PathBuf {
+    root.join(format!("p{bucket:02x}.nrp"))
 }
 
-fn key_path(root: &Path, hex: &[u8; 32]) -> PathBuf {
-    let bucket = std::str::from_utf8(&hex[..2]).expect("ascii hex");
-    let rest = std::str::from_utf8(&hex[2..]).expect("ascii hex");
-    let mut path = PathBuf::with_capacity(root.as_os_str().len() + 36);
-    path.push(root);
-    path.push(bucket);
-    path.push(rest);
-    path
+fn index_path(root: &Path, bucket: usize) -> PathBuf {
+    root.join(format!("p{bucket:02x}.idx"))
 }
 
-fn write_record(root: &Path, buckets: &[AtomicBool; 256], created: &[AtomicBool; 256], key: Key, bytes: &[u8]) {
-    let mut hex = [0u8; 32];
-    format_hex_into(key, &mut hex);
-    let bucket = bucket_of(key);
-    let bucket_str = std::str::from_utf8(&hex[..2]).expect("ascii hex");
-    let rest = std::str::from_utf8(&hex[2..]).expect("ascii hex");
-    let mut parent = PathBuf::with_capacity(root.as_os_str().len() + 4);
-    parent.push(root);
-    parent.push(bucket_str);
-    if !created[bucket].load(Ordering::Acquire) {
-        let _ = fs::create_dir_all(&parent);
-        created[bucket].store(true, Ordering::Release);
-    }
-    let path = parent.join(rest);
-    let temporary = parent.join(format!(
-        ".{rest}.{}.{}.tmp",
-        std::process::id(),
-        TEMPORARY.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = fs::File::create(&temporary).or_else(|error| {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            return Err(error);
+struct MmapRegion {
+    ptr: *const u8,
+    len: usize,
+}
+
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    fn open(path: &Path) -> Option<MmapRegion> {
+        let file = fs::File::open(path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if len == 0 {
+            return None;
         }
-        fs::create_dir_all(&parent)?;
-        fs::File::create(&temporary)
-    });
-    let written = file.and_then(|mut file| file.write_all(bytes));
-    if written.is_ok() && fs::rename(&temporary, &path).is_ok() {
-        buckets[bucket].store(true, Ordering::Release);
-    } else {
-        let _ = fs::remove_file(&temporary);
+        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        Some(MmapRegion {
+            ptr: ptr as *const u8,
+            len,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
     }
 }
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            unsafe {
+                munmap(self.ptr as *mut c_void, self.len);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BucketState {
+    idx_loaded: bool,
+    mapped: Option<MmapRegion>,
+    disk: FxHashMap<Key, (u64, usize)>,
+    mem: FxHashMap<Key, Arc<[u8]>>,
+}
+
+fn load_index(path: &Path) -> FxHashMap<Key, (u64, usize)> {
+    let Ok(raw) = fs::read(path) else {
+        return FxHashMap::default();
+    };
+    let count = raw.len() / IDX_ENTRY_BYTES;
+    let mut disk = FxHashMap::with_capacity_and_hasher(count, Default::default());
+    for chunk in raw.as_chunks::<IDX_ENTRY_BYTES>().0 {
+        let magic = u32::from_le_bytes(chunk[0..4].try_into().expect("four bytes"));
+        if magic != IDX_MAGIC {
+            break;
+        }
+        let len = u32::from_le_bytes(chunk[4..8].try_into().expect("four bytes")) as usize;
+        let off = u64::from_le_bytes(chunk[8..16].try_into().expect("eight bytes"));
+        let key_bytes: [u8; 16] = chunk[16..32].try_into().expect("sixteen bytes");
+        disk.entry(Key::from_bytes(key_bytes)).or_insert((off, len));
+    }
+    disk
+}
+
+fn append_bucket(root: &Path, disk_present: &[AtomicBool; SHARD_COUNT], bucket: usize, items: &[(Key, Arc<[u8]>)]) {
+    if items.is_empty() {
+        return;
+    }
+    let total_data: usize = items.iter().map(|(_, bytes)| bytes.len()).sum();
+    let path = shard_path(root, bucket);
+    let Ok(mut data_file) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let fd = data_file.as_raw_fd();
+    let locked = loop {
+        if unsafe { flock(fd, LOCK_EX) } == 0 {
+            break true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            break false;
+        }
+    };
+    if !locked {
+        return;
+    }
+    let ok = (|| -> std::io::Result<()> {
+        let base_off = data_file.seek(SeekFrom::End(0))?;
+        let mut data_buf = Vec::with_capacity(total_data);
+        let mut idx_buf = Vec::with_capacity(items.len() * IDX_ENTRY_BYTES);
+        for (key, bytes) in items {
+            let Ok(len) = u32::try_from(bytes.len()) else {
+                continue;
+            };
+            let off = base_off + data_buf.len() as u64;
+            data_buf.extend_from_slice(bytes);
+            idx_buf.extend_from_slice(&IDX_MAGIC.to_le_bytes());
+            idx_buf.extend_from_slice(&len.to_le_bytes());
+            idx_buf.extend_from_slice(&off.to_le_bytes());
+            idx_buf.extend_from_slice(&key.to_bytes());
+        }
+        if data_buf.is_empty() {
+            return Ok(());
+        }
+        data_file.write_all(&data_buf)?;
+        let mut idx_file = fs::OpenOptions::new().create(true).append(true).open(index_path(root, bucket))?;
+        idx_file.write_all(&idx_buf)?;
+        Ok(())
+    })()
+    .is_ok();
+    let _ = unsafe { flock(fd, LOCK_UN) };
+    if ok {
+        disk_present[bucket].store(true, Ordering::Release);
+    }
+}
+
+type PutEntry = (usize, Key, Arc<[u8]>);
+type BucketItems = Vec<(Key, Arc<[u8]>)>;
 
 struct WriterState {
-    queue: VecDeque<Vec<(Key, Vec<u8>)>>,
+    queue: VecDeque<Vec<PutEntry>>,
     active: usize,
 }
 
@@ -124,7 +211,7 @@ struct AsyncWriter {
 }
 
 impl AsyncWriter {
-    fn start(root: PathBuf, buckets: Arc<[AtomicBool; 256]>, created: Arc<[AtomicBool; 256]>) -> Arc<Self> {
+    fn start(root: PathBuf, disk_present: Arc<[AtomicBool; SHARD_COUNT]>) -> Arc<Self> {
         let writer = Arc::new(Self {
             state: Mutex::new(WriterState {
                 queue: VecDeque::new(),
@@ -136,20 +223,26 @@ impl AsyncWriter {
         for _ in 0..WRITER_THREADS {
             let w = Arc::clone(&writer);
             let r = root.clone();
-            let b = Arc::clone(&buckets);
-            let c = Arc::clone(&created);
+            let p = Arc::clone(&disk_present);
             let _ = std::thread::Builder::new().name("nanorust-fncache".to_string()).spawn(move || {
                 loop {
-                    let item = {
+                    let batches: Vec<Vec<PutEntry>> = {
                         let mut guard = w.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         while guard.queue.is_empty() {
                             guard = w.has_work.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                         guard.active += 1;
-                        guard.queue.pop_front().expect("non-empty queue")
+                        let take = guard.queue.len().min(16);
+                        guard.queue.drain(..take).collect()
                     };
-                    for (key, bytes) in item {
-                        write_record(&r, &b, &c, key, &bytes);
+                    let mut by_bucket: BTreeMap<usize, BucketItems> = BTreeMap::new();
+                    for batch in batches {
+                        for (bucket, key, bytes) in batch {
+                            by_bucket.entry(bucket).or_default().push((key, bytes));
+                        }
+                    }
+                    for (bucket, items) in by_bucket {
+                        append_bucket(&r, &p, bucket, &items);
                     }
                     let mut guard = w.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.active -= 1;
@@ -162,7 +255,7 @@ impl AsyncWriter {
         writer
     }
 
-    fn enqueue_batch(&self, batch: Vec<(Key, Vec<u8>)>) {
+    fn enqueue_batch(&self, batch: Vec<PutEntry>) {
         if batch.is_empty() {
             return;
         }
@@ -184,29 +277,94 @@ pub struct DirStore {
     null: bool,
     stats_enabled: bool,
     misses: Option<PathBuf>,
-    buckets: Arc<[AtomicBool; 256]>,
-    created: Arc<[AtomicBool; 256]>,
+    disk_present: Arc<[AtomicBool; SHARD_COUNT]>,
+    shards: Arc<[RwLock<BucketState>; SHARD_COUNT]>,
     writer: Option<Arc<AsyncWriter>>,
     get_nanos: AtomicU64,
     put_nanos: AtomicU64,
 }
 
-impl RecordStore for DirStore {
-    fn get(&self, key: Key, out: &mut Vec<u8>) -> bool {
-        out.clear();
-        if self.null || !self.buckets[bucket_of(key)].load(Ordering::Acquire) {
-            return false;
+impl DirStore {
+    fn get_with<R>(&self, key: Key, mut f: impl FnMut(&[u8]) -> R) -> Option<R> {
+        if self.null {
+            return None;
         }
         let clock = self.stats_enabled.then(Instant::now);
-        let mut hex = [0u8; 32];
-        format_hex_into(key, &mut hex);
-        let found = fs::File::open(key_path(&self.root, &hex))
-            .and_then(|mut file| file.read_to_end(out))
-            .is_ok();
+        let bucket = bucket_of(key);
+        let mut needs_write = false;
+        let result = {
+            let guard = self.shards[bucket].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bytes) = guard.mem.get(&key) {
+                Some(f(bytes))
+            } else if guard.idx_loaded {
+                if let Some(&(off, len)) = guard.disk.get(&key) {
+                    let end = (off as usize).saturating_add(len);
+                    if let Some(mapped) = &guard.mapped
+                        && end <= mapped.len
+                    {
+                        Some(f(&mapped.as_slice()[off as usize..end]))
+                    } else {
+                        needs_write = true;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                needs_write = self.disk_present[bucket].load(Ordering::Acquire);
+                None
+            }
+        };
+        let result = if result.is_some() || !needs_write {
+            result
+        } else {
+            let mut guard = self.shards[bucket].write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.idx_loaded {
+                guard.disk = load_index(&index_path(&self.root, bucket));
+                guard.idx_loaded = true;
+            }
+            if let Some(bytes) = guard.mem.get(&key) {
+                Some(f(bytes))
+            } else if let Some(&(off, len)) = guard.disk.get(&key) {
+                let end = (off as usize).saturating_add(len);
+                let need_map = guard.mapped.as_ref().is_none_or(|mapped| end > mapped.len);
+                if need_map {
+                    guard.mapped = MmapRegion::open(&shard_path(&self.root, bucket));
+                }
+                guard
+                    .mapped
+                    .as_ref()
+                    .filter(|mapped| end <= mapped.len)
+                    .map(|mapped| f(&mapped.as_slice()[off as usize..end]))
+            } else {
+                None
+            }
+        };
         if let Some(clock) = clock {
             self.get_nanos.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        found
+        result
+    }
+
+    fn record_compiled(&self, key: Key, bytes: Vec<u8>) -> Option<(usize, Key, Arc<[u8]>)> {
+        if self.null {
+            return None;
+        }
+        let bucket = bucket_of(key);
+        let mut guard = self.shards[bucket].write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.mem.contains_key(&key) || guard.disk.contains_key(&key) {
+            return None;
+        }
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        guard.mem.insert(key, Arc::clone(&shared));
+        Some((bucket, key, shared))
+    }
+}
+
+impl RecordStore for DirStore {
+    fn get(&self, key: Key, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        self.get_with(key, |bytes| out.extend_from_slice(bytes)).is_some()
     }
 
     fn put(&self, key: Key, bytes: &[u8]) {
@@ -214,10 +372,12 @@ impl RecordStore for DirStore {
             return;
         }
         let clock = self.stats_enabled.then(Instant::now);
-        if let Some(writer) = &self.writer {
-            writer.enqueue_batch(vec![(key, bytes.to_vec())]);
-        } else {
-            write_record(&self.root, &self.buckets, &self.created, key, bytes);
+        if let Some(entry) = self.record_compiled(key, bytes.to_vec()) {
+            if let Some(writer) = &self.writer {
+                writer.enqueue_batch(vec![entry]);
+            } else {
+                append_bucket(&self.root, &self.disk_present, entry.0, &[(entry.1, entry.2)]);
+            }
         }
         if let Some(clock) = clock {
             self.put_nanos.fetch_add(clock.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -280,8 +440,8 @@ struct Config {
     identities: bool,
     stats_path: Option<PathBuf>,
     misses_path: Option<PathBuf>,
-    buckets: Arc<[AtomicBool; 256]>,
-    created: Arc<[AtomicBool; 256]>,
+    disk_present: Arc<[AtomicBool; SHARD_COUNT]>,
+    shards: Arc<[RwLock<BucketState>; SHARD_COUNT]>,
     writer: Option<Arc<AsyncWriter>>,
 }
 
@@ -298,8 +458,8 @@ fn configure() -> Option<Config> {
     }
     let null = root == NULL_ROOT;
     let mut directory = PathBuf::from(root);
-    let buckets = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
-    let created = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+    let disk_present = Arc::new(std::array::from_fn(|_| AtomicBool::new(false)));
+    let shards = Arc::new(std::array::from_fn(|_| RwLock::new(BucketState::default())));
     let writer = if !null {
         let prefix: String = salt[..SALT_DIRECTORY_BYTES].iter().map(|byte| format!("{byte:02x}")).collect();
         directory.push(prefix);
@@ -308,15 +468,17 @@ fn configure() -> Option<Config> {
         if let Ok(entries) = fs::read_dir(&directory) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str()
-                    && name.len() == 2
-                    && let Ok(bucket) = u8::from_str_radix(name, 16)
+                    && name.len() == 7
+                    && name.starts_with('p')
+                    && name.ends_with(".idx")
+                    && let Ok(bucket) = u8::from_str_radix(&name[1..3], 16)
+                    && usize::from(bucket) < SHARD_COUNT
                 {
-                    buckets[bucket as usize].store(true, Ordering::Relaxed);
-                    created[bucket as usize].store(true, Ordering::Relaxed);
+                    disk_present[bucket as usize].store(true, Ordering::Relaxed);
                 }
             }
         }
-        Some(AsyncWriter::start(directory.clone(), Arc::clone(&buckets), Arc::clone(&created)))
+        Some(AsyncWriter::start(directory.clone(), Arc::clone(&disk_present)))
     } else {
         None
     };
@@ -329,8 +491,8 @@ fn configure() -> Option<Config> {
         identities: std::env::var(ENV_FNIDS).is_ok_and(|value| value == "1"),
         stats_path,
         misses_path,
-        buckets,
-        created,
+        disk_present,
+        shards,
         writer,
     })
 }
@@ -373,8 +535,8 @@ pub fn open() -> Option<(DirStore, [u8; SALT_BYTES])> {
         null: config.null,
         stats_enabled: config.stats_path.is_some(),
         misses: config.misses_path.clone(),
-        buckets: Arc::clone(&config.buckets),
-        created: Arc::clone(&config.created),
+        disk_present: Arc::clone(&config.disk_present),
+        shards: Arc::clone(&config.shards),
         writer: config.writer.clone(),
         get_nanos: AtomicU64::new(0),
         put_nanos: AtomicU64::new(0),
@@ -462,7 +624,7 @@ pub fn compile_owned(
         let mut keyer = Keyer::new();
         let mut record = Vec::new();
         let mut scratch = Vec::new();
-        let mut pending_puts: Vec<(Key, Vec<u8>)> = Vec::new();
+        let mut pending_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
         for (index, function) in module.funcs.iter().enumerate() {
             if function.body.is_none() {
                 compiled.push(None);
@@ -478,8 +640,8 @@ pub fn compile_owned(
                     link: link_id(module, key, keyer.refs(), &mut scratch),
                 });
             }
-            if store.get(key, &mut record) {
-                match decode(key, &record, keyer.refs()) {
+            if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
+                match decoded {
                     Ok(code) => {
                         check_code(&function.name, &code)?;
                         stats.hits += 1;
@@ -500,7 +662,9 @@ pub fn compile_owned(
             check_code(&function.name, &code)?;
             if !store.null {
                 if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                    pending_puts.push((key, record.clone()));
+                    if let Some(entry) = store.record_compiled(key, record.clone()) {
+                        pending_puts.push(entry);
+                    }
                 } else {
                     stats.unencodable += 1;
                 }
@@ -523,7 +687,7 @@ pub fn compile_owned(
                         let mut record = Vec::new();
                         let mut scratch = Vec::new();
                         let mut local_stats = Stats::default();
-                        let mut local_puts: Vec<(Key, Vec<u8>)> = Vec::new();
+                        let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
                             let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
@@ -543,8 +707,8 @@ pub fn compile_owned(
                                     code: key,
                                     link: link_id(shared_module, key, keyer.refs(), &mut scratch),
                                 });
-                                if store.get(key, &mut record) {
-                                    match decode(key, &record, keyer.refs()) {
+                                if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
+                                    match decoded {
                                         Ok(code) => {
                                             if let Err(err) = check_code(&function.name, &code) {
                                                 done.push((index, Err(err), fnid));
@@ -576,7 +740,9 @@ pub fn compile_owned(
                                         }
                                         if !store.null {
                                             if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
-                                                local_puts.push((key, record.clone()));
+                                                if let Some(entry) = store.record_compiled(key, record.clone()) {
+                                                    local_puts.push(entry);
+                                                }
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }

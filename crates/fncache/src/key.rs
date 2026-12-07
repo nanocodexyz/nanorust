@@ -87,7 +87,7 @@ impl<'a> Decl<'a> {
         }
     }
 
-    fn hash(&self, sink: &mut Sink<'_>) {
+    fn hash(&self, sink: &mut impl Hasher) {
         match *self {
             Decl::Func {
                 sig,
@@ -121,20 +121,62 @@ impl<'a> Decl<'a> {
     }
 }
 
-struct Sink<'a>(&'a mut Vec<u8>);
+struct StreamDigest {
+    lanes: [u64; 4],
+    buf: [u8; BLOCK_BYTES],
+    filled: usize,
+    total: u64,
+}
 
-impl Hasher for Sink<'_> {
-    fn finish(&self) -> u64 {
-        self.0.len() as u64
+impl StreamDigest {
+    fn new() -> StreamDigest {
+        StreamDigest {
+            lanes: [SECRET[0], SECRET[1] ^ SECRET[4], SECRET[2], SECRET[3] ^ SECRET[4]],
+            buf: [0u8; BLOCK_BYTES],
+            filled: 0,
+            total: 0,
+        }
     }
 
-    fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+    fn finish_key(mut self) -> Key {
+        self.buf[self.filled..].fill(0);
+        absorb(&mut self.lanes, &self.buf);
+        let length = self.total;
+        let low = mix(self.lanes[0] ^ SECRET[0] ^ length, self.lanes[1] ^ SECRET[1]);
+        let high = mix(self.lanes[2] ^ SECRET[2], self.lanes[3] ^ SECRET[3] ^ length.rotate_left(32));
+        Key([mix(low ^ SECRET[4], high ^ SECRET[0]), mix(high ^ SECRET[1], low ^ SECRET[2])])
+    }
+}
+
+impl Hasher for StreamDigest {
+    fn finish(&self) -> u64 {
+        self.total
+    }
+
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.total += bytes.len() as u64;
+        if self.filled > 0 {
+            let take = (BLOCK_BYTES - self.filled).min(bytes.len());
+            self.buf[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled == BLOCK_BYTES {
+                absorb(&mut self.lanes, &self.buf);
+                self.filled = 0;
+            }
+        }
+        let (blocks, rest) = bytes.as_chunks::<BLOCK_BYTES>();
+        for block in blocks {
+            absorb(&mut self.lanes, block);
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.filled = rest.len();
+        }
     }
 }
 
 pub struct Keyer {
-    bytes: Vec<u8>,
     refs: Vec<SymbolRef>,
     slots: Vec<u32>,
     stamps: Vec<u32>,
@@ -151,7 +193,6 @@ impl Default for Keyer {
 impl Keyer {
     pub fn new() -> Keyer {
         Keyer {
-            bytes: Vec::new(),
             refs: Vec::new(),
             slots: Vec::new(),
             stamps: Vec::new(),
@@ -204,7 +245,6 @@ impl Keyer {
         }
         self.stamp += 1;
         self.refs.clear();
-        self.bytes.clear();
     }
 
     pub fn key(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
@@ -219,28 +259,25 @@ impl Keyer {
         self.begin(module);
         let function = module.func(func);
         let body = function.body.as_ref().expect("keyed functions have a body");
-        let mut bytes = std::mem::take(&mut self.bytes);
-        {
-            let mut sink = Sink(&mut bytes);
-            KEY_SCHEMA.hash(&mut sink);
-            context.target.hash(&mut sink);
-            context.opt.hash(&mut sink);
-            sink.write(&context.salt);
-            function.sig.hash(&mut sink);
-            function.target_features.hash(&mut sink);
-            function.inline.hash(&mut sink);
-            function.cold.hash(&mut sink);
-            body.values.hash(&mut sink);
-            body.results.hash(&mut sink);
-            body.blocks.hash(&mut sink);
-            body.layout.hash(&mut sink);
-            body.pool.hash(&mut sink);
-            body.block_calls.hash(&mut sink);
-            body.jump_tables.hash(&mut sink);
-            body.slots.hash(&mut sink);
-            body.shuffles.hash(&mut sink);
-            body.insts.len().hash(&mut sink);
-        }
+        let mut sink = StreamDigest::new();
+        KEY_SCHEMA.hash(&mut sink);
+        context.target.hash(&mut sink);
+        context.opt.hash(&mut sink);
+        sink.write(&context.salt);
+        function.sig.hash(&mut sink);
+        function.target_features.hash(&mut sink);
+        function.inline.hash(&mut sink);
+        function.cold.hash(&mut sink);
+        body.values.hash(&mut sink);
+        body.results.hash(&mut sink);
+        body.blocks.hash(&mut sink);
+        body.layout.hash(&mut sink);
+        body.pool.hash(&mut sink);
+        body.block_calls.hash(&mut sink);
+        body.jump_tables.hash(&mut sink);
+        body.slots.hash(&mut sink);
+        body.shuffles.hash(&mut sink);
+        body.insts.len().hash(&mut sink);
         let ignore_immediates = armed(Canary::FncacheIgnoresImmediates);
         for inst in &body.insts {
             let (canonical, indirect) = self.canonical(*inst);
@@ -248,33 +285,24 @@ impl Keyer {
                 InstData::Iconst { ty, .. } if ignore_immediates => InstData::Iconst { ty, imm: 0 },
                 other => other,
             };
-            let mut sink = Sink(&mut bytes);
             canonical.hash(&mut sink);
             if let Some(sig) = indirect {
                 module.sig(sig).hash(&mut sink);
             }
         }
-        let key = digest(&bytes);
-        self.bytes = bytes;
-        key
+        sink.finish_key()
     }
 
     pub fn finish<'a>(&mut self, body: Key, decls: impl ExactSizeIterator<Item = Decl<'a>>) -> Key {
-        let mut bytes = std::mem::take(&mut self.bytes);
-        bytes.clear();
-        {
-            let mut sink = Sink(&mut bytes);
-            sink.write(&body.to_bytes());
-            decls.len().hash(&mut sink);
-            if !armed(Canary::FncacheIgnoresCalleeDecl) {
-                for decl in decls {
-                    decl.hash(&mut sink);
-                }
+        let mut sink = StreamDigest::new();
+        sink.write(&body.to_bytes());
+        decls.len().hash(&mut sink);
+        if !armed(Canary::FncacheIgnoresCalleeDecl) {
+            for decl in decls {
+                decl.hash(&mut sink);
             }
         }
-        let key = digest(&bytes);
-        self.bytes = bytes;
-        key
+        sink.finish_key()
     }
 
     fn canonical(&mut self, inst: InstData) -> (InstData, Option<SigId>) {
