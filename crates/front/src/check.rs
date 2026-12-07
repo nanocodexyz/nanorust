@@ -13,7 +13,7 @@ pub enum Res {
     Def(u32),
     Field(u32),
     Builtin,
-    PrimConst(K, u8),
+    PrimConst(K, u32),
     PrimBytes(u8),
     Mac(u8),
     Combinator(u8),
@@ -1306,12 +1306,14 @@ impl<'a> Cx<'a> {
                     }
                     def
                 }
-                ValueRes::PrimConst(kind, which) => {
-                    let ty = if which == 2 { Tys::U32 } else { Tys::prim(kind) };
+                ValueRes::PrimConst(kind, sym) => {
+                    let Some((ty, _)) = crate::collect::prim_assoc_const(kind, self.world.syms.str(sym)) else {
+                        return unsupported("primitive const pattern", pat);
+                    };
                     if !self.unify(ty, expected) {
                         return self.mismatch(pat, expected, ty);
                     }
-                    self.set_res(pat, Res::PrimConst(kind, which));
+                    self.set_res(pat, Res::PrimConst(kind, sym));
                     return Ok(());
                 }
                 _ => self.resolve_ctor_path(path, expected, pat)?,
@@ -1533,7 +1535,13 @@ impl<'a> Cx<'a> {
                 _ => return unsupported("path through this item kind", path),
             },
             Some(PathRes::Prim(kind)) if prefix.len() == 1 && seg_generic_args(&self.src, prefix[0]).is_none() => Tys::prim(kind),
-            Some(PathRes::Prim(_)) | Some(PathRes::Param(_)) | Some(PathRes::SelfTy) | Some(PathRes::SelfValue) => {
+            Some(PathRes::SelfTy) => {
+                if self.tycx.self_ty.is_none() {
+                    return unsupported("Self outside an impl", path);
+                }
+                self.tycx.self_ty
+            }
+            Some(PathRes::Prim(_)) | Some(PathRes::Param(_)) | Some(PathRes::SelfValue) => {
                 return unsupported("associated item of a primitive or parameter", path);
             }
             None => {
@@ -1563,22 +1571,21 @@ impl<'a> Cx<'a> {
             }
             for imp in self.world.inherent.get(&adt).cloned().unwrap_or_default() {
                 if let Some(item) = self.world.impl_items.get(&(imp, name)) {
+                    if self.world.kind(*item) == DefKind::AssocFn
+                        && let Some(impl_self) = self.world.impl_self.get(&imp).copied()
+                        && !self.world.tys.args_of(self_ty).is_empty()
+                    {
+                        return Ok(ValueRes::Assoc(*item, impl_self, self_ty));
+                    }
                     return Ok(ValueRes::Def(*item, *last));
                 }
             }
         }
         let self_kind = self.world.tys.kind(self_ty);
-        if self_kind.is_int() {
-            match name_text {
-                "MIN" => return Ok(ValueRes::PrimConst(self_kind, 0)),
-                "MAX" => return Ok(ValueRes::PrimConst(self_kind, 1)),
-                "BITS" => return Ok(ValueRes::PrimConst(self_kind, 2)),
-                "from_le_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 3)),
-                "from_be_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 4)),
-                "from_ne_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 5)),
-                _ => {}
-            }
-        } else if self_kind.is_float() {
+        if crate::collect::prim_assoc_const(self_kind, name_text).is_some() {
+            return Ok(ValueRes::PrimConst(self_kind, name));
+        }
+        if self_kind.is_int() || self_kind.is_float() {
             match name_text {
                 "from_le_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 3)),
                 "from_be_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 4)),
@@ -1587,7 +1594,14 @@ impl<'a> Cx<'a> {
             }
         }
         if !self.world.ext.recs.is_empty() {
-            let candidates = self.world.ext_methods(self_ty, name_text, false);
+            let ext_consts = self.world.ext_assoc_consts(self_ty, name_text);
+            if ext_consts.len() == 1 {
+                return Ok(ValueRes::Def(ext_consts[0].0, *last));
+            }
+            let mut candidates = self.world.ext_methods(self_ty, name_text, false);
+            if candidates.is_empty() {
+                candidates = self.world.ext_methods(self_ty, name_text, true);
+            }
             let mut applicable = Vec::new();
             for (def, impl_self) in candidates {
                 if applicable.iter().any(|(seen, _)| *seen == def) {
@@ -1617,20 +1631,48 @@ impl<'a> Cx<'a> {
     }
 
     fn type_relative_self(&mut self, parent: u32, path: u32) -> R<Ty> {
-        if self.is_ext(parent) {
-            let segs = segments(&self.src, path);
-            let prefix_last = segs[segs.len() - 2];
-            if seg_generic_args(&self.src, prefix_last).is_some() {
-                return unsupported("generic arguments on an extern type path", path);
-            }
-            let args = self.fresh_args(parent)?;
-            return Ok(self.world.tys.adt(parent, &args));
-        }
         let segs = segments(&self.src, path);
-        if seg_generic_args(&self.src, segs[segs.len() - 2]).is_some() {
-            return unsupported("generic arguments on a type path", path);
+        let prefix_last = segs[segs.len() - 2];
+        let mut args = self.fresh_args(parent)?;
+        if let Some(generic) = seg_generic_args(&self.src, prefix_last) {
+            let mut explicit = Vec::new();
+            for arg in self.src.children(generic) {
+                if self.src.kind(arg) == N::Lifetime {
+                    continue;
+                }
+                if self.src.kind(arg) == N::TyInfer {
+                    explicit.push(self.fresh(K::Var));
+                    continue;
+                }
+                if self.src.kind(arg).category() == Category::Ty {
+                    explicit.push(self.lower_body_ty(arg)?);
+                }
+            }
+            if !explicit.is_empty() {
+                let mut given = explicit.into_iter();
+                if self.is_ext(parent) {
+                    let kinds = self.world.param_kinds(parent).unwrap_or_default();
+                    for (idx, slot) in args.iter_mut().enumerate() {
+                        let is_lt = kinds.get(idx).is_some_and(|k| *k == nanorust_export::schema::PARAM_LIFETIME)
+                            || self.world.tys.kind(*slot) == K::Region;
+                        if !is_lt && let Some(ty) = given.next() {
+                            *slot = ty;
+                        }
+                    }
+                } else {
+                    let names = self.items.params.get(&parent).cloned().unwrap_or_default();
+                    for (idx, slot) in args.iter_mut().enumerate() {
+                        let is_lt = names.get(idx).is_some_and(|p| self.world.syms.str(*p).starts_with('\''));
+                        if !is_lt && let Some(ty) = given.next() {
+                            *slot = ty;
+                        }
+                    }
+                }
+                if given.next().is_some() {
+                    return unsupported("generic arguments on a type path", path);
+                }
+            }
         }
-        let args = self.fresh_args(parent)?;
         Ok(self.world.tys.adt(parent, &args))
     }
 
@@ -2696,7 +2738,7 @@ impl<'a> Cx<'a> {
                         Ok(self.world.tys.fn_def(def, &args))
                     }
                     DefKind::Const | DefKind::Static | DefKind::AssocConst => {
-                        let ty = self.world.def_ty[def as usize];
+                        let ty = self.world.ext_def_ty(def);
                         if ty.is_none() {
                             return unsupported("constant whose type did not lower", expr);
                         }
@@ -2744,9 +2786,12 @@ impl<'a> Cx<'a> {
                     Ok(ty)
                 }
             }
-            ValueRes::PrimConst(kind, which) => {
-                self.set_res(expr, Res::PrimConst(kind, which));
-                Ok(if which == 2 { Tys::U32 } else { Tys::prim(kind) })
+            ValueRes::PrimConst(kind, sym) => {
+                let Some((ty, _)) = crate::collect::prim_assoc_const(kind, self.world.syms.str(sym)) else {
+                    return unsupported("primitive const", expr);
+                };
+                self.set_res(expr, Res::PrimConst(kind, sym));
+                Ok(ty)
             }
             ValueRes::PrimBytes(kind, which) => {
                 self.set_res(expr, Res::PrimBytes(which));
@@ -5700,7 +5745,7 @@ pub enum ValueRes {
     TypeDef(u32),
     SelfCtor(Ty),
     Assoc(u32, Ty, Ty),
-    PrimConst(K, u8),
+    PrimConst(K, u32),
     PrimBytes(K, u8),
 }
 

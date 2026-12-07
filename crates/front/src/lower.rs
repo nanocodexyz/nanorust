@@ -50,6 +50,7 @@ pub struct Ctx {
     pub datas: HashMap<Vec<u8>, nanorust_ir::DataId>,
     pub location_datas: HashMap<(u32, u32, u32), nanorust_ir::DataId>,
     pub vtables: HashMap<(Ty, u32), nanorust_ir::DataId>,
+    pub ext_allocs: HashMap<(u16, u32), nanorust_ir::DataId>,
     pub file_names: Vec<String>,
 }
 
@@ -68,6 +69,7 @@ impl Ctx {
             datas: HashMap::new(),
             location_datas: HashMap::new(),
             vtables: HashMap::new(),
+            ext_allocs: HashMap::new(),
             file_names,
         }
     }
@@ -1821,10 +1823,13 @@ impl<'a> Lower<'a> {
                     DefKind::Fn | DefKind::AssocFn => Ok(V::Zst),
                     DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn[def as usize] => self.construct(ty, def, &[]),
                     DefKind::Const | DefKind::AssocConst => {
-                        let Some(val) = self.world.const_values.get(&def).cloned() else {
-                            return unsupported("path value kind (constants need const eval)", expr);
-                        };
-                        self.const_val(&val, ty, expr)
+                        if let Some(val) = self.world.const_values.get(&def).cloned() {
+                            self.const_val(&val, ty, expr)
+                        } else if let Some((rec_id, mc_row)) = self.world.ext_const_mir(def) {
+                            self.lower_ext_mir_const(rec_id, mc_row, ty, expr)
+                        } else {
+                            unsupported("path value kind (constants need const eval)", expr)
+                        }
                     }
                     _ => unsupported("path value kind (constants need const eval)", expr),
                 },
@@ -1834,12 +1839,8 @@ impl<'a> Lower<'a> {
                     };
                     self.const_val(&val, ty, expr)
                 }
-                Res::PrimConst(kind, which) => {
-                    let name = match which {
-                        0 => "MIN",
-                        1 => "MAX",
-                        _ => "BITS",
-                    };
+                Res::PrimConst(kind, sym) => {
+                    let name = self.world.syms.str(sym);
                     let Some((_, val)) = crate::collect::prim_assoc_const(kind, name) else {
                         return unsupported("primitive const", expr);
                     };
@@ -2437,14 +2438,388 @@ impl<'a> Lower<'a> {
                 }
                 self.canonical_owned(addr, ty)
             }
+            ConstVal::Tuple(elems) => {
+                if kind != K::Tuple {
+                    return unsupported("const tuple for non-tuple type", expr);
+                }
+                let lay = self.lay(ty)?;
+                if lay.size == 0 {
+                    return Ok(V::Zst);
+                }
+                let elem_tys = self.world.tys.args_of(ty).to_vec();
+                if elem_tys.len() != elems.len() {
+                    return unsupported("const tuple arity mismatch", expr);
+                }
+                let addr = self.slot(lay.size.max(1), lay.align)?;
+                for (index, (elem, elem_ty)) in elems.iter().zip(elem_tys).enumerate() {
+                    let val = self.const_val(elem, elem_ty, expr)?;
+                    let off = lay.offsets[index];
+                    let at = if off == 0 {
+                        addr
+                    } else {
+                        let d = self.b.iconst(Type::Ptr, off as u128);
+                        self.b.binary(BinaryOp::Iadd, addr, d)
+                    };
+                    self.store(Place::Mem(at, None), val, elem_ty)?;
+                }
+                self.canonical_owned(addr, ty)
+            }
+            ConstVal::Struct(def, fields) => {
+                let variant = if self.world.kind(*def) == DefKind::Variant { *def } else { NONE };
+                let (_, field_tys) = self.field_layout(ty, variant)?;
+                if field_tys.len() != fields.len() {
+                    return unsupported("const struct field count mismatch", expr);
+                }
+                let mut vals = Vec::with_capacity(fields.len());
+                for (field, fty) in fields.iter().zip(field_tys) {
+                    vals.push(self.const_val(field, fty, expr)?);
+                }
+                self.construct(ty, *def, &vals)
+            }
+            ConstVal::Ref(inner) => {
+                if !kind.is_ref() {
+                    return unsupported("const ref for non-ref type", expr);
+                }
+                let pointee = self.world.tys.inner(ty);
+                if self.world.tys.kind(pointee) == K::Slice
+                    && let ConstVal::Array(elems) = inner.as_ref()
+                {
+                    let elem_ty = self.world.tys.inner(pointee);
+                    let arr_ty = self.world.tys.array(elem_ty, elems.len() as u32);
+                    let data_id = self.const_val_static_data(inner, arr_ty, expr)?;
+                    let ptr = self.b.data_addr(data_id, 0);
+                    let len = self.b.iconst(Type::I64, elems.len() as u128);
+                    return Ok(V::Pair(ptr, len));
+                }
+                let data_id = self.const_val_static_data(inner, pointee, expr)?;
+                Ok(V::Scalar(self.b.data_addr(data_id, 0)))
+            }
         }
     }
 
+    fn const_val_static_data(&mut self, val: &ConstVal, ty: Ty, expr: u32) -> R<nanorust_ir::DataId> {
+        let lay = self.lay(ty)?;
+        let size = lay.size.max(1) as usize;
+        let mut bytes = vec![0u8; size];
+        let mut relocs = Vec::new();
+        if lay.size > 0 {
+            self.write_const_static_bytes(val, ty, &mut bytes, 0, &mut relocs, expr)?;
+        }
+        let name = format!("__front_const_{}", self.module.datas.len());
+        Ok(self.module.declare_data(Data {
+            name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align: lay.align.max(1),
+            mutable: false,
+            tls: false,
+            section: None,
+            init: Some(DataInit::Bytes { bytes, relocs }),
+        }))
+    }
+
+    fn write_const_static_bytes(
+        &mut self,
+        val: &ConstVal,
+        ty: Ty,
+        buf: &mut [u8],
+        base_off: u32,
+        relocs: &mut Vec<Reloc>,
+        expr: u32,
+    ) -> R<()> {
+        let kind = self.world.tys.kind(ty);
+        let lay = self.lay(ty)?;
+        if lay.size == 0 {
+            return Ok(());
+        }
+        let off = base_off as usize;
+        match val {
+            ConstVal::Int(v) => {
+                let sz = lay.size as usize;
+                let le = v.to_le_bytes();
+                buf[off..off + sz].copy_from_slice(&le[..sz]);
+                Ok(())
+            }
+            ConstVal::Float(bits) => match kind {
+                K::F32 => {
+                    let f = (f64::from_bits(*bits) as f32).to_bits().to_le_bytes();
+                    buf[off..off + 4].copy_from_slice(&f);
+                    Ok(())
+                }
+                K::F64 => {
+                    buf[off..off + 8].copy_from_slice(&bits.to_le_bytes());
+                    Ok(())
+                }
+                _ => unsupported("const static float for non-float type", expr),
+            },
+            ConstVal::Bool(b) => {
+                buf[off] = u8::from(*b);
+                Ok(())
+            }
+            ConstVal::Char(c) => {
+                buf[off..off + 4].copy_from_slice(&c.to_le_bytes());
+                Ok(())
+            }
+            ConstVal::Str(s) => {
+                let data = self.data(s.as_bytes().to_vec());
+                relocs.push(Reloc {
+                    offset: base_off,
+                    target: SymbolRef::Data(data),
+                    addend: 0,
+                });
+                buf[off + 8..off + 16].copy_from_slice(&(s.len() as u64).to_le_bytes());
+                Ok(())
+            }
+            ConstVal::Bytes(b) => {
+                let data = self.data(b.clone());
+                relocs.push(Reloc {
+                    offset: base_off,
+                    target: SymbolRef::Data(data),
+                    addend: 0,
+                });
+                if kind == K::Ref && self.world.tys.kind(self.world.tys.inner(ty)) == K::Slice {
+                    buf[off + 8..off + 16].copy_from_slice(&(b.len() as u64).to_le_bytes());
+                }
+                Ok(())
+            }
+            ConstVal::Array(elems) => {
+                if kind != K::Array {
+                    return unsupported("const static array for non-array type", expr);
+                }
+                let elem_ty = self.world.tys.inner(ty);
+                let elem_lay = self.lay(elem_ty)?;
+                for (i, elem) in elems.iter().enumerate() {
+                    let elem_off = base_off + (i as u32) * (elem_lay.size as u32);
+                    self.write_const_static_bytes(elem, elem_ty, buf, elem_off, relocs, expr)?;
+                }
+                Ok(())
+            }
+            ConstVal::Tuple(elems) => {
+                if kind != K::Tuple {
+                    return unsupported("const static tuple for non-tuple type", expr);
+                }
+                let elem_tys = self.world.tys.args_of(ty).to_vec();
+                for (i, (elem, elem_ty)) in elems.iter().zip(elem_tys).enumerate() {
+                    let elem_off = base_off + lay.offsets[i] as u32;
+                    self.write_const_static_bytes(elem, elem_ty, buf, elem_off, relocs, expr)?;
+                }
+                Ok(())
+            }
+            ConstVal::Struct(def, fields) => {
+                let variant = if self.world.kind(*def) == DefKind::Variant { *def } else { NONE };
+                let (vlay, field_tys) = self.field_layout(ty, variant)?;
+                for (i, (field, fty)) in fields.iter().zip(field_tys).enumerate() {
+                    let foff = base_off + vlay.offsets[i] as u32;
+                    self.write_const_static_bytes(field, fty, buf, foff, relocs, expr)?;
+                }
+                if variant != NONE
+                    && let Some((tag, tag_offset, encoding)) = lay.tag
+                {
+                    let index = self.variant_index(variant);
+                    let tag_val = match encoding {
+                        Encoding::Direct => Some(self.world.def_discr[variant as usize]),
+                        Encoding::Niche {
+                            untagged,
+                            lo,
+                            hi: _,
+                            start,
+                        } => {
+                            if index == untagged {
+                                None
+                            } else {
+                                Some(start.wrapping_add((index - lo) as u128))
+                            }
+                        }
+                    };
+                    if let Some(tv) = tag_val {
+                        let sz = tag.prim.bytes() as usize;
+                        let t_off = off + tag_offset as usize;
+                        let le = tv.to_le_bytes();
+                        buf[t_off..t_off + sz].copy_from_slice(&le[..sz]);
+                    }
+                }
+                Ok(())
+            }
+            ConstVal::Ref(inner) => {
+                if !kind.is_ref() {
+                    return unsupported("const static ref for non-ref type", expr);
+                }
+                let pointee = self.world.tys.inner(ty);
+                if self.world.tys.kind(pointee) == K::Slice
+                    && let ConstVal::Array(elems) = inner.as_ref()
+                {
+                    let elem_ty = self.world.tys.inner(pointee);
+                    let arr_ty = self.world.tys.array(elem_ty, elems.len() as u32);
+                    let data = self.const_val_static_data(inner, arr_ty, expr)?;
+                    relocs.push(Reloc {
+                        offset: base_off,
+                        target: SymbolRef::Data(data),
+                        addend: 0,
+                    });
+                    buf[off + 8..off + 16].copy_from_slice(&(elems.len() as u64).to_le_bytes());
+                    return Ok(());
+                }
+                let data = self.const_val_static_data(inner, pointee, expr)?;
+                relocs.push(Reloc {
+                    offset: base_off,
+                    target: SymbolRef::Data(data),
+                    addend: 0,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_ext_mir_const(&mut self, rec_id: u16, mc_row: u32, ty: Ty, expr: u32) -> R<V> {
+        use nanorust_export::schema;
+        use nanorust_export::section::S;
+        let rec = self.world.ext.recs[rec_id as usize];
+        let row = mc_row as usize;
+        let kind = rec.u8(S::McKind, row);
+        let a = rec.u32(S::McA, row);
+        let value = rec.u128(S::McValue, row);
+        match kind {
+            schema::MC_ZERO_SIZED => Ok(V::Zst),
+            schema::MC_INT => {
+                let lay = self.lay(ty)?;
+                if lay.size == 0 {
+                    return Ok(V::Zst);
+                }
+                match lay.repr {
+                    Repr::Uninhabited => Ok(V::Zst),
+                    Repr::Scalar(scalar) => match scalar.prim {
+                        Prim::F32 => Ok(V::Scalar(self.b.f32const(f32::from_bits(value as u32)))),
+                        Prim::F64 => Ok(V::Scalar(self.b.f64const(f64::from_bits(value as u64)))),
+                        _ => {
+                            let ir = ir_scalar(scalar);
+                            Ok(V::Scalar(self.b.iconst(ir, value & ir.mask())))
+                        }
+                    },
+                    Repr::Pair(_, _) | Repr::Memory => {
+                        let sz = lay.size.max(1) as usize;
+                        let mut bytes = vec![0u8; sz];
+                        let le = value.to_le_bytes();
+                        let take = sz.min(16);
+                        bytes[..take].copy_from_slice(&le[..take]);
+                        let data = self.data(bytes);
+                        let data_addr = self.b.data_addr(data, 0);
+                        if lay.repr == Repr::Memory {
+                            let slot = self.slot(lay.size, lay.align)?;
+                            let len = self.b.iconst(Type::I64, lay.size as u128);
+                            self.b.memcpy(slot, data_addr, len);
+                            Ok(V::Mem(slot))
+                        } else {
+                            self.canonical_owned(data_addr, ty)
+                        }
+                    }
+                    Repr::Unsized => unsupported("unsized extern mir const", expr),
+                }
+            }
+            schema::MC_SLICE => {
+                let data = self.lower_ext_global_alloc(rec_id, a, expr)?;
+                let ptr = self.b.data_addr(data, 0);
+                let len = self.b.iconst(Type::I64, value);
+                Ok(V::Pair(ptr, len))
+            }
+            schema::MC_PTR => {
+                let data = self.lower_ext_global_alloc(rec_id, a, expr)?;
+                let ptr = self.b.data_addr(data, value as i32);
+                Ok(V::Scalar(ptr))
+            }
+            schema::MC_INDIRECT => {
+                let data = self.lower_ext_global_alloc(rec_id, a, expr)?;
+                let data_addr = self.b.data_addr(data, value as i32);
+                let lay = self.lay(ty)?;
+                if lay.size == 0 {
+                    return Ok(V::Zst);
+                }
+                match lay.repr {
+                    Repr::Uninhabited => Ok(V::Zst),
+                    Repr::Memory => {
+                        let slot = self.slot(lay.size, lay.align)?;
+                        let len = self.b.iconst(Type::I64, lay.size as u128);
+                        self.b.memcpy(slot, data_addr, len);
+                        Ok(V::Mem(slot))
+                    }
+                    _ => self.canonical_owned(data_addr, ty),
+                }
+            }
+            _ => unsupported("extern mir const kind", expr),
+        }
+    }
+
+    fn lower_ext_global_alloc(&mut self, rec_id: u16, ga_id: u32, expr: u32) -> R<nanorust_ir::DataId> {
+        use nanorust_export::schema;
+        use nanorust_export::section::S;
+        if let Some(&id) = self.ctx.ext_allocs.get(&(rec_id, ga_id)) {
+            return Ok(id);
+        }
+        let rec = self.world.ext.recs[rec_id as usize];
+        let row = ga_id as usize;
+        let kind = rec.u8(S::GaKind, row) & 7;
+        let a = rec.u32(S::GaA, row);
+        if kind != schema::GA_MEMORY {
+            return unsupported("extern non-memory global alloc", expr);
+        }
+        let alloc = a as usize;
+        let align = u32::from(rec.u8(S::AllocAlign, alloc)).max(1);
+        let byte_range = rec.csr(S::AllocByteStart, alloc);
+        let bytes: Vec<u8> = byte_range.map(|at| rec.u8(S::AllocBytes, at)).collect();
+        let provs: Vec<(u64, u32)> = rec
+            .csr(S::AllocProvStart, alloc)
+            .map(|at| (rec.u64(S::ProvOffset, at), rec.u32(S::ProvRef, at)))
+            .collect();
+        let mut relocs = Vec::with_capacity(provs.len());
+        for (offset, target_ga) in provs {
+            let target_data = self.lower_ext_global_alloc(rec_id, target_ga, expr)?;
+            let off = offset as usize;
+            let addend = if off + 8 <= bytes.len() {
+                i64::from_le_bytes(bytes[off..off + 8].try_into().expect("reloc addend"))
+            } else {
+                0
+            };
+            relocs.push(Reloc {
+                offset: offset as u32,
+                target: SymbolRef::Data(target_data),
+                addend,
+            });
+        }
+        let name = format!("__front_ext_alloc_{rec_id}_{ga_id}");
+        let id = self.module.declare_data(Data {
+            name,
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            align,
+            mutable: false,
+            tls: false,
+            section: None,
+            init: Some(DataInit::Bytes { bytes, relocs }),
+        });
+        self.ctx.ext_allocs.insert((rec_id, ga_id), id);
+        Ok(id)
+    }
+
     fn test_const_pat(&mut self, def: u32, place: Place, ty: Ty, fail: Block, pat: u32) -> R<()> {
-        let Some(val) = self.world.const_values.get(&def).cloned() else {
-            return unsupported("constant pattern", pat);
-        };
-        self.test_const_val(&val, place, ty, fail, pat)
+        if let Some(val) = self.world.const_values.get(&def).cloned() {
+            return self.test_const_val(&val, place, ty, fail, pat);
+        }
+        if let Some((rec_id, mc_row)) = self.world.ext_const_mir(def) {
+            let kind = self.world.tys.kind(ty);
+            if !kind.is_int() && kind != K::Bool && kind != K::Char {
+                return unsupported("non-scalar constant pattern", pat);
+            }
+            let value = self.pat_value_scalar(place, ty)?;
+            let expected = match self.lower_ext_mir_const(rec_id, mc_row, ty, pat)? {
+                V::Scalar(v) => v,
+                _ => return unsupported("scalar constant pattern", pat),
+            };
+            let ok = self.b.icmp(IntCC::Eq, value, expected);
+            let pass = self.b.create_block();
+            self.b.brif(ok, pass, &[], fail, &[]);
+            self.b.switch_to_block(pass);
+            return Ok(());
+        }
+        unsupported("constant pattern", pat)
     }
 
     fn test_const_val(&mut self, val: &ConstVal, place: Place, ty: Ty, fail: Block, pat: u32) -> R<()> {
@@ -7587,12 +7962,8 @@ impl<'a> Lower<'a> {
                     }
                     self.test_variant(def, place, ty, fail)
                 }
-                Res::PrimConst(kind, which) => {
-                    let name = match which {
-                        0 => "MIN",
-                        1 => "MAX",
-                        _ => "BITS",
-                    };
+                Res::PrimConst(kind, sym) => {
+                    let name = self.world.syms.str(sym);
                     let Some((_, val)) = crate::collect::prim_assoc_const(kind, name) else {
                         return unsupported("primitive const pattern", pat);
                     };

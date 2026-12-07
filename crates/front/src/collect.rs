@@ -1289,6 +1289,17 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
             }
         }
     }
+    for _round in 0..4 {
+        let mut progress = false;
+        for &(def, file) in &const_defs {
+            if !world.const_values.contains_key(&def) && try_eval_const_def(world, items, def, file) {
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -1452,6 +1463,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
 fn items_body_const(_def: u32) {}
 
 pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
+    if !(kind.is_int() || kind.is_float() || kind == K::Char) {
+        return None;
+    }
     let ty = Tys::prim(kind);
     let val = match (kind, name) {
         (K::U8, "MIN") => 0u128,
@@ -1510,6 +1524,8 @@ pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
         (K::F64, "RADIX") => return Some((Tys::U32, ConstVal::Int(f64::RADIX as u128))),
         (K::F64, "MANTISSA_DIGITS") => return Some((Tys::U32, ConstVal::Int(f64::MANTISSA_DIGITS as u128))),
         (K::F64, "DIGITS") => return Some((Tys::U32, ConstVal::Int(f64::DIGITS as u128))),
+        (K::Char, "MAX") => return Some((Tys::CHAR, ConstVal::Char(char::MAX as u32))),
+        (K::Char, "REPLACEMENT_CHARACTER") => return Some((Tys::CHAR, ConstVal::Char(char::REPLACEMENT_CHARACTER as u32))),
         _ => return None,
     };
     Some((ty, ConstVal::Int(val)))
@@ -1524,7 +1540,13 @@ fn try_eval_const_def(world: &mut World, items: &Items, def: u32, file: u32) -> 
         .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Expr);
     let Some(expr) = expr else { return false };
     let module = module_of(world, def);
-    let Some(val) = eval_const(world, items, file, module, expr, 0) else {
+    let self_ty = if world.kind(def) == DefKind::AssocConst {
+        let parent = world.def_parent[def as usize];
+        world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
+    } else {
+        Ty::NONE
+    };
+    let Some(val) = eval_const_with_self(world, items, file, module, self_ty, expr, 0) else {
         return false;
     };
     world.const_values.insert(def, val);
@@ -1539,6 +1561,18 @@ pub fn eval_const_usize(world: &mut World, items: &Items, file: u32, module: u32
 }
 
 pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node: u32, depth: u32) -> Option<ConstVal> {
+    eval_const_with_self(world, items, file, module, Ty::NONE, node, depth)
+}
+
+pub fn eval_const_with_self(
+    world: &mut World,
+    items: &Items,
+    file: u32,
+    module: u32,
+    self_ty: Ty,
+    node: u32,
+    depth: u32,
+) -> Option<ConstVal> {
     if depth > 16 {
         return None;
     }
@@ -1546,23 +1580,39 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
     match src.kind(node) {
         N::ExprParen => {
             let inner = src.children(node).first().copied()?;
-            eval_const(world, items, file, module, inner, depth + 1)
+            eval_const_with_self(world, items, file, module, self_ty, inner, depth + 1)
         }
         N::ExprArray => {
             let children = src.children(node);
             let mut elems = Vec::with_capacity(children.len());
             for child in children {
-                elems.push(eval_const(world, items, file, module, child, depth + 1)?);
+                elems.push(eval_const_with_self(world, items, file, module, self_ty, child, depth + 1)?);
             }
             Some(ConstVal::Array(elems))
+        }
+        N::ExprTuple => {
+            let children = src.children(node);
+            let mut elems = Vec::with_capacity(children.len());
+            for child in children {
+                elems.push(eval_const_with_self(world, items, file, module, self_ty, child, depth + 1)?);
+            }
+            Some(ConstVal::Tuple(elems))
+        }
+        N::ExprRef => {
+            let inner = src.children(node).first().copied()?;
+            let val = eval_const_with_self(world, items, file, module, self_ty, inner, depth + 1)?;
+            Some(ConstVal::Ref(Box::new(val)))
         }
         N::ExprRepeat => {
             let children = src.children(node);
             if children.len() < 2 {
                 return None;
             }
-            let val = eval_const(world, items, file, module, children[0], depth + 1)?;
-            let count = eval_const_usize(world, items, file, module, children[1], depth + 1)? as usize;
+            let val = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)?;
+            let count = match eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? {
+                ConstVal::Int(v) => u32::try_from(v).ok()? as usize,
+                _ => return None,
+            };
             if count > 4096 {
                 return None;
             }
@@ -1573,6 +1623,11 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
             let text = src.text(tok);
             match src.tok(tok) {
                 T::Int => Some(ConstVal::Int(crate::check::parse_int(text)?)),
+                T::Float => {
+                    let cleaned = text.trim_end_matches("f32").trim_end_matches("f64").replace('_', "");
+                    let parsed: f64 = cleaned.parse().ok()?;
+                    Some(ConstVal::Float(parsed.to_bits()))
+                }
                 T::KwTrue => Some(ConstVal::Bool(true)),
                 T::KwFalse => Some(ConstVal::Bool(false)),
                 T::Char => Some(ConstVal::Char(crate::lower::char_value(text)?)),
@@ -1587,9 +1642,10 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
         }
         N::ExprUnary => {
             let inner = src.children(node).first().copied()?;
-            let val = eval_const(world, items, file, module, inner, depth + 1)?;
+            let val = eval_const_with_self(world, items, file, module, self_ty, inner, depth + 1)?;
             match (src.tok(src.lo(node)), val) {
                 (T::Minus, ConstVal::Int(v)) => Some(ConstVal::Int(v.wrapping_neg())),
+                (T::Minus, ConstVal::Float(bits)) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
                 (T::Bang, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
                 (T::Bang, ConstVal::Int(v)) => Some(ConstVal::Int(!v)),
                 _ => None,
@@ -1600,7 +1656,7 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
             if children.len() < 2 {
                 return None;
             }
-            let val = eval_const(world, items, file, module, children[0], depth + 1)?;
+            let val = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)?;
             let ty_node = children[1];
             let prim = if src.kind(ty_node) == N::TyPath {
                 let path = src.children(ty_node)[0];
@@ -1631,8 +1687,8 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
             if children.len() < 2 {
                 return None;
             }
-            let l = eval_const(world, items, file, module, children[0], depth + 1)?;
-            let r = eval_const(world, items, file, module, children[1], depth + 1)?;
+            let l = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)?;
+            let r = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
             let mut op = String::new();
             for tok in src.hi(children[0])..src.lo(children[1]) {
                 op.push_str(src.text(tok));
@@ -1667,6 +1723,59 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
                 _ => None,
             }
         }
+        N::ExprStruct => {
+            let children = src.children(node);
+            let path = *children.first()?;
+            let def = resolve_const_path_def(world, items, module, self_ty, &src, path, true)?;
+            if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) {
+                return None;
+            }
+            let fields = world.def_fields[def as usize].clone();
+            if fields.is_empty() && children.len() == 1 {
+                return Some(ConstVal::Struct(def, Vec::new()));
+            }
+            let mut values: Vec<Option<ConstVal>> = vec![None; fields.len()];
+            for &child in &children[1..] {
+                if src.kind(child) != N::FieldInit {
+                    return None;
+                }
+                let fchildren = src.children(child);
+                let fname = world.syms.intern(src.ident(src.lo(child)));
+                let fidx = fields.iter().position(|f| f.name == fname)?;
+                let val = if let Some(&fexpr) = fchildren.first() {
+                    eval_const_with_self(world, items, file, module, self_ty, fexpr, depth + 1)?
+                } else {
+                    return None;
+                };
+                values[fidx] = Some(val);
+            }
+            let mut out = Vec::with_capacity(fields.len());
+            for v in values {
+                out.push(v?);
+            }
+            Some(ConstVal::Struct(def, out))
+        }
+        N::ExprCall => {
+            let children = src.children(node);
+            let callee = *children.first()?;
+            if src.kind(callee) != N::ExprPath {
+                return None;
+            }
+            let path = *src.children(callee).first()?;
+            let def = resolve_const_path_def(world, items, module, self_ty, &src, path, false)?;
+            if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) || !world.def_ctor_fn[def as usize] {
+                return None;
+            }
+            let fields = world.def_fields[def as usize].len();
+            if children.len() - 1 != fields {
+                return None;
+            }
+            let mut out = Vec::with_capacity(fields);
+            for &arg in &children[1..] {
+                out.push(eval_const_with_self(world, items, file, module, self_ty, arg, depth + 1)?);
+            }
+            Some(ConstVal::Struct(def, out))
+        }
         N::ExprPath => {
             let path = src.children(node).first().copied()?;
             let segs = segments(&src, path);
@@ -1676,32 +1785,15 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
             {
                 return Some(val);
             }
-            let def = if segs.len() == 1 {
-                let sym = world.syms.intern(seg_name(&src, segs[0]));
-                lookup_in(world, items, module, sym, false, 0)?
-            } else {
-                let (last, prefix) = segs.split_last()?;
-                let name = world.syms.intern(seg_name(&src, *last));
-                match resolve_module_path(world, items, module, &src, prefix, 0)? {
-                    PathRes::Def(parent) | PathRes::Module(parent) => match world.kind(parent) {
-                        DefKind::Mod | DefKind::Crate => member(world, items, parent, name, false, 0)?,
-                        DefKind::Struct | DefKind::Enum | DefKind::Union => {
-                            let mut found = None;
-                            for imp in world.inherent.get(&parent).cloned().unwrap_or_default() {
-                                if let Some(&item) = world.impl_items.get(&(imp, name)) {
-                                    found = Some(item);
-                                    break;
-                                }
-                            }
-                            found?
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-            };
+            let def = resolve_const_path_def(world, items, module, self_ty, &src, path, false)?;
             if let Some(val) = world.const_values.get(&def) {
                 return Some(val.clone());
+            }
+            if matches!(world.kind(def), DefKind::Variant | DefKind::Struct)
+                && !world.def_ctor_fn[def as usize]
+                && world.def_fields[def as usize].is_empty()
+            {
+                return Some(ConstVal::Struct(def, Vec::new()));
             }
             if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst) {
                 return None;
@@ -1714,9 +1806,67 @@ pub fn eval_const(world: &mut World, items: &Items, file: u32, module: u32, node
                 .into_iter()
                 .find(|child| def_src.kind(*child).category() == nanorust_syntax::Category::Expr)?;
             let def_mod = module_of(world, def);
-            let val = eval_const(world, items, def_file, def_mod, expr, depth + 1)?;
+            let def_self = if world.kind(def) == DefKind::AssocConst {
+                let parent = world.def_parent[def as usize];
+                world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
+            } else {
+                Ty::NONE
+            };
+            let val = eval_const_with_self(world, items, def_file, def_mod, def_self, expr, depth + 1)?;
             world.const_values.insert(def, val.clone());
             Some(val)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty: Ty, src: &Src, path: u32, types_ns: bool) -> Option<u32> {
+    let segs = segments(src, path);
+    if segs.len() == 1 {
+        let text = seg_name(src, segs[0]);
+        if text == "Self" && !self_ty.is_none() && world.tys.kind(self_ty) == K::Adt {
+            return Some(world.tys.a(self_ty));
+        }
+        let sym = world.syms.intern(text);
+        return lookup_in(world, items, module, sym, types_ns, 0);
+    }
+    let (last, prefix) = segs.split_last()?;
+    let name = world.syms.intern(seg_name(src, *last));
+    let parent_def = if prefix.len() == 1 && seg_name(src, prefix[0]) == "Self" {
+        if !self_ty.is_none() && world.tys.kind(self_ty) == K::Adt {
+            world.tys.a(self_ty)
+        } else {
+            return None;
+        }
+    } else {
+        match resolve_module_path(world, items, module, src, prefix, 0)? {
+            PathRes::Def(parent) | PathRes::Module(parent) => parent,
+            _ => return None,
+        }
+    };
+    match world.kind(parent_def) {
+        DefKind::Mod | DefKind::Crate => member(world, items, parent_def, name, types_ns, 0),
+        DefKind::Enum => {
+            if let Some(&variant) = world.def_variants[parent_def as usize]
+                .iter()
+                .find(|&&v| world.def_name[v as usize] == name)
+            {
+                return Some(variant);
+            }
+            for imp in world.inherent.get(&parent_def).cloned().unwrap_or_default() {
+                if let Some(&item) = world.impl_items.get(&(imp, name)) {
+                    return Some(item);
+                }
+            }
+            None
+        }
+        DefKind::Struct | DefKind::Union => {
+            for imp in world.inherent.get(&parent_def).cloned().unwrap_or_default() {
+                if let Some(&item) = world.impl_items.get(&(imp, name)) {
+                    return Some(item);
+                }
+            }
+            None
         }
         _ => None,
     }

@@ -803,6 +803,40 @@ impl World {
         out
     }
 
+    pub fn ext_assoc_consts(&mut self, ty: Ty, name: &str) -> Vec<(u32, Ty)> {
+        let mut out = Vec::new();
+        let Some(key) = self.simple_key(ty) else {
+            return out;
+        };
+        let impls = self.inherent_rows(key);
+        for (rec_id, row) in impls {
+            let rec = self.ext.recs[rec_id as usize];
+            let assoc = rec.u32(S::ImplAssoc, row as usize);
+            let items: Vec<u32> = rec.list(assoc).collect();
+            for item in items {
+                let item = item as usize;
+                if rec.u8(S::AssocKind, item) != schema::ASSOC_CONST || rec.str(rec.u32(S::AssocName, item)) != name {
+                    continue;
+                }
+                let Some(def) = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, item))) else {
+                    continue;
+                };
+                let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize)) else {
+                    continue;
+                };
+                out.push((def, self_ty));
+            }
+        }
+        out
+    }
+
+    pub fn ext_const_mir(&self, def: u32) -> Option<(u16, u32)> {
+        let &(rec_id, row) = self.ext.def_src.get(&def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let extra = rec.def_extra(row);
+        (extra != NONE).then_some((rec_id, extra))
+    }
+
     pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Vec<TraitCandidate> {
         let found = self.trait_candidates_keyed(ty, name, trait_filter, false);
         if !found.is_empty() || trait_filter.is_none() {

@@ -200,6 +200,9 @@ pub enum ConstVal {
     Str(String),
     Bytes(Vec<u8>),
     Array(Vec<ConstVal>),
+    Tuple(Vec<ConstVal>),
+    Struct(u32, Vec<ConstVal>),
+    Ref(Box<ConstVal>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
