@@ -5,6 +5,7 @@ use crate::types::{Type, named_enum};
 named_enum!(CallConv {
     C = "c",
     PreserveMost = "preserve_most",
+    PreserveNone = "preserve_none",
 });
 
 named_enum!(InlineHint {

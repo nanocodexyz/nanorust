@@ -1320,6 +1320,9 @@ impl<'a> Lower<'a> {
     }
 
     pub fn lower_function(mut self) -> Lowered<LoweredFunction> {
+        if self.sig.call_conv == nanorust_ir::CallConv::PreserveNone {
+            return unsupported("calling convention preserve_none");
+        }
         let body = self.body;
         for (index, block) in body.layout.iter().enumerate() {
             if !self.reachable[block.index()] {
@@ -1756,6 +1759,9 @@ impl<'a> Lower<'a> {
     }
 
     pub fn call_args(&mut self, sig: &Signature, args: &[Value]) -> Lowered<PRegSet> {
+        if sig.call_conv == nanorust_ir::CallConv::PreserveNone {
+            return unsupported("calling convention preserve_none");
+        }
         let mut locs = std::mem::take(&mut self.arg_locs);
         let stack_bytes = classify_params(self.abi, &sig.params, sig.variadic, &mut locs)?;
         assert!(args.len() == locs.len());

@@ -18,6 +18,7 @@ pub struct Object<'a> {
     pub shndx: &'a [u8],
     pub first_global: u32,
     pub globals: Vec<u32>,
+    pub common_syms: Vec<(u32, u32)>,
 }
 
 impl<'a> Object<'a> {
@@ -117,6 +118,7 @@ impl<'a> Object<'a> {
             shndx,
             first_global,
             globals: Vec::new(),
+            common_syms: Vec::new(),
         })
     }
 
@@ -130,6 +132,11 @@ impl<'a> Object<'a> {
     }
 
     pub fn symbol_shndx(&self, index: u32) -> u32 {
+        for &(sym, sec) in &self.common_syms {
+            if sym == index {
+                return sec;
+            }
+        }
         let idx = index as usize;
         let raw = elf::u16_at(self.symtab, idx * elf::SYM_BYTES + 6) as u32;
         if raw == elf::SHN_XINDEX && !self.shndx.is_empty() {
@@ -142,6 +149,11 @@ impl<'a> Object<'a> {
     }
 
     pub fn symbol_shndx_value(&self, index: u32) -> (u32, u64) {
+        for &(sym, sec) in &self.common_syms {
+            if sym == index {
+                return (sec, 0);
+            }
+        }
         let idx = index as usize;
         let at = idx * elf::SYM_BYTES;
         let raw = elf::u16_at(self.symtab, at + 6) as u32;

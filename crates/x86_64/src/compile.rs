@@ -2,7 +2,8 @@ use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::Label;
 use crate::lower::{
-    ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, classify_params, classify_returns, unsupported,
+    ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
+    int_arg_regs_for, unsupported,
 };
 use crate::minst::{LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
@@ -100,7 +101,7 @@ pub struct StencilRewire {
 
 fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, rewire: &StencilRewire) -> Lowered<()> {
     let sig = &module.func(id).sig;
-    let params = classify_params(&sig.params)?;
+    let params = classify_params(int_arg_regs_for(sig.call_conv), &sig.params)?;
     let mut map: Vec<(PReg, PReg)> = Vec::new();
     for (loc, pin) in params.locs.iter().zip(&rewire.inputs) {
         match *loc {
@@ -324,6 +325,7 @@ impl Compiler {
             self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
         }
         observe(Phase::Allocated);
+        let func_csr = callee_saved_for(module.func(func).sig.call_conv);
         if !self.frame.layout_with_scratch(
             &lowered.slots,
             self.allocation.spill_slots,
@@ -336,6 +338,7 @@ impl Compiler {
                 .insts
                 .iter()
                 .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. })),
+            func_csr,
             &mut self.emit_scratch,
         ) {
             return unsupported("stack frame larger than FRAME_BYTES_MAX");

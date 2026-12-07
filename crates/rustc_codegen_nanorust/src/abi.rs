@@ -137,6 +137,7 @@ fn push_arg_params<'tcx>(tcx: TyCtxt<'tcx>, arg: &ArgAbi<'tcx, Ty<'tcx>>, out: &
 pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<Signature> {
     let call_conv = match fn_abi.conv {
         CanonAbi::Rust | CanonAbi::RustCold | CanonAbi::C => CallConv::C,
+        CanonAbi::RustPreserveNone => CallConv::PreserveNone,
         CanonAbi::X86(rustc_abi::X86Call::SysV64)
             if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && !tcx.sess.target.is_like_windows =>
         {

@@ -1901,6 +1901,7 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[allow(clippy::too_many_arguments)]
     pub fn layout(
         slots: &[(u32, u32)],
         spill_slots: u32,
@@ -1909,6 +1910,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
+        callee_saved: &[Gpr],
     ) -> Option<Frame> {
         let mut frame = Frame::default();
         let mut wide_slot = Vec::new();
@@ -1920,6 +1922,7 @@ impl Frame {
             outgoing_align,
             used,
             leaf,
+            callee_saved,
             &mut wide_slot,
         ) {
             Some(frame)
@@ -1938,6 +1941,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
+        callee_saved: &[Gpr],
         scratch: &mut EmitScratch,
     ) -> bool {
         let mut wide_slot = std::mem::take(&mut scratch.wide_slot);
@@ -1949,6 +1953,7 @@ impl Frame {
             outgoing_align,
             used,
             leaf,
+            callee_saved,
             &mut wide_slot,
         );
         scratch.wide_slot = wide_slot;
@@ -1965,10 +1970,11 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
+        callee_saved: &[Gpr],
         wide_slot: &mut Vec<bool>,
     ) -> bool {
         self.saved.clear();
-        for &gpr in &CALLEE_SAVED {
+        for &gpr in callee_saved {
             if used.contains(crate::minst::gpr_preg(gpr)) {
                 self.saved.push(gpr);
             }

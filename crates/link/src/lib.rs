@@ -244,6 +244,7 @@ pub fn link(
         )));
     }
     linker.define_synthetic();
+    linker.materialize_commons();
     if options.shared || options.version_script.is_some() || !options.export_dynamic_symbols.is_empty() {
         mark_exports(&mut linker, files)?;
     }

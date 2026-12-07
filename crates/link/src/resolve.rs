@@ -1,7 +1,7 @@
 use crate::archive::{self, Archive, Symtab};
 use crate::args::{InputKind, Options};
 use crate::elf;
-use crate::input::{Object, STATE_DISCARDED, Shared};
+use crate::input::{Object, STATE_DISCARDED, STATE_IGNORED, Shared};
 use crate::script::{self, ScriptInput};
 use crate::state::{Identity, State as LinkState};
 use crate::{FastHasher, FastSet, Files, LinkError};
@@ -344,7 +344,13 @@ fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> 
                 kind: weak,
             });
         } else if sym.shndx == elf::SHN_COMMON {
-            return Err(LinkError::Unsupported(format!("common symbol {}", String::from_utf8_lossy(name))));
+            entries.push(Entry {
+                hash: symbol_hash(name, b""),
+                name,
+                version: b"",
+                symbol,
+                kind: ENTRY_DEFINED | ENTRY_WEAK,
+            });
         } else {
             entries.push(Entry {
                 hash: symbol_hash(name, b""),
@@ -1576,6 +1582,36 @@ impl<'a> Linker<'a> {
             })
             .collect();
         Ok(())
+    }
+
+    pub fn materialize_commons(&mut self) {
+        for sym_index in 0..self.symbols.len() {
+            let State::Defined { object, index } = self.symbols[sym_index].state else {
+                continue;
+            };
+            let obj = &self.objects[object as usize];
+            let sym = obj.symbol(index);
+            if sym.shndx != elf::SHN_COMMON {
+                continue;
+            }
+            let section = elf::Section {
+                name: 0,
+                kind: elf::SHT_NOBITS,
+                flags: elf::SHF_ALLOC | elf::SHF_WRITE,
+                offset: 0,
+                size: sym.size,
+                link: 0,
+                info: 0,
+                align: sym.value.max(1),
+                entsize: 0,
+                relocations: 0,
+            };
+            let obj = &mut self.objects[object as usize];
+            let section_index = obj.sections.len() as u32;
+            obj.sections.push(section);
+            obj.state.push(STATE_IGNORED);
+            obj.common_syms.push((index, section_index));
+        }
     }
 
     pub fn define_synthetic(&mut self) {

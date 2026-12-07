@@ -1029,8 +1029,15 @@ impl Function<'_> {
                             e.put(Shape::ByValCopy, 0, 0, [0, 0, 8 * offset as i32, 0], i64::from(size), None);
                         }
                     }
-                    (Loc::IntPair(r0, r1), 1) => {
+                    (Loc::IntPair(..) | Loc::Float(_) | Loc::Vector(_), 0) => {
                         self.materialize(e, *arg);
+                    }
+                    (Loc::Int(_), 0) => {
+                        if matches!(self.def(e, *arg), Def::Add(..)) {
+                            self.materialize(e, *arg);
+                        }
+                    }
+                    (Loc::IntPair(r0, r1), 1) => {
                         let from = self.v(*arg);
                         e.put(Shape::ArgLoad, r0, 3, [from, 0, 0, 0], 0, None);
                         e.put(Shape::ArgLoad, r1, 3, [from + 8, 0, 0, 0], 0, None);
@@ -1039,11 +1046,9 @@ impl Function<'_> {
                         self.load_reg_arg(e, r, *arg, param.kind)?;
                     }
                     (Loc::Float(x), 1) => {
-                        self.materialize(e, *arg);
                         e.put(Shape::FloatLoad, x, 0, [self.v(*arg), 0, 0, 0], 0, None);
                     }
                     (Loc::Vector(x), 1) => {
-                        self.materialize(e, *arg);
                         e.put(Shape::VecLoad, x, 0, [self.v(*arg), 0, 0, 0], 0, None);
                     }
                     _ => {}
@@ -1089,6 +1094,11 @@ impl Function<'_> {
     }
 
     fn libcall(&self, e: &mut Emitter, name: &'static str, args: [Value; 3], set: bool) {
+        for arg in &args {
+            if matches!(self.def(e, *arg), Def::Add(..)) {
+                self.materialize(e, *arg);
+            }
+        }
         for (index, arg) in args.iter().enumerate() {
             let param_kind = if set && index == 1 { ParamKind::Zext } else { ParamKind::Plain };
             let _ = self.load_reg_arg(e, index, *arg, param_kind);

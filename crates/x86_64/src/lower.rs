@@ -15,6 +15,18 @@ pub const INT_ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr:
 pub const FLOAT_ARG_REGS: u8 = 8;
 pub const INT_RET_REGS: [Gpr; 2] = [Gpr::Rax, Gpr::Rdx];
 pub const FLOAT_RET_REGS: u8 = 2;
+pub const PRESERVE_NONE_INT_ARG_REGS: [Gpr; 10] = [
+    Gpr::R12,
+    Gpr::R13,
+    Gpr::R14,
+    Gpr::R15,
+    Gpr::Rdi,
+    Gpr::Rsi,
+    Gpr::Rdx,
+    Gpr::Rcx,
+    Gpr::R8,
+    Gpr::R9,
+];
 pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
     Gpr::Rax,
     Gpr::Rcx,
@@ -111,7 +123,7 @@ pub struct AbiLayout {
     pub stack_bytes: u32,
 }
 
-pub fn classify_params_into(params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
+pub fn classify_params_into(int_regs: &[Gpr], params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowered<u32> {
     locs.clear();
     let mut next_int = 0usize;
     let mut next_float = 0u8;
@@ -157,18 +169,22 @@ pub fn classify_params_into(params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowe
                 }
             }
             Type::I128 => {
-                if next_int + 2 <= INT_ARG_REGS.len() {
+                if next_int + 2 <= int_regs.len() {
                     next_int += 2;
-                    ArgLoc::IntPair(INT_ARG_REGS[next_int - 2], INT_ARG_REGS[next_int - 1])
+                    ArgLoc::IntPair(int_regs[next_int - 2], int_regs[next_int - 1])
+                } else if int_regs.len() == PRESERVE_NONE_INT_ARG_REGS.len() {
+                    return unsupported("preserve_none with more than 10 integer arguments");
                 } else {
                     stack = stack.next_multiple_of(16) + 16;
                     ArgLoc::StackPair { offset: stack - 16 }
                 }
             }
             _ => {
-                if next_int < INT_ARG_REGS.len() {
+                if next_int < int_regs.len() {
                     next_int += 1;
-                    ArgLoc::Int(INT_ARG_REGS[next_int - 1])
+                    ArgLoc::Int(int_regs[next_int - 1])
+                } else if int_regs.len() == PRESERVE_NONE_INT_ARG_REGS.len() {
+                    return unsupported("preserve_none with more than 10 integer arguments");
                 } else {
                     stack += 8;
                     ArgLoc::Stack { offset: stack - 8 }
@@ -180,9 +196,9 @@ pub fn classify_params_into(params: &[AbiParam], locs: &mut Vec<ArgLoc>) -> Lowe
     Ok(stack.next_multiple_of(16))
 }
 
-pub fn classify_params(params: &[AbiParam]) -> Lowered<AbiLayout> {
+pub fn classify_params(int_regs: &[Gpr], params: &[AbiParam]) -> Lowered<AbiLayout> {
     let mut vec = Vec::with_capacity(params.len());
-    let stack_bytes = classify_params_into(params, &mut vec)?;
+    let stack_bytes = classify_params_into(int_regs, params, &mut vec)?;
     let mut locs = ArgLocs::new(ArgLoc::Stack { offset: 0 });
     for loc in vec {
         locs.push(loc);
@@ -295,6 +311,36 @@ pub fn caller_saved() -> PRegSet {
         set.insert(xmm_preg(number));
     }
     set
+}
+
+pub fn int_arg_regs_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
+    match call_conv {
+        nanorust_ir::CallConv::PreserveNone => &PRESERVE_NONE_INT_ARG_REGS,
+        _ => &INT_ARG_REGS,
+    }
+}
+
+pub fn call_clobbers(call_conv: nanorust_ir::CallConv) -> PRegSet {
+    match call_conv {
+        nanorust_ir::CallConv::PreserveNone => {
+            let mut set = caller_saved();
+            for &gpr in &crate::emit::CALLEE_SAVED {
+                set.insert(gpr_preg(gpr));
+            }
+            set
+        }
+        _ => caller_saved(),
+    }
+}
+
+pub fn callee_saved_for(call_conv: nanorust_ir::CallConv) -> &'static [Gpr] {
+    match call_conv {
+        nanorust_ir::CallConv::PreserveNone => {
+            const EMPTY: [Gpr; 0] = [];
+            &EMPTY
+        }
+        _ => &crate::emit::CALLEE_SAVED,
+    }
 }
 
 #[derive(Default)]
@@ -1820,7 +1866,7 @@ impl<'a> Lower<'a> {
     }
     fn lower_entry_params(&mut self, block: Block) -> Lowered<()> {
         let mut locs = std::mem::take(&mut self.s.arg_locs);
-        let result = classify_params_into(&self.sig.params, &mut locs);
+        let result = classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut locs);
         if let Err(err) = result {
             self.s.arg_locs = locs;
             return Err(err);

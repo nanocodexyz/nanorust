@@ -1,7 +1,7 @@
 use crate::inst::{AluOp, BitCountOp, ShiftOp, UnaryOp as XUnary};
 use crate::lower::{
-    ArgLoc, Lower, Lowered, Vals, caller_saved, classify_params_into, classify_returns, int_cond, int_width, op_width, precision,
-    swap_int_cond, unsupported,
+    ArgLoc, Lower, Lowered, Vals, call_clobbers, classify_params_into, classify_returns, int_arg_regs_for, int_cond, int_width, op_width,
+    precision, swap_int_cond, unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Width};
@@ -835,8 +835,11 @@ impl Lower<'_> {
 
     fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value], landing_pad: u32) -> Lowered<()> {
         let sig = self.callee_signature(callee);
+        if sig.call_conv == nanorust_ir::CallConv::PreserveNone && sig.variadic.is_some() {
+            return unsupported("variadic preserve_none call");
+        }
         let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
-        let stack_bytes = match classify_params_into(&sig.params, &mut arg_locs) {
+        let stack_bytes = match classify_params_into(int_arg_regs_for(sig.call_conv), &sig.params, &mut arg_locs) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.s.arg_locs = arg_locs;
@@ -1016,7 +1019,7 @@ impl Lower<'_> {
             uses,
             defs,
             landing_pad,
-            clobbers: caller_saved(),
+            clobbers: call_clobbers(sig.call_conv),
         });
         for (index, loc) in returns.iter().enumerate() {
             let vals = self.result(inst, index);
@@ -1072,7 +1075,10 @@ impl Lower<'_> {
             return Ok(false);
         }
         let callee_sig = self.callee_signature(nanorust_ir::Callee::Direct(callee_id));
-        if callee_sig.variadic.is_some() || callee_sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. })) {
+        if callee_sig.call_conv != self.sig.call_conv
+            || callee_sig.variadic.is_some()
+            || callee_sig.params.iter().any(|param| matches!(param.kind, ParamKind::ByVal { .. }))
+        {
             return Ok(false);
         }
         let returns_match = if ret_args.is_empty() && self.sig.returns.is_empty() {
@@ -1090,7 +1096,7 @@ impl Lower<'_> {
             return Ok(false);
         }
         let mut arg_locs = std::mem::take(&mut self.s.arg_locs);
-        let stack_bytes = match classify_params_into(&callee_sig.params, &mut arg_locs) {
+        let stack_bytes = match classify_params_into(int_arg_regs_for(callee_sig.call_conv), &callee_sig.params, &mut arg_locs) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.s.arg_locs = arg_locs;
