@@ -181,7 +181,7 @@ impl<'a> Record<'a> {
         read_u64(self.bytes, 24)
     }
 
-    pub fn str(&self, id: u32) -> &'a str {
+    pub fn str_bytes(&self, id: u32) -> &'a [u8] {
         let start = if id == 0 {
             0
         } else {
@@ -189,7 +189,11 @@ impl<'a> Record<'a> {
         };
         let end = self.u32(S::StrEnd, id as usize) as usize;
         let blob = self.section_bytes(S::StrBytes);
-        std::str::from_utf8(&blob[start..end]).expect("validated UTF-8 at a char boundary")
+        &blob[start..end]
+    }
+
+    pub fn str(&self, id: u32) -> &'a str {
+        std::str::from_utf8(self.str_bytes(id)).expect("validated UTF-8 at a char boundary")
     }
 
     pub fn csr(&self, start: S, row: usize) -> Range<usize> {

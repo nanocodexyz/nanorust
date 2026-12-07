@@ -263,6 +263,15 @@ pub fn listing(directory: &Path) -> Digest {
     hasher.finish()
 }
 
+pub fn stamp_from_file_meta(metadata: &fs::Metadata) -> Stamp {
+    Stamp {
+        size: metadata.size(),
+        mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
+        ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
+        inode: metadata.ino(),
+    }
+}
+
 pub fn stamp(path: &Path) -> Stamp {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
@@ -274,12 +283,7 @@ pub fn stamp(path: &Path) -> Stamp {
                 inode: metadata.ino(),
             }
         }
-        Ok(metadata) => Stamp {
-            size: metadata.size(),
-            mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
-            ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
-            inode: metadata.ino(),
-        },
+        Ok(metadata) => stamp_from_file_meta(&metadata),
         Err(_) => Stamp::ABSENT,
     }
 }

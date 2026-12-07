@@ -1,4 +1,4 @@
-use crate::noop::{Plan, stamp};
+use crate::noop::{Plan, stamp, stamp_from_file_meta};
 use crate::store::{HASH_STACK_BYTES, Store, copy_file_fast, temporary_name, write_atomic};
 use nanorust::journal::{self, KIND_ABSENT, KIND_DIRECTORY, KIND_EXECUTABLE, KIND_EXTERNAL, KIND_FILE, KIND_OUTPUT, Row, Stamp, TreeView};
 use nanorust::sha256::{Digest, Sha256};
@@ -14,8 +14,8 @@ use std::time::Instant;
 pub const THREADS_MAX: usize = 32;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
-const STAGE_COPY_BUDGET_MAX: usize = 16;
-const STAGE_FILES_CONCURRENT_MAX: usize = 4;
+const STAGE_COPY_BUDGET_MAX: usize = 32;
+const STAGE_FILES_CONCURRENT_MAX: usize = 8;
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const HASH_BYTES_PER_US: u128 = 2000;
 pub const LINK_US: u128 = 5;
@@ -568,9 +568,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             input_indices.push(index);
         }
     }
-    let mut plain_outputs: Vec<(usize, Digest, bool)> = Vec::new();
+    let mut plain_outputs: Vec<(usize, Digest, bool, Stamp)> = Vec::new();
     let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
-    if output_indices.len() < 64 {
+    if output_indices.len() < 8 {
         for &index in &output_indices {
             let digest = view.digest(index);
             let executable = view.kind(index) == KIND_EXECUTABLE;
@@ -589,19 +589,21 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     staging: store.layout.tmp().join(temporary_name("wt-stage")),
                 });
             } else {
-                plain_outputs.push((index, digest, executable));
+                let mut blob_stamp = stamp_from_file_meta(&meta);
+                blob_stamp.ctime = journal::CTIME_ANY;
+                plain_outputs.push((index, digest, executable, blob_stamp));
             }
         }
     } else {
         let classify_failed = AtomicBool::new(false);
         let classify_next = AtomicUsize::new(0);
-        let classify_threads = threads.min(8).min(output_indices.len().max(1));
+        let classify_threads = threads.min(16).min(output_indices.len().max(1));
         let classified = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(classify_threads);
             for _ in 0..classify_threads {
                 let (view, output_indices, classify_next, classify_failed) = (&view, &output_indices, &classify_next, &classify_failed);
                 handles.push(scope.spawn(move || {
-                    let mut plain: Vec<(usize, Digest, bool)> = Vec::new();
+                    let mut plain: Vec<(usize, Digest, bool, Stamp)> = Vec::new();
                     let mut relocated: Vec<RelocatedSpec> = Vec::new();
                     loop {
                         if classify_failed.load(Ordering::Relaxed) {
@@ -632,7 +634,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 staging: store.layout.tmp().join(temporary_name("wt-stage")),
                             });
                         } else {
-                            plain.push((index, digest, executable));
+                            let mut blob_stamp = stamp_from_file_meta(&meta);
+                            blob_stamp.ctime = journal::CTIME_ANY;
+                            plain.push((index, digest, executable, blob_stamp));
                         }
                     }
                 }));
@@ -776,7 +780,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     }
 
     let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
-    for &(index, _, _) in &plain_outputs {
+    for &(index, _, _, _) in &plain_outputs {
         let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
         unique_parents.insert(path.parent()?.to_path_buf());
     }
@@ -788,7 +792,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         fs::create_dir_all(parent).ok()?;
     }
     let total_outputs = plain_outputs.len() + relocated_outputs.len();
-    let mat_threads = threads.min(8).min(total_outputs.max(1));
+    let mat_threads = threads.min(16).min(total_outputs.max(1));
     let mat_next = AtomicUsize::new(0);
     let mat_failed = AtomicBool::new(false);
     let mat_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
@@ -812,11 +816,23 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     }
                     let pos = mat_next.fetch_add(1, Ordering::Relaxed);
                     if pos < plain_outputs.len() {
-                        let (index, digest, executable) = plain_outputs[pos];
+                        let (index, digest, executable, blob_stamp) = plain_outputs[pos];
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-                        let _ = fs::remove_file(&path);
                         let blob = store.layout.blob(&digest);
-                        if fs::hard_link(&blob, &path).is_err() {
+                        let linked = match fs::hard_link(&blob, &path) {
+                            Ok(()) => true,
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let _ = fs::remove_file(&path);
+                                fs::hard_link(&blob, &path).is_ok()
+                            }
+                            Err(_) => {
+                                let _ = fs::remove_file(&path);
+                                false
+                            }
+                        };
+                        let current = if linked {
+                            blob_stamp
+                        } else {
                             if copy_file_fast(&blob, &path).is_err() {
                                 mat_failed.store(true, Ordering::Relaxed);
                                 return local;
@@ -826,9 +842,10 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                                 mat_failed.store(true, Ordering::Relaxed);
                                 return local;
                             }
-                        }
-                        let mut current = stamp(&path);
-                        current.ctime = journal::CTIME_ANY;
+                            let mut stamped = stamp(&path);
+                            stamped.ctime = journal::CTIME_ANY;
+                            stamped
+                        };
                         local.push((index, current));
                     } else {
                         let rpos = pos - plain_outputs.len();
@@ -836,7 +853,6 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             return local;
                         };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
-                        let _ = fs::remove_file(&path);
                         let placed = prestaged_results
                             .as_ref()
                             .and_then(|list| list.get(rpos))
@@ -852,6 +868,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             });
                         if !placed {
                             let _ = fs::remove_file(&spec.staging);
+                            let _ = fs::remove_file(&path);
                             if store
                                 .restore_blob_for_ws(&spec.digest, spec.len, &path, spec.executable, Some(ws_plain))
                                 .is_err()
@@ -903,27 +920,32 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         .sum();
     let bound = u128::from(hashed) / (HASH_BYTES_PER_US * threads as u128) + (count / threads) as u128 + restored as u128 * LINK_US;
     crate::noop::component("worktree", clock.elapsed().as_micros(), bound);
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
-    entries.dedup_by(|left, right| left.0 == right.0);
-    if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
-        let units = crate::direct::units_path(plan);
-        let _ = fs::rename(&units, units.with_extension("units-held"));
-    }
-    let neutral_file = crate::noop::neutral_path(plan);
-    if crate::neutral::enabled()
-        && let Ok(raw_neutral) = fs::read(neutral_record_path(store, key))
-        && let Some(relative_neutral) = crate::neutral::decode_journal(&raw_neutral)
-    {
-        let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
-        let mut expanded: BTreeMap<String, Digest> = BTreeMap::new();
-        for (rel, digest) in relative_neutral {
-            expanded.insert(format!("{ws_norm}/{rel}"), digest);
-        }
-        let _ = write_atomic(&neutral_file, &crate::neutral::encode_journal(&expanded), 0o644);
-    } else {
-        let _ = fs::remove_file(&neutral_file);
-    }
-    let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+    std::thread::scope(|scope| {
+        let neutral_handle = scope.spawn(|| {
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
+                let units = crate::direct::units_path(plan);
+                let _ = fs::rename(&units, units.with_extension("units-held"));
+            }
+            let neutral_file = crate::noop::neutral_path(plan);
+            if crate::neutral::enabled()
+                && let Ok(raw_neutral) = fs::read(neutral_record_path(store, key))
+                && let Some(relative_neutral) = crate::neutral::decode_journal(&raw_neutral)
+            {
+                let ws_norm = nanorust_syntax::crate_table::normalize(&ws.to_string_lossy());
+                let mut expanded: BTreeMap<String, Digest> = BTreeMap::new();
+                for (rel, digest) in relative_neutral {
+                    expanded.insert(format!("{ws_norm}/{rel}"), digest);
+                }
+                let _ = write_atomic(&neutral_file, &crate::neutral::encode_journal(&expanded), 0o644);
+            } else {
+                let _ = fs::remove_file(&neutral_file);
+            }
+        });
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries.dedup_by(|left, right| left.0 == right.0);
+        let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
+        let _ = neutral_handle.join();
+    });
     Some(format!(
         "    Finished nanorust: {restored} outputs restored from the store, {count} inputs checked, no cargo ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
