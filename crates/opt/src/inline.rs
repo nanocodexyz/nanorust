@@ -12,13 +12,14 @@ pub const INLINE_SLOT_ARG_BONUS: u32 = 12;
 pub const INLINE_CONST_ARG_BONUS: u32 = 4;
 pub const INLINE_FUNC_ARG_BONUS: u32 = 16;
 pub const INLINE_SINGLE_SITE_COST_MAX: u32 = 600;
+pub const INLINE_MULTI_SITE_INSTS_MAX: usize = 1000;
 pub const INLINE_SCC_COST_MAX: u32 = 110;
 pub const INLINE_SCC_LOOP_COST_MAX: u32 = 140;
 pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_COST_MAX: u32 = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
-pub const CALLER_INSTS_MAX: usize = 50_000;
+pub const CALLER_INSTS_MAX: usize = 40_000;
 pub const CALLER_GROWTH_FACTOR: usize = 4;
 pub const CALLER_GROWTH_SLACK: usize = 2000;
 
@@ -47,7 +48,7 @@ fn block_cost(body: &Body, block: Block) -> u32 {
         .iter()
         .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)));
     if is_cold_block(body, block) {
-        raw.min(INLINE_COLD_BLOCK_COST_MAX)
+        raw.min(INLINE_COLD_BLOCK_COST_MAX).max(raw / 8)
     } else {
         raw
     }
@@ -337,10 +338,10 @@ pub fn call_graph(module: &Module) -> CallGraph {
         let Some(body) = &function.body else { continue };
         for callee in direct_callees(body) {
             sites[callee.index()] += 1;
-            if !edges[index].contains(&callee) {
-                edges[index].push(callee);
-            }
+            edges[index].push(callee);
         }
+        edges[index].sort_unstable();
+        edges[index].dedup();
         for block in &body.layout {
             for inst in &body.blocks[block.index()].insts {
                 if let InstData::FuncAddr { func } = body.insts[inst.index()] {
@@ -572,6 +573,7 @@ fn signature_inlinable(module: &Module, callee: FuncId) -> bool {
 
 pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body)) {
     let graph = call_graph(module);
+    let resume = resume_func(module);
     let mut costs: Vec<u32> = module
         .funcs
         .iter()
@@ -599,7 +601,7 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
                 base: &base,
                 scc: &scc_snap,
             };
-            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body);
+            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume);
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body);
             if ind_before > 0 && indirect_calls(&body) < ind_before {
@@ -618,7 +620,7 @@ pub fn run(module: &mut Module, early: &mut dyn FnMut(&Module, FuncId, &mut Body
                 continue;
             };
             let base = InModule { module, costs: &costs };
-            if inline_into(module, &graph, &base, &empty_scc, func, &mut body) {
+            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume) {
                 early(module, func, &mut body);
                 updated.push((func, body));
             }
@@ -635,6 +637,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     assert!(threads >= 1);
     let graph = call_graph(module);
+    let resume = resume_func(module);
     let scc_count = graph.order.len();
     let pending: Vec<AtomicU32> = (0..scc_count).map(|_| AtomicU32::new(0)).collect();
     let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); scc_count];
@@ -717,7 +720,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
                 let Some(body) = body else {
                     continue;
                 };
-                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body);
+                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume);
                 let ind_before = indirect_calls(body);
                 early(shared, *func, body);
                 if ind_before > 0 && indirect_calls(body) < ind_before {
@@ -791,7 +794,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: &(dyn Fn(&Module
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body) {
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume) {
                     early(shared, func, &mut body);
                     *results[pos].lock().expect("unique slot") = Some(body);
                 }
@@ -821,12 +824,13 @@ fn inline_into(
     scc_snap: &BTreeMap<FuncId, (Body, u32)>,
     caller: FuncId,
     body: &mut Body,
+    resume: Option<FuncId>,
 ) -> bool {
-    let resume = resume_func(module);
     simplify_trivial_invokes(body, resume);
     if !has_direct_call(body) {
         return false;
     }
+    crate::cfgopt::mark_cold(module, body);
     let mut did_inline = false;
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
@@ -837,6 +841,7 @@ fn inline_into(
     let mut in_loop = loop_blocks(body);
     let mut scc_inlined = 0usize;
     let mut work: Vec<Block> = body.layout.clone();
+    let mut layout_after: Vec<Vec<Block>> = Vec::new();
     work.reverse();
     while let Some(block) = work.pop() {
         if !reachable.get(block.index()).copied().unwrap_or(false) {
@@ -897,7 +902,11 @@ fn inline_into(
                 scc_inlined += 1;
             }
             did_inline = true;
-            let (cont, cont_reachable) = inline_site(body, block, position, callee_body, resume);
+            let (cont, cont_reachable, inserted) = inline_site(body, block, position, callee_body, resume);
+            if block.index() >= layout_after.len() {
+                layout_after.resize_with(block.index() + 1, Vec::new);
+            }
+            layout_after[block.index()] = inserted;
             if cont_reachable {
                 if cont.index() >= reachable.len() {
                     reachable.resize(cont.index() + 1, false);
@@ -911,6 +920,23 @@ fn inline_into(
             }
             break;
         }
+    }
+    if did_inline {
+        let old_layout = std::mem::take(&mut body.layout);
+        let mut new_layout: Vec<Block> = Vec::with_capacity(body.blocks.len());
+        let mut stack: Vec<Block> = Vec::with_capacity(old_layout.len());
+        for &root in old_layout.iter().rev() {
+            stack.push(root);
+        }
+        while let Some(b) = stack.pop() {
+            new_layout.push(b);
+            if let Some(children) = layout_after.get(b.index()) {
+                for &child in children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        body.layout = new_layout;
     }
     did_inline
 }
@@ -945,6 +971,9 @@ fn should_inline(
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
+    if callee_function.cold && callee_function.inline != nanorust_ir::InlineHint::Always {
+        return false;
+    }
     if is_invoke && has_unwind(callee_body) && (caller_cleanup_catch || !can_inline_unwind(callee_body, resume)) {
         return false;
     }
@@ -955,6 +984,13 @@ fn should_inline(
     if same_scc {
         let scc_limit = if in_loop { INLINE_SCC_LOOP_COST_MAX } else { INLINE_SCC_COST_MAX };
         return cost <= scc_limit;
+    }
+    let single = graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
+    if !single && !in_loop && callee_function.inline == nanorust_ir::InlineHint::None {
+        let total_insts = crate::util::placed_insts(callee_body);
+        if total_insts > INLINE_MULTI_SITE_INSTS_MAX {
+            return false;
+        }
     }
     let base_limit = match callee_function.inline {
         nanorust_ir::InlineHint::Always => INLINE_ALWAYS_COST_MAX,
@@ -970,7 +1006,6 @@ fn should_inline(
     if cost <= limit {
         return true;
     }
-    let single = graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
     if single && cost <= INLINE_SINGLE_SITE_COST_MAX {
         return true;
     }
@@ -1010,7 +1045,7 @@ impl Cloner<'_> {
     }
 }
 
-fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body, resume: Option<FuncId>) -> (Block, bool) {
+fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body, resume: Option<FuncId>) -> (Block, bool, Vec<Block>) {
     let call_inst = body.blocks[block.index()].insts[position];
     let call_data = body.insts[call_inst.index()];
     let (args, normal, cleanup_info) = match call_data {
@@ -1219,13 +1254,7 @@ fn inline_site(body: &mut Body, block: Block, position: usize, callee: &Body, re
     let dest = body.make_block_call(cloner.blocks[entry.index()], &[]);
     let jump = body.make_inst(InstData::Jump { dest }, &[]);
     body.blocks[block.index()].insts.push(jump);
-    let at = body
-        .layout
-        .iter()
-        .position(|candidate| *candidate == block)
-        .expect("caller block in layout");
-    body.layout.splice(at + 1..at + 1, inserted);
-    (cont, has_return)
+    (cont, has_return, inserted)
 }
 
 pub fn is_stub(body: &Body) -> bool {
@@ -1236,9 +1265,54 @@ pub fn is_stub(body: &Body) -> bool {
 }
 
 pub fn strip_dead_locals(module: &mut Module) {
-    let graph = call_graph(module);
+    let count = module.funcs.len();
+    let mut live = vec![false; count];
+    let mut work: Vec<FuncId> = Vec::new();
+    for (index, function) in module.funcs.iter().enumerate() {
+        if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
+            live[index] = true;
+            work.push(FuncId::new(index));
+        }
+    }
+    for data in &module.datas {
+        if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
+            for reloc in relocs {
+                if let nanorust_ir::SymbolRef::Func(func) = reloc.target
+                    && !live[func.index()]
+                {
+                    live[func.index()] = true;
+                    work.push(func);
+                }
+            }
+        }
+    }
+    while let Some(func) = work.pop() {
+        let Some(body) = &module.funcs[func.index()].body else {
+            continue;
+        };
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                let target = match body.insts[inst.index()] {
+                    InstData::Call {
+                        callee: Callee::Direct(f), ..
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Direct(f), ..
+                    }
+                    | InstData::FuncAddr { func: f } => Some(f),
+                    _ => None,
+                };
+                if let Some(target) = target
+                    && !live[target.index()]
+                {
+                    live[target.index()] = true;
+                    work.push(target);
+                }
+            }
+        }
+    }
     for (index, function) in module.funcs.iter_mut().enumerate() {
-        if function.linkage != Linkage::Local || graph.sites[index] != 0 || graph.address_taken[index] {
+        if function.linkage != Linkage::Local || live[index] {
             continue;
         }
         let Some(body) = &function.body else { continue };

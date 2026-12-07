@@ -4,6 +4,7 @@ mod cfgopt;
 mod compact;
 mod cond;
 mod dce;
+mod dse;
 mod fill;
 mod fold;
 mod gvn;
@@ -117,7 +118,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Sroa => sroa::run(body),
         Pass::Gvn => gvn::run(module, body, noalias),
         Pass::Cond => cond::run(body),
-        Pass::Licm => licm::run(body, noalias),
+        Pass::Licm => licm::run(module, body, noalias),
         Pass::Unroll => unroll::run(body),
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Fill => fill::run(body),
@@ -217,10 +218,15 @@ fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
-fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
+fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], resume: Option<FuncId>) {
+    if inline::is_stub(body) {
+        return;
+    }
     if branchy(body) {
+        cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
     }
+    cfgopt::tco(module, func, body);
     step(module, body, Pass::Fold, observer, noalias);
     let sret = sret_param_of(module, func, body);
     if sroa::elide_sret_copies(module, body, sret) {
@@ -230,11 +236,13 @@ fn early(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Obse
         step(module, body, Pass::Fold, observer, noalias);
     }
     step(module, body, Pass::Gvn, observer, noalias);
+    dse::run(module, body, noalias);
     step(module, body, Pass::Dce, observer, noalias);
-    if inline::simplify_trivial_invokes(body, inline::resume_func(module)) {
+    if inline::simplify_trivial_invokes(body, resume) {
         step(module, body, Pass::Dce, observer, noalias);
     }
     if branchy(body) {
+        cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
     }
     step(module, body, Pass::Compact, observer, noalias);
@@ -270,19 +278,19 @@ fn has_cycle(body: &Body) -> bool {
     false
 }
 
-fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>]) {
+fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Observer, noalias: &[Option<u32>], resume: Option<FuncId>) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
     let mut changed = step(module, body, Pass::Cond, observer, noalias);
     if step(module, body, Pass::Thread, observer, noalias) {
-        early(module, func, body, observer, noalias);
+        early(module, func, body, observer, noalias, resume);
         step(module, body, Pass::Cond, observer, noalias);
         changed = true;
     }
     if has_cycle(body) {
         if step(module, body, Pass::Unroll, observer, noalias) {
-            early(module, func, body, observer, noalias);
+            early(module, func, body, observer, noalias, resume);
             step(module, body, Pass::Cond, observer, noalias);
             changed = true;
         }
@@ -292,10 +300,14 @@ fn late(module: &Module, func: FuncId, body: &mut Body, observer: &mut dyn Obser
         if hoisted {
             step(module, body, Pass::Sroa, observer, noalias);
         }
+        if vecopt::run(body) {
+            changed = true;
+        }
     }
     if changed {
         step(module, body, Pass::Fold, observer, noalias);
         step(module, body, Pass::Gvn, observer, noalias);
+        dse::run(module, body, noalias);
         step(module, body, Pass::Dce, observer, noalias);
         if step(module, body, Pass::Cfg, observer, noalias) {
             step(module, body, Pass::Gvn, observer, noalias);
@@ -329,10 +341,12 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         return optimize(module);
     }
     resolve_all(module);
+    inline::strip_dead_locals(module);
+    let resume = inline::resume_func(module);
     inline::run_parallel(module, threads, &|module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, &mut Quiet, &noalias);
+        early(module, func, body, &mut Quiet, &noalias, resume);
     });
     inline::strip_dead_locals(module);
     after_inline();
@@ -358,7 +372,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
-                            late(shared, func, body, &mut Quiet, &noalias);
+                            late(shared, func, body, &mut Quiet, &noalias, resume);
                         }
                     }
                 });
@@ -372,10 +386,12 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
     resolve_all(module);
+    inline::strip_dead_locals(module);
+    let resume = inline::resume_func(module);
     inline::run(module, &mut |module: &Module, func: FuncId, body: &mut Body| {
         let noalias = noalias_params(module, func);
         enter(&module.func(func).name);
-        early(module, func, body, observer, &noalias);
+        early(module, func, body, observer, &noalias, resume);
     });
     inline::strip_dead_locals(module);
     for index in 0..module.funcs.len() {
@@ -384,7 +400,7 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
         };
         let noalias = noalias_params(module, FuncId::new(index));
         enter(&module.funcs[index].name);
-        late(module, FuncId::new(index), &mut body, observer, &noalias);
+        late(module, FuncId::new(index), &mut body, observer, &noalias, resume);
         module.funcs[index].body = Some(body);
     }
 }

@@ -3,6 +3,28 @@ use nanorust_ir::{
 };
 
 pub fn run(body: &mut Body) -> bool {
+    if body.layout.len() == body.blocks.len() {
+        let mut placed = 0usize;
+        let mut slot_used = vec![false; body.slots.len()];
+        let mut used_slots = 0usize;
+        for block in &body.layout {
+            let insts = &body.blocks[block.index()].insts;
+            placed += insts.len();
+            if used_slots < body.slots.len() {
+                for &inst in insts {
+                    if let InstData::StackAddr { slot, .. } = body.insts[inst.index()]
+                        && !slot_used[slot.index()]
+                    {
+                        slot_used[slot.index()] = true;
+                        used_slots += 1;
+                    }
+                }
+            }
+        }
+        if placed == body.insts.len() && used_slots == body.slots.len() {
+            return false;
+        }
+    }
     let old = std::mem::take(body);
     let mut values: Vec<Value> = vec![Value(u32::MAX); old.values.len()];
     let mut blocks: Vec<Block> = vec![Block(u32::MAX); old.blocks.len()];

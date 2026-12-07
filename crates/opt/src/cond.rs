@@ -307,6 +307,41 @@ impl Facts {
                     self.narrow(body, inner, Range { lo, hi });
                 }
             }
+        } else if next.is_valid() {
+            match def_data(body, value) {
+                Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
+                    let pair = if let Some(c) = iconst_of(body, args[1]) {
+                        Some((args[0], c & mask))
+                    } else {
+                        iconst_of(body, args[0]).map(|c| (args[1], c & mask))
+                    };
+                    if let Some((x, c)) = pair {
+                        let x_lo = next.lo.wrapping_sub(c) & mask;
+                        let x_hi = next.hi.wrapping_sub(c) & mask;
+                        if x_lo <= x_hi {
+                            self.narrow(body, x, Range { lo: x_lo, hi: x_hi });
+                        }
+                    }
+                }
+                Some(InstData::Binary { op: BinaryOp::Isub, args }) => {
+                    if let Some(c) = iconst_of(body, args[1]) {
+                        let c = c & mask;
+                        let x_lo = next.lo.wrapping_add(c) & mask;
+                        let x_hi = next.hi.wrapping_add(c) & mask;
+                        if x_lo <= x_hi {
+                            self.narrow(body, args[0], Range { lo: x_lo, hi: x_hi });
+                        }
+                    } else if let Some(c) = iconst_of(body, args[0]) {
+                        let c = c & mask;
+                        let x_lo = c.wrapping_sub(next.hi) & mask;
+                        let x_hi = c.wrapping_sub(next.lo) & mask;
+                        if x_lo <= x_hi {
+                            self.narrow(body, args[1], Range { lo: x_lo, hi: x_hi });
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -325,7 +360,7 @@ impl Facts {
         if self.is_nonzero(value) && r.lo == 0 {
             r.lo = 1;
         }
-        if depth >= 4 || !r.is_valid() {
+        if depth >= 6 || !r.is_valid() {
             return r;
         }
         let Some(data) = def_data(body, value) else {

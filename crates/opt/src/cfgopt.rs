@@ -8,6 +8,148 @@ pub const THREAD_INSTS_MAX: usize = 12;
 pub const THREAD_COPIES_MAX: usize = 128;
 pub const FACT_DEPTH_MAX: u32 = 8;
 
+pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
+        return false;
+    }
+    let entry = body.entry();
+    let mut cold = vec![false; body.blocks.len()];
+    let mut any_cold = false;
+    for &block in &body.layout {
+        if block == entry {
+            continue;
+        }
+        let bdata = &body.blocks[block.index()];
+        if bdata.cold || bdata.catch {
+            cold[block.index()] = true;
+            any_cold = true;
+            continue;
+        }
+        for &inst in &bdata.insts {
+            match body.insts[inst.index()] {
+                InstData::Trap | InstData::Unreachable => {
+                    cold[block.index()] = true;
+                    any_cold = true;
+                    break;
+                }
+                InstData::Call {
+                    callee: nanorust_ir::Callee::Direct(func),
+                    ..
+                }
+                | InstData::Invoke {
+                    callee: nanorust_ir::Callee::Direct(func),
+                    ..
+                } if module.func(func).cold => {
+                    cold[block.index()] = true;
+                    any_cold = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_cold {
+        return false;
+    }
+    loop {
+        let mut progress = false;
+        for &block in body.layout.iter().rev() {
+            if block == entry || cold[block.index()] {
+                continue;
+            }
+            let Some(term) = body.terminator(block) else {
+                continue;
+            };
+            if matches!(body.insts[term.index()], InstData::Return { .. }) {
+                continue;
+            }
+            let mut has_succ = false;
+            let mut all_cold = true;
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_call(call).block;
+                has_succ = true;
+                if !cold[target.index()] {
+                    all_cold = false;
+                }
+            });
+            if has_succ && all_cold {
+                cold[block.index()] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    let mut changed = false;
+    for &block in &body.layout {
+        if block != entry && cold[block.index()] && !body.blocks[block.index()].cold {
+            body.blocks[block.index()].cold = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut Body) -> bool {
+    if crate::inline::is_stub(body) {
+        return false;
+    }
+    let sig = &module.func(func).sig;
+    if sig.variadic.is_some() || sig.params.iter().any(|p| matches!(p.kind, nanorust_ir::ParamKind::ByVal { .. })) {
+        return false;
+    }
+    let mut sites: Vec<Block> = Vec::new();
+    for &block in &body.layout {
+        let insts = &body.blocks[block.index()].insts;
+        if insts.len() < 2 {
+            continue;
+        }
+        let ret = insts[insts.len() - 1];
+        let call = insts[insts.len() - 2];
+        let InstData::Return { args: ret_args } = body.insts[ret.index()] else {
+            continue;
+        };
+        let InstData::Call {
+            callee: nanorust_ir::Callee::Direct(callee),
+            ..
+        } = body.insts[call.index()]
+        else {
+            continue;
+        };
+        if callee == func && body.list(ret_args) == body.inst_results(call) {
+            sites.push(block);
+        }
+    }
+    if sites.is_empty() {
+        return false;
+    }
+    if !body.slots.is_empty() {
+        let cfg = Cfg::new(body);
+        if crate::alias::escaped_slots(body, &cfg).iter().any(|&e| e) {
+            return false;
+        }
+    }
+    let old_entry = body.entry();
+    let pre_entry = body.make_block();
+    let param_types: Vec<Type> = body.block_params(old_entry).iter().map(|&p| body.value_type(p)).collect();
+    let pre_params: Vec<Value> = param_types.iter().map(|&ty| body.append_block_param(pre_entry, ty)).collect();
+    let to_loop = body.make_block_call(old_entry, &pre_params);
+    body.append_inst(pre_entry, InstData::Jump { dest: to_loop }, &[]);
+    body.layout.insert(0, pre_entry);
+    for block in sites {
+        let _ret = body.blocks[block.index()].insts.pop().expect("return");
+        let call = body.blocks[block.index()].insts.pop().expect("call");
+        let InstData::Call { args, .. } = body.insts[call.index()] else {
+            unreachable!("verified self call");
+        };
+        let call_args: Vec<Value> = body.list(args).to_vec();
+        let dest = body.make_block_call(old_entry, &call_args);
+        body.append_inst(block, InstData::Jump { dest }, &[]);
+    }
+    true
+}
+
 pub fn run(body: &mut Body) -> bool {
     run_with(body, false)
 }
@@ -302,34 +444,30 @@ fn substitute(body: &Body, block: Block, args: &[Value], incoming: &[Value]) -> 
 }
 
 fn values_used_elsewhere(body: &Body, blocks: &[Block]) -> Vec<bool> {
-    let mut home: Vec<(u32, u32)> = Vec::new();
+    let mut owner = vec![u32::MAX; body.values.len()];
+    let mut has_any = false;
     for block in blocks {
         for param in &body.blocks[block.index()].params {
-            home.push((param.0, block.0));
+            owner[param.index()] = block.0;
+            has_any = true;
         }
         for inst in &body.blocks[block.index()].insts {
             for result in body.inst_results(*inst) {
-                home.push((result.0, block.0));
+                owner[result.index()] = block.0;
+                has_any = true;
             }
         }
     }
-    home.sort_unstable();
-    home.dedup();
     let mut used = vec![false; body.blocks.len()];
-    let (Some(low), Some(high)) = (home.first().map(|entry| entry.0), home.last().map(|entry| entry.0)) else {
+    if !has_any {
         return used;
-    };
+    }
     for block in &body.layout {
         for inst in &body.blocks[block.index()].insts {
             body.for_each_arg(*inst, |value| {
-                if value.0 < low || value.0 > high {
-                    return;
-                }
-                if let Ok(index) = home.binary_search_by_key(&value.0, |entry| entry.0) {
-                    let owner = home[index].1;
-                    if owner != block.0 {
-                        used[owner as usize] = true;
-                    }
+                let home = owner[value.index()];
+                if home != u32::MAX && home != block.0 {
+                    used[home as usize] = true;
                 }
             });
         }
@@ -352,6 +490,7 @@ enum Known {
 
 fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> bool {
     let Some(cfg) = cfg else { return false };
+    let is_ptr = body.value_type(value) == Type::Ptr;
     if matches!(
         crate::util::def_data(body, value),
         Some(InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. })
@@ -360,11 +499,16 @@ fn known_nonzero(body: &Body, cfg: Option<&Cfg>, value: Value, from: Block) -> b
     }
     let mut block = from;
     for _ in 0..FACT_DEPTH_MAX {
-        for inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
-                InstData::Load { addr, .. } if addr == value => return true,
-                InstData::Store { args, .. } if args[1] == value => return true,
-                _ => {}
+        if is_ptr {
+            let insts = &body.blocks[block.index()].insts;
+            if insts.len() <= 128 {
+                for inst in insts {
+                    match body.insts[inst.index()] {
+                        InstData::Load { addr, .. } if addr == value => return true,
+                        InstData::Store { args, .. } if args[1] == value => return true,
+                        _ => {}
+                    }
+                }
             }
         }
         if cfg.edges_in[block.index()] == 1
@@ -645,11 +789,40 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                 map.push((value, body.inst_results(load)[0]));
             }
             if !map.is_empty() {
-                let mut repl = Repl::new(body);
-                for (from, to) in &map {
-                    repl.set(*from, *to);
+                let lookup = |v: Value| -> Value {
+                    for &(from, to) in &map {
+                        if v == from {
+                            return to;
+                        }
+                    }
+                    v
+                };
+                let mut data = body.insts[inst.index()];
+                Body::map_direct_args(&mut data, lookup);
+                body.insts[inst.index()] = data;
+                let list_range = match data {
+                    InstData::Call { args, .. }
+                    | InstData::Invoke { args, .. }
+                    | InstData::Return { args }
+                    | InstData::Arm { args, .. }
+                    | InstData::X86 { args, .. } => Some(args.range()),
+                    _ => None,
+                };
+                if let Some(range) = list_range {
+                    for slot in &mut body.pool[range] {
+                        *slot = lookup(*slot);
+                    }
                 }
-                repl.rewrite_inst(body, inst);
+                if data.is_terminator() {
+                    let mut calls: Vec<BlockCall> = Vec::new();
+                    crate::cfg::for_each_successor(body, inst, |c| calls.push(c));
+                    for call in calls {
+                        let range = body.block_calls[call.index()].args.range();
+                        for slot in &mut body.pool[range] {
+                            *slot = lookup(*slot);
+                        }
+                    }
+                }
             }
             out.push(inst);
         }

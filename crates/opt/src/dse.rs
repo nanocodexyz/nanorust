@@ -1,0 +1,358 @@
+use crate::alias::{Loc, Memory, NO_OWNER, Root, root_of};
+use crate::cfg::Cfg;
+use crate::util::iconst_of;
+use nanorust_ir::{Body, InstData, Module};
+
+const SLOT_BYTES_MAX: usize = 256;
+const DEAD_LOCS_MAX: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+struct ByteMask([u64; 4]);
+
+impl ByteMask {
+    const ZERO: Self = Self([0; 4]);
+    const ALL: Self = Self([u64::MAX; 4]);
+
+    fn range(start: usize, len: usize) -> Self {
+        let mut words = [0u64; 4];
+        let end = (start + len).min(SLOT_BYTES_MAX);
+        let mut pos = start;
+        while pos < end {
+            let word = pos / 64;
+            let bit = pos % 64;
+            let take = (end - pos).min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { (1u64 << take) - 1 };
+            words[word] |= mask << bit;
+            pos += take;
+        }
+        Self(words)
+    }
+
+    fn is_subset_of(self, sup: Self) -> bool {
+        (self.0[0] & !sup.0[0]) == 0 && (self.0[1] & !sup.0[1]) == 0 && (self.0[2] & !sup.0[2]) == 0 && (self.0[3] & !sup.0[3]) == 0
+    }
+
+    fn disjoint(self, other: Self) -> bool {
+        (self.0[0] & other.0[0]) == 0 && (self.0[1] & other.0[1]) == 0 && (self.0[2] & other.0[2]) == 0 && (self.0[3] & other.0[3]) == 0
+    }
+
+    fn union_assign(&mut self, other: Self) {
+        for i in 0..4 {
+            self.0[i] |= other.0[i];
+        }
+    }
+
+    fn clear_assign(&mut self, other: Self) {
+        for i in 0..4 {
+            self.0[i] &= !other.0[i];
+        }
+    }
+}
+
+fn slot_range(body: &Body, slot: u32, off: i64, size: usize) -> Option<ByteMask> {
+    let slot_size = body.slots.get(slot as usize)?.size as usize;
+    if slot_size > SLOT_BYTES_MAX || off < 0 {
+        return None;
+    }
+    let start = usize::try_from(off).ok()?;
+    if start.checked_add(size)? > slot_size {
+        return None;
+    }
+    Some(ByteMask::range(start, size))
+}
+
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    if crate::inline::is_stub(body) {
+        return false;
+    }
+    let mut has_store = false;
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            if matches!(body.insts[inst.index()], InstData::Store { .. } | InstData::Memset { .. }) {
+                has_store = true;
+                break;
+            }
+        }
+        if has_store {
+            break;
+        }
+    }
+    if !has_store {
+        return false;
+    }
+    let cfg = Cfg::new(body);
+    let memory = Memory::new(module, body, &cfg, noalias);
+    let slot_count = body.slots.len();
+    let mut read_mask = vec![ByteMask::ZERO; slot_count];
+    let mut has_trackable_slot = false;
+    for s in 0..slot_count {
+        if !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+            has_trackable_slot = true;
+            break;
+        }
+    }
+    if has_trackable_slot {
+        for &block in &cfg.rpo {
+            for &inst in &body.blocks[block.index()].insts {
+                match body.insts[inst.index()] {
+                    InstData::Load { ty, flags, offset, addr } => {
+                        let (root, off) = root_of(body, addr, i64::from(offset));
+                        match root {
+                            Root::Slot(s) if !memory.escaped[s as usize] => {
+                                if !flags.volatile
+                                    && let Some(m) = slot_range(body, s, off, ty.bytes() as usize)
+                                {
+                                    read_mask[s as usize].union_assign(m);
+                                } else {
+                                    read_mask[s as usize] = ByteMask::ALL;
+                                }
+                            }
+                            Root::Value(_) => {
+                                let s = memory.slot_of_value(addr);
+                                if s != NO_OWNER && !memory.escaped[s as usize] {
+                                    read_mask[s as usize] = ByteMask::ALL;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } => {
+                        let (root, off) = root_of(body, args[1], 0);
+                        match root {
+                            Root::Slot(s) if !memory.escaped[s as usize] => {
+                                if let Some(len) = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok())
+                                    && let Some(m) = slot_range(body, s, off, len)
+                                {
+                                    read_mask[s as usize].union_assign(m);
+                                } else {
+                                    read_mask[s as usize] = ByteMask::ALL;
+                                }
+                            }
+                            Root::Value(_) => {
+                                let s = memory.slot_of_value(args[1]);
+                                if s != NO_OWNER && !memory.escaped[s as usize] {
+                                    read_mask[s as usize] = ByteMask::ALL;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    InstData::AtomicLoad { addr, .. }
+                    | InstData::AtomicRmw { args: [addr, _], .. }
+                    | InstData::AtomicCas { args: [addr, _, _], .. } => {
+                        let s = memory.slot_of_value(addr);
+                        if s != NO_OWNER {
+                            read_mask[s as usize] = ByteMask::ALL;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut changed = false;
+    let mut dead_slots = vec![ByteMask::ZERO; slot_count];
+    let mut dead_locs: Vec<Loc> = Vec::with_capacity(DEAD_LOCS_MAX);
+    let mut keep: Vec<bool> = Vec::new();
+    for &block in &cfg.rpo {
+        let insts = &body.blocks[block.index()].insts;
+        if insts.len() < 2 {
+            continue;
+        }
+        let term = body.insts[insts[insts.len() - 1].index()];
+        let exits_func = matches!(term, InstData::Return { .. } | InstData::Trap | InstData::Unreachable);
+        if has_trackable_slot {
+            if exits_func {
+                for s in 0..slot_count {
+                    dead_slots[s] = if !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+                        ByteMask::ALL
+                    } else {
+                        ByteMask::ZERO
+                    };
+                }
+            } else {
+                dead_slots.fill(ByteMask::ZERO);
+            }
+        }
+        dead_locs.clear();
+        keep.clear();
+        keep.resize(insts.len(), true);
+        let mut block_changed = false;
+        for idx in (0..insts.len() - 1).rev() {
+            let inst = insts[idx];
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Store { flags, offset, args } if !flags.volatile => {
+                    let size = body.value_type(args[0]).bytes();
+                    let (root, off) = root_of(body, args[1], i64::from(offset));
+                    if let Root::Slot(s) = root
+                        && !memory.escaped[s as usize]
+                        && let Some(m) = slot_range(body, s, off, size as usize)
+                    {
+                        if m.disjoint(read_mask[s as usize]) || m.is_subset_of(dead_slots[s as usize]) {
+                            keep[idx] = false;
+                            block_changed = true;
+                            continue;
+                        }
+                        dead_slots[s as usize].union_assign(m);
+                        continue;
+                    }
+                    let loc = Loc { root, offset: off, size };
+                    let covered = dead_locs.iter().any(|entry| {
+                        entry.root == loc.root
+                            && entry.offset <= loc.offset
+                            && loc.offset + i64::from(loc.size) <= entry.offset + i64::from(entry.size)
+                    });
+                    if covered {
+                        keep[idx] = false;
+                        block_changed = true;
+                        continue;
+                    }
+                    if dead_locs.len() < DEAD_LOCS_MAX {
+                        dead_locs.push(loc);
+                    }
+                }
+                InstData::Store { flags, offset, args } if flags.volatile => {
+                    let (root, _) = root_of(body, args[1], i64::from(offset));
+                    if let Root::Slot(s) = root {
+                        dead_slots[s as usize] = ByteMask::ZERO;
+                    }
+                    dead_locs.clear();
+                }
+                InstData::Memset { args } => {
+                    let len_opt = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok());
+                    let (root, off) = root_of(body, args[0], 0);
+                    if let Root::Slot(s) = root
+                        && !memory.escaped[s as usize]
+                        && let Some(len) = len_opt
+                        && let Some(m) = slot_range(body, s, off, len)
+                    {
+                        if m.disjoint(read_mask[s as usize]) || m.is_subset_of(dead_slots[s as usize]) {
+                            keep[idx] = false;
+                            block_changed = true;
+                            continue;
+                        }
+                        dead_slots[s as usize].union_assign(m);
+                        continue;
+                    }
+                    if let Some(len) = len_opt
+                        && let Ok(sz) = u32::try_from(len)
+                        && dead_locs.len() < DEAD_LOCS_MAX
+                    {
+                        dead_locs.push(Loc {
+                            root,
+                            offset: off,
+                            size: sz,
+                        });
+                    }
+                }
+                InstData::Memcpy { args } | InstData::Memmove { args } => {
+                    let len_opt = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok());
+                    let (dst_root, dst_off) = root_of(body, args[0], 0);
+                    if let Root::Slot(s) = dst_root
+                        && !memory.escaped[s as usize]
+                        && let Some(len) = len_opt
+                        && let Some(m) = slot_range(body, s, dst_off, len)
+                    {
+                        dead_slots[s as usize].union_assign(m);
+                    } else if let Some(len) = len_opt
+                        && let Ok(sz) = u32::try_from(len)
+                        && dead_locs.len() < DEAD_LOCS_MAX
+                    {
+                        dead_locs.push(Loc {
+                            root: dst_root,
+                            offset: dst_off,
+                            size: sz,
+                        });
+                    }
+                    let (src_root, src_off) = root_of(body, args[1], 0);
+                    match src_root {
+                        Root::Slot(s) if !memory.escaped[s as usize] => {
+                            if let Some(len) = len_opt
+                                && let Some(m) = slot_range(body, s, src_off, len)
+                            {
+                                dead_slots[s as usize].clear_assign(m);
+                            } else {
+                                dead_slots[s as usize] = ByteMask::ZERO;
+                            }
+                        }
+                        Root::Value(_) => {
+                            let s = memory.slot_of_value(args[1]);
+                            if s != NO_OWNER && !memory.escaped[s as usize] {
+                                dead_slots[s as usize] = ByteMask::ZERO;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(len) = len_opt
+                        && let Ok(sz) = u32::try_from(len)
+                    {
+                        let src_loc = Loc {
+                            root: src_root,
+                            offset: src_off,
+                            size: sz,
+                        };
+                        dead_locs.retain(|entry| !memory.may_alias(*entry, src_loc));
+                    } else {
+                        dead_locs.clear();
+                    }
+                }
+                InstData::Load { ty, flags, offset, addr } => {
+                    let size = ty.bytes();
+                    let (root, off) = root_of(body, addr, i64::from(offset));
+                    match root {
+                        Root::Slot(s) if !memory.escaped[s as usize] => {
+                            if !flags.volatile
+                                && let Some(m) = slot_range(body, s, off, size as usize)
+                            {
+                                dead_slots[s as usize].clear_assign(m);
+                            } else {
+                                dead_slots[s as usize] = ByteMask::ZERO;
+                            }
+                        }
+                        Root::Value(_) => {
+                            let s = memory.slot_of_value(addr);
+                            if s != NO_OWNER && !memory.escaped[s as usize] {
+                                dead_slots[s as usize] = ByteMask::ZERO;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if flags.volatile {
+                        dead_locs.clear();
+                    } else {
+                        let loc = Loc { root, offset: off, size };
+                        dead_locs.retain(|entry| !memory.may_alias(*entry, loc));
+                    }
+                }
+                InstData::Call { .. } => {
+                    dead_locs.retain(|entry| !memory.call_clobbers(*entry));
+                }
+                InstData::Invoke { .. }
+                | InstData::AtomicLoad { .. }
+                | InstData::AtomicStore { .. }
+                | InstData::AtomicRmw { .. }
+                | InstData::AtomicCas { .. }
+                | InstData::Fence { .. }
+                | InstData::Arm { .. }
+                | InstData::X86 { .. } => {
+                    dead_locs.clear();
+                    if has_trackable_slot {
+                        dead_slots.fill(ByteMask::ZERO);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if block_changed {
+            let mut i = 0usize;
+            body.blocks[block.index()].insts.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+            changed = true;
+        }
+    }
+    changed
+}

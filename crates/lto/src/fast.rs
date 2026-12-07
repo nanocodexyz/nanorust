@@ -110,7 +110,7 @@ fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
 
 struct Names<'a> {
     image: &'a Image,
-    own: HashMap<String, SymbolRef>,
+    own: HashMap<String, SymbolRef, crate::FxBuild>,
 }
 
 impl Names<'_> {
@@ -372,7 +372,7 @@ fn mini_module(
         ..function.clone()
     });
     let mut mini_refs: Vec<SymbolRef> = Vec::with_capacity(module_refs.len());
-    let mut map: HashMap<SymbolRef, SymbolRef> = HashMap::with_capacity(module_refs.len());
+    let mut map: HashMap<SymbolRef, SymbolRef, crate::FxBuild> = HashMap::with_capacity_and_hasher(module_refs.len(), crate::FxBuild);
     for module_ref in module_refs {
         let target = fin.to_final(to_m(*module_ref));
         let mini_ref = match target {
@@ -410,7 +410,7 @@ fn mini_module(
     }
     let mut body = module.funcs[source].body.clone().expect("functions generated here have bodies");
     remap_body(&mut body, &|target| map[&target]);
-    let mut sigs: HashMap<SigId, SigId> = HashMap::new();
+    let mut sigs: HashMap<SigId, SigId, crate::FxBuild> = HashMap::default();
     for inst in body.insts.iter_mut() {
         if let InstData::Call {
             callee: Callee::Indirect(sig),
@@ -500,7 +500,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut stats = FastStats::default();
     let mut names = Names {
         image,
-        own: HashMap::new(),
+        own: HashMap::default(),
     };
     let mut funcs: Vec<MFunc<'_>> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
     for (index, function) in image.funcs.iter().enumerate() {

@@ -154,7 +154,7 @@ pub fn summarize(
         Some((hash, keyer.refs().to_vec()))
     });
     let mut sigs: Vec<Signature> = Vec::new();
-    let mut sig_ids: HashMap<&Signature, u32> = HashMap::new();
+    let mut sig_ids: HashMap<&Signature, u32, crate::FxBuild> = HashMap::default();
     let mut funcs = Vec::with_capacity(module.funcs.len());
     let mut refs: Vec<SymbolRef> = Vec::new();
     for (index, function) in module.funcs.iter().enumerate() {

@@ -11,19 +11,28 @@ struct Fill {
     entry_call: nanorust_ir::BlockCall,
     pre: Block,
     bound: Value,
+    bound_const: Option<u128>,
     base: Value,
     value: Value,
     stride: u32,
+    offset: i32,
+    single_exit: Option<Block>,
 }
 
 pub fn run(body: &mut Body) -> bool {
     let cfg = Cfg::new(body);
+    let mut inst_block = vec![u32::MAX; body.insts.len()];
+    for &block in &cfg.rpo {
+        for &inst in &body.blocks[block.index()].insts {
+            inst_block[inst.index()] = block.0;
+        }
+    }
     let mut fills: Vec<Fill> = Vec::new();
     for header in &cfg.rpo {
         if fills.len() >= LOOPS_MAX {
             break;
         }
-        if let Some(fill) = find(body, &cfg, *header) {
+        if let Some(fill) = find(body, &cfg, &inst_block, *header).or_else(|| find_single(body, &cfg, &inst_block, *header)) {
             fills.push(fill);
         }
     }
@@ -33,19 +42,22 @@ pub fn run(body: &mut Body) -> bool {
     !fills.is_empty()
 }
 
-fn outside(cfg_blocks: &[Block], body: &Body, value: Value) -> bool {
+fn outside(cfg_blocks: &[Block], body: &Body, inst_block: &[u32], value: Value) -> bool {
     let block = match body.values[value.index()].def {
         ValueDef::Param(block, _) => block,
-        ValueDef::Result(inst, _) => match body.layout.iter().find(|block| body.blocks[block.index()].insts.contains(&inst)) {
-            Some(block) => *block,
-            None => return false,
-        },
+        ValueDef::Result(inst, _) => {
+            let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
+            if b == u32::MAX {
+                return false;
+            }
+            Block(b)
+        }
         _ => return false,
     };
     !cfg_blocks.contains(&block)
 }
 
-fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
+fn find(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
     let preds = cfg.preds(header);
     if preds.len() != 2 || body.blocks[header.index()].params.len() != 1 || body.blocks[header.index()].catch {
         return None;
@@ -86,10 +98,11 @@ fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
         _ => return None,
     };
     let blocks = [header, latch];
-    if !outside(&blocks, body, bound) || body.value_type(iv) != Type::I64 {
+    if !outside(&blocks, body, inst_block, bound) || body.value_type(iv) != Type::I64 {
         return None;
     }
     let mut store: Option<(Value, Value)> = None;
+    let mut store_offset: i32 = 0;
     let mut next: Option<Value> = None;
     let latch_insts = &body.blocks[latch.index()].insts;
     let (term, rest) = latch_insts.split_last()?;
@@ -101,7 +114,10 @@ fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
     }
     for inst in rest {
         match body.insts[inst.index()] {
-            InstData::Store { offset: 0, args, flags } if !flags.volatile && store.is_none() => store = Some((args[0], args[1])),
+            InstData::Store { offset, args, flags } if !flags.volatile && store.is_none() => {
+                store = Some((args[0], args[1]));
+                store_offset = offset;
+            }
             InstData::Binary {
                 op: BinaryOp::Iadd,
                 args: [a, b],
@@ -117,18 +133,18 @@ fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
     }
     let ty = body.value_type(value);
     let stride = ty.bytes();
-    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, value) {
+    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, inst_block, value) {
         return None;
     }
     let (base, scaled) = match def_data(body, addr)? {
         InstData::Binary {
             op: BinaryOp::Iadd,
             args: [a, b],
-        } if outside(&blocks, body, a) => (a, b),
+        } if outside(&blocks, body, inst_block, a) => (a, b),
         InstData::Binary {
             op: BinaryOp::Iadd,
             args: [a, b],
-        } if outside(&blocks, body, b) => (b, a),
+        } if outside(&blocks, body, inst_block, b) => (b, a),
         _ => return None,
     };
     let (index, scale) = match def_data(body, scaled) {
@@ -169,9 +185,159 @@ fn find(body: &Body, cfg: &Cfg, header: Block) -> Option<Fill> {
         entry_call,
         pre,
         bound,
+        bound_const: None,
         base,
         value,
         stride,
+        offset: store_offset,
+        single_exit: None,
+    })
+}
+
+fn find_single(body: &Body, cfg: &Cfg, inst_block: &[u32], header: Block) -> Option<Fill> {
+    let preds = cfg.preds(header);
+    if preds.len() != 2 || body.blocks[header.index()].params.len() != 1 || body.blocks[header.index()].catch {
+        return None;
+    }
+    if !preds.contains(&header) || cfg.edges_in[header.index()] != 2 {
+        return None;
+    }
+    let pre = *preds.iter().find(|&&pred| pred != header)?;
+    let iv = body.blocks[header.index()].params[0];
+    if body.value_type(iv) != Type::I64 {
+        return None;
+    }
+    let header_insts = &body.blocks[header.index()].insts;
+    let (term, rest) = header_insts.split_last()?;
+    let InstData::Brif {
+        cond: test,
+        then_dest,
+        else_dest,
+    } = body.insts[term.index()]
+    else {
+        return None;
+    };
+    let (back_dest, exit_dest, back_is_then) = match (
+        body.block_call(then_dest).block == header,
+        body.block_call(else_dest).block == header,
+    ) {
+        (true, false) => (then_dest, else_dest, true),
+        (false, true) => (else_dest, then_dest, false),
+        _ => return None,
+    };
+    let exit_block = body.block_call(exit_dest).block;
+    if exit_block == header || !body.block_call_args(exit_dest).is_empty() {
+        return None;
+    }
+    let blocks = [header];
+    let mut store: Option<(Value, Value, i32)> = None;
+    let mut next: Option<Value> = None;
+    let mut cmp_inst: Option<(IntCC, [Value; 2])> = None;
+    for &inst in rest {
+        match body.insts[inst.index()] {
+            InstData::Store { offset, args, flags } if !flags.volatile && store.is_none() => {
+                store = Some((args[0], args[1], offset));
+            }
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } if (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1)) => {
+                next = Some(body.inst_results(inst)[0]);
+            }
+            InstData::Icmp { cond, args } if body.inst_results(inst)[0] == test => {
+                let c = if back_is_then { cond } else { crate::fold::invert_cond(cond) };
+                cmp_inst = Some((c, args));
+            }
+            InstData::Binary { .. } | InstData::Cast { .. } | InstData::Iconst { .. } => {}
+            _ => return None,
+        }
+    }
+    let (value, addr, store_offset) = store?;
+    let next = next?;
+    let (cond, args) = cmp_inst?;
+    if body.block_call_args(back_dest) != [next] {
+        return None;
+    }
+    let (bound, bound_const) = match (cond, args) {
+        (IntCC::Ult | IntCC::Ne, [a, b]) if a == next => (b, None),
+        (IntCC::Ugt | IntCC::Ne, [a, b]) if b == next => (a, None),
+        (IntCC::Ne, [a, b]) if a == iv => {
+            let last = iconst_of(body, b)?;
+            if last >= u128::from(u64::MAX) {
+                return None;
+            }
+            (b, Some(last + 1))
+        }
+        (IntCC::Ne, [a, b]) if b == iv => {
+            let last = iconst_of(body, a)?;
+            if last >= u128::from(u64::MAX) {
+                return None;
+            }
+            (a, Some(last + 1))
+        }
+        _ => return None,
+    };
+    if bound_const.is_none() && !outside(&blocks, body, inst_block, bound) {
+        return None;
+    }
+    let ty = body.value_type(value);
+    let stride = ty.bytes();
+    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, inst_block, value) {
+        return None;
+    }
+    let (base, scaled) = match def_data(body, addr)? {
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        } if outside(&blocks, body, inst_block, a) => (a, b),
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        } if outside(&blocks, body, inst_block, b) => (b, a),
+        _ => return None,
+    };
+    let (index, scale) = match def_data(body, scaled) {
+        Some(InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [x, k],
+        }) => (x, 1u128.checked_shl(u32::try_from(iconst_of(body, k)?).ok()?)?),
+        Some(InstData::Binary {
+            op: BinaryOp::Imul,
+            args: [x, k],
+        }) => (x, iconst_of(body, k)?),
+        _ => (scaled, 1),
+    };
+    if scale != u128::from(stride) {
+        return None;
+    }
+    let index = match def_data(body, index) {
+        Some(InstData::Cast {
+            op: CastOp::Bitcast, arg, ..
+        }) => arg,
+        _ => index,
+    };
+    if index != iv {
+        return None;
+    }
+    for &inst in rest {
+        for &result in body.inst_results(inst) {
+            if used_outside(body, &blocks, result) {
+                return None;
+            }
+        }
+    }
+    let entry_call = entry_call(body, pre, header)?;
+    Some(Fill {
+        header,
+        entry_call,
+        pre,
+        bound,
+        bound_const,
+        base,
+        value,
+        stride,
+        offset: store_offset,
+        single_exit: Some(exit_block),
     })
 }
 
@@ -226,6 +392,11 @@ fn apply(body: &mut Body, fill: &Fill) {
     let step = if armed(Canary::OptFill) { per_vector + 1 } else { per_vector };
     let term = body.blocks[fill.pre.index()].insts.pop().expect("preheader terminator");
     let splat = value_of(body, fill.pre, InstData::Splat { lanes, arg: fill.value }, Type::V128);
+    let bound = if let Some(imm) = fill.bound_const {
+        value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
+    } else {
+        fill.bound
+    };
     body.blocks[fill.pre.index()].insts.push(term);
     let test = body.make_block();
     let room = body.make_block();
@@ -238,7 +409,7 @@ fn apply(body: &mut Body, fill: &Fill) {
         test,
         InstData::Icmp {
             cond: IntCC::Ult,
-            args: [index, fill.bound],
+            args: [index, bound],
         },
         Type::I8,
     );
@@ -258,7 +429,7 @@ fn apply(body: &mut Body, fill: &Fill) {
         room,
         InstData::Binary {
             op: BinaryOp::Isub,
-            args: [fill.bound, index],
+            args: [bound, index],
         },
         Type::I64,
     );
@@ -332,7 +503,7 @@ fn apply(body: &mut Body, fill: &Fill) {
         store,
         InstData::Store {
             flags: MemFlags::aligned(1),
-            offset: 0,
+            offset: fill.offset,
             args: [splat, addr],
         },
         &[],
@@ -347,8 +518,31 @@ fn apply(body: &mut Body, fill: &Fill) {
         },
         Type::I64,
     );
-    let back = body.make_block_call(test, &[after]);
-    body.append_inst(store, InstData::Jump { dest: back }, &[]);
+    if let Some(exit_block) = fill.single_exit {
+        let more = value_of(
+            body,
+            store,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [after, bound],
+            },
+            Type::I8,
+        );
+        let back = body.make_block_call(test, &[after]);
+        let done = body.make_block_call(exit_block, &[]);
+        body.append_inst(
+            store,
+            InstData::Brif {
+                cond: more,
+                then_dest: back,
+                else_dest: done,
+            },
+            &[],
+        );
+    } else {
+        let back = body.make_block_call(test, &[after]);
+        body.append_inst(store, InstData::Jump { dest: back }, &[]);
+    }
     let at = body.layout.iter().position(|block| *block == fill.header).expect("header placed");
     body.layout.splice(at..at, [test, room, store]);
 }

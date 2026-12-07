@@ -1,7 +1,7 @@
-use crate::alias::{Loc, Memory, Root, escaped_slots, escapes, root_of};
+use crate::alias::{Loc, Memory, Root, escapes, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
-use nanorust_ir::{Block, Body, Inst, InstData, MemFlags, Type, Value};
+use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LOOP_BLOCKS_MAX: usize = 4096;
@@ -227,6 +227,17 @@ fn select_candidates(
     roots.sort_unstable();
     let mut kept = vec![false; count];
     let mut dep_stack: Vec<usize> = Vec::new();
+    let mut cand_arg_uses = vec![0u32; body.values.len()];
+    let mut cand_arg_seen = vec![u32::MAX; body.values.len()];
+    for (idx, (_, inst)) in candidates.iter().enumerate() {
+        let mark = idx as u32;
+        body.for_each_arg(*inst, |arg| {
+            if cand_arg_seen[arg.index()] != mark {
+                cand_arg_seen[arg.index()] = mark;
+                cand_arg_uses[arg.index()] = cand_arg_uses[arg.index()].saturating_add(1);
+            }
+        });
+    }
     let mut cone: Vec<usize> = Vec::new();
     let mut in_cone = vec![false; count];
     for (_, root_idx) in roots {
@@ -266,34 +277,36 @@ fn select_candidates(
         }
         let mut freed_int = 0usize;
         let mut freed_float = 0usize;
+        let mut cone_arg_uses: Vec<(Value, u32)> = Vec::new();
         for &c in &cone {
+            let mark = (c as u32) | 0x8000_0000;
             body.for_each_arg(candidates[c].1, |arg| {
+                if cand_arg_seen[arg.index()] == mark {
+                    return;
+                }
+                cand_arg_seen[arg.index()] = mark;
                 let def_blk = defined_in.get(arg.index()).copied().unwrap_or(u32::MAX);
                 let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
                 if outside && outside_non_cand_uses[arg.index()] == 0 {
-                    let trivial = crate::util::def_data(body, arg).is_some_and(|d| is_trivial_materializable(&d));
-                    if !trivial {
-                        let used_by_other = candidates.iter().enumerate().any(|(other_idx, (_, other_inst))| {
-                            !kept[other_idx] && !in_cone[other_idx] && {
-                                let mut found = false;
-                                body.for_each_arg(*other_inst, |v| {
-                                    if v == arg {
-                                        found = true;
-                                    }
-                                });
-                                found
-                            }
-                        });
-                        if !used_by_other {
-                            if value_is_float_class(body.value_type(arg)) {
-                                freed_float += 1;
-                            } else {
-                                freed_int += 1;
-                            }
-                        }
+                    if let Some(entry) = cone_arg_uses.iter_mut().find(|(v, _)| *v == arg) {
+                        entry.1 += 1;
+                    } else {
+                        cone_arg_uses.push((arg, 1));
                     }
                 }
             });
+        }
+        for &(arg, used_here) in &cone_arg_uses {
+            if cand_arg_uses[arg.index()] == used_here {
+                let trivial = crate::util::def_data(body, arg).is_some_and(|d| is_trivial_materializable(&d));
+                if !trivial {
+                    if value_is_float_class(body.value_type(arg)) {
+                        freed_float += 1;
+                    } else {
+                        freed_int += 1;
+                    }
+                }
+            }
         }
         let net_int = add_int as isize - freed_int as isize;
         let net_float = add_float as isize - freed_float as isize;
@@ -304,6 +317,20 @@ fn select_candidates(
         if allow {
             for &c in &cone {
                 kept[c] = true;
+            }
+            for &(arg, used_here) in &cone_arg_uses {
+                cand_arg_uses[arg.index()] = cand_arg_uses[arg.index()].saturating_sub(used_here);
+            }
+            for &c in &cone {
+                let mark = (c as u32) | 0x4000_0000;
+                body.for_each_arg(candidates[c].1, |arg| {
+                    if cand_arg_seen[arg.index()] != mark {
+                        cand_arg_seen[arg.index()] = mark;
+                        if outside_non_cand_uses[arg.index()] > 0 {
+                            cand_arg_uses[arg.index()] = cand_arg_uses[arg.index()].saturating_sub(1);
+                        }
+                    }
+                });
             }
             live_int = next_int;
             live_float = next_float;
@@ -327,12 +354,12 @@ fn hoistable(body: &Body, data: &InstData) -> bool {
     !can_trap(body, data) && !is_trivial_materializable(data)
 }
 
-pub fn run(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     let max_rounds = if body.blocks.len() > 256 { 2 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(body, noalias);
+        let (round, restart) = round(module, body, noalias);
         changed |= round;
         if !restart {
             break;
@@ -348,17 +375,18 @@ struct Writes {
     unknown: bool,
 }
 
+fn mem_span(body: &Body, pointer: Value, len: Value) -> Loc {
+    let (root, offset) = root_of(body, pointer, 0);
+    let size = iconst_of(body, len).and_then(|len| u32::try_from(len).ok()).unwrap_or(u32::MAX);
+    Loc { root, offset, size }
+}
+
 fn loop_writes(body: &Body, lp: &Loop) -> Writes {
     let mut writes = Writes {
         locs: Vec::new(),
         calls: false,
         hot_calls: false,
         unknown: false,
-    };
-    let span = |body: &Body, pointer: Value, len: Value| -> Loc {
-        let (root, offset) = root_of(body, pointer, 0);
-        let size = iconst_of(body, len).and_then(|len| u32::try_from(len).ok()).unwrap_or(u32::MAX);
-        Loc { root, offset, size }
     };
     for block in &lp.blocks {
         let cold = body.blocks[block.index()].cold;
@@ -374,7 +402,7 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
                     });
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
-                    writes.locs.push(span(body, args[0], args[2]));
+                    writes.locs.push(mem_span(body, args[0], args[2]));
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
                     writes.calls = true;
@@ -394,6 +422,7 @@ fn loop_writes(body: &Body, lp: &Loop) -> Writes {
 }
 
 struct Hoist<'a> {
+    module: &'a Module,
     memory: &'a Memory,
     writes: Writes,
     noalias: &'a [Option<u32>],
@@ -414,17 +443,28 @@ impl Hoist<'_> {
             offset: base,
             size: ty.bytes(),
         };
-        if self.writes.calls && self.memory.call_clobbers(loc) {
-            return false;
-        }
-        if self.writes.locs.iter().any(|write| self.memory.may_alias(*write, loc)) {
-            return false;
+        let readonly_data = self.memory.is_readonly_data(loc);
+        if !readonly_data {
+            if self.writes.calls && self.memory.call_clobbers(loc) {
+                return false;
+            }
+            if self.writes.locs.iter().any(|write| self.memory.may_alias(*write, loc)) {
+                return false;
+            }
         }
         let dereferenceable = match root {
             Root::Value(value) => self.params.iter().zip(self.noalias).any(|(param, facts)| {
                 *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
             }),
             Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+            Root::Data(data) if readonly_data => {
+                let data_len = match &self.module.datas[data as usize].init {
+                    Some(DataInit::Zeros(n)) => *n,
+                    Some(DataInit::Bytes { bytes, .. }) => bytes.len() as u64,
+                    None => 0,
+                };
+                base >= 0 && (base as u64).checked_add(u64::from(ty.bytes())).is_some_and(|end| end <= data_len)
+            }
             _ => false,
         };
         let first = block == header
@@ -435,14 +475,21 @@ impl Hoist<'_> {
     }
 }
 
-fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
+fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
     let mut changed = false;
     let cfg = Cfg::new(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
         return (false, false);
     }
-    let memory = Memory::with_noalias(escaped_slots(body, &cfg), body, &cfg, noalias);
+    let mut escape_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
+    let escaped_all = escapes(body, &cfg, &mut |slot, block| {
+        let list = &mut escape_blocks[slot as usize];
+        if list.last().copied() != Some(block) {
+            list.push(block);
+        }
+    });
+    let memory = Memory::with_module(escaped_all, module, body, &cfg, noalias);
     let params = body.blocks[body.entry().index()].params.clone();
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for block in &body.layout {
@@ -455,20 +502,25 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
             }
         }
     }
+    let mut in_loop = vec![false; body.blocks.len()];
+    let mut hoisted = vec![false; body.values.len()];
+    let mut ordered_blocks: Vec<Block> = Vec::new();
     for lp in &loops {
-        let mut in_loop = vec![false; body.blocks.len()];
         for block in &lp.blocks {
             in_loop[block.index()] = true;
         }
+        ordered_blocks.clear();
+        ordered_blocks.extend_from_slice(&lp.blocks);
+        ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);
         let mut candidates: Vec<(Block, Inst)> = Vec::new();
-        let mut hoisted = vec![false; body.values.len()];
         let hoist = Hoist {
+            module,
             memory: &memory,
             writes: loop_writes(body, lp),
             noalias,
             params: params.clone(),
         };
-        for block in cfg.rpo.iter().filter(|block| in_loop[block.index()]) {
+        for block in &ordered_blocks {
             for (position, inst) in body.blocks[block.index()].insts.iter().enumerate() {
                 let data = body.insts[inst.index()];
                 if !hoistable(body, &data) && !hoist.load(body, lp.header, *block, position, data) {
@@ -491,19 +543,36 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
                 candidates.push((*block, *inst));
             }
         }
+        for &(_, inst) in &candidates {
+            for &result in body.inst_results(inst) {
+                hoisted[result.index()] = false;
+            }
+        }
         let candidates = select_candidates(body, lp, &in_loop, &defined_in, hoist.writes.hot_calls, &candidates);
         if candidates.is_empty() {
             if let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop)
-                && (promote(body, &cfg, lp, &in_loop, pre, &defined_in, noalias, &params)
+                && (promote(module, body, &cfg, lp, &in_loop, pre, &defined_in, noalias, &params, &escape_blocks)
                     || forward_loop_loads(body, &cfg, &memory, lp, &in_loop, pre, &defined_in, noalias, &params))
             {
+                for block in &lp.blocks {
+                    in_loop[block.index()] = false;
+                }
                 return (true, true);
+            }
+            for block in &lp.blocks {
+                in_loop[block.index()] = false;
             }
             continue;
         }
         let Some(pre) = existing_preheader(body, &cfg, lp, &in_loop) else {
             if make_preheader(body, lp, &in_loop) {
+                for block in &lp.blocks {
+                    in_loop[block.index()] = false;
+                }
                 return (true, true);
+            }
+            for block in &lp.blocks {
+                in_loop[block.index()] = false;
             }
             continue;
         };
@@ -529,6 +598,9 @@ fn round(body: &mut Body, noalias: &[Option<u32>]) -> (bool, bool) {
         insts.extend(moved);
         insts.push(term);
         changed = true;
+        for block in &lp.blocks {
+            in_loop[block.index()] = false;
+        }
     }
     (changed, changed)
 }
@@ -546,6 +618,7 @@ struct Access {
 
 #[allow(clippy::too_many_arguments)]
 fn promote(
+    module: &Module,
     body: &mut Body,
     cfg: &Cfg,
     lp: &Loop,
@@ -554,18 +627,29 @@ fn promote(
     defined_in: &[u32],
     noalias: &[Option<u32>],
     params: &[Value],
+    escape_blocks: &[Vec<Block>],
 ) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
+    let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
+    let mut has_calls = false;
     for block in &lp.blocks {
         for inst in &body.blocks[block.index()].insts {
             let (addr, offset, ty, flags, store) = match body.insts[inst.index()] {
                 InstData::Load { ty, flags, offset, addr } => (addr, offset, ty, flags, false),
                 InstData::Store { flags, offset, args } => (args[1], offset, body.value_type(args[0]), flags, true),
-                InstData::Call { .. }
-                | InstData::Invoke { .. }
-                | InstData::Memcpy { .. }
-                | InstData::Memmove { .. }
-                | InstData::Memset { .. }
+                InstData::Memcpy { args } | InstData::Memmove { args } => {
+                    memops.push((mem_span(body, args[0], args[2]), Some(mem_span(body, args[1], args[2]))));
+                    continue;
+                }
+                InstData::Memset { args } => {
+                    memops.push((mem_span(body, args[0], args[2]), None));
+                    continue;
+                }
+                InstData::Call { .. } => {
+                    has_calls = true;
+                    continue;
+                }
+                InstData::Invoke { .. }
                 | InstData::AtomicLoad { .. }
                 | InstData::AtomicStore { .. }
                 | InstData::AtomicRmw { .. }
@@ -605,12 +689,12 @@ fn promote(
         }
     }
     let mut early = vec![false; body.slots.len()];
-    let escaped = escapes(body, cfg, &mut |slot, block| {
-        if reaches[block.index()] {
-            early[slot as usize] = true;
+    for (slot, blocks) in escape_blocks.iter().enumerate() {
+        if blocks.iter().any(|b| reaches[b.index()]) {
+            early[slot] = true;
         }
-    });
-    let memory = Memory::with_noalias(early, body, cfg, noalias);
+    }
+    let memory = Memory::with_module(early, module, body, cfg, noalias);
     let invariant = |value: Value| -> bool {
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
@@ -622,15 +706,18 @@ fn promote(
         let mut needs_dirty = false;
         match candidate.loc.root {
             Root::Slot(slot) => {
-                if !escaped[slot as usize] {
-                    continue;
-                }
                 let size = i64::from(body.slots[slot as usize].size);
                 if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
                     continue;
                 }
+                if has_calls && memory.escaped[slot as usize] {
+                    continue;
+                }
             }
             Root::Value(value) => {
+                if has_calls {
+                    continue;
+                }
                 let deref = params.iter().zip(noalias).any(|(param, facts)| {
                     *param == value
                         && facts.is_some_and(|bytes| {
@@ -654,6 +741,12 @@ fn promote(
         if accesses
             .iter()
             .any(|other| !same(other) && memory.may_alias(other.loc, candidate.loc))
+        {
+            continue;
+        }
+        if memops
+            .iter()
+            .any(|&(dst, src)| memory.may_alias(dst, candidate.loc) || src.is_some_and(|s| memory.may_alias(s, candidate.loc)))
         {
             continue;
         }

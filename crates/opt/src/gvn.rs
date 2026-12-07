@@ -1,11 +1,44 @@
-use crate::alias::{Loc, Memory, escaped_slots, root_of};
+use crate::alias::{Loc, Memory, root_of};
 use crate::cfg::Cfg;
-use crate::util::{Repl, iconst_of, is_pure, remove_unreachable};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, Module, Type, Value};
+use crate::util::{Repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::collections::HashMap;
 
 pub const AVAILABLE_MAX: usize = 64;
+const PHI_PROMOTE_MAX: usize = 4;
+
+fn append_edge_arg(body: &mut Body, pred: Block, target: Block, arg: Value) {
+    let term = body.terminator(pred).expect("pred terminator");
+    let mut found = None;
+    crate::cfg::for_each_successor(body, term, |call| {
+        if body.block_call(call).block == target {
+            found = Some(call);
+        }
+    });
+    let call = found.expect("edge to target");
+    let mut args = body.block_call_args(call).to_vec();
+    args.push(arg);
+    set_call(body, call, target, &args);
+}
+
+fn value_def_block(body: &Body, inst_block: &[u32], value: Value) -> Option<Block> {
+    match body.values[value.index()].def {
+        ValueDef::Param(block, _) => Some(block),
+        ValueDef::Result(inst, _) => {
+            let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
+            if b == u32::MAX { None } else { Some(Block(b)) }
+        }
+        _ => None,
+    }
+}
+
+fn find_avail(list: &[Avail], loc: Loc, ty: Type) -> Option<Value> {
+    list.iter()
+        .rev()
+        .find(|entry| entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset)
+        .map(|entry| entry.value)
+}
 
 #[derive(Clone, Copy)]
 struct Avail {
@@ -98,6 +131,9 @@ impl FuncWrites {
     }
 
     fn clobbers(&self, memory: &Memory, loc: Loc) -> bool {
+        if memory.is_readonly_data(loc) {
+            return false;
+        }
         if self.unknown {
             return true;
         }
@@ -119,7 +155,14 @@ fn bitcast_forwardable(from: Type, to: Type) -> bool {
         )
 }
 
-fn merge_avail(cfg: &Cfg, block: Block, exit_state: &[Option<Vec<Avail>>], memory: &Memory, func_writes: &FuncWrites) -> Vec<Avail> {
+fn merge_avail(
+    body: &Body,
+    cfg: &Cfg,
+    block: Block,
+    exit_state: &[Option<Vec<Avail>>],
+    memory: &Memory,
+    func_writes: &mut Option<FuncWrites>,
+) -> Vec<Avail> {
     if cfg.edges_in[block.index()] == 1 {
         return cfg
             .idom_of(block)
@@ -139,9 +182,10 @@ fn merge_avail(cfg: &Cfg, block: Block, exit_state: &[Option<Vec<Avail>>], memor
         let Some(list) = exit_state[parent.index()].as_ref() else {
             return Vec::new();
         };
+        let writes = func_writes.get_or_insert_with(|| FuncWrites::collect(body));
         return list
             .iter()
-            .filter(|entry| !func_writes.clobbers(memory, entry.loc))
+            .filter(|entry| !writes.clobbers(memory, entry.loc))
             .map(|entry| Avail {
                 ty: entry.ty,
                 value: entry.value,
@@ -178,17 +222,21 @@ fn merge_avail(cfg: &Cfg, block: Block, exit_state: &[Option<Vec<Avail>>], memor
     merged
 }
 
-pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    if crate::inline::is_stub(body) {
+        return false;
+    }
     remove_unreachable(body);
     hoist_constants(body);
     let cfg = Cfg::new(body);
-    let memory = Memory::with_noalias(escaped_slots(body, &cfg), body, &cfg, noalias);
-    let func_writes = FuncWrites::collect(body);
+    let memory = Memory::new(module, body, &cfg, noalias);
+    let mut func_writes: Option<FuncWrites> = None;
     let mut repl = Repl::new(body);
     let mut table: HashMap<InstData, Inst, crate::util::FxBuild> = HashMap::default();
     let mut undo: Vec<(InstData, Option<Inst>)> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
     let mut exit_state: Vec<Option<Vec<Avail>>> = vec![None; body.blocks.len()];
+    let mut inst_block: Option<Vec<u32>> = None;
     let mut changed = false;
     let mut scratch: Vec<Inst> = Vec::new();
     let mut stack: Vec<(Block, bool)> = vec![(body.entry(), false)];
@@ -209,7 +257,27 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
             continue;
         }
         marks.push(undo.len());
-        let mut avail = merge_avail(&cfg, block, &exit_state, &memory, &func_writes);
+        let mut avail = merge_avail(body, &cfg, block, &exit_state, &memory, &mut func_writes);
+        let join_preds: Option<(Block, Block)> =
+            if cfg.edges_in[block.index()] == 2 && !body.blocks[block.index()].catch && !body.blocks[block.index()].cold {
+                let preds = cfg.preds(block);
+                if preds.len() == 2
+                    && preds[0] != preds[1]
+                    && !cfg.dominates(block, preds[0])
+                    && !cfg.dominates(block, preds[1])
+                    && exit_state[preds[0].index()].is_some()
+                    && exit_state[preds[1].index()].is_some()
+                {
+                    Some((preds[0], preds[1]))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let mut block_clean_mem = true;
+        let mut block_had_trap = false;
+        let mut phis_added = 0usize;
         let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
@@ -242,6 +310,19 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         offset: base,
                         size: ty.bytes(),
                     };
+                    if memory.is_readonly_data(loc) {
+                        if let Some(existing) = table.get(&data).copied() {
+                            let old = body.inst_results(inst)[0];
+                            let new = body.inst_results(existing)[0];
+                            repl.set(old, new);
+                            changed = true;
+                            continue;
+                        }
+                        let previous = table.insert(data, inst);
+                        undo.push((data, previous));
+                        out.push(inst);
+                        continue;
+                    }
                     let found = avail
                         .iter()
                         .rev()
@@ -252,6 +333,93 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         repl.set(result, repl.get(entry.value));
                         changed = true;
                         continue;
+                    }
+                    if block_clean_mem
+                        && phis_added < PHI_PROMOTE_MAX
+                        && let Some((p0, p1)) = join_preds
+                    {
+                        let v0 = exit_state[p0.index()].as_deref().and_then(|list| find_avail(list, loc, ty));
+                        let v1 = exit_state[p1.index()].as_deref().and_then(|list| find_avail(list, loc, ty));
+                        let promoted = match (v0, v1) {
+                            (Some(a), Some(b)) => Some((repl.get(a), repl.get(b), None)),
+                            (Some(hot_v), None)
+                                if !block_had_trap
+                                    && body.terminator(p1).is_some_and(|t| {
+                                        matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
+                                    }) =>
+                            {
+                                let ib = inst_block.get_or_insert_with(|| {
+                                    let mut map = vec![u32::MAX; body.insts.len()];
+                                    for &b in &cfg.rpo {
+                                        for &i in &body.blocks[b.index()].insts {
+                                            map[i.index()] = b.0;
+                                        }
+                                    }
+                                    map
+                                });
+                                if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p1)) {
+                                    Some((repl.get(hot_v), addr, Some(p1)))
+                                } else {
+                                    None
+                                }
+                            }
+                            (None, Some(hot_v))
+                                if !block_had_trap
+                                    && body.terminator(p0).is_some_and(|t| {
+                                        matches!(body.insts[t.index()], InstData::Jump { dest } if body.block_call(dest).block == block)
+                                    }) =>
+                            {
+                                let ib = inst_block.get_or_insert_with(|| {
+                                    let mut map = vec![u32::MAX; body.insts.len()];
+                                    for &b in &cfg.rpo {
+                                        for &i in &body.blocks[b.index()].insts {
+                                            map[i.index()] = b.0;
+                                        }
+                                    }
+                                    map
+                                });
+                                if value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, p0)) {
+                                    Some((addr, repl.get(hot_v), Some(p0)))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((arg0, arg1, sink_pred)) = promoted {
+                            let (final0, final1) = if let Some(cold_p) = sink_pred {
+                                let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
+                                let load_inst = body.append_inst(cold_p, InstData::Load { ty, flags, offset, addr }, &[ty]);
+                                let loaded = body.inst_results(load_inst)[0];
+                                if let Some(ib) = inst_block.as_mut() {
+                                    if load_inst.index() >= ib.len() {
+                                        ib.resize(load_inst.index() + 1, u32::MAX);
+                                    }
+                                    ib[load_inst.index()] = cold_p.0;
+                                }
+                                body.blocks[cold_p.index()].insts.push(jmp);
+                                if cold_p == p0 { (loaded, arg1) } else { (arg0, loaded) }
+                            } else {
+                                (arg0, arg1)
+                            };
+                            let phi = body.append_block_param(block, ty);
+                            append_edge_arg(body, p0, block, final0);
+                            append_edge_arg(body, p1, block, final1);
+                            let result = body.inst_results(inst)[0];
+                            repl.set(result, phi);
+                            push_avail(
+                                &mut avail,
+                                Avail {
+                                    ty,
+                                    value: phi,
+                                    loc,
+                                    store: None,
+                                },
+                            );
+                            phis_added += 1;
+                            changed = true;
+                            continue;
+                        }
                     }
                     let cast_found = avail
                         .iter()
@@ -294,8 +462,11 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             store: None,
                         },
                     );
+                    block_had_trap = true;
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
                     let loc = Loc {
@@ -318,7 +489,7 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             killed_store = entry.store;
                             return false;
                         }
-                        !memory.may_alias(entry.loc, loc)
+                        memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc)
                     });
                     if let Some(dead) = killed_store {
                         dead_stores.push(dead);
@@ -334,8 +505,14 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         },
                     );
                 }
-                InstData::Load { .. } => avail.clear(),
+                InstData::Load { .. } => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
+                    avail.clear();
+                }
                 InstData::Store { args, offset, .. } => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
                     let loc = Loc {
@@ -343,12 +520,14 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                         offset: base,
                         size: ty.bytes(),
                     };
-                    avail.retain(|entry| !memory.may_alias(entry.loc, loc));
+                    avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc));
                     for entry in avail.iter_mut() {
                         entry.store = None;
                     }
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
                     let is_set = matches!(data, InstData::Memset { .. });
                     match iconst_of(body, args[2]) {
                         Some(len) if len <= u128::from(u32::MAX) => {
@@ -358,7 +537,7 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                 offset: base,
                                 size: len as u32,
                             };
-                            avail.retain(|entry| !memory.may_alias(entry.loc, dst));
+                            avail.retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, dst));
                             if !is_set {
                                 let (root, base) = root_of(body, args[1], 0);
                                 let src = Loc {
@@ -377,6 +556,8 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     }
                 }
                 InstData::Call { .. } | InstData::Invoke { .. } => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
                     avail.retain(|entry| !memory.call_clobbers(entry.loc));
                     for entry in avail.iter_mut() {
                         entry.store = None;
@@ -386,9 +567,16 @@ pub fn run(_module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                 | InstData::AtomicStore { .. }
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => avail.clear(),
+                | InstData::Fence { .. } => {
+                    block_clean_mem = false;
+                    block_had_trap = true;
+                    avail.clear();
+                }
                 InstData::Return { .. } => {}
                 _ => {
+                    if can_trap(body, &data) {
+                        block_had_trap = true;
+                    }
                     for entry in avail.iter_mut() {
                         entry.store = None;
                     }
