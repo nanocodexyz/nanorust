@@ -412,7 +412,154 @@ impl Lower<'_> {
             return Ok(true);
         }
         if signed {
-            return Ok(false);
+            let half = 1u128 << (bits - 1);
+            let neg_d = negative;
+            let t = half + u128::from(neg_d);
+            let anc = t - 1 - (t % magnitude);
+            let mut p = bits - 1;
+            let mut q1 = half / anc;
+            let mut r1 = half - q1 * anc;
+            let mut q2 = half / magnitude;
+            let mut r2 = half - q2 * magnitude;
+            loop {
+                p += 1;
+                q1 <<= 1;
+                r1 <<= 1;
+                if r1 >= anc {
+                    q1 += 1;
+                    r1 -= anc;
+                }
+                q2 <<= 1;
+                r2 <<= 1;
+                if r2 >= magnitude {
+                    q2 += 1;
+                    r2 -= magnitude;
+                }
+                let delta = magnitude - r2;
+                if q1 > delta || (q1 == delta && r1 != 0) {
+                    break;
+                }
+            }
+            let mag_u = if neg_d { (1u128 << bits) - (q2 + 1) } else { q2 + 1 };
+            let mag_s = if width == Width::W64 {
+                mag_u as u64 as i64
+            } else {
+                i64::from(mag_u as u32 as i32)
+            };
+            let shift = (p - bits) as u8;
+            let high = self.int();
+            if width == Width::W64 {
+                let factor = self.imm_reg(mag_s);
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rax),
+                    src: virt(factor),
+                });
+                self.push(MInst::MulDiv {
+                    op: XUnary::Imul,
+                    width: Width::W64,
+                    src: virt(n),
+                });
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: virt(high),
+                    src: gpr_reg(Gpr::Rdx),
+                });
+            } else {
+                let wide = self.int();
+                self.push(MInst::Extend {
+                    signed: true,
+                    from: Width::W32,
+                    to: Width::W64,
+                    dst: virt(wide),
+                    src: virt(n),
+                });
+                let factor = self.imm_reg(mag_s);
+                self.copy(RegClass::Int, high, wide);
+                self.push(MInst::Imul {
+                    width: Width::W64,
+                    dst: virt(high),
+                    src: virt(factor),
+                });
+                self.push(MInst::Shift {
+                    op: ShiftOp::Sar,
+                    width: Width::W64,
+                    dst: virt(high),
+                    amount: 32,
+                });
+            }
+            let quotient = self.int();
+            self.copy(RegClass::Int, quotient, high);
+            if !neg_d && mag_s < 0 {
+                self.push(MInst::Alu {
+                    op: AluOp::Add,
+                    width,
+                    dst: virt(quotient),
+                    src: virt(n),
+                });
+            } else if neg_d && mag_s > 0 {
+                self.push(MInst::Alu {
+                    op: AluOp::Sub,
+                    width,
+                    dst: virt(quotient),
+                    src: virt(n),
+                });
+            }
+            if shift > 0 {
+                self.push(MInst::Shift {
+                    op: ShiftOp::Sar,
+                    width,
+                    dst: virt(quotient),
+                    amount: shift,
+                });
+            }
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86MagicDivide) {
+                let sign = self.int();
+                self.copy(RegClass::Int, sign, quotient);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shr,
+                    width,
+                    dst: virt(sign),
+                    amount: (bits - 1) as u8,
+                });
+                self.push(MInst::Alu {
+                    op: AluOp::Add,
+                    width,
+                    dst: virt(quotient),
+                    src: virt(sign),
+                });
+            }
+            if quotient_wanted {
+                self.copy(RegClass::Int, dst, quotient);
+                return Ok(true);
+            }
+            let product = self.int();
+            let signed_d = if neg_d { -(magnitude as i128) } else { magnitude as i128 };
+            match i32::try_from(signed_d) {
+                Ok(imm) => self.push(MInst::ImulImm {
+                    width,
+                    dst: virt(product),
+                    src: virt(quotient),
+                    imm,
+                }),
+                Err(_) => {
+                    let factor = self.imm_reg(signed_d as i64);
+                    self.copy(RegClass::Int, product, quotient);
+                    self.push(MInst::Imul {
+                        width,
+                        dst: virt(product),
+                        src: virt(factor),
+                    });
+                }
+            }
+            self.copy(RegClass::Int, dst, n);
+            self.push(MInst::Alu {
+                op: AluOp::Sub,
+                width,
+                dst: virt(dst),
+                src: virt(product),
+            });
+            return Ok(true);
         }
         let shift = 128 - (magnitude - 1).leading_zeros();
         let magic = (((1u128 << bits) * ((1u128 << shift) - magnitude)) / magnitude + 1) & ((1u128 << bits) - 1);
@@ -678,6 +825,60 @@ impl Lower<'_> {
                 self.emit_flag(inst, 1, cond);
             }
             OverflowOp::Umul => {
+                let const_rhs = if matches!(width, Width::W32 | Width::W64) {
+                    self.const_of(rhs_val)
+                        .map(|c| (lhs_val, c))
+                        .or_else(|| self.const_of(lhs_val).map(|c| (rhs_val, c)))
+                } else {
+                    None
+                };
+                if let Some((var_val, c)) = const_rhs
+                    && (c <= 1 || c.is_power_of_two())
+                {
+                    let bits = if width == Width::W64 { 64u32 } else { 32u32 };
+                    let c_masked = if width == Width::W64 { c as u64 } else { c as u32 as u64 };
+                    if c_masked == 0 {
+                        self.mov_imm(dst, 0);
+                        let ov = self.result(inst, 1).one();
+                        self.mov_imm(ov, 0);
+                    } else if c_masked == 1 {
+                        let v = self.get_one(var_val)?;
+                        self.copy(RegClass::Int, dst, v);
+                        let ov = self.result(inst, 1).one();
+                        self.mov_imm(ov, 0);
+                    } else if c_masked.is_power_of_two() {
+                        let k = c_masked.trailing_zeros();
+                        let v = self.get_one(var_val)?;
+                        if k == 1 {
+                            self.copy(RegClass::Int, dst, v);
+                            self.push(MInst::Alu {
+                                op: AluOp::Add,
+                                width,
+                                dst: virt(dst),
+                                src: virt(dst),
+                            });
+                            self.emit_flag(inst, 1, Cond::B);
+                        } else {
+                            self.copy(RegClass::Int, dst, v);
+                            self.push(MInst::Shift {
+                                op: ShiftOp::Shl,
+                                width,
+                                dst: virt(dst),
+                                amount: k as u8,
+                            });
+                            let hi = self.int();
+                            self.copy(RegClass::Int, hi, v);
+                            self.push(MInst::Shift {
+                                op: ShiftOp::Shr,
+                                width,
+                                dst: virt(hi),
+                                amount: (bits - k) as u8,
+                            });
+                            self.emit_flag(inst, 1, Cond::Ne);
+                        }
+                    }
+                    return Ok(());
+                }
                 self.push(MInst::Copy {
                     class: RegClass::Int,
                     dst: gpr_reg(Gpr::Rax),
@@ -1213,8 +1414,6 @@ impl Lower<'_> {
     pub fn lower_select(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
         let ty = self.value_type(args[1]);
         let cond_ty = self.value_type(args[0]);
-        let when_true = self.get(args[1])?;
-        let when_false = self.get(args[2])?;
         let fused = match self.defining(args[0]) {
             Some(InstData::Icmp {
                 cond: code,
@@ -1222,6 +1421,31 @@ impl Lower<'_> {
             }) if ty.is_int() && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
             _ => None,
         };
+        if let Some((code, compared)) = fused
+            && ty != Type::I128
+            && let (Some(ct), Some(cf)) = (self.const_of(args[1]), self.const_of(args[2]))
+            && ((ct == 1 && cf == 0) || (ct == 0 && cf == 1))
+        {
+            let flag = self.emit_icmp(code, compared)?;
+            let cond = if ct == 1 { flag } else { flag.invert() };
+            let dst = self.result(inst, 0).one();
+            if ty == Type::I8 {
+                self.push(MInst::Setcc { cond, dst: virt(dst) });
+            } else {
+                let byte = self.int();
+                self.push(MInst::Setcc { cond, dst: virt(byte) });
+                self.push(MInst::Extend {
+                    signed: false,
+                    from: Width::W8,
+                    to: Width::W32,
+                    dst: virt(dst),
+                    src: virt(byte),
+                });
+            }
+            return Ok(());
+        }
+        let when_true = self.get(args[1])?;
+        let when_false = self.get(args[2])?;
         if let Some((code, compared)) = fused {
             let flag = self.emit_icmp(code, compared)?;
             match (self.result(inst, 0), when_true, when_false) {
@@ -1333,17 +1557,22 @@ impl Lower<'_> {
                 });
             }
             (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                self.copy(RegClass::Int, dst, when_false);
+                let (base, alt, cc) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
+                    (when_true, when_false, Cond::E)
+                } else {
+                    (when_false, when_true, Cond::Ne)
+                };
+                self.copy(RegClass::Int, dst, base);
                 self.push(MInst::Test {
                     width: int_width(cond_ty),
                     left: virt(cond),
                     right: virt(cond),
                 });
                 self.push(MInst::Cmov {
-                    cond: Cond::Ne,
+                    cond: cc,
                     width: op_width(ty),
                     dst: virt(dst),
-                    src: virt(when_true),
+                    src: virt(alt),
                 });
             }
             _ => unreachable!("select operands share a shape"),

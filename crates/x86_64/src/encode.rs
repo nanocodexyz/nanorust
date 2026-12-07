@@ -88,6 +88,8 @@ pub struct Encoder {
     pub bytes: Vec<u8>,
     pub relocs: Vec<Reloc>,
     labels: Vec<u32>,
+    label_branch_idx: Vec<u32>,
+    label_align_idx: Vec<u32>,
     fixups: Vec<Fixup>,
     branches: Vec<Branch>,
     removed_before: Vec<u32>,
@@ -188,6 +190,8 @@ impl Encoder {
         self.bytes.clear();
         self.relocs.clear();
         self.labels.clear();
+        self.label_branch_idx.clear();
+        self.label_align_idx.clear();
         self.fixups.clear();
         self.branches.clear();
         self.removed_before.clear();
@@ -202,13 +206,16 @@ impl Encoder {
 
     pub fn label(&mut self) -> Label {
         self.labels.push(LABEL_UNBOUND);
+        self.label_branch_idx.push(0);
+        self.label_align_idx.push(0);
         Label(self.labels.len() as u32 - 1)
     }
 
     pub fn labels_reserve(&mut self, count: u32) {
-        for _ in 0..count {
-            self.labels.push(LABEL_UNBOUND);
-        }
+        let new_len = self.labels.len() + count as usize;
+        self.labels.resize(new_len, LABEL_UNBOUND);
+        self.label_branch_idx.resize(new_len, 0);
+        self.label_align_idx.resize(new_len, 0);
     }
 
     pub fn pad_to(&mut self, align_bytes: u32) {
@@ -259,9 +266,11 @@ impl Encoder {
 
     pub fn bind(&mut self, label: Label) {
         assert!(!self.finished);
-        let slot = &mut self.labels[label.0 as usize];
-        assert!(*slot == LABEL_UNBOUND, "label bound twice");
-        *slot = self.bytes.len() as u32;
+        let idx = label.0 as usize;
+        assert!(self.labels[idx] == LABEL_UNBOUND, "label bound twice");
+        self.labels[idx] = self.bytes.len() as u32;
+        self.label_branch_idx[idx] = self.branches.len() as u32;
+        self.label_align_idx[idx] = self.aligns.len() as u32;
     }
 
     pub fn label_offset(&self, label: Label) -> u32 {
@@ -277,22 +286,23 @@ impl Encoder {
     }
 
     fn removed_until(&self, offset: u32) -> u32 {
+        if self.branches.is_empty() {
+            return 0;
+        }
         let count = self.branches.partition_point(|branch| branch.start < offset);
         self.removed_before[count]
     }
 
     fn added_through(&self, offset: u32) -> u32 {
+        if self.aligns.is_empty() {
+            return 0;
+        }
         let count = self.aligns.partition_point(|align| align.at <= offset);
         self.added_through[count]
     }
 
     fn moved(&self, offset: u32) -> u32 {
         offset - self.removed_until(offset) + self.added_through(offset)
-    }
-
-    fn branch_start(&self, index: usize) -> u32 {
-        let start = self.branches[index].start;
-        start - self.removed_before[index] + self.added_through(start)
     }
 
     fn put(&mut self, byte: u8) {
@@ -1101,11 +1111,19 @@ impl Encoder {
         for branch in &mut self.branches {
             branch.short = true;
         }
+        let align_len = self.aligns.len();
+        let has_aligns = align_len > 0;
+        if !has_aligns && self.bytes.len() <= 127 {
+            self.compute_removed();
+            if self.removed_before.last().copied().unwrap_or(0) != 0 {
+                self.rebuild();
+            }
+            return;
+        }
         loop {
             self.compute_removed();
             let mut changed = false;
             let mut align_cursor = 0usize;
-            let align_len = self.aligns.len();
             for index in 0..self.branches.len() {
                 let branch = self.branches[index];
                 if !branch.short {
@@ -1115,7 +1133,20 @@ impl Encoder {
                     align_cursor += 1;
                 }
                 let start = branch.start - self.removed_before[index] + self.added_through[align_cursor];
-                let target = self.moved(self.target_offset(branch.label));
+                let lbl = branch.label.0 as usize;
+                let raw_target = self.labels[lbl];
+                assert!(raw_target != LABEL_UNBOUND, "branch to an unbound label");
+                let b_idx = self.label_branch_idx[lbl] as usize;
+                let added_at = if has_aligns {
+                    let mut a_idx = self.label_align_idx[lbl] as usize;
+                    while a_idx < align_len && self.aligns[a_idx].at <= raw_target {
+                        a_idx += 1;
+                    }
+                    self.added_through[a_idx]
+                } else {
+                    0
+                };
+                let target = raw_target - self.removed_before[b_idx] + added_at;
                 let rel = target as i64 - (start + BRANCH_SHORT_BYTES) as i64;
                 if !fits_i8(rel) {
                     self.branches[index].short = false;
@@ -1177,9 +1208,33 @@ impl Encoder {
         bytes.extend_from_slice(&old[cursor..]);
         assert!(bytes.len() == old.len() + added - self.removed_before.last().copied().unwrap_or(0) as usize);
         self.scratch = std::mem::replace(&mut self.bytes, bytes);
+        let b_len = self.branches.len();
+        let a_len = self.aligns.len();
+        let has_aligns = a_len > 0;
+        let mut b_cur = 0usize;
+        let mut a_cur = 0usize;
         for index in 0..self.relocs.len() {
             let offset = self.relocs[index].offset;
-            self.relocs[index].offset = self.moved(offset);
+            if b_cur > 0 && self.branches[b_cur - 1].start >= offset {
+                b_cur = self.branches[..b_cur].partition_point(|b| b.start < offset);
+            } else {
+                while b_cur < b_len && self.branches[b_cur].start < offset {
+                    b_cur += 1;
+                }
+            }
+            let added_at = if has_aligns {
+                if a_cur > 0 && self.aligns[a_cur - 1].at > offset {
+                    a_cur = self.aligns[..a_cur].partition_point(|a| a.at <= offset);
+                } else {
+                    while a_cur < a_len && self.aligns[a_cur].at <= offset {
+                        a_cur += 1;
+                    }
+                }
+                self.added_through[a_cur]
+            } else {
+                0
+            };
+            self.relocs[index].offset = offset - self.removed_before[b_cur] + added_at;
         }
         for index in 0..self.fixups.len() {
             let fixup = self.fixups[index];
@@ -1189,15 +1244,30 @@ impl Encoder {
         for index in 0..self.labels.len() {
             let offset = self.labels[index];
             if offset != LABEL_UNBOUND {
-                self.labels[index] = self.moved(offset);
+                let b_idx = self.label_branch_idx[index] as usize;
+                let added_at = if has_aligns {
+                    let mut a_idx = self.label_align_idx[index] as usize;
+                    while a_idx < a_len && self.aligns[a_idx].at <= offset {
+                        a_idx += 1;
+                    }
+                    self.added_through[a_idx]
+                } else {
+                    0
+                };
+                self.labels[index] = offset - self.removed_before[b_idx] + added_at;
             }
         }
     }
 
     fn patch(&mut self) {
+        let align_len = self.aligns.len();
+        let mut align_cursor = 0usize;
         for index in 0..self.branches.len() {
             let branch = self.branches[index];
-            let start = self.branch_start(index);
+            while align_cursor < align_len && self.aligns[align_cursor].at <= branch.start {
+                align_cursor += 1;
+            }
+            let start = branch.start - self.removed_before[index] + self.added_through[align_cursor];
             let target = self.target_offset(branch.label) as i64;
             if branch.short {
                 let rel = target - (start + BRANCH_SHORT_BYTES) as i64;

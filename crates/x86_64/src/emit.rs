@@ -37,6 +37,7 @@ pub struct Mirrors {
     zext16: PRegSet,
     zext32: PRegSet,
     flags: Option<(PReg, Width, bool)>,
+    setcc_flags: Option<(PReg, Cond)>,
     last_store: Option<(u32, i32, PReg, StoreKind)>,
 }
 
@@ -52,6 +53,7 @@ impl Mirrors {
             zext16: PRegSet::EMPTY,
             zext32: PRegSet::EMPTY,
             flags: None,
+            setcc_flags: None,
             last_store: None,
         }
     }
@@ -70,6 +72,7 @@ impl Mirrors {
         self.zext16 = PRegSet::EMPTY;
         self.zext32 = PRegSet::EMPTY;
         self.flags = None;
+        self.setcc_flags = None;
         self.last_store = None;
     }
 
@@ -150,6 +153,11 @@ impl Mirrors {
         {
             self.flags = None;
         }
+        if let Some((sreg, _)) = self.setcc_flags
+            && sreg == preg
+        {
+            self.setcc_flags = None;
+        }
         if let Some((_, _, held, _)) = self.last_store
             && held == preg
         {
@@ -184,6 +192,11 @@ impl Mirrors {
             && (mask & (1u64 << freg.index())) != 0
         {
             self.flags = None;
+        }
+        if let Some((sreg, _)) = self.setcc_flags
+            && (mask & (1u64 << sreg.index())) != 0
+        {
+            self.setcc_flags = None;
         }
         if let Some((_, _, held, _)) = self.last_store
             && (mask & (1u64 << held.index())) != 0
@@ -262,6 +275,7 @@ impl Mirrors {
                     self.zext16.insert(d);
                     self.zext32.insert(d);
                     self.flags = None;
+                    self.setcc_flags = None;
                 } else {
                     let effective = if width == Width::W64 { imm } else { imm as u32 as i64 };
                     if (0..=u32::MAX as i64).contains(&effective) {
@@ -325,8 +339,14 @@ impl Mirrors {
                     }
                 }
             }
+            MInst::Setcc {
+                cond,
+                dst: Reg::Physical(d),
+            } => {
+                self.forget(d);
+                self.setcc_flags = Some((d, cond));
+            }
             MInst::Lea { dst: Reg::Physical(d), .. }
-            | MInst::Setcc { dst: Reg::Physical(d), .. }
             | MInst::FloatLoad { dst: Reg::Physical(d), .. }
             | MInst::VectorLoad { dst: Reg::Physical(d), .. }
             | MInst::CvtIntToFloat { dst: Reg::Physical(d), .. }
@@ -346,9 +366,24 @@ impl Mirrors {
             MInst::Cmov {
                 width,
                 dst: Reg::Physical(d),
+                src: Reg::Physical(s),
                 ..
+            } => {
+                let both_z8 = self.zext8.contains(d) && self.zext8.contains(s);
+                let both_z16 = self.zext16.contains(d) && self.zext16.contains(s);
+                let both_z32 = width == Width::W32 || (self.zext32.contains(d) && self.zext32.contains(s));
+                self.forget(d);
+                if both_z8 {
+                    self.zext8.insert(d);
+                }
+                if both_z16 {
+                    self.zext16.insert(d);
+                }
+                if both_z32 {
+                    self.zext32.insert(d);
+                }
             }
-            | MInst::Bswap {
+            MInst::Bswap {
                 width,
                 dst: Reg::Physical(d),
             }
@@ -376,19 +411,57 @@ impl Mirrors {
                 op,
                 width,
                 dst: Reg::Physical(d),
-                ..
+                src: Reg::Physical(s),
+            } => {
+                self.setcc_flags = None;
+                if op == AluOp::Cmp {
+                    self.flags = None;
+                } else {
+                    let keep_z8 =
+                        op == AluOp::And && matches!(width, Width::W32 | Width::W64) && (self.zext8.contains(d) || self.zext8.contains(s));
+                    let keep_z16 = op == AluOp::And
+                        && matches!(width, Width::W32 | Width::W64)
+                        && (self.zext16.contains(d) || self.zext16.contains(s));
+                    let keep_z32 = width == Width::W32
+                        || (op == AluOp::And && width == Width::W64 && (self.zext32.contains(d) || self.zext32.contains(s)));
+                    self.forget(d);
+                    if keep_z8 {
+                        self.zext8.insert(d);
+                    }
+                    if keep_z16 {
+                        self.zext16.insert(d);
+                    }
+                    if keep_z32 {
+                        self.zext32.insert(d);
+                    }
+                    self.flags = match op {
+                        AluOp::And | AluOp::Or | AluOp::Xor => Some((d, width, true)),
+                        AluOp::Add | AluOp::Sub => Some((d, width, false)),
+                        _ => None,
+                    };
+                }
             }
-            | MInst::AluMem {
+            MInst::AluMem {
                 op,
                 width,
                 dst: Reg::Physical(d),
                 ..
             } => {
+                self.setcc_flags = None;
                 if op == AluOp::Cmp {
                     self.flags = None;
                 } else {
+                    let keep_z8 = op == AluOp::And && matches!(width, Width::W32 | Width::W64) && self.zext8.contains(d);
+                    let keep_z16 = op == AluOp::And && matches!(width, Width::W32 | Width::W64) && self.zext16.contains(d);
+                    let keep_z32 = width == Width::W32 || (op == AluOp::And && width == Width::W64 && self.zext32.contains(d));
                     self.forget(d);
-                    if width == Width::W32 {
+                    if keep_z8 {
+                        self.zext8.insert(d);
+                    }
+                    if keep_z16 {
+                        self.zext16.insert(d);
+                    }
+                    if keep_z32 {
                         self.zext32.insert(d);
                     }
                     self.flags = match op {
@@ -404,10 +477,23 @@ impl Mirrors {
                 dst: Reg::Physical(d),
                 imm,
             } => {
+                self.setcc_flags = None;
                 if op == AluOp::Cmp {
                     self.flags = if imm == 0 { Some((d, width, true)) } else { None };
                 } else {
+                    let prev_z8 = op == AluOp::And && matches!(width, Width::W32 | Width::W64) && self.zext8.contains(d);
+                    let prev_z16 = op == AluOp::And && matches!(width, Width::W32 | Width::W64) && self.zext16.contains(d);
+                    let prev_z32 = op == AluOp::And && width == Width::W64 && self.zext32.contains(d);
                     self.forget(d);
+                    if prev_z8 {
+                        self.zext8.insert(d);
+                    }
+                    if prev_z16 {
+                        self.zext16.insert(d);
+                    }
+                    if prev_z32 {
+                        self.zext32.insert(d);
+                    }
                     if op == AluOp::And && matches!(width, Width::W32 | Width::W64) && imm >= 0 {
                         self.zext32.insert(d);
                         if imm <= 0xffff {
@@ -431,10 +517,12 @@ impl Mirrors {
                 left: Reg::Physical(l),
                 right: Reg::Physical(r),
             } => {
+                self.setcc_flags = None;
                 self.flags = if l == r { Some((l, width, true)) } else { None };
             }
             MInst::TestImm { .. } | MInst::CmpMemImm { .. } | MInst::Ucomi { .. } | MInst::Std | MInst::Cld => {
                 self.flags = None;
+                self.setcc_flags = None;
             }
             MInst::Shift {
                 op,
@@ -442,7 +530,20 @@ impl Mirrors {
                 dst: Reg::Physical(d),
                 amount,
             } => {
+                let shr_wide = op == ShiftOp::Shr && matches!(width, Width::W32 | Width::W64);
+                let prev_z8 = shr_wide && self.zext8.contains(d);
+                let prev_z16 = shr_wide && self.zext16.contains(d);
+                let prev_z32 = shr_wide && self.zext32.contains(d);
                 self.forget(d);
+                if prev_z8 {
+                    self.zext8.insert(d);
+                }
+                if prev_z16 {
+                    self.zext16.insert(d);
+                }
+                if prev_z32 {
+                    self.zext32.insert(d);
+                }
                 if width == Width::W32 {
                     self.zext32.insert(d);
                     if op == ShiftOp::Shr && amount >= 16 {
@@ -465,6 +566,9 @@ impl Mirrors {
                 } else {
                     None
                 };
+                if amount != 0 {
+                    self.setcc_flags = None;
+                }
             }
             MInst::Unary {
                 op,
@@ -475,7 +579,12 @@ impl Mirrors {
                 if width == Width::W32 {
                     self.zext32.insert(d);
                 }
-                self.flags = if op == UnaryOp::Neg { Some((d, width, false)) } else { None };
+                if op == UnaryOp::Neg {
+                    self.flags = Some((d, width, false));
+                    self.setcc_flags = None;
+                } else {
+                    self.flags = None;
+                }
             }
             MInst::ShiftCl {
                 width,
@@ -517,19 +626,23 @@ impl Mirrors {
                     self.zext32.insert(d);
                 }
                 self.flags = None;
+                self.setcc_flags = None;
             }
             MInst::Call { clobbers, defs, .. } => {
                 self.last_store = None;
                 self.flags = None;
+                self.setcc_flags = None;
                 self.forget_mask(clobbers.0 | defs.0);
             }
             MInst::TlsGetAddr { clobbers, .. } => {
                 self.last_store = None;
                 self.flags = None;
+                self.setcc_flags = None;
                 self.forget_mask(clobbers.0 | (1u64 << crate::minst::gpr_preg(Gpr::Rax).index()));
             }
             _ => {
                 self.flags = None;
+                self.setcc_flags = None;
                 self.last_store = None;
                 let mut copy = *inst;
                 let mut mask = inst.clobbers().0;
@@ -600,7 +713,23 @@ fn refill<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
     vector.resize(len, value);
 }
 
-fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], s: &mut EmitScratch) {
+fn same_u32_multiset(a: &mut Vec<u32>, b: &mut Vec<u32>) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    match a.len() {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => (a[0] == b[0] && a[1] == b[1]) || (a[0] == b[1] && a[1] == b[0]),
+        _ => {
+            a.sort_unstable();
+            b.sort_unstable();
+            a == b
+        }
+    }
+}
+
+fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing_pads: bool, s: &mut EmitScratch) {
     let count = func.blocks.len();
     let position = std::mem::take(&mut s.position);
     let forward = std::mem::take(&mut s.forward);
@@ -621,11 +750,13 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], s: &mut Emi
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
-        for inst in block.insts_start..block.insts_end {
-            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
-                && landing_pad != LANDING_PAD_NONE
-            {
-                referenced[landing_pad as usize] = true;
+        if has_landing_pads {
+            for inst in block.insts_start..block.insts_end {
+                if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                    && landing_pad != LANDING_PAD_NONE
+                {
+                    referenced[landing_pad as usize] = true;
+                }
             }
         }
         let terminator = &func.insts[block.insts_end as usize - 1];
@@ -633,9 +764,7 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], s: &mut Emi
         terminator.branch_targets(&mut targets);
         edges.clear();
         edges.extend(func.block_edges(index as u32).iter().map(|edge| edge.block));
-        edges.sort_unstable();
-        targets.sort_unstable();
-        plain[index] = edges == targets && !terminator.has_table_targets();
+        plain[index] = !terminator.has_table_targets() && same_u32_multiset(&mut edges, &mut targets);
         if !plain[index] {
             for &successor in &edges {
                 referenced[successor as usize] = true;
@@ -704,8 +833,17 @@ fn duplicable(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -
                 | MInst::Cmov { .. }
         )
     });
+    if !simple {
+        return false;
+    }
+    if allocation.edits.is_empty() {
+        return true;
+    }
     let first_edit = allocation.edits.partition_point(|edit| edit.inst < last);
-    simple && !allocation.edits[first_edit..].iter().any(|edit| edit.inst == last && edit.after)
+    !allocation.edits[first_edit..]
+        .iter()
+        .take_while(|edit| edit.inst == last)
+        .any(|edit| edit.after)
 }
 
 fn tail_duplicates(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut EmitScratch) {
@@ -748,6 +886,7 @@ fn emit_insts(
     let dup_fallthrough = armed(Canary::X86TailDuplicateFallthrough);
     let allocation = code.allocation;
     let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < insts.0);
+    let mut override_jcc: Option<Cond> = None;
     for inst in insts.0..insts.1 {
         let edit_first = edit_cursor;
         while edit_cursor < allocation.edits.len() && allocation.edits[edit_cursor].inst == inst {
@@ -783,9 +922,13 @@ fn emit_insts(
             cursor += 1;
         });
         assert!(cursor == pregs.len(), "operand order is stable");
+        let jcc_cond_override = override_jcc.take();
         match &mut physical {
             MInst::Jmp { target } => *target = code.forward[*target as usize],
             MInst::Jcc { cond, taken, not_taken } => {
+                if let Some(new_cond) = jcc_cond_override {
+                    *cond = new_cond;
+                }
                 *taken = code.forward[*taken as usize];
                 *not_taken = code.forward[*not_taken as usize];
                 if next_block != Some(*taken) && next_block != Some(*not_taken) {
@@ -807,7 +950,8 @@ fn emit_insts(
                 src: Reg::Physical(src_p),
                 ..
             } => {
-                if dst_p != src_p && !mirrors.is_alias(dst_p, src_p) {
+                if dst_p != src_p && !mirrors.is_alias(dst_p, src_p) && !(mirrors.zeroed.contains(dst_p) && mirrors.zeroed.contains(src_p))
+                {
                     emitter.inst(&physical, next_block);
                     if !keeps_defs {
                         mirrors.record_copy(dst_p, src_p);
@@ -839,28 +983,49 @@ fn emit_insts(
                 dst: Reg::Physical(dst_p),
                 src: Reg::Physical(src_p),
                 ..
-            } if (dst_p == src_p || mirrors.is_alias(dst_p, src_p)) && mirrors.is_zext(src_p, from) => {}
+            } if mirrors.is_zext(src_p, from) => {
+                if dst_p != src_p && !mirrors.is_alias(dst_p, src_p) {
+                    emitter.put(Inst::MovRR {
+                        width: Width::W32,
+                        dst: preg_gpr(dst_p),
+                        src: preg_gpr(src_p),
+                    });
+                    if !keeps_defs {
+                        mirrors.record_copy(dst_p, src_p);
+                    }
+                }
+            }
             MInst::Test {
                 width,
                 left: Reg::Physical(l),
                 right: Reg::Physical(r),
             } if l == r => {
+                let next_jcc = if inst + 1 < insts.1 && copied == BLOCK_NONE {
+                    match code.func.insts[inst as usize + 1] {
+                        MInst::Jcc {
+                            cond: c @ (Cond::E | Cond::Ne),
+                            ..
+                        } => Some(c),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let redundant = match mirrors.flags {
                     Some((freg, fw, true)) if freg == l && fw == width => true,
-                    Some((freg, fw, false)) if freg == l && fw == width => {
-                        inst + 1 < insts.1
-                            && copied == BLOCK_NONE
-                            && matches!(
-                                code.func.insts[inst as usize + 1],
-                                MInst::Jcc {
-                                    cond: Cond::E | Cond::Ne,
-                                    ..
-                                }
-                            )
-                    }
+                    Some((freg, fw, false)) if freg == l && fw == width => next_jcc.is_some(),
+                    Some((freg, fw, _)) if freg == l && fw > width && mirrors.is_zext(l, width) => next_jcc.is_some(),
                     _ => false,
                 };
-                if !redundant {
+                if redundant {
+                } else if width == Width::W8
+                    && let Some(jcc_cond) = next_jcc
+                    && let Some((sreg, cc)) = mirrors.setcc_flags
+                    && sreg == l
+                    && !inst_edits.iter().any(|edit| edit.after)
+                {
+                    override_jcc = Some(if jcc_cond == Cond::Ne { cc } else { cc.invert() });
+                } else {
                     emitter.inst(&physical, next_block);
                     mirrors.after_inst(&physical, keeps_defs);
                 }
@@ -1013,7 +1178,15 @@ fn emit_insts(
                     | MInst::JumpTable { .. }
                     | MInst::TlsGetAddr { .. }
             );
-        let next_edits = if next_is_simple { allocation.inst_edits(next_inst) } else { &[] };
+        let next_edits = if next_is_simple && edit_cursor < allocation.edits.len() {
+            let mut next_end = edit_cursor;
+            while next_end < allocation.edits.len() && allocation.edits[next_end].inst == next_inst {
+                next_end += 1;
+            }
+            &allocation.edits[edit_cursor..next_end]
+        } else {
+            &[]
+        };
         for edit in inst_edits.iter().filter(|edit| edit.after) {
             if next_is_simple
                 && let (Location::Reg(from_reg), Location::Slot(slot)) = (edit.from, edit.to)
@@ -1046,22 +1219,32 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     }
     refill(&mut s.loop_succs, count, [u32::MAX; 2]);
     refill(&mut s.loop_succ_len, count, 0);
+    let mut has_backward = false;
     for (index, block) in func.blocks.iter().enumerate() {
         match func.insts[block.insts_end as usize - 1] {
             MInst::Jmp { target } => {
                 let t = forward[target as usize];
+                if t as usize <= index {
+                    has_backward = true;
+                }
                 s.loop_succs[index][0] = t;
                 s.loop_succ_len[index] = 1;
             }
             MInst::Jcc { taken, not_taken, .. } => {
                 let a = forward[not_taken as usize];
                 let b = forward[taken as usize];
+                if a as usize <= index || b as usize <= index {
+                    has_backward = true;
+                }
                 s.loop_succs[index][0] = a;
                 s.loop_succs[index][1] = b;
                 s.loop_succ_len[index] = 2;
             }
             _ => {}
         }
+    }
+    if !has_backward {
+        return false;
     }
     refill(&mut s.loop_state, count, 0);
     s.loop_stack.clear();
@@ -1172,50 +1355,59 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], s: &mut Em
     true
 }
 
-fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], s: &mut EmitScratch) {
+fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pads: bool, s: &mut EmitScratch) {
     let count = func.blocks.len();
     let forward = std::mem::take(&mut s.forward);
     let mut cold = std::mem::take(&mut s.cold);
     refill(&mut cold, count, false);
+    let mut any_cold = false;
     for (index, flag) in cold_blocks.iter().enumerate() {
         if index < count && *flag {
             cold[index] = true;
+            any_cold = true;
         }
     }
-    let mut targets = std::mem::take(&mut s.targets);
-    for block in &func.blocks {
-        for inst in block.insts_start..block.insts_end {
-            if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
-                && landing_pad != LANDING_PAD_NONE
-            {
-                cold[landing_pad as usize] = true;
+    if has_landing_pads {
+        for block in &func.blocks {
+            for inst in block.insts_start..block.insts_end {
+                if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                    && landing_pad != LANDING_PAD_NONE
+                {
+                    cold[landing_pad as usize] = true;
+                    any_cold = true;
+                }
             }
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
         if matches!(func.insts[block.insts_end as usize - 1], MInst::Trap) {
             cold[index] = true;
+            any_cold = true;
         }
     }
-    for _ in 0..8 {
-        let mut changed = false;
-        for index in (1..count).rev() {
-            if cold[index] {
-                continue;
+    if any_cold {
+        for _ in 0..8 {
+            let mut changed = false;
+            for index in (1..count).rev() {
+                if cold[index] {
+                    continue;
+                }
+                let block = func.blocks[index];
+                let all_cold = match func.insts[block.insts_end as usize - 1] {
+                    MInst::Jmp { target } => cold[forward[target as usize] as usize],
+                    MInst::Jcc { taken, not_taken, .. } => {
+                        cold[forward[taken as usize] as usize] && cold[forward[not_taken as usize] as usize]
+                    }
+                    _ => false,
+                };
+                if all_cold {
+                    cold[index] = true;
+                    changed = true;
+                }
             }
-            let block = func.blocks[index];
-            let all_cold = match func.insts[block.insts_end as usize - 1] {
-                MInst::Jmp { target } => cold[forward[target as usize] as usize],
-                MInst::Jcc { taken, not_taken, .. } => cold[forward[taken as usize] as usize] && cold[forward[not_taken as usize] as usize],
-                _ => false,
-            };
-            if all_cold {
-                cold[index] = true;
-                changed = true;
+            if !changed {
+                break;
             }
-        }
-        if !changed {
-            break;
         }
     }
     for index in 1..count {
@@ -1298,31 +1490,41 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], s: &mut EmitScr
         loop {
             placed[current as usize] = true;
             order.push(current);
-            last_header = loop_header[current as usize];
+            if has_loops {
+                last_header = loop_header[current as usize];
+            }
             let block = func.blocks[current as usize];
-            targets.clear();
-            match func.insts[block.insts_end as usize - 1] {
-                MInst::Jmp { target } => targets.push(forward[target as usize]),
+            let next = match func.insts[block.insts_end as usize - 1] {
+                MInst::Jmp { target } => {
+                    let t = forward[target as usize];
+                    if !placed[t as usize] && cold[t as usize] == cold_pass {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                }
                 MInst::Jcc { taken, not_taken, .. } => {
                     let a = forward[not_taken as usize];
                     let b = forward[taken as usize];
-                    let cur_hdr = loop_header[current as usize];
-                    let score_a = (loop_depth[a as usize], loop_header[a as usize] == cur_hdr);
-                    let score_b = (loop_depth[b as usize], loop_header[b as usize] == cur_hdr);
-                    if score_b > score_a {
-                        targets.push(b);
-                        targets.push(a);
+                    let (first, second) = if has_loops {
+                        let cur_hdr = loop_header[current as usize];
+                        let score_a = (loop_depth[a as usize], loop_header[a as usize] == cur_hdr);
+                        let score_b = (loop_depth[b as usize], loop_header[b as usize] == cur_hdr);
+                        if score_b > score_a { (b, a) } else { (a, b) }
                     } else {
-                        targets.push(a);
-                        targets.push(b);
+                        (a, b)
+                    };
+                    if !placed[first as usize] && cold[first as usize] == cold_pass {
+                        Some(first)
+                    } else if !placed[second as usize] && cold[second as usize] == cold_pass {
+                        Some(second)
+                    } else {
+                        None
                     }
                 }
-                _ => {}
-            }
-            let Some(&next) = targets
-                .iter()
-                .find(|target| !placed[**target as usize] && cold[**target as usize] == cold_pass)
-            else {
+                _ => None,
+            };
+            let Some(next) = next else {
                 break;
             };
             current = next;
@@ -1330,7 +1532,6 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], s: &mut EmitScr
     }
     s.forward = forward;
     s.cold = cold;
-    s.targets = targets;
     s.placed = placed;
     s.order = order;
 }
@@ -2287,6 +2488,8 @@ fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation, s: &m
     let mut direct = std::mem::take(&mut s.direct);
     direct.clear();
     direct.extend(0..count as u32);
+    let edits = allocation.edits.as_slice();
+    let mut edit_cursor = 0usize;
     for (index, block) in func.blocks.iter().enumerate() {
         if block.insts_end <= block.insts_start {
             continue;
@@ -2298,13 +2501,22 @@ fn forwarding_targets(func: &MachFunction<MInst>, allocation: &Allocation, s: &m
         if target as usize == index {
             continue;
         }
-        let mut empty = allocation.inst_edits(last).iter().all(|edit| edit.from == edit.to);
-        if empty {
-            for inst in block.insts_start..last {
-                if !allocation.inst_edits(inst).iter().all(|edit| edit.from == edit.to) {
+        let mut empty = true;
+        if !edits.is_empty() {
+            while edit_cursor < edits.len() && edits[edit_cursor].inst < block.insts_start {
+                edit_cursor += 1;
+            }
+            let mut scan = edit_cursor;
+            while scan < edits.len() && edits[scan].inst <= last {
+                if edits[scan].from != edits[scan].to {
                     empty = false;
                     break;
                 }
+                scan += 1;
+            }
+        }
+        if empty {
+            for inst in block.insts_start..last {
                 match func.insts[inst as usize] {
                     MInst::Copy { .. } => {
                         let pregs = allocation.inst_pregs(inst);
@@ -2379,15 +2591,26 @@ pub fn emit_function(
     if !scratch.stencil {
         emitter.prologue(cfi);
     }
-    forwarding_targets(func, allocation, scratch);
-    block_order(func, &lowered.cold_blocks, scratch);
-    refill(&mut scratch.position, func.blocks.len(), 0);
-    for at in 0..scratch.order.len() {
-        let block = scratch.order[at];
-        scratch.position[block as usize] = at as u32;
+    if func.blocks.len() == 1 {
+        refill(&mut scratch.forward, 1, 0);
+        refill(&mut scratch.order, 1, 0);
+        refill(&mut scratch.position, 1, 0);
+        refill(&mut scratch.cold, 1, false);
+        refill(&mut scratch.loop_heads, 1, false);
+        refill(&mut scratch.duplicate, 1, BLOCK_NONE);
+        refill(&mut scratch.inherit, 1, BLOCK_NONE);
+        refill(&mut scratch.heirs, 1, 0);
+    } else {
+        forwarding_targets(func, allocation, scratch);
+        block_order(func, &lowered.cold_blocks, lowered.has_landing_pads, scratch);
+        refill(&mut scratch.position, func.blocks.len(), 0);
+        for at in 0..scratch.order.len() {
+            let block = scratch.order[at];
+            scratch.position[block as usize] = at as u32;
+        }
+        tail_duplicates(func, allocation, scratch);
+        inherited_states(func, tables, lowered.has_landing_pads, scratch);
     }
-    tail_duplicates(func, allocation, scratch);
-    inherited_states(func, tables, scratch);
     let forward = std::mem::take(&mut scratch.forward);
     let order = std::mem::take(&mut scratch.order);
     let inherit = std::mem::take(&mut scratch.inherit);

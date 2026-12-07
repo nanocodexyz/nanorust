@@ -1374,9 +1374,58 @@ impl Lower<'_> {
         Some(value as u32)
     }
 
-    fn inline_copy(&mut self, dst: Value, src: Value, len: u32) -> Lowered<()> {
+    fn inline_copy(&mut self, dst: Value, src: Value, len: u32, may_overlap: bool) -> Lowered<()> {
         let dst = self.amode(dst, 0)?;
         let src = self.amode(src, 0)?;
+        if !may_overlap && len > 32 {
+            let mut offset = 0u32;
+            while len - offset >= 32 {
+                let a = self.float();
+                let b = self.float();
+                self.push(MInst::VectorLoad {
+                    dst: virt(a),
+                    src: Self::offset_amode(src, offset as i32),
+                });
+                self.push(MInst::VectorLoad {
+                    dst: virt(b),
+                    src: Self::offset_amode(src, (offset + 16) as i32),
+                });
+                self.push(MInst::VectorStore {
+                    src: virt(a),
+                    dst: Self::offset_amode(dst, offset as i32),
+                });
+                self.push(MInst::VectorStore {
+                    src: virt(b),
+                    dst: Self::offset_amode(dst, (offset + 16) as i32),
+                });
+                offset += 32;
+            }
+            if len - offset >= 16 {
+                let a = self.float();
+                self.push(MInst::VectorLoad {
+                    dst: virt(a),
+                    src: Self::offset_amode(src, offset as i32),
+                });
+                self.push(MInst::VectorStore {
+                    src: virt(a),
+                    dst: Self::offset_amode(dst, offset as i32),
+                });
+                offset += 16;
+            }
+            if offset < len {
+                let tail = len - 16;
+                let a = self.float();
+                self.push(MInst::VectorLoad {
+                    dst: virt(a),
+                    src: Self::offset_amode(src, tail as i32),
+                });
+                self.push(MInst::VectorStore {
+                    src: virt(a),
+                    dst: Self::offset_amode(dst, tail as i32),
+                });
+            }
+            return Ok(());
+        }
         let mut chunks = std::mem::take(&mut self.s.chunks);
         chunks.clear();
         let mut offset = 0u32;
@@ -1495,32 +1544,62 @@ impl Lower<'_> {
                     dst: virt(pattern),
                     src: virt(ones),
                 });
+                if len >= 32 {
+                    let vec = self.float();
+                    self.push(MInst::MovToXmm {
+                        width: Width::W64,
+                        dst: virt(vec),
+                        src: virt(pattern),
+                    });
+                    self.push(MInst::Punpcklqdq {
+                        dst: virt(vec),
+                        src: virt(vec),
+                    });
+                    while len - offset >= 16 {
+                        self.push(MInst::VectorStore {
+                            src: virt(vec),
+                            dst: Self::offset_amode(dst, offset as i32),
+                        });
+                        offset += 16;
+                    }
+                    if offset < len {
+                        self.push(MInst::VectorStore {
+                            src: virt(vec),
+                            dst: Self::offset_amode(dst, (len - 16) as i32),
+                        });
+                    }
+                    return Ok(());
+                }
             }
         }
         while offset < len {
             let rest = len - offset;
-            let (size, width) = if rest >= 8 {
-                (8, Width::W64)
+            let (chunk_offset, size, width) = if rest >= 8 {
+                (offset, 8, Width::W64)
+            } else if len > 8 && !rest.is_power_of_two() {
+                (len - 8, 8, Width::W64)
             } else if rest >= 4 {
-                (4, Width::W32)
+                (offset, 4, Width::W32)
+            } else if len > 4 && !rest.is_power_of_two() {
+                (len - 4, 4, Width::W32)
             } else if rest >= 2 {
-                (2, Width::W16)
+                (offset, 2, Width::W16)
             } else {
-                (1, Width::W8)
+                (offset, 1, Width::W8)
             };
             self.push(MInst::Store {
                 width,
                 src: virt(pattern),
-                dst: Self::offset_amode(dst, offset as i32),
+                dst: Self::offset_amode(dst, chunk_offset as i32),
             });
-            offset += size;
+            offset = chunk_offset + size;
         }
         Ok(())
     }
 
     fn lower_memcpy(&mut self, args: [Value; 3]) -> Lowered<()> {
         if let Some(len) = self.inline_length(args[2], INLINE_COPY_BYTES_MAX) {
-            return self.inline_copy(args[0], args[1], len);
+            return self.inline_copy(args[0], args[1], len, false);
         }
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
@@ -1550,7 +1629,7 @@ impl Lower<'_> {
 
     fn lower_memmove(&mut self, args: [Value; 3]) -> Lowered<()> {
         if let Some(len) = self.inline_length(args[2], INLINE_COPY_BYTES_MAX) {
-            return self.inline_copy(args[0], args[1], len);
+            return self.inline_copy(args[0], args[1], len, true);
         }
         let dst = self.get_one(args[0])?;
         let src = self.get_one(args[1])?;
