@@ -124,9 +124,19 @@ pub enum MInst {
         slot: u32,
         offset: i64,
     },
+    SlotZero {
+        op: MemOp,
+        slot: u32,
+        offset: i64,
+    },
     ArgMem {
         op: MemOp,
         rt: Reg,
+        offset: u32,
+        incoming: bool,
+    },
+    ArgAddr {
+        dst: Reg,
         offset: u32,
         incoming: bool,
     },
@@ -184,6 +194,13 @@ pub enum MInst {
         taken: u32,
         not_taken: u32,
     },
+    TbzJump {
+        nonzero: bool,
+        rt: Reg,
+        bit: u8,
+        taken: u32,
+        not_taken: u32,
+    },
     Ret {
         uses: PRegSet,
     },
@@ -211,8 +228,9 @@ impl MInst {
                 f(dst, Def);
                 f(src, Use);
             }
-            MInst::SymAddr { dst, .. } | MInst::SlotAddr { dst, .. } => f(dst, Def),
+            MInst::SymAddr { dst, .. } | MInst::SlotAddr { dst, .. } | MInst::ArgAddr { dst, .. } => f(dst, Def),
             MInst::SlotMem { op, rt, .. } | MInst::ArgMem { op, rt, .. } => f(rt, if op.info().load { Def } else { Use }),
+            MInst::SlotZero { .. } => {}
             MInst::RmwLoop {
                 old,
                 temp,
@@ -258,7 +276,7 @@ impl MInst {
                 let mut reg = int_reg(0);
                 f(&mut reg, Def);
             }
-            MInst::CbzJump { rt, .. } => f(rt, Use),
+            MInst::CbzJump { rt, .. } | MInst::TbzJump { rt, .. } => f(rt, Use),
             MInst::Jump { .. } | MInst::CondJump { .. } | MInst::Trap => {}
         }
     }
@@ -288,7 +306,9 @@ impl MachInst for MInst {
         match self {
             MInst::Jump { target } => targets.push(*target),
             MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => targets.push(*landing_pad),
-            MInst::CondJump { taken, not_taken, .. } | MInst::CbzJump { taken, not_taken, .. } => {
+            MInst::CondJump { taken, not_taken, .. }
+            | MInst::CbzJump { taken, not_taken, .. }
+            | MInst::TbzJump { taken, not_taken, .. } => {
                 targets.push(*taken);
                 targets.push(*not_taken);
             }
@@ -299,7 +319,7 @@ impl MachInst for MInst {
     fn is_terminator(&self) -> bool {
         matches!(
             self,
-            MInst::Jump { .. } | MInst::CondJump { .. } | MInst::CbzJump { .. } | MInst::Ret { .. } | MInst::Trap
+            MInst::Jump { .. } | MInst::CondJump { .. } | MInst::CbzJump { .. } | MInst::TbzJump { .. } | MInst::Ret { .. } | MInst::Trap
         )
     }
 }

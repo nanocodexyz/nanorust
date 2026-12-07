@@ -19,6 +19,7 @@ pub enum ArgLoc {
     Float(u8),
     Stack { offset: u32 },
     StackPair { offset: u32 },
+    ByVal { offset: u32, size: u32 },
 }
 
 fn stack_slot(abi: Abi, stack: &mut u32, ty: Type) -> u32 {
@@ -52,8 +53,14 @@ pub fn classify_params(abi: Abi, params: &[AbiParam], variadic: Option<u32>, loc
             });
             continue;
         }
-        if let ParamKind::ByVal { .. } = param.kind {
-            return unsupported("byval parameter");
+        if let ParamKind::ByVal { size, align } = param.kind {
+            if align > crate::lower::SLOT_ALIGN_MAX_BYTES {
+                return unsupported(format!("byval parameter aligned to {align} bytes"));
+            }
+            stack = stack.next_multiple_of(align.max(8));
+            locs.push(ArgLoc::ByVal { offset: stack, size });
+            stack += size.next_multiple_of(8);
+            continue;
         }
         if param.kind == ParamKind::Sret {
             if param.ty != Type::Ptr && param.ty != Type::I64 {

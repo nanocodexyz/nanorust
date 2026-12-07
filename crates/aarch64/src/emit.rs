@@ -45,6 +45,7 @@ impl Frame {
         slots: &[(u32, u32)],
         spill_slots: u32,
         outgoing_bytes: u32,
+        outgoing_align: u32,
         used: PRegSet,
         has_calls: bool,
         wide: bool,
@@ -70,7 +71,13 @@ impl Frame {
         if spill_end > u64::from(SPILL_AREA_MAX_BYTES) && !wide {
             return false;
         }
-        let max_align = slots.iter().map(|&(_, align)| align).max().unwrap_or(1).max(STACK_ALIGN_BYTES);
+        let max_align = slots
+            .iter()
+            .map(|&(_, align)| align)
+            .max()
+            .unwrap_or(1)
+            .max(outgoing_align)
+            .max(STACK_ALIGN_BYTES);
         let slot_base = spill_end.next_multiple_of(u64::from(max_align));
         let mut cursor = 0u64;
         self.slot_offsets.clear();
@@ -885,6 +892,10 @@ impl Emitter<'_> {
                 let total = self.slot_offset(slot, offset);
                 self.base_mem(op, phys(rt), Hw::SP, total)
             }
+            MInst::SlotZero { op, slot, offset } => {
+                let total = self.slot_offset(slot, offset);
+                self.base_mem(op, Hw::ZR, Hw::SP, total)
+            }
             MInst::ArgMem { op, rt, offset, incoming } => {
                 if incoming && self.frame.frameless {
                     self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
@@ -892,6 +903,15 @@ impl Emitter<'_> {
                     self.base_mem(op, phys(rt), Hw::FP, 16 + i64::from(offset))
                 } else {
                     self.base_mem(op, phys(rt), Hw::SP, i64::from(offset))
+                }
+            }
+            MInst::ArgAddr { dst, offset, incoming } => {
+                if incoming && self.frame.frameless {
+                    self.add_sp(phys(dst), Hw::SP, u64::from(offset), false)
+                } else if incoming {
+                    self.add_sp(phys(dst), Hw::FP, 16 + u64::from(offset), false)
+                } else {
+                    self.add_sp(phys(dst), Hw::SP, u64::from(offset), false)
                 }
             }
             MInst::RmwLoop {
@@ -989,6 +1009,39 @@ impl Emitter<'_> {
                         nonzero,
                         size,
                         rt,
+                        offset: 0,
+                    },
+                    labels[taken as usize],
+                )?;
+                if next_block != Some(not_taken) {
+                    self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[not_taken as usize])?;
+                }
+                Ok(())
+            }
+            MInst::TbzJump {
+                nonzero,
+                rt,
+                bit,
+                taken,
+                not_taken,
+            } => {
+                let rt = phys(rt);
+                if next_block == Some(taken) {
+                    return self.encoder.emit_to_label(
+                        &Inst::Tbz {
+                            nonzero: !nonzero,
+                            rt,
+                            bit,
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    );
+                }
+                self.encoder.emit_to_label(
+                    &Inst::Tbz {
+                        nonzero,
+                        rt,
+                        bit,
                         offset: 0,
                     },
                     labels[taken as usize],

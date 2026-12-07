@@ -3,7 +3,7 @@ use crate::inst::{
     AddOp, Barrier, BarrierOption, BitfieldOp, CselOp, Extend, FpBinOp, FpToIntOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MemSize,
     MulOp, Op1, Op2, Shift,
 };
-use crate::lower::{Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, size_of, store_op, unsupported};
+use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, size_of, store_op, unsupported};
 use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
@@ -592,8 +592,33 @@ impl Lower<'_> {
             }
             InstData::Store { offset, args, .. } => {
                 let ty = self.value_type(args[0]);
-                let vals = self.get(args[0])?;
                 let address = self.access_addr(args[1], i64::from(offset), ty)?;
+                if ty.is_int()
+                    && let Some(imm) = self.const_of(args[0])
+                {
+                    if ty == Type::I128 {
+                        let lo = imm as u64;
+                        let hi = (imm >> 64) as u64;
+                        if lo == 0 {
+                            self.store_zero(MemOp::StrX, address);
+                        } else {
+                            let reg = self.imm_reg(lo, Size::X);
+                            self.mem(MemOp::StrX, reg, address);
+                        }
+                        if hi == 0 {
+                            self.store_zero(MemOp::StrX, shifted(address, 8));
+                        } else {
+                            let reg = self.imm_reg(hi, Size::X);
+                            self.mem(MemOp::StrX, reg, shifted(address, 8));
+                        }
+                        return Ok(());
+                    }
+                    if imm & ty.mask() == 0 {
+                        self.store_zero(store_op(ty), address);
+                        return Ok(());
+                    }
+                }
+                let vals = self.get(args[0])?;
                 match vals {
                     Vals::One(src) => self.mem(store_op(ty), src, address),
                     Vals::Two(lo, hi) => {
@@ -744,6 +769,58 @@ impl Lower<'_> {
                 else_dest,
             } => {
                 let ty = self.value_type(cond);
+                let resolved = self.body.resolve(cond);
+                if self.flag_conds[resolved.index()].is_none()
+                    && self.use_count(cond) == 1
+                    && self.deferred[resolved.index()]
+                    && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
+                {
+                    let cmp_ty = self.value_type(args[0]);
+                    if matches!(cc, IntCC::Eq | IntCC::Ne) && matches!(cmp_ty, Type::I32 | Type::I64 | Type::Ptr) {
+                        let zero_mask = cmp_ty.mask();
+                        let other = if self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0) {
+                            Some(args[0])
+                        } else if self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0) {
+                            Some(args[1])
+                        } else {
+                            None
+                        };
+                        if let Some(other) = other {
+                            self.deferred[resolved.index()] = false;
+                            let rt = self.get_one(other)?;
+                            let taken = self.block_target(then_dest, false)?;
+                            let not_taken = self.block_target(else_dest, false)?;
+                            self.push(MInst::CbzJump {
+                                nonzero: cc == IntCC::Ne,
+                                size: size_of(cmp_ty),
+                                rt: Reg::Virtual(rt),
+                                taken,
+                                not_taken,
+                            });
+                            self.end();
+                            return Ok(());
+                        }
+                    }
+                    if self.body.insts.len() <= 2048
+                        && matches!(cc, IntCC::Slt | IntCC::Sge)
+                        && matches!(cmp_ty, Type::I32 | Type::I64)
+                        && self.const_of(args[1]).is_some_and(|imm| imm & cmp_ty.mask() == 0)
+                    {
+                        self.deferred[resolved.index()] = false;
+                        let rt = self.get_one(args[0])?;
+                        let taken = self.block_target(then_dest, false)?;
+                        let not_taken = self.block_target(else_dest, false)?;
+                        self.push(MInst::TbzJump {
+                            nonzero: cc == IntCC::Slt,
+                            rt: Reg::Virtual(rt),
+                            bit: (cmp_ty.bits() - 1) as u8,
+                            taken,
+                            not_taken,
+                        });
+                        self.end();
+                        return Ok(());
+                    }
+                }
                 let fused = self.deferred_condition(cond)?;
                 if fused.is_none() && matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
                     let rt = self.get_one(cond)?;
@@ -1185,6 +1262,95 @@ impl Lower<'_> {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         let dst = self.result(inst, 0).one();
+        if let Some(fused) = self.fused[inst.index()] {
+            match fused {
+                Fused::Madd { a, b, c } => {
+                    let a = self.get_one(a)?;
+                    let b = self.get_one(b)?;
+                    let c = self.get_one(c)?;
+                    self.op(
+                        Inst::MulAdd {
+                            op: MulOp::Madd,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            ra: x(3),
+                        },
+                        &[def(dst), use_(a), use_(b), use_(c)],
+                    );
+                    return Ok(());
+                }
+                Fused::Msub { a, b, c } => {
+                    let a = self.get_one(a)?;
+                    let b = self.get_one(b)?;
+                    let c = self.get_one(c)?;
+                    self.op(
+                        Inst::MulAdd {
+                            op: MulOp::Msub,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            ra: x(3),
+                        },
+                        &[def(dst), use_(a), use_(b), use_(c)],
+                    );
+                    return Ok(());
+                }
+                Fused::AddShifted {
+                    op: add_op,
+                    lhs,
+                    rhs,
+                    shift,
+                    amount,
+                } => {
+                    let lhs = self.get_one(lhs)?;
+                    let rhs = self.get_one(rhs)?;
+                    self.rrr(
+                        Inst::AddShifted {
+                            op: add_op,
+                            flags: false,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            shift,
+                            amount,
+                        },
+                        dst,
+                        lhs,
+                        rhs,
+                    );
+                    return Ok(());
+                }
+                Fused::LogicShifted {
+                    op: logic_op,
+                    lhs,
+                    rhs,
+                    shift,
+                    amount,
+                } => {
+                    let lhs = self.get_one(lhs)?;
+                    let rhs = self.get_one(rhs)?;
+                    self.rrr(
+                        Inst::Logical {
+                            op: logic_op,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            shift,
+                            amount,
+                        },
+                        dst,
+                        lhs,
+                        rhs,
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let constant = self.const_of(args[1]);
         match op {
             BinaryOp::Iadd | BinaryOp::Isub => {
@@ -1241,6 +1407,57 @@ impl Lower<'_> {
             }
             BinaryOp::Imul => {
                 let a = self.get_one(args[0])?;
+                if let Some(imm) = constant {
+                    let mask = bits_mask(ty);
+                    let val = imm as u64 & mask;
+                    if val == 0 {
+                        self.mov_imm(dst, 0, size);
+                        return Ok(());
+                    }
+                    if val == 1 {
+                        self.copy(RegClass::Int, dst, a);
+                        return Ok(());
+                    }
+                    if val == mask {
+                        self.rr(
+                            Inst::AddShifted {
+                                op: AddOp::Sub,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: Hw::ZR,
+                                rm: x(1),
+                                shift: Shift::Lsl,
+                                amount: 0,
+                            },
+                            dst,
+                            a,
+                        );
+                        return Ok(());
+                    }
+                    if val.is_power_of_two() && (val.trailing_zeros() as u8) < bits {
+                        self.lsl_imm(size, dst, a, val.trailing_zeros() as u8);
+                        return Ok(());
+                    }
+                    if val > 2 && (val - 1).is_power_of_two() && ((val - 1).trailing_zeros() as u8) < size.bits() as u8 {
+                        self.rrr(
+                            Inst::AddShifted {
+                                op: AddOp::Add,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: x(1),
+                                rm: x(2),
+                                shift: Shift::Lsl,
+                                amount: (val - 1).trailing_zeros() as u8,
+                            },
+                            dst,
+                            a,
+                            a,
+                        );
+                        return Ok(());
+                    }
+                }
                 let b = self.get_one(args[1])?;
                 self.op(
                     Inst::MulAdd {
@@ -1307,6 +1524,27 @@ impl Lower<'_> {
             BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => {
                 let signed = matches!(op, BinaryOp::Sdiv | BinaryOp::Srem);
                 let a = self.get_one(args[0])?;
+                if !signed
+                    && let Some(imm) = constant
+                    && let val = imm as u64 & bits_mask(ty)
+                    && val.is_power_of_two()
+                {
+                    let shift = val.trailing_zeros() as u8;
+                    if op == BinaryOp::Udiv {
+                        if shift == 0 {
+                            self.extend_into(dst, a, ty, false, size);
+                        } else {
+                            self.bitfield(BitfieldOp::Ubfm, size, dst, a, shift, bits - 1);
+                        }
+                        return Ok(());
+                    }
+                    if shift == 0 {
+                        self.mov_imm(dst, 0, size);
+                    } else {
+                        self.logic_imm(LogicImmOp::And, size, dst, a, val - 1);
+                    }
+                    return Ok(());
+                }
                 let b = self.get_one(args[1])?;
                 let ea = self.extended(a, ty, signed, size);
                 let eb = self.extended(b, ty, signed, size);
@@ -1946,6 +2184,162 @@ impl Lower<'_> {
             None => self.test_nonzero(args[0])?,
         };
         let ty = self.value_type(args[1]);
+        if ty.is_int() && ty != Type::I128 {
+            let size = size_of(ty);
+            let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+            let ca = self.const_of(args[1]).map(|imm| imm as u64 & width_mask);
+            let cb = self.const_of(args[2]).map(|imm| imm as u64 & width_mask);
+            let dst = self.result(inst, 0).one();
+            match (ca, cb) {
+                (Some(1), Some(0)) => {
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinc,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: Hw::ZR,
+                            cond: cond.invert(),
+                        },
+                        &[def(dst)],
+                    );
+                    return Ok(());
+                }
+                (Some(0), Some(1)) => {
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinc,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: Hw::ZR,
+                            cond,
+                        },
+                        &[def(dst)],
+                    );
+                    return Ok(());
+                }
+                (Some(v), Some(0)) if v == width_mask => {
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinv,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: Hw::ZR,
+                            cond: cond.invert(),
+                        },
+                        &[def(dst)],
+                    );
+                    return Ok(());
+                }
+                (Some(0), Some(v)) if v == width_mask => {
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinv,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: Hw::ZR,
+                            cond,
+                        },
+                        &[def(dst)],
+                    );
+                    return Ok(());
+                }
+                (_, Some(0)) => {
+                    let a = self.get_one(args[1])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csel,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: Hw::ZR,
+                            cond,
+                        },
+                        &[def(dst), use_(a)],
+                    );
+                    return Ok(());
+                }
+                (Some(0), _) => {
+                    let b = self.get_one(args[2])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csel,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            cond,
+                        },
+                        &[def(dst), use_(b)],
+                    );
+                    return Ok(());
+                }
+                (_, Some(1)) => {
+                    let a = self.get_one(args[1])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinc,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: Hw::ZR,
+                            cond,
+                        },
+                        &[def(dst), use_(a)],
+                    );
+                    return Ok(());
+                }
+                (Some(1), _) => {
+                    let b = self.get_one(args[2])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinc,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: Hw::ZR,
+                            cond: cond.invert(),
+                        },
+                        &[def(dst), use_(b)],
+                    );
+                    return Ok(());
+                }
+                (_, Some(v)) if v == width_mask => {
+                    let a = self.get_one(args[1])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinv,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: Hw::ZR,
+                            cond,
+                        },
+                        &[def(dst), use_(a)],
+                    );
+                    return Ok(());
+                }
+                (Some(v), _) if v == width_mask => {
+                    let b = self.get_one(args[2])?;
+                    self.op(
+                        Inst::CondSel {
+                            op: CselOp::Csinv,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: Hw::ZR,
+                            cond: cond.invert(),
+                        },
+                        &[def(dst), use_(b)],
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let a = self.get(args[1])?;
         let b = self.get(args[2])?;
         match (self.result(inst, 0), a, b) {
@@ -2673,6 +3067,14 @@ impl Lower<'_> {
 
     fn inline_set(&mut self, args: [Value; 3]) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
+        if self.const_of(args[1]).is_some_and(|byte| byte & 0xff == 0) {
+            let (all, count) = chunks(len);
+            for &(at, width) in &all[..count] {
+                let address = self.mem_addr(args[0], at as i64)?;
+                self.store_zero(chunk_ops(width).1, address);
+            }
+            return Ok(());
+        }
         let pattern = match self.const_of(args[1]) {
             Some(byte) => self.imm_reg((byte as u64 & 0xff).wrapping_mul(0x0101_0101_0101_0101), Size::X),
             None => {
