@@ -172,8 +172,12 @@ pub fn splice_crate_with_upstream(
     lap(&mut phases, "import local");
     let mut checked: Vec<Typeck> = Vec::new();
     let mut refused = Vec::new();
+    let only_names: Option<HashSet<&str>> = only.map(|set| set.iter().filter_map(|key| key.rsplit("::").next()).collect());
     let wanted = |world: &World, items: &Items, def: u32| match only {
-        Some(only) => items.def_key(world, def).is_some_and(|key| only.contains(&key)),
+        Some(only) => {
+            only_names.as_ref().is_none_or(|names| names.contains(world.name(def)))
+                && items.def_key(world, def).is_some_and(|key| only.contains(&key))
+        }
         None => true,
     };
     for (def, error) in std::mem::take(&mut items.signature_errors) {

@@ -143,6 +143,7 @@ pub struct Lower<'a> {
     flags: HashMap<u32, Variable>,
     no_temps: u32,
     allow_pat_move: bool,
+    drop_wild_in_pat: bool,
     moves: HashMap<u32, u8>,
     want_mut: bool,
     partial_locals: std::collections::HashSet<u32>,
@@ -353,6 +354,7 @@ impl<'a> Lower<'a> {
             flags: HashMap::new(),
             no_temps: 0,
             allow_pat_move: false,
+            drop_wild_in_pat: false,
             moves: HashMap::new(),
             want_mut: false,
             partial_locals: std::collections::HashSet::new(),
@@ -1072,8 +1074,24 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let place = self.spill(value, ty)?;
+        let needs_drop = self.needs_drop(ty)?;
+        let (allow_move, drop_wild) = if needs_drop {
+            match self.pat_moves_or_drops_all(pat, ty, false)? {
+                Some((moved, wild)) => (moved || wild, wild),
+                None => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        let prev_move = self.allow_pat_move;
+        let prev_wild = self.drop_wild_in_pat;
+        self.allow_pat_move = allow_move;
+        self.drop_wild_in_pat = drop_wild;
         let fail = self.b.create_block();
-        self.test_pat(pat, place, ty, fail)?;
+        let pat_res = self.test_pat(pat, place, ty, fail);
+        self.allow_pat_move = prev_move;
+        self.drop_wild_in_pat = prev_wild;
+        pat_res?;
         let cont = self.b.current_block();
         self.b.switch_to_block(fail);
         self.b.unreachable();
@@ -1179,16 +1197,22 @@ impl<'a> Lower<'a> {
         }
         let place = self.spill(value, ty)?;
         let needs_drop = self.needs_drop(ty)?;
-        let moved_all = if needs_drop {
-            self.pat_moves_all_droppable_fields(pat, ty)?.unwrap_or(false)
+        let (moved_all, drop_wild) = if needs_drop {
+            match self.pat_moves_or_drops_all(pat, ty, true)? {
+                Some((moved, wild)) if moved => (true, wild),
+                _ => (false, false),
+            }
         } else {
-            false
+            (false, false)
         };
         let prev_move = self.allow_pat_move;
+        let prev_wild = self.drop_wild_in_pat;
         self.allow_pat_move = moved_all;
+        self.drop_wild_in_pat = drop_wild;
         let fail = self.b.create_block();
         let pat_res = self.test_pat(pat, place, ty, fail);
         self.allow_pat_move = prev_move;
+        self.drop_wild_in_pat = prev_wild;
         pat_res?;
         if needs_drop
             && !moved_all
@@ -2160,6 +2184,9 @@ impl<'a> Lower<'a> {
                 self.mark_loop_maybe(expr);
                 let children = self.src.children(expr);
                 let rest: Vec<u32> = children.iter().copied().filter(|child| self.src.kind(*child) != N::Label).collect();
+                if self.src.kind(rest[0]) == N::ExprLet {
+                    return self.lower_while_let(rest[0], rest[1]);
+                }
                 let header = self.b.create_block();
                 let exit = self.b.create_block();
                 self.b.jump(header, &[]);
@@ -7616,50 +7643,65 @@ impl<'a> Lower<'a> {
         Ok(place)
     }
 
-    fn pat_moves_all_droppable_fields(&mut self, pat: u32, ty: Ty) -> R<Option<bool>> {
+    fn pat_moves_or_drops_all(&mut self, pat: u32, ty: Ty, allow_top_variant: bool) -> R<Option<(bool, bool)>> {
+        if self.t.adj(pat).derefs > 0 {
+            return Ok(None);
+        }
         match self.src.kind(pat) {
+            N::PatWild | N::PatRest => Ok(Some((false, self.needs_drop(ty)?))),
+            N::PatParen => {
+                let inner = self.src.children(pat)[0];
+                self.pat_moves_or_drops_all(inner, ty, allow_top_variant)
+            }
             N::PatIdent => {
-                if let Res::Local(local) = self.t.res(pat)
-                    && self.t.locals[local as usize].by_ref == 0
-                    && self.src.children(pat).is_empty()
-                {
-                    return Ok(Some(self.needs_drop(ty)?));
+                if let Res::Local(local) = self.t.res(pat) {
+                    if self.t.locals[local as usize].by_ref == 0 && self.src.children(pat).is_empty() {
+                        return Ok(Some((self.needs_drop(ty)?, false)));
+                    }
+                    return if !self.needs_drop(ty)? && self.src.children(pat).is_empty() {
+                        Ok(Some((false, false)))
+                    } else {
+                        Ok(None)
+                    };
                 }
-                return Ok(None);
+                if allow_top_variant && !self.needs_drop(ty)? {
+                    return Ok(Some((false, false)));
+                }
+                Ok(None)
             }
             N::PatTuple => {
                 if self.world.tys.kind(ty) != K::Tuple {
                     return Ok(None);
                 }
-                let elems = self.world.tys.args_of(ty).to_vec();
-                let subpats: Vec<u32> = self
-                    .src
-                    .children(pat)
-                    .into_iter()
-                    .filter(|c| self.src.kind(*c).category() == nanorust_syntax::Category::Pat)
-                    .collect();
-                if subpats.len() != elems.len() {
-                    return Ok(None);
-                }
+                let elems_ty = self.world.tys.args_of(ty).to_vec();
+                let children = self.src.children(pat);
+                let mut covered = vec![false; elems_ty.len()];
                 let mut any_moved = false;
-                let mut all_moved = true;
-                for (&sp, &ety) in subpats.iter().zip(&elems) {
-                    let drops = self.needs_drop(ety)?;
-                    if self.src.kind(sp) == N::PatIdent
-                        && let Res::Local(local) = self.t.res(sp)
-                        && self.t.locals[local as usize].by_ref == 0
-                        && self.src.children(sp).is_empty()
-                    {
-                        if drops {
-                            any_moved = true;
-                        }
-                    } else if drops {
-                        all_moved = false;
+                let mut any_wild = false;
+                for (position, elem) in children.iter().copied().enumerate() {
+                    if self.src.kind(elem) == N::PatRest {
+                        continue;
+                    }
+                    let index = seq_index(&self.src, &children, position, elems_ty.len()) as usize;
+                    if index >= elems_ty.len() {
+                        return Ok(None);
+                    }
+                    covered[index] = true;
+                    let ety = elems_ty[index];
+                    let Some((m, w)) = self.pat_moves_or_drops_all(elem, ety, false)? else {
+                        return Ok(None);
+                    };
+                    any_moved |= m;
+                    any_wild |= w;
+                }
+                for (index, &ety) in elems_ty.iter().enumerate() {
+                    if !covered[index] && self.needs_drop(ety)? {
+                        any_wild = true;
                     }
                 }
-                return Ok(Some(any_moved && all_moved));
+                Ok(Some((any_moved, any_wild)))
             }
-            N::PatStruct => {
+            N::PatStruct | N::PatTupleStruct => {
                 let Res::Def(def) = self.t.res(pat) else {
                     return Ok(None);
                 };
@@ -7670,86 +7712,156 @@ impl<'a> Lower<'a> {
                 if self.world.has_drop_impl(adt) {
                     return Ok(None);
                 }
+                let is_variant = self.world.kind(def) == DefKind::Variant;
+                if is_variant && !allow_top_variant {
+                    return Ok(None);
+                }
+                if !is_variant && self.world.kind(def) != DefKind::Struct {
+                    return Ok(None);
+                }
                 let args = self.world.tys.args_of(ty).to_vec();
                 let fields = self.world.def_fields[def as usize].clone();
-                let mut moved = vec![false; fields.len()];
-                for child in self.src.children(pat) {
-                    if self.src.kind(child) != N::FieldPat {
-                        continue;
-                    }
-                    let Res::Field(fidx) = self.t.res(child) else {
-                        continue;
-                    };
-                    let fchildren = self.src.children(child);
-                    let sub = fchildren.last().copied().unwrap_or(child);
-                    if let Res::Local(local) = self.t.res(sub)
-                        && self.t.locals[local as usize].by_ref == 0
-                    {
-                        moved[fidx as usize] = true;
-                    }
-                }
+                let mut covered = vec![false; fields.len()];
                 let mut any_moved = false;
-                let mut all_moved = true;
-                for (idx, field) in fields.iter().enumerate() {
-                    let fty = self.world.tys.subst(field.ty, &args);
-                    if self.needs_drop(fty)? {
-                        if moved[idx] {
-                            any_moved = true;
-                        } else {
-                            all_moved = false;
+                let mut any_wild = false;
+                let children = self.src.children(pat);
+                let elems = &children[1..];
+                let allow_nested_variant = allow_top_variant && fields.len() == 1;
+                for (position, &child) in elems.iter().enumerate() {
+                    let (index, sub) = match self.src.kind(child) {
+                        N::PatRest | N::FieldsRest => continue,
+                        N::FieldPat => {
+                            let Res::Field(index) = self.t.res(child) else {
+                                return Ok(None);
+                            };
+                            (index as usize, self.src.children(child)[0])
+                        }
+                        _ => (seq_index(&self.src, elems, position, fields.len()) as usize, child),
+                    };
+                    if index >= fields.len() {
+                        return Ok(None);
+                    }
+                    covered[index] = true;
+                    let fty = self.world.tys.subst(fields[index].ty, &args);
+                    let Some((m, w)) = self.pat_moves_or_drops_all(sub, fty, allow_nested_variant)? else {
+                        return Ok(None);
+                    };
+                    any_moved |= m;
+                    any_wild |= w;
+                }
+                for (index, field) in fields.iter().enumerate() {
+                    if !covered[index] {
+                        let fty = self.world.tys.subst(field.ty, &args);
+                        if self.needs_drop(fty)? {
+                            any_wild = true;
                         }
                     }
                 }
-                return Ok(Some(any_moved && all_moved));
+                Ok(Some((any_moved, any_wild)))
             }
-            N::PatTupleStruct => {}
-            _ => return Ok(None),
+            _ => Ok(None),
         }
-        let Res::Def(variant_def) = self.t.res(pat) else {
-            return Ok(None);
+    }
+
+    fn lower_while_let(&mut self, expr_let: u32, body: u32) -> R<V> {
+        let parts = self.src.children(expr_let);
+        let (pat, init) = (parts[0], parts[1]);
+        let init_ty = self.node_ty(init);
+        let needs_drop = self.needs_drop(init_ty)?;
+        let header = self.b.create_block();
+        let exit = self.b.create_block();
+        self.b.jump(header, &[]);
+        self.b.switch_to_block(header);
+        let loop_depth = self.scopes.len();
+        self.loops.push(LoopTarget {
+            depth: loop_depth,
+            brk: exit,
+            cont: header,
+            dest: None,
+        });
+        let saved_temps = std::mem::take(&mut self.temps);
+        let prev_no = self.no_temps;
+        self.no_temps = 0;
+        let init_res = self.operand(init);
+        self.no_temps = prev_no;
+        let init_temps = std::mem::take(&mut self.temps);
+        self.temps = saved_temps;
+        let value = init_res?;
+        if self.dead() {
+            self.loops.pop();
+            self.b.switch_to_block(exit);
+            return Ok(V::Zst);
+        }
+        let place = self.spill(value, init_ty)?;
+        let place_addr = match place {
+            Place::Mem(addr, _) => Some(addr),
+            _ => None,
         };
-        if self.world.kind(variant_def) != DefKind::Variant || self.world.tys.kind(ty) != K::Adt {
-            return Ok(None);
-        }
-        let adt = self.world.tys.a(ty);
-        if self.world.has_drop_impl(adt) {
-            return Ok(None);
-        }
-        let args = self.world.tys.args_of(ty).to_vec();
-        let fields = self.world.def_fields[variant_def as usize].clone();
-        let subpats: Vec<u32> = self
-            .src
-            .children(pat)
-            .into_iter()
-            .filter(|c| self.src.kind(*c).category() == nanorust_syntax::Category::Pat)
-            .collect();
-        if subpats.len() != fields.len() {
-            return Ok(None);
-        }
-        let mut any_moved = false;
-        let mut all_droppable_moved = true;
-        for (subpat, field) in subpats.iter().zip(fields.iter()) {
-            let fty = self.world.tys.subst(field.ty, &args);
-            let drops = self.needs_drop(fty)?;
-            if self.src.kind(*subpat) == N::PatIdent
-                && let Res::Local(local) = self.t.res(*subpat)
-                && self.t.locals[local as usize].by_ref == 0
-                && self.src.children(*subpat).is_empty()
+        let (moved_all, drop_wild) = if needs_drop {
+            match self.pat_moves_or_drops_all(pat, init_ty, true)? {
+                Some((moved, wild)) if moved => (true, wild),
+                _ => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        let fail = self.b.create_block();
+        self.scopes.push(init_temps);
+        let prev_move = self.allow_pat_move;
+        let prev_wild = self.drop_wild_in_pat;
+        self.allow_pat_move = moved_all;
+        self.drop_wild_in_pat = drop_wild;
+        let pat_res = self.test_pat(pat, place, init_ty, fail);
+        self.allow_pat_move = prev_move;
+        self.drop_wild_in_pat = prev_wild;
+        pat_res?;
+        if !self.dead() {
+            if needs_drop
+                && !moved_all
+                && let Some(addr) = place_addr
             {
-                if drops {
-                    any_moved = true;
+                let flag = self.b.declare_var(Type::I8);
+                let one = self.b.iconst(Type::I8, 1);
+                self.b.def_var(flag, one);
+                self.scopes.last_mut().expect("while let scope").push(Owned::Local {
+                    addr,
+                    flag,
+                    ty: init_ty,
+                    local: NONE,
+                });
+            }
+            self.lower_block(body)?;
+            if !self.dead() {
+                self.flush_temps()?;
+                self.drop_to(loop_depth)?;
+                if !self.dead() {
+                    self.b.jump(header, &[]);
                 }
-            } else if drops {
-                all_droppable_moved = false;
             }
         }
-        if any_moved && all_droppable_moved {
-            Ok(Some(true))
-        } else if !any_moved {
-            Ok(Some(false))
-        } else {
-            Ok(None)
+        let fail_temps = self.scopes.pop().expect("while let scope");
+        self.b.switch_to_block(fail);
+        if needs_drop && let Some(addr) = place_addr {
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(addr, init_ty, pad)?;
         }
+        if !self.dead() {
+            for item in fail_temps.into_iter().rev() {
+                if let Owned::Local { addr, flag, ty, local } = item
+                    && local == NONE
+                    && Some(addr) != place_addr
+                {
+                    let pad = self.cleanup_pad()?;
+                    self.drop_local(addr, flag, ty, local, pad)?;
+                }
+            }
+            if !self.dead() {
+                self.b.jump(exit, &[]);
+            }
+        }
+        self.loops.pop();
+        self.b.switch_to_block(exit);
+        Ok(V::Zst)
     }
 
     fn lower_if(&mut self, expr: u32, ty: Ty) -> R<V> {
@@ -7763,11 +7875,33 @@ impl<'a> Lower<'a> {
                 self.src.kind(init),
                 N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
             );
-            if is_rvalue
-                && self.needs_drop(init_ty)?
-                && let Some(moved_all) = self.pat_moves_all_droppable_fields(pat, init_ty)?
+            let init_local = if self.src.kind(init) == N::ExprPath
+                && self.t.adj(init).derefs == 0
+                && self.t.adj(init).autoref == 0
+                && let Res::Local(local) = self.t.res(init)
             {
-                let value = self.operand(init)?;
+                Some(local)
+            } else {
+                None
+            };
+            let init_needs_drop = self.needs_drop(init_ty)?;
+            let move_plan = if init_needs_drop {
+                self.pat_moves_or_drops_all(pat, init_ty, true)?
+            } else {
+                None
+            };
+            if is_rvalue
+                && init_needs_drop
+                && let Some((moved_all, drop_wild)) = move_plan
+            {
+                let saved_temps = std::mem::take(&mut self.temps);
+                let prev_no = self.no_temps;
+                self.no_temps = 0;
+                let val_res = self.operand(init);
+                self.no_temps = prev_no;
+                let init_temps = std::mem::take(&mut self.temps);
+                self.temps = saved_temps;
+                let value = val_res?;
                 if self.dead() {
                     return Ok(V::Zst);
                 }
@@ -7779,11 +7913,14 @@ impl<'a> Lower<'a> {
                 let join = self.b.create_block();
                 let dest = self.dest(ty)?;
                 let scope_depth = self.scopes.len();
-                self.scopes.push(Vec::new());
+                self.scopes.push(init_temps);
                 let prev_move = self.allow_pat_move;
+                let prev_wild = self.drop_wild_in_pat;
                 self.allow_pat_move = moved_all;
+                self.drop_wild_in_pat = moved_all && drop_wild;
                 let pat_res = self.test_pat(pat, place, init_ty, else_block);
                 self.allow_pat_move = prev_move;
+                self.drop_wild_in_pat = prev_wild;
                 pat_res?;
                 let start = self.moves.clone();
                 let mut reached = Vec::new();
@@ -7809,11 +7946,25 @@ impl<'a> Lower<'a> {
                     }
                     self.temps = saved_temps;
                 }
-                self.scopes.pop();
+                let else_temps = self.scopes.pop().expect("if let scope");
                 self.moves = start.clone();
                 self.b.switch_to_block(else_block);
                 let pad = self.cleanup_pad()?;
                 self.drop_glue(place_addr, init_ty, pad)?;
+                for item in else_temps.into_iter().rev() {
+                    if !self.dead()
+                        && let Owned::Local {
+                            addr,
+                            flag,
+                            ty: ity,
+                            local,
+                        } = item
+                        && local == NONE
+                    {
+                        let pad = self.cleanup_pad()?;
+                        self.drop_local(addr, flag, ity, local, pad)?;
+                    }
+                }
                 if !self.dead() {
                     if let Some(els) = els {
                         let saved_temps = std::mem::take(&mut self.temps);
@@ -7831,6 +7982,75 @@ impl<'a> Lower<'a> {
                         self.b.jump(join, &[]);
                         reached.push(self.moves.clone());
                     }
+                }
+                self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
+                self.b.switch_to_block(join);
+                if self.world.tys.kind(ty) == K::Never {
+                    self.b.unreachable();
+                    return Ok(V::Zst);
+                }
+                return match dest {
+                    Some(dest) => self.read(dest, ty),
+                    None => Ok(V::Zst),
+                };
+            }
+            if let Some(local) = init_local
+                && init_needs_drop
+                && let Some((true, drop_wild)) = move_plan
+            {
+                let place = self.locals[local as usize];
+                let else_block = self.b.create_block();
+                let join = self.b.create_block();
+                let dest = self.dest(ty)?;
+                let scope_depth = self.scopes.len();
+                self.scopes.push(Vec::new());
+                let prev_move = self.allow_pat_move;
+                let prev_wild = self.drop_wild_in_pat;
+                self.allow_pat_move = true;
+                self.drop_wild_in_pat = drop_wild;
+                let pat_res = self.test_pat(pat, place, init_ty, else_block);
+                self.allow_pat_move = prev_move;
+                self.drop_wild_in_pat = prev_wild;
+                pat_res?;
+                let start = self.moves.clone();
+                let mut reached = Vec::new();
+                if !self.dead() {
+                    self.mark_moved_local(local);
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let value = self.lower_block(then)?;
+                    if !self.dead() {
+                        let then_ty = self.node_ty(then);
+                        let value = self.apply_value_adj(then, value, then_ty)?;
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
+                        }
+                        self.flush_temps()?;
+                        self.drop_to(scope_depth)?;
+                        if !self.dead() {
+                            self.b.jump(join, &[]);
+                            reached.push(self.moves.clone());
+                        }
+                    }
+                    self.temps = saved_temps;
+                }
+                self.scopes.pop();
+                self.moves = start.clone();
+                self.b.switch_to_block(else_block);
+                if let Some(els) = els {
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let value = self.operand(els)?;
+                    if !self.dead() {
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
+                        }
+                        self.flush_temps()?;
+                        self.b.jump(join, &[]);
+                        reached.push(self.moves.clone());
+                    }
+                    self.temps = saved_temps;
+                } else {
+                    self.b.jump(join, &[]);
+                    reached.push(self.moves.clone());
                 }
                 self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
                 self.b.switch_to_block(join);
@@ -7901,26 +8121,33 @@ impl<'a> Lower<'a> {
         let scrut_ty = self.node_ty(scrutinee);
         let scrut_is_local = self.src.kind(scrutinee) == N::ExprPath && matches!(self.t.res(scrutinee), Res::Local(_));
         let scrut_needs_drop = self.needs_drop(scrut_ty)?;
-        let (place, scrut_temp_addr) = if scrut_needs_drop && !scrut_is_local {
-            let val = self.operand(scrutinee)?;
-            if self.dead() {
-                return Ok(V::Zst);
-            }
-            let p = self.spill(val, scrut_ty)?;
-            let a = match p {
-                Place::Mem(addr, _) => Some(addr),
-                _ => None,
-            };
-            (p, a)
+        let match_scope = self.scopes.len();
+        let saved_outer_temps = std::mem::take(&mut self.temps);
+        let prev_no = self.no_temps;
+        self.no_temps = 0;
+        let scrut_res = if scrut_needs_drop && !scrut_is_local {
+            self.operand(scrutinee).and_then(|val| {
+                if self.dead() {
+                    return Ok((Place::Zst, None));
+                }
+                let p = self.spill(val, scrut_ty)?;
+                let a = match p {
+                    Place::Mem(addr, _) => Some(addr),
+                    _ => None,
+                };
+                Ok((p, a))
+            })
         } else {
-            self.no_temps += 1;
-            let place = self.place_or_temp(scrutinee);
-            self.no_temps -= 1;
-            (place?, None)
+            self.place_or_temp(scrutinee).map(|p| (p, None))
         };
+        self.no_temps = prev_no;
+        let scrut_temps = std::mem::take(&mut self.temps);
+        self.temps = saved_outer_temps;
+        let (place, scrut_temp_addr) = scrut_res?;
         if self.dead() {
             return Ok(V::Zst);
         }
+        self.scopes.push(scrut_temps);
         let join = self.b.create_block();
         let dest = self.dest(ty)?;
         let start = self.moves.clone();
@@ -7928,19 +8155,26 @@ impl<'a> Lower<'a> {
         for arm in &children[1..] {
             self.moves = start.clone();
             let parts = self.src.children(*arm);
+            let has_guard = self.src.kind(parts[1]) == N::Guard;
             let next = self.b.create_block();
             let arm_scope = self.scopes.len();
             self.scopes.push(Vec::new());
             let saved_temps = std::mem::take(&mut self.temps);
-            let moved_all = if scrut_needs_drop {
-                self.pat_moves_all_droppable_fields(parts[0], scrut_ty)?.unwrap_or(false)
+            let (moved_all, drop_wild) = if scrut_needs_drop && !has_guard {
+                match self.pat_moves_or_drops_all(parts[0], scrut_ty, true)? {
+                    Some((moved, wild)) if moved => (true, wild),
+                    _ => (false, false),
+                }
             } else {
-                false
+                (false, false)
             };
             let prev_move = self.allow_pat_move;
+            let prev_wild = self.drop_wild_in_pat;
             self.allow_pat_move = moved_all;
+            self.drop_wild_in_pat = drop_wild;
             let pat_res = self.test_pat(parts[0], place, scrut_ty, next);
             self.allow_pat_move = prev_move;
+            self.drop_wild_in_pat = prev_wild;
             pat_res?;
             let mut body = parts[1];
             if self.src.kind(body) == N::Guard {
@@ -7985,6 +8219,15 @@ impl<'a> Lower<'a> {
         self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
         self.b.unreachable();
         self.b.switch_to_block(join);
+        if reached.is_empty() {
+            self.scopes.pop();
+            self.b.unreachable();
+            return Ok(V::Zst);
+        }
+        if !self.dead() {
+            self.drop_to(match_scope)?;
+        }
+        self.scopes.pop();
         if self.world.tys.kind(ty) == K::Never {
             self.b.unreachable();
             return Ok(V::Zst);
@@ -8022,7 +8265,16 @@ impl<'a> Lower<'a> {
             ty = pointee;
         }
         match self.src.kind(pat) {
-            N::PatWild | N::PatRest => Ok(()),
+            N::PatWild | N::PatRest => {
+                if self.drop_wild_in_pat
+                    && self.needs_drop(ty)?
+                    && let Place::Mem(addr, _) = place
+                {
+                    let pad = self.cleanup_pad()?;
+                    self.drop_glue(addr, ty, pad)?;
+                }
+                Ok(())
+            }
             N::PatParen => {
                 let inner = self.src.children(pat)[0];
                 self.test_pat(inner, place, ty, fail)
@@ -8058,7 +8310,7 @@ impl<'a> Lower<'a> {
                         }
                         let value = self.read(place, ty)?;
                         let local_ty = self.sub(info.ty);
-                        return self.bind_local(local, value, local_ty, true);
+                        return self.bind_local(local, value, local_ty, false);
                     }
                     let value = self.read(place, ty)?;
                     {
@@ -8180,15 +8432,29 @@ impl<'a> Lower<'a> {
             }
             N::PatTuple => {
                 let elems = self.src.children(pat);
-                let count = self.world.tys.args_of(ty).len();
+                let elem_tys = self.world.tys.args_of(ty).to_vec();
+                let count = elem_tys.len();
+                let mut covered = vec![false; count];
                 for (position, elem) in elems.iter().copied().enumerate() {
                     if self.src.kind(elem) == N::PatRest {
                         continue;
                     }
                     let index = seq_index(&self.src, &elems, position, count);
-                    let field_ty = self.world.tys.args_of(ty)[index as usize];
+                    covered[index as usize] = true;
+                    let field_ty = elem_tys[index as usize];
                     let field_place = self.project_field_any(place, ty, NONE, index, elem)?;
                     self.test_pat(elem, field_place, field_ty, fail)?;
+                }
+                if self.drop_wild_in_pat {
+                    for (index, field_ty) in elem_tys.into_iter().enumerate() {
+                        if !covered[index] && self.needs_drop(field_ty)? {
+                            let field_place = self.project_field_any(place, ty, NONE, index as u32, pat)?;
+                            if let Place::Mem(addr, _) = field_place {
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(addr, field_ty, pad)?;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -8217,6 +8483,7 @@ impl<'a> Lower<'a> {
                 let (_, fields) = self.field_layout(ty, variant)?;
                 let children = self.src.children(pat);
                 let elems = children[1..].to_vec();
+                let mut covered = vec![false; fields.len()];
                 for (position, child) in elems.iter().enumerate() {
                     let (index, sub) = match self.src.kind(*child) {
                         N::PatRest | N::FieldsRest => continue,
@@ -8228,8 +8495,20 @@ impl<'a> Lower<'a> {
                         }
                         _ => (seq_index(&self.src, &elems, position, fields.len()), *child),
                     };
+                    covered[index as usize] = true;
                     let field_place = self.project_field_any(place, ty, variant, index, *child)?;
                     self.test_pat(sub, field_place, fields[index as usize], fail)?;
+                }
+                if self.drop_wild_in_pat {
+                    for (index, field_ty) in fields.into_iter().enumerate() {
+                        if !covered[index] && self.needs_drop(field_ty)? {
+                            let field_place = self.project_field_any(place, ty, variant, index as u32, pat)?;
+                            if let Place::Mem(addr, _) = field_place {
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(addr, field_ty, pad)?;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }

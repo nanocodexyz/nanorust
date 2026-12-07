@@ -1183,19 +1183,38 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     if world.def_kind.len() > 500
         && let Some(ref only_set) = items.lazy_only
     {
+        let only_names: std::collections::HashSet<&str> = only_set.iter().filter_map(|k| k.rsplit("::").next()).collect();
         let mut keep_impls: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut keep_defs: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        for &(def, _) in &pending {
+        for &(def, file) in &pending {
             let kind = world.kind(def);
-            let is_target = items.def_key(world, def).is_some_and(|k| only_set.contains(&k));
-            if is_target || items.referenced_idents.contains(world.name(def)) {
+            if kind == DefKind::Impl {
+                let node = world.def_node[def as usize];
+                let src = items.files[file as usize].src();
+                let has_for = (src.lo(node)..src.hi(node)).any(|t| src.tok(t) == T::KwFor);
+                if has_for {
+                    keep_impls.insert(def);
+                }
+                continue;
+            }
+            let name = world.name(def);
+            let is_target = only_names.contains(name) && items.def_key(world, def).is_some_and(|k| only_set.contains(&k));
+            if is_target || items.referenced_idents.contains(name) {
                 keep_defs.insert(def);
                 let parent = world.def_parent[def as usize];
                 if parent != NONE && world.kind(parent) == DefKind::Impl {
                     keep_impls.insert(parent);
                 }
-            } else if !matches!(kind, DefKind::Fn | DefKind::AssocFn | DefKind::Impl) {
+            } else if !matches!(kind, DefKind::Fn | DefKind::AssocFn) {
                 keep_defs.insert(def);
+            }
+        }
+        for &(def, _) in &pending {
+            if world.kind(def) == DefKind::AssocFn {
+                let parent = world.def_parent[def as usize];
+                if parent != NONE && keep_impls.contains(&parent) {
+                    keep_defs.insert(def);
+                }
             }
         }
         pending.retain(|&(def, _)| match world.kind(def) {
@@ -1236,7 +1255,10 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     let const_defs: Vec<(u32, u32)> = pending
         .iter()
         .copied()
-        .filter(|(def, _)| matches!(world.kind(*def), DefKind::Const | DefKind::AssocConst))
+        .filter(|(def, _)| {
+            matches!(world.kind(*def), DefKind::Const | DefKind::AssocConst)
+                && (items.lazy_only.is_none() || items.referenced_idents.contains(world.name(*def)))
+        })
         .collect();
     for _round in 0..12 {
         let mut progress = false;
