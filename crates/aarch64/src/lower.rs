@@ -363,6 +363,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut pinned = vec![false; body.insts.len()];
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -376,6 +377,11 @@ impl<'a> Lower<'a> {
                 if let Some(plan) = plan {
                     for inst in plan.absorbed.into_iter().flatten() {
                         lower.absorbed[inst.index()] = true;
+                    }
+                    for val in [plan.base, plan.index] {
+                        if let ValueDef::Result(def, _) = body.values[body.resolve(val).index()].def {
+                            pinned[def.index()] = true;
+                        }
                     }
                     continue;
                 }
@@ -431,7 +437,11 @@ impl<'a> Lower<'a> {
                     let ValueDef::Result(prod, 0) = body.values[resolved.index()].def else {
                         return None;
                     };
-                    if def_block[prod.index()] != bid || lower.absorbed[prod.index()] || lower.fused[prod.index()].is_some() {
+                    if def_block[prod.index()] != bid
+                        || pinned[prod.index()]
+                        || lower.absorbed[prod.index()]
+                        || lower.fused[prod.index()].is_some()
+                    {
                         return None;
                     }
                     Some(prod)
