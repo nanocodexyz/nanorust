@@ -13,7 +13,8 @@ use nanorust_x86_64::compile::PERSONALITY;
 use nanorust_x86_64::{CodeReloc, CompiledCode, RelocTarget};
 use stencil::HoleKind;
 
-pub const FRAME_BYTES_MAX: u64 = 1 << 28;
+pub const FRAME_BYTES_MAX: u64 = 1 << 30;
+pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 12;
 pub const TLS_GET_ADDR: &str = "__tls_get_addr";
 pub const SMALL_COPY_BYTES_MAX: i64 = 128;
 pub const ADDR_CHAIN_MAX: u32 = 8;
@@ -186,18 +187,15 @@ fn extend_const(kind: ParamKind, ty: Type, imm: i64) -> i64 {
     }
 }
 
-fn signature_supported(sig: &Signature, allow_variadic: bool) -> Result<()> {
-    if (!allow_variadic && sig.variadic.is_some()) || sig.call_conv != nanorust_ir::CallConv::C {
-        return unsupported("variadic or non-C calling convention");
-    }
-    if sig.returns.len() > RETURNS_MAX {
-        return unsupported("more returns than registers");
+fn signature_supported(sig: &Signature) -> Result<()> {
+    if !matches!(sig.call_conv, nanorust_ir::CallConv::C | nanorust_ir::CallConv::PreserveMost) {
+        return unsupported("unsupported calling convention");
     }
     for param in &sig.params {
         if let ParamKind::ByVal { align, .. } = param.kind
-            && align > 16
+            && (align > FRAME_ALIGN_BYTES_MAX || (align > 0 && !align.is_power_of_two()))
         {
-            return unsupported("byval parameter aligned past 16 bytes");
+            return unsupported("byval parameter alignment out of range");
         }
         if !value_supported(param.ty) {
             return unsupported("a value wider than 64 bits");
@@ -536,7 +534,11 @@ impl Emitter {
                 | Shape::CmpImm
                 | Shape::CmpImm8
                 | Shape::TestMem
+                | Shape::Store128
+                | Shape::RspStore128
         ) || (matches!(shape, Shape::ArgImm | Shape::ArgStackAddr | Shape::ArgLoad) && a < 6)
+            || (matches!(shape, Shape::Copy128 | Shape::Load128 | Shape::Zero128)
+                && !matches!(self.rax, Some(r) if r == disps[2] || r == disps[2].wrapping_add(8)))
         {
             self.rax
         } else {
@@ -615,8 +617,7 @@ impl Emitter {
 
     fn copy128(&mut self, from: i32, to: i32) {
         if from != to {
-            self.put(Shape::Copy, 0, 0, [from, 0, to, 0], 0, None);
-            self.put(Shape::Copy, 0, 0, [from + 8, 0, to + 8, 0], 0, None);
+            self.put(Shape::Copy128, 0, 0, [from, 0, to, 0], 0, None);
         }
     }
 
@@ -961,7 +962,7 @@ impl Function<'_> {
             Callee::Direct(func) => &self.module.func(func).sig,
             Callee::Indirect(sig) => self.module.sig(sig),
         };
-        signature_supported(sig, true)?;
+        signature_supported(sig)?;
         let skip = usize::from(matches!(callee, Callee::Indirect(_)));
         let saved_keep = e.keep.take();
         if skip == 1 {
@@ -976,10 +977,7 @@ impl Function<'_> {
                     (Loc::StackPair(k) | Loc::StackVector(k), 0) => {
                         self.materialize(e, *arg);
                         let from = self.v(*arg);
-                        e.put(Shape::ArgLoad, REG_RAX, 3, [from, 0, 0, 0], 0, None);
-                        e.put(Shape::RspStore, 0, 0, [0, 0, 8 * k as i32, 0], 0, None);
-                        e.put(Shape::ArgLoad, REG_RAX, 3, [from + 8, 0, 0, 0], 0, None);
-                        e.put(Shape::RspStore, 0, 0, [0, 0, 8 * k as i32 + 8, 0], 0, None);
+                        e.put(Shape::RspStore128, 0, 0, [from, 0, 8 * k as i32, 0], 0, None);
                     }
                     (Loc::Stack(k), 0) => {
                         if let Def::Const(imm) = self.def(e, *arg) {
@@ -1083,8 +1081,12 @@ impl Function<'_> {
                 ty: Type::I128 | Type::V128,
                 imm,
             } => {
-                e.const64(imm as u64 as i64, result);
-                e.const64((imm >> 64) as u64 as i64, result + 8);
+                if imm == 0 && e.const_canary == 0 {
+                    e.put(Shape::Zero128, 0, 0, [0, 0, result, 0], 0, None);
+                } else {
+                    e.const64(imm as u64 as i64, result);
+                    e.const64((imm >> 64) as u64 as i64, result + 8);
+                }
             }
             InstData::Iconst { .. } | InstData::Fconst { .. } => {}
             InstData::Binary { op, args } if op.is_float() => {
@@ -1477,23 +1479,11 @@ impl Function<'_> {
                 ..
             } => match self.addr(e, addr, offset) {
                 Addr::Slot(disp) => {
-                    let Some(hi) = disp.checked_add(8) else {
-                        return unsupported("load offset overflow");
-                    };
-                    e.put(Shape::LoadSlot, 0, 3, [disp, 0, result, 0], 0, None);
-                    e.put(Shape::LoadSlot, 0, 3, [hi, 0, result + 8, 0], 0, None);
+                    e.put(Shape::Copy128, 0, 0, [disp, 0, result, 0], 0, None);
                 }
                 Addr::Base(base, offset) => {
-                    let Some(hi) = offset.checked_add(8) else {
-                        return unsupported("load offset overflow");
-                    };
                     let base_slot = self.slot(base);
-                    if e.pending == Some(base_slot) {
-                        e.pending = None;
-                        e.spill(base_slot);
-                    }
-                    e.put(Shape::Load, usize::from(offset == 0), 3, [base_slot, 0, result, offset], 0, None);
-                    e.put(Shape::Load, usize::from(hi == 0), 3, [base_slot, 0, result + 8, hi], 0, None);
+                    e.put(Shape::Load128, usize::from(offset == 0), 0, [base_slot, 0, result, offset], 0, None);
                 }
             },
             InstData::Load { ty, offset, addr, .. } => {
@@ -1514,23 +1504,11 @@ impl Function<'_> {
                 let val = self.v(args[0]);
                 match self.addr(e, args[1], offset) {
                     Addr::Slot(disp) => {
-                        let Some(hi) = disp.checked_add(8) else {
-                            return unsupported("store offset overflow");
-                        };
-                        e.put(Shape::StoreSlot, 0, 3, [disp, val, 0, 0], 0, None);
-                        e.put(Shape::StoreSlot, 0, 3, [hi, val + 8, 0, 0], 0, None);
+                        e.put(Shape::Copy128, 0, 0, [val, 0, disp, 0], 0, None);
                     }
                     Addr::Base(base, offset) => {
-                        let Some(hi) = offset.checked_add(8) else {
-                            return unsupported("store offset overflow");
-                        };
                         let base_slot = self.slot(base);
-                        if e.pending == Some(base_slot) {
-                            e.pending = None;
-                            e.spill(base_slot);
-                        }
-                        e.put(Shape::Store, usize::from(offset == 0), 3, [base_slot, val, 0, offset], 0, None);
-                        e.put(Shape::Store, usize::from(hi == 0), 3, [base_slot, val + 8, 0, hi], 0, None);
+                        e.put(Shape::Store128, usize::from(offset == 0), 0, [base_slot, val, 0, offset], 0, None);
                     }
                 }
             }
@@ -1985,7 +1963,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     let Some(body) = &function.body else {
         return unsupported("function without a body");
     };
-    signature_supported(&function.sig, false)?;
+    signature_supported(&function.sig)?;
     let mut has_alias = false;
     for value in &body.values {
         if !value_supported(value.ty) {
@@ -2018,6 +1996,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     let serial = e.serial;
     let mut pos = 0u32;
     let mut calls = false;
+    let mut outgoing_align = 16u32;
     for block in &body.layout {
         e.block_serial = e.block_serial.wrapping_add(1).max(1);
         e.starts.push((e.order.len() as u32, pos + 1));
@@ -2029,6 +2008,19 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         for inst in &body.blocks[block.index()].insts {
             pos += 1;
             let inst_data = body.insts[inst.index()];
+            if let InstData::Call { callee, .. } | InstData::Invoke { callee, .. } = inst_data {
+                let sig = match callee {
+                    Callee::Direct(target) => &module.func(target).sig,
+                    Callee::Indirect(sig) => module.sig(sig),
+                };
+                for param in &sig.params {
+                    if let ParamKind::ByVal { align, .. } = param.kind
+                        && align > outgoing_align
+                    {
+                        outgoing_align = align;
+                    }
+                }
+            }
             calls |= matches!(
                 inst_data,
                 InstData::Call { .. }
@@ -2224,7 +2216,11 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
     e.keep = None;
     let frame_hole = (!e.frameless).then(|| {
         e.put(Shape::Prologue, 0, 0, [0; 4], 0, None);
-        e.code.len() - 4
+        let hole = e.code.len() - 4;
+        if outgoing_align > 16 {
+            e.put(Shape::AlignRsp, 0, 0, [0; 4], -i64::from(outgoing_align), None);
+        }
+        hole
     });
     let incoming = if e.frameless { 8 } else { 16 };
     let mut locs = std::mem::take(&mut e.locs);
@@ -2241,8 +2237,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
             Loc::StackPair(k) | Loc::StackVector(k) => {
-                e.copy(incoming + 8 * k as i32, dst);
-                e.copy(incoming + 8 * k as i32 + 8, dst + 8);
+                e.copy128(incoming + 8 * k as i32, dst);
             }
             Loc::ByVal { offset, .. } => {
                 e.put(Shape::StackAddr, 0, 0, [incoming + 8 * offset as i32, 0, dst, 0], 0, None);

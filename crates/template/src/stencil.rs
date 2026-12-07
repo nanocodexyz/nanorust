@@ -164,6 +164,12 @@ pub enum Shape {
     SextRax,
     TestMem,
     SetZeroSmall,
+    AlignRsp,
+    Copy128,
+    Load128,
+    Store128,
+    Zero128,
+    RspStore128,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -1150,6 +1156,70 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 width: Width::W64,
                 dst: Gpr::Rsp,
                 imm: IMM32_SENTINEL,
+            },
+        ],
+        Shape::AlignRsp => vec![Inst::AluRI {
+            op: AluOp::And,
+            width: Width::W64,
+            dst: Gpr::Rsp,
+            imm: IMM32_SENTINEL,
+        }],
+        Shape::Copy128 => vec![
+            Inst::LoadVector {
+                dst: Xmm::new(0),
+                src: slot(0),
+            },
+            Inst::StoreVector {
+                dst: slot(2),
+                src: Xmm::new(0),
+            },
+        ],
+        Shape::Load128 => {
+            let addr = if a != 0 { Mem::base(Gpr::Rcx, 0) } else { slot_rcx() };
+            vec![
+                load_plain(Gpr::Rcx, 3, slot(0)),
+                Inst::LoadVector {
+                    dst: Xmm::new(0),
+                    src: addr,
+                },
+                Inst::StoreVector {
+                    dst: slot(2),
+                    src: Xmm::new(0),
+                },
+            ]
+        }
+        Shape::Store128 => {
+            let addr = if a != 0 { Mem::base(Gpr::Rcx, 0) } else { slot_rcx() };
+            vec![
+                load_plain(Gpr::Rcx, 3, slot(0)),
+                Inst::LoadVector {
+                    dst: Xmm::new(0),
+                    src: slot(1),
+                },
+                Inst::StoreVector {
+                    dst: addr,
+                    src: Xmm::new(0),
+                },
+            ]
+        }
+        Shape::Zero128 => vec![
+            Inst::Pxor {
+                dst: Xmm::new(0),
+                src: Xmm::new(0),
+            },
+            Inst::StoreVector {
+                dst: slot(2),
+                src: Xmm::new(0),
+            },
+        ],
+        Shape::RspStore128 => vec![
+            Inst::LoadVector {
+                dst: Xmm::new(0),
+                src: slot(0),
+            },
+            Inst::StoreVector {
+                dst: Mem::base(Gpr::Rsp, disp(2)),
+                src: Xmm::new(0),
             },
         ],
         Shape::Epilogue => vec![
@@ -4194,6 +4264,11 @@ pub struct Baked {
 static SHARED_RBP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
 static SHARED_RSP: [std::sync::OnceLock<Baked>; SLOTS_MAX] = [const { std::sync::OnceLock::new() }; SLOTS_MAX];
 
+thread_local! {
+    static SCRATCH_RBP: std::cell::RefCell<Table> = std::cell::RefCell::new(Table::new());
+    static SCRATCH_RSP: std::cell::RefCell<Table> = std::cell::RefCell::new(Table::leaf());
+}
+
 #[inline]
 pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) -> &'static Baked {
     let k = key(shape, a, b, variant);
@@ -4202,13 +4277,16 @@ pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) 
         return baked;
     }
     slot.get_or_init(|| {
-        let mut table = if leaf { Table::leaf() } else { Table::new() };
-        let stencil = table.get(shape, a, b, variant);
-        let start = stencil.start as usize;
-        let hs = stencil.holes_start as usize;
-        Baked {
-            bytes: table.bytes[start..start + stencil.len as usize].to_vec().into_boxed_slice(),
-            holes: table.holes[hs..hs + stencil.holes_len as usize].to_vec().into_boxed_slice(),
-        }
+        let tls = if leaf { &SCRATCH_RSP } else { &SCRATCH_RBP };
+        tls.with(|cell| {
+            let mut table = cell.borrow_mut();
+            let stencil = table.get(shape, a, b, variant);
+            let start = stencil.start as usize;
+            let hs = stencil.holes_start as usize;
+            Baked {
+                bytes: table.bytes[start..start + stencil.len as usize].to_vec().into_boxed_slice(),
+                holes: table.holes[hs..hs + stencil.holes_len as usize].to_vec().into_boxed_slice(),
+            }
+        })
     })
 }
