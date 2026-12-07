@@ -26,7 +26,7 @@ use trampoline::{
     build_invoke_trampoline, write_entry_stub, write_lazy_stub, write_plt_stub, write_tier_gate_stub,
 };
 
-pub use elf::{ElfModule, ElfStats, ElfSymbolInfo};
+pub use elf::{ElfModule, ElfStats, ElfSymbolInfo, PatchReport, is_relocatable_object, is_shared_object};
 pub use mem::ARENA_BYTES_DEFAULT;
 
 pub const DEFAULT_TIER_UP_THRESHOLD: u64 = 64;
@@ -797,7 +797,7 @@ fn materialize_datas(
 }
 
 pub(crate) fn check_call_signature(sig: &Signature) -> Result<(), JitError> {
-    if sig.call_conv != CallConv::C || sig.variadic.is_some() {
+    if !matches!(sig.call_conv, CallConv::C | CallConv::PreserveMost) || sig.variadic.is_some() {
         return Err(JitError::UnsupportedSignature {
             what: "variadic or non-C calling convention".to_string(),
         });

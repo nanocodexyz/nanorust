@@ -6,8 +6,8 @@ use std::thread;
 use nanorust_backend::{OptLevel, Target, compile_module};
 use nanorust_interp::{BasicHost, Interp};
 use nanorust_ir::{
-    AtomicOrdering, BinaryOp, Body, CastOp, Data, DataInit, FuncId, FunctionBuilder, IntCC, Lanes, Linkage, MemFlags, Module, Reloc, RmwOp,
-    Signature, SymbolRef, Type, VectorOp, VectorShiftOp, Visibility, X86Op, encode_module, print_module,
+    AbiParam, AtomicOrdering, BinaryOp, Body, CallConv, CastOp, Data, DataInit, FuncId, FunctionBuilder, IntCC, Lanes, Linkage, MemFlags,
+    Module, ParamKind, Reloc, RmwOp, Signature, SymbolRef, Type, VectorOp, VectorShiftOp, Visibility, X86Op, encode_module, print_module,
 };
 use nanorust_jit::{ARENA_BYTES_DEFAULT, ElfModule, Engine, JitConfig, Tier};
 
@@ -641,6 +641,136 @@ fn make_atomic_case(ty: Type) -> GeneratedCase {
     }
 }
 
+fn make_multi_return_case() -> GeneratedCase {
+    let mut module = Module::new();
+    let callee_sig = Signature::new(&[Type::I64, Type::F64, Type::V128], &[Type::I64, Type::I64, Type::F64, Type::V128]);
+    let mut cb = FunctionBuilder::new(&callee_sig);
+    let c_entry = cb.entry_block();
+    let a = cb.block_params(c_entry)[0];
+    let f = cb.block_params(c_entry)[1];
+    let v = cb.block_params(c_entry)[2];
+    let seven = cb.iconst(Type::I64, 7);
+    let a1 = cb.binary(BinaryOp::Iadd, a, seven);
+    let a2 = cb.binary(BinaryOp::Imul, a, seven);
+    let f2 = cb.binary(BinaryOp::Fadd, f, f);
+    let v2 = cb.vector(VectorOp::Add, Lanes::I32x4, v, v);
+    cb.ret(&[a1, a2, f2, v2]);
+    cb.seal_all_blocks();
+    let callee = add_defined_func(&mut module, "multi_ret_callee", callee_sig.clone(), Linkage::Local, cb.finish());
+
+    let wide_sig = Signature::new(&[Type::I128, Type::F64], &[Type::I128, Type::F64, Type::F64]);
+    let mut wb = FunctionBuilder::new(&wide_sig);
+    let w_entry = wb.entry_block();
+    let wi = wb.block_params(w_entry)[0];
+    let wf = wb.block_params(w_entry)[1];
+    let w_zero = wb.iconst(Type::I128, 0);
+    let w_one = wb.iconst(Type::I128, 1);
+    let w_sum = wb.binary(BinaryOp::Iadd, wi, w_one);
+    let w_sum = wb.binary(BinaryOp::Iadd, w_sum, w_zero);
+    let wf_sq = wb.binary(BinaryOp::Fmul, wf, wf);
+    wb.ret(&[w_sum, wf, wf_sq]);
+    wb.seal_all_blocks();
+    let wide_callee = add_defined_func(&mut module, "wide_multi_ret_callee", wide_sig, Linkage::Local, wb.finish());
+
+    let entry_sig = Signature::new(&[Type::I64, Type::F64, Type::V128], &[Type::I64, Type::I64, Type::F64, Type::V128]);
+    let mut eb = FunctionBuilder::new(&entry_sig);
+    let e_entry = eb.entry_block();
+    let x = eb.block_params(e_entry)[0];
+    let fx = eb.block_params(e_entry)[1];
+    let vx = eb.block_params(e_entry)[2];
+    let res = eb.call(callee, &[x, fx, vx], &[Type::I64, Type::I64, Type::F64, Type::V128]);
+    let w_in = eb.cast(CastOp::Zext, Type::I128, res[0]);
+    let w_res = eb.call(wide_callee, &[w_in, res[2]], &[Type::I128, Type::F64, Type::F64]);
+    let w_lo = eb.cast(CastOp::Trunc, Type::I64, w_res[0]);
+    let sum_i = eb.binary(BinaryOp::Iadd, w_lo, res[1]);
+    let sum_f = eb.binary(BinaryOp::Fadd, w_res[1], w_res[2]);
+    eb.ret(&[res[0], sum_i, sum_f, res[3]]);
+    eb.seal_all_blocks();
+    let entry = add_defined_func(&mut module, "multi_ret_entry", entry_sig, Linkage::Export, eb.finish());
+    let calls = vec![
+        vec![10, u128::from(2.5f64.to_bits()), pack_u32x4([1, 2, 3, 4])],
+        vec![u64::MAX as u128 - 3, u128::from((-1.25f64).to_bits()), pack_u32x4([10, 20, 30, 40])],
+    ];
+    GeneratedCase {
+        name: "multi_ret_4reg".to_string(),
+        module,
+        entry,
+        calls,
+        patch_target: None,
+    }
+}
+
+fn make_overaligned_byval_and_preserve_most_case() -> GeneratedCase {
+    let mut module = Module::new();
+    let byval_sig = Signature {
+        call_conv: CallConv::C,
+        params: vec![
+            AbiParam {
+                ty: Type::Ptr,
+                kind: ParamKind::ByVal { size: 32, align: 64 },
+            },
+            AbiParam::new(Type::I64),
+        ],
+        returns: vec![AbiParam::new(Type::I64)],
+        variadic: None,
+    };
+    let mut bb = FunctionBuilder::new(&byval_sig);
+    let b_entry = bb.entry_block();
+    let ptr = bb.block_params(b_entry)[0];
+    let extra = bb.block_params(b_entry)[1];
+    let v0 = bb.load(Type::V128, MemFlags::aligned(16), ptr, 0);
+    let v1 = bb.load(Type::V128, MemFlags::aligned(16), ptr, 16);
+    let xored = bb.vector(VectorOp::Xor, Lanes::I64x2, v0, v1);
+    let lo = bb.extract_lane(Lanes::I64x2, xored, 0);
+    let hi = bb.extract_lane(Lanes::I64x2, xored, 1);
+    let s0 = bb.binary(BinaryOp::Iadd, lo, hi);
+    let s1 = bb.binary(BinaryOp::Iadd, s0, extra);
+    bb.ret(&[s1]);
+    bb.seal_all_blocks();
+    let byval_fn = add_defined_func(&mut module, "byval_align64_callee", byval_sig, Linkage::Local, bb.finish());
+
+    let pm_sig = Signature {
+        call_conv: CallConv::PreserveMost,
+        params: vec![AbiParam::new(Type::I64)],
+        returns: vec![AbiParam::new(Type::I64)],
+        variadic: None,
+    };
+    let mut pb = FunctionBuilder::new(&pm_sig);
+    let px = pb.block_params(pb.entry_block())[0];
+    let c9 = pb.iconst(Type::I64, 9);
+    let pr = pb.binary(BinaryOp::Imul, px, c9);
+    pb.ret(&[pr]);
+    pb.seal_all_blocks();
+    let pm_fn = add_defined_func(&mut module, "preserve_most_callee", pm_sig, Linkage::Local, pb.finish());
+
+    let entry_sig = Signature::new(&[Type::V128, Type::V128, Type::I64], &[Type::I64]);
+    let mut eb = FunctionBuilder::new(&entry_sig);
+    let e_entry = eb.entry_block();
+    let a = eb.block_params(e_entry)[0];
+    let c = eb.block_params(e_entry)[1];
+    let k = eb.block_params(e_entry)[2];
+    let slot = eb.create_slot(32, 64);
+    let addr = eb.stack_addr(slot, 0);
+    eb.store(MemFlags::aligned(16), a, addr, 0);
+    eb.store(MemFlags::aligned(16), c, addr, 16);
+    let r0 = eb.call(byval_fn, &[addr, k], &[Type::I64])[0];
+    let r1 = eb.call(pm_fn, &[r0], &[Type::I64])[0];
+    eb.ret(&[r1]);
+    eb.seal_all_blocks();
+    let entry = add_defined_func(&mut module, "byval_pm_entry", entry_sig, Linkage::Export, eb.finish());
+    let calls = vec![
+        vec![pack_u64x2([11, 22]), pack_u64x2([33, 44]), 5],
+        vec![pack_u64x2([0x1234, 0x5678]), pack_u64x2([0x9abc, 0xdef0]), 17],
+    ];
+    GeneratedCase {
+        name: "byval_align64_preserve_most".to_string(),
+        module,
+        entry,
+        calls,
+        patch_target: None,
+    }
+}
+
 pub fn generate_extended_cases() -> Vec<GeneratedCase> {
     vec![
         make_vector_ops_case(Lanes::I8x16),
@@ -661,6 +791,8 @@ pub fn generate_extended_cases() -> Vec<GeneratedCase> {
         make_atomic_case(Type::I32),
         make_atomic_case(Type::I64),
         make_atomic_case(Type::I128),
+        make_multi_return_case(),
+        make_overaligned_byval_and_preserve_most_case(),
     ]
 }
 

@@ -115,3 +115,55 @@ impl Drop for Arena {
         }
     }
 }
+
+pub struct NearAllocation {
+    base: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for NearAllocation {}
+unsafe impl Sync for NearAllocation {}
+
+impl NearAllocation {
+    pub fn alloc_near(target: usize, bytes: usize) -> Result<NearAllocation, JitError> {
+        let page = page_bytes();
+        let len = bytes.max(page).next_multiple_of(page);
+        let step: usize = 16 * 1024 * 1024;
+        let max_steps: usize = 96;
+        for step_idx in 1..=max_steps {
+            let dist = step_idx * step;
+            let candidates = [
+                target.checked_sub(dist).map(|a| a & !(page - 1)),
+                target.checked_add(dist).map(|a| a & !(page - 1)),
+            ];
+            for hint in candidates.into_iter().flatten() {
+                if hint == 0 {
+                    continue;
+                }
+                let ptr = unsafe { mmap(hint as *mut u8, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+                if ptr.is_null() || ptr as usize == usize::MAX {
+                    continue;
+                }
+                let start_delta = (ptr as usize as i64).wrapping_sub(target as i64);
+                let end_delta = ((ptr as usize).wrapping_add(len) as i64).wrapping_sub(target as i64);
+                if i32::try_from(start_delta).is_ok() && i32::try_from(end_delta).is_ok() {
+                    return Ok(NearAllocation { base: ptr, len });
+                }
+                let _ = unsafe { munmap(ptr, len) };
+            }
+        }
+        Err(JitError::MmapFailed { bytes: len })
+    }
+
+    pub fn as_addr(&self) -> usize {
+        self.base as usize
+    }
+}
+
+impl Drop for NearAllocation {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            let _ = unsafe { munmap(self.base, self.len) };
+        }
+    }
+}

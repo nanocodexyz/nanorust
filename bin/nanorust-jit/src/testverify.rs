@@ -4,13 +4,14 @@ use nanorust_ir::{
     BinaryOp, Body, Data, DataId, DataInit, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, Signature, Type, Visibility,
 };
 use nanorust_jit::archive::build_archive;
-use nanorust_jit::testing::{ElfTestSuite, HashCache, IrTestSuite, TestCase};
+use nanorust_jit::testing::{ElfTestSession, ElfTestSuite, HashCache, IrTestSuite, TestCase};
 use nanorust_jit::{ElfModule, Engine};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Instant;
 
 const BENCH_TESTS: usize = 48;
@@ -415,6 +416,7 @@ pub fn verify_elf_tests() -> Result<String, String> {
 pub struct RustToolchain {
     rustc: String,
     libcore: PathBuf,
+    libstd_so: Option<PathBuf>,
 }
 
 pub fn rust_toolchain(dir: &Path) -> Option<RustToolchain> {
@@ -434,7 +436,202 @@ pub fn rust_toolchain(dir: &Path) -> Option<RustToolchain> {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("libcore-") && name.ends_with(".rlib"))
         })?;
-    Some(RustToolchain { rustc, libcore })
+    let libstd_so = fs::read_dir(&libdir).ok().and_then(|entries| {
+        entries.filter_map(Result::ok).map(|entry| entry.path()).find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("libstd-") && name.ends_with(".so"))
+        })
+    });
+    Some(RustToolchain { rustc, libcore, libstd_so })
+}
+
+static INIT_FINI_LOG: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+extern "C" fn record_init_fini_event(tag: u64) {
+    INIT_FINI_LOG.lock().expect("log lock").push(tag);
+}
+
+fn compile_c_obj(dir: &Path, name: &str, src: &str) -> Result<Vec<u8>, String> {
+    let c_path = dir.join(format!("{name}.c"));
+    let o_path = dir.join(format!("{name}.o"));
+    fs::write(&c_path, src).map_err(|e| format!("write {name}.c: {e}"))?;
+    let out = Command::new("cc")
+        .args(["-c", "-fPIC", "-O2", "-o"])
+        .arg(&o_path)
+        .arg(&c_path)
+        .output()
+        .map_err(|e| format!("spawn cc: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cc {name}.c failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    fs::read(&o_path).map_err(|e| format!("read {name}.o: {e}"))
+}
+
+fn compile_asm_obj(dir: &Path, name: &str, src: &str) -> Result<Vec<u8>, String> {
+    let s_path = dir.join(format!("{name}.s"));
+    let o_path = dir.join(format!("{name}.o"));
+    fs::write(&s_path, src).map_err(|e| format!("write {name}.s: {e}"))?;
+    let out = Command::new("cc")
+        .args(["-c", "-o"])
+        .arg(&o_path)
+        .arg(&s_path)
+        .output()
+        .map_err(|e| format!("spawn cc asm: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cc {name}.s failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    fs::read(&o_path).map_err(|e| format!("read {name}.o: {e}"))
+}
+
+fn rustc_std_test_source() -> String {
+    let attr = format!("#[{}]", "test");
+    format!(
+        "use std::cell::RefCell;\n         thread_local! {{\n             static ACC: RefCell<i64> = const {{ RefCell::new(100) }};\n         }}\n         fn compute(x: i64) -> i64 {{ x * 3 + 7 }}\n         {attr}\n         fn test_std_vec_fmt() {{\n             let vals: Vec<i64> = (1..=5).map(compute).collect();\n             let sum: i64 = vals.iter().sum();\n             let msg = format!(\"sum={{}}\", sum);\n             assert_eq!(msg, \"sum=80\");\n         }}\n         {attr}\n         fn test_std_tls_tpoff() {{\n             ACC.with(|c| {{\n                 *c.borrow_mut() += 23;\n                 assert_eq!(*c.borrow(), 123);\n             }});\n         }}\n"
+    )
+}
+
+pub fn verify_elf_real_world() -> Result<String, String> {
+    let dir = fixture_dir("realworld")?;
+    let result = verify_elf_real_world_in(&dir);
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn verify_elf_real_world_in(dir: &Path) -> Result<String, String> {
+    let tls_c = r#"
+__thread long tls_ie __attribute__((tls_model("initial-exec"))) = 11;
+__thread long tls_le __attribute__((tls_model("local-exec"))) = 22;
+__thread long tls_gd __attribute__((tls_model("global-dynamic"))) = 33;
+__thread long tls_ld __attribute__((tls_model("local-dynamic"))) = 44;
+long tls_roundtrip(long delta) {
+    tls_ie += delta;
+    tls_le += delta;
+    tls_gd += delta;
+    tls_ld += delta;
+    return tls_ie + tls_le + tls_gd + tls_ld;
+}
+"#;
+    let tls_obj = compile_c_obj(dir, "tls_models", tls_c)?;
+    let tls_mod = ElfModule::load(&tls_obj).map_err(|e| format!("load tls_models: {e}"))?;
+    let t1 = tls_mod.call_i64("tls_roundtrip", &[1]).map_err(|e| format!("tls call 1: {e}"))?;
+    let t2 = tls_mod.call_i64("tls_roundtrip", &[2]).map_err(|e| format!("tls call 2: {e}"))?;
+    expect(t1 == 114 && t2 == 122, || format!("TLS mismatch: t1={t1} t2={t2}"))?;
+
+    let init_fini_c = r#"
+extern void record_init_fini_event(unsigned long tag);
+__attribute__((constructor(101))) static void c1(void) { record_init_fini_event(1); }
+__attribute__((constructor(200))) static void c2(void) { record_init_fini_event(2); }
+__attribute__((constructor)) static void c3(void) { record_init_fini_event(3); }
+__attribute__((destructor(101))) static void d1(void) { record_init_fini_event(10); }
+__attribute__((destructor(200))) static void d2(void) { record_init_fini_event(20); }
+__attribute__((destructor)) static void d3(void) { record_init_fini_event(30); }
+long alive_check(void) { return 77; }
+"#;
+    let init_obj = compile_c_obj(dir, "init_fini", init_fini_c)?;
+    INIT_FINI_LOG.lock().expect("log lock").clear();
+    let mut custom = BTreeMap::new();
+    custom.insert("record_init_fini_event".to_string(), record_init_fini_event as *const () as usize);
+    let (inits, finis) = {
+        let m = ElfModule::load_with_symbols(&init_obj, &custom).map_err(|e| format!("load init_fini: {e}"))?;
+        let alive = m.call_i64("alive_check", &[]).map_err(|e| format!("alive_check: {e}"))?;
+        expect(alive == 77, || format!("alive_check={alive}"))?;
+        let during = INIT_FINI_LOG.lock().expect("log lock").clone();
+        expect(during == [1, 2, 3], || format!("init order mismatch: {during:?}"))?;
+        (m.stats().init_fns_run, m.stats().fini_fns_registered)
+    };
+    let after = INIT_FINI_LOG.lock().expect("log lock").clone();
+    expect(after == [1, 2, 3, 30, 20, 10], || format!("init/fini order mismatch: {after:?}"))?;
+
+    let comdat_a = compile_asm_obj(
+        dir,
+        "comdat_a",
+        ".section .text.shared_fn,\"axG\",@progbits,shared_grp,comdat\n         .globl shared_fn\n         .type shared_fn,@function\n         shared_fn:\n         mov $42, %rax\n         ret\n         .size shared_fn, .-shared_fn\n         .section .text.override_me,\"ax\",@progbits\n         .weak override_me\n         .type override_me,@function\n         override_me:\n         mov $1, %rax\n         ret\n         .size override_me, .-override_me\n",
+    )?;
+    let comdat_b = compile_asm_obj(
+        dir,
+        "comdat_b",
+        ".section .text.shared_fn,\"axG\",@progbits,shared_grp,comdat\n         .globl shared_fn\n         .type shared_fn,@function\n         shared_fn:\n         mov $99, %rax\n         ret\n         .size shared_fn, .-shared_fn\n         .section .text.override_me,\"ax\",@progbits\n         .globl override_me\n         .type override_me,@function\n         override_me:\n         mov $58, %rax\n         ret\n         .size override_me, .-override_me\n         .section .text.call_both,\"ax\",@progbits\n         .globl call_both\n         .type call_both,@function\n         call_both:\n         sub $8, %rsp\n         call shared_fn@PLT\n         push %rax\n         call override_me@PLT\n         pop %rcx\n         add %rcx, %rax\n         add $8, %rsp\n         ret\n         .size call_both, .-call_both\n",
+    )?;
+    let comdat_mod = ElfModule::load_objects(&[&comdat_a, &comdat_b], &BTreeMap::new()).map_err(|e| format!("load comdat: {e}"))?;
+    let both = comdat_mod.call_i64("call_both", &[]).map_err(|e| format!("call_both: {e}"))?;
+    expect(both == 100 && comdat_mod.stats().comdat_discarded > 0, || {
+        format!(
+            "comdat/weak mismatch: both={both} discarded={}",
+            comdat_mod.stats().comdat_discarded
+        )
+    })?;
+
+    let (tests_obj, lib_obj) = elf_objects(0)?;
+    let (_, lib_obj_edited) = elf_objects(1)?;
+    let mut session = ElfTestSession::new(&[("tests.o", &tests_obj), ("lib.o", &lib_obj)], &[], &[], &BTreeMap::new())
+        .map_err(|e| format!("session new: {e}"))?;
+    let init_outcomes = session.run_all(None);
+    expect(
+        init_outcomes.iter().find(|o| o.name == "test_elf_mul").is_some_and(|o| o.passed),
+        || "initial session test_elf_mul failed".to_string(),
+    )?;
+    let changed = BTreeSet::from(["elf_helper_mul".to_string()]);
+    let hp = session
+        .patch_and_run_affected(&lib_obj_edited, &changed, Some("test_elf_mul"))
+        .map_err(|e| format!("hot-patch: {e}"))?;
+    expect(hp.affected == 1 && hp.outcomes.len() == 1 && !hp.outcomes[0].passed, || {
+        format!("hot-patch did not observe edited helper: {hp:?}")
+    })?;
+    let hp_restore = session
+        .patch_and_run_affected(&lib_obj, &changed, Some("test_elf_mul"))
+        .map_err(|e| format!("hot-patch restore: {e}"))?;
+    expect(
+        hp_restore.affected == 1 && hp_restore.outcomes.len() == 1 && hp_restore.outcomes[0].passed,
+        || format!("hot-patch restore failed: {hp_restore:?}"),
+    )?;
+
+    let mut std_tests_ok = 0usize;
+    if let Some(tc) = rust_toolchain(dir)
+        && let Some(libstd_so) = tc.libstd_so
+    {
+        let rs_path = dir.join("std_crate.rs");
+        let obj_path = dir.join("std_crate.o");
+        fs::write(&rs_path, rustc_std_test_source()).map_err(|e| format!("write std_crate.rs: {e}"))?;
+        let out = Command::new(&tc.rustc)
+            .current_dir(dir)
+            .args([
+                "--edition",
+                "2024",
+                "--test",
+                "-C",
+                "prefer-dynamic",
+                "--emit=obj",
+                "-C",
+                "debuginfo=0",
+                "-o",
+            ])
+            .arg(&obj_path)
+            .arg(&rs_path)
+            .output()
+            .map_err(|e| format!("spawn rustc std test: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("rustc std test failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let std_obj = fs::read(&obj_path).map_err(|e| format!("read std_crate.o: {e}"))?;
+        let suite =
+            ElfTestSuite::build_with_options(&[("std_crate.o", &std_obj)], &[], &[libstd_so]).map_err(|e| format!("std suite: {e}"))?;
+        expect(suite.tests().len() == 2, || {
+            format!("expected 2 rustc --test funcs, found {}", suite.tests().len())
+        })?;
+        let all: Vec<usize> = (0..suite.tests().len()).collect();
+        let m = suite.load(&all, &BTreeMap::new()).map_err(|e| format!("std load: {e}"))?;
+        for idx in 0..suite.tests().len() {
+            let o = suite.run(&m, idx);
+            expect(o.passed, || format!("rustc --test {} failed: {}", o.name, o.detail))?;
+            std_tests_ok += 1;
+        }
+    }
+    Ok(format!(
+        "ELF_REALWORLD_OK tls=4models init_fns={inits} fini_fns={finis} comdat_discarded={} hotpatch_us={:.1} rustc_std_tests={std_tests_ok}",
+        comdat_mod.stats().comdat_discarded,
+        hp_restore.patch_us
+    ))
 }
 
 const FIXTURE_PRELUDE: &str = r#"#![no_std]
@@ -766,13 +963,91 @@ fn bench_test_loop_in(toolchain: &RustToolchain, dir: &Path) -> Result<String, S
         cli_incremental.push(cli_ms(&["test", &edit_arg, &core_arg, "--cache", &cache_arg, "--quiet"])?);
         fs::write(&cache_path, seeded_text).map_err(|e| format!("restore cache: {e}"))?;
     }
+    let edited_obj_hp = fs::read(&edited_path).map_err(|e| format!("read edited fixture: {e}"))?;
+    let mut hp_session = ElfTestSession::new(&[("suite.o", &obj)], &[("libcore.rlib", &core)], &[], &BTreeMap::new())
+        .map_err(|e| format!("hp session: {e}"))?;
+    let _ = hp_session.run_all(None);
+    let edited_sym = BTreeSet::from([format!("test_case_{EDITED_TEST:03}")]);
+    let mut hp_patch_us = Vec::new();
+    let mut hp_total_us = Vec::new();
+    for step in 0..BENCH_REPEATS {
+        let bytes = if step % 2 == 0 { &edited_obj_hp } else { &obj };
+        let rep = hp_session
+            .patch_and_run_affected(bytes, &edited_sym, None)
+            .map_err(|e| format!("hp bench: {e}"))?;
+        expect(rep.affected == 1 && rep.outcomes.iter().all(|o| o.passed), || {
+            format!("hp bench unexpected result: {rep:?}")
+        })?;
+        hp_patch_us.push(rep.patch_us);
+        hp_total_us.push(rep.patch_us + rep.run_us);
+    }
+    let mut rustc_std_line = String::new();
+    if let Some(libstd_so) = toolchain.libstd_so.clone() {
+        let rs_path = dir.join("bench_std.rs");
+        let obj_path = dir.join("bench_std.o");
+        let bin_path = dir.join("bench_std_bin");
+        fs::write(&rs_path, rustc_std_test_source()).map_err(|e| format!("write bench_std.rs: {e}"))?;
+        let out = Command::new(&toolchain.rustc)
+            .current_dir(dir)
+            .args([
+                "--edition",
+                "2024",
+                "--test",
+                "-C",
+                "prefer-dynamic",
+                "--emit=obj",
+                "-C",
+                "debuginfo=0",
+                "-o",
+            ])
+            .arg(&obj_path)
+            .arg(&rs_path)
+            .output()
+            .map_err(|e| format!("spawn rustc std bench: {e}"))?;
+        if out.status.success() {
+            let std_obj = fs::read(&obj_path).map_err(|e| format!("read bench_std.o: {e}"))?;
+            let mut jit_times = Vec::new();
+            for _ in 0..BENCH_REPEATS {
+                let t0 = Instant::now();
+                let s = ElfTestSuite::build_with_options(&[("bench_std.o", &std_obj)], &[], std::slice::from_ref(&libstd_so))
+                    .map_err(|e| format!("std bench suite: {e}"))?;
+                let all: Vec<usize> = (0..s.tests().len()).collect();
+                let m = s.load(&all, &BTreeMap::new()).map_err(|e| format!("std bench load: {e}"))?;
+                for idx in 0..s.tests().len() {
+                    let o = s.run(&m, idx);
+                    expect(o.passed, || format!("std bench fail: {}", o.detail))?;
+                }
+                jit_times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            let t_aot = Instant::now();
+            let aot_out = Command::new(&toolchain.rustc)
+                .current_dir(dir)
+                .args(["--edition", "2024", "--test", "-C", "debuginfo=0", "-o"])
+                .arg(&bin_path)
+                .arg(&rs_path)
+                .output()
+                .map_err(|e| format!("spawn rustc aot test: {e}"))?;
+            let aot_ms = if aot_out.status.success() {
+                let _ = Command::new(&bin_path).arg("--quiet").output();
+                t_aot.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            };
+            rustc_std_line = format!(
+                "\nTEST_BENCH_RUSTC_STD tests=2 jit_zero_link_ms={:.2} rustc_link_run_ms={:.1}",
+                median(jit_times),
+                aot_ms
+            );
+        }
+    }
     Ok(format!(
         "TEST_BENCH_FIXTURE tests={} libcore_bytes={} object_bytes={} rustc_obj_ms={:.1} rustc_edit_ms={:.1}\n\
          TEST_BENCH_COLD {}\n\
          TEST_BENCH_UNCHANGED {}\n\
          TEST_BENCH_INCREMENTAL {}\n\
          TEST_BENCH_FULL_LOAD whole_members_load_us={:.1} reached_sections_load_us={:.1} ({:.1}x less)\n\
-         TEST_BENCH_CLI cold_ms={:.2} unchanged_ms={:.2} one_test_edited_ms={:.2}",
+         TEST_BENCH_HOTPATCH affected=1 skipped={} patch_us={:.1} patch_and_run_us={:.1}\n\
+         TEST_BENCH_CLI cold_ms={:.2} unchanged_ms={:.2} one_test_edited_ms={:.2}{}",
         BENCH_TESTS + 2,
         core.len(),
         obj.len(),
@@ -784,8 +1059,12 @@ fn bench_test_loop_in(toolchain: &RustToolchain, dir: &Path) -> Result<String, S
         full_us,
         cold.load_us,
         full_us / cold.load_us.max(1e-3),
+        BENCH_TESTS + 1,
+        median(hp_patch_us),
+        median(hp_total_us),
         median(cli_cold),
         median(cli_unchanged),
         median(cli_incremental),
+        rustc_std_line,
     ))
 }

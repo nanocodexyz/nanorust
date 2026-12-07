@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use nanorust_backend::{OptLevel, Target};
@@ -10,11 +10,13 @@ use nanorust_ir::{DataInit, FuncId, Module, SymbolRef, Type};
 use crate::archive::{self, Archive};
 use crate::eh::catch_jit_call;
 use crate::elf::{
-    ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FUNC, parse_elf,
+    ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, PatchReport, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK,
+    STT_FUNC, parse_elf,
 };
 use crate::{Engine, JitError};
 
 pub const CACHE_HEADER: &str = "nanorust-jit-test-cache v1";
+pub const CACHE_HEADER_V2: &str = "nanorust-jit-test-cache v2";
 pub const TEST_PREFIX: &str = "test_";
 pub const SHOULD_PANIC_MARK: &str = "should_panic";
 
@@ -70,33 +72,99 @@ fn judge(case: &TestCase, result: Result<(), String>, started: Instant) -> TestO
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HashCache {
     entries: BTreeMap<String, (String, bool)>,
+    inputs: BTreeMap<String, (u64, u64)>,
+    reach_symbols: BTreeMap<String, Vec<String>>,
+    reach_inputs: BTreeMap<String, Vec<String>>,
 }
 
 impl HashCache {
     pub fn parse(text: &str) -> HashCache {
         let mut lines = text.lines();
-        if lines.next() != Some(CACHE_HEADER) {
+        let Some(header) = lines.next() else {
+            return HashCache::default();
+        };
+        if header == CACHE_HEADER {
+            let mut entries = BTreeMap::new();
+            for line in lines {
+                let mut parts = line.splitn(3, ' ');
+                let (Some(hash), Some(verdict), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+                    continue;
+                };
+                entries.insert(name.to_string(), (hash.to_string(), verdict == "pass"));
+            }
+            return HashCache {
+                entries,
+                inputs: BTreeMap::new(),
+                reach_symbols: BTreeMap::new(),
+                reach_inputs: BTreeMap::new(),
+            };
+        }
+        if header != CACHE_HEADER_V2 {
             return HashCache::default();
         }
         let mut entries = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
+        let mut reach_symbols = BTreeMap::new();
+        let mut reach_inputs = BTreeMap::new();
         for line in lines {
-            let mut parts = line.splitn(3, ' ');
-            let (Some(hash), Some(verdict), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
-                continue;
-            };
-            entries.insert(name.to_string(), (hash.to_string(), verdict == "pass"));
+            if let Some(rest) = line.strip_prefix("T ") {
+                let mut parts = rest.splitn(3, ' ');
+                if let (Some(hash), Some(verdict), Some(name)) = (parts.next(), parts.next(), parts.next()) {
+                    entries.insert(name.to_string(), (hash.to_string(), verdict == "pass"));
+                }
+            } else if let Some(rest) = line.strip_prefix("I ") {
+                let mut parts = rest.splitn(3, ' ');
+                if let (Some(size_s), Some(mtime_s), Some(path)) = (parts.next(), parts.next(), parts.next())
+                    && let (Ok(size), Ok(mtime)) = (size_s.parse::<u64>(), mtime_s.parse::<u64>())
+                {
+                    inputs.insert(path.to_string(), (size, mtime));
+                }
+            } else if let Some(rest) = line.strip_prefix("R ") {
+                if let Some((name, list)) = rest.split_once('\t') {
+                    let syms: Vec<String> = list.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                    reach_symbols.insert(name.to_string(), syms);
+                }
+            } else if let Some(rest) = line.strip_prefix("U ")
+                && let Some((name, list)) = rest.split_once('\t')
+            {
+                let ins: Vec<String> = list.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                reach_inputs.insert(name.to_string(), ins);
+            }
         }
-        HashCache { entries }
+        HashCache {
+            entries,
+            inputs,
+            reach_symbols,
+            reach_inputs,
+        }
     }
 
     pub fn render(&self) -> String {
-        let mut out = String::with_capacity(64 + self.entries.len() * 64);
-        out.push_str(CACHE_HEADER);
+        let mut out = String::with_capacity(128 + self.entries.len() * 128);
+        out.push_str(CACHE_HEADER_V2);
         out.push('\n');
+        for (path, &(size, mtime)) in &self.inputs {
+            out.push_str(&format!("I {size} {mtime} {path}\n"));
+        }
         for (name, (hash, passed)) in &self.entries {
+            out.push_str("T ");
             out.push_str(hash);
             out.push_str(if *passed { " pass " } else { " fail " });
             out.push_str(name);
+            out.push('\n');
+        }
+        for (name, syms) in &self.reach_symbols {
+            out.push_str("R ");
+            out.push_str(name);
+            out.push('\t');
+            out.push_str(&syms.join(","));
+            out.push('\n');
+        }
+        for (name, ins) in &self.reach_inputs {
+            out.push_str("U ");
+            out.push_str(name);
+            out.push('\t');
+            out.push_str(&ins.join(","));
             out.push('\n');
         }
         out
@@ -129,6 +197,77 @@ impl HashCache {
     pub fn retain_tests(&mut self, cases: &[TestCase]) {
         let names: BTreeSet<&str> = cases.iter().map(|case| case.name.as_str()).collect();
         self.entries.retain(|name, _| names.contains(name.as_str()));
+        self.reach_symbols.retain(|name, _| names.contains(name.as_str()));
+        self.reach_inputs.retain(|name, _| names.contains(name.as_str()));
+    }
+
+    pub fn set_inputs(&mut self, inputs: BTreeMap<String, (u64, u64)>) {
+        self.inputs = inputs;
+    }
+
+    pub fn inputs_unchanged(&self, stamps: &BTreeMap<String, (u64, u64)>) -> bool {
+        !self.entries.is_empty() && !self.inputs.is_empty() && self.inputs == *stamps
+    }
+
+    pub fn record_reach(&mut self, name: &str, mut symbols: Vec<String>, mut inputs: Vec<String>) {
+        symbols.sort();
+        symbols.dedup();
+        inputs.sort();
+        inputs.dedup();
+        self.reach_symbols.insert(name.to_string(), symbols);
+        self.reach_inputs.insert(name.to_string(), inputs);
+    }
+
+    pub fn all_matching_passed(&self, filter: Option<&str>) -> Option<(usize, usize)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let mut matching = 0usize;
+        for (name, &(_, passed)) in &self.entries {
+            if filter.is_some_and(|needle| !name.contains(needle)) {
+                continue;
+            }
+            if !passed {
+                return None;
+            }
+            matching += 1;
+        }
+        Some((matching, self.entries.len()))
+    }
+
+    pub fn affected_tests(&self, changed_inputs: &BTreeSet<String>, changed_symbols: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+        if self.entries.is_empty() || (self.reach_inputs.is_empty() && self.reach_symbols.is_empty()) {
+            return None;
+        }
+        let mut affected = BTreeSet::new();
+        for (name, &(_, passed)) in &self.entries {
+            if !passed {
+                affected.insert(name.clone());
+                continue;
+            }
+            let input_hit = !changed_inputs.is_empty()
+                && self.reach_inputs.get(name).is_some_and(|ins| {
+                    ins.iter().any(|item| {
+                        changed_inputs.contains(item)
+                            || changed_inputs
+                                .iter()
+                                .any(|c| item.ends_with(c.as_str()) || c.ends_with(item.as_str()))
+                    })
+                });
+            let sym_hit = !changed_symbols.is_empty()
+                && self
+                    .reach_symbols
+                    .get(name)
+                    .is_some_and(|syms| syms.iter().any(|s| changed_symbols.contains(s)));
+            if input_hit || sym_hit {
+                affected.insert(name.clone());
+            }
+        }
+        Some(affected)
+    }
+
+    pub fn test_names(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
     }
 
     pub fn len(&self) -> usize {
@@ -411,34 +550,192 @@ pub struct ElfSuiteStats {
 
 pub struct ElfTestSuite<'a> {
     units: Vec<Unit<'a>>,
+    unit_labels: Vec<String>,
     archives: Vec<Archive<'a>>,
+    archive_labels: Vec<String>,
+    shared_libs: Vec<PathBuf>,
     pulled: BTreeMap<(usize, usize), Option<usize>>,
     defs: BTreeMap<String, Def>,
+    comdat_seen: BTreeSet<String>,
+    discarded: Vec<Vec<bool>>,
+    init_nodes: Vec<Node>,
     edges: BTreeMap<Node, Vec<Edge>>,
     content: BTreeMap<Node, Key>,
     own: BTreeMap<Node, Key>,
     tests: Vec<TestCase>,
+    test_symbols: Vec<String>,
     reached: Vec<Vec<Node>>,
+    reached_symbols: Vec<Vec<String>>,
+    reached_inputs: Vec<Vec<String>>,
+}
+
+fn demangle_rust_leaf(sym: &str) -> String {
+    if let Some(rest) = sym.strip_prefix("_ZN") {
+        let mut bytes = rest.as_bytes();
+        let mut parts: Vec<&str> = Vec::new();
+        while !bytes.is_empty() && bytes[0] != b'E' {
+            let mut len = 0usize;
+            let mut digits = 0usize;
+            while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+                len = len.saturating_mul(10).saturating_add((bytes[digits] - b'0') as usize);
+                digits += 1;
+            }
+            if digits == 0 || digits + len > bytes.len() {
+                break;
+            }
+            if let Ok(seg) = std::str::from_utf8(&bytes[digits..digits + len]) {
+                parts.push(seg);
+            }
+            bytes = &bytes[digits + len..];
+        }
+        if parts.last().is_some_and(|s| s.len() == 17 && s.starts_with('h')) {
+            parts.pop();
+        }
+        if parts.len() > 1 {
+            return parts[1..].join("::");
+        }
+        if let Some(last) = parts.last() {
+            return (*last).to_string();
+        }
+    }
+    if let Some(rest) = sym.strip_prefix("_R") {
+        let bytes = rest.as_bytes();
+        let mut pos = 0usize;
+        let mut idents: Vec<&str> = Vec::new();
+        while pos < bytes.len() {
+            if bytes[pos].is_ascii_digit() {
+                let start_digits = pos;
+                let mut len = 0usize;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    len = len.saturating_mul(10).saturating_add((bytes[pos] - b'0') as usize);
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] == b'_' {
+                    pos += 1;
+                }
+                if len > 0
+                    && pos + len <= bytes.len()
+                    && let Ok(seg) = std::str::from_utf8(&bytes[pos..pos + len])
+                    && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    idents.push(seg);
+                    pos += len;
+                    continue;
+                }
+                pos = start_digits + 1;
+            } else {
+                pos += 1;
+            }
+        }
+        if let Some(last) = idents.last() {
+            return (*last).to_string();
+        }
+    }
+    sym.to_string()
+}
+
+fn discover_rustc_tests(unit: &Unit<'_>, unit_idx: usize) -> Vec<(String, String, Node)> {
+    let mut main_secs = Vec::new();
+    for (sec_idx, relas) in unit.relas_by_section.iter().enumerate() {
+        let is_test_main = relas.iter().any(|&r_idx| {
+            unit.parsed
+                .symbols
+                .get(unit.parsed.relas[r_idx].sym_idx)
+                .is_some_and(|sym| sym.name.contains("test_main_env_args") || sym.name.contains("test_main_static"))
+        });
+        if is_test_main {
+            main_secs.push(sec_idx);
+        }
+    }
+    if main_secs.is_empty() {
+        return Vec::new();
+    }
+    let mut sec_func_sym: BTreeMap<usize, String> = BTreeMap::new();
+    for sym in &unit.parsed.symbols {
+        if sym.kind == STT_FUNC && sym.shndx != SHN_UNDEF && sym.shndx < SHN_LORESERVE && !sym.name.is_empty() && sym.value == 0 {
+            sec_func_sym.entry(sym.shndx as usize).or_insert_with(|| sym.name.clone());
+        }
+    }
+    let mut found = Vec::new();
+    for main_sec in main_secs {
+        for &r_idx in &unit.relas_by_section[main_sec] {
+            let rela = &unit.parsed.relas[r_idx];
+            let Some(desc_sec) = unit.symbol_section(rela.sym_idx) else {
+                continue;
+            };
+            let desc_name = &unit.parsed.sections[desc_sec].name;
+            if !desc_name.starts_with(".data.rel.ro.") && !desc_name.starts_with(".rodata.") {
+                continue;
+            }
+            let Some(call_once_sec) = unit.relas_by_section[desc_sec].iter().find_map(|&dr| {
+                let target = unit.symbol_section(unit.parsed.relas[dr].sym_idx)?;
+                unit.parsed.sections[target].name.starts_with(".text.").then_some(target)
+            }) else {
+                continue;
+            };
+            let closure_sec = unit.relas_by_section[call_once_sec]
+                .iter()
+                .find_map(|&cr| {
+                    let target = unit.symbol_section(unit.parsed.relas[cr].sym_idx)?;
+                    unit.parsed.sections[target].name.starts_with(".text.").then_some(target)
+                })
+                .unwrap_or(call_once_sec);
+            let target_sec = unit.relas_by_section[closure_sec]
+                .iter()
+                .find_map(|&tr| {
+                    let target = unit.symbol_section(unit.parsed.relas[tr].sym_idx)?;
+                    let name = &unit.parsed.sections[target].name;
+                    (name.starts_with(".text.") && !name.contains("assert_test_result")).then_some(target)
+                })
+                .unwrap_or(closure_sec);
+            if let Some(sym_name) = sec_func_sym.get(&target_sec) {
+                let display = demangle_rust_leaf(sym_name);
+                found.push((display, sym_name.clone(), (unit_idx as u32, target_sec as u32)));
+            }
+        }
+    }
+    found
 }
 
 impl<'a> ElfTestSuite<'a> {
     pub fn build(objects: &[&'a [u8]], archives: &[&'a [u8]]) -> Result<ElfTestSuite<'a>, JitError> {
+        let labeled_objects: Vec<(&str, &'a [u8])> = objects.iter().map(|&b| ("", b)).collect();
+        let labeled_archives: Vec<(&str, &'a [u8])> = archives.iter().map(|&b| ("", b)).collect();
+        Self::build_with_options(&labeled_objects, &labeled_archives, &[])
+    }
+
+    pub fn build_with_options(
+        objects: &[(&str, &'a [u8])],
+        archives: &[(&str, &'a [u8])],
+        shared_libs: &[PathBuf],
+    ) -> Result<ElfTestSuite<'a>, JitError> {
         let mut suite = ElfTestSuite {
             units: Vec::with_capacity(objects.len()),
+            unit_labels: Vec::with_capacity(objects.len()),
             archives: Vec::with_capacity(archives.len()),
+            archive_labels: Vec::with_capacity(archives.len()),
+            shared_libs: shared_libs.to_vec(),
             pulled: BTreeMap::new(),
             defs: BTreeMap::new(),
+            comdat_seen: BTreeSet::new(),
+            discarded: Vec::with_capacity(objects.len()),
+            init_nodes: Vec::new(),
             edges: BTreeMap::new(),
             content: BTreeMap::new(),
             own: BTreeMap::new(),
             tests: Vec::new(),
+            test_symbols: Vec::new(),
             reached: Vec::new(),
+            reached_symbols: Vec::new(),
+            reached_inputs: Vec::new(),
         };
-        for bytes in objects {
+        for &(label, bytes) in objects {
             suite.units.push(Unit::new(bytes)?);
-            suite.register_defs(suite.units.len() - 1);
+            suite.unit_labels.push(label.to_string());
+            let unit_idx = suite.units.len() - 1;
+            suite.register_unit_comdat_and_defs(unit_idx);
         }
-        for bytes in archives {
+        for &(label, bytes) in archives {
             let mut parsed = archive::parse_archive_indexed(bytes)?;
             if !parsed.indexed {
                 let mut index = BTreeMap::new();
@@ -457,8 +754,18 @@ impl<'a> ElfTestSuite<'a> {
                 parsed.indexed = true;
             }
             suite.archives.push(parsed);
+            suite.archive_labels.push(label.to_string());
         }
-        let mut roots: Vec<(String, Node)> = Vec::new();
+        let mut init_roots: Vec<Node> = Vec::new();
+        for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
+            for (sec_idx, sec) in unit.parsed.sections.iter().enumerate() {
+                if !suite.discarded[unit_idx][sec_idx] && (sec.is_init_array || sec.is_fini_array) && sec.size > 0 {
+                    init_roots.push((unit_idx as u32, sec_idx as u32));
+                }
+            }
+        }
+        suite.init_nodes = init_roots;
+        let mut roots: Vec<(String, String, Node)> = Vec::new();
         for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
             for sym in &unit.parsed.symbols {
                 if sym.bind == STB_GLOBAL
@@ -466,28 +773,92 @@ impl<'a> ElfTestSuite<'a> {
                     && is_test_name(&sym.name)
                     && sym.shndx != SHN_UNDEF
                     && sym.shndx < SHN_LORESERVE
+                    && !suite.discarded[unit_idx][sym.shndx as usize]
                 {
-                    roots.push((sym.name.clone(), (unit_idx as u32, sym.shndx)));
+                    roots.push((sym.name.clone(), sym.name.clone(), (unit_idx as u32, sym.shndx)));
+                }
+            }
+        }
+        if roots.is_empty() {
+            for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
+                for (display, sym_name, node) in discover_rustc_tests(unit, unit_idx) {
+                    if !suite.discarded[unit_idx][node.1 as usize] {
+                        roots.push((display, sym_name, node));
+                    }
                 }
             }
         }
         roots.sort();
         roots.dedup_by(|a, b| a.0 == b.0);
-        for (name, root) in roots {
+        for (name, sym_name, root) in roots {
             let (reach, nodes) = suite.reach(&name, root)?;
+            let (syms, inputs) = suite.collect_reach_metadata(&nodes);
             suite.tests.push(TestCase {
                 should_panic: expects_panic(&name),
                 name,
                 reach,
                 reached: nodes.len(),
             });
+            suite.test_symbols.push(sym_name);
             suite.reached.push(nodes);
+            suite.reached_symbols.push(syms);
+            suite.reached_inputs.push(inputs);
         }
         Ok(suite)
     }
 
     pub fn tests(&self) -> &[TestCase] {
         &self.tests
+    }
+
+    pub fn symbol_name(&self, idx: usize) -> &str {
+        &self.test_symbols[idx]
+    }
+
+    pub fn reached_symbols(&self, idx: usize) -> &[String] {
+        &self.reached_symbols[idx]
+    }
+
+    pub fn reached_inputs(&self, idx: usize) -> &[String] {
+        &self.reached_inputs[idx]
+    }
+
+    pub fn tests_reaching_symbols(&self, changed: &BTreeSet<String>) -> Vec<usize> {
+        self.reached_symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, syms)| syms.iter().any(|s| changed.contains(s)))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn collect_reach_metadata(&self, nodes: &[Node]) -> (Vec<String>, Vec<String>) {
+        let mut node_set: BTreeSet<Node> = nodes.iter().copied().collect();
+        let mut syms: BTreeSet<String> = BTreeSet::new();
+        let mut inputs: BTreeSet<String> = BTreeSet::new();
+        let mut touched_units: BTreeSet<usize> = BTreeSet::new();
+        for &(u, _) in &node_set {
+            touched_units.insert(u as usize);
+        }
+        for &u in &touched_units {
+            if let Some(label) = self.unit_labels.get(u)
+                && !label.is_empty()
+            {
+                inputs.insert(label.clone());
+            }
+            for sym in &self.units[u].parsed.symbols {
+                if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
+                    && sym.shndx != SHN_UNDEF
+                    && sym.shndx < SHN_LORESERVE
+                    && !sym.name.is_empty()
+                    && node_set.contains(&(u as u32, sym.shndx))
+                {
+                    syms.insert(sym.name.clone());
+                }
+            }
+        }
+        node_set.clear();
+        (syms.into_iter().collect(), inputs.into_iter().collect())
     }
 
     pub fn stats(&self) -> ElfSuiteStats {
@@ -498,13 +869,31 @@ impl<'a> ElfTestSuite<'a> {
         }
     }
 
-    fn register_defs(&mut self, unit_idx: usize) {
+    fn register_unit_comdat_and_defs(&mut self, unit_idx: usize) {
+        let sec_count = self.units[unit_idx].parsed.sections.len();
+        let mut disc = vec![false; sec_count];
+        for group in &self.units[unit_idx].parsed.groups {
+            if !group.is_comdat || group.signature.is_empty() {
+                continue;
+            }
+            if !self.comdat_seen.insert(group.signature.clone()) {
+                for &member in &group.members {
+                    if let Some(slot) = disc.get_mut(member) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        self.discarded.push(disc);
         let unit = &self.units[unit_idx];
         for sym in &unit.parsed.symbols {
             if !matches!(sym.bind, STB_GLOBAL | STB_WEAK) || sym.name.is_empty() {
                 continue;
             }
             if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
+                continue;
+            }
+            if self.discarded[unit_idx].get(sym.shndx as usize).copied().unwrap_or(false) {
                 continue;
             }
             let strong = sym.bind == STB_GLOBAL;
@@ -538,9 +927,10 @@ impl<'a> ElfTestSuite<'a> {
                 continue;
             }
             self.units.push(Unit::new(bytes)?);
+            self.unit_labels.push(self.archive_labels[archive_idx].clone());
             let unit_idx = self.units.len() - 1;
             self.pulled.insert((archive_idx, member_idx), Some(unit_idx));
-            self.register_defs(unit_idx);
+            self.register_unit_comdat_and_defs(unit_idx);
             if let Some(def) = self.defs.get(name) {
                 return Ok(Some(def.node));
             }
@@ -707,6 +1097,11 @@ impl<'a> ElfTestSuite<'a> {
     fn reach(&mut self, name: &str, root: Node) -> Result<(Key, Vec<Node>), JitError> {
         let mut seen: BTreeSet<Node> = BTreeSet::from([root]);
         let mut queue = VecDeque::from([root]);
+        for &init_node in &self.init_nodes {
+            if seen.insert(init_node) {
+                queue.push_back(init_node);
+            }
+        }
         let mut keys = Vec::new();
         let mut leaves = Vec::new();
         while let Some(node) = queue.pop_front() {
@@ -726,6 +1121,14 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     pub fn load(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
+        self.load_ext(selected, custom_symbols, false)
+    }
+
+    pub fn load_patchable(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
+        self.load_ext(selected, custom_symbols, true)
+    }
+
+    fn load_ext(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>, patchable: bool) -> Result<ElfModule, JitError> {
         let mut keep: Vec<Vec<bool>> = self.units.iter().map(|unit| vec![false; unit.parsed.sections.len()]).collect();
         let mut used = vec![false; self.units.len()];
         for &idx in selected {
@@ -746,19 +1149,138 @@ impl<'a> ElfTestSuite<'a> {
                 keep: Some(keep.as_slice()),
             })
             .collect();
-        ElfModule::load_units(&units, custom_symbols)
+        let lib_refs: Vec<&Path> = self.shared_libs.iter().map(PathBuf::as_path).collect();
+        ElfModule::load_units_ext(&units, &lib_refs, custom_symbols, patchable)
     }
 
     pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
         let case = &self.tests[idx];
+        let sym_name = &self.test_symbols[idx];
         let started = Instant::now();
-        let result = match module.symbol_addr(&case.name) {
+        let result = match module.symbol_addr(sym_name) {
             Some(addr) => {
                 let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
                 catch_jit_call(entry)
             }
-            None => Err(format!("test symbol {} was not loaded", case.name)),
+            None => Err(format!("test symbol {} was not loaded", sym_name)),
         };
         judge(case, result, started)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HotPatchRunReport {
+    pub patch: PatchReport,
+    pub outcomes: Vec<TestOutcome>,
+    pub affected: usize,
+    pub skipped: usize,
+    pub patch_us: f64,
+    pub run_us: f64,
+}
+
+pub struct ElfTestSession<'a> {
+    suite: ElfTestSuite<'a>,
+    module: ElfModule,
+    symbol_to_tests: BTreeMap<String, Vec<usize>>,
+    last_passed: Vec<bool>,
+}
+
+impl<'a> ElfTestSession<'a> {
+    pub fn new(
+        objects: &[(&str, &'a [u8])],
+        archives: &[(&str, &'a [u8])],
+        shared_libs: &[PathBuf],
+        custom_symbols: &BTreeMap<String, usize>,
+    ) -> Result<ElfTestSession<'a>, JitError> {
+        let suite = ElfTestSuite::build_with_options(objects, archives, shared_libs)?;
+        let all: Vec<usize> = (0..suite.tests().len()).collect();
+        let module = suite.load_patchable(&all, custom_symbols)?;
+        let mut symbol_to_tests: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for idx in 0..suite.tests().len() {
+            for sym in suite.reached_symbols(idx) {
+                symbol_to_tests.entry(sym.clone()).or_default().push(idx);
+            }
+        }
+        let last_passed = vec![false; suite.tests().len()];
+        Ok(ElfTestSession {
+            suite,
+            module,
+            symbol_to_tests,
+            last_passed,
+        })
+    }
+
+    pub fn suite(&self) -> &ElfTestSuite<'a> {
+        &self.suite
+    }
+
+    pub fn module(&self) -> &ElfModule {
+        &self.module
+    }
+
+    pub fn run_all(&mut self, filter: Option<&str>) -> Vec<TestOutcome> {
+        let mut outcomes = Vec::new();
+        for idx in 0..self.suite.tests().len() {
+            let name = &self.suite.tests()[idx].name;
+            if filter.is_some_and(|needle| !name.contains(needle)) {
+                continue;
+            }
+            let outcome = self.suite.run(&self.module, idx);
+            self.last_passed[idx] = outcome.passed;
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    pub fn patch_and_run_affected(
+        &mut self,
+        edited_obj: &[u8],
+        changed_symbols: &BTreeSet<String>,
+        filter: Option<&str>,
+    ) -> Result<HotPatchRunReport, JitError> {
+        let t_patch = Instant::now();
+        let patch = self.module.patch_object(edited_obj, Some(changed_symbols))?;
+        let patch_us = t_patch.elapsed().as_secs_f64() * 1e6;
+        let mut affected_set: BTreeSet<usize> = BTreeSet::new();
+        for sym in changed_symbols {
+            if let Some(tests) = self.symbol_to_tests.get(sym) {
+                for &idx in tests {
+                    affected_set.insert(idx);
+                }
+            }
+        }
+        for (idx, &passed) in self.last_passed.iter().enumerate() {
+            if !passed {
+                affected_set.insert(idx);
+            }
+        }
+        let mut selected = Vec::new();
+        let mut total_matching = 0usize;
+        for idx in 0..self.suite.tests().len() {
+            let name = &self.suite.tests()[idx].name;
+            if filter.is_some_and(|needle| !name.contains(needle)) {
+                continue;
+            }
+            total_matching += 1;
+            if affected_set.contains(&idx) {
+                selected.push(idx);
+            }
+        }
+        let t_run = Instant::now();
+        let mut outcomes = Vec::with_capacity(selected.len());
+        for &idx in &selected {
+            let outcome = self.suite.run(&self.module, idx);
+            self.last_passed[idx] = outcome.passed;
+            outcomes.push(outcome);
+        }
+        let run_us = t_run.elapsed().as_secs_f64() * 1e6;
+        Ok(HotPatchRunReport {
+            patch,
+            outcomes,
+            affected: selected.len(),
+            skipped: total_matching.saturating_sub(selected.len()),
+            patch_us,
+            run_us,
+        })
     }
 }

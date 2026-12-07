@@ -362,6 +362,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     println!("{}", testverify::verify_ir_tests()?);
     println!("{}", testverify::verify_elf_tests()?);
     println!("{}", testverify::verify_rust_unwind()?);
+    println!("{}", testverify::verify_elf_real_world()?);
     Ok(())
 }
 
@@ -400,8 +401,9 @@ fn main() -> ExitCode {
         Some("run-elf") => cmd_run_elf(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("test-bench") => testverify::bench_test_loop().map(|out| println!("{out}")),
         Some("test") => testcmd::cmd_test(&args[1..]),
-        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|test|verify|bench> ...".to_string()),
+        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|test|test-bench|verify|bench> ...".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

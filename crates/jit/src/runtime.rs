@@ -1,9 +1,63 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+
+const RTLD_LOCAL: i32 = 0;
+const RTLD_NOW: i32 = 2;
+
+static DSO_HANDLE: usize = 0;
 
 unsafe extern "C" {
     fn dlsym(handle: *mut u8, symbol: *const i8) -> *mut u8;
+    fn dlopen(filename: *const i8, flags: i32) -> *mut u8;
+    fn dlclose(handle: *mut u8) -> i32;
+    fn dlerror() -> *const i8;
+}
+
+pub struct SharedLib {
+    handle: *mut u8,
+}
+
+unsafe impl Send for SharedLib {}
+unsafe impl Sync for SharedLib {}
+
+impl SharedLib {
+    pub fn open(path: &str) -> Result<SharedLib, String> {
+        let c_path = CString::new(path).map_err(|_| format!("invalid library path: {path}"))?;
+        let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if handle.is_null() {
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                "dlopen failed".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(format!("dlopen({path}): {msg}"));
+        }
+        Ok(SharedLib { handle })
+    }
+
+    pub fn dlsym(&self, name: &str) -> Option<usize> {
+        let c_name = CString::new(name).ok()?;
+        let ptr = unsafe { dlsym(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() { None } else { Some(ptr as usize) }
+    }
+}
+
+impl Drop for SharedLib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            let _ = unsafe { dlclose(self.handle) };
+        }
+    }
+}
+
+pub fn current_thread_pointer() -> usize {
+    let tp: usize;
+    unsafe {
+        std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, pure, readonly));
+    }
+    tp
 }
 
 #[repr(C)]
@@ -149,6 +203,10 @@ thread_local! {
 
 pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
     let desc = unsafe { *desc };
+    if desc.engine_id == 0 {
+        let tpoff = desc.init_ptr as isize;
+        return current_thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
+    }
     TLS_STORAGE.with(|storage| {
         let mut map = storage.borrow_mut();
         let entry = map.entry((desc.engine_id, desc.data_id)).or_insert_with(|| {
@@ -199,6 +257,7 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
         "memmove" => jit_memmove as *const () as usize,
         "memset" => jit_memset as *const () as usize,
         "__tls_get_addr" => jit_tls_get_addr as *const () as usize,
+        "__dso_handle" => &raw const DSO_HANDLE as usize,
         "__nanorust_jit_panic" => crate::eh::jit_panic_hook as *const () as usize,
         "__nanorust_jit_abort" => crate::eh::jit_abort_hook as *const () as usize,
         "__nanorust_jit_unwind" => crate::eh::jit_unwind_hook as *const () as usize,
