@@ -1,14 +1,17 @@
 mod bench;
 mod cases;
+mod verify_ext;
 
 use cases::{GeneratedCase, generate_op_coverage_cases, generate_random_module};
 use nanorust_interp::{BasicHost, Interp};
 use nanorust_ir::{Module, Type, decode_module, parse_module};
-use nanorust_jit::{Engine, Tier};
+use nanorust_jit::{ARENA_BYTES_DEFAULT, ElfModule, Engine, JitConfig, Tier};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::time::Instant;
+use verify_ext::{generate_wave5_cases, verify_auto_tier_up, verify_elf_loader};
 
 const INTERP_FUEL: u64 = 50_000_000;
 
@@ -162,13 +165,17 @@ fn verify_case(case: &GeneratedCase) -> Result<(usize, usize, BTreeMap<String, u
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
-        return Err("usage: nanorust-jit run <file.nir|file.nirb> [--fn <name>] [--arg <val>]* [--compare-interp] [--tier-up]".to_string());
+        return Err(
+            "usage: nanorust-jit run <file.nir|file.nirb> [--fn <name>] [--arg <val>]* [--compare-interp] [--tier-up] [--threshold <n>]"
+                .to_string(),
+        );
     }
     let path = &args[0];
     let mut fn_name: Option<String> = None;
     let mut call_args: Vec<u128> = Vec::new();
     let mut compare_interp = false;
     let mut tier_up = false;
+    let mut threshold: Option<u64> = Some(nanorust_jit::DEFAULT_TIER_UP_THRESHOLD);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -183,12 +190,22 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
             "--compare-interp" => compare_interp = true,
             "--tier-up" => tier_up = true,
+            "--threshold" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--threshold requires a number")?;
+                let v: u64 = raw.parse().map_err(|e| format!("bad threshold {raw}: {e}"))?;
+                threshold = (v > 0).then_some(v);
+            }
             other => return Err(format!("unknown option: {other}")),
         }
         i += 1;
     }
     let module = load_module(path)?;
-    let engine = Engine::new(module.clone()).map_err(|e| format!("jit init failed: {e}"))?;
+    let config = JitConfig {
+        arena_bytes: ARENA_BYTES_DEFAULT,
+        auto_tier_up_threshold: threshold,
+    };
+    let engine = Engine::with_config(module.clone(), BTreeMap::new(), config).map_err(|e| format!("jit init failed: {e}"))?;
     let target_name = fn_name.unwrap_or_else(|| {
         if module.func_by_name("main").is_some() {
             "main".to_string()
@@ -228,6 +245,61 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_run_elf(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: nanorust-jit run-elf <file.o>... [--fn <name>] [--arg <i64>]*".to_string());
+    }
+    let mut obj_paths: Vec<String> = Vec::new();
+    let mut fn_name = "main".to_string();
+    let mut call_args: Vec<i64> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" => {
+                i += 1;
+                fn_name = args.get(i).ok_or("--fn requires a name")?.clone();
+            }
+            "--arg" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--arg requires an i64 value")?;
+                let v = parse_u128_arg(raw)? as u64 as i64;
+                call_args.push(v);
+            }
+            other if other.starts_with("--") => return Err(format!("unknown option: {other}")),
+            path => obj_paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    if obj_paths.is_empty() {
+        return Err("run-elf requires at least one .o file".to_string());
+    }
+    let mut buffers = Vec::with_capacity(obj_paths.len());
+    for path in &obj_paths {
+        buffers.push(fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?);
+    }
+    let slices: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let t0 = Instant::now();
+    let loaded = ElfModule::load_objects(&slices, &BTreeMap::new()).map_err(|e| format!("elf load failed: {e}"))?;
+    let load_us = t0.elapsed().as_secs_f64() * 1e6;
+    let t1 = Instant::now();
+    let result = loaded
+        .call_i64(&fn_name, &call_args)
+        .map_err(|e| format!("elf call {fn_name} failed: {e}"))?;
+    let call_us = t1.elapsed().as_secs_f64() * 1e6;
+    let stats = loaded.stats();
+    println!(
+        "elf fn={fn_name} result={result} load_us={load_us:.1} call_us={call_us:.1} objects={} sections={} relocs={} got={} plt={} code_bytes={} data_bytes={}",
+        stats.objects_loaded,
+        stats.sections_loaded,
+        stats.relocs_applied,
+        stats.got_entries,
+        stats.plt_entries,
+        stats.code_bytes,
+        stats.data_bytes,
+    );
+    Ok(())
+}
+
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let mut seed_start = 0u64;
     let mut seed_end = 50u64;
@@ -246,6 +318,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let mut cases = generate_op_coverage_cases();
+    cases.extend(generate_wave5_cases());
     for seed in seed_start..seed_end {
         cases.push(generate_random_module(seed));
     }
@@ -280,6 +353,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     for (reason, count) in &reasons {
         println!("  template_unsupported {count}x: {reason}");
     }
+    let auto_report = verify_auto_tier_up()?;
+    println!("{auto_report}");
+    let elf_report = verify_elf_loader()?;
+    println!("{elf_report}");
     Ok(())
 }
 
@@ -312,10 +389,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("run") => cmd_run(&args[1..]),
+        Some("run" | "run-ir") => cmd_run(&args[1..]),
+        Some("run-elf") => cmd_run_elf(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
-        _ => Err("usage: nanorust-jit <run|verify|bench> ...".to_string()),
+        _ => Err("usage: nanorust-jit <run|run-ir|run-elf|verify|bench> ...".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

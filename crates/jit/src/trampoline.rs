@@ -4,6 +4,7 @@ use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Scale, Width, Xmm};
 pub const ENTRY_STUB_BYTES: usize = 16;
 pub const LAZY_STUB_BYTES: usize = 16;
 pub const PLT_STUB_BYTES: usize = 8;
+pub const TIER_GATE_STUB_BYTES: usize = 32;
 
 #[repr(C)]
 pub struct CallFrame {
@@ -26,13 +27,13 @@ const _: () = assert!(std::mem::offset_of!(CallFrame, ret_xmms) == 224);
 
 pub fn write_entry_stub(buf: &mut [u8], stub_addr: usize, heat_slot_addr: usize, fn_slot_addr: usize) {
     assert!(buf.len() >= ENTRY_STUB_BYTES);
-    let heat_disp = i32::try_from(heat_slot_addr as i64 - (stub_addr as i64 + 7)).expect("heat slot in range");
-    let fn_disp = i32::try_from(fn_slot_addr as i64 - (stub_addr as i64 + 13)).expect("fn slot in range");
-    buf[0..3].copy_from_slice(&[0x48, 0xff, 0x05]);
-    buf[3..7].copy_from_slice(&heat_disp.to_le_bytes());
-    buf[7..9].copy_from_slice(&[0xff, 0x25]);
-    buf[9..13].copy_from_slice(&fn_disp.to_le_bytes());
-    buf[13..16].copy_from_slice(&[0xcc, 0xcc, 0xcc]);
+    let heat_disp = i32::try_from(heat_slot_addr as i64 - (stub_addr as i64 + 8)).expect("heat slot in range");
+    let fn_disp = i32::try_from(fn_slot_addr as i64 - (stub_addr as i64 + 14)).expect("fn slot in range");
+    buf[0..4].copy_from_slice(&[0xf0, 0x48, 0xff, 0x05]);
+    buf[4..8].copy_from_slice(&heat_disp.to_le_bytes());
+    buf[8..10].copy_from_slice(&[0xff, 0x25]);
+    buf[10..14].copy_from_slice(&fn_disp.to_le_bytes());
+    buf[14..16].copy_from_slice(&[0xcc, 0xcc]);
 }
 
 pub fn write_lazy_stub(buf: &mut [u8], stub_addr: usize, func_id: u32, common_addr: usize) {
@@ -43,6 +44,30 @@ pub fn write_lazy_stub(buf: &mut [u8], stub_addr: usize, func_id: u32, common_ad
     buf[5] = 0xe9;
     buf[6..10].copy_from_slice(&disp.to_le_bytes());
     buf[10..16].fill(0xcc);
+}
+
+pub fn write_tier_gate_stub(
+    buf: &mut [u8],
+    stub_addr: usize,
+    countdown_addr: usize,
+    impl_slot_addr: usize,
+    common_enqueue_addr: usize,
+    func_id: u32,
+) {
+    assert!(buf.len() >= TIER_GATE_STUB_BYTES);
+    let countdown_disp = i32::try_from(countdown_addr as i64 - (stub_addr as i64 + 8)).expect("countdown slot in range");
+    let impl_disp = i32::try_from(impl_slot_addr as i64 - (stub_addr as i64 + 16)).expect("impl slot in range");
+    let enqueue_disp = i32::try_from(common_enqueue_addr as i64 - (stub_addr as i64 + 26)).expect("enqueue trampoline in range");
+    buf[0..4].copy_from_slice(&[0xf0, 0x48, 0xff, 0x0d]);
+    buf[4..8].copy_from_slice(&countdown_disp.to_le_bytes());
+    buf[8..10].copy_from_slice(&[0x74, 0x06]);
+    buf[10..12].copy_from_slice(&[0xff, 0x25]);
+    buf[12..16].copy_from_slice(&impl_disp.to_le_bytes());
+    buf[16] = 0x68;
+    buf[17..21].copy_from_slice(&func_id.to_le_bytes());
+    buf[21] = 0xe9;
+    buf[22..26].copy_from_slice(&enqueue_disp.to_le_bytes());
+    buf[26..32].fill(0xcc);
 }
 
 pub fn write_plt_stub(buf: &mut [u8], plt_addr: usize, got_slot_addr: usize) {

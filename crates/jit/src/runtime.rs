@@ -103,6 +103,14 @@ extern "C" fn jit_fmodf(x: f32, y: f32) -> f32 {
     x % y
 }
 
+extern "C" fn jit_fma(a: f64, b: f64, c: f64) -> f64 {
+    a.mul_add(b, c)
+}
+
+extern "C" fn jit_fmaf(a: f32, b: f32, c: f32) -> f32 {
+    a.mul_add(b, c)
+}
+
 extern "C" fn jit_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
     if len > 0 {
         unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
@@ -185,6 +193,8 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
         "roundevenf" => jit_roundevenf as *const () as usize,
         "fmod" => jit_fmod as *const () as usize,
         "fmodf" => jit_fmodf as *const () as usize,
+        "fma" => jit_fma as *const () as usize,
+        "fmaf" => jit_fmaf as *const () as usize,
         "memcpy" => jit_memcpy as *const () as usize,
         "memmove" => jit_memmove as *const () as usize,
         "memset" => jit_memset as *const () as usize,

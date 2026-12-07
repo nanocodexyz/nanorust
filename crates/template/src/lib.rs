@@ -1,11 +1,12 @@
 pub mod a64;
 mod stencil;
+mod stencil_vec;
 
 pub use stencil::{Shape, Table};
 
 use nanorust_ir::{
-    AbiParam, AtomicOrdering, BinaryOp, Block, BlockCall, Body, Callee, CastOp, FloatCC, FuncId, Inst, InstData, IntCC, Linkage, Module,
-    OverflowOp, ParamKind, RmwOp, Signature, SymbolRef, Type, UnaryOp, Value, ValueDef, Visibility,
+    AbiParam, AtomicOrdering, BinaryOp, Block, BlockCall, Body, Callee, CastOp, FloatCC, FuncId, Inst, InstData, IntCC, Lanes, Linkage,
+    Module, OverflowOp, ParamKind, RmwOp, Signature, SymbolRef, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp, Visibility, X86Op,
 };
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 use nanorust_x86_64::compile::PERSONALITY;
@@ -80,22 +81,38 @@ enum Loc {
     Int(usize),
     IntPair(usize, usize),
     Float(usize),
+    Vector(usize),
     Stack(usize),
     StackPair(usize),
+    StackVector(usize),
 }
 
 const INT_ARG_REGS: usize = 6;
 const FLOAT_ARG_REGS: usize = 8;
 
+fn is_wide(ty: Type) -> bool {
+    matches!(ty, Type::I128 | Type::V128)
+}
+
 fn value_supported(ty: Type) -> bool {
-    width_of(ty).is_some() || ty == Type::I128
+    width_of(ty).is_some() || is_wide(ty)
 }
 
 fn classify(params: &[AbiParam], ints_max: usize, floats_max: usize, out: &mut Vec<Loc>) -> usize {
     out.clear();
-    let (mut ints, mut floats, mut stack) = (0, 0, 0);
+    let (mut ints, mut floats, mut stack) = (0usize, 0usize, 0usize);
     for param in params {
-        let loc = if param.ty.is_float() {
+        let loc = if param.ty == Type::V128 {
+            if floats < floats_max {
+                floats += 1;
+                Loc::Vector(floats - 1)
+            } else {
+                stack = stack.next_multiple_of(2);
+                let first = stack;
+                stack += 2;
+                Loc::StackVector(first)
+            }
+        } else if param.ty.is_float() {
             if floats < floats_max {
                 floats += 1;
                 Loc::Float(floats - 1)
@@ -147,7 +164,7 @@ fn signature_supported(sig: &Signature) -> Result<()> {
         return unsupported("more returns than registers");
     }
     for param in &sig.params {
-        if matches!(param.kind, ParamKind::ByVal { .. } | ParamKind::Vector) {
+        if matches!(param.kind, ParamKind::ByVal { .. }) || (param.kind == ParamKind::Vector && param.ty != Type::V128) {
             return unsupported("byval or vector parameter");
         }
         if !value_supported(param.ty) {
@@ -156,13 +173,13 @@ fn signature_supported(sig: &Signature) -> Result<()> {
     }
     let (mut r_ints, mut r_floats) = (0usize, 0usize);
     for ret in &sig.returns {
-        if matches!(ret.kind, ParamKind::ByVal { .. } | ParamKind::Vector) {
+        if matches!(ret.kind, ParamKind::ByVal { .. }) || (ret.kind == ParamKind::Vector && ret.ty != Type::V128) {
             return unsupported("byval or vector parameter");
         }
         if !value_supported(ret.ty) {
             return unsupported("a value wider than 64 bits");
         }
-        if ret.ty.is_float() {
+        if ret.ty.is_float() || ret.ty == Type::V128 {
             r_floats += 1;
         } else if ret.ty == Type::I128 {
             if r_ints != 0 {
@@ -208,6 +225,76 @@ fn cond_index(cond: IntCC) -> usize {
     }
 }
 
+fn lanes_index(lanes: Lanes) -> usize {
+    match lanes {
+        Lanes::I8x16 => 0,
+        Lanes::I16x8 => 1,
+        Lanes::I32x4 => 2,
+        Lanes::I64x2 => 3,
+        Lanes::F32x4 => 4,
+        Lanes::F64x2 => 5,
+    }
+}
+
+fn vector_op_index(op: VectorOp) -> usize {
+    match op {
+        VectorOp::Add => 0,
+        VectorOp::Sub => 1,
+        VectorOp::Mul => 2,
+        VectorOp::Div => 3,
+        VectorOp::And => 4,
+        VectorOp::Or => 5,
+        VectorOp::Xor => 6,
+        VectorOp::AndNot => 7,
+        VectorOp::MinS => 8,
+        VectorOp::MaxS => 9,
+        VectorOp::MinU => 10,
+        VectorOp::MaxU => 11,
+        VectorOp::FMin => 12,
+        VectorOp::FMax => 13,
+        VectorOp::CmpEq => 14,
+        VectorOp::CmpGtS => 15,
+        VectorOp::CmpLt => 16,
+        VectorOp::CmpLe => 17,
+        VectorOp::CmpUnord => 18,
+        VectorOp::AvgU => 19,
+        VectorOp::AddSatS => 20,
+        VectorOp::AddSatU => 21,
+        VectorOp::SubSatS => 22,
+        VectorOp::SubSatU => 23,
+        VectorOp::MulHiS => 24,
+        VectorOp::MulHiU => 25,
+        VectorOp::UnpackLo => 26,
+        VectorOp::UnpackHi => 27,
+        VectorOp::PackS => 28,
+        VectorOp::PackU => 29,
+    }
+}
+
+fn vector_shift_op_index(op: VectorShiftOp) -> usize {
+    match op {
+        VectorShiftOp::Shl => 0,
+        VectorShiftOp::ShrU => 1,
+        VectorShiftOp::ShrS => 2,
+    }
+}
+
+fn rmw_op_index(op: RmwOp) -> usize {
+    match op {
+        RmwOp::Xchg => 0,
+        RmwOp::Add => 1,
+        RmwOp::Sub => 2,
+        RmwOp::And => 3,
+        RmwOp::Nand => 4,
+        RmwOp::Or => 5,
+        RmwOp::Xor => 6,
+        RmwOp::Smax => 7,
+        RmwOp::Smin => 8,
+        RmwOp::Umax => 9,
+        RmwOp::Umin => 10,
+    }
+}
+
 struct Frame {
     scratch: i64,
     slots: Vec<(i32, u32)>,
@@ -238,7 +325,7 @@ fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame>
             body.blocks[block.index()]
                 .params
                 .iter()
-                .map(|param| if body.value_type(*param) == Type::I128 { 2u64 } else { 1u64 })
+                .map(|param| if is_wide(body.value_type(*param)) { 2u64 } else { 1u64 })
                 .sum::<u64>()
         })
         .max()
@@ -459,6 +546,7 @@ struct Function<'a> {
     module: &'a Module,
     body: &'a Body,
     signature: &'a Signature,
+    features: u64,
     frame: Frame,
     sret: Option<Value>,
     next: Option<Block>,
@@ -495,7 +583,7 @@ impl Function<'_> {
         if cyclic {
             let mut offset = 0i64;
             for arg in args {
-                if self.ty(*arg) == Type::I128 {
+                if is_wide(self.ty(*arg)) {
                     offset += 2;
                     e.copy128(self.v(*arg), -(self.frame.scratch + 8 * offset) as i32);
                 } else {
@@ -505,7 +593,7 @@ impl Function<'_> {
             }
             let mut offset = 0i64;
             for param in params {
-                if self.ty(*param) == Type::I128 {
+                if is_wide(self.ty(*param)) {
                     offset += 2;
                     e.copy128(-(self.frame.scratch + 8 * offset) as i32, self.slot(*param));
                 } else {
@@ -515,7 +603,7 @@ impl Function<'_> {
             }
         } else {
             for (param, arg) in params.iter().zip(args) {
-                if self.ty(*param) == Type::I128 {
+                if is_wide(self.ty(*param)) {
                     e.copy128(self.v(*arg), self.slot(*param));
                 } else {
                     self.move_value(e, *arg, self.slot(*param));
@@ -653,7 +741,7 @@ impl Function<'_> {
             InstData::Switch { arg, .. } => operands[0] = Some(arg),
             InstData::Load { .. } => {}
             InstData::Store { args, .. } => {
-                if self.ty(args[0]) != Type::I128 && !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
+                if !is_wide(self.ty(args[0])) && !matches!(self.def(e, args[0]), Def::Const(imm) if imm32(imm).is_some()) {
                     operands[1] = Some(args[0]);
                 }
             }
@@ -743,7 +831,7 @@ impl Function<'_> {
             for ((arg, param), loc) in args[skip..].iter().zip(&sig.params).zip(&locs) {
                 let from = self.v(*arg);
                 match (*loc, pass) {
-                    (Loc::StackPair(k), 0) => {
+                    (Loc::StackPair(k) | Loc::StackVector(k), 0) => {
                         e.put(Shape::ArgLoad, REG_RAX, 3, [from, 0, 0, 0], 0, None);
                         e.put(Shape::RspStore, 0, 0, [0, 0, 8 * k as i32, 0], 0, None);
                         e.put(Shape::ArgLoad, REG_RAX, 3, [from + 8, 0, 0, 0], 0, None);
@@ -763,6 +851,7 @@ impl Function<'_> {
                         e.put(Shape::ArgLoad, r, kind, [from, 0, 0, 0], 0, None);
                     }
                     (Loc::Float(x), 1) => e.put(Shape::FloatLoad, x, 0, [from, 0, 0, 0], 0, None),
+                    (Loc::Vector(x), 1) => e.put(Shape::VecLoad, x, 0, [from, 0, 0, 0], 0, None),
                     _ => {}
                 }
             }
@@ -790,7 +879,8 @@ impl Function<'_> {
                     e.put(Shape::RegStore, STORE_RDX, 0, [0, 0, dst + 8, 0], 0, None);
                 }
                 Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, self.slot(*result), 0], 0, None),
-                Loc::Stack(_) | Loc::StackPair(_) => unreachable!("two returns fit registers"),
+                Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, self.slot(*result), 0], 0, None),
+                Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) => unreachable!("two returns fit registers"),
             }
         }
         e.locs = locs;
@@ -812,7 +902,10 @@ impl Function<'_> {
         let results = self.body.inst_results(inst);
         let result = results.first().map_or(0, |value| self.slot(*value));
         match data {
-            InstData::Iconst { ty: Type::I128, imm } => {
+            InstData::Iconst {
+                ty: Type::I128 | Type::V128,
+                imm,
+            } => {
                 e.const64(imm as u64 as i64, result);
                 e.const64((imm >> 64) as u64 as i64, result + 8);
             }
@@ -1044,7 +1137,7 @@ impl Function<'_> {
             }
             InstData::Select { args } => {
                 let w = width(self.ty(args[0]))?;
-                if self.ty(args[1]) == Type::I128 {
+                if is_wide(self.ty(args[1])) {
                     e.put(
                         Shape::WideSelect,
                         0,
@@ -1117,7 +1210,7 @@ impl Function<'_> {
             InstData::Cast { op, to, arg } => {
                 let from = self.ty(arg);
                 let a = self.v(arg);
-                if to == Type::I128 || from == Type::I128 {
+                if is_wide(to) || is_wide(from) {
                     match op {
                         CastOp::Zext if to == Type::I128 => {
                             let w = width(from)?;
@@ -1136,7 +1229,7 @@ impl Function<'_> {
                             width(to)?;
                             e.copy(a, result);
                         }
-                        CastOp::Bitcast if from == Type::I128 && to == Type::I128 => e.copy128(a, result),
+                        CastOp::Bitcast if is_wide(from) && is_wide(to) => e.copy128(a, result),
                         CastOp::UtoF | CastOp::StoF if from == Type::I128 => {
                             let name = match (op == CastOp::StoF, to == Type::F64) {
                                 (false, false) => "__floatuntisf",
@@ -1197,7 +1290,7 @@ impl Function<'_> {
                 }
             }
             InstData::Load {
-                ty: Type::I128,
+                ty: Type::I128 | Type::V128,
                 offset,
                 addr,
                 ..
@@ -1229,7 +1322,7 @@ impl Function<'_> {
                     Addr::Base(base, offset) => e.put(Shape::Load, 0, w, [self.slot(base), 0, result, offset], 0, None),
                 }
             }
-            InstData::Store { offset, args, .. } if self.ty(args[0]) == Type::I128 => {
+            InstData::Store { offset, args, .. } if is_wide(self.ty(args[0])) => {
                 let val = self.v(args[0]);
                 match self.addr(e, args[1], offset) {
                     Addr::Slot(disp) => {
@@ -1386,7 +1479,8 @@ impl Function<'_> {
                             e.put(Shape::ArgLoad, REG_RDX, 3, [from + 8, 0, 0, 0], 0, None);
                         }
                         Loc::Float(x) => e.put(Shape::FloatLoad, x, 0, [from, 0, 0, 0], 0, None),
-                        Loc::Stack(_) | Loc::StackPair(_) => unreachable!("two returns fit registers"),
+                        Loc::Vector(x) => e.put(Shape::VecLoad, x, 0, [from, 0, 0, 0], 0, None),
+                        Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) => unreachable!("two returns fit registers"),
                     }
                 }
                 e.locs = locs;
@@ -1402,13 +1496,31 @@ impl Function<'_> {
                 }
             }
             InstData::Trap | InstData::Unreachable => e.put(Shape::Trap, 0, 0, [0; 4], 0, None),
+            InstData::AtomicLoad { ty: Type::I128, addr, .. } => {
+                e.put(Shape::WideAtomicLoad, 0, 0, [self.v(addr), 0, result, 0], 0, None);
+            }
             InstData::AtomicLoad { ty, addr, .. } => {
                 let w = int_width(ty)?;
                 e.put(Shape::Load, 0, w, [self.v(addr), 0, result, 0], 0, None);
             }
+            InstData::AtomicStore { args, .. } if self.ty(args[0]) == Type::I128 => {
+                e.put(Shape::WideAtomicStore, 0, 0, [self.v(args[1]), self.v(args[0]), 0, 0], 0, None);
+            }
             InstData::AtomicStore { args, .. } => {
                 let w = int_width(self.ty(args[0]))?;
                 e.put(Shape::AtomicStore, 0, w, [self.v(args[1]), self.v(args[0]), 0, 0], 0, None);
+            }
+            InstData::AtomicRmw {
+                ty: Type::I128, op, args, ..
+            } => {
+                e.put(
+                    Shape::WideAtomicRmw,
+                    rmw_op_index(op),
+                    0,
+                    [self.v(args[0]), self.v(args[1]), result, 0],
+                    0,
+                    None,
+                );
             }
             InstData::AtomicRmw { ty, op, args, .. } => {
                 let w = int_width(ty)?;
@@ -1426,6 +1538,16 @@ impl Function<'_> {
                     RmwOp::Umax => e.put(Shape::AtomicLoop, 7, w, disps, 0, None),
                     RmwOp::Umin => e.put(Shape::AtomicLoop, 8, w, disps, 0, None),
                 }
+            }
+            InstData::AtomicCas { ty: Type::I128, args, .. } => {
+                e.put(
+                    Shape::WideAtomicCas,
+                    0,
+                    0,
+                    [self.v(args[0]), self.v(args[1]), result, self.v(args[2])],
+                    i64::from(self.slot(results[1])),
+                    None,
+                );
             }
             InstData::AtomicCas { ty, args, .. } => {
                 let w = int_width(ty)?;
@@ -1454,6 +1576,159 @@ impl Function<'_> {
                     Some((RelocTarget::Symbol(SymbolRef::Data(data)), 0)),
                 );
                 e.calls.push((start, e.code.len() as u32, u32::MAX));
+            }
+            InstData::Vector { op, lanes, args } => {
+                e.put(
+                    Shape::Vector,
+                    vector_op_index(op),
+                    lanes_index(lanes),
+                    [self.v(args[0]), self.v(args[1]), result, 0],
+                    0,
+                    None,
+                );
+            }
+            InstData::VectorShift { op, lanes, args } => {
+                let amount_ty = self.ty(args[1]);
+                let shift_idx = vector_shift_op_index(op);
+                let l_idx = lanes_index(lanes);
+                let bits = u64::from(lanes.lane_bits());
+                if amount_ty != Type::I128
+                    && let Def::Const(raw) = self.def(e, args[1])
+                {
+                    let amount = (raw as u64) & (amount_ty.mask() as u64);
+                    if amount < bits || op == VectorShiftOp::ShrS {
+                        let imm = amount.min(bits - 1);
+                        e.put(
+                            Shape::VectorShiftImm,
+                            shift_idx,
+                            l_idx,
+                            [self.v(args[0]), 0, result, 0],
+                            imm as i64,
+                            None,
+                        );
+                    } else {
+                        e.const64(0, result);
+                        e.const64(0, result + 8);
+                    }
+                } else {
+                    let w_code = if amount_ty == Type::I128 { 4 } else { int_width(amount_ty)? };
+                    e.put(
+                        Shape::VectorShift,
+                        shift_idx * 5 + w_code,
+                        l_idx,
+                        [self.v(args[0]), self.v(args[1]), result, 0],
+                        0,
+                        None,
+                    );
+                }
+            }
+            InstData::Splat { lanes, arg } => {
+                e.put(Shape::Splat, 0, lanes_index(lanes), [self.v(arg), 0, result, 0], 0, None);
+            }
+            InstData::ExtractLane { lanes, lane, arg } => {
+                e.put(
+                    Shape::ExtractLane,
+                    usize::from(lane),
+                    lanes_index(lanes),
+                    [self.v(arg), 0, result, 0],
+                    0,
+                    None,
+                );
+            }
+            InstData::InsertLane { lanes, lane, args } => {
+                e.put(
+                    Shape::InsertLane,
+                    usize::from(lane),
+                    lanes_index(lanes),
+                    [self.v(args[0]), self.v(args[1]), result, 0],
+                    0,
+                    None,
+                );
+            }
+            InstData::Movemask { lanes, arg } => {
+                e.put(Shape::Movemask, 0, lanes_index(lanes), [self.v(arg), 0, result, 0], 0, None);
+            }
+            InstData::Shuffle { args, mask } => {
+                let bytes = self.body.shuffles[mask as usize];
+                let a = self.v(args[0]);
+                let b = self.v(args[1]);
+                if bytes == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+                    e.copy128(a, result);
+                } else if bytes == [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+                    e.copy128(b, result);
+                } else {
+                    let lo_rev: [u8; 8] = [bytes[7], bytes[6], bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]];
+                    let hi_rev: [u8; 8] = [bytes[15], bytes[14], bytes[13], bytes[12], bytes[11], bytes[10], bytes[9], bytes[8]];
+                    e.put(Shape::ShuffleHalf, 0, 0, [a, b, result, 0], u64::from_le_bytes(lo_rev) as i64, None);
+                    e.put(Shape::ShuffleHalf, 1, 0, [a, b, result, 0], u64::from_le_bytes(hi_rev) as i64, None);
+                }
+            }
+            InstData::X86 { op, imm, args } => {
+                let req = op.feature();
+                if !matches!(op, X86Op::Fmadd32 | X86Op::Fmadd64) && self.features & req != req {
+                    return unsupported("x86 feature not enabled");
+                }
+                let list = self.body.list(args);
+                match op {
+                    X86Op::Fmadd32 | X86Op::Fmadd64 => {
+                        let name = if op == X86Op::Fmadd64 { "fma" } else { "fmaf" };
+                        e.put(Shape::FloatLoad, 0, 0, [self.v(list[0]), 0, 0, 0], 0, None);
+                        e.put(Shape::FloatLoad, 1, 0, [self.v(list[1]), 0, 0, 0], 0, None);
+                        e.put(Shape::FloatLoad, 2, 0, [self.v(list[2]), 0, 0, 0], 0, None);
+                        let start = e.code.len() as u32;
+                        e.put(Shape::Call, 0, 0, [0; 4], 0, Some((RelocTarget::Extern(name), 0)));
+                        e.calls.push((start, e.code.len() as u32, u32::MAX));
+                        e.put(Shape::FloatStore, 0, 0, [0, 0, result, 0], 0, None);
+                    }
+                    X86Op::Crc32U8 | X86Op::Crc32U16 | X86Op::Crc32U32 | X86Op::Crc32U64 => {
+                        let w = match op {
+                            X86Op::Crc32U8 => 0,
+                            X86Op::Crc32U16 => 1,
+                            X86Op::Crc32U32 => 2,
+                            _ => 3,
+                        };
+                        e.put(Shape::X86Crc32, 0, w, [self.v(list[0]), self.v(list[1]), result, 0], 0, None);
+                    }
+                    X86Op::Palignr | X86Op::Pblendw | X86Op::Pclmulqdq | X86Op::Aeskeygenassist => {
+                        let idx = match op {
+                            X86Op::Palignr => 0,
+                            X86Op::Pblendw => 1,
+                            X86Op::Pclmulqdq => 2,
+                            _ => 3,
+                        };
+                        let b_slot = if list.len() > 1 { self.v(list[1]) } else { 0 };
+                        e.put(Shape::X86VecImm, idx, 0, [self.v(list[0]), b_slot, result, 0], i64::from(imm), None);
+                    }
+                    X86Op::Sha256Rnds2 | X86Op::Pblendvb => {
+                        let idx = if op == X86Op::Sha256Rnds2 { 10 } else { 11 };
+                        e.put(
+                            Shape::X86Vec,
+                            idx,
+                            0,
+                            [self.v(list[0]), self.v(list[1]), result, self.v(list[2])],
+                            0,
+                            None,
+                        );
+                    }
+                    X86Op::Aesimc => {
+                        e.put(Shape::X86Vec, 7, 0, [self.v(list[0]), 0, result, 0], 0, None);
+                    }
+                    _ => {
+                        let idx = match op {
+                            X86Op::Pmaddwd => 0,
+                            X86Op::Psadbw => 1,
+                            X86Op::Pshufb => 2,
+                            X86Op::Aesenc => 3,
+                            X86Op::Aesenclast => 4,
+                            X86Op::Aesdec => 5,
+                            X86Op::Aesdeclast => 6,
+                            X86Op::Sha256Msg1 => 8,
+                            X86Op::Sha256Msg2 => 9,
+                            _ => return unsupported(data.opcode_name()),
+                        };
+                        e.put(Shape::X86Vec, idx, 0, [self.v(list[0]), self.v(list[1]), result, 0], 0, None);
+                    }
+                }
             }
             other => return unsupported(other.opcode_name()),
         }
@@ -1546,6 +1821,20 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                     to,
                     arg,
                 } if body.value_type(arg) == Type::I128 || to == Type::I128
+            ) || matches!(
+                inst_data,
+                InstData::AtomicLoad { ty: Type::I128, .. }
+                    | InstData::AtomicRmw { ty: Type::I128, .. }
+                    | InstData::AtomicCas { ty: Type::I128, .. }
+            ) || matches!(
+                inst_data,
+                InstData::AtomicStore { args, .. } if body.value_type(args[0]) == Type::I128
+            ) || matches!(
+                inst_data,
+                InstData::X86 {
+                    op: X86Op::Fmadd32 | X86Op::Fmadd64,
+                    ..
+                }
             );
             body.for_each_arg(*inst, |value| {
                 let value = if has_alias { body.resolve(value) } else { value };
@@ -1557,7 +1846,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             });
             let results = body.inst_results(*inst);
             let def = match inst_data {
-                InstData::Iconst { ty, imm } if ty != Type::I128 => Def::Const(signed_bits(ty, imm as u64)),
+                InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
                 InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
                     e.stacks.push((results[0], stack.index(), offset));
@@ -1585,7 +1874,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             }
             for result in results {
                 e.home[result.index()] = here;
-                if body.value_type(*result) == Type::I128 {
+                if is_wide(body.value_type(*result)) {
                     e.shared[result.index()] = serial;
                 }
                 e.born[result.index()] = pos;
@@ -1611,7 +1900,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             let value = e.order[index];
             if e.shared[value.index()] == serial {
                 if e.def_stamps[value.index()] != serial {
-                    let words = if body.value_type(value) == Type::I128 { 2 } else { 1 };
+                    let words = if is_wide(body.value_type(value)) { 2 } else { 1 };
                     globals += words;
                     slots[value.index()] = globals;
                 }
@@ -1678,6 +1967,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
         module,
         body,
         signature: &function.sig,
+        features: function.target_features,
         frame,
         sret,
         next: None,
@@ -1712,8 +2002,9 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
                 e.put(Shape::RegStore, r1, 0, [0, 0, dst + 8, 0], 0, None);
             }
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
-            Loc::StackPair(k) => {
+            Loc::StackPair(k) | Loc::StackVector(k) => {
                 e.copy(incoming + 8 * k as i32, dst);
                 e.copy(incoming + 8 * k as i32 + 8, dst + 8);
             }
@@ -1732,7 +2023,7 @@ fn compile_with(e: &mut Emitter, module: &Module, func: FuncId) -> Result<Compil
             let results = body.inst_results(*inst);
             let single = match results {
                 [result] => {
-                    body.value_type(*result) != Type::I128
+                    !is_wide(body.value_type(*result))
                         && (careless || e.uses[result.index()] == 1 && e.shared[result.index()] != serial)
                         && e.def_stamps[result.index()] != serial
                 }

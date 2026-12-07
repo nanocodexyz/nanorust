@@ -1,24 +1,33 @@
+pub mod elf;
 mod mem;
 mod runtime;
 mod trampoline;
 
 use mem::Arena;
 use nanorust_ir::{
-    Body, CallConv, DataId, DataInit, FuncId, Module, ParamKind, Signature, SymbolRef, Type, VerifyError, verify_decls, verify_function,
+    Body, CallConv, DataId, DataInit, FuncId, Module, ParamKind, Signature, SymbolRef, Type, VerifyError, decode_module, parse_module,
+    verify_decls, verify_function,
 };
 use nanorust_opt::{Pass, noalias_params, run_function_pass};
 use nanorust_x86_64::{CodeReloc, CompiledCode, Compiler as X86Compiler, RelocKind, RelocTarget};
 use runtime::{TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread::JoinHandle;
 use trampoline::{
-    CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, build_common_lazy_trampoline, build_invoke_trampoline, write_entry_stub,
-    write_lazy_stub, write_plt_stub,
+    CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, TIER_GATE_STUB_BYTES, build_common_lazy_trampoline,
+    build_invoke_trampoline, write_entry_stub, write_lazy_stub, write_plt_stub, write_tier_gate_stub,
 };
 
+pub use elf::{ElfModule, ElfStats, ElfSymbolInfo};
 pub use mem::ARENA_BYTES_DEFAULT;
+
+pub const DEFAULT_TIER_UP_THRESHOLD: u64 = 64;
+const IR_BINARY_MAGIC: &[u8; 8] = b"NRIRBIN1";
 
 const GOT_PLT_CHUNK_ENTRIES: usize = 512;
 const INT_ARG_REGS: usize = 6;
@@ -26,6 +35,25 @@ const FLOAT_ARG_REGS: usize = 8;
 const RETURNS_MAX: usize = 2;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LAST_JIT_ERROR: RefCell<Option<JitError>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JitConfig {
+    pub arena_bytes: usize,
+    pub auto_tier_up_threshold: Option<u64>,
+}
+
+impl Default for JitConfig {
+    fn default() -> JitConfig {
+        JitConfig {
+            arena_bytes: ARENA_BYTES_DEFAULT,
+            auto_tier_up_threshold: Some(DEFAULT_TIER_UP_THRESHOLD),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Tier {
@@ -42,6 +70,7 @@ pub struct Stats {
     pub template_hits: usize,
     pub full_fallbacks: usize,
     pub tiered_up: usize,
+    pub auto_tier_ups: usize,
     pub hot_patches: usize,
     pub arena_used_bytes: usize,
     pub arena_capacity_bytes: usize,
@@ -62,6 +91,8 @@ pub enum JitError {
     UnresolvedSymbol { name: String },
     RelocOutOfRange { offset: u32, delta: i64 },
     InvalidReloc { offset: u32, what: String },
+    ElfInvalid { reason: String },
+    IrLoadFailed { reason: String },
 }
 
 impl fmt::Display for JitError {
@@ -81,6 +112,8 @@ impl fmt::Display for JitError {
             JitError::UnresolvedSymbol { name } => write!(f, "unresolved external symbol: {name}"),
             JitError::RelocOutOfRange { offset, delta } => write!(f, "relocation at {offset} out of i32 range: {delta}"),
             JitError::InvalidReloc { offset, what } => write!(f, "invalid relocation at {offset}: {what}"),
+            JitError::ElfInvalid { reason } => write!(f, "invalid ELF object: {reason}"),
+            JitError::IrLoadFailed { reason } => write!(f, "failed to load IR module: {reason}"),
         }
     }
 }
@@ -116,32 +149,60 @@ struct EngineState {
     template_hits: usize,
     full_fallbacks: usize,
     tiered_up: usize,
+    auto_tier_ups: usize,
     hot_patches: usize,
-    last_error: Option<JitError>,
+}
+
+struct WorkerQueue {
+    jobs: VecDeque<(usize, u64)>,
+    queued: BTreeSet<usize>,
+    in_flight: Option<usize>,
+    shutdown: bool,
+    worker: Option<JoinHandle<()>>,
 }
 
 struct EngineInner {
     id: u64,
     stub_addrs: Vec<usize>,
+    tier_gate_stub_addrs: Vec<usize>,
     slot_table: *mut AtomicUsize,
+    impl_slot_table: *mut AtomicUsize,
     heat_table: *mut AtomicU64,
+    countdown_table: *mut AtomicI64,
+    generations: Vec<AtomicU64>,
+    auto_tier_up_threshold: AtomicU64,
     funcs_len: usize,
     invoke_fn: extern "C" fn(*mut CallFrame),
     error_stub: usize,
     state: Mutex<EngineState>,
+    worker_queue: Mutex<WorkerQueue>,
+    worker_cv: Condvar,
+    done_cv: Condvar,
 }
 
 unsafe impl Send for EngineInner {}
+unsafe impl Sync for EngineInner {}
 
 pub struct Engine {
     inner: *mut EngineInner,
 }
 
 unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
 
 impl Drop for Engine {
     fn drop(&mut self) {
         if !self.inner.is_null() {
+            let handle = {
+                let inner = unsafe { &*self.inner };
+                let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+                queue.shutdown = true;
+                inner.worker_cv.notify_all();
+                queue.worker.take()
+            };
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
             let boxed = unsafe { Box::from_raw(self.inner) };
             cleanup_tls_for_engine(boxed.id);
             drop(boxed);
@@ -150,19 +211,162 @@ impl Drop for Engine {
     }
 }
 
+fn enqueue_background_job(inner: &EngineInner, func_index: usize, generation: u64) {
+    let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+    if queue.shutdown {
+        return;
+    }
+    if queue.worker.is_none() {
+        let inner_addr = std::ptr::from_ref(inner) as usize;
+        let engine_id = inner.id;
+        let handle = std::thread::Builder::new()
+            .name(format!("nanorust-jit-tier-{engine_id}"))
+            .spawn(move || background_worker_loop(inner_addr))
+            .expect("spawn jit tier-up worker");
+        queue.worker = Some(handle);
+    }
+    if queue.queued.insert(func_index) {
+        queue.jobs.push_back((func_index, generation));
+        inner.worker_cv.notify_one();
+    }
+}
+
+extern "C" fn jit_enqueue_tier_up(engine_ptr: *mut EngineInner, func_index: usize) -> usize {
+    let inner = unsafe { &*engine_ptr };
+    let code_addr = unsafe { (*inner.impl_slot_table.add(func_index)).load(Ordering::Acquire) };
+    let gate_addr = inner.tier_gate_stub_addrs[func_index];
+    if gate_addr != 0 && code_addr != 0 {
+        let _ = unsafe { (*inner.slot_table.add(func_index)).compare_exchange(gate_addr, code_addr, Ordering::AcqRel, Ordering::Acquire) };
+    }
+    let generation = inner.generations[func_index].load(Ordering::Acquire);
+    enqueue_background_job(inner, func_index, generation);
+    code_addr
+}
+
 extern "C" fn jit_resolve(engine_ptr: *mut EngineInner, func_index: usize) -> usize {
     let inner = unsafe { &*engine_ptr };
     let func = FuncId::new(func_index);
-    let mut state = inner.state.lock().expect("jit engine lock");
-    let current = unsafe { (*inner.slot_table.add(func_index)).load(Ordering::Acquire) };
-    if state.tiers[func_index] != Tier::Uncompiled {
-        return current;
+    let (addr, enqueue_gen) = {
+        let mut state = inner.state.lock().expect("jit engine lock");
+        if state.tiers[func_index] != Tier::Uncompiled {
+            let impl_addr = unsafe { (*inner.impl_slot_table.add(func_index)).load(Ordering::Acquire) };
+            if impl_addr != 0 {
+                return impl_addr;
+            }
+            return unsafe { (*inner.slot_table.add(func_index)).load(Ordering::Acquire) };
+        }
+        match compile_and_install(&mut state, inner, func, CompileMode::Lazy, true) {
+            Ok((addr, _, enqueue_gen)) => (addr, enqueue_gen),
+            Err(error) => {
+                LAST_JIT_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+                return inner.error_stub;
+            }
+        }
+    };
+    if let Some(generation) = enqueue_gen {
+        enqueue_background_job(inner, func_index, generation);
     }
-    match compile_and_install(&mut state, &inner.stub_addrs, inner.slot_table, func, CompileMode::Lazy) {
-        Ok((addr, _)) => addr,
-        Err(error) => {
-            state.last_error = Some(error);
-            inner.error_stub
+    addr
+}
+
+fn clone_single_func_module(module: &Module, target: FuncId) -> (Module, Body) {
+    let mut funcs = Vec::with_capacity(module.funcs.len());
+    let mut target_body = Body::default();
+    for (idx, f) in module.funcs.iter().enumerate() {
+        let body = if idx == target.index() {
+            target_body = f.body.clone().expect("checked body");
+            None
+        } else {
+            f.body.as_ref().map(|_| Body::default())
+        };
+        funcs.push(nanorust_ir::Function {
+            name: f.name.clone(),
+            sig: f.sig.clone(),
+            linkage: f.linkage,
+            visibility: f.visibility,
+            target_features: f.target_features,
+            inline: f.inline,
+            cold: f.cold,
+            body,
+        });
+    }
+    let datas = module
+        .datas
+        .iter()
+        .map(|d| nanorust_ir::Data {
+            name: d.name.clone(),
+            linkage: d.linkage,
+            visibility: d.visibility,
+            mutable: d.mutable,
+            tls: d.tls,
+            section: d.section.clone(),
+            align: d.align,
+            init: d.init.as_ref().map(|_| DataInit::Zeros(0)),
+        })
+        .collect();
+    (
+        Module {
+            sigs: module.sigs.clone(),
+            funcs,
+            datas,
+        },
+        target_body,
+    )
+}
+
+fn background_worker_loop(inner_addr: usize) {
+    let inner = unsafe { &*(inner_addr as *const EngineInner) };
+    let mut worker_x86 = X86Compiler::new();
+    loop {
+        let job = {
+            let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+            while queue.jobs.is_empty() && !queue.shutdown {
+                queue = inner.worker_cv.wait(queue).expect("jit worker condvar");
+            }
+            if queue.jobs.is_empty() && queue.shutdown {
+                return;
+            }
+            let next = queue.jobs.pop_front().expect("non-empty jobs");
+            queue.in_flight = Some(next.0);
+            next
+        };
+        let (func_index, expected_gen) = job;
+        let func = FuncId::new(func_index);
+        let snapshot = {
+            let state = inner.state.lock().expect("jit engine lock");
+            let current_gen = inner.generations[func_index].load(Ordering::Acquire);
+            if current_gen != expected_gen || state.tiers[func_index] == Tier::Optimized || state.module.funcs[func_index].body.is_none() {
+                None
+            } else {
+                Some(clone_single_func_module(&state.module, func))
+            }
+        };
+        if let Some((mut work_module, mut body)) = snapshot {
+            optimize_body(&work_module, func, &mut body);
+            work_module.funcs[func_index].body = Some(body);
+            if verify_function(&work_module, func).is_ok()
+                && let Ok(compiled) = worker_x86.compile_function(&work_module, func)
+            {
+                let mut state = inner.state.lock().expect("jit engine lock");
+                if inner.generations[func_index].load(Ordering::Acquire) == expected_gen
+                    && state.tiers[func_index] != Tier::Optimized
+                    && let Ok(code_addr) = emit_relocated_code(&mut state, &inner.stub_addrs, &compiled)
+                {
+                    unsafe {
+                        (*inner.impl_slot_table.add(func_index)).store(code_addr, Ordering::Release);
+                        (*inner.slot_table.add(func_index)).store(code_addr, Ordering::Release);
+                    }
+                    state.tiers[func_index] = Tier::Optimized;
+                    state.tiered_up += 1;
+                    state.auto_tier_ups += 1;
+                }
+            }
+        }
+        {
+            let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+            queue.in_flight = None;
+            queue.queued.remove(&func_index);
+            inner.done_cv.notify_all();
         }
     }
 }
@@ -176,11 +380,11 @@ enum CompileMode {
 
 fn compile_and_install(
     state: &mut EngineState,
-    stub_addrs: &[usize],
-    slot_table: *mut AtomicUsize,
+    inner: &EngineInner,
     func: FuncId,
     mode: CompileMode,
-) -> Result<(usize, Tier), JitError> {
+    from_call: bool,
+) -> Result<(usize, Tier, Option<u64>), JitError> {
     let index = func.index();
     if index >= state.module.funcs.len() || state.module.funcs[index].body.is_none() {
         return Err(JitError::FunctionHasNoBody { func });
@@ -222,9 +426,30 @@ fn compile_and_install(
             (compiled?, Tier::Optimized)
         }
     };
-    let code_addr = emit_relocated_code(state, stub_addrs, &compiled)?;
+    let code_addr = emit_relocated_code(state, &inner.stub_addrs, &compiled)?;
+    let generation = inner.generations[index].load(Ordering::Acquire);
+    let threshold = inner.auto_tier_up_threshold.load(Ordering::Relaxed);
+    let mut enqueue_gen = None;
     unsafe {
-        (*slot_table.add(index)).store(code_addr, Ordering::Release);
+        (*inner.impl_slot_table.add(index)).store(code_addr, Ordering::Release);
+    }
+    if mode != CompileMode::Optimize && threshold > 0 && inner.tier_gate_stub_addrs[index] != 0 {
+        if from_call && threshold == 1 {
+            unsafe {
+                (*inner.slot_table.add(index)).store(code_addr, Ordering::Release);
+            }
+            enqueue_gen = Some(generation);
+        } else {
+            let remaining = if from_call { threshold - 1 } else { threshold };
+            unsafe {
+                (*inner.countdown_table.add(index)).store(remaining as i64, Ordering::Release);
+                (*inner.slot_table.add(index)).store(inner.tier_gate_stub_addrs[index], Ordering::Release);
+            }
+        }
+    } else {
+        unsafe {
+            (*inner.slot_table.add(index)).store(code_addr, Ordering::Release);
+        }
     }
     state.tiers[index] = tier;
     match mode {
@@ -232,7 +457,7 @@ fn compile_and_install(
         CompileMode::Patch => state.hot_patches += 1,
         CompileMode::Optimize => state.tiered_up += 1,
     }
-    Ok((code_addr, tier))
+    Ok((code_addr, tier, enqueue_gen))
 }
 
 fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
@@ -568,14 +793,14 @@ fn materialize_datas(
     Ok((data_addrs, tls_desc_addrs))
 }
 
-fn check_call_signature(sig: &Signature) -> Result<(), JitError> {
+pub(crate) fn check_call_signature(sig: &Signature) -> Result<(), JitError> {
     if sig.call_conv != CallConv::C || sig.variadic.is_some() {
         return Err(JitError::UnsupportedSignature {
             what: "variadic or non-C calling convention".to_string(),
         });
     }
     for param in &sig.params {
-        if matches!(param.kind, ParamKind::ByVal { .. } | ParamKind::Vector) {
+        if matches!(param.kind, ParamKind::ByVal { .. }) || (param.kind == ParamKind::Vector && param.ty != Type::V128) {
             return Err(JitError::UnsupportedSignature {
                 what: "byval or vector ABI parameter".to_string(),
             });
@@ -583,7 +808,7 @@ fn check_call_signature(sig: &Signature) -> Result<(), JitError> {
     }
     let (mut r_ints, mut r_floats) = (0usize, 0usize);
     for ret in &sig.returns {
-        if matches!(ret.kind, ParamKind::ByVal { .. } | ParamKind::Vector) {
+        if matches!(ret.kind, ParamKind::ByVal { .. }) || (ret.kind == ParamKind::Vector && ret.ty != Type::V128) {
             return Err(JitError::UnsupportedSignature {
                 what: "byval or vector ABI return".to_string(),
             });
@@ -609,25 +834,162 @@ fn check_call_signature(sig: &Signature) -> Result<(), JitError> {
     Ok(())
 }
 
+pub(crate) fn pack_call_frame(sig: &Signature, args: &[u128], frame: &mut CallFrame) -> Vec<u64> {
+    let mut stack: Vec<u64> = Vec::new();
+    let (mut ints, mut floats) = (0usize, 0usize);
+    for (&arg, param) in args.iter().zip(&sig.params) {
+        match param.ty {
+            Type::F32 | Type::F64 => {
+                let bits = arg & param.ty.mask();
+                if floats < FLOAT_ARG_REGS {
+                    frame.xmms[floats] = bits;
+                    floats += 1;
+                } else {
+                    stack.push(bits as u64);
+                }
+            }
+            Type::V128 => {
+                if floats < FLOAT_ARG_REGS {
+                    frame.xmms[floats] = arg;
+                    floats += 1;
+                } else {
+                    if !stack.len().is_multiple_of(2) {
+                        stack.push(0);
+                    }
+                    stack.push(arg as u64);
+                    stack.push((arg >> 64) as u64);
+                }
+            }
+            Type::I128 => {
+                if ints + 2 <= INT_ARG_REGS {
+                    frame.gprs[ints] = arg as u64;
+                    frame.gprs[ints + 1] = (arg >> 64) as u64;
+                    ints += 2;
+                } else {
+                    if !stack.len().is_multiple_of(2) {
+                        stack.push(0);
+                    }
+                    stack.push(arg as u64);
+                    stack.push((arg >> 64) as u64);
+                }
+            }
+            _ => {
+                let word = match param.kind {
+                    ParamKind::Sext => param.ty.sign_extend(arg) as i64 as u64,
+                    _ => (arg & param.ty.mask()) as u64,
+                };
+                if ints < INT_ARG_REGS {
+                    frame.gprs[ints] = word;
+                    ints += 1;
+                } else {
+                    stack.push(word);
+                }
+            }
+        }
+    }
+    if !stack.len().is_multiple_of(2) {
+        stack.push(0);
+    }
+    stack
+}
+
+pub(crate) fn unpack_call_frame(sig: &Signature, frame: &CallFrame) -> Vec<u128> {
+    let mut results = Vec::with_capacity(sig.returns.len());
+    let (mut r_ints, mut r_floats) = (0usize, 0usize);
+    for ret in &sig.returns {
+        let value = match ret.ty {
+            Type::F32 | Type::F64 => {
+                let bits = frame.ret_xmms[r_floats] & ret.ty.mask();
+                r_floats += 1;
+                bits
+            }
+            Type::V128 => {
+                let bits = frame.ret_xmms[r_floats];
+                r_floats += 1;
+                bits
+            }
+            Type::I128 => {
+                r_ints = 2;
+                u128::from(frame.ret_gprs[0]) | (u128::from(frame.ret_gprs[1]) << 64)
+            }
+            _ => {
+                let bits = u128::from(frame.ret_gprs[r_ints]) & ret.ty.mask();
+                r_ints += 1;
+                bits
+            }
+        };
+        results.push(value);
+    }
+    results
+}
+
+pub fn load_ir_bytes(bytes: &[u8]) -> Result<Module, JitError> {
+    if bytes.starts_with(IR_BINARY_MAGIC) {
+        decode_module(bytes).map_err(|err| JitError::IrLoadFailed { reason: err.to_string() })
+    } else {
+        let text = std::str::from_utf8(bytes).map_err(|err| JitError::IrLoadFailed { reason: err.to_string() })?;
+        parse_module(text).map_err(|err| JitError::IrLoadFailed { reason: err.to_string() })
+    }
+}
+
 impl Engine {
     pub fn new(module: Module) -> Result<Engine, JitError> {
-        Engine::with_capacity(module, BTreeMap::new(), ARENA_BYTES_DEFAULT)
+        Engine::with_config(module, BTreeMap::new(), JitConfig::default())
     }
 
     pub fn with_symbols(module: Module, symbols: BTreeMap<String, usize>) -> Result<Engine, JitError> {
-        Engine::with_capacity(module, symbols, ARENA_BYTES_DEFAULT)
+        Engine::with_config(module, symbols, JitConfig::default())
     }
 
     pub fn with_capacity(module: Module, custom_symbols: BTreeMap<String, usize>, arena_bytes: usize) -> Result<Engine, JitError> {
+        Engine::with_config(
+            module,
+            custom_symbols,
+            JitConfig {
+                arena_bytes,
+                ..JitConfig::default()
+            },
+        )
+    }
+
+    pub fn from_ir_bytes(bytes: &[u8]) -> Result<Engine, JitError> {
+        let module = load_ir_bytes(bytes)?;
+        Engine::new(module)
+    }
+
+    pub fn from_ir_bytes_with_config(bytes: &[u8], config: JitConfig) -> Result<Engine, JitError> {
+        let module = load_ir_bytes(bytes)?;
+        Engine::with_config(module, BTreeMap::new(), config)
+    }
+
+    pub fn from_ir_file(path: &Path) -> Result<Engine, JitError> {
+        let bytes = std::fs::read(path).map_err(|err| JitError::IrLoadFailed {
+            reason: format!("read {}: {err}", path.display()),
+        })?;
+        Engine::from_ir_bytes(&bytes)
+    }
+
+    pub fn from_ir_file_with_config(path: &Path, config: JitConfig) -> Result<Engine, JitError> {
+        let bytes = std::fs::read(path).map_err(|err| JitError::IrLoadFailed {
+            reason: format!("read {}: {err}", path.display()),
+        })?;
+        Engine::from_ir_bytes_with_config(&bytes, config)
+    }
+
+    pub fn with_config(module: Module, custom_symbols: BTreeMap<String, usize>, config: JitConfig) -> Result<Engine, JitError> {
         verify_decls(&module).map_err(JitError::Verify)?;
         let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let funcs_len = module.funcs.len();
-        let mut arena = Arena::reserve(arena_bytes)?;
+        let mut arena = Arena::reserve(config.arena_bytes)?;
         let tables_count = funcs_len.max(1);
         let (slot_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicUsize>())?;
+        let (impl_slot_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicUsize>())?;
         let (heat_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicU64>())?;
+        let (countdown_ptr, _) = arena.alloc_rw(tables_count * std::mem::size_of::<AtomicI64>())?;
         let slot_table = slot_ptr as *mut AtomicUsize;
+        let impl_slot_table = impl_slot_ptr as *mut AtomicUsize;
         let heat_table = heat_ptr as *mut AtomicU64;
+        let countdown_table = countdown_ptr as *mut AtomicI64;
         let stub_count = funcs_len.max(1);
         let entry_bytes = stub_count * ENTRY_STUB_BYTES;
         let (entry_ptr, entry_aligned) = arena.alloc_rw(entry_bytes)?;
@@ -649,11 +1011,28 @@ impl Engine {
         let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(util_ptr as usize) };
         let error_stub = util_ptr as usize + error_off;
         let (data_addrs, tls_desc_addrs) = materialize_datas(&module, &mut arena, &stub_addrs, &custom_symbols, engine_id)?;
+        let gate_region_reserve = 256 + stub_count * TIER_GATE_STUB_BYTES;
+        let (gate_ptr, gate_aligned) = arena.alloc_rw(gate_region_reserve)?;
+        let gate_base = gate_ptr as usize;
+        let mut tier_gate_stub_addrs = vec![0usize; funcs_len];
+        let common_enqueue_stub_off = 256usize;
+        for (idx, func) in module.funcs.iter().enumerate() {
+            if func.body.is_some() {
+                tier_gate_stub_addrs[idx] = gate_base + common_enqueue_stub_off + idx * TIER_GATE_STUB_BYTES;
+            }
+        }
+        let generations = (0..funcs_len).map(|_| AtomicU64::new(0)).collect();
+        let threshold = config.auto_tier_up_threshold.unwrap_or(0);
         let inner = Box::into_raw(Box::new(EngineInner {
             id: engine_id,
             stub_addrs: stub_addrs.clone(),
+            tier_gate_stub_addrs,
             slot_table,
+            impl_slot_table,
             heat_table,
+            countdown_table,
+            generations,
+            auto_tier_up_threshold: AtomicU64::new(threshold),
             funcs_len,
             invoke_fn,
             error_stub,
@@ -670,15 +1049,31 @@ impl Engine {
                 template_hits: 0,
                 full_fallbacks: 0,
                 tiered_up: 0,
+                auto_tier_ups: 0,
                 hot_patches: 0,
-                last_error: None,
             }),
+            worker_queue: Mutex::new(WorkerQueue {
+                jobs: VecDeque::new(),
+                queued: BTreeSet::new(),
+                in_flight: None,
+                shutdown: false,
+                worker: None,
+            }),
+            worker_cv: Condvar::new(),
+            done_cv: Condvar::new(),
         }));
         let engine = Engine { inner };
         {
             let inner_ref = unsafe { &*engine.inner };
             let mut state = inner_ref.state.lock().expect("jit engine lock");
             let common_code = build_common_lazy_trampoline(engine.inner as usize, jit_resolve as *const () as usize);
+            let common_enqueue_code = build_common_lazy_trampoline(engine.inner as usize, jit_enqueue_tier_up as *const () as usize);
+            assert!(
+                common_enqueue_code.len() <= common_enqueue_stub_off,
+                "enqueue trampoline fits reserve"
+            );
+            let gate_slice = unsafe { std::slice::from_raw_parts_mut(gate_ptr, gate_region_reserve) };
+            gate_slice[..common_enqueue_code.len()].copy_from_slice(&common_enqueue_code);
             let lazy_region_bytes = common_code.len().next_multiple_of(16) + stub_count * LAZY_STUB_BYTES;
             let (lazy_ptr, lazy_aligned) = state.arena.alloc_rw(lazy_region_bytes)?;
             let lazy_base = lazy_ptr as usize;
@@ -699,10 +1094,14 @@ impl Engine {
                     lazy_base,
                 );
                 let slot_addr = unsafe { slot_table.add(idx) } as usize;
+                let impl_slot_addr = unsafe { impl_slot_table.add(idx) } as usize;
                 let heat_addr = unsafe { heat_table.add(idx) } as usize;
+                let countdown_addr = unsafe { countdown_table.add(idx) } as usize;
                 unsafe {
                     (*slot_table.add(idx)).store(lazy_addr, Ordering::Relaxed);
+                    (*impl_slot_table.add(idx)).store(0, Ordering::Relaxed);
                     (*heat_table.add(idx)).store(0, Ordering::Relaxed);
+                    (*countdown_table.add(idx)).store(0, Ordering::Relaxed);
                 }
                 write_entry_stub(
                     &mut entry_slice[idx * ENTRY_STUB_BYTES..(idx + 1) * ENTRY_STUB_BYTES],
@@ -710,11 +1109,55 @@ impl Engine {
                     heat_addr,
                     slot_addr,
                 );
+                let gate_off = common_enqueue_stub_off + idx * TIER_GATE_STUB_BYTES;
+                write_tier_gate_stub(
+                    &mut gate_slice[gate_off..gate_off + TIER_GATE_STUB_BYTES],
+                    inner_ref.tier_gate_stub_addrs[idx],
+                    countdown_addr,
+                    impl_slot_addr,
+                    gate_base,
+                    idx as u32,
+                );
             }
             state.arena.seal_rx(lazy_ptr, lazy_aligned)?;
             state.arena.seal_rx(entry_ptr, entry_aligned)?;
+            state.arena.seal_rx(gate_ptr, gate_aligned)?;
         }
         Ok(engine)
+    }
+
+    pub fn set_tier_up_threshold(&self, threshold: Option<u64>) {
+        let inner = unsafe { &*self.inner };
+        inner.auto_tier_up_threshold.store(threshold.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn tier_up_threshold(&self) -> Option<u64> {
+        let inner = unsafe { &*self.inner };
+        let v = inner.auto_tier_up_threshold.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    pub fn pending_tier_ups(&self) -> usize {
+        let inner = unsafe { &*self.inner };
+        let queue = inner.worker_queue.lock().expect("jit worker queue lock");
+        queue.jobs.len() + usize::from(queue.in_flight.is_some())
+    }
+
+    pub fn wait_for_tier_up(&self, func: FuncId) {
+        let inner = unsafe { &*self.inner };
+        let target = func.index();
+        let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+        while queue.queued.contains(&target) || queue.in_flight == Some(target) {
+            queue = inner.done_cv.wait(queue).expect("jit done condvar");
+        }
+    }
+
+    pub fn wait_for_all_tier_ups(&self) {
+        let inner = unsafe { &*self.inner };
+        let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+        while !queue.jobs.is_empty() || queue.in_flight.is_some() {
+            queue = inner.done_cv.wait(queue).expect("jit done condvar");
+        }
     }
 
     pub fn func_id(&self, name: &str) -> Option<FuncId> {
@@ -752,9 +1195,9 @@ impl Engine {
         if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
+        LAST_JIT_ERROR.with(|slot| *slot.borrow_mut() = None);
         let sig = {
-            let mut state = inner.state.lock().expect("jit engine lock");
-            state.last_error = None;
+            let state = inner.state.lock().expect("jit engine lock");
             state.module.funcs[idx].sig.clone()
         };
         check_call_signature(&sig)?;
@@ -773,130 +1216,60 @@ impl Engine {
             ret_gprs: [0; 2],
             ret_xmms: [0; 2],
         };
-        let mut stack: Vec<u64> = Vec::new();
-        let (mut ints, mut floats) = (0usize, 0usize);
-        for (&arg, param) in args.iter().zip(&sig.params) {
-            match param.ty {
-                Type::F32 | Type::F64 => {
-                    let bits = arg & param.ty.mask();
-                    if floats < FLOAT_ARG_REGS {
-                        frame.xmms[floats] = bits;
-                        floats += 1;
-                    } else {
-                        stack.push(bits as u64);
-                    }
-                }
-                Type::V128 => {
-                    if floats < FLOAT_ARG_REGS {
-                        frame.xmms[floats] = arg;
-                        floats += 1;
-                    } else {
-                        if !stack.len().is_multiple_of(2) {
-                            stack.push(0);
-                        }
-                        stack.push(arg as u64);
-                        stack.push((arg >> 64) as u64);
-                    }
-                }
-                Type::I128 => {
-                    if ints + 2 <= INT_ARG_REGS {
-                        frame.gprs[ints] = arg as u64;
-                        frame.gprs[ints + 1] = (arg >> 64) as u64;
-                        ints += 2;
-                    } else {
-                        if !stack.len().is_multiple_of(2) {
-                            stack.push(0);
-                        }
-                        stack.push(arg as u64);
-                        stack.push((arg >> 64) as u64);
-                    }
-                }
-                _ => {
-                    let word = match param.kind {
-                        ParamKind::Sext => param.ty.sign_extend(arg) as i64 as u64,
-                        _ => (arg & param.ty.mask()) as u64,
-                    };
-                    if ints < INT_ARG_REGS {
-                        frame.gprs[ints] = word;
-                        ints += 1;
-                    } else {
-                        stack.push(word);
-                    }
-                }
-            }
-        }
-        if !stack.len().is_multiple_of(2) {
-            stack.push(0);
-        }
+        let stack = pack_call_frame(&sig, args, &mut frame);
         if !stack.is_empty() {
             frame.stack_ptr = stack.as_ptr();
             frame.stack_words = stack.len();
         }
         (inner.invoke_fn)(&mut frame);
-        {
-            let mut state = inner.state.lock().expect("jit engine lock");
-            if let Some(error) = state.last_error.take() {
-                return Err(error);
-            }
+        if let Some(error) = LAST_JIT_ERROR.with(|slot| slot.borrow_mut().take()) {
+            return Err(error);
         }
-        let mut results = Vec::with_capacity(sig.returns.len());
-        let (mut r_ints, mut r_floats) = (0usize, 0usize);
-        for ret in &sig.returns {
-            let value = match ret.ty {
-                Type::F32 | Type::F64 => {
-                    let bits = frame.ret_xmms[r_floats] & ret.ty.mask();
-                    r_floats += 1;
-                    bits
-                }
-                Type::V128 => {
-                    let bits = frame.ret_xmms[r_floats];
-                    r_floats += 1;
-                    bits
-                }
-                Type::I128 => {
-                    r_ints = 2;
-                    u128::from(frame.ret_gprs[0]) | (u128::from(frame.ret_gprs[1]) << 64)
-                }
-                _ => {
-                    let bits = u128::from(frame.ret_gprs[r_ints]) & ret.ty.mask();
-                    r_ints += 1;
-                    bits
-                }
-            };
-            results.push(value);
-        }
-        Ok(results)
+        Ok(unpack_call_frame(&sig, &frame))
     }
 
     pub fn compile_now(&self, func: FuncId) -> Result<Tier, JitError> {
         let inner = unsafe { &*self.inner };
-        let mut state = inner.state.lock().expect("jit engine lock");
         let idx = func.index();
         if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
-        if state.tiers[idx] != Tier::Uncompiled {
-            return Ok(state.tiers[idx]);
+        let (tier, enqueue_gen) = {
+            let mut state = inner.state.lock().expect("jit engine lock");
+            if state.tiers[idx] != Tier::Uncompiled {
+                return Ok(state.tiers[idx]);
+            }
+            let (_, tier, enqueue_gen) = compile_and_install(&mut state, inner, func, CompileMode::Lazy, false)?;
+            (tier, enqueue_gen)
+        };
+        if let Some(generation) = enqueue_gen {
+            enqueue_background_job(inner, idx, generation);
         }
-        let (_, tier) = compile_and_install(&mut state, &inner.stub_addrs, inner.slot_table, func, CompileMode::Lazy)?;
         Ok(tier)
     }
 
     pub fn patch_function(&self, func: FuncId, new_body: Body) -> Result<Tier, JitError> {
         let inner = unsafe { &*self.inner };
-        let mut state = inner.state.lock().expect("jit engine lock");
         let idx = func.index();
         if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
-        let old_body = state.module.funcs[idx].body.replace(new_body);
-        match compile_and_install(&mut state, &inner.stub_addrs, inner.slot_table, func, CompileMode::Patch) {
-            Ok((_, tier)) => Ok(tier),
-            Err(error) => {
-                state.module.funcs[idx].body = old_body;
-                Err(error)
+        let (tier, enqueue_gen) = {
+            let mut state = inner.state.lock().expect("jit engine lock");
+            inner.generations[idx].fetch_add(1, Ordering::AcqRel);
+            let old_body = state.module.funcs[idx].body.replace(new_body);
+            match compile_and_install(&mut state, inner, func, CompileMode::Patch, false) {
+                Ok((_, tier, enqueue_gen)) => (tier, enqueue_gen),
+                Err(error) => {
+                    state.module.funcs[idx].body = old_body;
+                    return Err(error);
+                }
             }
+        };
+        if let Some(generation) = enqueue_gen {
+            enqueue_background_job(inner, idx, generation);
         }
+        Ok(tier)
     }
 
     pub fn tier_up(&self, func: FuncId) -> Result<(), JitError> {
@@ -906,7 +1279,7 @@ impl Engine {
         if idx >= inner.funcs_len || inner.stub_addrs[idx] == 0 {
             return Err(JitError::FunctionHasNoBody { func });
         }
-        let _ = compile_and_install(&mut state, &inner.stub_addrs, inner.slot_table, func, CompileMode::Optimize)?;
+        let _ = compile_and_install(&mut state, inner, func, CompileMode::Optimize, false)?;
         Ok(())
     }
 
@@ -921,7 +1294,7 @@ impl Engine {
             let calls = unsafe { (*inner.heat_table.add(idx)).load(Ordering::Relaxed) };
             if calls >= threshold {
                 let func = FuncId::new(idx);
-                let _ = compile_and_install(&mut state, &inner.stub_addrs, inner.slot_table, func, CompileMode::Optimize)?;
+                let _ = compile_and_install(&mut state, inner, func, CompileMode::Optimize, false)?;
                 promoted.push(func);
             }
         }
@@ -960,6 +1333,7 @@ impl Engine {
             template_hits: state.template_hits,
             full_fallbacks: state.full_fallbacks,
             tiered_up: state.tiered_up,
+            auto_tier_ups: state.auto_tier_ups,
             hot_patches: state.hot_patches,
             arena_used_bytes: state.arena.used_bytes(),
             arena_capacity_bytes: state.arena.capacity_bytes(),

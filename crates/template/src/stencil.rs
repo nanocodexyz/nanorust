@@ -18,6 +18,10 @@ fn base() -> Gpr {
     BASE.with(|base| base.get())
 }
 
+pub(crate) fn base_reg() -> Gpr {
+    base()
+}
+
 fn disp(k: usize) -> i32 {
     DISPS.with(|disps| disps.get()[k])
 }
@@ -124,6 +128,23 @@ pub enum Shape {
     Fcopysign,
     WideMulHi,
     FloatToWideSat,
+    VecLoad,
+    VecStore,
+    Vector,
+    VectorShift,
+    VectorShiftImm,
+    Splat,
+    ExtractLane,
+    InsertLane,
+    Movemask,
+    ShuffleHalf,
+    X86Vec,
+    X86VecImm,
+    X86Crc32,
+    WideAtomicLoad,
+    WideAtomicStore,
+    WideAtomicRmw,
+    WideAtomicCas,
 }
 
 pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
@@ -222,6 +243,18 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
 
 fn slot(index: usize) -> Mem {
     Mem::base(base(), disp(index))
+}
+
+pub(crate) fn slot_pub(index: usize) -> Mem {
+    slot(index)
+}
+
+pub(crate) fn load_plain_pub(dst: Gpr, width: usize, src: Mem) -> Inst {
+    load_plain(dst, width, src)
+}
+
+pub(crate) fn store_pub(index: usize, src: Gpr) -> Inst {
+    store(index, src)
 }
 
 fn reg_width(width: usize) -> Width {
@@ -1579,6 +1612,27 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
             },
         ],
         Shape::UtoF64 | Shape::Fminmax | Shape::FloatToWideSat => unreachable!("encoded directly in encode"),
+        Shape::ShuffleHalf | Shape::WideAtomicStore | Shape::WideAtomicRmw => unreachable!("encoded directly in encode"),
+        Shape::VecLoad => vec![Inst::LoadVector {
+            dst: Xmm::new(a as u8),
+            src: slot(0),
+        }],
+        Shape::VecStore => vec![Inst::StoreVector {
+            dst: slot(2),
+            src: Xmm::new(a as u8),
+        }],
+        Shape::Vector => crate::stencil_vec::vector_insts(a, b),
+        Shape::VectorShift => crate::stencil_vec::vector_shift_insts(a, b),
+        Shape::VectorShiftImm => crate::stencil_vec::vector_shift_imm_insts(a, b, SHIFT_PROBES[0]),
+        Shape::Splat => crate::stencil_vec::splat_insts(b),
+        Shape::ExtractLane => crate::stencil_vec::extract_lane_insts(a, b),
+        Shape::InsertLane => crate::stencil_vec::insert_lane_insts(a, b),
+        Shape::Movemask => crate::stencil_vec::movemask_insts(b),
+        Shape::X86Vec => crate::stencil_vec::x86_vec_insts(a),
+        Shape::X86VecImm => crate::stencil_vec::x86_vec_imm_insts(a, SHIFT_PROBES[0]),
+        Shape::X86Crc32 => crate::stencil_vec::x86_crc32_insts(b),
+        Shape::WideAtomicLoad => crate::stencil_vec::wide_atomic_load_insts(),
+        Shape::WideAtomicCas => crate::stencil_vec::wide_atomic_cas_insts(),
         Shape::FloatToIntSat => {
             let signed = (a >> 3) != 0;
             let src_prec = PRECISIONS[(a >> 2) & 1];
@@ -3723,6 +3777,12 @@ impl Table {
                 dst: slot(2),
                 src: Xmm::new(0),
             });
+        } else if shape == Shape::ShuffleHalf {
+            crate::stencil_vec::encode_shuffle_half(&mut self.encoder, a);
+        } else if shape == Shape::WideAtomicStore {
+            crate::stencil_vec::encode_wide_atomic_store(&mut self.encoder);
+        } else if shape == Shape::WideAtomicRmw {
+            crate::stencil_vec::encode_wide_atomic_rmw(&mut self.encoder, a);
         } else {
             let (mut insts, loop_start) = shape_insts(shape, a, b);
             if variant & KEEP != 0 {
@@ -3758,9 +3818,14 @@ impl Table {
         }
         self.encoder.finish().expect("stencils are small");
         let mut imm8: Option<usize> = None;
-        if shape == Shape::ShiftImm {
+        if matches!(shape, Shape::ShiftImm | Shape::VectorShiftImm | Shape::X86VecImm) {
             let mut probe = Encoder::new();
-            let mut other = shift_imm(a, b, SHIFT_PROBES[1]);
+            let mut other = match shape {
+                Shape::ShiftImm => shift_imm(a, b, SHIFT_PROBES[1]),
+                Shape::VectorShiftImm => crate::stencil_vec::vector_shift_imm_insts(a, b, SHIFT_PROBES[1]),
+                Shape::X86VecImm => crate::stencil_vec::x86_vec_imm_insts(a, SHIFT_PROBES[1]),
+                _ => unreachable!(),
+            };
             if variant & KEEP != 0 {
                 other.pop();
             }

@@ -1,7 +1,8 @@
 use nanorust_backend::{OptLevel, Target, compile_module};
 use nanorust_interp::{BasicHost, Interp};
 use nanorust_ir::{BinaryOp, Body, CastOp, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, Signature, Type, Visibility};
-use nanorust_jit::Engine;
+use nanorust_jit::{ARENA_BYTES_DEFAULT, ElfModule, Engine, JitConfig, Tier};
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Instant;
 
@@ -259,6 +260,58 @@ pub fn run_benchmarks(total_functions: usize, patch_iters: usize, loop_iters: u6
         opt_elapsed.as_secs_f64() * 1e3,
         tier_speedup,
         opt_res,
+    );
+
+    let (auto_module, auto_fn) = build_compute_loop_module();
+    let auto_threshold = 32u64;
+    let auto_cfg = JitConfig {
+        arena_bytes: ARENA_BYTES_DEFAULT,
+        auto_tier_up_threshold: Some(auto_threshold),
+    };
+    let auto_engine = Engine::with_config(auto_module, BTreeMap::new(), auto_cfg).map_err(|e| format!("auto init failed: {e}"))?;
+    let auto_ptr = auto_engine.entry_ptr(auto_fn).map_err(|e| format!("auto entry_ptr: {e}"))?;
+    let auto_native: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(auto_ptr) };
+    let t_auto_tmpl = Instant::now();
+    let auto_tmpl_res = auto_native(loop_iters, 0x1234);
+    let auto_tmpl_elapsed = t_auto_tmpl.elapsed();
+    for _ in 1..auto_threshold - 1 {
+        let _ = auto_native(16, 0x1234);
+    }
+    assert_eq!(auto_engine.tier(auto_fn), Tier::Template);
+    let t_trigger = Instant::now();
+    let _ = auto_native(16, 0x1234);
+    let trigger_elapsed = t_trigger.elapsed();
+    auto_engine.wait_for_tier_up(auto_fn);
+    let bg_total_elapsed = t_trigger.elapsed();
+    assert_eq!(auto_engine.tier(auto_fn), Tier::Optimized);
+    let t_auto_opt = Instant::now();
+    let auto_opt_res = auto_native(loop_iters, 0x1234);
+    let auto_opt_elapsed = t_auto_opt.elapsed();
+    assert_eq!(auto_tmpl_res, auto_opt_res, "auto tier-up mismatch");
+    let auto_speedup = auto_tmpl_elapsed.as_secs_f64() / auto_opt_elapsed.as_secs_f64().max(1e-9);
+    println!(
+        "BENCH_AUTO_TIERUP threshold={auto_threshold} caller_trigger_us={:.1} bg_ready_us={:.1} template_ms={:.3} optimized_ms={:.3} speedup={:.2}x auto_tier_ups={} result=0x{:016x}",
+        trigger_elapsed.as_secs_f64() * 1e6,
+        bg_total_elapsed.as_secs_f64() * 1e6,
+        auto_tmpl_elapsed.as_secs_f64() * 1e3,
+        auto_opt_elapsed.as_secs_f64() * 1e3,
+        auto_speedup,
+        auto_engine.stats().auto_tier_ups,
+        auto_opt_res,
+    );
+
+    let t_elf_load = Instant::now();
+    let elf_mod = ElfModule::load(&obj_bytes).map_err(|e| format!("elf load bench failed: {e}"))?;
+    let elf_res = elf_mod.call_i64("main", &[]).map_err(|e| format!("elf call main failed: {e}"))?;
+    let elf_elapsed = t_elf_load.elapsed();
+    assert_eq!(elf_res as u128, aot_code, "elf bench vs AOT mismatch");
+    let link_only_us = (aot_total_elapsed.as_secs_f64() - aot_compile_elapsed.as_secs_f64()).max(1e-9) * 1e6;
+    let elf_us = elf_elapsed.as_secs_f64() * 1e6;
+    let elf_speedup = link_only_us / elf_us.max(1e-3);
+    let elf_stats = elf_mod.stats();
+    println!(
+        "BENCH_ELF_LOAD functions={total_functions} elf_load_exec_us={elf_us:.1} cc_link_exec_us={link_only_us:.1} speedup={elf_speedup:.2}x relocs={} code_bytes={} result={elf_res}",
+        elf_stats.relocs_applied, elf_stats.code_bytes,
     );
     Ok(())
 }
