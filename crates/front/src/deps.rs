@@ -3,40 +3,69 @@ use crate::world::{DefKind, Field, NONE, World};
 use nanorust_export::Record;
 use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
-use std::collections::HashMap;
+use nanorust_ir::{FastMap, FastSet};
 
 pub type DynPred = (u8, u128, Vec<Ty>, Option<Ty>);
+
+type ImplRowEntry = (u16, u32, bool);
+type ImplSelfArgs = (u32, Ty, Vec<Ty>);
+type ImplTraitPreds = Vec<(u128, Vec<Ty>)>;
+type DefProjection = (u128, String, Vec<Ty>, Ty);
 
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
     pub universe: Option<nanorust_export::Universe<'static>>,
-    pub impls_by_self: HashMap<u128, Vec<(u16, u32)>>,
-    pub monos_by_def: HashMap<u128, Vec<(u16, u32)>>,
-    pub lang: HashMap<String, u128>,
+    pub impls_by_self: FastMap<u128, Vec<(u16, u32)>>,
+    pub monos_by_def: FastMap<u128, Vec<(u16, u32)>>,
+    pub lang: FastMap<String, u128>,
 
-    pub def_of_hash: HashMap<u128, u32>,
-    pub def_src: HashMap<u32, (u16, u32)>,
-    pub ty_memo: HashMap<(u16, u32), Ty>,
-    pub adt_loaded: HashMap<u32, bool>,
-    pub drop_memo: HashMap<Ty, bool>,
-    pub prelude: HashMap<(u32, bool), u32>,
+    pub def_of_hash: FastMap<u128, u32>,
+    pub def_src: FastMap<u32, (u16, u32)>,
+    pub ty_memo: FastMap<(u16, u32), Ty>,
+    pub adt_loaded: FastMap<u32, bool>,
+    pub drop_memo: FastMap<Ty, bool>,
+    pub prelude: FastMap<(u32, bool), u32>,
     pub local_rec: Option<u16>,
-    pub local_shards: std::collections::HashSet<u16>,
+    pub local_shards: FastSet<u16>,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<DynPred>>,
-    pub dyn_index: HashMap<u128, u32>,
-    pub krates: std::collections::HashSet<String>,
-    pub scope_traits: HashMap<u32, Vec<u32>>,
-    pub blanket_cache: HashMap<u128, Vec<(u16, u32)>>,
-    pub inherent: HashMap<u128, Vec<(u16, u32)>>,
-    pub mono_index: HashMap<u128, HashMap<Ty, (u16, u32)>>,
+    pub dyn_index: FastMap<u128, u32>,
+    pub krates: FastSet<String>,
+    pub scope_traits: FastMap<u32, Vec<u32>>,
+    pub blanket_cache: FastMap<u128, Vec<(u16, u32)>>,
+    pub inherent: FastMap<u128, Vec<(u16, u32)>>,
+    pub mono_index: FastMap<u128, FastMap<Ty, (u16, u32)>>,
     pub mono_recs: Vec<u16>,
     pub layout_recs: Vec<u16>,
     pub local_root_def: Option<u32>,
-    pub local_mod_children: Option<HashMap<(u32, String), u32>>,
+    pub local_mod_children: Option<FastMap<(u32, String), u32>>,
     pub upstream_shard_dirs: Vec<std::path::PathBuf>,
     pub upstream_next_dir: usize,
+    cache_recs_len: usize,
+    cache_local_impls: usize,
+    impls_by_self_built: bool,
+    impls_by_self_pool: Vec<(u16, u32)>,
+    impls_by_self_ranges: FastMap<u128, (u32, u32)>,
+    trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
+    trait_cand_cache: FastMap<(u128, u32, Option<u128>, bool), Vec<TraitCandidate>>,
+    ext_methods_cache: FastMap<(u128, u32, bool), Vec<(u32, Ty)>>,
+    deref_cache: FastMap<Ty, Option<(Ty, bool)>>,
+    assoc_cache: FastMap<(u128, Ty, u32), Option<Ty>>,
+    impl_rows_cache: FastMap<(u128, u128), Vec<ImplRowEntry>>,
+    path_def_cache: FastMap<Box<str>, Option<u32>>,
+    trait_method_cache: FastMap<(u32, u32), Option<u32>>,
+    impl_self_args_cache: FastMap<(u16, u32), Option<ImplSelfArgs>>,
+    impl_preds_cache: FastMap<(u16, u32), Option<ImplTraitPreds>>,
+    def_projs_cache: FastMap<u32, Vec<DefProjection>>,
+    pub(crate) implemented_cache: FastMap<(u32, Ty), bool>,
+    prelude_sym_cache: FastMap<(u32, bool), Option<u32>>,
+    pub(crate) lookup_cache: FastMap<(u32, u32, bool), Option<u32>>,
+    pub(crate) lookup_cache_gen: (usize, usize, usize),
+    mono_index_recs_len: usize,
+    mono_by_def_sorted: Vec<(u128, u16, u32)>,
+    layout_index_recs_len: usize,
+    pub(crate) layout_by_key_sorted: Vec<(u128, u16, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -227,24 +256,209 @@ impl World {
         out
     }
 
-    pub fn trait_impl_rows_by_self(&mut self, simple: u128) -> Vec<(u16, u32)> {
-        if let Some(found) = self.ext.impls_by_self.get(&simple) {
-            return found.clone();
+    #[inline]
+    pub(crate) fn sync_ext_caches(&mut self) {
+        let recs_len = self.ext.recs.len();
+        if self.ext.cache_recs_len != recs_len {
+            self.ext.cache_recs_len = recs_len;
+            self.ext.impls_by_self_built = false;
+            self.ext.impls_by_self_pool.clear();
+            self.ext.impls_by_self_ranges.clear();
+            self.ext.trait_item_cache.clear();
+            self.ext.trait_cand_cache.clear();
+            self.ext.ext_methods_cache.clear();
+            self.ext.deref_cache.clear();
+            self.ext.assoc_cache.clear();
+            self.ext.impl_rows_cache.clear();
+            self.ext.path_def_cache.clear();
+            self.ext.trait_method_cache.clear();
+            self.ext.impl_self_args_cache.clear();
+            self.ext.impl_preds_cache.clear();
+            self.ext.def_projs_cache.clear();
+            self.ext.implemented_cache.clear();
+            self.ext.prelude_sym_cache.clear();
+            self.ext.lookup_cache.clear();
         }
-        let mut out = Vec::new();
-        for (id, rec) in self.ext.recs.iter().enumerate() {
-            for row in 0..rec.rows(S::ImplDef) {
-                if rec.u128(S::ImplSimple, row) != simple || rec.u32(S::ImplTrait, row) == NONE {
+        let local_impls = self.impl_self.len();
+        if self.ext.cache_local_impls != local_impls {
+            self.ext.cache_local_impls = local_impls;
+            self.ext.deref_cache.clear();
+            self.ext.assoc_cache.clear();
+            self.ext.implemented_cache.clear();
+        }
+    }
+
+    pub fn ty_all_hashed(&self, ty: Ty) -> bool {
+        match self.tys.kind(ty) {
+            K::Adt | K::Closure | K::FnDef => {
+                if !self.def_hash.contains_key(&self.tys.a(ty)) {
+                    return false;
+                }
+                for &arg in self.tys.args_of(ty) {
+                    if !self.ty_all_hashed(arg) {
+                        return false;
+                    }
+                }
+                true
+            }
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.ty_all_hashed(self.tys.inner(ty)),
+            K::Tuple | K::FnPtr | K::Alias => self.tys.args_of(ty).iter().all(|&arg| self.ty_all_hashed(arg)),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn ensure_layout_index(&mut self) {
+        let len = self.ext.layout_recs.len();
+        if self.ext.layout_index_recs_len == len && (len == 0 || !self.ext.layout_by_key_sorted.is_empty()) {
+            return;
+        }
+        let mut total = 0usize;
+        for &rec_id in &self.ext.layout_recs {
+            total += self.ext.recs[rec_id as usize].rows(S::LayTy);
+        }
+        let mut sorted = Vec::with_capacity(total);
+        for &rec_id in &self.ext.layout_recs {
+            let rec = self.ext.recs[rec_id as usize];
+            let n = rec.rows(S::LayTy);
+            for row in 0..n {
+                let ty_id = rec.u32(S::LayTy, row);
+                if ty_id == NONE {
+                    continue;
+                }
+                if let Some(key) = Self::rec_layout_key(rec, ty_id) {
+                    sorted.push((key, rec_id, row as u32));
+                }
+            }
+        }
+        sorted.sort_unstable_by_key(|e| e.0);
+        self.ext.layout_by_key_sorted = sorted;
+        self.ext.layout_index_recs_len = len;
+    }
+
+    #[inline]
+    pub(crate) fn rec_layout_key(rec: Record<'static>, ty_id: u32) -> Option<u128> {
+        let k = rec.ty_kind(ty_id);
+        match k {
+            schema::Ty::Adt | schema::Ty::Closure => {
+                let def = rec.ty_ops(ty_id)[0];
+                if def == NONE {
+                    return None;
+                }
+                Some(rec.def_hash(def))
+            }
+            schema::Ty::Tuple => {
+                let len = rec.list_len(rec.ty_list(ty_id)) as u128;
+                Some(0x8000_0000_0000_0000_0000_0000_0000_0001u128 | (len << 32))
+            }
+            schema::Ty::Array => Some(0x8000_0000_0000_0000_0000_0000_0000_0002u128),
+            schema::Ty::Ref | schema::Ty::RawPtr | schema::Ty::Slice | schema::Ty::Dynamic | schema::Ty::FnPtr => {
+                Some(0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((k as u128) << 32))
+            }
+            _ => None,
+        }
+    }
+
+    fn ensure_mono_index(&mut self) {
+        let len = self.ext.mono_recs.len();
+        if self.ext.mono_index_recs_len == len && (len == 0 || !self.ext.mono_by_def_sorted.is_empty()) {
+            return;
+        }
+        let local = self.ext.local_rec;
+        let mut order: Vec<u16> = self.ext.mono_recs.clone();
+        order.sort_by_key(|rec_id| Some(*rec_id) != local && !self.ext.local_shards.contains(rec_id));
+        let mut total = 0usize;
+        for &rec_id in &order {
+            total += self.ext.recs[rec_id as usize].rows(S::MonoDef);
+        }
+        let mut sorted = Vec::with_capacity(total);
+        for &rec_id in &order {
+            let rec = self.ext.recs[rec_id as usize];
+            let n = rec.rows(S::MonoDef);
+            for row in 0..n {
+                let kind = rec.u8(S::MonoKind, row);
+                let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
+                if kind != schema::MONO_ITEM && !drop_glue {
+                    continue;
+                }
+                let def_row = rec.u32(S::MonoDef, row);
+                if def_row == NONE {
+                    continue;
+                }
+                let hash = rec.def_hash(def_row);
+                sorted.push((hash, rec_id, row as u32));
+            }
+        }
+        sorted.sort_by_key(|e| e.0);
+        self.ext.mono_by_def_sorted = sorted;
+        self.ext.mono_index_recs_len = len;
+    }
+
+    fn ensure_impls_by_self_index(&mut self) {
+        self.sync_ext_caches();
+        if self.ext.impls_by_self_built {
+            return;
+        }
+        let mut counts: FastMap<u128, u32> = FastMap::default();
+        let mut total = 0usize;
+        for rec in &self.ext.recs {
+            let n = rec.rows(S::ImplDef);
+            for row in 0..n {
+                if rec.u32(S::ImplTrait, row) == NONE {
                     continue;
                 }
                 if rec.def_flags(rec.u32(S::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
                     continue;
                 }
-                out.push((id as u16, row as u32));
+                let simple = rec.u128(S::ImplSimple, row);
+                if simple == 0 {
+                    continue;
+                }
+                *counts.entry(simple).or_insert(0) += 1;
+                total += 1;
             }
         }
-        self.ext.impls_by_self.insert(simple, out.clone());
-        out
+        let mut pool = vec![(0u16, 0u32); total];
+        let mut ranges: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher(counts.len(), Default::default());
+        let mut cursor = 0u32;
+        for (&simple, &count) in &counts {
+            ranges.insert(simple, (cursor, cursor + count));
+            cursor += count;
+        }
+        let mut write_pos: FastMap<u128, u32> = FastMap::with_capacity_and_hasher(ranges.len(), Default::default());
+        for (&simple, &(start, _)) in &ranges {
+            write_pos.insert(simple, start);
+        }
+        for (id, rec) in self.ext.recs.iter().enumerate() {
+            let n = rec.rows(S::ImplDef);
+            for row in 0..n {
+                if rec.u32(S::ImplTrait, row) == NONE {
+                    continue;
+                }
+                if rec.def_flags(rec.u32(S::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
+                    continue;
+                }
+                let simple = rec.u128(S::ImplSimple, row);
+                if simple == 0 {
+                    continue;
+                }
+                if let Some(pos) = write_pos.get_mut(&simple) {
+                    pool[*pos as usize] = (id as u16, row as u32);
+                    *pos += 1;
+                }
+            }
+        }
+        self.ext.impls_by_self_pool = pool;
+        self.ext.impls_by_self_ranges = ranges;
+        self.ext.impls_by_self_built = true;
+    }
+
+    pub fn trait_impl_rows_by_self(&mut self, simple: u128) -> Vec<(u16, u32)> {
+        self.ensure_impls_by_self_index();
+        if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
+            self.ext.impls_by_self_pool[start as usize..end as usize].to_vec()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
@@ -280,18 +494,23 @@ impl World {
     }
 
     pub fn path_def(&mut self, path: &str) -> Option<u32> {
-        let found = self.ext.universe.as_ref()?.resolve(path);
+        self.sync_ext_caches();
+        if let Some(&cached) = self.ext.path_def_cache.get(path) {
+            return cached;
+        }
+        let found = self.ext.universe.as_ref().and_then(|u| u.resolve(path));
         let found = match found {
-            Some(found) => found,
-            None => {
-                let rest = path.strip_prefix("std::")?;
+            Some(found) => Some(found),
+            None => path.strip_prefix("std::").and_then(|rest| {
                 let universe = self.ext.universe.as_ref()?;
                 universe
                     .resolve(&format!("core::{rest}"))
-                    .or_else(|| universe.resolve(&format!("alloc::{rest}")))?
-            }
+                    .or_else(|| universe.resolve(&format!("alloc::{rest}")))
+            }),
         };
-        self.def_for_found(found)
+        let res = found.and_then(|f| self.def_for_found(f));
+        self.ext.path_def_cache.insert(path.into(), res);
+        res
     }
 
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
@@ -732,6 +951,10 @@ impl World {
     }
 
     pub fn ext_def_projections(&mut self, def: u32) -> Vec<(u128, String, Vec<Ty>, Ty)> {
+        self.sync_ext_caches();
+        if let Some(cached) = self.ext.def_projs_cache.get(&def) {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
             return out;
@@ -772,6 +995,7 @@ impl World {
             };
             out.push((trait_hash, assoc_name, pred_args, term_ty));
         }
+        self.ext.def_projs_cache.insert(def, out.clone());
         out
     }
 
@@ -815,19 +1039,23 @@ impl World {
         })
     }
 
-    pub fn ext_methods(&mut self, ty: Ty, name: &str, want_self: bool) -> Vec<(u32, Ty)> {
-        let mut out = Vec::new();
+    pub fn ext_methods_sym(&mut self, ty: Ty, name_sym: u32, want_self: bool) -> Vec<(u32, Ty)> {
+        self.sync_ext_caches();
         let Some(key) = self.simple_key(ty) else {
-            return out;
+            return Vec::new();
         };
+        let cache_key = (key, name_sym, want_self);
+        if let Some(cached) = self.ext.ext_methods_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let mut out = Vec::new();
         let impls = self.inherent_rows(key);
         for (rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
             let assoc = rec.u32(S::ImplAssoc, row as usize);
-            let items: Vec<u32> = rec.list(assoc).collect();
-            for item in items {
+            for item in rec.list(assoc) {
                 let item = item as usize;
-                if rec.u8(S::AssocKind, item) != schema::ASSOC_FN || rec.str(rec.u32(S::AssocName, item)) != name {
+                if rec.u8(S::AssocKind, item) != schema::ASSOC_FN || rec.str(rec.u32(S::AssocName, item)) != self.syms.str(name_sym) {
                     continue;
                 }
                 let has_self = rec.u8(S::AssocFlags, item) & schema::ASSOC_HAS_SELF != 0;
@@ -844,7 +1072,13 @@ impl World {
                 out.push((def, self_ty));
             }
         }
+        self.ext.ext_methods_cache.insert(cache_key, out.clone());
         out
+    }
+
+    pub fn ext_methods(&mut self, ty: Ty, name: &str, want_self: bool) -> Vec<(u32, Ty)> {
+        let name_sym = self.syms.intern(name);
+        self.ext_methods_sym(ty, name_sym, want_self)
     }
 
     pub fn ext_assoc_consts(&mut self, ty: Ty, name: &str) -> Vec<(u32, Ty)> {
@@ -908,17 +1142,28 @@ impl World {
     }
 
     fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Vec<TraitCandidate> {
-        let mut out = Vec::new();
-        let impls = if blanket {
-            match trait_filter {
-                Some(trait_hash) => self.blanket_rows(trait_hash),
-                None => Vec::new(),
+        self.sync_ext_caches();
+        let simple_key = if blanket {
+            if trait_filter.is_none() {
+                return Vec::new();
             }
+            0
         } else {
             let Some(key) = self.simple_key(ty) else {
-                return out;
+                return Vec::new();
             };
-            self.trait_impl_rows_by_self(key)
+            key
+        };
+        let name_sym = self.syms.intern(name);
+        let cache_key = (simple_key, name_sym, trait_filter, blanket);
+        if let Some(cached) = self.ext.trait_cand_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let mut out = Vec::new();
+        let impls = if blanket {
+            self.blanket_rows(trait_filter.unwrap())
+        } else {
+            self.trait_impl_rows_by_self(simple_key)
         };
         for (rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
@@ -931,12 +1176,8 @@ impl World {
             if trait_filter.is_some_and(|filter| filter != trait_hash) {
                 continue;
             }
-            let impl_def_hash = rec.def_hash(rec.u32(S::ImplDef, row));
-            let Some(impl_def) = self.def_for_hash(impl_def_hash) else {
-                continue;
-            };
             let mut item = None;
-            for assoc in rec.list(rec.u32(S::ImplAssoc, row)).collect::<Vec<_>>() {
+            for assoc in rec.list(rec.u32(S::ImplAssoc, row)) {
                 let assoc = assoc as usize;
                 if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
                     item = Some((rec.def_hash(rec.u32(S::AssocDef, assoc)), rec.u8(S::AssocFlags, assoc)));
@@ -947,6 +1188,10 @@ impl World {
             if item.is_none() && default.is_none() {
                 continue;
             }
+            let impl_def_hash = rec.def_hash(rec.u32(S::ImplDef, row));
+            let Some(impl_def) = self.def_for_hash(impl_def_hash) else {
+                continue;
+            };
             let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row)) else {
                 continue;
             };
@@ -971,30 +1216,40 @@ impl World {
                 from_trait: item.is_none(),
             });
         }
+        self.ext.trait_cand_cache.insert(cache_key, out.clone());
         out
     }
 
     pub fn trait_item(&mut self, trait_def: u32, name: &str) -> Option<(u32, bool)> {
-        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
-        let rec = self.ext.recs[rec_id as usize];
-        let trait_row = rec.def_extra(row);
-        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
-            return None;
+        self.sync_ext_caches();
+        let name_sym = self.syms.intern(name);
+        if let Some(&cached) = self.ext.trait_item_cache.get(&(trait_def, name_sym)) {
+            return cached;
         }
-        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)).collect::<Vec<_>>() {
-            let assoc = assoc as usize;
-            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
-                let flags = rec.u8(S::AssocFlags, assoc);
-                if flags & schema::ASSOC_HAS_VALUE == 0 {
-                    return None;
-                }
-                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
-                let has_self = flags & schema::ASSOC_HAS_SELF != 0;
-                self.def_has_self[def as usize] = has_self;
-                return Some((def, has_self));
+        let res = (|| {
+            let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+            let rec = self.ext.recs[rec_id as usize];
+            let trait_row = rec.def_extra(row);
+            if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+                return None;
             }
-        }
-        None
+            for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+                let assoc = assoc as usize;
+                if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                    let flags = rec.u8(S::AssocFlags, assoc);
+                    if flags & schema::ASSOC_HAS_VALUE == 0 {
+                        return None;
+                    }
+                    let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                    let has_self = flags & schema::ASSOC_HAS_SELF != 0;
+                    self.def_has_self[def as usize] = has_self;
+                    return Some((def, has_self));
+                }
+            }
+            None
+        })();
+        self.ext.trait_item_cache.insert((trait_def, name_sym), res);
+        res
     }
 
     pub fn deref_target(&mut self, ty: Ty) -> Option<(Ty, bool)> {
@@ -1005,6 +1260,16 @@ impl World {
         if kind != K::Adt || self.ext.recs.is_empty() {
             return None;
         }
+        self.sync_ext_caches();
+        if let Some(&cached) = self.ext.deref_cache.get(&ty) {
+            return cached;
+        }
+        let res = self.deref_target_uncached(ty);
+        self.ext.deref_cache.insert(ty, res);
+        res
+    }
+
+    fn deref_target_uncached(&mut self, ty: Ty) -> Option<(Ty, bool)> {
         let def = self.tys.a(ty);
         if self.def_hash.get(&def).copied() == self.ext.lang.get("owned_box").copied() && self.def_hash.contains_key(&def) {
             return Some((self.tys.arg(ty, 0), false));
@@ -1145,6 +1410,9 @@ impl World {
     }
 
     pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
+        if !self.tys.has_alias(ty) {
+            return ty;
+        }
         let kind = self.tys.kind(ty);
         match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
@@ -1201,6 +1469,21 @@ impl World {
         } else {
             ty
         };
+        if trait_args.is_empty() {
+            self.sync_ext_caches();
+            let assoc_sym = self.syms.intern(assoc);
+            let cache_key = (trait_hash, ty, assoc_sym);
+            if let Some(&cached) = self.ext.assoc_cache.get(&cache_key) {
+                return cached;
+            }
+            let res = self.normalize_with_uncached(trait_hash, ty, trait_args, assoc);
+            self.ext.assoc_cache.insert(cache_key, res);
+            return res;
+        }
+        self.normalize_with_uncached(trait_hash, ty, trait_args, assoc)
+    }
+
+    fn normalize_with_uncached(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
         if let Some(trait_def) = self.def_for_hash(trait_hash) {
             let assoc_sym = self.syms.intern(assoc);
             for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
@@ -1423,56 +1706,82 @@ impl World {
     }
 
     pub fn impl_rows_for(&mut self, trait_hash: u128, ty: Ty) -> Vec<(u16, u32, bool)> {
+        self.sync_ext_caches();
+        let simple_key = self.simple_key(ty).unwrap_or(0);
+        let cache_key = (trait_hash, simple_key);
+        if let Some(cached) = self.ext.impl_rows_cache.get(&cache_key) {
+            return cached.clone();
+        }
         let mut out = Vec::new();
-        if let Some(key) = self.simple_key(ty) {
-            for (rec_id, row) in self.trait_impl_rows_by_self(key) {
-                let rec = self.ext.recs[rec_id as usize];
-                let trait_row = rec.u32(S::ImplTrait, row as usize);
-                if trait_row != NONE
-                    && rec.def_hash(trait_row) == trait_hash
-                    && rec.u32(S::ImplFlags, row as usize) & schema::IMPL_NEGATIVE == 0
-                {
-                    out.push((rec_id, row, false));
+        if simple_key != 0 {
+            self.ensure_impls_by_self_index();
+            if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple_key) {
+                for i in start as usize..end as usize {
+                    let (rec_id, row) = self.ext.impls_by_self_pool[i];
+                    let rec = self.ext.recs[rec_id as usize];
+                    let trait_row = rec.u32(S::ImplTrait, row as usize);
+                    if trait_row != NONE
+                        && rec.def_hash(trait_row) == trait_hash
+                        && rec.u32(S::ImplFlags, row as usize) & schema::IMPL_NEGATIVE == 0
+                    {
+                        out.push((rec_id, row, false));
+                    }
                 }
             }
         }
         for (rec_id, row) in self.blanket_rows(trait_hash) {
             out.push((rec_id, row, true));
         }
+        self.ext.impl_rows_cache.insert(cache_key, out.clone());
         out
     }
 
     pub fn impl_self_and_args(&mut self, rec_id: u16, row: u32) -> Option<(u32, Ty, Vec<Ty>)> {
+        self.sync_ext_caches();
+        if let Some(cached) = self.ext.impl_self_args_cache.get(&(rec_id, row)) {
+            return cached.clone();
+        }
         let rec = self.ext.recs[rec_id as usize];
-        let impl_def = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize)))?;
-        let self_ty = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize))?;
-        let args = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize))?;
-        Some((impl_def, self_ty, args))
+        let res = (|| {
+            let impl_def = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize)))?;
+            let self_ty = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize))?;
+            let args = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize))?;
+            Some((impl_def, self_ty, args))
+        })();
+        self.ext.impl_self_args_cache.insert((rec_id, row), res.clone());
+        res
     }
 
     pub fn impl_trait_preds(&mut self, rec_id: u16, row: u32) -> Option<Vec<(u128, Vec<Ty>)>> {
+        self.sync_ext_caches();
+        if let Some(cached) = self.ext.impl_preds_cache.get(&(rec_id, row)) {
+            return cached.clone();
+        }
         let rec = self.ext.recs[rec_id as usize];
-        let impl_row = rec.u32(S::ImplDef, row as usize);
-        let generics = rec.def_generics(impl_row);
-        let mut out = Vec::new();
-        if generics == NONE {
-            return Some(out);
-        }
-        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
-        for item in preds {
-            let (_, pred) = untag(item);
-            let pred = pred as usize;
-            if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
-                continue;
+        let res = (|| {
+            let impl_row = rec.u32(S::ImplDef, row as usize);
+            let generics = rec.def_generics(impl_row);
+            let mut out = Vec::new();
+            if generics == NONE {
+                return Some(out);
             }
-            if rec.u32(S::PredTerm, pred) != schema::POLARITY_POSITIVE {
-                return None;
+            for item in rec.list(rec.u32(S::GenPreds, generics as usize)) {
+                let (_, pred) = untag(item);
+                let pred = pred as usize;
+                if rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8 {
+                    continue;
+                }
+                if rec.u32(S::PredTerm, pred) != schema::POLARITY_POSITIVE {
+                    return None;
+                }
+                let trait_hash = rec.def_hash(rec.u32(S::PredDef, pred));
+                let args = self.rec_args(rec_id, rec.u32(S::PredList, pred))?;
+                out.push((trait_hash, args));
             }
-            let trait_hash = rec.def_hash(rec.u32(S::PredDef, pred));
-            let args = self.rec_args(rec_id, rec.u32(S::PredList, pred))?;
-            out.push((trait_hash, args));
-        }
-        Some(out)
+            Some(out)
+        })();
+        self.ext.impl_preds_cache.insert((rec_id, row), res.clone());
+        res
     }
 
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
@@ -1500,26 +1809,51 @@ impl World {
         None
     }
 
-    pub fn trait_method(&mut self, trait_def: u32, name: &str) -> Option<u32> {
-        let sym = self.syms.intern(name);
+    pub fn trait_method_sym(&mut self, trait_def: u32, sym: u32) -> Option<u32> {
         if let Some(item) = self.impl_items.get(&(trait_def, sym)) {
             return Some(*item);
         }
-        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
-        let rec = self.ext.recs[rec_id as usize];
-        let trait_row = rec.def_extra(row);
-        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
-            return None;
+        self.sync_ext_caches();
+        if let Some(&cached) = self.ext.trait_method_cache.get(&(trait_def, sym)) {
+            return cached;
         }
-        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)).collect::<Vec<_>>() {
-            let assoc = assoc as usize;
-            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
-                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
-                self.def_has_self[def as usize] = rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF != 0;
-                return Some(def);
+        let res = (|| {
+            let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+            let rec = self.ext.recs[rec_id as usize];
+            let trait_row = rec.def_extra(row);
+            if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+                return None;
             }
+            for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+                let assoc = assoc as usize;
+                if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == self.syms.str(sym) {
+                    let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                    self.def_has_self[def as usize] = rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF != 0;
+                    return Some(def);
+                }
+            }
+            None
+        })();
+        self.ext.trait_method_cache.insert((trait_def, sym), res);
+        res
+    }
+
+    pub fn trait_method(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let sym = self.syms.intern(name);
+        self.trait_method_sym(trait_def, sym)
+    }
+
+    pub fn prelude_def_sym(&mut self, sym: u32, types: bool) -> Option<u32> {
+        self.sync_ext_caches();
+        if let Some(&cached) = self.ext.prelude_sym_cache.get(&(sym, types)) {
+            return cached;
         }
-        None
+        let name = self.syms.str(sym);
+        let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
+        let path = table.iter().find(|(n, _)| *n == name).map(|(_, p)| *p);
+        let res = path.and_then(|p| self.path_def(p));
+        self.ext.prelude_sym_cache.insert((sym, types), res);
+        res
     }
 
     pub fn match_ty(&self, pattern: Ty, concrete: Ty, binds: &mut Vec<Ty>) -> bool {
@@ -1729,8 +2063,35 @@ impl World {
     }
 
     fn find_mono_in_range(&mut self, hash: u128, args: Ty, start: usize, end: usize) -> Option<(u16, u32)> {
+        if !self.ty_all_hashed(args) {
+            return None;
+        }
+        let want_len = self.tys.args_of(args).len();
+        if start == 0 && end == self.ext.mono_recs.len() {
+            self.ensure_mono_index();
+            let start_idx = self.ext.mono_by_def_sorted.partition_point(|e| e.0 < hash);
+            let mut i = start_idx;
+            while i < self.ext.mono_by_def_sorted.len() {
+                let (h, rec_id, row) = self.ext.mono_by_def_sorted[i];
+                if h != hash {
+                    break;
+                }
+                i += 1;
+                let rec = self.ext.recs[rec_id as usize];
+                let list_id = rec.u32(S::MonoList, row as usize);
+                if rec.list_len(list_id) != want_len {
+                    continue;
+                }
+                let Some(list) = self.rec_args(rec_id, list_id) else {
+                    continue;
+                };
+                if self.tys.tuple(&list) == args {
+                    return Some((rec_id, row));
+                }
+            }
+            return None;
+        }
         let want_args = self.tys.args_of(args).to_vec();
-        let want_len = want_args.len();
         let first_adt_hash = want_args.first().and_then(|&t| {
             if matches!(self.tys.kind(t), K::Adt | K::Closure) {
                 self.def_hash.get(&self.tys.a(t)).copied()

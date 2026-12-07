@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use nanorust_ir::FastMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ty(pub u32);
@@ -148,13 +148,18 @@ impl K {
 pub const TYS_MAX: usize = 1 << 28;
 pub const ARGS_MAX: usize = 1 << 28;
 
+const FLAG_PARAM: u8 = 1;
+const FLAG_INFER: u8 = 2;
+const FLAG_ALIAS: u8 = 4;
+
 pub struct Tys {
     pub kind: Vec<K>,
     pub a: Vec<u32>,
     pub b: Vec<u32>,
     pub args_start: Vec<u32>,
     pub args: Vec<Ty>,
-    first: HashMap<u64, u32>,
+    flags: Vec<u8>,
+    first: FastMap<u64, u32>,
     next: Vec<u32>,
 }
 
@@ -165,13 +170,18 @@ fn mix(hash: u64, value: u64) -> u64 {
 impl Default for Tys {
     fn default() -> Tys {
         let mut tys = Tys {
-            kind: Vec::new(),
-            a: Vec::new(),
-            b: Vec::new(),
-            args_start: vec![0],
-            args: Vec::new(),
-            first: HashMap::new(),
-            next: Vec::new(),
+            kind: Vec::with_capacity(256),
+            a: Vec::with_capacity(256),
+            b: Vec::with_capacity(256),
+            args_start: {
+                let mut v = Vec::with_capacity(257);
+                v.push(0);
+                v
+            },
+            args: Vec::with_capacity(512),
+            flags: Vec::with_capacity(256),
+            first: FastMap::default(),
+            next: Vec::with_capacity(256),
         };
         for kind in [
             K::Bool,
@@ -252,12 +262,23 @@ impl Tys {
         }
         assert!(self.kind.len() < TYS_MAX, "type table full");
         assert!(self.args.len() + args.len() < ARGS_MAX, "type argument table full");
+        let mut flag = match kind {
+            K::Param => FLAG_PARAM,
+            K::Var | K::IntVar | K::FloatVar => FLAG_INFER,
+            K::Alias => FLAG_ALIAS,
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[a as usize],
+            _ => 0,
+        };
+        for arg in args {
+            flag |= self.flags[arg.0 as usize];
+        }
         let id = self.kind.len() as u32;
         self.kind.push(kind);
         self.a.push(a);
         self.b.push(b);
         self.args.extend_from_slice(args);
         self.args_start.push(self.args.len() as u32);
+        self.flags.push(flag);
         self.next.push(head);
         self.first.insert(hash, id);
         Ty(id)
@@ -333,17 +354,30 @@ impl Tys {
         self.intern(kind, index, 0, &[])
     }
 
+    #[inline]
     pub fn has_param(&self, ty: Ty) -> bool {
-        let kind = self.kind(ty);
-        match kind {
-            K::Param => true,
-            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.has_param(self.inner(ty)),
-            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => self.args_of(ty).iter().any(|arg| self.has_param(*arg)),
-            _ => false,
-        }
+        self.flags[ty.0 as usize] & FLAG_PARAM != 0
+    }
+
+    #[inline]
+    pub fn has_infer(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & FLAG_INFER != 0
+    }
+
+    #[inline]
+    pub fn has_alias(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & FLAG_ALIAS != 0
+    }
+
+    #[inline]
+    pub fn has_infer_or_alias(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ALIAS) != 0
     }
 
     pub fn subst(&mut self, ty: Ty, args: &[Ty]) -> Ty {
+        if args.is_empty() || !self.has_param(ty) {
+            return ty;
+        }
         let kind = self.kind(ty);
         match kind {
             K::Param => {
@@ -351,22 +385,37 @@ impl Tys {
                 if index < args.len() { args[index] } else { ty }
             }
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
-                let inner = self.subst(self.inner(ty), args);
+                let old_inner = self.inner(ty);
+                let inner = self.subst(old_inner, args);
+                if inner == old_inner {
+                    return ty;
+                }
                 let b = self.b(ty);
                 self.intern(kind, inner.0, b, &[])
             }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
-                let count = self.args_of(ty).len();
+                let start = self.args_start[ty.0 as usize] as usize;
+                let end = self.args_start[ty.0 as usize + 1] as usize;
+                let count = end - start;
                 if count == 0 {
                     return ty;
                 }
-                let mut out = Vec::with_capacity(count);
-                for index in 0..count {
-                    let arg = self.args_of(ty)[index];
-                    out.push(self.subst(arg, args));
-                }
                 let (a, b) = (self.a(ty), self.b(ty));
-                self.intern(kind, a, b, &out)
+                if count <= 8 {
+                    let mut buf = [Ty::NONE; 8];
+                    for (index, slot) in buf.iter_mut().enumerate().take(count) {
+                        let arg = self.args[start + index];
+                        *slot = self.subst(arg, args);
+                    }
+                    self.intern(kind, a, b, &buf[..count])
+                } else {
+                    let mut out = Vec::with_capacity(count);
+                    for index in 0..count {
+                        let arg = self.args[start + index];
+                        out.push(self.subst(arg, args));
+                    }
+                    self.intern(kind, a, b, &out)
+                }
             }
             _ => ty,
         }

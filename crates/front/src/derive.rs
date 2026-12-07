@@ -99,7 +99,7 @@ fn node_text<'a>(source: &'a str, file: &File, node: u32) -> &'a str {
     source[s..e].trim()
 }
 
-fn children_of(file: &File, node: u32) -> Vec<u32> {
+fn children_of(file: &File, node: u32) -> crate::syn::SmallChildren {
     let src = crate::syn::Src {
         source: "",
         tokens: &file.tokens,

@@ -696,6 +696,44 @@ impl Library {
     }
 
     pub fn add_source_edition(&mut self, krate: &str, module: &str, source: &str, edition: Edition) -> usize {
+        self.add_source_inner(krate, module, source, edition, false)
+    }
+
+    pub fn add_crate_source_edition(&mut self, krate: &str, module: &str, source: &str, edition: Edition) -> usize {
+        self.add_source_inner(krate, module, source, edition, true)
+    }
+
+    pub fn any_invoked_in(&self, text: &str) -> bool {
+        if self.macros.is_empty() || !text.contains('!') {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        for m in &self.macros {
+            let needle = m.name.as_bytes();
+            if needle.is_empty() {
+                continue;
+            }
+            let mut offset = 0;
+            while let Some(pos) = text[offset..].find(&m.name) {
+                let start = offset + pos;
+                let end = start + needle.len();
+                let left_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                if left_ok {
+                    let mut i = end;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'!' {
+                        return true;
+                    }
+                }
+                offset = end;
+            }
+        }
+        false
+    }
+
+    fn add_source_inner(&mut self, krate: &str, module: &str, source: &str, edition: Edition, include_local: bool) -> usize {
         let mut tokens = Tokens::default();
         lex(source, Edition::E2024, &mut tokens);
         if !tokens.errors.is_empty() {
@@ -787,7 +825,7 @@ impl Library {
                 }
             });
             at = close + 1;
-            if rules_form && !exported {
+            if rules_form && !exported && !include_local {
                 continue;
             }
             let definition = match builtin {
@@ -824,7 +862,10 @@ impl Library {
                 .find(|candidate| candidate.krate == krate && candidate.module == module && candidate.name == name)
         };
         match krate {
-            None => LIBRARY_CRATES.iter().find_map(|krate| exact(krate, "")),
+            None => LIBRARY_CRATES
+                .iter()
+                .find_map(|krate| exact(krate, ""))
+                .or_else(|| exact("crate", "")),
             Some(krate) => exact(krate, module)
                 .or_else(|| exact(krate, ""))
                 .or_else(|| {
@@ -1508,7 +1549,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     (None, Some(found)) if found.krate == "core" && found.name == "offset_of" => {
                         (Definition::Builtin("offset_of".to_string()), "::core".to_string(), found.edition)
                     }
-                    (None, Some(found)) => (found.definition.clone(), format!("::{}", found.krate), found.edition),
+                    (None, Some(found)) => {
+                        let cpath = if found.krate == "crate" {
+                            "crate".to_string()
+                        } else {
+                            format!("::{}", found.krate)
+                        };
+                        (found.definition.clone(), cpath, found.edition)
+                    }
                     (None, None) => continue,
                 };
                 let start = tokens.start[invocation.path_lo as usize] as usize;

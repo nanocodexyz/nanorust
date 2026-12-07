@@ -1,7 +1,7 @@
-use crate::check::{Cx, Typeck};
+use crate::check::{CheckScratch, Cx, Typeck};
 use crate::collect::{Items, SourceFile, collect, lower_signatures};
 use crate::import::{ImportStats, import_local};
-use crate::lower::{Ctx, FnAbi, Lower};
+use crate::lower::{Ctx, FnAbi, Lower, LowerScratch};
 use crate::ty::Ty;
 use crate::world::{DefKind, World};
 use crate::{Error, R};
@@ -48,11 +48,30 @@ fn read_source(
     overflow_checks: bool,
     cfg: Option<&[(String, Option<String>)]>,
     only_fns: Option<&HashSet<&str>>,
+    library: Option<&nanorust_syntax::expand::Library>,
 ) -> Option<SourceFile> {
     let text = String::from_utf8(sources.read(path)?).ok()?;
+    let pre = if text.contains("macro_rules!") || library.is_some_and(|lib| lib.any_invoked_in(&text)) {
+        let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        let options = nanorust_syntax::expand::Options {
+            edition,
+            file_name: path,
+            crate_name: "",
+            cfg: &cfg_pairs,
+            env: None,
+            library,
+            read: None,
+        };
+        match nanorust_syntax::expand::expand_with(&text, &options) {
+            Ok(exp) if !exp.source.contains("__nanorust_format_args") => exp.source,
+            _ => text,
+        }
+    } else {
+        text
+    };
     let (source, file) = match only_fns {
-        Some(fns) => crate::macros::expand_only(&text, path, edition, overflow_checks, cfg, fns),
-        None => crate::macros::expand(&text, path, edition, overflow_checks, cfg),
+        Some(fns) => crate::macros::expand_only(&pre, path, edition, overflow_checks, cfg, fns),
+        None => crate::macros::expand(&pre, path, edition, overflow_checks, cfg),
     };
     Some(SourceFile {
         path: path.to_string(),
@@ -104,10 +123,41 @@ pub fn compile_bodies_with_upstream(
         out
     });
     let fallback_expand = only.is_some_and(|set| !set.is_empty()) && expand_files.as_ref().is_some_and(HashSet::is_empty);
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    let root_dir = std::path::Path::new(&table.root).parent();
+    for file in &table.files {
+        if !file.present {
+            continue;
+        }
+        let Some(bytes) = sources.read(&file.path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !text.contains("macro_rules!") {
+            continue;
+        }
+        let rel = root_dir
+            .and_then(|dir| std::path::Path::new(&file.path).strip_prefix(dir).ok())
+            .and_then(|p| p.to_str())
+            .unwrap_or(&file.path);
+        let module = nanorust_syntax::expand::module_of(rel);
+        macro_lib.add_crate_source_edition("crate", &module, text, edition);
+    }
+    let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
     let only_fn_names: Option<HashSet<&str>> = only.map(|set| set.iter().map(|k| crate::collect::key_item_name(k)).collect());
     let root_expand = fallback_expand || expand_files.as_ref().is_none_or(|f| f.contains(table.root.as_str()));
     let root = if root_expand {
-        read_source(sources, &table.root, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
+        read_source(
+            sources,
+            &table.root,
+            edition,
+            overflow,
+            cfg.as_deref(),
+            only_fn_names.as_ref(),
+            lib_ref,
+        )
     } else {
         read_raw(sources, &table.root, edition)
     }
@@ -118,7 +168,7 @@ pub fn compile_bodies_with_upstream(
             || expand_files.as_ref().is_none_or(|f| f.contains(*path))
             || only.is_some_and(|set| set.iter().any(|k| !prefix.is_empty() && k.starts_with(prefix)));
         if do_expand {
-            read_source(sources, path, edition, overflow, cfg.as_deref(), only_fn_names.as_ref())
+            read_source(sources, path, edition, overflow, cfg.as_deref(), only_fn_names.as_ref(), lib_ref)
         } else {
             read_raw(sources, path, edition)
         }
@@ -188,13 +238,17 @@ pub fn splice_crate_with_upstream(
         }
         refused.push((label, error));
     }
+    let mut check_scratch = CheckScratch::default();
     for def in items.bodies.clone() {
         if !wanted(&world, &items, def) {
             continue;
         }
-        let mut cx = Cx::new(&mut world, &items, def);
-        match cx.check_fn() {
-            Ok(()) => checked.push(cx.t),
+        let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
+        let res = cx.check_fn();
+        let (t, s) = cx.into_parts();
+        check_scratch = s;
+        match res {
+            Ok(()) => checked.push(t),
             Err(error) => refused.push((world.path(def), error)),
         }
     }
@@ -228,6 +282,7 @@ pub fn splice_crate_with_upstream(
     lap(&mut phases, "declare");
     let mut bodies = HashMap::new();
     let mut keys = HashMap::new();
+    let mut lower_scratch = LowerScratch::default();
     for t in &checked {
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
@@ -268,7 +323,8 @@ pub fn splice_crate_with_upstream(
             }
         }
         for (abi, subst) in jobs {
-            match Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|lower| lower.lower_fn()) {
+            let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
+            match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
                     module.funcs[abi.func.index()].body = Some(body);
                     module.funcs[abi.func.index()].linkage = Linkage::Export;
@@ -278,14 +334,17 @@ pub fn splice_crate_with_upstream(
                     }
                     bodies.insert(name, abi.func);
                 }
-                Err(error) => refused.push((path.clone(), error)),
+                Err(error) => {
+                    refused.push((path.clone(), error));
+                }
             }
         }
     }
     lap(&mut phases, "lower");
     let mut verified = HashMap::new();
+    let mut verify_scratch = nanorust_ir::VerifyScratch::default();
     for (name, func) in bodies {
-        match nanorust_ir::verify_function(&module, func) {
+        match nanorust_ir::verify_function_scratch(&module, func, &mut verify_scratch) {
             Ok(()) => {
                 verified.insert(name, func);
             }

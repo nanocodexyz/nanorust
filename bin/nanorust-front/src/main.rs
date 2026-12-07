@@ -1,7 +1,7 @@
 mod patch;
 
 use nanorust_front::macros::MacroEnv;
-use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, expand_file_with_env, parse_file};
+use nanorust_front::program::{ColdConfig, build, build_crate_with_deps_timed, expand_file_with_library, parse_file};
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
 use nanorust_syntax::{Edition, File};
@@ -698,10 +698,32 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         env: Some(&env_vars),
         read_file: Some(&disk_read),
     };
-    let root = expand_file_with_env(&root_str, &source, edition, true, Some(&cfg), &menv);
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if let Some(root_dir) = root_path.parent() {
+        let mut stack = vec![root_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            for p in paths {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && let Ok(text) = std::fs::read_to_string(&p)
+                    && text.contains("macro_rules!")
+                {
+                    let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                    let module = nanorust_syntax::expand::module_of(rel);
+                    macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                }
+            }
+        }
+    }
+    let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
+    let root = expand_file_with_library(&root_str, &source, edition, true, Some(&cfg), &menv, lib_ref);
     let cfg_clone = cfg.clone();
     let env_clone = env_vars.clone();
-    let mut load = move |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
         let parent_path = std::path::Path::new(parent);
         let dir = parent_path.parent()?;
         let stem = parent_path.file_stem()?.to_str()?;
@@ -721,7 +743,15 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     env: Some(&env_clone),
                     read_file: Some(&mod_read),
                 };
-                return Some(expand_file_with_env(&path_str, &text, edition, true, Some(&cfg_clone), &mod_env));
+                return Some(expand_file_with_library(
+                    &path_str,
+                    &text,
+                    edition,
+                    true,
+                    Some(&cfg_clone),
+                    &mod_env,
+                    lib_ref,
+                ));
             }
         }
         None
@@ -733,8 +763,8 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         overflow_checks: true,
         panic_symbols: std::collections::HashMap::new(),
     };
-    match build_crate_with_deps(root, &mut load, deps, config) {
-        Ok(built) => {
+    match build_crate_with_deps_timed(root, &mut load, deps, config) {
+        Ok((built, timings)) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
             if let Some(ir_path) = emit_ir {
                 let ir_text = nanorust_ir::print_module(&built.module);
@@ -784,6 +814,17 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 println!("  {:4}  {reason}", count);
             }
             if verbose {
+                println!(
+                    "  timings: load_rec={:.2}ms collect={:.2}ms sigs={:.2}ms check={:.2}ms decl={:.2}ms lower={:.2}ms mono={:.2}ms verify={:.2}ms",
+                    timings.load_records_ns as f64 / 1e6,
+                    timings.collect_ns as f64 / 1e6,
+                    timings.signatures_ns as f64 / 1e6,
+                    timings.check_ns as f64 / 1e6,
+                    timings.declare_ns as f64 / 1e6,
+                    timings.lower_ns as f64 / 1e6,
+                    timings.mono_ns as f64 / 1e6,
+                    timings.verify_ns as f64 / 1e6,
+                );
                 for (path, err) in &built.refused {
                     println!("  refused {path}: {err:?}");
                 }

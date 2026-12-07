@@ -391,7 +391,42 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
 }
 
 fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
+    if !world.ty_all_hashed(ty) {
+        return None;
+    }
     let kind = world.tys.kind(ty);
+    if start == 0 {
+        let key = match kind {
+            K::Adt | K::Closure => *world.def_hash.get(&world.tys.a(ty))?,
+            K::Tuple => 0x8000_0000_0000_0000_0000_0000_0000_0001u128 | ((world.tys.args_of(ty).len() as u128) << 32),
+            K::Array => 0x8000_0000_0000_0000_0000_0000_0000_0002u128,
+            K::Ref | K::RefMut => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Ref as u128) << 32),
+            K::Ptr | K::PtrMut => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::RawPtr as u128) << 32),
+            K::Slice => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Slice as u128) << 32),
+            K::Dyn => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Dynamic as u128) << 32),
+            K::FnPtr => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::FnPtr as u128) << 32),
+            _ => return None,
+        };
+        world.ensure_layout_index();
+        let start_idx = world.ext.layout_by_key_sorted.partition_point(|e| e.0 < key);
+        let mut i = start_idx;
+        while i < world.ext.layout_by_key_sorted.len() {
+            let (k, rec_id, row) = world.ext.layout_by_key_sorted[i];
+            if k != key {
+                break;
+            }
+            i += 1;
+            let rec = world.ext.recs[rec_id as usize];
+            let ty_id = rec.u32(S::LayTy, row as usize);
+            if world.rec_ty(rec_id, ty_id) == Some(ty) {
+                let mut memo = HashMap::new();
+                let id = layout(world, &rec, &mut memo, row)?;
+                world.layout_of.insert(ty, id);
+                return Some(id);
+            }
+        }
+        return None;
+    }
     let rec_ids: Vec<u16> = world.ext.layout_recs[start..].to_vec();
     match kind {
         K::Adt | K::Closure => {

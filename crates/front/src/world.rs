@@ -1,5 +1,5 @@
 use crate::ty::{K, Ty, Tys};
-use nanorust_ir::Signature;
+use nanorust_ir::{FastMap, FastSet, Signature};
 use std::collections::HashMap;
 
 pub const NONE: u32 = u32::MAX;
@@ -29,7 +29,7 @@ pub enum DefKind {
 #[derive(Default)]
 pub struct Syms {
     pub text: Vec<Box<str>>,
-    map: HashMap<Box<str>, u32>,
+    map: FastMap<Box<str>, u32>,
 }
 
 impl Syms {
@@ -254,33 +254,33 @@ pub struct World {
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
     pub def_ctor_fn: Vec<bool>,
-    pub types_ns: HashMap<(u32, u32), u32>,
-    pub values_ns: HashMap<(u32, u32), u32>,
-    pub impl_trait: HashMap<u32, (u32, Vec<Ty>)>,
-    pub impl_self: HashMap<u32, Ty>,
-    pub impl_items: HashMap<(u32, u32), u32>,
-    pub inherent: HashMap<u32, Vec<u32>>,
-    pub prim_inherent: HashMap<K, Vec<u32>>,
-    pub trait_impls: HashMap<u32, Vec<u32>>,
-    pub trait_items: HashMap<(u32, u32), u32>,
-    pub lang: HashMap<u32, u32>,
+    pub types_ns: FastMap<(u32, u32), u32>,
+    pub values_ns: FastMap<(u32, u32), u32>,
+    pub impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
+    pub impl_self: FastMap<u32, Ty>,
+    pub impl_items: FastMap<(u32, u32), u32>,
+    pub inherent: FastMap<u32, Vec<u32>>,
+    pub prim_inherent: FastMap<K, Vec<u32>>,
+    pub trait_impls: FastMap<u32, Vec<u32>>,
+    pub trait_items: FastMap<(u32, u32), u32>,
+    pub lang: FastMap<u32, u32>,
     pub layouts: Vec<Layout>,
-    pub layout_of: HashMap<Ty, u32>,
-    pub monos: HashMap<(u32, Ty), u32>,
+    pub layout_of: FastMap<Ty, u32>,
+    pub monos: FastMap<(u32, Ty), u32>,
     pub mono: Vec<Mono>,
     pub prelude: Vec<u32>,
     pub overflow_checks: bool,
     pub unwind: bool,
     pub exported: bool,
-    pub def_hash: HashMap<u32, u128>,
+    pub def_hash: FastMap<u32, u128>,
     pub panic_symbols: HashMap<String, (String, Signature)>,
     pub ext: crate::deps::Ext,
-    pub bounds: HashMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
-    pub proj_bounds: HashMap<u32, Vec<(Ty, u32, u32, Ty)>>,
-    pub const_values: HashMap<u32, ConstVal>,
+    pub bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
+    pub proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
+    pub const_values: FastMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
-    pub extern_symbols: HashMap<u32, String>,
-    pub foreign_defs: std::collections::HashSet<u32>,
+    pub extern_symbols: FastMap<u32, String>,
+    pub foreign_defs: FastSet<u32>,
 }
 
 impl World {

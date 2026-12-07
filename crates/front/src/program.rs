@@ -1,6 +1,6 @@
-use crate::check::{Cx, Typeck};
+use crate::check::{CheckScratch, Cx, Typeck};
 use crate::collect::{Items, SourceFile, collect, lower_signatures};
-use crate::lower::{Ctx, FnAbi, Lower, cold_fn_symbol, fn_abi};
+use crate::lower::{Ctx, FnAbi, Lower, LowerScratch, cold_fn_symbol, fn_abi};
 use crate::world::{DefKind, World};
 use crate::{Error, R};
 use nanorust_ir::{Linkage, Module, Signature, Visibility};
@@ -38,6 +38,18 @@ impl Default for ColdConfig {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ColdTimings {
+    pub load_records_ns: u64,
+    pub collect_ns: u64,
+    pub signatures_ns: u64,
+    pub check_ns: u64,
+    pub declare_ns: u64,
+    pub lower_ns: u64,
+    pub mono_ns: u64,
+    pub verify_ns: u64,
+}
+
 pub struct ColdProgram {
     pub world: World,
     pub items: Items,
@@ -69,7 +81,20 @@ pub fn expand_file_with_env(
     cfg: Option<&[(String, Option<String>)]>,
     menv: &crate::macros::MacroEnv<'_>,
 ) -> SourceFile {
-    let pre = if text.contains("macro_rules!") {
+    expand_file_with_library(path, text, edition, overflow_checks, cfg, menv, None)
+}
+
+pub fn expand_file_with_library(
+    path: &str,
+    text: &str,
+    edition: nanorust_syntax::Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &crate::macros::MacroEnv<'_>,
+    library: Option<&nanorust_syntax::expand::Library>,
+) -> SourceFile {
+    let needs_rules = text.contains("macro_rules!") || library.is_some_and(|lib| lib.any_invoked_in(text));
+    let pre = if needs_rules {
         let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
         let options = nanorust_syntax::expand::Options {
             edition,
@@ -77,7 +102,7 @@ pub fn expand_file_with_env(
             crate_name: "",
             cfg: &cfg_pairs,
             env: None,
-            library: None,
+            library,
             read: None,
         };
         match nanorust_syntax::expand::expand_with(text, &options) {
@@ -88,7 +113,9 @@ pub fn expand_file_with_env(
         text.to_string()
     };
     let (mut source, mut file) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
-    if let Some(derived) = crate::derive::synthesize(&source, &file) {
+    if source.contains("#[derive")
+        && let Some(derived) = crate::derive::synthesize(&source, &file)
+    {
         let mut reparsed = nanorust_syntax::File::default();
         if reparsed.parse(&derived, edition).is_none() {
             source = derived;
@@ -233,6 +260,17 @@ pub fn build_crate_with_deps(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<ColdProgram> {
+    build_crate_with_deps_timed(root, load, deps, config).map(|(p, _)| p)
+}
+
+pub fn build_crate_with_deps_timed(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+) -> R<(ColdProgram, ColdTimings)> {
+    let mut timings = ColdTimings::default();
+    let t0 = std::time::Instant::now();
     let mut world = World::new();
     world.overflow_checks = config.overflow_checks;
     world.panic_symbols = config.panic_symbols;
@@ -248,6 +286,8 @@ pub fn build_crate_with_deps(
         }
         world.ext.layout_recs = layout_recs;
     }
+    timings.load_records_ns = t0.elapsed().as_nanos() as u64;
+    let t1 = std::time::Instant::now();
     let mut items = Items {
         cfg: config.cfg,
         ..Items::default()
@@ -255,23 +295,33 @@ pub fn build_crate_with_deps(
     let root_node = root.file.ast.root();
     items.push_file(root, String::new());
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
+    timings.collect_ns = t1.elapsed().as_nanos() as u64;
+    let t2 = std::time::Instant::now();
     lower_signatures(&mut world, &mut items)?;
+    timings.signatures_ns = t2.elapsed().as_nanos() as u64;
     let signature_errors = items.signature_errors.len();
 
+    let t3 = std::time::Instant::now();
     let mut checked_map: BTreeMap<u32, Typeck> = BTreeMap::new();
     let mut refused = Vec::new();
     let bodies = items.bodies.len();
+    let mut check_scratch = CheckScratch::default();
     for def in items.bodies.clone() {
-        let mut cx = Cx::new(&mut world, &items, def);
-        match cx.check_fn() {
+        let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
+        let res = cx.check_fn();
+        let (t, s) = cx.into_parts();
+        check_scratch = s;
+        match res {
             Ok(()) => {
-                checked_map.insert(def, cx.t);
+                checked_map.insert(def, t);
             }
             Err(error) => refused.push((world.path(def), error)),
         }
     }
     let checked = checked_map.len();
+    timings.check_ns = t3.elapsed().as_nanos() as u64;
 
+    let t4 = std::time::Instant::now();
     let mut module = Module::new();
     let file_names: Vec<String> = items.files.iter().map(|f| f.path.clone()).collect();
     let mut ctx = Ctx::new(file_names);
@@ -322,7 +372,12 @@ pub fn build_crate_with_deps(
         );
     }
 
+    timings.declare_ns = t4.elapsed().as_nanos() as u64;
+    let t5 = std::time::Instant::now();
     let mut lowered = 0usize;
+    let mut verify_ns = 0u64;
+    let mut lower_scratch = LowerScratch::default();
+    let mut verify_scratch = nanorust_ir::VerifyScratch::default();
     for (&def, t) in &checked_map {
         if world.def_params[def as usize] != 0 {
             continue;
@@ -333,10 +388,23 @@ pub fn build_crate_with_deps(
         };
         let file = items.def_file[&def];
         let src = items.files[file as usize].src();
-        match Lower::new(&mut world, src, t, &mut module, &mut ctx).and_then(|l| l.lower_fn()) {
+        let l = Lower::instance_with_scratch(
+            &mut world,
+            src,
+            t,
+            &mut module,
+            &mut ctx,
+            abi.clone(),
+            Vec::new(),
+            &mut lower_scratch,
+        );
+        match l.lower_fn_with_scratch(&mut lower_scratch) {
             Ok(body) => {
                 module.funcs[abi.func.index()].body = Some(body);
-                match nanorust_ir::verify_function(&module, abi.func) {
+                let tv = std::time::Instant::now();
+                let verified = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch);
+                verify_ns += tv.elapsed().as_nanos() as u64;
+                match verified {
                     Ok(()) => {
                         lowered += 1;
                     }
@@ -353,7 +421,10 @@ pub fn build_crate_with_deps(
             }
         }
     }
+    timings.lower_ns = (t5.elapsed().as_nanos() as u64).saturating_sub(verify_ns);
 
+    let t6 = std::time::Instant::now();
+    let mut mono_verify_ns = 0u64;
     let mut monomorphized = 0usize;
     let mut per_def_instances: HashMap<u32, usize> = HashMap::new();
     let mut cursor = 0usize;
@@ -370,11 +441,15 @@ pub fn build_crate_with_deps(
         };
         let file = items.def_file[&def];
         let src = items.files[file as usize].src();
-        match Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|l| l.lower_fn()) {
+        let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
+        match l.lower_fn_with_scratch(&mut lower_scratch) {
             Ok(body) => {
                 module.funcs[abi.func.index()].linkage = Linkage::Export;
                 module.funcs[abi.func.index()].body = Some(body);
-                match nanorust_ir::verify_function(&module, abi.func) {
+                let tv = std::time::Instant::now();
+                let verified = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch);
+                mono_verify_ns += tv.elapsed().as_nanos() as u64;
+                match verified {
                     Ok(()) => {
                         monomorphized += 1;
                     }
@@ -391,11 +466,13 @@ pub fn build_crate_with_deps(
             }
         }
     }
+    timings.mono_ns = (t6.elapsed().as_nanos() as u64).saturating_sub(mono_verify_ns);
 
+    let tv_end = std::time::Instant::now();
     let closure_ab: Vec<(u32, FnAbi)> = ctx.closure_fns.iter().map(|((id, _), abi)| (*id, abi.clone())).collect();
     for (cid, abi) in closure_ab {
         if module.funcs[abi.func.index()].body.is_some()
-            && let Err(error) = nanorust_ir::verify_function(&module, abi.func)
+            && let Err(error) = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch)
         {
             module.funcs[abi.func.index()].body = None;
             module.funcs[abi.func.index()].linkage = Linkage::Import;
@@ -406,17 +483,21 @@ pub fn build_crate_with_deps(
             ));
         }
     }
+    timings.verify_ns = verify_ns + mono_verify_ns + tv_end.elapsed().as_nanos() as u64;
 
-    Ok(ColdProgram {
-        world,
-        items,
-        module,
-        bodies,
-        checked,
-        lowered,
-        monomorphized,
-        unresolved_extern_calls: ctx.unresolved_extern_calls,
-        signature_errors,
-        refused,
-    })
+    Ok((
+        ColdProgram {
+            world,
+            items,
+            module,
+            bodies,
+            checked,
+            lowered,
+            monomorphized,
+            unresolved_extern_calls: ctx.unresolved_extern_calls,
+            signature_errors,
+            refused,
+        },
+        timings,
+    ))
 }

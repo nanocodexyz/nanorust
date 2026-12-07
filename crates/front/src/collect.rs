@@ -101,12 +101,20 @@ pub fn module_of(world: &World, mut def: u32) -> u32 {
 }
 
 pub fn lookup_in(world: &mut World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
-    let found = lookup_local(world, items, module, name, types, depth);
-    if found.is_some() || depth > 0 {
-        return found;
+    if depth == 0 {
+        let gen_key = (items.uses.len(), items.globs.len(), world.types_ns.len() + world.values_ns.len());
+        if world.ext.lookup_cache_gen != gen_key {
+            world.ext.lookup_cache.clear();
+            world.ext.lookup_cache_gen = gen_key;
+        }
+        if let Some(&cached) = world.ext.lookup_cache.get(&(module, name, types)) {
+            return cached;
+        }
+        let res = lookup_local(world, items, module, name, types, 0).or_else(|| world.prelude_def_sym(name, types));
+        world.ext.lookup_cache.insert((module, name, types), res);
+        return res;
     }
-    let text = world.syms.str(name).to_string();
-    world.prelude_def(&text, types)
+    lookup_local(world, items, module, name, types, depth)
 }
 
 fn lookup_local(world: &mut World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
@@ -365,7 +373,7 @@ fn ensure_local_mods(world: &mut World) {
     };
     let rec = world.ext.recs[local as usize];
     let krate = rec.krate();
-    let mut map: HashMap<(u32, String), u32> = HashMap::new();
+    let mut map: nanorust_ir::FastMap<(u32, String), u32> = nanorust_ir::FastMap::default();
     let mut root_def = world.ext.local_root_def;
     for d in 0..rec.defs() as u32 {
         if rec.def_flags(d) & nanorust_export::schema::DEF_FOREIGN != 0 {
@@ -1690,6 +1698,9 @@ pub fn eval_const_with_self(
                 (T::Minus, ConstVal::Float(bits)) => Some(ConstVal::Float((-f64::from_bits(bits)).to_bits())),
                 (T::Bang, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
                 (T::Bang, ConstVal::Int(v)) => Some(ConstVal::Int(!v)),
+                (T::Star, ConstVal::Bytes(bytes)) => {
+                    Some(ConstVal::Array(bytes.into_iter().map(|b| ConstVal::Int(u128::from(b))).collect()))
+                }
                 _ => None,
             }
         }
@@ -1715,6 +1726,9 @@ pub fn eval_const_with_self(
                 ConstVal::Int(v) => v,
                 ConstVal::Bool(b) => u128::from(b),
                 ConstVal::Char(c) => u128::from(c),
+                ConstVal::Struct(def, ref fields) if fields.is_empty() && world.kind(def) == DefKind::Variant => {
+                    world.def_discr[def as usize]
+                }
                 _ => return None,
             };
             let bits = prim.int_bytes() * 8;

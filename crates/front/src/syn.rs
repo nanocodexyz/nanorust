@@ -1,4 +1,112 @@
 use nanorust_syntax::{Ast, N, T, Tokens};
+use std::ops::Deref;
+
+pub struct SmallChildren {
+    inline: [u32; 8],
+    len: u8,
+    overflow: Option<Vec<u32>>,
+}
+
+impl SmallChildren {
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        match &self.overflow {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..self.len as usize],
+        }
+    }
+}
+
+impl Deref for SmallChildren {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+pub enum SmallChildrenIter {
+    Inline { buf: [u32; 8], pos: u8, len: u8 },
+    Overflow(std::vec::IntoIter<u32>),
+}
+
+impl Iterator for SmallChildrenIter {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            SmallChildrenIter::Inline { buf, pos, len } => {
+                if *pos < *len {
+                    let v = buf[*pos as usize];
+                    *pos += 1;
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+            SmallChildrenIter::Overflow(it) => it.next(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            SmallChildrenIter::Inline { pos, len, .. } => {
+                let rem = (*len - *pos) as usize;
+                (rem, Some(rem))
+            }
+            SmallChildrenIter::Overflow(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SmallChildrenIter {}
+
+impl DoubleEndedIterator for SmallChildrenIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<u32> {
+        match self {
+            SmallChildrenIter::Inline { buf, pos, len } => {
+                if *pos < *len {
+                    *len -= 1;
+                    Some(buf[*len as usize])
+                } else {
+                    None
+                }
+            }
+            SmallChildrenIter::Overflow(it) => it.next_back(),
+        }
+    }
+}
+
+impl IntoIterator for SmallChildren {
+    type Item = u32;
+    type IntoIter = SmallChildrenIter;
+
+    #[inline]
+    fn into_iter(self) -> SmallChildrenIter {
+        match self.overflow {
+            Some(vec) => SmallChildrenIter::Overflow(vec.into_iter()),
+            None => SmallChildrenIter::Inline {
+                buf: self.inline,
+                pos: 0,
+                len: self.len,
+            },
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallChildren {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    #[inline]
+    fn into_iter(self) -> std::slice::Iter<'a, u32> {
+        self.as_slice().iter()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Src<'a> {
@@ -34,10 +142,39 @@ impl<'a> Src<'a> {
         text.strip_prefix("r#").unwrap_or(text)
     }
 
-    pub fn children(&self, node: u32) -> Vec<u32> {
-        let mut out = Vec::new();
-        self.ast.children(node, &mut out);
-        out
+    #[inline]
+    pub fn children(&self, node: u32) -> SmallChildren {
+        let mut inline = [0u32; 8];
+        let mut len = 0usize;
+        let first = self.ast.first_descendant(node);
+        let mut child = node;
+        let mut overflow: Option<Vec<u32>> = None;
+        while child > first {
+            child -= 1;
+            if let Some(ref mut vec) = overflow {
+                vec.push(child);
+            } else if len < 8 {
+                inline[len] = child;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(16);
+                vec.extend_from_slice(&inline);
+                vec.push(child);
+                overflow = Some(vec);
+            }
+            child = self.ast.first_descendant(child);
+        }
+        if let Some(ref mut vec) = overflow {
+            vec.reverse();
+            SmallChildren { inline, len: 0, overflow }
+        } else {
+            inline[..len].reverse();
+            SmallChildren {
+                inline,
+                len: len as u8,
+                overflow: None,
+            }
+        }
     }
 
     pub fn first(&self, node: u32) -> u32 {

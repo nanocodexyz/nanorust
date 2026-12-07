@@ -556,6 +556,12 @@ fn expand_one(
             let val = eval_cfg_tokens(source, file, tok_start, tok_end, cfg)?;
             Some(if val { "true".to_string() } else { "false".to_string() })
         }
+        "is_x86_feature_detected" => {
+            let feat = inner.trim();
+            let feat = feat.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+            let has = cfg.is_some_and(|c| c.iter().any(|(k, v)| k == "target_feature" && v.as_deref() == Some(feat)));
+            Some(if has { "true".to_string() } else { "false".to_string() })
+        }
         "concat" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let mut joined = String::new();
