@@ -182,13 +182,15 @@ pub fn digest_of(source: &[u8]) -> Option<Digest> {
     hasher.field("schema", SCHEMA.as_bytes());
     hasher.field("bom", &[u8::from(source.starts_with("\u{feff}".as_bytes()))]);
     let mut line = 1u64;
-    let mut line_start = 0usize;
+    let mut column = 0u64;
     let mut scanned = 0usize;
-    let mut advance = |until: usize, line: &mut u64, line_start: &mut usize| {
-        for (offset, byte) in source[scanned..until].iter().enumerate() {
+    let mut advance = |until: usize, line: &mut u64, column: &mut u64| {
+        for byte in &source[scanned..until] {
             if *byte == b'\n' {
                 *line += 1;
-                *line_start = scanned + offset + 1;
+                *column = 0;
+            } else if (*byte & 0xC0) != 0x80 {
+                *column += 1;
             }
         }
         scanned = until;
@@ -200,15 +202,16 @@ pub fn digest_of(source: &[u8]) -> Option<Digest> {
         let start = tokens.start[index] as usize;
         let end = tokens.end[index] as usize;
         assert!(start <= end && end <= source.len());
-        advance(start, &mut line, &mut line_start);
-        let column = text.get(line_start..start)?.chars().count() as u64;
-        hasher.update(&line.to_le_bytes());
-        hasher.update(&column.to_le_bytes());
-        hasher.update(&((end - start) as u64).to_le_bytes());
+        advance(start, &mut line, &mut column);
+        let mut header = [0u8; 24];
+        header[..8].copy_from_slice(&line.to_le_bytes());
+        header[8..16].copy_from_slice(&column.to_le_bytes());
+        header[16..24].copy_from_slice(&((end - start) as u64).to_le_bytes());
+        hasher.update(&header);
         if !nanorust_sim_core::armed(nanorust_sim_core::Canary::NeutralDigestIgnoresText) {
             hasher.update(&source[start..end]);
         }
-        advance(end, &mut line, &mut line_start);
+        advance(end, &mut line, &mut column);
     }
     Some(hasher.finish())
 }
@@ -466,4 +469,27 @@ pub fn lookup_journal(bytes: &[u8], target: &str) -> Option<Digest> {
         }
     }
     None
+}
+
+pub fn patch_journal_inplace(bytes: &mut [u8], target: &str, digest: &Digest) -> bool {
+    let prefix_len = JOURNAL_SCHEMA.len() + 1;
+    if bytes.len() < prefix_len || &bytes[..JOURNAL_SCHEMA.len()] != JOURNAL_SCHEMA.as_bytes() || bytes[JOURNAL_SCHEMA.len()] != b'\n' {
+        return false;
+    }
+    let target = target.as_bytes();
+    let mut pos = prefix_len;
+    while pos < bytes.len() {
+        let end = bytes[pos..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |offset| pos + offset);
+        let line_len = end - pos;
+        if line_len > 65 && bytes[pos + 64] == b' ' && &bytes[pos + 65..end] == target {
+            let hex = digest.hex();
+            bytes[pos..pos + 64].copy_from_slice(hex.as_bytes());
+            return true;
+        }
+        pos = end + 1;
+    }
+    false
 }

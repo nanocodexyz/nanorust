@@ -80,6 +80,47 @@ fn prefix_flags(roots: Option<&Roots>) -> Vec<String> {
     flags
 }
 
+fn rust_remap_flags(roots: Option<&Roots>) -> Vec<String> {
+    let Some(roots) = roots else {
+        return Vec::new();
+    };
+    let mut flags = Vec::new();
+    for (root, remapped) in [
+        (Root::Target, crate::wrapper::REMAPPED_TARGET),
+        (Root::Ws, crate::wrapper::REMAPPED_WS),
+    ] {
+        if let Some(path) = roots.get(root)
+            && !path.is_empty()
+            && !path.bytes().any(|byte| byte.is_ascii_whitespace() || byte == b'=')
+        {
+            flags.push(format!("--remap-path-prefix={path}={remapped}"));
+        }
+    }
+    flags
+}
+
+fn normalize_out_dir_text(text: &str, out_dir: &str) -> String {
+    let plain_out = plain(out_dir);
+    let mut out = if !out_dir.is_empty() && text.contains(out_dir) {
+        text.replace(out_dir, derive::OUT_DIR_PLACEHOLDER)
+    } else {
+        text.to_string()
+    };
+    if plain_out != out_dir && out.contains(&plain_out) {
+        out = out.replace(&plain_out, derive::OUT_DIR_PLACEHOLDER);
+    }
+    out
+}
+
+fn expand_out_dir_text(roots: &Roots, out_dir: &str, text: &str) -> Result<String, String> {
+    let expanded = roots.expand(text).map_err(|root| format!("names {root}"))?;
+    if expanded.contains(derive::OUT_DIR_PLACEHOLDER) {
+        Ok(expanded.replace(derive::OUT_DIR_PLACEHOLDER, out_dir))
+    } else {
+        Ok(expanded)
+    }
+}
+
 fn run_real(real: &str, args: &[String], roots: Option<&Roots>, rewrite: Option<(&str, &str)>) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let real = Path::new(real);
     let name = launcher_of(real).unwrap_or_else(|| real.to_path_buf());
@@ -224,7 +265,7 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
         if file.relocated {
             let text = String::from_utf8(context.store.read_blob(&file.digest).map_err(|error| error.to_string())?)
                 .map_err(|_| "relocated file is not UTF-8")?;
-            let text = context.roots.expand(&text).map_err(|root| format!("{} names {root}", file.path))?;
+            let text = expand_out_dir_text(&context.roots, &context.out_dir, &text).map_err(|error| format!("{} {error}", file.path))?;
             write_atomic(&path, text.as_bytes(), if file.executable { 0o755 } else { 0o644 }).map_err(|error| error.to_string())?;
         } else {
             context
@@ -235,10 +276,8 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
     }
     let expand = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let text = std::str::from_utf8(bytes).map_err(|_| "stored output is not UTF-8")?;
-        Ok(context
-            .roots
-            .expand(text)
-            .map_err(|root| format!("output names {root}"))?
+        Ok(expand_out_dir_text(&context.roots, &context.out_dir, text)
+            .map_err(|error| format!("output {error}"))?
             .into_bytes())
     };
     Ok((expand(&run.stdout)?, expand(&run.stderr)?))
@@ -356,7 +395,8 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
                             }
                             _ => text,
                         };
-                        derive::round_trip(&context.roots, text).ok()
+                        let text = normalize_out_dir_text(text, &context.out_dir);
+                        derive::round_trip(&context.roots, &text).ok()
                     });
                     let file = match relocated {
                         Some(text) => match context.store.put_blob(text.as_bytes()) {
@@ -443,8 +483,8 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
     let run = ScriptRun {
         directories,
         files,
-        stdout: derive::round_trip(&context.roots, stdout_text)?.into_bytes(),
-        stderr: derive::round_trip(&context.roots, stderr_text)?.into_bytes(),
+        stdout: derive::round_trip(&context.roots, &normalize_out_dir_text(stdout_text, &context.out_dir))?.into_bytes(),
+        stderr: derive::round_trip(&context.roots, &normalize_out_dir_text(stderr_text, &context.out_dir))?.into_bytes(),
     };
     let manifest_digest = manifest.digest();
     let action = context.store.layout.action(&key::action_key(&context.pre_key, &manifest_digest));
@@ -576,6 +616,19 @@ fn run_teed(
                 format!("{existing} {joined}")
             };
             command.env(variable, updated);
+        }
+    }
+    let remap = rust_remap_flags(roots);
+    if !remap.is_empty() {
+        let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
+        if !existing.contains("--remap-path-prefix") {
+            let joined = remap.join(" ");
+            let updated = if existing.trim().is_empty() {
+                joined
+            } else {
+                format!("{existing} {joined}")
+            };
+            command.env("RUSTFLAGS", updated);
         }
     }
     configure_c_compiler(&mut command);

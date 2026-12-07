@@ -3,7 +3,7 @@ use nanorust_ir::{Callee, DataId, FuncId, InstData, Linkage, Module, SigId, Sign
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
 
-pub const KEY_SCHEMA: u32 = 3;
+pub const KEY_SCHEMA: u32 = 4;
 pub const SALT_BYTES: usize = 32;
 const SECRET: [u64; 5] = [
     0xa076_1d64_78bd_642f,
@@ -97,25 +97,21 @@ impl<'a> Decl<'a> {
             } => {
                 0u8.hash(sink);
                 sig.hash(sink);
-                linkage.hash(sink);
-                visibility.hash(sink);
-                defined.hash(sink);
+                let local = defined && (linkage == Linkage::Local || visibility == Visibility::Hidden);
+                local.hash(sink);
             }
             Decl::Data {
                 linkage,
                 visibility,
                 defined,
                 tls,
-                mutable,
-                align,
+                mutable: _,
+                align: _,
             } => {
                 1u8.hash(sink);
-                linkage.hash(sink);
-                visibility.hash(sink);
-                defined.hash(sink);
+                let local = defined && (linkage == Linkage::Local || visibility == Visibility::Hidden);
+                local.hash(sink);
                 tls.hash(sink);
-                mutable.hash(sink);
-                align.hash(sink);
             }
         }
     }

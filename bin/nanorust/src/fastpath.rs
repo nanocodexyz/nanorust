@@ -65,10 +65,22 @@ pub fn latest_session(incremental: &Path, crate_name: &str) -> Option<PathBuf> {
     latest_session_for(incremental, crate_name, None)
 }
 
-type IncDirCache = HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>;
+struct IncDirCache {
+    dirs: HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>,
+    sessions: HashMap<(PathBuf, String), Option<PathBuf>>,
+}
+
+impl IncDirCache {
+    fn new() -> IncDirCache {
+        IncDirCache {
+            dirs: HashMap::new(),
+            sessions: HashMap::new(),
+        }
+    }
+}
 
 fn cached_inc_dirs<'a>(cache: &'a mut IncDirCache, incremental: &Path) -> &'a HashMap<String, Vec<PathBuf>> {
-    cache.entry(incremental.to_path_buf()).or_insert_with(|| {
+    cache.dirs.entry(incremental.to_path_buf()).or_insert_with(|| {
         let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if let Ok(entries) = fs::read_dir(incremental) {
             for entry in entries.flatten() {
@@ -86,16 +98,19 @@ fn cached_inc_dirs<'a>(cache: &'a mut IncDirCache, incremental: &Path) -> &'a Ha
     })
 }
 
-fn latest_session_for(incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
-    let mut cache = IncDirCache::new();
-    latest_session_cached(&mut cache, incremental, crate_name, root_file)
+fn strip_ws_alias(path: &str) -> Option<&str> {
+    let (_, rest) = path.split_once("/links/")?;
+    let (tag, tail) = rest.split_once('/')?;
+    if tag.len() == crate::store::WS_ALIAS_HEX && tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(tail)
+    } else {
+        None
+    }
 }
 
-fn latest_session_cached(cache: &mut IncDirCache, incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
-    let norm_root = root_file.map(crate_table::normalize);
+fn find_latest_session(crate_dirs: &[PathBuf], norm_root: Option<&str>) -> Option<PathBuf> {
     let mut best_match: Option<(SystemTime, PathBuf)> = None;
     let mut best_any: Option<(SystemTime, PathBuf)> = None;
-    let crate_dirs = cached_inc_dirs(cache, incremental).get(crate_name)?;
     for crate_dir in crate_dirs {
         let Ok(sessions) = fs::read_dir(crate_dir) else { continue };
         for session in sessions.flatten() {
@@ -103,13 +118,15 @@ fn latest_session_cached(cache: &mut IncDirCache, incremental: &Path, crate_name
             let record = dir.join(SESSION_RECORD);
             let Ok(meta) = fs::metadata(&record) else { continue };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            if let Some(ref want) = norm_root
+            if let Some(want) = norm_root
                 && let Ok(syn_bytes) = fs::read(dir.join(SYNTAX_TABLE))
                 && let Ok(syn_rec) = crate_table::Record::parse(&syn_bytes)
-                && syn_rec.root() == want.as_str()
-                && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time)
             {
-                best_match = Some((modified, dir.clone()));
+                let syn_root = syn_rec.root();
+                let matched = syn_root == want || strip_ws_alias(syn_root).is_some_and(|tail| want.ends_with(tail));
+                if matched && best_match.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
+                    best_match = Some((modified, dir.clone()));
+                }
             }
             if best_any.as_ref().is_none_or(|(best_time, _)| modified > *best_time) {
                 best_any = Some((modified, dir));
@@ -117,6 +134,29 @@ fn latest_session_cached(cache: &mut IncDirCache, incremental: &Path, crate_name
         }
     }
     best_match.or(best_any).map(|(_, dir)| dir)
+}
+
+fn latest_session_for(incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
+    let mut cache = IncDirCache::new();
+    latest_session_cached(&mut cache, incremental, crate_name, root_file)
+}
+
+fn latest_session_cached(cache: &mut IncDirCache, incremental: &Path, crate_name: &str, root_file: Option<&str>) -> Option<PathBuf> {
+    if root_file.is_none()
+        && let Some(cached) = cache.sessions.get(&(incremental.to_path_buf(), crate_name.to_string()))
+    {
+        return cached.clone();
+    }
+    let norm_root = root_file.map(crate_table::normalize);
+    let found = cached_inc_dirs(cache, incremental)
+        .get(crate_name)
+        .and_then(|dirs| find_latest_session(dirs, norm_root.as_deref()));
+    if root_file.is_none() {
+        cache
+            .sessions
+            .insert((incremental.to_path_buf(), crate_name.to_string()), found.clone());
+    }
+    found
 }
 
 fn resolve_path(path: &str, cwd: &str) -> String {
@@ -296,7 +336,7 @@ fn map_shards(session_dir: &Path) -> Vec<&'static [u8]> {
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some(SHARD_EXTENSION))
         .collect();
     paths.sort();
-    paths.into_iter().filter_map(|path| map_file(&path)).collect()
+    map_nrx_paths(&paths).into_iter().flatten().collect()
 }
 
 fn unit_crate_name(args: &[String]) -> Option<&str> {
@@ -338,6 +378,8 @@ fn collect_reachable_and_upstream(
     }
     let mut dirs = Vec::new();
     let mut seen_dirs = BTreeSet::new();
+    let mut pending_lookups: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_lookups: HashSet<(PathBuf, String)> = HashSet::new();
     while let Some(idx) = queue.pop_front() {
         if !visited.insert(idx) {
             continue;
@@ -350,10 +392,9 @@ fn collect_reachable_and_upstream(
                 && let Some(inc) = unit_incremental(args)
             {
                 let inc_path = PathBuf::from(resolve_path(inc, &unit.cwd));
-                if let Some(sess) = latest_session_cached(inc_cache, &inc_path, name, None)
-                    && seen_dirs.insert(sess.clone())
-                {
-                    dirs.push(sess);
+                let key = (inc_path, name.to_string());
+                if seen_lookups.insert(key.clone()) {
+                    pending_lookups.push(key);
                 }
             }
         }
@@ -372,6 +413,56 @@ fn collect_reachable_and_upstream(
             }
         }
     }
+    let mut to_resolve: Vec<(usize, Vec<PathBuf>)> = Vec::new();
+    let mut resolved: Vec<Option<PathBuf>> = vec![None; pending_lookups.len()];
+    for (pos, (inc_path, name)) in pending_lookups.iter().enumerate() {
+        let key = (inc_path.clone(), name.clone());
+        if let Some(cached) = inc_cache.sessions.get(&key) {
+            resolved[pos] = cached.clone();
+        } else if let Some(crate_dirs) = cached_inc_dirs(inc_cache, inc_path).get(name) {
+            to_resolve.push((pos, crate_dirs.clone()));
+        } else {
+            inc_cache.sessions.insert(key, None);
+        }
+    }
+    if to_resolve.len() < 8 {
+        for (pos, crate_dirs) in to_resolve {
+            let found = find_latest_session(&crate_dirs, None);
+            inc_cache.sessions.insert(pending_lookups[pos].clone(), found.clone());
+            resolved[pos] = found;
+        }
+    } else {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .min(16)
+            .min(to_resolve.len().div_ceil(4))
+            .max(1);
+        let chunk = to_resolve.len().div_ceil(threads);
+        let parts: Vec<Vec<(usize, Option<PathBuf>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for part in 0..threads {
+                let slice = &to_resolve[part * chunk..((part + 1) * chunk).min(to_resolve.len())];
+                handles.push(scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|(pos, crate_dirs)| (*pos, find_latest_session(crate_dirs, None)))
+                        .collect()
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for part in parts {
+            for (pos, found) in part {
+                inc_cache.sessions.insert(pending_lookups[pos].clone(), found.clone());
+                resolved[pos] = found;
+            }
+        }
+    }
+    for sess in resolved.into_iter().flatten() {
+        if seen_dirs.insert(sess.clone()) {
+            dirs.push(sess);
+        }
+    }
     (names, dirs)
 }
 
@@ -381,7 +472,7 @@ fn map_nrx_paths(nrx_paths: &[PathBuf]) -> Vec<Option<&'static [u8]>> {
     }
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
-        .min(8)
+        .min(16)
         .min(nrx_paths.len().div_ceil(4))
         .max(1);
     let chunk = nrx_paths.len().div_ceil(threads);
@@ -670,15 +761,17 @@ fn try_live_patch_root(
     let old_rec = crate_table::Record::parse(&old_syntax).ok()?;
 
     let root_is_test = is_test_build(&root_inv.args);
-    let is_root_bin = (root_is_test || root_types.iter().any(|ct| ct == "bin" || ct == "cdylib")) && all_dirty.len() == 1;
+    let root_is_elf = root_is_test || root_types.iter().any(|ct| ct == "bin" || ct == "cdylib");
+    let is_root_bin = root_is_elf && all_dirty.len() == 1;
     let has_non_elf = !root_is_test && root_types.iter().any(|ct| ct == "lib" || ct == "rlib" || ct == "staticlib");
     let is_lib_edit = !is_root_bin || has_non_elf;
     let mut bin_targets: Vec<(usize, PathBuf, Vec<PathBuf>, Option<PathBuf>)> = Vec::new();
-    if is_root_bin {
+    if root_is_elf {
         let bin_out = binary_output_for_unit(root_unit)?;
         let uplifts = matching_uplifts(root_unit, &bin_out);
         bin_targets.push((root_idx, bin_out, uplifts, None));
-    } else {
+    }
+    if !is_root_bin {
         for &idx in all_dirty {
             if idx == root_idx {
                 continue;
@@ -728,7 +821,8 @@ fn try_live_patch_root(
         let root_matches = rec_root == norm_root
             || rel_root.as_deref() == Some(rec_root)
             || rec_root.ends_with(&format!("/{}", root_inv.source))
-            || rec_root == root_inv.source;
+            || rec_root == root_inv.source
+            || strip_ws_alias(rec_root).is_some_and(|tail| norm_root.ends_with(tail));
         if !root_matches {
             return FastDiff::Fallback;
         }
@@ -749,6 +843,10 @@ fn try_live_patch_root(
                 fi_by_path.insert(abs, fi);
                 fi_by_path.insert(p.to_string(), fi);
                 if let Some(stripped) = p.strip_prefix("/nanorust/ws/") {
+                    fi_by_path.insert(stripped.to_string(), fi);
+                    fi_by_path.insert(crate_table::normalize(&resolve_path(stripped, &root_unit.cwd)), fi);
+                }
+                if let Some(stripped) = strip_ws_alias(p) {
                     fi_by_path.insert(stripped.to_string(), fi);
                     fi_by_path.insert(crate_table::normalize(&resolve_path(stripped, &root_unit.cwd)), fi);
                 }

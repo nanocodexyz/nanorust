@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
+pub const OUT_DIR_PLACEHOLDER: &str = "<<OUT_DIR>>";
 
 pub const DRIVER_VARIABLES: [&str; 49] = [
     "NANORUST_FNCACHE",
@@ -110,6 +111,49 @@ pub fn absolute(cwd: &str, path: &str) -> String {
     } else {
         format!("{cwd}/{path}")
     }
+}
+
+pub fn clean_path(path: &str) -> String {
+    if !path.contains("/.") && !path.contains("//") {
+        return path.to_string();
+    }
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if absolute {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+pub fn normalize_with_out_dir(roots: &Roots, out_dir: Option<&str>, text: &str) -> String {
+    if let Some(dir) = out_dir
+        && !dir.is_empty()
+        && text.contains(dir)
+    {
+        let replaced = text.replace(dir, OUT_DIR_PLACEHOLDER);
+        return roots.normalize(&replaced);
+    }
+    roots.normalize(text)
 }
 
 pub struct Identity<'a> {
@@ -318,7 +362,7 @@ pub fn matches(manifest: &Manifest, roots: &Roots, cwd: &str, facts: &dyn Facts)
             continue;
         }
         let Ok(real) = roots.expand(path) else { return false };
-        let real = absolute(cwd, &real);
+        let real = clean_path(&absolute(cwd, &real));
         let found = match real.strip_suffix('/') {
             Some(directory) => tree_digest(directory, &skip, facts),
             None if *digest == MISSING => {
@@ -381,6 +425,7 @@ pub fn script_keyed_variable(name: &str) -> bool {
 }
 
 pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
+    let out_dir = facts.variable("OUT_DIR").filter(|value| !value.is_empty());
     let mut env: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in facts.variables() {
         if script_keyed_variable(&name) {
@@ -388,7 +433,7 @@ pub fn script_env(roots: &Roots, facts: &dyn Facts) -> Vec<(String, String)> {
                 "RUSTDOC" => facts.variable("NANORUST_RUSTDOC").unwrap_or(value),
                 _ => value,
             };
-            env.insert(name, roots.normalize(&value));
+            env.insert(name, normalize_with_out_dir(roots, out_dir.as_deref(), &value));
         }
     }
     env.into_iter().collect()
@@ -443,7 +488,7 @@ pub fn script_manifest(
         found.changed.clone()
     };
     for path in &watched {
-        let real = absolute(package, path);
+        let real = clean_path(&absolute(package, path));
         if facts.kind(&real) == Kind::File && facts.modified_nanos(&real)? > started_nanos {
             return Err(format!("{real} changed while the build script ran"));
         }

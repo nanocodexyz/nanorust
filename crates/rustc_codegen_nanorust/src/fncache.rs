@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const ENV_ROOT: &str = "NANORUST_FNCACHE";
 pub const ENV_SALT: &str = "NANORUST_FNCACHE_SALT";
@@ -28,6 +28,7 @@ pub const USED_STAMP: &str = "used";
 pub const SALT_DIRECTORY_BYTES: usize = 8;
 const WRITER_THREADS: usize = 2;
 const SHARD_COUNT: usize = 64;
+const REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 const IDX_MAGIC: u32 = u32::from_le_bytes(*b"NRFI");
 const IDX_ENTRY_BYTES: usize = 32;
 const PROT_READ: i32 = 1;
@@ -121,17 +122,39 @@ impl Drop for MmapRegion {
 #[derive(Default)]
 struct BucketState {
     idx_loaded: bool,
+    idx_len: u64,
+    last_refresh: Option<Instant>,
     mapped: Option<MmapRegion>,
     disk: FxHashMap<Key, (u64, usize)>,
     mem: FxHashMap<Key, Arc<[u8]>>,
 }
 
-fn load_index(path: &Path) -> FxHashMap<Key, (u64, usize)> {
-    let Ok(raw) = fs::read(path) else {
-        return FxHashMap::default();
+fn load_index_tail(path: &Path, from_off: u64, disk: &mut FxHashMap<Key, (u64, usize)>) -> u64 {
+    let Ok(mut file) = fs::File::open(path) else {
+        return from_off;
     };
+    let Ok(meta) = file.metadata() else {
+        return from_off;
+    };
+    let file_len = meta.len();
+    if file_len <= from_off {
+        return from_off;
+    }
+    let avail = (file_len - from_off) as usize;
+    let full_bytes = (avail / IDX_ENTRY_BYTES) * IDX_ENTRY_BYTES;
+    if full_bytes == 0 {
+        return from_off;
+    }
+    if from_off > 0 && file.seek(SeekFrom::Start(from_off)).is_err() {
+        return from_off;
+    }
+    let mut raw = vec![0u8; full_bytes];
+    if file.read_exact(&mut raw).is_err() {
+        return from_off;
+    }
     let count = raw.len() / IDX_ENTRY_BYTES;
-    let mut disk = FxHashMap::with_capacity_and_hasher(count, Default::default());
+    disk.reserve(count);
+    let mut parsed = 0usize;
     for chunk in raw.as_chunks::<IDX_ENTRY_BYTES>().0 {
         let magic = u32::from_le_bytes(chunk[0..4].try_into().expect("four bytes"));
         if magic != IDX_MAGIC {
@@ -141,8 +164,9 @@ fn load_index(path: &Path) -> FxHashMap<Key, (u64, usize)> {
         let off = u64::from_le_bytes(chunk[8..16].try_into().expect("eight bytes"));
         let key_bytes: [u8; 16] = chunk[16..32].try_into().expect("sixteen bytes");
         disk.entry(Key::from_bytes(key_bytes)).or_insert((off, len));
+        parsed += 1;
     }
-    disk
+    from_off + (parsed * IDX_ENTRY_BYTES) as u64
 }
 
 fn append_bucket(root: &Path, disk_present: &[AtomicBool; SHARD_COUNT], bucket: usize, items: &[(Key, Arc<[u8]>)]) {
@@ -198,6 +222,7 @@ fn append_bucket(root: &Path, disk_present: &[AtomicBool; SHARD_COUNT], bucket: 
 
 type PutEntry = (usize, Key, Arc<[u8]>);
 type BucketItems = Vec<(Key, Arc<[u8]>)>;
+type GeneratedPart = (Vec<(usize, Result<CompiledFunction, BackendError>)>, Stats);
 
 struct WriterState {
     queue: VecDeque<Vec<PutEntry>>,
@@ -308,10 +333,12 @@ impl DirStore {
                         None
                     }
                 } else {
+                    needs_write = guard.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL);
                     None
                 }
             } else {
-                needs_write = self.disk_present[bucket].load(Ordering::Acquire);
+                needs_write =
+                    self.disk_present[bucket].load(Ordering::Acquire) || guard.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL);
                 None
             }
         };
@@ -319,9 +346,16 @@ impl DirStore {
             result
         } else {
             let mut guard = self.shards[bucket].write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !guard.idx_loaded {
-                guard.disk = load_index(&index_path(&self.root, bucket));
+            let due = !guard.idx_loaded || guard.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL);
+            if due {
+                let from_off = guard.idx_len;
+                let new_len = load_index_tail(&index_path(&self.root, bucket), from_off, &mut guard.disk);
+                guard.idx_len = new_len;
                 guard.idx_loaded = true;
+                guard.last_refresh = Some(Instant::now());
+                if new_len > 0 {
+                    self.disk_present[bucket].store(true, Ordering::Release);
+                }
             }
             if let Some(bytes) = guard.mem.get(&key) {
                 Some(f(bytes))
@@ -828,8 +862,207 @@ pub fn generate(
     let clock = timing_on.then(Instant::now);
     let cpu = if timing_on { thread_cpu_nanos() } else { 0 };
     let context = KeyContext { target, opt, salt };
+    let verify = crate::lower::verify_ir_enabled();
     let mut stats = Stats::default();
-    let result = nanorust_fncache::generate_functions_threads(module, &context, &store, threads, &mut stats);
+    let count = module.funcs.len();
+    let mut compiled: Vec<Option<CompiledFunction>> = Vec::new();
+    let result: Result<Vec<Option<CompiledFunction>>, BackendError> = if threads <= 1 || count <= CHUNK_FUNCTIONS {
+        compiled.reserve(count);
+        let mut generator = nanorust_backend::code_generator(target);
+        let mut keyer = Keyer::new();
+        let mut record = Vec::new();
+        let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+        let mut failure: Option<BackendError> = None;
+        for (index, function) in module.funcs.iter().enumerate() {
+            if function.body.is_none() {
+                compiled.push(None);
+                continue;
+            }
+            stats.functions += 1;
+            let func = FuncId::new(index);
+            let key = keyer.key(module, func, &context);
+            if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
+                match decoded {
+                    Ok(code) => {
+                        if let Err(err) = check_code(&function.name, &code) {
+                            failure = Some(err);
+                            break;
+                        }
+                        stats.hits += 1;
+                        compiled.push(Some(code));
+                        continue;
+                    }
+                    Err(_) => {
+                        stats.rejected += 1;
+                    }
+                }
+            }
+            stats.misses += 1;
+            store.missed(key, &function.name);
+            if verify
+                && opt != OptLevel::Speed
+                && let Err(err) = nanorust_ir::verify_function(module, func)
+            {
+                failure = Some(BackendError::Verify(err));
+                break;
+            }
+            match generator.compile_function(module, func, opt) {
+                Ok(code) => {
+                    if let Err(err) = check_code(&function.name, &code) {
+                        failure = Some(err);
+                        break;
+                    }
+                    if !store.null {
+                        if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
+                            if let Some(entry) = store.record_compiled(key, record.clone()) {
+                                local_puts.push(entry);
+                            }
+                        } else {
+                            stats.unencodable += 1;
+                        }
+                    }
+                    compiled.push(Some(code));
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        if !local_puts.is_empty() {
+            if let Some(writer) = &store.writer {
+                writer.enqueue_batch(local_puts);
+            } else {
+                let mut by_bucket: BTreeMap<usize, BucketItems> = BTreeMap::new();
+                for (bucket, key, bytes) in local_puts {
+                    by_bucket.entry(bucket).or_default().push((key, bytes));
+                }
+                for (bucket, items) in by_bucket {
+                    append_bucket(&store.root, &store.disk_present, bucket, &items);
+                }
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(compiled),
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let mut parts: Vec<GeneratedPart> = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(count.max(1)))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut generator = nanorust_backend::code_generator(target);
+                        let mut keyer = Keyer::new();
+                        let mut record = Vec::new();
+                        let mut local_stats = Stats::default();
+                        let mut local_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
+                        let mut done: Vec<(usize, Result<CompiledFunction, BackendError>)> = Vec::new();
+                        loop {
+                            let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
+                            if start >= count {
+                                break;
+                            }
+                            for index in start..(start + CHUNK_FUNCTIONS).min(count) {
+                                let function = &module.funcs[index];
+                                if function.body.is_none() {
+                                    continue;
+                                }
+                                local_stats.functions += 1;
+                                let func = FuncId::new(index);
+                                let key = keyer.key(module, func, &context);
+                                if let Some(decoded) = store.get_with(key, |bytes| decode(key, bytes, keyer.refs())) {
+                                    match decoded {
+                                        Ok(code) => {
+                                            if let Err(err) = check_code(&function.name, &code) {
+                                                done.push((index, Err(err)));
+                                                continue;
+                                            }
+                                            local_stats.hits += 1;
+                                            done.push((index, Ok(code)));
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            local_stats.rejected += 1;
+                                        }
+                                    }
+                                }
+                                local_stats.misses += 1;
+                                store.missed(key, &function.name);
+                                if verify
+                                    && opt != OptLevel::Speed
+                                    && let Err(err) = nanorust_ir::verify_function(module, func)
+                                {
+                                    done.push((index, Err(BackendError::Verify(err))));
+                                    continue;
+                                }
+                                match generator.compile_function(module, func, opt) {
+                                    Ok(code) => {
+                                        if let Err(err) = check_code(&function.name, &code) {
+                                            done.push((index, Err(err)));
+                                            continue;
+                                        }
+                                        if !store.null {
+                                            if encode(key, &code, |target| keyer.ref_index(target), &mut record) {
+                                                if let Some(entry) = store.record_compiled(key, record.clone()) {
+                                                    local_puts.push(entry);
+                                                }
+                                            } else {
+                                                local_stats.unencodable += 1;
+                                            }
+                                        }
+                                        done.push((index, Ok(code)));
+                                    }
+                                    Err(err) => done.push((index, Err(err))),
+                                }
+                            }
+                        }
+                        if !local_puts.is_empty() {
+                            if let Some(writer) = &store.writer {
+                                writer.enqueue_batch(local_puts);
+                            } else {
+                                let mut by_bucket: BTreeMap<usize, BucketItems> = BTreeMap::new();
+                                for (bucket, key, bytes) in local_puts {
+                                    by_bucket.entry(bucket).or_default().push((key, bytes));
+                                }
+                                for (bucket, items) in by_bucket {
+                                    append_bucket(&store.root, &store.disk_present, bucket, &items);
+                                }
+                            }
+                        }
+                        (done, local_stats)
+                    })
+                })
+                .collect();
+            for worker in workers {
+                parts.push(worker.join().expect("fncache codegen worker panicked"));
+            }
+        });
+        compiled.resize_with(count, || None);
+        let mut first_error: Option<(usize, BackendError)> = None;
+        for (done, local_stats) in parts {
+            stats.functions += local_stats.functions;
+            stats.hits += local_stats.hits;
+            stats.misses += local_stats.misses;
+            stats.rejected += local_stats.rejected;
+            stats.unencodable += local_stats.unencodable;
+            for (index, item) in done {
+                match item {
+                    Ok(code) => compiled[index] = Some(code),
+                    Err(err) => {
+                        if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
+                            first_error = Some((index, err));
+                        }
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some((_, err)) => Err(err),
+            None => Ok(compiled),
+        }
+    };
     if let Some(clock) = clock
         && let Some(Some(config)) = CONFIG.get()
         && let Some(path) = &config.stats_path

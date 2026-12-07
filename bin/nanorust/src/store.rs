@@ -22,10 +22,6 @@ pub const WS_SENTINEL_TAG: &str = "________________________________";
 #[cfg(target_os = "linux")]
 const PROT_READ: i32 = 1;
 #[cfg(target_os = "linux")]
-const PROT_WRITE: i32 = 2;
-#[cfg(target_os = "linux")]
-const MAP_SHARED: i32 = 1;
-#[cfg(target_os = "linux")]
 const MAP_PRIVATE: i32 = 2;
 #[cfg(target_os = "linux")]
 const FICLONE: u64 = 0x4004_9409;
@@ -35,7 +31,10 @@ unsafe extern "C" {
     fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
     fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn copy_file_range(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
+    fn pwrite(fd: i32, buf: *const std::ffi::c_void, count: usize, offset: i64) -> isize;
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
 }
 
 pub fn bmh_table(needle: &[u8]) -> [usize; 256] {
@@ -223,12 +222,61 @@ fn patch_file_offsets(file: &mut fs::File, offsets: &[u64], expected: &[u8], rep
 }
 
 #[cfg(target_os = "linux")]
+fn copy_range_fallback(
+    src_fd: i32,
+    dst_fd: i32,
+    mut pos: i64,
+    end: i64,
+    abort: Option<&AtomicBool>,
+    stopped: &AtomicBool,
+    failed: &AtomicBool,
+) {
+    let mut buf = vec![0u8; 512 * 1024];
+    while pos < end {
+        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            stopped.store(true, Ordering::Relaxed);
+            return;
+        }
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let want = ((end - pos) as usize).min(buf.len());
+        let mut filled = 0usize;
+        while filled < want {
+            let read = unsafe { pread(src_fd, buf[filled..].as_mut_ptr().cast(), want - filled, pos + filled as i64) };
+            if read > 0 {
+                filled += read as usize;
+            } else if read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            } else {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        let mut written = 0usize;
+        while written < filled {
+            let wrote = unsafe { pwrite(dst_fd, buf[written..].as_ptr().cast(), filled - written, pos + written as i64) };
+            if wrote > 0 {
+                written += wrote as usize;
+            } else if wrote < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            } else {
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        pos += filled as i64;
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn try_copy_and_patch_linux(
     source: &Path,
     destination: &Path,
     expected_bytes: Option<u64>,
     patch: Option<(&[u64], &[u8], &[u8])>,
     abort: Option<&AtomicBool>,
+    max_threads: usize,
 ) -> Option<io::Result<u64>> {
     use std::os::unix::io::AsRawFd;
     let src_file = match fs::File::open(source) {
@@ -270,60 +318,72 @@ fn try_copy_and_patch_linux(
         return Some(Ok(size));
     }
     if size < PARALLEL_COPY_MIN_BYTES {
+        let src_fd = src_file.as_raw_fd();
+        let dst_fd = dst_file.as_raw_fd();
+        let mut off_in = 0i64;
+        let mut off_out = 0i64;
+        let total = i64::try_from(size).ok()?;
+        let mut used_cfr = true;
+        while off_in < total {
+            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                drop(dst_file);
+                let _ = fs::remove_file(destination);
+                return Some(Err(io::Error::from(io::ErrorKind::Interrupted)));
+            }
+            let step = ((total - off_in) as usize).min(PARALLEL_COPY_SLICE_BYTES);
+            let copied = unsafe { copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, step, 0) };
+            if copied > 0 {
+                continue;
+            }
+            if copied < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            used_cfr = false;
+            break;
+        }
+        if used_cfr && off_in == total {
+            if let Some((offsets, expected, replacement)) = patch
+                && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
+            {
+                return Some(Err(error));
+            }
+            return Some(Ok(size));
+        }
         drop(dst_file);
         let _ = fs::remove_file(destination);
         return None;
     }
-    let Ok(len) = usize::try_from(size) else {
+    let Ok(total) = i64::try_from(size) else {
         drop(dst_file);
         let _ = fs::remove_file(destination);
         return None;
     };
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
-        .clamp(1, PARALLEL_COPY_THREADS_MAX);
-    if threads <= 1 {
-        drop(dst_file);
-        let _ = fs::remove_file(destination);
-        return None;
-    }
+        .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
     if let Err(error) = dst_file.set_len(size) {
         drop(dst_file);
         let _ = fs::remove_file(destination);
         return Some(Err(error));
     }
-    let map_failed = !0usize as *mut std::ffi::c_void;
-    let dst_ptr = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            len,
-            PROT_READ | PROT_WRITE,
-            MAP_SHARED,
-            dst_file.as_raw_fd(),
-            0,
-        )
-    };
-    if dst_ptr == map_failed {
-        drop(dst_file);
-        let _ = fs::remove_file(destination);
-        return None;
-    }
+    let _ = unsafe { fallocate(dst_file.as_raw_fd(), 0, 0, total) };
     let src_fd = src_file.as_raw_fd();
-    let dst_addr = dst_ptr as usize;
-    let chunk = len.div_ceil(threads).next_multiple_of(4096);
+    let dst_fd = dst_file.as_raw_fd();
+    let chunk = ((size as usize).div_ceil(threads).next_multiple_of(4096)) as i64;
     let stopped = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for part in 0..threads {
-            let start = part * chunk;
-            if start >= len {
+            let start = part as i64 * chunk;
+            if start >= total {
                 break;
             }
-            let end = (start + chunk).min(len);
+            let end = (start + chunk).min(total);
             let (stopped, failed) = (&stopped, &failed);
             scope.spawn(move || {
-                let mut pos = start;
-                while pos < end {
+                let mut off_in = start;
+                let mut off_out = start;
+                while off_in < end {
                     if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         stopped.store(true, Ordering::Relaxed);
                         return;
@@ -331,73 +391,29 @@ fn try_copy_and_patch_linux(
                     if failed.load(Ordering::Relaxed) {
                         return;
                     }
-                    let step = (end - pos).min(PARALLEL_COPY_SLICE_BYTES);
-                    let mut filled = 0usize;
-                    while filled < step {
-                        let ptr = (dst_addr + pos + filled) as *mut std::ffi::c_void;
-                        let count = step - filled;
-                        let off = (pos + filled) as i64;
-                        let read = unsafe { pread(src_fd, ptr, count, off) };
-                        if read > 0 {
-                            filled += read as usize;
-                        } else if read < 0 {
-                            let error = io::Error::last_os_error();
-                            if error.kind() == io::ErrorKind::Interrupted {
-                                continue;
-                            }
-                            failed.store(true, Ordering::Relaxed);
-                            return;
-                        } else {
-                            failed.store(true, Ordering::Relaxed);
-                            return;
-                        }
+                    let step = ((end - off_in) as usize).min(PARALLEL_COPY_SLICE_BYTES);
+                    let copied = unsafe { copy_file_range(src_fd, &mut off_in, dst_fd, &mut off_out, step, 0) };
+                    if copied > 0 {
+                        continue;
                     }
-                    pos += step;
+                    if copied < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    copy_range_fallback(src_fd, dst_fd, off_in, end, abort, stopped, failed);
+                    return;
                 }
             });
         }
     });
-    let mut outcome: io::Result<u64> = if stopped.load(Ordering::Relaxed) {
+    let outcome: io::Result<u64> = if stopped.load(Ordering::Relaxed) {
         Err(io::Error::from(io::ErrorKind::Interrupted))
     } else if failed.load(Ordering::Relaxed) {
         Err(io::Error::from(io::ErrorKind::UnexpectedEof))
     } else if let Some((offsets, expected, replacement)) = patch {
-        assert_eq!(expected.len(), replacement.len());
-        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.cast::<u8>(), len) };
-        let mut patch_res = Ok(size);
-        for &offset in offsets {
-            let Ok(start) = usize::try_from(offset) else {
-                patch_res = Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("relocation offset {offset} out of range"),
-                ));
-                break;
-            };
-            let Some(end) = start.checked_add(expected.len()) else {
-                patch_res = Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("relocation offset {offset} overflows"),
-                ));
-                break;
-            };
-            if end > len || &dst_slice[start..end] != expected {
-                patch_res = Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("relocation offset {offset} does not hold sentinel"),
-                ));
-                break;
-            }
-            dst_slice[start..end].copy_from_slice(replacement);
-        }
-        patch_res
+        patch_file_offsets(&mut dst_file, offsets, expected, replacement).map(|()| size)
     } else {
         Ok(size)
     };
-    unsafe {
-        if munmap(dst_ptr, len) != 0 && outcome.is_ok() {
-            outcome = Err(io::Error::last_os_error());
-        }
-    }
     Some(outcome)
 }
 
@@ -408,12 +424,13 @@ fn try_copy_and_patch_linux(
     _expected_bytes: Option<u64>,
     _patch: Option<(&[u64], &[u8], &[u8])>,
     _abort: Option<&AtomicBool>,
+    _max_threads: usize,
 ) -> Option<io::Result<u64>> {
     None
 }
 
 pub fn copy_file_fast(source: &Path, destination: &Path) -> io::Result<u64> {
-    if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None) {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None, PARALLEL_COPY_THREADS_MAX) {
         return result;
     }
     fs::copy(source, destination)
@@ -425,8 +442,9 @@ fn copy_and_patch_file(
     expected_bytes: Option<u64>,
     patch: Option<(&[u64], &[u8], &[u8])>,
     abort: Option<&AtomicBool>,
+    max_threads: usize,
 ) -> io::Result<u64> {
-    if let Some(result) = try_copy_and_patch_linux(source, destination, expected_bytes, patch, abort) {
+    if let Some(result) = try_copy_and_patch_linux(source, destination, expected_bytes, patch, abort, max_threads) {
         return result;
     }
     if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -1057,7 +1075,8 @@ impl Store {
             } else {
                 None
             };
-            copy_and_patch_file(path, &temporary, Some(emitted), patch, None).map_err(|error| error.to_string())?;
+            copy_and_patch_file(path, &temporary, Some(emitted), patch, None, PARALLEL_COPY_THREADS_MAX)
+                .map_err(|error| error.to_string())?;
             let after = fs::metadata(path).map_err(|error| error.to_string())?;
             if after.len() != file_size || mtime_nanos(&after) != mtime {
                 return Err(format!("{} changed while storing", path.display()));
@@ -1092,6 +1111,21 @@ impl Store {
         ws: &str,
         abort: Option<&AtomicBool>,
     ) -> Result<String, StoreError> {
+        self.stage_relocated_blob_with_threads(digest, offsets, bytes, staging, executable, ws, abort, PARALLEL_COPY_THREADS_MAX)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_relocated_blob_with_threads(
+        &self,
+        digest: &Digest,
+        offsets: &[u64],
+        bytes: u64,
+        staging: &Path,
+        executable: bool,
+        ws: &str,
+        abort: Option<&AtomicBool>,
+        max_threads: usize,
+    ) -> Result<String, StoreError> {
         let alias = self.ensure_ws_alias(ws)?;
         let sentinel = self.ws_sentinel();
         if alias.len() != sentinel.len() {
@@ -1108,6 +1142,7 @@ impl Store {
                 Some(bytes),
                 Some((offsets, sentinel.as_bytes(), alias.as_bytes())),
                 abort,
+                max_threads,
             )?;
             fs::set_permissions(staging, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))
         })();

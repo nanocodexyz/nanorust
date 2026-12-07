@@ -534,10 +534,17 @@ pub fn cargo(args: &[String]) -> i32 {
         return code;
     }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);
+    let mut stale_info: Option<crate::noop::StaleInfo> = None;
     if let Some(plan) = &journal {
         let hit = match crate::noop::fresh_with_hint(plan) {
             Ok(line) => Some(line),
-            Err(hint) => crate::noop::restore_with_hint(plan, hint.as_deref()),
+            Err(info) => {
+                let restored = crate::noop::restore_with_hint(plan, info.first_stale.as_deref());
+                if restored.is_none() {
+                    stale_info = Some(info);
+                }
+                restored
+            }
         };
         if let Some(line) = hit {
             eprintln!("{line}");
@@ -545,7 +552,7 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     }
     if let Some(plan) = &journal {
-        match crate::direct::rebuild(plan) {
+        match crate::direct::rebuild_with_hint(plan, stale_info.as_ref()) {
             crate::direct::Outcome::Built(line) => {
                 eprintln!("{line}");
                 return 0;

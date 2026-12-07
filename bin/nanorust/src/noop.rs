@@ -4,11 +4,12 @@ use nanorust::json::{self, Value};
 use nanorust::sha256::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub const STAT_THREADS_MAX: usize = 16;
+pub const STAT_THREADS_MAX: usize = 32;
 pub const STAT_CHUNK_MIN: usize = 256;
 pub const WALK_FILES_MAX: usize = 50_000;
 pub const VOLATILE: [&str; 25] = [
@@ -49,6 +50,105 @@ pub const PROJECT_FILES: [&str; 6] = [
 pub const TARGET_DIRS: [&str; 6] = ["", "src", "src/bin", "examples", "tests", "benches"];
 
 pub const NEUTRAL_STALE_MAX: usize = 64;
+const INPLACE_PATCH_MAX: usize = 32;
+
+pub type StaleRsEntry = (usize, String, Stamp, Option<Digest>);
+
+#[derive(Default)]
+pub struct StaleInfo {
+    pub first_stale: Option<PathBuf>,
+    pub changed_rs: Option<Vec<StaleRsEntry>>,
+    pub journal_count: usize,
+}
+
+pub fn patch_stamps_in_place(path: &Path, count: usize, updates: &[(usize, Stamp)]) -> bool {
+    if updates.is_empty() || updates.len() > INPLACE_PATCH_MAX {
+        return false;
+    }
+    let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    let stride = (count as u64).saturating_mul(8);
+    let header = journal::HEADER_BYTES as u64;
+    for &(index, current) in updates {
+        if index >= count {
+            return false;
+        }
+        let idx_off = (index as u64).saturating_mul(8);
+        let values = [current.size, current.mtime as u64, current.ctime as u64, current.inode];
+        for (col, value) in values.into_iter().enumerate() {
+            let at = header + (col as u64) * stride + idx_off;
+            if file.write_all_at(&value.to_le_bytes(), at).is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn clean_path_buf(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn build_script_reads_files(directory: &Path) -> bool {
+    let Ok(manifest) = fs::read_to_string(directory.join("Cargo.toml")) else {
+        return true;
+    };
+    let mut in_package = false;
+    for raw in manifest.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            let section = line.trim_matches(|ch| ch == '[' || ch == ']').trim();
+            if section == "build-dependencies" || section.ends_with(".build-dependencies") {
+                return true;
+            }
+            in_package = section == "package";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("build")
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            let value = rhs.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+            if value != "build.rs" {
+                return true;
+            }
+        }
+    }
+    let Ok(script) = fs::read_to_string(directory.join("build.rs")) else {
+        return true;
+    };
+    const IO_MARKERS: [&str; 17] = [
+        "fs::",
+        "std::fs",
+        "File",
+        "Path",
+        "read_to_string",
+        "read_dir",
+        "read_link",
+        "open(",
+        "metadata(",
+        "symlink",
+        "include_str",
+        "include_bytes",
+        "include!",
+        "Command",
+        "mod ",
+        "extern crate",
+        "current_dir",
+    ];
+    IO_MARKERS.iter().any(|marker| script.contains(marker))
+}
 
 pub struct Plan {
     pub path: PathBuf,
@@ -189,16 +289,16 @@ fn path_of(bytes: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
-pub fn fresh_with_hint(plan: &Plan) -> Result<String, Option<PathBuf>> {
+pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let clock = Instant::now();
     let Ok(bytes) = fs::read(&plan.path) else {
-        return Err(None);
+        return Err(StaleInfo::default());
     };
     let Some(view) = View::open(&bytes) else {
-        return Err(None);
+        return Err(StaleInfo::default());
     };
     if view.environment != plan.environment || view.is_empty() {
-        return Err(None);
+        return Err(StaleInfo::default());
     }
     let count = view.len();
     let threads = std::thread::available_parallelism()
@@ -256,52 +356,89 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, Option<PathBuf>> {
         }
     });
     if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(first_stale.into_inner().ok().flatten());
+        return Err(StaleInfo {
+            first_stale: first_stale.into_inner().ok().flatten(),
+            changed_rs: None,
+            journal_count: count,
+        });
     }
     let Ok(stale_rs) = stale_rs.into_inner() else {
-        return Err(None);
+        return Err(StaleInfo::default());
     };
     if !stale_rs.is_empty() {
         let first_rs_hint = Some(path_of(view.path(stale_rs[0].0)).to_path_buf());
+        let build_stale = |first: Option<PathBuf>, digests: Vec<(usize, Stamp, Option<Digest>)>| -> StaleInfo {
+            let mut list = Vec::with_capacity(digests.len());
+            for (index, current, digest) in digests {
+                let path_str = path_of(view.path(index)).to_string_lossy().into_owned();
+                list.push((index, path_str, current, digest));
+            }
+            StaleInfo {
+                first_stale: first,
+                changed_rs: Some(list),
+                journal_count: count,
+            }
+        };
         let Ok(sidecar) = fs::read(neutral_path(plan)) else {
-            return Err(first_rs_hint);
+            let digests = stale_rs.into_iter().map(|(i, s)| (i, s, None)).collect();
+            return Err(build_stale(first_rs_hint, digests));
         };
         let mut updates: Vec<(usize, Stamp)> = Vec::with_capacity(stale_rs.len());
-        for (index, current) in stale_rs {
+        let mut computed: Vec<(usize, Stamp, Option<Digest>)> = Vec::with_capacity(stale_rs.len());
+        let mut token_changed: Option<PathBuf> = None;
+        for &(index, current) in &stale_rs {
             let path_bytes = view.path(index);
-            let hint = Some(path_of(path_bytes).to_path_buf());
             let Ok(path_str) = std::str::from_utf8(path_bytes) else {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             };
             let normalized = nanorust_syntax::crate_table::normalize(path_str);
             let Some(expected) = crate::neutral::lookup_journal(&sidecar, &normalized) else {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             };
             if current.size > crate::neutral::SOURCE_BYTES_MAX {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             }
             let Ok(file_bytes) = fs::read(path_of(path_bytes)) else {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             };
             if stamp(path_of(path_bytes)) != current {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             }
             let Some(actual) = crate::neutral::digest_of(&file_bytes) else {
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                computed.push((index, current, None));
+                continue;
             };
+            computed.push((index, current, Some(actual)));
             if actual != expected {
                 if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
                     eprintln!("nanorust: debug: journal token-changed at {path_str}");
                 }
-                return Err(hint);
+                token_changed = Some(path_of(path_bytes).to_path_buf());
+                continue;
             }
             updates.push((index, current));
         }
-        let mut updated = bytes;
-        for (index, current) in updates {
-            journal::patch_stamp(&mut updated, index, current);
+        if let Some(hint) = token_changed {
+            return Err(build_stale(Some(hint), computed));
         }
-        let _ = crate::store::write_atomic(&plan.path, &updated, 0o644);
+        if !patch_stamps_in_place(&plan.path, count, &updates) {
+            let mut updated = bytes;
+            for (index, current) in updates {
+                journal::patch_stamp(&mut updated, index, current);
+            }
+            let _ = crate::store::write_atomic(&plan.path, &updated, 0o644);
+        }
         component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
         return Ok(format!(
             "    Finished nanorust: {count} inputs and outputs unchanged (comment-neutral, {:.1} ms)",
@@ -481,7 +618,7 @@ pub fn record(
         match journal::rerun_paths(&stdout) {
             Some(watched) => {
                 for path in watched {
-                    let full = directory.join(&path);
+                    let full = clean_path_buf(&directory.join(&path));
                     if full.is_dir() {
                         script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&full.to_string_lossy()));
                         walk(&full, &mut paths)?;
@@ -493,7 +630,9 @@ pub fn record(
                 }
             }
             None => {
-                script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&directory.to_string_lossy()));
+                if build_script_reads_files(&directory) {
+                    script_excluded_dirs.push(nanorust_syntax::crate_table::normalize(&directory.to_string_lossy()));
+                }
                 walk(&directory, &mut paths)?;
             }
         }

@@ -546,15 +546,27 @@ pub(crate) fn merge_for_lto(
             nanorust_ir::internalize_and_prune(&mut own, &keep, &roots);
             component("lto-prune", prune_start, insts * BOUND_NS_PER_INST_LINK);
         }
+        let defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
+        let thin_threads = if defined < 64 {
+            1
+        } else if defined < 256 {
+            threads.min(2)
+        } else if defined < 1024 {
+            threads.min(4)
+        } else if defined < 4096 {
+            threads.min(8)
+        } else {
+            threads.min(16)
+        };
         let opt_start = std::time::Instant::now();
         let own_insts = if components() { instructions(&own) } else { 0 };
         if crate::lower::verify_ir_enabled() {
-            nanorust_backend::optimize_module_threads(&mut own, opt, threads).map_err(|error| error.to_string())?;
+            nanorust_backend::optimize_module_threads(&mut own, opt, thin_threads).map_err(|error| error.to_string())?;
         } else {
-            nanorust_backend::optimize_module_unchecked(&mut own, opt, threads, &mut || {});
+            nanorust_backend::optimize_module_unchecked(&mut own, opt, thin_threads, &mut || {});
         }
         timing(&format!("optimize own modules ({} functions)", own.funcs.len()), opt_start);
-        component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / threads as u64);
+        component("optimize", opt_start, own_insts * BOUND_NS_PER_INST_OPTIMIZE / thin_threads as u64);
         return Ok(NanoModule {
             module: own,
             target,
@@ -563,7 +575,7 @@ pub(crate) fn merge_for_lto(
             lower_only,
             codegen,
             precompiled,
-            threads,
+            threads: thin_threads,
             optimized: true,
             merged_sections: false,
         });
