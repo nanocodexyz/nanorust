@@ -15,7 +15,7 @@ pub const THREADS_MAX: usize = 32;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
 const STAGE_COPY_BUDGET_MAX: usize = 32;
-const STAGE_FILES_CONCURRENT_MAX: usize = 8;
+const STAGE_FILES_CONCURRENT_MAX: usize = 4;
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const HASH_BYTES_PER_US: u128 = 2000;
 pub const LINK_US: u128 = 5;
@@ -116,14 +116,14 @@ pub fn workspace_root(cwd: &Path) -> Option<PathBuf> {
     manifest_root(cwd).map(|root| workspace_scope(&root))
 }
 
-pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, environment: &Digest) -> String {
+pub fn key(relative_cwd: &str, args: &[String], llvm: bool, no_store: bool, toolchain: &str, environment: &Digest) -> String {
     let mut hasher = Sha256::new();
     hasher.field("cwd", relative_cwd.as_bytes());
     for arg in args {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
-    hasher.field("toolchain", crate::driver::chosen_toolchain().as_bytes());
+    hasher.field("toolchain", toolchain.as_bytes());
     hasher.field("environment", &environment.0);
     hasher.finish().hex()[..32].to_string()
 }
@@ -677,8 +677,12 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     } else {
         0
     };
-    let copy_threads_per_file = threads.min(STAGE_COPY_BUDGET_MAX).checked_div(stage_threads).unwrap_or(1).max(1);
-    let (captured_parts, prestaged_results) = std::thread::scope(|scope| {
+    let copy_threads_per_file = threads.min(STAGE_COPY_BUDGET_MAX).checked_div(stage_threads).unwrap_or(1).max(2);
+    let max_copy_threads = threads.clamp(1, STAGE_COPY_BUDGET_MAX);
+    let mut stamps = vec![Stamp::ABSENT; count];
+    let mat_failed = AtomicBool::new(false);
+    let plain_next = AtomicUsize::new(0);
+    let (plain_parts, prestaged_results, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
             let (view, input_indices, stale, next) = (&view, &input_indices, &stale, &next);
@@ -729,6 +733,11 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     let Some(spec) = relocated_outputs.get(pos) else {
                         return local;
                     };
+                    let file_threads = if pos == 0 && spec.len >= 32 * 1024 * 1024 {
+                        max_copy_threads
+                    } else {
+                        copy_threads_per_file
+                    };
                     let staged = store.stage_relocated_blob_with_threads(
                         &spec.digest,
                         &spec.offsets,
@@ -737,86 +746,74 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         spec.executable,
                         ws_plain,
                         Some(stale),
-                        copy_threads_per_file,
+                        file_threads,
                     );
                     local.push((pos, staged.ok()));
                 }
             }));
         }
-        let mut parts = Vec::with_capacity(valid_threads);
         for handle in valid_handles {
-            parts.push(handle.join().unwrap_or_default());
+            for (index, current) in handle.join().unwrap_or_default() {
+                stamps[index] = current;
+            }
         }
-        let staged = if stage_threads > 0 {
-            let mut aliases = vec![None; relocated_outputs.len()];
+        if stale.load(Ordering::Relaxed) {
             for handle in stage_handles {
-                if let Ok(list) = handle.join() {
-                    for (pos, alias) in list {
-                        aliases[pos] = alias;
+                let _ = handle.join();
+            }
+            return (Vec::new(), None, false);
+        }
+        let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut dir_ok = true;
+        for &(index, _, _, _) in &plain_outputs {
+            let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
+            match path.parent() {
+                Some(parent) => {
+                    unique_parents.insert(parent.to_path_buf());
+                }
+                None => {
+                    dir_ok = false;
+                    break;
+                }
+            }
+        }
+        if dir_ok {
+            for spec in &relocated_outputs {
+                let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
+                match path.parent() {
+                    Some(parent) => {
+                        unique_parents.insert(parent.to_path_buf());
+                    }
+                    None => {
+                        dir_ok = false;
+                        break;
                     }
                 }
             }
-            Some(aliases)
-        } else {
-            None
-        };
-        (parts, staged)
-    });
-
-    if stale.load(Ordering::Relaxed) {
-        if can_prestage {
-            for spec in &relocated_outputs {
-                let _ = fs::remove_file(&spec.staging);
+        }
+        if dir_ok {
+            for parent in &unique_parents {
+                if fs::create_dir_all(parent).is_err() {
+                    dir_ok = false;
+                    break;
+                }
             }
         }
-        return None;
-    }
-
-    let mut stamps = vec![Stamp::ABSENT; count];
-    for part in captured_parts {
-        for (index, current) in part {
-            stamps[index] = current;
-        }
-    }
-
-    let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
-    for &(index, _, _, _) in &plain_outputs {
-        let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-        unique_parents.insert(path.parent()?.to_path_buf());
-    }
-    for spec in &relocated_outputs {
-        let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
-        unique_parents.insert(path.parent()?.to_path_buf());
-    }
-    for parent in &unique_parents {
-        fs::create_dir_all(parent).ok()?;
-    }
-    let total_outputs = plain_outputs.len() + relocated_outputs.len();
-    let mat_threads = threads.min(16).min(total_outputs.max(1));
-    let mat_next = AtomicUsize::new(0);
-    let mat_failed = AtomicBool::new(false);
-    let mat_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(mat_threads);
-        for _ in 0..mat_threads {
-            let (view, target, plain_outputs, relocated_outputs, prestaged_results, ws_plain, mat_next, mat_failed) = (
-                &view,
-                &target,
-                &plain_outputs,
-                &relocated_outputs,
-                &prestaged_results,
-                &ws_plain,
-                &mat_next,
-                &mat_failed,
-            );
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    if mat_failed.load(Ordering::Relaxed) {
-                        return local;
-                    }
-                    let pos = mat_next.fetch_add(1, Ordering::Relaxed);
-                    if pos < plain_outputs.len() {
-                        let (index, digest, executable, blob_stamp) = plain_outputs[pos];
+        let plain_parts = if dir_ok && !plain_outputs.is_empty() {
+            let plain_threads = threads.min(16).min(plain_outputs.len());
+            let mut plain_handles = Vec::with_capacity(plain_threads);
+            for _ in 0..plain_threads {
+                let (view, target, plain_outputs, plain_next, mat_failed) = (&view, &target, &plain_outputs, &plain_next, &mat_failed);
+                plain_handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if mat_failed.load(Ordering::Relaxed) {
+                            return local;
+                        }
+                        let pos = plain_next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(index, digest, executable, blob_stamp)) = plain_outputs.get(pos) else {
+                            return local;
+                        };
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
                         let blob = store.layout.blob(&digest);
                         let linked = match fs::hard_link(&blob, &path) {
@@ -847,8 +844,65 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             stamped
                         };
                         local.push((index, current));
-                    } else {
-                        let rpos = pos - plain_outputs.len();
+                    }
+                }));
+            }
+            let mut out = Vec::with_capacity(plain_threads);
+            for handle in plain_handles {
+                out.push(handle.join().unwrap_or_default());
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        let staged = if stage_threads > 0 {
+            let mut aliases = vec![None; relocated_outputs.len()];
+            for handle in stage_handles {
+                if let Ok(list) = handle.join() {
+                    for (pos, alias) in list {
+                        aliases[pos] = alias;
+                    }
+                }
+            }
+            Some(aliases)
+        } else {
+            None
+        };
+        (plain_parts, staged, dir_ok)
+    });
+
+    if stale.load(Ordering::Relaxed) || !dir_ok {
+        if can_prestage {
+            for spec in &relocated_outputs {
+                let _ = fs::remove_file(&spec.staging);
+            }
+        }
+        return None;
+    }
+
+    let mut mat_parts: Vec<Vec<(usize, Stamp)>> = plain_parts;
+    if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
+        let reloc_threads = threads.min(16).min(relocated_outputs.len());
+        let reloc_next = AtomicUsize::new(0);
+        let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(reloc_threads);
+            for _ in 0..reloc_threads {
+                let (view, target, relocated_outputs, prestaged_results, ws_plain, reloc_next, mat_failed) = (
+                    &view,
+                    &target,
+                    &relocated_outputs,
+                    &prestaged_results,
+                    &ws_plain,
+                    &reloc_next,
+                    &mat_failed,
+                );
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        if mat_failed.load(Ordering::Relaxed) {
+                            return local;
+                        }
+                        let rpos = reloc_next.fetch_add(1, Ordering::Relaxed);
                         let Some(spec) = relocated_outputs.get(rpos) else {
                             return local;
                         };
@@ -881,15 +935,16 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         current.ctime = journal::CTIME_ANY;
                         local.push((spec.index, current));
                     }
-                }
-            }));
-        }
-        let mut out = Vec::with_capacity(mat_threads);
-        for handle in handles {
-            out.push(handle.join().unwrap_or_default());
-        }
-        out
-    });
+                }));
+            }
+            let mut out = Vec::with_capacity(reloc_threads);
+            for handle in handles {
+                out.push(handle.join().unwrap_or_default());
+            }
+            out
+        });
+        mat_parts.extend(reloc_parts);
+    }
     if mat_failed.load(Ordering::Relaxed) {
         for spec in &relocated_outputs {
             let _ = fs::remove_file(&spec.staging);

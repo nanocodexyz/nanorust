@@ -22,7 +22,15 @@ pub const WS_SENTINEL_TAG: &str = "________________________________";
 #[cfg(target_os = "linux")]
 const PROT_READ: i32 = 1;
 #[cfg(target_os = "linux")]
+const PROT_WRITE: i32 = 2;
+#[cfg(target_os = "linux")]
+const MAP_SHARED: i32 = 1;
+#[cfg(target_os = "linux")]
 const MAP_PRIVATE: i32 = 2;
+#[cfg(target_os = "linux")]
+const MMAP_COPY_MIN_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+static REFLINK_UNSUPPORTED_DEV: AtomicU64 = AtomicU64::new(u64::MAX);
 #[cfg(target_os = "linux")]
 const FICLONE: u64 = 0x4004_9409;
 #[cfg(target_os = "linux")]
@@ -408,6 +416,153 @@ fn punch_zero_holes(path: &Path) {
 fn punch_zero_holes(_path: &Path) {}
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn try_mmap_copy_and_patch_linux(
+    src_fd: i32,
+    dst_file: &fs::File,
+    size: u64,
+    total: i64,
+    extents: Option<&[(i64, i64)]>,
+    patch: Option<(&[u64], &[u8], &[u8])>,
+    abort: Option<&AtomicBool>,
+    max_threads: usize,
+) -> Option<io::Result<u64>> {
+    use std::os::unix::io::AsRawFd;
+    let len = usize::try_from(size).ok()?;
+    let dst_fd = dst_file.as_raw_fd();
+    if extents.is_none() {
+        if unsafe { fallocate(dst_fd, 0, 0, total) } != 0
+            && let Err(error) = dst_file.set_len(size)
+        {
+            return Some(Err(error));
+        }
+    } else if let Err(error) = dst_file.set_len(size) {
+        return Some(Err(error));
+    }
+    let map_failed = !0usize as *mut std::ffi::c_void;
+    let src_ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, src_fd, 0) };
+    if src_ptr == map_failed {
+        return None;
+    }
+    let dst_ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, dst_fd, 0) };
+    if dst_ptr == map_failed {
+        unsafe {
+            munmap(src_ptr, len);
+        }
+        return None;
+    }
+    let mut slices: Vec<(usize, usize)> = Vec::new();
+    match extents {
+        Some(ranges) => {
+            for &(s, e) in ranges {
+                let mut pos = s as usize;
+                let end = (e as usize).min(len);
+                while pos < end {
+                    let next_end = (pos + PARALLEL_COPY_SLICE_BYTES).min(end);
+                    slices.push((pos, next_end));
+                    pos = next_end;
+                }
+            }
+        }
+        None => {
+            let mut pos = 0usize;
+            while pos < len {
+                let next_end = (pos + PARALLEL_COPY_SLICE_BYTES).min(len);
+                slices.push((pos, next_end));
+                pos = next_end;
+            }
+        }
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX))
+        .min(slices.len().max(1));
+    let src_addr = src_ptr as usize;
+    let dst_addr = dst_ptr as usize;
+    let stopped = AtomicBool::new(false);
+    if threads <= 1 {
+        for &(start, end) in &slices {
+            if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                stopped.store(true, Ordering::Relaxed);
+                break;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping((src_addr + start) as *const u8, (dst_addr + start) as *mut u8, end - start);
+            }
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let (slices, next, stopped) = (&slices, &next, &stopped);
+                scope.spawn(move || {
+                    loop {
+                        if abort.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            stopped.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(start, end)) = slices.get(idx) else {
+                            return;
+                        };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping((src_addr + start) as *const u8, (dst_addr + start) as *mut u8, end - start);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let outcome = if stopped.load(Ordering::Relaxed) {
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    } else if let Some((offsets, expected, replacement)) = patch {
+        let mut patch_res = Ok(size);
+        for &offset in offsets {
+            let Ok(start) = usize::try_from(offset) else {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("offset {offset} overflows address space"),
+                ));
+                break;
+            };
+            let Some(end) = start.checked_add(expected.len()) else {
+                patch_res = Err(io::Error::new(io::ErrorKind::InvalidData, format!("offset {offset} out of bounds")));
+                break;
+            };
+            if end > len {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("offset {offset} exceeds blob size {len}"),
+                ));
+                break;
+            }
+            let current = unsafe { std::slice::from_raw_parts((dst_addr + start) as *const u8, expected.len()) };
+            if current != expected {
+                patch_res = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relocation mismatch at offset {offset}"),
+                ));
+                break;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(replacement.as_ptr(), (dst_addr + start) as *mut u8, replacement.len());
+            }
+        }
+        patch_res
+    } else {
+        Ok(size)
+    };
+    unsafe {
+        munmap(src_ptr, len);
+        munmap(dst_ptr, len);
+    }
+    Some(outcome)
+}
+
+#[cfg(target_os = "linux")]
 fn try_copy_and_patch_linux(
     source: &Path,
     destination: &Path,
@@ -448,7 +603,17 @@ fn try_copy_and_patch_linux(
         Ok(file) => file,
         Err(error) => return Some(Err(error)),
     };
-    let cloned = unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0;
+    let src_dev = src_meta.dev();
+    let cloned = if REFLINK_UNSUPPORTED_DEV.load(Ordering::Relaxed) == src_dev {
+        false
+    } else if unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
+        true
+    } else {
+        if matches!(io::Error::last_os_error().raw_os_error(), Some(95 | 18 | 22)) {
+            REFLINK_UNSUPPORTED_DEV.store(src_dev, Ordering::Relaxed);
+        }
+        false
+    };
     if cloned {
         if let Some((offsets, expected, replacement)) = patch
             && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
@@ -467,7 +632,21 @@ fn try_copy_and_patch_linux(
     };
     let src_fd = src_file.as_raw_fd();
     let dst_fd = dst_file.as_raw_fd();
-    if let Some(extents) = sparse_extents(src_fd, total) {
+    let extents = sparse_extents(src_fd, total);
+    if size >= MMAP_COPY_MIN_BYTES
+        && let Some(outcome) = try_mmap_copy_and_patch_linux(src_fd, &dst_file, size, total, extents.as_deref(), patch, abort, max_threads)
+    {
+        let outcome = match outcome {
+            Ok(copied) if preserve_permissions => dst_file.set_permissions(src_meta.permissions()).map(|()| copied),
+            other => other,
+        };
+        if outcome.is_err() {
+            drop(dst_file);
+            let _ = fs::remove_file(destination);
+        }
+        return Some(outcome);
+    }
+    if let Some(extents) = extents {
         if let Err(error) = dst_file.set_len(size) {
             drop(dst_file);
             let _ = fs::remove_file(destination);

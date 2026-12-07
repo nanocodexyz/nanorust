@@ -166,32 +166,23 @@ fn subcommand(args: &[String]) -> Option<&str> {
         .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
 }
 
-pub fn environment_digest_without(skip: &[&str]) -> Digest {
-    let mut variables: Vec<(String, String)> = std::env::vars_os()
-        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_") && !skip.contains(&name.as_str()))
-        .collect();
-    variables.sort();
-    let mut hasher = Sha256::new();
-    for (name, value) in &variables {
-        hasher.field("name", name.as_bytes());
-        hasher.field("value", value.as_bytes());
-    }
-    hasher.finish()
-}
-
-fn environment_digest() -> Digest {
+fn environment_digests() -> (Digest, Digest) {
     let mut variables: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .filter(|(name, _)| !VOLATILE.contains(&name.as_str()) && !name.starts_with("PYRAMID_"))
         .collect();
     variables.sort();
-    let mut hasher = Sha256::new();
+    let mut full = Sha256::new();
+    let mut movable = Sha256::new();
     for (name, value) in &variables {
-        hasher.field("name", name.as_bytes());
-        hasher.field("value", value.as_bytes());
+        full.field("name", name.as_bytes());
+        full.field("value", value.as_bytes());
+        if name != "CARGO_TARGET_DIR" {
+            movable.field("name", name.as_bytes());
+            movable.field("value", value.as_bytes());
+        }
     }
-    hasher.finish()
+    (full.finish(), movable.finish())
 }
 
 pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
@@ -216,8 +207,9 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
-    hasher.field("toolchain", crate::driver::chosen_toolchain().as_bytes());
-    let environment = environment_digest();
+    let toolchain = crate::driver::chosen_toolchain();
+    hasher.field("toolchain", toolchain.as_bytes());
+    let (environment, movable) = environment_digests();
     hasher.field("environment", &environment.0);
     let key = hasher.finish().hex();
     let custom_target = args.iter().any(|arg| arg.starts_with("--target-dir"));
@@ -226,8 +218,7 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
         .and_then(|manifest| {
             let ws = crate::worktree::workspace_scope(&manifest);
             let relative = cwd.strip_prefix(&ws).ok()?.to_string_lossy().into_owned();
-            let movable = environment_digest_without(&["CARGO_TARGET_DIR"]);
-            let key = crate::worktree::key(&relative, args, llvm, no_store, &movable);
+            let key = crate::worktree::key(&relative, args, llvm, no_store, &toolchain, &movable);
             Some((ws, manifest, key))
         });
     Some(Plan {
