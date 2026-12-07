@@ -1,4 +1,5 @@
 use crate::inst::{AluOp, Scale, ShiftOp, Symbol, SymbolAccess, UnaryOp as XUnary};
+use crate::lower_inst::{INLINE_COPY_BYTES_MAX, INLINE_FILL_BYTES_MAX};
 use crate::minst::{Amode, CallTarget, Extend, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachFunction, PRegSet, Reg, RegClass, SmallList, VReg};
@@ -448,6 +449,11 @@ impl<'a> Lower<'a> {
                     InstData::AtomicStore { args, .. } => addresses.push((args[1], 0)),
                     InstData::AtomicRmw { args, .. } => addresses.push((args[0], 0)),
                     InstData::AtomicCas { args, .. } => addresses.push((args[0], 0)),
+                    InstData::Memcpy { args } | InstData::Memmove { args } if lower.inlines(args[2], INLINE_COPY_BYTES_MAX) => {
+                        addresses.push((args[0], 0));
+                        addresses.push((args[1], 0));
+                    }
+                    InstData::Memset { args } if lower.inlines(args[2], INLINE_FILL_BYTES_MAX) => addresses.push((args[0], 0)),
                     _ => {}
                 }
             }
@@ -812,6 +818,10 @@ impl<'a> Lower<'a> {
             ValueDef::Result(inst, _) => Some(&self.body.insts[inst.index()]),
             _ => None,
         }
+    }
+
+    fn inlines(&self, len: Value, limit: u64) -> bool {
+        self.const_of(len).is_some_and(|value| value <= u128::from(limit))
     }
 
     pub fn const_of(&self, value: Value) -> Option<u128> {
@@ -1791,7 +1801,8 @@ impl<'a> Lower<'a> {
         let fuses = self.use_count(value) == 1
             && self.next_inst.is_some_and(
                 |next| matches!(self.body.insts[next.index()], InstData::Brif { cond: tested, .. } if self.body.resolve(tested) == value),
-            );
+            )
+            && self.sunk_adds_keep_flags();
         if fuses {
             self.pending_flag = Some((value, cond));
             return;
@@ -1801,6 +1812,16 @@ impl<'a> Lower<'a> {
             cond,
             dst: Reg::Virtual(dst),
         });
+    }
+
+    fn sunk_adds_keep_flags(&self) -> bool {
+        let Some(&terminator) = self.s.block_insts.last() else {
+            return true;
+        };
+        self.s
+            .block_insts
+            .iter()
+            .all(|&other| !self.sinks_to_terminator(other, terminator) || self.sunk_add_preserves_flags(other))
     }
 
     pub fn use_count(&self, value: Value) -> u32 {
