@@ -189,12 +189,16 @@ fn path_of(bytes: &[u8]) -> &Path {
     Path::new(std::ffi::OsStr::from_bytes(bytes))
 }
 
-pub fn fresh(plan: &Plan) -> Option<String> {
+pub fn fresh_with_hint(plan: &Plan) -> Result<String, Option<PathBuf>> {
     let clock = Instant::now();
-    let bytes = fs::read(&plan.path).ok()?;
-    let view = View::open(&bytes)?;
+    let Ok(bytes) = fs::read(&plan.path) else {
+        return Err(None);
+    };
+    let Some(view) = View::open(&bytes) else {
+        return Err(None);
+    };
     if view.environment != plan.environment || view.is_empty() {
-        return None;
+        return Err(None);
     }
     let count = view.len();
     let threads = std::thread::available_parallelism()
@@ -205,10 +209,11 @@ pub fn fresh(plan: &Plan) -> Option<String> {
     let chunk = count.div_ceil(threads);
     let neutral_enabled = crate::neutral::enabled();
     let aborted = std::sync::atomic::AtomicBool::new(false);
+    let first_stale: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let stale_rs: std::sync::Mutex<Vec<(usize, Stamp)>> = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for part in 0..threads {
-            let (view, aborted, stale_rs) = (&view, &aborted, &stale_rs);
+            let (view, aborted, first_stale, stale_rs) = (&view, &aborted, &first_stale, &stale_rs);
             scope.spawn(move || {
                 for index in part * chunk..((part + 1) * chunk).min(count) {
                     if aborted.load(std::sync::atomic::Ordering::Relaxed) {
@@ -238,6 +243,11 @@ pub fn fresh(plan: &Plan) -> Option<String> {
                         if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
                             eprintln!("nanorust: debug: journal stale at {}", String::from_utf8_lossy(raw));
                         }
+                        if let Ok(mut slot) = first_stale.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(path_of(raw).to_path_buf());
+                        }
                         aborted.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
@@ -246,30 +256,44 @@ pub fn fresh(plan: &Plan) -> Option<String> {
         }
     });
     if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
+        return Err(first_stale.into_inner().ok().flatten());
     }
-    let stale_rs = stale_rs.into_inner().ok()?;
+    let Ok(stale_rs) = stale_rs.into_inner() else {
+        return Err(None);
+    };
     if !stale_rs.is_empty() {
-        let sidecar = fs::read(neutral_path(plan)).ok()?;
+        let first_rs_hint = Some(path_of(view.path(stale_rs[0].0)).to_path_buf());
+        let Ok(sidecar) = fs::read(neutral_path(plan)) else {
+            return Err(first_rs_hint);
+        };
         let mut updates: Vec<(usize, Stamp)> = Vec::with_capacity(stale_rs.len());
         for (index, current) in stale_rs {
             let path_bytes = view.path(index);
-            let path_str = std::str::from_utf8(path_bytes).ok()?;
+            let hint = Some(path_of(path_bytes).to_path_buf());
+            let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+                return Err(hint);
+            };
             let normalized = nanorust_syntax::crate_table::normalize(path_str);
-            let expected = crate::neutral::lookup_journal(&sidecar, &normalized)?;
+            let Some(expected) = crate::neutral::lookup_journal(&sidecar, &normalized) else {
+                return Err(hint);
+            };
             if current.size > crate::neutral::SOURCE_BYTES_MAX {
-                return None;
+                return Err(hint);
             }
-            let file_bytes = fs::read(path_of(path_bytes)).ok()?;
+            let Ok(file_bytes) = fs::read(path_of(path_bytes)) else {
+                return Err(hint);
+            };
             if stamp(path_of(path_bytes)) != current {
-                return None;
+                return Err(hint);
             }
-            let actual = crate::neutral::digest_of(&file_bytes)?;
+            let Some(actual) = crate::neutral::digest_of(&file_bytes) else {
+                return Err(hint);
+            };
             if actual != expected {
                 if std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1") {
                     eprintln!("nanorust: debug: journal token-changed at {path_str}");
                 }
-                return None;
+                return Err(hint);
             }
             updates.push((index, current));
         }
@@ -279,13 +303,13 @@ pub fn fresh(plan: &Plan) -> Option<String> {
         }
         let _ = crate::store::write_atomic(&plan.path, &updated, 0o644);
         component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
-        return Some(format!(
+        return Ok(format!(
             "    Finished nanorust: {count} inputs and outputs unchanged (comment-neutral, {:.1} ms)",
             clock.elapsed().as_secs_f64() * 1000.0
         ));
     }
     component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
-    Some(format!(
+    Ok(format!(
         "    Finished nanorust: {count} inputs and outputs unchanged since the last build ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
     ))
@@ -573,11 +597,11 @@ pub fn record(
     Ok(count)
 }
 
-pub fn restore(plan: &Plan) -> Option<String> {
+pub fn restore_with_hint(plan: &Plan, hint: Option<&Path>) -> Option<String> {
     let (ws, manifest, key) = plan.worktree.as_ref()?;
     let root = Config::from_env().store?;
     let store = crate::store::Store::open(&root).ok()?;
-    crate::worktree::restore(plan, &store, ws, manifest, key)
+    crate::worktree::restore_with_hint(plan, &store, ws, manifest, key, hint)
 }
 
 pub fn forget(plan: &Plan) {

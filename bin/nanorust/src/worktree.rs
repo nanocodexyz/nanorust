@@ -500,12 +500,25 @@ struct RelocatedSpec {
     staging: PathBuf,
 }
 
-pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str) -> Option<String> {
+pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str, hint: Option<&Path>) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     let clock = Instant::now();
     let bytes = fs::read(record_path(store, key)).ok()?;
     let view = TreeView::open(&bytes)?;
     let count = view.len();
+    if let Some(hint_path) = hint
+        && let Ok(rel) = hint_path.strip_prefix(ws)
+    {
+        let rel_bytes = rel.as_os_str().as_bytes();
+        for index in 0..count {
+            let kind = view.kind(index);
+            if matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT) && view.path(index) == rel_bytes {
+                let mut buffer = [0u8; HASH_STACK_BYTES];
+                validate_and_stamp(&view, index, ws, store, &mut buffer)?;
+                break;
+            }
+        }
+    }
     let threads = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
         .clamp(1, THREADS_MAX);
@@ -514,43 +527,94 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str
     let ws_alias_ok = store.ws_alias_allowed(&ws_plain, None);
     let can_prestage = ws_alias_ok && same_device(&store.layout.tmp(), &target);
 
-    let mut plain_outputs: Vec<(usize, Digest, bool)> = Vec::new();
-    let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
+    let mut output_indices: Vec<usize> = Vec::new();
+    let mut input_indices: Vec<usize> = Vec::new();
     for index in 0..count {
         let kind = view.kind(index);
-        if kind != KIND_OUTPUT && kind != KIND_EXECUTABLE {
-            continue;
-        }
-        let digest = view.digest(index);
-        let executable = kind == KIND_EXECUTABLE;
-        if let Some(offsets) = store.read_offsets(&digest) {
-            let blob = store.layout.blob(&digest);
-            let len = fs::metadata(&blob).ok()?.len();
-            relocated_outputs.push(RelocatedSpec {
-                index,
-                digest,
-                offsets,
-                len,
-                executable,
-                staging: store.layout.tmp().join(temporary_name("wt-stage")),
-            });
+        if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
+            output_indices.push(index);
         } else {
-            plain_outputs.push((index, digest, executable));
+            input_indices.push(index);
         }
     }
+    let classify_failed = AtomicBool::new(false);
+    let classify_next = AtomicUsize::new(0);
+    let classify_threads = threads.min(8).min(output_indices.len().max(1));
+    let classified = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(classify_threads);
+        for _ in 0..classify_threads {
+            let (view, output_indices, classify_next, classify_failed) = (&view, &output_indices, &classify_next, &classify_failed);
+            handles.push(scope.spawn(move || {
+                let mut plain: Vec<(usize, Digest, bool)> = Vec::new();
+                let mut relocated: Vec<RelocatedSpec> = Vec::new();
+                loop {
+                    if classify_failed.load(Ordering::Relaxed) {
+                        return (plain, relocated);
+                    }
+                    let pos = classify_next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&index) = output_indices.get(pos) else {
+                        return (plain, relocated);
+                    };
+                    let digest = view.digest(index);
+                    let executable = view.kind(index) == KIND_EXECUTABLE;
+                    let blob = store.layout.blob(&digest);
+                    let Ok(meta) = fs::metadata(&blob) else {
+                        classify_failed.store(true, Ordering::Relaxed);
+                        return (plain, relocated);
+                    };
+                    if !meta.is_file() {
+                        classify_failed.store(true, Ordering::Relaxed);
+                        return (plain, relocated);
+                    }
+                    if let Some(offsets) = store.read_offsets(&digest) {
+                        relocated.push(RelocatedSpec {
+                            index,
+                            digest,
+                            offsets,
+                            len: meta.len(),
+                            executable,
+                            staging: store.layout.tmp().join(temporary_name("wt-stage")),
+                        });
+                    } else {
+                        plain.push((index, digest, executable));
+                    }
+                }
+            }));
+        }
+        let mut plain_all = Vec::new();
+        let mut relocated_all = Vec::new();
+        for handle in handles {
+            if let Ok((p, r)) = handle.join() {
+                plain_all.extend(p);
+                relocated_all.extend(r);
+            }
+        }
+        (plain_all, relocated_all)
+    });
+    if classify_failed.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (plain_outputs, relocated_outputs) = classified;
 
     let stale = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
+    let stage_next = AtomicUsize::new(0);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
-    let valid_threads = if can_prestage && !relocated_outputs.is_empty() {
+    let valid_threads = (if can_prestage && !relocated_outputs.is_empty() {
         threads.min(16)
     } else {
         threads
+    })
+    .min(input_indices.len().max(1));
+    let stage_threads = if can_prestage && !relocated_outputs.is_empty() {
+        relocated_outputs.len().min(threads).min(8)
+    } else {
+        0
     };
     let (captured_parts, prestaged_results) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
-            let (view, stale, next) = (&view, &stale, &next);
+            let (view, input_indices, stale, next) = (&view, &input_indices, &stale, &next);
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer = [0u8; HASH_STACK_BYTES];
@@ -558,10 +622,10 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str
                     if stale.load(Ordering::Relaxed) {
                         return local;
                     }
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= count {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&index) = input_indices.get(pos) else {
                         return local;
-                    }
+                    };
                     match validate_and_stamp(view, index, ws, store, &mut buffer) {
                         Some(current) => local.push((index, current)),
                         None => {
@@ -579,15 +643,19 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str
                 }
             }));
         }
-        let stage_handle = if can_prestage && !relocated_outputs.is_empty() {
-            let (relocated_outputs, stale, ws_plain) = (&relocated_outputs, &stale, &ws_plain);
-            Some(scope.spawn(move || {
-                let mut aliases: Vec<Option<String>> = Vec::with_capacity(relocated_outputs.len());
-                for spec in relocated_outputs {
+        let mut stage_handles = Vec::with_capacity(stage_threads);
+        for _ in 0..stage_threads {
+            let (relocated_outputs, stale, ws_plain, stage_next) = (&relocated_outputs, &stale, &ws_plain, &stage_next);
+            stage_handles.push(scope.spawn(move || {
+                let mut local: Vec<(usize, Option<String>)> = Vec::new();
+                loop {
                     if stale.load(Ordering::Relaxed) {
-                        aliases.push(None);
-                        continue;
+                        return local;
                     }
+                    let pos = stage_next.fetch_add(1, Ordering::Relaxed);
+                    let Some(spec) = relocated_outputs.get(pos) else {
+                        return local;
+                    };
                     let staged = store.stage_relocated_blob(
                         &spec.digest,
                         &spec.offsets,
@@ -597,18 +665,27 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str
                         ws_plain,
                         Some(stale),
                     );
-                    aliases.push(staged.ok());
+                    local.push((pos, staged.ok()));
                 }
-                aliases
-            }))
-        } else {
-            None
-        };
+            }));
+        }
         let mut parts = Vec::with_capacity(valid_threads);
         for handle in valid_handles {
             parts.push(handle.join().unwrap_or_default());
         }
-        let staged = stage_handle.and_then(|handle| handle.join().ok());
+        let staged = if stage_threads > 0 {
+            let mut aliases = vec![None; relocated_outputs.len()];
+            for handle in stage_handles {
+                if let Ok(list) = handle.join() {
+                    for (pos, alias) in list {
+                        aliases[pos] = alias;
+                    }
+                }
+            }
+            Some(aliases)
+        } else {
+            None
+        };
         (parts, staged)
     });
 
@@ -628,57 +705,116 @@ pub fn restore(plan: &Plan, store: &Store, ws: &Path, manifest: &Path, key: &str
         }
     }
 
-    let mut created_parents: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut restored = 0usize;
-    for &(index, digest, executable) in &plain_outputs {
+    let mut unique_parents: BTreeSet<PathBuf> = BTreeSet::new();
+    for &(index, _, _) in &plain_outputs {
         let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-        let parent = path.parent()?.to_path_buf();
-        if created_parents.insert(parent.clone()) {
-            fs::create_dir_all(&parent).ok()?;
-        }
-        let _ = fs::remove_file(&path);
-        let blob = store.layout.blob(&digest);
-        if fs::hard_link(&blob, &path).is_err() {
-            copy_file_fast(&blob, &path).ok()?;
-            let mode = if executable { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).ok()?;
-        }
-        let mut current = stamp(&path);
-        current.ctime = journal::CTIME_ANY;
-        stamps[index] = current;
-        restored += 1;
+        unique_parents.insert(path.parent()?.to_path_buf());
     }
-
-    for (pos, spec) in relocated_outputs.iter().enumerate() {
+    for spec in &relocated_outputs {
         let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
-        let parent = path.parent()?.to_path_buf();
-        if created_parents.insert(parent.clone()) {
-            fs::create_dir_all(&parent).ok()?;
-        }
-        let _ = fs::remove_file(&path);
-        let placed = prestaged_results
-            .as_ref()
-            .and_then(|list| list.get(pos))
-            .and_then(Option::as_ref)
-            .is_some_and(|alias| {
-                if fs::rename(&spec.staging, &path).is_ok() {
-                    store.note_written_relocated(&path, &spec.digest, alias);
-                    true
-                } else {
-                    let _ = fs::remove_file(&spec.staging);
-                    false
+        unique_parents.insert(path.parent()?.to_path_buf());
+    }
+    for parent in &unique_parents {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let total_outputs = plain_outputs.len() + relocated_outputs.len();
+    let mat_threads = threads.min(8).min(total_outputs.max(1));
+    let mat_next = AtomicUsize::new(0);
+    let mat_failed = AtomicBool::new(false);
+    let mat_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(mat_threads);
+        for _ in 0..mat_threads {
+            let (view, target, plain_outputs, relocated_outputs, prestaged_results, ws_plain, mat_next, mat_failed) = (
+                &view,
+                &target,
+                &plain_outputs,
+                &relocated_outputs,
+                &prestaged_results,
+                &ws_plain,
+                &mat_next,
+                &mat_failed,
+            );
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if mat_failed.load(Ordering::Relaxed) {
+                        return local;
+                    }
+                    let pos = mat_next.fetch_add(1, Ordering::Relaxed);
+                    if pos < plain_outputs.len() {
+                        let (index, digest, executable) = plain_outputs[pos];
+                        let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
+                        let _ = fs::remove_file(&path);
+                        let blob = store.layout.blob(&digest);
+                        if fs::hard_link(&blob, &path).is_err() {
+                            if copy_file_fast(&blob, &path).is_err() {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                return local;
+                            }
+                            let mode = if executable { 0o755 } else { 0o644 };
+                            if fs::set_permissions(&path, fs::Permissions::from_mode(mode)).is_err() {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                return local;
+                            }
+                        }
+                        let mut current = stamp(&path);
+                        current.ctime = journal::CTIME_ANY;
+                        local.push((index, current));
+                    } else {
+                        let rpos = pos - plain_outputs.len();
+                        let Some(spec) = relocated_outputs.get(rpos) else {
+                            return local;
+                        };
+                        let path = target.join(std::ffi::OsStr::from_bytes(view.path(spec.index)));
+                        let _ = fs::remove_file(&path);
+                        let placed = prestaged_results
+                            .as_ref()
+                            .and_then(|list| list.get(rpos))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|alias| {
+                                if fs::rename(&spec.staging, &path).is_ok() {
+                                    store.note_written_relocated(&path, &spec.digest, alias);
+                                    true
+                                } else {
+                                    let _ = fs::remove_file(&spec.staging);
+                                    false
+                                }
+                            });
+                        if !placed {
+                            let _ = fs::remove_file(&spec.staging);
+                            if store
+                                .restore_blob_for_ws(&spec.digest, spec.len, &path, spec.executable, Some(ws_plain))
+                                .is_err()
+                            {
+                                mat_failed.store(true, Ordering::Relaxed);
+                                return local;
+                            }
+                        }
+                        let mut current = stamp(&path);
+                        current.ctime = journal::CTIME_ANY;
+                        local.push((spec.index, current));
+                    }
                 }
-            });
-        if !placed {
-            let _ = fs::remove_file(&spec.staging);
-            store
-                .restore_blob_for_ws(&spec.digest, spec.len, &path, spec.executable, Some(&ws_plain))
-                .ok()?;
+            }));
         }
-        let mut current = stamp(&path);
-        current.ctime = journal::CTIME_ANY;
-        stamps[spec.index] = current;
-        restored += 1;
+        let mut out = Vec::with_capacity(mat_threads);
+        for handle in handles {
+            out.push(handle.join().unwrap_or_default());
+        }
+        out
+    });
+    if mat_failed.load(Ordering::Relaxed) {
+        for spec in &relocated_outputs {
+            let _ = fs::remove_file(&spec.staging);
+        }
+        return None;
+    }
+    let mut restored = 0usize;
+    for part in mat_parts {
+        for (index, current) in part {
+            stamps[index] = current;
+            restored += 1;
+        }
     }
 
     let mut entries: Vec<(String, Stamp)> = Vec::with_capacity(count);

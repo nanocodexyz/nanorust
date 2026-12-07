@@ -534,11 +534,15 @@ pub fn cargo(args: &[String]) -> i32 {
         return code;
     }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);
-    if let Some(plan) = &journal
-        && let Some(line) = crate::noop::fresh(plan).or_else(|| crate::noop::restore(plan))
-    {
-        eprintln!("{line}");
-        return 0;
+    if let Some(plan) = &journal {
+        let hit = match crate::noop::fresh_with_hint(plan) {
+            Ok(line) => Some(line),
+            Err(hint) => crate::noop::restore_with_hint(plan, hint.as_deref()),
+        };
+        if let Some(line) = hit {
+            eprintln!("{line}");
+            return 0;
+        }
     }
     if let Some(plan) = &journal {
         match crate::direct::rebuild(plan) {
