@@ -14,9 +14,11 @@ pub const SYMBOL_SHARED: u8 = 1;
 pub const SYMBOL_ABSOLUTE: u8 = 2;
 pub const SYMBOL_UNDEFINED: u8 = 3;
 pub const SYMBOL_UNPLACED: u8 = 4;
+pub const FLAG_SHARED: u64 = 1;
 
 const HEADER_WORDS: usize = 40;
 const COUNTS_FIRST: usize = 28;
+const VERSION_SCRIPT_WORD: usize = 38;
 const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
@@ -116,9 +118,15 @@ pub struct Header {
     pub rela_capacity: u64,
     pub relasz_address: u64,
     pub got_capacity: u32,
+    pub flags: u64,
+    pub version_script_hash: u64,
 }
 
 impl Header {
+    pub fn is_shared(&self) -> bool {
+        self.flags & FLAG_SHARED != 0
+    }
+
     fn words(&self) -> Vec<u64> {
         let mut words = vec![
             self.fingerprint,
@@ -144,6 +152,7 @@ impl Header {
             self.rela_capacity,
             self.relasz_address,
             self.got_capacity as u64,
+            self.flags,
         ]);
         assert!(words.len() <= COUNTS_FIRST);
         words
@@ -173,6 +182,8 @@ impl Header {
             rela_capacity: field(24),
             relasz_address: field(25),
             got_capacity: u32::try_from(field(26)).ok()?,
+            flags: field(27),
+            version_script_hash: field(VERSION_SCRIPT_WORD),
         })
     }
 }
@@ -270,6 +281,7 @@ impl Builder {
         for (slot, count) in counts.iter().enumerate() {
             words[COUNTS_FIRST + slot] = *count as u64;
         }
+        words[VERSION_SCRIPT_WORD] = self.header.version_script_hash;
         for value in words {
             put(&mut bytes, value);
         }
@@ -665,6 +677,11 @@ impl<'a> State<'a> {
         }
         edits
     }
+
+    pub fn header_edit(&self, header: &Header) -> (u64, Vec<u8>) {
+        let words: Vec<u8> = header.words().iter().flat_map(|value| value.to_le_bytes()).collect();
+        (MAGIC.len() as u64, words)
+    }
 }
 
 const RELATIVE_TOTAL_WORD: usize = 10;
@@ -696,22 +713,38 @@ const M0: u64 = 0x9e37_79b9_7f4a_7c15;
 const M1: u64 = 0xc2b2_ae3d_27d4_eb4f;
 const M2: u64 = 0x1656_67b1_9e37_79f9;
 const M3: u64 = 0x517c_c1b7_2722_0a95;
+const M4: u64 = 0x94d0_49bb_1331_11eb;
+const M5: u64 = 0xbf58_476d_1ce4_e5b9;
+const M6: u64 = 0x2545_f491_4f6c_dd1d;
+const M7: u64 = 0xd6e8_feb8_6659_fd93;
 
 fn fast_chunk_hash(bytes: &[u8]) -> u64 {
     let mut s0 = M0;
     let mut s1 = M1;
     let mut s2 = M2;
     let mut s3 = M3;
-    let (blocks, tail) = bytes.as_chunks::<32>();
+    let mut s4 = M4;
+    let mut s5 = M5;
+    let mut s6 = M6;
+    let mut s7 = M7;
+    let (blocks, tail) = bytes.as_chunks::<64>();
     for block in blocks {
         let w0 = u64::from_le_bytes(block[0..8].try_into().expect("8"));
         let w1 = u64::from_le_bytes(block[8..16].try_into().expect("8"));
         let w2 = u64::from_le_bytes(block[16..24].try_into().expect("8"));
         let w3 = u64::from_le_bytes(block[24..32].try_into().expect("8"));
+        let w4 = u64::from_le_bytes(block[32..40].try_into().expect("8"));
+        let w5 = u64::from_le_bytes(block[40..48].try_into().expect("8"));
+        let w6 = u64::from_le_bytes(block[48..56].try_into().expect("8"));
+        let w7 = u64::from_le_bytes(block[56..64].try_into().expect("8"));
         s0 = (s0 ^ w0).wrapping_mul(M3).rotate_left(27);
         s1 = (s1 ^ w1).wrapping_mul(M0).rotate_left(31);
         s2 = (s2 ^ w2).wrapping_mul(M1).rotate_left(29);
         s3 = (s3 ^ w3).wrapping_mul(M2).rotate_left(23);
+        s4 = (s4 ^ w4).wrapping_mul(M7).rotate_left(25);
+        s5 = (s5 ^ w5).wrapping_mul(M4).rotate_left(33);
+        s6 = (s6 ^ w6).wrapping_mul(M5).rotate_left(21);
+        s7 = (s7 ^ w7).wrapping_mul(M6).rotate_left(19);
     }
     let (words, rest) = tail.as_chunks::<8>();
     for chunk in words {
@@ -720,7 +753,9 @@ fn fast_chunk_hash(bytes: &[u8]) -> u64 {
     for &byte in rest {
         s1 = (s1 ^ byte as u64).wrapping_mul(M0);
     }
-    let mixed = s0 ^ s1.rotate_left(13) ^ s2.rotate_left(29) ^ s3.rotate_left(47) ^ bytes.len() as u64;
+    let lo = s0 ^ s1.rotate_left(13) ^ s2.rotate_left(29) ^ s3.rotate_left(47);
+    let hi = s4 ^ s5.rotate_left(17) ^ s6.rotate_left(31) ^ s7.rotate_left(43);
+    let mixed = lo ^ hi.rotate_left(7) ^ bytes.len() as u64;
     let mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     mixed ^ (mixed >> 31)

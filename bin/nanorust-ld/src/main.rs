@@ -1,4 +1,4 @@
-use nanorust_link::{Files, LinkError, Outcome, OutputFile};
+use nanorust_link::{Files, LinkError, Outcome, OutputFile, OutputSink};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -242,10 +242,24 @@ impl Files for Disk {
     }
 }
 
+struct FileSink {
+    file: File,
+}
+
+impl OutputSink for FileSink {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        self.file
+            .write_all_at(bytes, offset)
+            .map_err(|error| format!("cannot write output: {error}"))
+    }
+}
+
 struct MappedOutput {
     created: Option<String>,
     file: Option<File>,
     mapping: Option<Mapping>,
+    sink: Option<FileSink>,
     retiring: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -257,6 +271,7 @@ impl MappedOutput {
             return Err(format!("cannot unmap output: {}", std::io::Error::last_os_error()));
         }
         self.file = None;
+        self.sink = None;
         Ok(())
     }
 }
@@ -329,6 +344,28 @@ impl OutputFile for MappedOutput {
             identity: [0; 3],
         });
         Some(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
+    }
+
+    fn create_stream(&mut self, path: &str, bytes: u64) -> Result<Option<&dyn OutputSink>, String> {
+        self.retiring = retire_output(path);
+        let _ = std::fs::remove_file(self.state_path(path));
+        let _ = std::fs::remove_file(image_path(path));
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot remove {path}: {error}")),
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(OUTPUT_MODE)
+            .open(path)
+            .map_err(|error| format!("cannot create {path}: {error}"))?;
+        self.created = Some(path.to_string());
+        file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
+        self.sink = Some(FileSink { file });
+        Ok(self.sink.as_ref().map(|sink| sink as &dyn OutputSink))
     }
 
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String> {
@@ -504,6 +541,7 @@ fn main() -> ExitCode {
         created: None,
         file: None,
         mapping: None,
+        sink: None,
         retiring: None,
     };
     let start = std::time::Instant::now();

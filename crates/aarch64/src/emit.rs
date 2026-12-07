@@ -447,15 +447,17 @@ impl Emitter<'_> {
                 self.base_mem(self.spill_op(class, false), hw(from), Hw::SP, offset)
             }
             (Location::Slot(from), Location::Slot(to)) => {
-                let scratch = Hw::x(EMIT_SCRATCH);
                 let source = self.frame.spill_offset(from) as i64;
                 let target = self.frame.spill_offset(to) as i64;
-                let words = if class == RegClass::Float && self.frame.vector { 2 } else { 1 };
-                for word in 0..words {
-                    self.base_mem(MemOp::LdrX, scratch, Hw::SP, source + 8 * word)?;
-                    self.base_mem(MemOp::StrX, scratch, Hw::SP, target + 8 * word)?;
+                if class == RegClass::Float && self.frame.vector {
+                    let scratch = Hw::v(crate::compile::SCRATCH_FLOAT);
+                    self.base_mem(MemOp::LdrQ, scratch, Hw::SP, source)?;
+                    self.base_mem(MemOp::StrQ, scratch, Hw::SP, target)
+                } else {
+                    let scratch = Hw::x(EMIT_SCRATCH);
+                    self.base_mem(MemOp::LdrX, scratch, Hw::SP, source)?;
+                    self.base_mem(MemOp::StrX, scratch, Hw::SP, target)
                 }
-                Ok(())
             }
         }
     }
@@ -1078,6 +1080,28 @@ pub fn emit_function(
     cfi.clear();
     let mut calls = std::mem::take(&mut out.calls);
     calls.clear();
+    let mut loop_header = vec![false; func.blocks.len()];
+    for (block_index, block) in func.blocks.iter().enumerate() {
+        if block.insts_start < block.insts_end {
+            let last = &func.insts[(block.insts_end - 1) as usize];
+            let mut mark = |target: u32| {
+                let t = target as usize;
+                if t > 0 && t <= block_index && t < loop_header.len() {
+                    loop_header[t] = true;
+                }
+            };
+            match *last {
+                MInst::Jump { target } => mark(target),
+                MInst::CondJump { taken, not_taken, .. }
+                | MInst::CbzJump { taken, not_taken, .. }
+                | MInst::TbzJump { taken, not_taken, .. } => {
+                    mark(taken);
+                    mark(not_taken);
+                }
+                _ => {}
+            }
+        }
+    }
     let mut emitter = Emitter {
         encoder,
         frame,
@@ -1087,20 +1111,20 @@ pub fn emit_function(
     emitter.prologue()?;
     let mut edits = allocation.edits.iter().peekable();
     for (block_index, block) in func.blocks.iter().enumerate() {
+        if loop_header[block_index] {
+            while !emitter.encoder.offset().is_multiple_of(16) {
+                emitter.put(Inst::Nop)?;
+            }
+        }
         emitter.encoder.bind(labels[block_index]);
         let next_block = if block_index + 1 < func.blocks.len() {
             Some(block_index as u32 + 1)
         } else {
             None
         };
-        for inst in block.insts_start..block.insts_end {
-            while let Some(edit) = edits.peek()
-                && edit.inst == inst
-                && !edit.after
-            {
-                emitter.location_move(edit.class, edit.from, edit.to)?;
-                edits.next();
-            }
+        let mut inst = block.insts_start;
+        while inst < block.insts_end {
+            emit_edits(&mut emitter, &mut edits, inst, false)?;
             let mut physical = func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
             let mut cursor = 0usize;
@@ -1109,18 +1133,217 @@ pub fn emit_function(
                 cursor += 1;
             });
             assert!(cursor == pregs.len(), "operand order is stable");
-            emitter.inst(&physical, pregs, labels, next_block)?;
-            while let Some(edit) = edits.peek()
-                && edit.inst == inst
-                && edit.after
+            let has_after_edit = edits.peek().is_some_and(|e| e.inst == inst && e.after);
+            let mut paired = false;
+            if !has_after_edit
+                && inst + 1 < block.insts_end
+                && !edits.peek().is_some_and(|e| e.inst == inst + 1 && !e.after)
+                && let Some(first) = pair_mem_of(&physical, pregs, frame)
             {
-                emitter.location_move(edit.class, edit.from, edit.to)?;
-                edits.next();
+                let mut next_phys = func.insts[(inst + 1) as usize];
+                let next_pregs = allocation.inst_pregs(inst + 1);
+                let mut nc = 0usize;
+                next_phys.visit(&mut |reg, _| {
+                    *reg = Reg::Physical(next_pregs[nc]);
+                    nc += 1;
+                });
+                if let Some(second) = pair_mem_of(&next_phys, next_pregs, frame)
+                    && let Some(pair_inst) = combine_pair(first, second)
+                {
+                    emitter.put(pair_inst)?;
+                    inst += 1;
+                    paired = true;
+                }
             }
+            if !paired {
+                emitter.inst(&physical, pregs, labels, next_block)?;
+            }
+            emit_edits(&mut emitter, &mut edits, inst, true)?;
+            inst += 1;
         }
     }
     assert!(edits.next().is_none(), "every edit is placed");
     out.cfi = emitter.cfi;
     out.calls = emitter.calls;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct PairMem {
+    load: bool,
+    class: PairClass,
+    rt: Hw,
+    base: Hw,
+    offset: i64,
+}
+
+fn pair_class_of(op: MemOp) -> Option<(bool, PairClass)> {
+    Some(match op {
+        MemOp::LdrW => (true, PairClass::W),
+        MemOp::LdrX => (true, PairClass::X),
+        MemOp::LdrS => (true, PairClass::S),
+        MemOp::LdrD => (true, PairClass::D),
+        MemOp::LdrQ => (true, PairClass::Q),
+        MemOp::StrW => (false, PairClass::W),
+        MemOp::StrX => (false, PairClass::X),
+        MemOp::StrS => (false, PairClass::S),
+        MemOp::StrD => (false, PairClass::D),
+        MemOp::StrQ => (false, PairClass::Q),
+        _ => return None,
+    })
+}
+
+fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
+    match *inst {
+        MInst::SlotMem { op, rt, slot, offset } => {
+            let (load, class) = pair_class_of(op)?;
+            let total = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
+            Some(PairMem {
+                load,
+                class,
+                rt: phys(rt),
+                base: Hw::SP,
+                offset: total,
+            })
+        }
+        MInst::SlotZero { op, slot, offset } => {
+            let (load, class) = pair_class_of(op)?;
+            if load {
+                return None;
+            }
+            let total = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
+            Some(PairMem {
+                load: false,
+                class,
+                rt: Hw::ZR,
+                base: Hw::SP,
+                offset: total,
+            })
+        }
+        MInst::ArgMem { op, rt, offset, incoming } => {
+            let (load, class) = pair_class_of(op)?;
+            let (base, total) = if incoming && !frame.frameless {
+                (Hw::FP, 16 + i64::from(offset))
+            } else {
+                (Hw::SP, i64::from(offset))
+            };
+            Some(PairMem {
+                load,
+                class,
+                rt: phys(rt),
+                base,
+                offset: total,
+            })
+        }
+        MInst::Op { inst, .. } => {
+            let mapped = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize]));
+            let Inst::Mem { op, rt, addr } = mapped else {
+                return None;
+            };
+            let (load, class) = pair_class_of(op)?;
+            let (base, offset) = match addr {
+                Addr::Scaled { base, offset } => (base, i64::from(offset)),
+                Addr::Unscaled { base, offset } => (base, i64::from(offset)),
+                _ => return None,
+            };
+            Some(PairMem {
+                load,
+                class,
+                rt,
+                base,
+                offset,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn combine_pair(a: PairMem, b: PairMem) -> Option<Inst> {
+    if a.load != b.load || a.class != b.class || a.base != b.base || a.base.is_vector() || a.base.is_zr() {
+        return None;
+    }
+    let step = match a.class {
+        PairClass::W | PairClass::S => 4i64,
+        PairClass::X | PairClass::D => 8i64,
+        PairClass::Q => 16i64,
+    };
+    let (rt1, rt2, base_off) = if b.offset == a.offset + step {
+        (a.rt, b.rt, a.offset)
+    } else if a.offset == b.offset + step {
+        (b.rt, a.rt, b.offset)
+    } else {
+        return None;
+    };
+    if base_off % step != 0 {
+        return None;
+    }
+    let scaled = base_off / step;
+    if !(-64..=63).contains(&scaled) {
+        return None;
+    }
+    if a.load && (rt1 == rt2 || a.rt == a.base || rt1.is_zr() || rt2.is_zr()) {
+        return None;
+    }
+    Some(Inst::Pair {
+        op: if a.load { PairOp::Ldp } else { PairOp::Stp },
+        class: a.class,
+        rt: rt1,
+        rt2,
+        base: a.base,
+        offset: base_off as i16,
+        mode: PairMode::Offset,
+    })
+}
+
+fn edit_pair_mem(edit: &nanorust_codegen::Edit, frame: &Frame) -> Option<PairMem> {
+    let class = match edit.class {
+        RegClass::Int => PairClass::X,
+        RegClass::Float if frame.vector => PairClass::Q,
+        RegClass::Float => PairClass::D,
+    };
+    match (edit.from, edit.to) {
+        (Location::Slot(slot), Location::Reg(reg)) => Some(PairMem {
+            load: true,
+            class,
+            rt: hw(reg),
+            base: Hw::SP,
+            offset: frame.spill_offset(slot) as i64,
+        }),
+        (Location::Reg(reg), Location::Slot(slot)) => Some(PairMem {
+            load: false,
+            class,
+            rt: hw(reg),
+            base: Hw::SP,
+            offset: frame.spill_offset(slot) as i64,
+        }),
+        _ => None,
+    }
+}
+
+fn emit_edits<'a>(
+    emitter: &mut Emitter<'_>,
+    edits: &mut std::iter::Peekable<std::slice::Iter<'a, nanorust_codegen::Edit>>,
+    inst: u32,
+    after: bool,
+) -> Result<(), EncodeError> {
+    while let Some(&first) = edits.peek()
+        && first.inst == inst
+        && first.after == after
+    {
+        edits.next();
+        if let Some(&second) = edits.peek()
+            && second.inst == inst
+            && second.after == after
+            && first.class == second.class
+            && let Some(m1) = edit_pair_mem(first, emitter.frame)
+            && let Some(m2) = edit_pair_mem(second, emitter.frame)
+            && let Some(pair) = combine_pair(m1, m2)
+        {
+            edits.next();
+            emitter.put(pair)?;
+            continue;
+        }
+        emitter.location_move(first.class, first.from, first.to)?;
+    }
     Ok(())
 }

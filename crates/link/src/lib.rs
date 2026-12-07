@@ -15,7 +15,7 @@ mod state;
 mod version;
 
 pub use image::build_id_holds;
-pub use patch::state_path;
+pub use patch::{DeltaPatch, patch_delta, state_path};
 pub use state::IDENTITY_BYTES;
 
 pub use args::{Machine, Options};
@@ -41,8 +41,16 @@ pub trait Files: Sync {
     }
 }
 
+pub trait OutputSink: Sync {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), String>;
+}
+
 pub trait OutputFile {
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String>;
+
+    fn create_stream(&mut self, _path: &str, _bytes: u64) -> Result<Option<&dyn OutputSink>, String> {
+        Ok(None)
+    }
 
     fn existing(&mut self, _path: &str, _bytes: u64) -> Option<&mut [u8]> {
         None

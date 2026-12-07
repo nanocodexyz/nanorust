@@ -28,6 +28,7 @@ pub struct Options {
     pub machine: Option<Machine>,
     pub pie: bool,
     pub shared: bool,
+    pub no_undefined: bool,
     pub version_script: Option<String>,
     pub soname: Option<String>,
     pub dynamic_linker: Option<String>,
@@ -77,6 +78,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         machine: None,
         pie: false,
         shared: false,
+        no_undefined: false,
         version_script: None,
         soname: None,
         dynamic_linker: None,
@@ -148,11 +150,14 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
                     .map_err(|_| LinkError::Usage(format!("invalid --threads value {value}")))?;
                 options.threads = Some(parsed.max(1));
             }
-            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-icf" | "-sysroot" | "-build-id-style" => {
+            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-icf" | "-sysroot" | "-build-id-style" | "-exclude-libs" => {
                 take(inline)?;
             }
             "-pie" | "-pic-executable" => options.pie = true,
-            "-shared" | "-Bshareable" => options.shared = true,
+            "-shared" | "-Bshareable" | "-G" => options.shared = true,
+            "-Bsymbolic" | "-Bsymbolic-functions" | "-Bsymbolic-non-weak-functions" => {}
+            "-no-undefined" => options.no_undefined = true,
+            "-allow-shlib-undefined" => options.no_undefined = false,
             "-version-script" => options.version_script = Some(take(inline)?),
             "-soname" | "-h" => options.soname = Some(take(inline)?),
             "-no-pie" => options.pie = false,
@@ -191,10 +196,8 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             | "-nostdlib"
             | "-fatal-warnings"
             | "-no-fatal-warnings"
-            | "-no-undefined"
             | "-color-diagnostics"
             | "-sort-common"
-            | "-allow-shlib-undefined"
             | "-no-allow-shlib-undefined"
             | "-X"
             | "-discard-locals"
@@ -202,6 +205,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             | "-discard-all"
             | "-warn-common"
             | "-no-undefined-version"
+            | "-undefined-version"
             | "-enable-new-dtags"
             | "-disable-new-dtags"
             | "-relax"
@@ -257,8 +261,14 @@ fn zflag(keyword: &str, options: &mut Options) -> Result<(), LinkError> {
         "noexecstack" => options.execstack = false,
         "execstack" => options.execstack = true,
         "text"
-        | "defs"
-        | "nodefs"
+        | "notext"
+        | "nodlopen"
+        | "nodump"
+        | "nocopyreloc"
+        | "initfirst"
+        | "interpose"
+        | "global"
+        | "muldefs"
         | "origin"
         | "separate-code"
         | "noseparate-code"
@@ -271,6 +281,8 @@ fn zflag(keyword: &str, options: &mut Options) -> Result<(), LinkError> {
         | "noexecheap"
         | "combreloc"
         | "nocombreloc" => {}
+        "defs" => options.no_undefined = true,
+        "nodefs" => options.no_undefined = false,
         _ if keyword.starts_with("max-page-size=") || keyword.starts_with("common-page-size=") || keyword.starts_with("cet-report=") => {}
         _ => return Err(LinkError::Unsupported(format!("-z {keyword}"))),
     }

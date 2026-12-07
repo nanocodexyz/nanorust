@@ -132,6 +132,10 @@ pub enum Fused {
         b: Value,
         c: Value,
     },
+    Mneg {
+        a: Value,
+        b: Value,
+    },
     AddShifted {
         op: AddOp,
         lhs: Value,
@@ -422,13 +426,6 @@ impl<'a> Lower<'a> {
                 if lower.absorbed[inst.index()] {
                     continue;
                 }
-                let InstData::Binary { op, args } = body.insts[inst.index()] else {
-                    continue;
-                };
-                let ty = lower.value_type(args[0]);
-                if !ty.is_int() || ty == Type::I128 {
-                    continue;
-                }
                 let can_absorb = |lower: &Lower, val: Value| -> Option<IrInst> {
                     let resolved = body.resolve(val);
                     if lower.use_counts[resolved.index()] != 1 {
@@ -446,6 +443,31 @@ impl<'a> Lower<'a> {
                     }
                     Some(prod)
                 };
+                if let InstData::Unary {
+                    op: nanorust_ir::UnaryOp::Ineg,
+                    arg,
+                } = body.insts[inst.index()]
+                {
+                    let ty = lower.value_type(arg);
+                    if matches!(ty, Type::I32 | Type::I64 | Type::Ptr)
+                        && let Some(prod) = can_absorb(&lower, arg)
+                        && let InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Imul,
+                            args: margs,
+                        } = body.insts[prod.index()]
+                    {
+                        lower.absorbed[prod.index()] = true;
+                        lower.fused[inst.index()] = Some(Fused::Mneg { a: margs[0], b: margs[1] });
+                    }
+                    continue;
+                }
+                let InstData::Binary { op, args } = body.insts[inst.index()] else {
+                    continue;
+                };
+                let ty = lower.value_type(args[0]);
+                if !ty.is_int() || ty == Type::I128 {
+                    continue;
+                }
                 let wide_int = matches!(ty, Type::I32 | Type::I64 | Type::Ptr);
                 let bits = ty.bits() as u8;
                 let shift_of = |lower: &Lower, val: Value, allow_ror: bool| -> Option<(IrInst, Value, Shift, u8)> {
@@ -506,19 +528,26 @@ impl<'a> Lower<'a> {
                                     args: margs,
                                 } = body.insts[prod.index()]
                             {
-                                let fused = if wide_int
-                                    && let Some(imm) = lower.const_of(margs[1])
-                                    && let val = (imm & ty.mask()) as u64
-                                    && val.is_power_of_two()
-                                    && val > 1
-                                    && (val.trailing_zeros() as u8) < bits
-                                {
+                                let pow2 = if wide_int {
+                                    [(margs[0], margs[1]), (margs[1], margs[0])].into_iter().find_map(|(v, c)| {
+                                        let imm = lower.const_of(c)?;
+                                        let val = (imm & ty.mask()) as u64;
+                                        if val.is_power_of_two() && val > 1 && (val.trailing_zeros() as u8) < bits {
+                                            Some((v, val.trailing_zeros() as u8))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                } else {
+                                    None
+                                };
+                                let fused = if let Some((v, amount)) = pow2 {
                                     Fused::AddShifted {
                                         op: add_op,
                                         lhs,
-                                        rhs: margs[0],
+                                        rhs: v,
                                         shift: Shift::Lsl,
-                                        amount: val.trailing_zeros() as u8,
+                                        amount,
                                     }
                                 } else if op == nanorust_ir::BinaryOp::Iadd {
                                     Fused::Madd {
@@ -526,6 +555,8 @@ impl<'a> Lower<'a> {
                                         b: margs[1],
                                         c: lhs,
                                     }
+                                } else if lower.const_of(lhs).is_some_and(|imm| imm & ty.mask() == 0) {
+                                    Fused::Mneg { a: margs[0], b: margs[1] }
                                 } else {
                                     Fused::Msub {
                                         a: margs[0],

@@ -965,10 +965,92 @@ impl Encoder {
     }
 
     pub fn finish(&mut self) -> Result<(), EncodeError> {
+        self.finish_remap(&mut [], &mut [])
+    }
+
+    pub fn finish_remap(
+        &mut self,
+        cfi: &mut [(u32, nanorust_object::unwind::Cfi)],
+        calls: &mut [(u32, u32, u32)],
+    ) -> Result<(), EncodeError> {
         if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
             return Err(EncodeError::CodeTooLarge {
                 size_bytes: self.bytes.len() as u64,
             });
+        }
+        loop {
+            let mut to_relax: Vec<(usize, u32, Inst)> = Vec::new();
+            for (idx, fixup) in self.fixups.iter().enumerate() {
+                let Some(target) = self.labels[fixup.label.0 as usize] else {
+                    return Err(EncodeError::UnboundLabel { label: fixup.label });
+                };
+                let distance = i64::from(target) - i64::from(fixup.offset);
+                let inverted = match fixup.inst {
+                    Inst::Tbz { nonzero, rt, bit, .. } if !(-32768..=32764).contains(&distance) => Some(Inst::Tbz {
+                        nonzero: !nonzero,
+                        rt,
+                        bit,
+                        offset: 8,
+                    }),
+                    Inst::Cbz { nonzero, size, rt, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::Cbz {
+                        nonzero: !nonzero,
+                        size,
+                        rt,
+                        offset: 8,
+                    }),
+                    Inst::BCond { cond, .. } if !(-(1 << 20)..=((1 << 20) - 4)).contains(&distance) => Some(Inst::BCond {
+                        cond: cond.invert(),
+                        offset: 8,
+                    }),
+                    _ => None,
+                };
+                if let Some(inv) = inverted {
+                    to_relax.push((idx, fixup.offset, inv));
+                }
+            }
+            if to_relax.is_empty() {
+                break;
+            }
+            to_relax.sort_unstable_by_key(|&(_, off, _)| off);
+            let positions: Vec<u32> = to_relax.iter().map(|&(_, off, _)| off).collect();
+            let shift = |off: u32| -> u32 { off + 4 * positions.partition_point(|&pos| pos < off) as u32 };
+            let mut rebuilt = Vec::with_capacity(self.bytes.len() + 4 * to_relax.len());
+            let mut cursor = 0usize;
+            let branch_placeholder = encode(&Inst::B { offset: 0 })?.to_le_bytes();
+            for &(_, off, inv) in &to_relax {
+                let at = off as usize;
+                rebuilt.extend_from_slice(&self.bytes[cursor..at]);
+                rebuilt.extend_from_slice(&encode(&inv)?.to_le_bytes());
+                rebuilt.extend_from_slice(&branch_placeholder);
+                cursor = at + 4;
+            }
+            rebuilt.extend_from_slice(&self.bytes[cursor..]);
+            self.bytes = rebuilt;
+            if self.bytes.len() as u64 > u64::from(CODE_SIZE_MAX_BYTES) {
+                return Err(EncodeError::CodeTooLarge {
+                    size_bytes: self.bytes.len() as u64,
+                });
+            }
+            for off in self.labels.iter_mut().flatten() {
+                *off = shift(*off);
+            }
+            for reloc in &mut self.relocs {
+                reloc.offset = shift(reloc.offset);
+            }
+            for (off, _) in cfi.iter_mut() {
+                *off = shift(*off);
+            }
+            for (start, end, _) in calls.iter_mut() {
+                *start = shift(*start);
+                *end = shift(*end);
+            }
+            for fixup in &mut self.fixups {
+                fixup.offset = shift(fixup.offset);
+            }
+            for (idx, _, _) in to_relax {
+                self.fixups[idx].offset += 4;
+                self.fixups[idx].inst = Inst::B { offset: 0 };
+            }
         }
         for fixup in &self.fixups {
             let Some(target) = self.labels[fixup.label.0 as usize] else {

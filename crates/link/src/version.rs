@@ -36,36 +36,52 @@ pub fn parse(text: &[u8]) -> Result<VersionScript, String> {
             }
         }
     }
-    if tokens.first() != Some(&"{") {
-        return Err("unsupported version script: named version nodes".to_string());
-    }
     let mut globals = Vec::new();
-    let mut local = false;
-    let mut at = 1;
+    let mut at = 0;
     while at < tokens.len() {
-        match tokens[at] {
-            "}" => {
-                if tokens.get(at + 1) != Some(&";") || at + 2 != tokens.len() {
-                    return Err("unsupported version script: more than one node".to_string());
-                }
-                return Ok(VersionScript { globals });
-            }
-            "global" | "local" if tokens.get(at + 1) == Some(&":") => {
-                local = tokens[at] == "local";
-                at += 2;
-                continue;
-            }
-            ";" => {}
-            "extern" => return Err("unsupported version script: extern blocks".to_string()),
-            symbol => {
-                if !local {
-                    globals.push(symbol.to_string());
-                }
+        if tokens[at] != "{" {
+            if tokens.get(at + 1) == Some(&"{") {
+                at += 1;
+            } else {
+                return Err(format!("unexpected token {} in version script", tokens[at]));
             }
         }
         at += 1;
+        let mut local = false;
+        let mut closed = false;
+        while at < tokens.len() {
+            match tokens[at] {
+                "}" => {
+                    at += 1;
+                    if at < tokens.len() && tokens[at] != ";" && tokens[at] != "{" {
+                        at += 1;
+                    }
+                    if tokens.get(at) == Some(&";") {
+                        at += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                "global" | "local" if tokens.get(at + 1) == Some(&":") => {
+                    local = tokens[at] == "local";
+                    at += 2;
+                    continue;
+                }
+                ";" => {}
+                "extern" => return Err("unsupported version script: extern blocks".to_string()),
+                symbol => {
+                    if !local {
+                        globals.push(symbol.to_string());
+                    }
+                }
+            }
+            at += 1;
+        }
+        if !closed {
+            return Err("unterminated version script".to_string());
+        }
     }
-    Err("unterminated version script".to_string())
+    Ok(VersionScript { globals })
 }
 
 pub fn matches(pattern: &str, name: &[u8]) -> bool {

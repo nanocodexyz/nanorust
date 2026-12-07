@@ -44,6 +44,53 @@ fn byte_mask_imm8(bits: u128) -> Option<u8> {
     Some(imm8)
 }
 
+fn match_permute(bytes: &[u8; 16]) -> Option<(Op3, Arr, bool, bool)> {
+    const OPS: [Op3; 6] = [Op3::Zip1, Op3::Zip2, Op3::Uzp1, Op3::Uzp2, Op3::Trn1, Op3::Trn2];
+    const ARRS: [Arr; 4] = [Arr::B16, Arr::H8, Arr::S4, Arr::D2];
+    const ORDERS: [(bool, bool); 4] = [(false, true), (true, false), (false, false), (true, true)];
+    for &(lhs_b, rhs_b) in &ORDERS {
+        let lbase = if lhs_b { 16u8 } else { 0u8 };
+        let rbase = if rhs_b { 16u8 } else { 0u8 };
+        for &arr in &ARRS {
+            let width = (arr.elem.bits() / 8) as usize;
+            let lanes = 16 / width;
+            for &op in &OPS {
+                let mut expected = [0u8; 16];
+                for lane in 0..lanes {
+                    let (src_base, src_lane) = match op {
+                        Op3::Zip1 => (if lane % 2 == 0 { lbase } else { rbase }, lane / 2),
+                        Op3::Zip2 => (if lane % 2 == 0 { lbase } else { rbase }, lanes / 2 + lane / 2),
+                        Op3::Uzp1 => {
+                            if lane < lanes / 2 {
+                                (lbase, lane * 2)
+                            } else {
+                                (rbase, (lane - lanes / 2) * 2)
+                            }
+                        }
+                        Op3::Uzp2 => {
+                            if lane < lanes / 2 {
+                                (lbase, lane * 2 + 1)
+                            } else {
+                                (rbase, (lane - lanes / 2) * 2 + 1)
+                            }
+                        }
+                        Op3::Trn1 => (if lane % 2 == 0 { lbase } else { rbase }, lane & !1),
+                        Op3::Trn2 => (if lane % 2 == 0 { lbase } else { rbase }, lane | 1),
+                        _ => unreachable!(),
+                    };
+                    for b in 0..width {
+                        expected[lane * width + b] = src_base + (src_lane * width + b) as u8;
+                    }
+                }
+                if expected == *bytes {
+                    return Some((op, arr, lhs_b, rhs_b));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Lower<'_> {
     fn neon(&mut self, inst: Neon, operands: &[nanorust_codegen::Operand]) {
         self.op(Inst::Neon(inst), operands);
@@ -188,6 +235,11 @@ impl Lower<'_> {
     pub fn vector_const_into(&mut self, dst: VReg, bits: u128) {
         if let Some(imm8) = byte_mask_imm8(bits) {
             self.neon(Neon::Movi { rd: v(0), imm8 }, &[def(dst)]);
+            return;
+        }
+        let byte = bits as u8;
+        if lane_pattern(Elem::B, u64::from(byte)) == bits {
+            self.neon(Neon::MoviB { rd: v(0), imm8: byte }, &[def(dst)]);
             return;
         }
         let lo = bits as u64;
@@ -525,6 +577,12 @@ impl Lower<'_> {
 
     fn shuffle_bytes(&mut self, a: VReg, b: VReg, bytes: &[u8; 16]) -> VReg {
         assert!(bytes.iter().all(|byte| *byte < 32));
+        if bytes.iter().enumerate().all(|(index, &byte)| usize::from(byte) == index) {
+            return a;
+        }
+        if bytes.iter().enumerate().all(|(index, &byte)| usize::from(byte) == index + 16) {
+            return b;
+        }
         let start = bytes[0];
         let contiguous = bytes
             .iter()
@@ -542,6 +600,51 @@ impl Lower<'_> {
                 &[def(dst), use_(a), use_(b)],
             );
             return dst;
+        }
+        let wrapped = bytes
+            .iter()
+            .enumerate()
+            .all(|(index, &byte)| usize::from(byte) == (usize::from(start) + index) % 32);
+        if wrapped && start > 16 {
+            let dst = self.float();
+            self.neon(
+                Neon::Ext {
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                    index: start - 16,
+                },
+                &[def(dst), use_(b), use_(a)],
+            );
+            return dst;
+        }
+        for elem in [Elem::D, Elem::S, Elem::H, Elem::B] {
+            let width = (elem.bits() / 8) as usize;
+            let base = bytes[0];
+            if usize::from(base) % width == 0 {
+                let from_b = base >= 16;
+                let lane = (base % 16) / width as u8;
+                let splat = bytes.iter().enumerate().all(|(index, &byte)| byte == base + (index % width) as u8);
+                if splat {
+                    let src = if from_b { b } else { a };
+                    let dst = self.float();
+                    self.neon(
+                        Neon::DupElem {
+                            arr: Arr::full(elem),
+                            rd: v(0),
+                            rn: v(1),
+                            index: lane,
+                        },
+                        &[def(dst), use_(src)],
+                    );
+                    return dst;
+                }
+            }
+        }
+        if let Some((op, arr, lhs_b, rhs_b)) = match_permute(bytes) {
+            let lhs = if lhs_b { b } else { a };
+            let rhs = if rhs_b { b } else { a };
+            return self.v3(op, arr, lhs, rhs);
         }
         let from_a = bytes.iter().all(|byte| *byte < 16);
         let from_b = bytes.iter().all(|byte| *byte >= 16);

@@ -17,7 +17,7 @@ pub const ALLOCATABLE_FLOATS: [u8; 31] = [
 ];
 pub const SCRATCH_INT: u8 = 17;
 pub const SCRATCH_FLOAT: u8 = 31;
-pub const FUNCTION_ALIGN_BYTES: u64 = 4;
+pub const FUNCTION_ALIGN_BYTES: u64 = 16;
 pub const PERSONALITY: &str = "rust_eh_personality";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -153,10 +153,10 @@ impl Compiler {
         ) {
             return unsupported(format!("encoding: {error}"));
         }
-        let emitted = &self.emitted;
-        if let Err(error) = self.encoder.finish() {
+        if let Err(error) = self.encoder.finish_remap(&mut self.emitted.cfi, &mut self.emitted.calls) {
             return unsupported(format!("encoding: {error}"));
         }
+        let emitted = &self.emitted;
         let mut call_sites = Vec::new();
         if lowered.has_landing_pads {
             for &(start, end, pad) in &emitted.calls {

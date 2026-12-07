@@ -14,6 +14,8 @@ use crate::{FastMap, Files, Outcome, OutputFile};
 
 const GOT_ENTRY_BYTES: u64 = 8;
 const NOTE_DESC_OFFSET: usize = 16;
+const R_X86_64_DTPMOD64: u32 = 16;
+const R_X86_64_TPOFF64: u32 = 18;
 const BUILD_ID_BYTES: usize = 20;
 const EH_HDR_HEADER_BYTES: u64 = 12;
 const EH_HDR_ENTRY_BYTES: u64 = 8;
@@ -140,15 +142,29 @@ impl Patcher<'_, '_> {
                 put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(p) as u64);
                 Some(())
             }
-            R_X86_64_TLSGD => write_i32(bytes, at, self.got(record?.tls_gd)?.wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_TLSGD => {
+                let got = match record.and_then(|r| self.got(r.tls_gd)) {
+                    Some(slot) => slot,
+                    None => self.tls_got_or_new(record?, resolved, true)?,
+                };
+                write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
+            }
             R_X86_64_TLSLD => write_i32(bytes, at, self.got(self.header.tls_ld)?.wrapping_add(a).wrapping_sub(p)),
-            R_X86_64_GOTTPOFF => write_i32(bytes, at, self.got(record?.tp_off)?.wrapping_add(a).wrapping_sub(p)),
+            R_X86_64_GOTTPOFF => {
+                let got = match record.and_then(|r| self.got(r.tp_off)) {
+                    Some(slot) => slot,
+                    None => self.tls_got_or_new(record?, resolved, false)?,
+                };
+                write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))
+            }
             R_X86_64_DTPOFF32 => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tls_start as i64)),
             R_X86_64_DTPOFF64 => {
                 put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tls_start as i64) as u64);
                 Some(())
             }
-            R_X86_64_TPOFF32 if !shared => write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tp_base as i64)),
+            R_X86_64_TPOFF32 if !shared && !self.header.is_shared() => {
+                write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.tp_base as i64))
+            }
             R_X86_64_GOTOFF64 => {
                 put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(self.header.got_start as i64) as u64);
                 Some(())
@@ -169,6 +185,8 @@ struct Patcher<'s, 'a> {
     got_used: std::cell::Cell<u32>,
     assigned: std::cell::RefCell<FastMap<(u64, u64), u32>>,
     new_slots: std::cell::RefCell<Vec<(u32, Resolved, u64)>>,
+    tls_assigned: std::cell::RefCell<FastMap<(u64, u64, bool), u32>>,
+    new_tls_slots: std::cell::RefCell<Vec<(u32, Resolved, bool)>>,
 }
 
 struct Changed<'a> {
@@ -248,6 +266,22 @@ impl<'s, 'a> Patcher<'s, 'a> {
         if slot == state::NONE || slot >= self.header.got_slots {
             return None;
         }
+        Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
+    }
+
+    fn tls_got_or_new(&self, record: SymbolRecord, resolved: Resolved, gd: bool) -> Option<i64> {
+        let slots_needed = if gd { 2u32 } else { 1u32 };
+        let key = (record.hash, record.check, gd);
+        if let Some(&slot) = self.tls_assigned.borrow().get(&key) {
+            return Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64);
+        }
+        let slot = self.got_used.get();
+        if slot + slots_needed > self.header.got_capacity {
+            return None;
+        }
+        self.got_used.set(slot + slots_needed);
+        self.tls_assigned.borrow_mut().insert(key, slot);
+        self.new_tls_slots.borrow_mut().push((slot, resolved, gd));
         Some((self.header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
     }
 
@@ -785,6 +819,14 @@ impl<'s, 'a> Patcher<'s, 'a> {
                     self.trampoline(record.value, record.slot as u64, target, name, patch)?;
                     continue;
                 }
+                if global
+                    && let Some((_, address, _)) = self
+                        .state
+                        .address_by_hash(state::symbol_key(name, b""), state::symbol_check(name, b""))
+                {
+                    self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                    continue;
+                }
                 if sym.kind() == elf::STT_FUNC
                     && let Some(&address) = by_key.get(&(state::symbol_key(name, b""), state::symbol_check(name, b"")))
                     && let Some(&(_, slot)) = old.get(&address)
@@ -910,6 +952,52 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         patch.push_write(at, &value.to_le_bytes());
         if offset != 0 {
             patch.state_edits.push((offset, slot.to_le_bytes().to_vec()));
+        }
+    }
+    let is_shared = patcher.header.is_shared();
+    for (slot, resolved, gd) in patcher.new_tls_slots.borrow().iter().copied() {
+        let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
+        if gd {
+            match resolved {
+                Resolved::Shared { dynsym, .. } => {
+                    patch.dynamics.1.push((at, ((dynsym as u64) << 32) | R_X86_64_DTPMOD64 as u64, 0));
+                    patch
+                        .dynamics
+                        .1
+                        .push((at + GOT_ENTRY_BYTES, ((dynsym as u64) << 32) | R_X86_64_DTPOFF64 as u64, 0));
+                    patch.push_write(at, &[0u8; 16]);
+                }
+                Resolved::Address(value) => {
+                    let offset = value.wrapping_sub(patcher.header.tls_start);
+                    let mut pair = [0u8; 16];
+                    if is_shared {
+                        patch.dynamics.1.push((at, R_X86_64_DTPMOD64 as u64, 0));
+                    } else {
+                        pair[..8].copy_from_slice(&1u64.to_le_bytes());
+                    }
+                    pair[8..16].copy_from_slice(&offset.to_le_bytes());
+                    patch.push_write(at, &pair);
+                }
+                _ => patch.push_write(at, &[0u8; 16]),
+            }
+        } else {
+            match resolved {
+                Resolved::Shared { dynsym, .. } => {
+                    patch.dynamics.1.push((at, ((dynsym as u64) << 32) | R_X86_64_TPOFF64 as u64, 0));
+                    patch.push_write(at, &0u64.to_le_bytes());
+                }
+                Resolved::Address(value) => {
+                    if is_shared {
+                        let offset = value.wrapping_sub(patcher.header.tls_start) as i64;
+                        patch.dynamics.1.push((at, R_X86_64_TPOFF64 as u64, offset));
+                        patch.push_write(at, &0u64.to_le_bytes());
+                    } else {
+                        let offset = value.wrapping_sub(patcher.header.tp_base);
+                        patch.push_write(at, &offset.to_le_bytes());
+                    }
+                }
+                _ => patch.push_write(at, &0u64.to_le_bytes()),
+            }
         }
     }
     patcher.header.got_slots = patcher.got_used.get();
@@ -1051,6 +1139,17 @@ pub fn try_patch(
     if old.header.fingerprint != state::fingerprint(arguments) {
         return Err("link arguments changed".to_string());
     }
+    if old.header.is_shared() != options.shared {
+        return Err("output mode changed".to_string());
+    }
+    let version_script_hash = options
+        .version_script
+        .as_deref()
+        .and_then(|path| files.read(path))
+        .map_or(0, |bytes| state::hash_bytes(&[bytes]));
+    if old.header.version_script_hash != version_script_hash {
+        return Err("version script changed".to_string());
+    }
     if output.identity(&options.output) != Some(old.output_identity) || old.output_identity[0] != old.header.output_bytes {
         return Err("the output changed since the last link".to_string());
     }
@@ -1072,6 +1171,8 @@ pub fn try_patch(
         got_used: std::cell::Cell::new(old.header.got_slots),
         assigned: std::cell::RefCell::new(FastMap::default()),
         new_slots: std::cell::RefCell::new(Vec::new()),
+        tls_assigned: std::cell::RefCell::new(FastMap::default()),
+        new_tls_slots: std::cell::RefCell::new(Vec::new()),
     };
     if !changed.is_empty() {
         let object_bytes = |index: usize| identities[index].0[0];
@@ -1171,5 +1272,63 @@ pub fn try_patch(
         written,
         rehashed,
         state: edits,
+    })
+}
+
+pub struct DeltaPatch {
+    pub written: u64,
+    pub trampolines: usize,
+    pub state_edits: Vec<(u64, Vec<u8>)>,
+}
+
+pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) -> Result<DeltaPatch, String> {
+    let old = State::parse(state_bytes).ok_or("state from a previous link is unreadable")?;
+    if image.len() as u64 != old.header.output_bytes {
+        return Err("image size does not match state".to_string());
+    }
+    let parsed = Object::parse(0, delta_object).map_err(|what| format!("delta object: {what}"))?;
+    let sections = parsed.sections.len() as u32;
+    let mut patcher = Patcher {
+        state: &old,
+        header: old.header,
+        got_used: std::cell::Cell::new(old.header.got_slots),
+        assigned: std::cell::RefCell::new(FastMap::default()),
+        new_slots: std::cell::RefCell::new(Vec::new()),
+        tls_assigned: std::cell::RefCell::new(FastMap::default()),
+        new_tls_slots: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut entries = vec![Changed {
+        object: parsed,
+        record: state::ObjectRecord {
+            interface: 0,
+            sections,
+            eh_start: 0,
+            eh_layout: 0,
+            placed_first: 0,
+            placed_count: 0,
+            groups_first: 0,
+            groups_count: 0,
+            functions_first: 0,
+            functions_count: 0,
+        },
+        path: "<delta>".to_string(),
+        live: Vec::new(),
+        addresses: Vec::new(),
+        kept: Vec::new(),
+        old_functions: Vec::new(),
+        reused: Vec::new(),
+    }];
+    let mut patch = build(&mut patcher, &mut entries)?;
+    apply_patch(&mut patcher, &mut patch, image)?;
+    let written = patch.writes.iter().map(|&(_, _, len)| len as u64).sum::<u64>()
+        + ((patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES) as u64
+        + patch.fdes.len() as u64 * EH_HDR_ENTRY_BYTES;
+    let trampolines = patch.trampolines.len();
+    let mut state_edits = vec![old.header_edit(&patcher.header)];
+    state_edits.extend(patch.state_edits);
+    Ok(DeltaPatch {
+        written,
+        trampolines,
+        state_edits,
     })
 }

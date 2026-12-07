@@ -512,6 +512,10 @@ pub enum Neon {
         rd: Reg,
         imm8: u8,
     },
+    MoviB {
+        rd: Reg,
+        imm8: u8,
+    },
     Aes {
         op: AesOp,
         rd: Reg,
@@ -723,6 +727,10 @@ impl Neon {
                 let imm8 = u32::from(imm8);
                 Ok(0x6f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
             }
+            Neon::MoviB { rd, imm8 } => {
+                let imm8 = u32::from(imm8);
+                Ok(0x4f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
+            }
         }
     }
 
@@ -850,6 +858,7 @@ impl Neon {
                 }
                 format!("movi {}.2d, #{value:#x}", rd.vector_name('v'))
             }
+            Neon::MoviB { rd, imm8 } => format!("movi {}.16b, #{imm8:#x}", rd.vector_name('v')),
         }
     }
 
@@ -915,6 +924,7 @@ impl Neon {
                 from,
             },
             Neon::Movi { rd, imm8 } => Neon::Movi { rd: g(rd), imm8 },
+            Neon::MoviB { rd, imm8 } => Neon::MoviB { rd: g(rd), imm8 },
             Neon::Aes { op, rd, rn } => Neon::Aes { op, rd: g(rd), rn: g(rn) },
             Neon::Sha { op, rd, rn, rm } => Neon::Sha {
                 op,
@@ -950,7 +960,7 @@ impl Neon {
         let g = |rng: &mut Rng| if rng.chance(1, 8) { Reg::ZR } else { Reg::x(rng.below(31) as u8) };
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
-        match rng.below(12) {
+        match rng.below(14) {
             10 => match rng.below(4) {
                 0 => Neon::Aes {
                     op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
@@ -1092,6 +1102,10 @@ impl Neon {
                     from,
                 }
             }
+            12 => Neon::MoviB {
+                rd: v(rng),
+                imm8: rng.next_u64() as u8,
+            },
             _ => Neon::Movi {
                 rd: v(rng),
                 imm8: rng.next_u64() as u8,

@@ -786,6 +786,37 @@ impl Lower<'_> {
                             None
                         };
                         if let Some(other) = other {
+                            if let Some(InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: bargs,
+                            }) = self.defining(other).copied()
+                                && self.value_type(bargs[0]) == cmp_ty
+                            {
+                                let bit_src = [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, c)| {
+                                    let imm = self.const_of(c)?;
+                                    let mask = (imm & zero_mask) as u64;
+                                    if mask.is_power_of_two() && mask.trailing_zeros() < cmp_ty.bits() {
+                                        Some((v, mask.trailing_zeros() as u8))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if let Some((src, bit)) = bit_src {
+                                    self.deferred[resolved.index()] = false;
+                                    let rt = self.get_one(src)?;
+                                    let taken = self.block_target(then_dest, false)?;
+                                    let not_taken = self.block_target(else_dest, false)?;
+                                    self.push(MInst::TbzJump {
+                                        nonzero: cc == IntCC::Ne,
+                                        rt: Reg::Virtual(rt),
+                                        bit,
+                                        taken,
+                                        not_taken,
+                                    });
+                                    self.end();
+                                    return Ok(());
+                                }
+                            }
                             self.deferred[resolved.index()] = false;
                             let rt = self.get_one(other)?;
                             let taken = self.block_target(then_dest, false)?;
@@ -800,9 +831,48 @@ impl Lower<'_> {
                             self.end();
                             return Ok(());
                         }
+                        let bit_eq = [(args[0], args[1]), (args[1], args[0])].into_iter().find_map(|(val, c)| {
+                            let imm = self.const_of(c)?;
+                            let mask = (imm & zero_mask) as u64;
+                            if !mask.is_power_of_two() || mask.trailing_zeros() >= cmp_ty.bits() {
+                                return None;
+                            }
+                            let InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: bargs,
+                            } = self.defining(val).copied()?
+                            else {
+                                return None;
+                            };
+                            if self.value_type(bargs[0]) != cmp_ty {
+                                return None;
+                            }
+                            [(bargs[0], bargs[1]), (bargs[1], bargs[0])].into_iter().find_map(|(v, bc)| {
+                                let bimm = self.const_of(bc)?;
+                                if (bimm & zero_mask) as u64 == mask {
+                                    Some((v, mask.trailing_zeros() as u8))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        if let Some((src, bit)) = bit_eq {
+                            self.deferred[resolved.index()] = false;
+                            let rt = self.get_one(src)?;
+                            let taken = self.block_target(then_dest, false)?;
+                            let not_taken = self.block_target(else_dest, false)?;
+                            self.push(MInst::TbzJump {
+                                nonzero: cc == IntCC::Eq,
+                                rt: Reg::Virtual(rt),
+                                bit,
+                                taken,
+                                not_taken,
+                            });
+                            self.end();
+                            return Ok(());
+                        }
                     }
-                    if self.body.insts.len() <= 2048
-                        && matches!(cc, IntCC::Slt | IntCC::Sge)
+                    if matches!(cc, IntCC::Slt | IntCC::Sge)
                         && matches!(cmp_ty, Type::I32 | Type::I64)
                         && self.const_of(args[1]).is_some_and(|imm| imm & cmp_ty.mask() == 0)
                     {
@@ -943,6 +1013,25 @@ impl Lower<'_> {
         }
         let size = size_of(ty);
         let bits = ty.bits() as u8;
+        if op == UnaryOp::Ineg
+            && let Some(Fused::Mneg { a, b }) = self.fused[inst.index()]
+        {
+            let dst = self.result(inst, 0).one();
+            let a = self.get_one(a)?;
+            let b = self.get_one(b)?;
+            self.op(
+                Inst::MulAdd {
+                    op: MulOp::Msub,
+                    size,
+                    rd: x(0),
+                    rn: x(1),
+                    rm: x(2),
+                    ra: Hw::ZR,
+                },
+                &[def(dst), use_(a), use_(b)],
+            );
+            return Ok(());
+        }
         let src = self.get_one(arg)?;
         let dst = self.result(inst, 0).one();
         match op {
@@ -1295,6 +1384,22 @@ impl Lower<'_> {
                             ra: x(3),
                         },
                         &[def(dst), use_(a), use_(b), use_(c)],
+                    );
+                    return Ok(());
+                }
+                Fused::Mneg { a, b } => {
+                    let a = self.get_one(a)?;
+                    let b = self.get_one(b)?;
+                    self.op(
+                        Inst::MulAdd {
+                            op: MulOp::Msub,
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            ra: Hw::ZR,
+                        },
+                        &[def(dst), use_(a), use_(b)],
                     );
                     return Ok(());
                 }
