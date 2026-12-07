@@ -101,7 +101,8 @@ impl CodegenBackend for NanorustBackend {
             thin_lto_supported: sess.opts.cg.lto == rustc_session::config::LtoCli::Thin
                 || (sess.opts.cg.lto == rustc_session::config::LtoCli::Unspecified
                     && sess.opts.optimize != rustc_session::config::OptLevel::No
-                    && sess.opts.incremental.is_none()),
+                    && sess.opts.incremental.is_none()
+                    && sess.opts.crate_name.as_deref() != Some("build_script_build")),
         }
     }
 

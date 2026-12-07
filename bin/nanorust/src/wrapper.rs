@@ -1529,11 +1529,25 @@ fn host_speed(args: &[String]) -> Option<Vec<String>> {
     let mut rewritten = args.to_vec();
     rewritten.push("-C".to_string());
     rewritten.push(format!("opt-level={HOST_OPT_LEVEL}"));
+    if invocation.codegen_option("lto").is_none() {
+        rewritten.push("-C".to_string());
+        rewritten.push("lto=off".to_string());
+    }
     if invocation.codegen_option("debug-assertions").is_none() {
         rewritten.push("-C".to_string());
         rewritten.push("debug-assertions=on".to_string());
     }
     Some(rewritten)
+}
+
+fn disable_incremental_linker(invocation: &Invocation) -> bool {
+    if std::env::var_os("NANORUST_LD_INCREMENTAL").is_some() {
+        return false;
+    }
+    let optimized = invocation
+        .codegen_option("opt-level")
+        .is_some_and(|level| !level.is_empty() && level != "0");
+    invocation.incremental.is_none() || invocation.is_build_script() || invocation.is_proc_macro() || optimized
 }
 
 pub const IR_ONLY_EXIT: i32 = 101;
@@ -1848,6 +1862,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 .filter(|ws| store.ws_alias_allowed(ws, prepared.roots.get(Root::Target)))
                 .and_then(|ws| store.ensure_ws_alias(ws).ok().map(|alias| (ws.to_string(), alias)));
             let mut alias_env: Vec<(&str, String)> = Vec::new();
+            if disable_incremental_linker(&invocation) {
+                alias_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
+            }
             let mut compile_extra = extra.clone();
             if let Some((ws, alias)) = &ws_alias {
                 compile_extra.push(format!("--remap-path-prefix={alias}={REMAPPED_WS}"));
@@ -1949,12 +1966,16 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             0
         }
         (Err(reason), _) => {
+            let mut extra_env: Vec<(&str, String)> = Vec::new();
+            if disable_incremental_linker(&invocation) {
+                extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
+            }
             let compiled = compile(
                 rustc,
                 args,
                 &llvm_args,
                 &extra,
-                &[],
+                &extra_env,
                 None,
                 &choice,
                 backend_argument.as_deref(),
