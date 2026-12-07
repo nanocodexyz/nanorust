@@ -354,7 +354,7 @@ fn expand_one(
             if items.is_empty() {
                 return Some("Vec::new()".to_string());
             }
-            let mut out = format!("{{ let mut __nr_v = Vec::with_capacity({}usize);", items.len());
+            let mut out = "{ let mut __nr_v = Vec::new();".to_string();
             for item in items {
                 out.push_str(&format!(" __nr_v.push({item});"));
             }

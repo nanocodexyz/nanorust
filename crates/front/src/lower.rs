@@ -1347,22 +1347,26 @@ impl<'a> Lower<'a> {
         for step in 0..adj.derefs {
             if adj.overloaded & (1 << step) != 0 {
                 let mutable = want_mut;
-                let Some(method) = self
-                    .world
-                    .lang_def(if mutable { "deref_mut" } else { "deref" })
-                    .and_then(|trait_def| self.world.trait_method(trait_def, if mutable { "deref_mut" } else { "deref" }))
-                else {
-                    return unsupported("Deref lang item", expr);
-                };
                 let Some((target, _)) = self.world.deref_target(cur_ty) else {
                     return unsupported("Deref target", expr);
                 };
                 let addr = self.place_addr(place, cur_ty, expr)?;
-                let self_ref = self.world.tys.reference(cur_ty, mutable);
-                let target_ref = self.world.tys.reference(target, mutable);
-                let args = self.world.tys.tuple(&[cur_ty]);
-                let abi = self.abi_for(method, args, expr)?;
-                let result = self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?;
+                let result = if let Some(inlined) = self.try_inline_deref(addr, cur_ty, target)? {
+                    inlined
+                } else {
+                    let Some(method) = self
+                        .world
+                        .lang_def(if mutable { "deref_mut" } else { "deref" })
+                        .and_then(|trait_def| self.world.trait_method(trait_def, if mutable { "deref_mut" } else { "deref" }))
+                    else {
+                        return unsupported("Deref lang item", expr);
+                    };
+                    let self_ref = self.world.tys.reference(cur_ty, mutable);
+                    let target_ref = self.world.tys.reference(target, mutable);
+                    let args = self.world.tys.tuple(&[cur_ty]);
+                    let abi = self.abi_for(method, args, expr)?;
+                    self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                };
                 if self.dead() {
                     return Ok(V::Zst);
                 }
@@ -1488,19 +1492,23 @@ impl<'a> Lower<'a> {
             }
             let value = if overloaded {
                 let mutable = adj.autoref == 2 || self.want_mut;
-                let Some(method) = self.world.lang_def(if mutable { "deref_mut" } else { "deref" }) else {
-                    return unsupported("Deref lang item", expr);
-                };
-                let method = match self.world.trait_method(method, if mutable { "deref_mut" } else { "deref" }) {
-                    Some(item) => item,
-                    None => method,
-                };
                 let addr = self.place_addr(place, ty, expr)?;
-                let self_ref = self.world.tys.reference(ty, mutable);
-                let target_ref = self.world.tys.reference(pointee, mutable);
-                let args = self.world.tys.tuple(&[ty]);
-                let abi = self.abi_for(method, args, expr)?;
-                self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                if let Some(inlined) = self.try_inline_deref(addr, ty, pointee)? {
+                    inlined
+                } else {
+                    let Some(method) = self.world.lang_def(if mutable { "deref_mut" } else { "deref" }) else {
+                        return unsupported("Deref lang item", expr);
+                    };
+                    let method = match self.world.trait_method(method, if mutable { "deref_mut" } else { "deref" }) {
+                        Some(item) => item,
+                        None => method,
+                    };
+                    let self_ref = self.world.tys.reference(ty, mutable);
+                    let target_ref = self.world.tys.reference(pointee, mutable);
+                    let args = self.world.tys.tuple(&[ty]);
+                    let abi = self.abi_for(method, args, expr)?;
+                    self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                }
             } else {
                 self.read(place, ty)?
             };
@@ -1653,21 +1661,25 @@ impl<'a> Lower<'a> {
                 if let Res::Def(deref_def) = self.t.res(expr) {
                     let mutable = self.want_mut;
                     let (place, base_ty) = self.adjusted_place(inner)?;
-                    let method = if mutable {
-                        self.world
-                            .lang_def("deref_mut")
-                            .and_then(|trait_def| self.world.trait_method(trait_def, "deref_mut"))
-                            .ok_or(Error::Unsupported("DerefMut lang item", expr))?
-                    } else {
-                        deref_def
-                    };
                     let pointee = self.node_ty(expr);
                     let addr = self.place_addr(place, base_ty, expr)?;
-                    let self_ref = self.world.tys.reference(base_ty, mutable);
-                    let target_ref = self.world.tys.reference(pointee, mutable);
-                    let args = self.world.tys.tuple(&[base_ty]);
-                    let abi = self.abi_for(method, args, expr)?;
-                    let result = self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?;
+                    let result = if let Some(inlined) = self.try_inline_deref(addr, base_ty, pointee)? {
+                        inlined
+                    } else {
+                        let method = if mutable {
+                            self.world
+                                .lang_def("deref_mut")
+                                .and_then(|trait_def| self.world.trait_method(trait_def, "deref_mut"))
+                                .ok_or(Error::Unsupported("DerefMut lang item", expr))?
+                        } else {
+                            deref_def
+                        };
+                        let self_ref = self.world.tys.reference(base_ty, mutable);
+                        let target_ref = self.world.tys.reference(pointee, mutable);
+                        let args = self.world.tys.tuple(&[base_ty]);
+                        let abi = self.abi_for(method, args, expr)?;
+                        self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                    };
                     if self.dead() {
                         return Ok(Place::Zst);
                     }
@@ -3166,8 +3178,27 @@ impl<'a> Lower<'a> {
                 self.release_held(&held);
             }
             let args = self.node_args(expr);
-            let abi = self.abi_for(def, args, expr)?;
-            return self.call_args(&abi, &values, ty);
+            match self.abi_for(def, args, expr) {
+                Ok(abi) => return self.call_args(&abi, &values, ty),
+                Err(Error::Missing(_)) if op == "!=" && self.world.name(def) == "ne" => {
+                    let parent = self.world.def_parent[def as usize];
+                    if parent != NONE
+                        && self.world.kind(parent) == DefKind::Trait
+                        && let Some(eq_def) = self.world.trait_method(parent, "eq")
+                    {
+                        let eq_abi = self.abi_for(eq_def, args, expr)?;
+                        let eq_val = self.call_args(&eq_abi, &values, ty)?;
+                        if self.dead() {
+                            return Ok(V::Zst);
+                        }
+                        let b = self.scalar(eq_val, Tys::BOOL)?;
+                        let one = self.b.iconst(Type::I8, 1);
+                        return Ok(V::Scalar(self.b.binary(BinaryOp::Bxor, b, one)));
+                    }
+                    return self.abi_for(def, args, expr).and_then(|abi| self.call_args(&abi, &values, ty));
+                }
+                Err(e) => return Err(e),
+            }
         }
         if op == "&&" || op == "||" {
             let lhs = self.operand(children[0])?;
@@ -3511,6 +3542,9 @@ impl<'a> Lower<'a> {
                 }
                 self.release_held(&held);
                 let args = self.node_args(callee);
+                if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
+                    return Ok(val);
+                }
                 let abi = self.abi_for(def, args, expr)?;
                 if abi.args.len() == values.len() + 1 {
                     let location = self.location(expr)?;
@@ -4077,6 +4111,9 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         if let Some(val) = self.try_option_result_intrinsic(def, &values, expr)? {
+            return Ok(val);
+        }
+        if let Some(val) = self.try_vec_or_string_method(def, &values, ty)? {
             return Ok(val);
         }
         let abi = self.abi_for(def, args, expr)?;
@@ -5351,11 +5388,15 @@ impl<'a> Lower<'a> {
         let vec_ref_mut = self.world.tys.reference(vec_ty, true);
         let slice_ty = self.world.tys.slice(elem_ty);
         let slice_ref_mut = self.world.tys.reference(slice_ty, true);
-        let deref_mut_trait = self.world.lang_def("deref_mut").ok_or(Error::Unsupported("DerefMut", expr))?;
-        let deref_mut_fn = self.world.trait_method(deref_mut_trait, "deref_mut").unwrap_or(deref_mut_trait);
-        let dm_args = self.world.tys.tuple(&[vec_ty]);
-        let dm_abi = self.abi_for(deref_mut_fn, dm_args, expr)?;
-        let slice_val = self.call_args(&dm_abi, &[(V::Scalar(vec_addr), vec_ref_mut)], slice_ref_mut)?;
+        let slice_val = if let Some(inlined) = self.try_inline_deref(vec_addr, vec_ty, slice_ty)? {
+            inlined
+        } else {
+            let deref_mut_trait = self.world.lang_def("deref_mut").ok_or(Error::Unsupported("DerefMut", expr))?;
+            let deref_mut_fn = self.world.trait_method(deref_mut_trait, "deref_mut").unwrap_or(deref_mut_trait);
+            let dm_args = self.world.tys.tuple(&[vec_ty]);
+            let dm_abi = self.abi_for(deref_mut_fn, dm_args, expr)?;
+            self.call_args(&dm_abi, &[(V::Scalar(vec_addr), vec_ref_mut)], slice_ref_mut)?
+        };
         let V::Pair(ptr, len) = slice_val else {
             return unsupported("Vec::retain slice", expr);
         };
@@ -5853,11 +5894,15 @@ impl<'a> Lower<'a> {
                 .next()
                 .map(|(d, _)| d)
                 .ok_or(Error::Unsupported("Vec::push", expr))?;
-            let new_args = self.world.tys.tuple(&[out_item_ty]);
-            let new_abi = self.abi_for(new_def, new_args, expr)?;
             let push_args = self.world.tys.tuple(&vec_args);
             let push_abi = self.abi_for(push_def, push_args, expr)?;
-            let vec_val = self.call_args(&new_abi, &[], ret_ty)?;
+            let vec_val = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], ret_ty, expr)? {
+                inlined
+            } else {
+                let new_args = self.world.tys.tuple(&[out_item_ty]);
+                let new_abi = self.abi_for(new_def, new_args, expr)?;
+                self.call_args(&new_abi, &[], ret_ty)?
+            };
             let vec_place = self.spill(vec_val, ret_ty)?;
             let vec_addr = self.place_addr(vec_place, ret_ty, expr)?;
             let vec_ref = self.world.tys.reference(ret_ty, true);
@@ -5882,9 +5927,13 @@ impl<'a> Lower<'a> {
                 .next()
                 .map(|(d, _)| d)
                 .ok_or(Error::Unsupported("String::push", expr))?;
-            let new_abi = self.abi_for(new_def, Tys::UNIT, expr)?;
             let push_abi = self.abi_for(push_def, Tys::UNIT, expr)?;
-            let sval = self.call_args(&new_abi, &[], ret_ty)?;
+            let sval = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], ret_ty, expr)? {
+                inlined
+            } else {
+                let new_abi = self.abi_for(new_def, Tys::UNIT, expr)?;
+                self.call_args(&new_abi, &[], ret_ty)?
+            };
             let splace = self.spill(sval, ret_ty)?;
             let saddr = self.place_addr(splace, ret_ty, expr)?;
             let sref = self.world.tys.reference(ret_ty, true);
@@ -6311,16 +6360,20 @@ impl<'a> Lower<'a> {
                     } else if self.world.tys.kind(cur_ty) == K::Adt {
                         let sp = self.spill(cur_val, cur_ty)?;
                         let sa = self.place_addr(sp, cur_ty, expr)?;
-                        let deref_fn = self
-                            .world
-                            .lang_def("deref")
-                            .and_then(|d| self.world.trait_method(d, "deref"))
-                            .ok_or(Error::Unsupported("Deref", expr))?;
-                        let dargs = self.world.tys.tuple(&[cur_ty]);
-                        let dabi = self.abi_for(deref_fn, dargs, expr)?;
                         let str_ref = self.world.tys.reference(Tys::STR, false);
-                        let cref = self.world.tys.reference(cur_ty, false);
-                        let sv = self.call_args(&dabi, &[(V::Scalar(sa), cref)], str_ref)?;
+                        let sv = if let Some(inlined) = self.try_inline_deref(sa, cur_ty, Tys::STR)? {
+                            inlined
+                        } else {
+                            let deref_fn = self
+                                .world
+                                .lang_def("deref")
+                                .and_then(|d| self.world.trait_method(d, "deref"))
+                                .ok_or(Error::Unsupported("Deref", expr))?;
+                            let dargs = self.world.tys.tuple(&[cur_ty]);
+                            let dabi = self.abi_for(deref_fn, dargs, expr)?;
+                            let cref = self.world.tys.reference(cur_ty, false);
+                            self.call_args(&dabi, &[(V::Scalar(sa), cref)], str_ref)?
+                        };
                         let _ = self.call_args(push_abi, &[(V::Scalar(*saddr), *sref), (sv, str_ref)], Tys::UNIT)?;
                         if self.needs_drop(cur_ty)? {
                             let pad = self.cleanup_pad()?;
@@ -7210,6 +7263,190 @@ impl<'a> Lower<'a> {
             return unsupported("Option/Result layout without a tag", expr);
         };
         Ok(Some(V::Scalar(test)))
+    }
+
+    fn vec_field_offsets(&mut self, ty: Ty) -> R<Option<(u64, u64, u64, Ty)>> {
+        let mut cur = ty;
+        let mut base = 0u64;
+        if self.world.tys.kind(cur) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(cur);
+        if self.world.prelude_def("String", true) == Some(adt) {
+            self.world.load_adt(adt);
+            let (lay, ftys) = self.field_layout(cur, NONE)?;
+            let fields = self.world.def_fields[adt as usize].clone();
+            let Some(idx) = fields.iter().position(|f| self.world.syms.str(f.name) == "vec") else {
+                return Ok(None);
+            };
+            base += lay.offsets[idx];
+            cur = ftys[idx];
+        }
+        if self.world.tys.kind(cur) != K::Adt {
+            return Ok(None);
+        }
+        let vec_def = self.world.tys.a(cur);
+        if self.world.prelude_def("Vec", true) != Some(vec_def) {
+            return Ok(None);
+        }
+        let vec_args = self.world.tys.args_of(cur);
+        let Some(&elem_ty) = vec_args.first() else {
+            return Ok(None);
+        };
+        self.world.load_adt(vec_def);
+        let (vlay, vftys) = self.field_layout(cur, NONE)?;
+        if vlay.size != 24 {
+            return Ok(None);
+        }
+        let vfields = self.world.def_fields[vec_def as usize].clone();
+        let Some(len_idx) = vfields.iter().position(|f| self.world.syms.str(f.name) == "len") else {
+            return Ok(None);
+        };
+        let Some(buf_idx) = vfields.iter().position(|f| self.world.syms.str(f.name) == "buf") else {
+            return Ok(None);
+        };
+        let len_off = base + vlay.offsets[len_idx];
+        let mut buf_ty = vftys[buf_idx];
+        let mut buf_off = base + vlay.offsets[buf_idx];
+        let mut ptr_off = None;
+        let mut cap_off = None;
+        for _ in 0..4 {
+            if self.world.tys.kind(buf_ty) != K::Adt {
+                break;
+            }
+            let bdef = self.world.tys.a(buf_ty);
+            self.world.load_adt(bdef);
+            let (blay, bftys) = self.field_layout(buf_ty, NONE)?;
+            let bfields = self.world.def_fields[bdef as usize].clone();
+            if let Some(inner_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "inner") {
+                buf_off += blay.offsets[inner_idx];
+                buf_ty = bftys[inner_idx];
+                continue;
+            }
+            if let Some(p_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "ptr") {
+                ptr_off = Some(buf_off + blay.offsets[p_idx]);
+            }
+            if let Some(c_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "cap") {
+                cap_off = Some(buf_off + blay.offsets[c_idx]);
+            }
+            break;
+        }
+        let (Some(ptr_off), Some(cap_off)) = (ptr_off, cap_off) else {
+            return Ok(None);
+        };
+        if ptr_off + 8 > base + vlay.size || cap_off + 8 > base + vlay.size || len_off + 8 > base + vlay.size {
+            return Ok(None);
+        }
+        Ok(Some((ptr_off, cap_off, len_off, elem_ty)))
+    }
+
+    fn try_inline_deref(&mut self, addr: Value, cur_ty: Ty, target: Ty) -> R<Option<V>> {
+        let target_kind = self.world.tys.kind(target);
+        if matches!(target_kind, K::Slice | K::Str)
+            && let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(cur_ty)?
+        {
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+            let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+            return Ok(Some(V::Pair(ptr, len)));
+        }
+        if self.world.tys.kind(cur_ty) == K::Adt && self.world.prelude_def("Box", true) == Some(self.world.tys.a(cur_ty)) {
+            let lay = self.lay(cur_ty)?;
+            if matches!(lay.repr, Repr::Scalar(_)) {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
+                return Ok(Some(V::Scalar(ptr)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_vec_or_string_ctor(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if !self.world.ext.def_src.contains_key(&def) {
+            return Ok(None);
+        }
+        let name = self.world.name(def).to_string();
+        if name == "new" && values.is_empty() {
+            let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(ret_ty)? else {
+                return Ok(None);
+            };
+            let elem_lay = self.lay(elem_ty)?;
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size, lay.align)?;
+            let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
+            let zero = self.b.iconst(Type::I64, 0);
+            self.b.store(MemFlags::aligned(8), dangling, slot, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), zero, slot, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), zero, slot, len_off as i32);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        if name == "with_capacity" && values.len() == 1 {
+            let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(ret_ty)? else {
+                return Ok(None);
+            };
+            let args = self.node_args(self.src.children(expr)[0]);
+            if self.world.ext_mono(def, if args.is_none() { Tys::UNIT } else { args }).is_some() {
+                return Ok(None);
+            }
+            let reserve_methods = self.world.ext_methods(ret_ty, "reserve", true);
+            if let Some(&(reserve_def, _)) = reserve_methods.first() {
+                let vec_args = if self.world.tys.kind(ret_ty) == K::Adt {
+                    let list = self.world.tys.args_of(ret_ty).to_vec();
+                    self.world.tys.tuple(&list)
+                } else {
+                    Tys::UNIT
+                };
+                if let Ok(reserve_abi) = self.abi_for(reserve_def, vec_args, expr) {
+                    let elem_lay = self.lay(elem_ty)?;
+                    let lay = self.lay(ret_ty)?;
+                    let slot = self.slot(lay.size, lay.align)?;
+                    let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
+                    let zero = self.b.iconst(Type::I64, 0);
+                    self.b.store(MemFlags::aligned(8), dangling, slot, ptr_off as i32);
+                    self.b.store(MemFlags::aligned(8), zero, slot, cap_off as i32);
+                    self.b.store(MemFlags::aligned(8), zero, slot, len_off as i32);
+                    let ref_mut = self.world.tys.reference(ret_ty, true);
+                    let _ = self.call_args(&reserve_abi, &[(V::Scalar(slot), ref_mut), values[0]], Tys::UNIT)?;
+                    return self.canonical_owned(slot, ret_ty).map(Some);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_vec_or_string_method(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        if values.len() != 1 || !self.world.ext.def_src.contains_key(&def) {
+            return Ok(None);
+        }
+        let recv_ty = values[0].1;
+        if !self.world.tys.kind(recv_ty).is_ref() {
+            return Ok(None);
+        }
+        let inner_ty = self.world.tys.inner(recv_ty);
+        let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(inner_ty)? else {
+            return Ok(None);
+        };
+        let name = self.world.name(def).to_string();
+        let addr = self.scalar(values[0].0, recv_ty)?;
+        match name.as_str() {
+            "len" if ret_ty == Tys::USIZE => {
+                let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+                Ok(Some(V::Scalar(len)))
+            }
+            "is_empty" if ret_ty == Tys::BOOL => {
+                let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+                let zero = self.b.iconst(Type::I64, 0);
+                Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, len, zero))))
+            }
+            "as_ptr" | "as_mut_ptr" if self.world.tys.kind(ret_ty).is_ptr() => {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+                Ok(Some(V::Scalar(ptr)))
+            }
+            "as_slice" | "as_mut_slice" | "as_str" | "as_bytes" | "deref" | "deref_mut" if self.world.tys.kind(ret_ty).is_ref() => {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+                let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+                Ok(Some(V::Pair(ptr, len)))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<FnAbi> {

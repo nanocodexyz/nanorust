@@ -731,6 +731,50 @@ impl World {
         Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
     }
 
+    pub fn ext_def_projections(&mut self, def: u32) -> Vec<(u128, String, Vec<Ty>, Ty)> {
+        let mut out = Vec::new();
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return out;
+        };
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(row);
+        if generics == NONE {
+            return out;
+        }
+        let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
+        for item in preds {
+            let (_, pid) = untag(item);
+            let pid = pid as usize;
+            if rec.u8(S::PredKind, pid) != schema::Pred::Projection as u8 {
+                continue;
+            }
+            let assoc_row = rec.u32(S::PredDef, pid);
+            let Some(assoc_def) = self.def_for_hash(rec.def_hash(assoc_row)) else {
+                continue;
+            };
+            let trait_def = self.def_parent[assoc_def as usize];
+            if trait_def == NONE {
+                continue;
+            }
+            let Some(&trait_hash) = self.def_hash.get(&trait_def) else {
+                continue;
+            };
+            let assoc_name = self.name(assoc_def).to_string();
+            let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pid)) else {
+                continue;
+            };
+            let (ttag, tid) = untag(rec.u32(S::PredTerm, pid));
+            if ttag != TAG_TY {
+                continue;
+            }
+            let Some(term_ty) = self.rec_ty(rec_id, tid) else {
+                continue;
+            };
+            out.push((trait_hash, assoc_name, pred_args, term_ty));
+        }
+        out
+    }
+
     pub fn ext_def_ty(&mut self, def: u32) -> Ty {
         let ty = self.def_ty[def as usize];
         if !ty.is_none() {
