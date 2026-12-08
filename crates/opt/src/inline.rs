@@ -19,7 +19,7 @@ pub const INLINE_SCC_COST_MAX: u32 = 75;
 pub const INLINE_SCC_LOOP_COST_MAX: u32 = 110;
 pub const INLINE_SCC_MEMBERS_MAX: usize = 16;
 pub const INLINE_SCC_SITES_MAX: usize = 4;
-pub const INLINE_COLD_INSTS_MAX: usize = 8;
+pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 6_000;
 pub const CALLER_GROWTH_FACTOR: usize = 3;
@@ -1357,7 +1357,9 @@ fn should_inline(
     if callee_function.target_features & !caller_function.target_features != 0 || callee_function.inline == nanorust_ir::InlineHint::Never {
         return false;
     }
-    if callee_function.cold && callee_function.inline != nanorust_ir::InlineHint::Always {
+    if (callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
+        && callee_function.inline != nanorust_ir::InlineHint::Always
+    {
         return false;
     }
     if callee_function.inline != nanorust_ir::InlineHint::Always && is_diverging(callee_body) {
@@ -1371,7 +1373,8 @@ fn should_inline(
         return total_insts <= INLINE_COLD_INSTS_MAX && !has_any_call(callee_body);
     }
     let raw_cost = source.cost(callee);
-    let single = graph.sites[callee.index()] == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
+    let sites = graph.sites[callee.index()];
+    let single = sites == 1 && !graph.address_taken[callee.index()] && module.func(callee).linkage == Linkage::Local;
     let invoke_penalty = if is_invoke {
         let unwind_calls = count_unwinding_calls(callee_body, nounwind);
         if !single && !in_loop && unwind_calls >= 3 && callee_function.inline != nanorust_ir::InlineHint::Always {
@@ -1387,9 +1390,16 @@ fn should_inline(
         return cost <= scc_limit;
     }
     if !single && !in_loop {
+        if callee_function.inline != nanorust_ir::InlineHint::Always
+            && total_insts > 24
+            && callee_function.name.contains("drop_in_place")
+            && has_any_call(callee_body)
+        {
+            return false;
+        }
         let inst_cap = match callee_function.inline {
-            nanorust_ir::InlineHint::None => Some(INLINE_MULTI_SITE_INSTS_MAX),
-            nanorust_ir::InlineHint::Hint => Some(INLINE_MULTI_SITE_HINT_INSTS_MAX),
+            nanorust_ir::InlineHint::None => Some(if sites >= 8 { 96 } else { INLINE_MULTI_SITE_INSTS_MAX }),
+            nanorust_ir::InlineHint::Hint => Some(if sites >= 12 { 160 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
             nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
         };
         if let Some(cap) = inst_cap
@@ -1410,7 +1420,13 @@ fn should_inline(
         nanorust_ir::InlineHint::None => INLINE_COST_MAX,
         nanorust_ir::InlineHint::Never => return false,
     };
-    let limit = if in_loop { base_limit.saturating_mul(2) } else { base_limit };
+    let limit = if in_loop {
+        base_limit.saturating_mul(2)
+    } else if !single && sites >= 8 && callee_function.inline != nanorust_ir::InlineHint::Always {
+        base_limit.saturating_mul(2) / 3
+    } else {
+        base_limit
+    };
     if cost <= limit {
         return true;
     }

@@ -8,17 +8,82 @@ pub const THREAD_INSTS_MAX: usize = 12;
 pub const THREAD_COPIES_MAX: usize = 128;
 pub const FACT_DEPTH_MAX: u32 = 8;
 
-fn is_cold_symbol(name: &str) -> bool {
+pub(crate) fn is_cold_symbol(name: &str) -> bool {
     name == "_Unwind_Resume"
         || name == "abort"
         || name == "rust_panic"
         || name.contains("panicking")
         || name.contains("panic_bounds_check")
+        || name.contains("panic_fmt")
+        || name.contains("panic_str")
+        || name.contains("panic_explicit")
+        || name.contains("panic_nounwind")
+        || name.contains("panic_cold")
+        || name.contains("panic_const")
+        || name.contains("panic_in_cleanup")
+        || name.contains("panic_cannot_unwind")
+        || name.contains("begin_panic")
+        || name.contains("rust_begin_unwind")
+        || name.contains("__rust_start_panic")
+        || name.contains("assert_failed")
+        || name.contains("assert_matches_failed")
+        || name.contains("abort_internal")
         || name.contains("slice_index_fail")
+        || name.contains("slice_start_index_len_fail")
+        || name.contains("slice_end_index_len_fail")
+        || name.contains("slice_index_order_fail")
+        || name.contains("slice_error_fail")
         || name.contains("unwrap_failed")
         || name.contains("expect_failed")
         || name.contains("capacity_overflow")
         || name.contains("handle_alloc_error")
+        || name.contains("handle_error")
+        || (name.contains("RangeError") && name.contains("report"))
+}
+
+struct ColdScratch {
+    cold: Vec<bool>,
+    hot_reach: Vec<bool>,
+    queue: Vec<Block>,
+}
+
+impl ColdScratch {
+    const fn new() -> Self {
+        Self {
+            cold: Vec::new(),
+            hot_reach: Vec::new(),
+            queue: Vec::new(),
+        }
+    }
+}
+
+struct SinkScratch {
+    pred_count: Vec<u32>,
+    total_uses: Vec<u32>,
+    c_uses: Vec<u32>,
+    c_stamp: Vec<u32>,
+    epoch: u32,
+    sunk: Vec<nanorust_ir::Inst>,
+    keep: Vec<nanorust_ir::Inst>,
+}
+
+impl SinkScratch {
+    const fn new() -> Self {
+        Self {
+            pred_count: Vec::new(),
+            total_uses: Vec::new(),
+            c_uses: Vec::new(),
+            c_stamp: Vec::new(),
+            epoch: 0,
+            sunk: Vec::new(),
+            keep: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static COLD_SCRATCH: std::cell::RefCell<ColdScratch> = const { std::cell::RefCell::new(ColdScratch::new()) };
+    static SINK_SCRATCH: std::cell::RefCell<SinkScratch> = const { std::cell::RefCell::new(SinkScratch::new()) };
 }
 
 pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
@@ -26,82 +91,279 @@ pub fn mark_cold(module: &nanorust_ir::Module, body: &mut Body) -> bool {
         return false;
     }
     let entry = body.entry();
-    let mut cold = vec![false; body.blocks.len()];
-    let mut any_cold = false;
-    for &block in &body.layout {
-        if block == entry {
-            continue;
-        }
-        let bdata = &body.blocks[block.index()];
-        if bdata.cold || bdata.catch {
-            cold[block.index()] = true;
-            any_cold = true;
-            continue;
-        }
-        for &inst in &bdata.insts {
-            match body.insts[inst.index()] {
-                InstData::Trap | InstData::Unreachable => {
-                    cold[block.index()] = true;
+    COLD_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n = body.blocks.len();
+        sc.cold.clear();
+        sc.cold.resize(n, false);
+        let mut any_cold = false;
+        for &block in &body.layout {
+            let bdata = &body.blocks[block.index()];
+            if let Some(&term) = bdata.insts.last()
+                && let InstData::Invoke { cleanup, .. } = body.insts[term.index()]
+            {
+                let cb = body.block_call(cleanup).block;
+                if cb != entry {
+                    sc.cold[cb.index()] = true;
                     any_cold = true;
-                    break;
                 }
-                InstData::Call {
-                    callee: nanorust_ir::Callee::Direct(func),
-                    ..
+            }
+            if block == entry {
+                continue;
+            }
+            if bdata.cold || bdata.catch {
+                sc.cold[block.index()] = true;
+                any_cold = true;
+                continue;
+            }
+            for &inst in &bdata.insts {
+                match body.insts[inst.index()] {
+                    InstData::Trap | InstData::Unreachable => {
+                        sc.cold[block.index()] = true;
+                        any_cold = true;
+                        break;
+                    }
+                    InstData::Call {
+                        callee: nanorust_ir::Callee::Direct(func),
+                        ..
+                    }
+                    | InstData::Invoke {
+                        callee: nanorust_ir::Callee::Direct(func),
+                        ..
+                    } if module.func(func).cold || is_cold_symbol(&module.func(func).name) => {
+                        sc.cold[block.index()] = true;
+                        any_cold = true;
+                        break;
+                    }
+                    _ => {}
                 }
-                | InstData::Invoke {
-                    callee: nanorust_ir::Callee::Direct(func),
-                    ..
-                } if module.func(func).cold || is_cold_symbol(&module.func(func).name) => {
-                    cold[block.index()] = true;
-                    any_cold = true;
-                    break;
-                }
-                _ => {}
             }
         }
-    }
-    if !any_cold {
+        if !any_cold {
+            return false;
+        }
+        loop {
+            let mut progress = false;
+            for &block in body.layout.iter().rev() {
+                if block == entry || sc.cold[block.index()] {
+                    continue;
+                }
+                let Some(term) = body.terminator(block) else {
+                    continue;
+                };
+                if matches!(body.insts[term.index()], InstData::Return { .. }) {
+                    continue;
+                }
+                let mut has_succ = false;
+                let mut all_cold = true;
+                crate::cfg::for_each_successor(body, term, |call| {
+                    let target = body.block_call(call).block;
+                    has_succ = true;
+                    if !sc.cold[target.index()] {
+                        all_cold = false;
+                    }
+                });
+                if has_succ && all_cold {
+                    sc.cold[block.index()] = true;
+                    progress = true;
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+        sc.hot_reach.clear();
+        sc.hot_reach.resize(n, false);
+        sc.queue.clear();
+        sc.hot_reach[entry.index()] = true;
+        sc.queue.push(entry);
+        while let Some(block) = sc.queue.pop() {
+            if let Some(term) = body.terminator(block) {
+                crate::cfg::for_each_successor(body, term, |call| {
+                    let target = body.block_call(call).block;
+                    let ti = target.index();
+                    if !sc.cold[ti] && !sc.hot_reach[ti] {
+                        sc.hot_reach[ti] = true;
+                        sc.queue.push(target);
+                    }
+                });
+            }
+        }
+        let mut changed = false;
+        for &block in &body.layout {
+            if block != entry && (sc.cold[block.index()] || !sc.hot_reach[block.index()]) && !body.blocks[block.index()].cold {
+                body.blocks[block.index()].cold = true;
+                changed = true;
+            }
+        }
+        changed
+    })
+}
+
+pub fn sink_to_cold(body: &mut Body) -> bool {
+    if body.layout.len() <= 1 {
         return false;
     }
-    loop {
-        let mut progress = false;
-        for &block in body.layout.iter().rev() {
-            if block == entry || cold[block.index()] {
+    let has_cold = body.layout.iter().skip(1).any(|b| body.blocks[b.index()].cold);
+    if !has_cold {
+        return false;
+    }
+    let entry = body.entry();
+    SINK_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let nb = body.blocks.len();
+        sc.pred_count.clear();
+        sc.pred_count.resize(nb, 0);
+        for &block in &body.layout {
+            if let Some(term) = body.terminator(block) {
+                crate::cfg::for_each_successor(body, term, |call| {
+                    sc.pred_count[body.block_calls[call.index()].block.index()] += 1;
+                });
+            }
+        }
+        let mut has_pair = false;
+        for &block in &body.layout {
+            if body.blocks[block.index()].cold || body.blocks[block.index()].insts.len() < 2 {
                 continue;
             }
             let Some(term) = body.terminator(block) else {
                 continue;
             };
-            if matches!(body.insts[term.index()], InstData::Return { .. }) {
+            if !matches!(body.insts[term.index()], InstData::Brif { .. } | InstData::Switch { .. }) {
                 continue;
             }
-            let mut has_succ = false;
-            let mut all_cold = true;
             crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_call(call).block;
-                has_succ = true;
-                if !cold[target.index()] {
-                    all_cold = false;
+                let target = body.block_calls[call.index()].block;
+                if target != block
+                    && target != entry
+                    && body.blocks[target.index()].cold
+                    && !body.blocks[target.index()].catch
+                    && sc.pred_count[target.index()] == 1
+                {
+                    has_pair = true;
                 }
             });
-            if has_succ && all_cold {
-                cold[block.index()] = true;
-                progress = true;
+            if has_pair {
+                break;
             }
         }
-        if !progress {
-            break;
+        if !has_pair {
+            return false;
         }
-    }
-    let mut changed = false;
-    for &block in &body.layout {
-        if block != entry && cold[block.index()] && !body.blocks[block.index()].cold {
-            body.blocks[block.index()].cold = true;
-            changed = true;
+        let nv = body.values.len();
+        sc.total_uses.clear();
+        sc.total_uses.resize(nv, 0);
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                body.for_each_arg(inst, |v| {
+                    sc.total_uses[v.index()] = sc.total_uses[v.index()].saturating_add(1);
+                });
+            }
         }
-    }
-    changed
+        if sc.c_uses.len() < nv {
+            sc.c_uses.resize(nv, 0);
+            sc.c_stamp.resize(nv, 0);
+        }
+        let mut changed = false;
+        let layout_len = body.layout.len();
+        for li in 0..layout_len {
+            let block = body.layout[li];
+            if body.blocks[block.index()].cold || body.blocks[block.index()].insts.len() < 2 {
+                continue;
+            }
+            let Some(term) = body.terminator(block) else {
+                continue;
+            };
+            if !matches!(body.insts[term.index()], InstData::Brif { .. } | InstData::Switch { .. }) {
+                continue;
+            }
+            let mut targets = [Block(u32::MAX); 4];
+            let mut tlen = 0usize;
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_calls[call.index()].block;
+                if target != block
+                    && target != entry
+                    && body.blocks[target.index()].cold
+                    && !body.blocks[target.index()].catch
+                    && sc.pred_count[target.index()] == 1
+                    && tlen < targets.len()
+                    && !targets[..tlen].contains(&target)
+                {
+                    targets[tlen] = target;
+                    tlen += 1;
+                }
+            });
+            for &target in &targets[..tlen] {
+                if body.blocks[block.index()].insts.len() < 2 {
+                    break;
+                }
+                sc.epoch = sc.epoch.wrapping_add(1);
+                if sc.epoch == 0 {
+                    sc.c_stamp.fill(0);
+                    sc.epoch = 1;
+                }
+                let epoch = sc.epoch;
+                for &inst in &body.blocks[target.index()].insts {
+                    body.for_each_arg(inst, |v| {
+                        let vi = v.index();
+                        if sc.c_stamp[vi] != epoch {
+                            sc.c_stamp[vi] = epoch;
+                            sc.c_uses[vi] = 1;
+                        } else {
+                            sc.c_uses[vi] = sc.c_uses[vi].saturating_add(1);
+                        }
+                    });
+                }
+                sc.sunk.clear();
+                sc.keep.clear();
+                let insts_len = body.blocks[block.index()].insts.len();
+                let term_inst = body.blocks[block.index()].insts[insts_len - 1];
+                for pos in (0..insts_len - 1).rev() {
+                    let inst = body.blocks[block.index()].insts[pos];
+                    let data = body.insts[inst.index()];
+                    let results = body.inst_results(inst);
+                    let sinkable = !results.is_empty()
+                        && crate::util::is_pure(&data)
+                        && !crate::util::can_trap(body, &data)
+                        && results.iter().all(|r| {
+                            let ri = r.index();
+                            sc.total_uses[ri] > 0 && sc.c_stamp[ri] == epoch && sc.c_uses[ri] == sc.total_uses[ri]
+                        });
+                    if sinkable {
+                        sc.sunk.push(inst);
+                        body.for_each_arg(inst, |v| {
+                            let vi = v.index();
+                            if sc.c_stamp[vi] != epoch {
+                                sc.c_stamp[vi] = epoch;
+                                sc.c_uses[vi] = 1;
+                            } else {
+                                sc.c_uses[vi] = sc.c_uses[vi].saturating_add(1);
+                            }
+                        });
+                    } else {
+                        sc.keep.push(inst);
+                    }
+                }
+                if !sc.sunk.is_empty() {
+                    changed = true;
+                    sc.keep.reverse();
+                    sc.keep.push(term_inst);
+                    let b_insts = &mut body.blocks[block.index()].insts;
+                    b_insts.clear();
+                    b_insts.extend_from_slice(&sc.keep);
+                    sc.sunk.reverse();
+                    let t_insts = &mut body.blocks[target.index()].insts;
+                    let old_len = t_insts.len();
+                    let add_len = sc.sunk.len();
+                    t_insts.reserve(add_len);
+                    t_insts.extend_from_slice(&sc.sunk);
+                    t_insts.rotate_right(add_len);
+                    debug_assert_eq!(t_insts.len(), old_len + add_len);
+                }
+            }
+        }
+        changed
+    })
 }
 
 pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut Body) -> bool {

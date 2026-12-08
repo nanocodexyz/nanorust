@@ -269,6 +269,9 @@ fn early(
         cfgopt::mark_cold(module, body);
         step(module, body, Pass::Cfg, observer, noalias);
     }
+    if branchy(body) && cfgopt::sink_to_cold(body) {
+        dirty = true;
+    }
     if any_changed || dirty {
         cfgopt::repair_invoke_normal_edges(body);
         step(module, body, Pass::Compact, observer, noalias);
@@ -429,6 +432,10 @@ fn late(
                 step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        }
+        if branchy(body) {
+            cfgopt::mark_cold(module, body);
+            cfgopt::sink_to_cold(body);
         }
         cfgopt::repair_invoke_normal_edges(body);
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
