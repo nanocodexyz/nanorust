@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 pub const MAGIC: &str = "NRU1";
-pub const DROPPED: [&str; 9] = [
+const BIN_MAGIC: &[u8; 8] = b"NRU2\0\0\0\0";
+const IDX_MAGIC: &[u8; 8] = b"NRI1\0\0\0\0";
+pub const DROPPED: [&str; 11] = [
     "NANORUST_UNITS_DIR",
     "NANORUST_BUILD_LOG",
     "CARGO_MAKEFLAGS",
@@ -20,6 +22,8 @@ pub const DROPPED: [&str; 9] = [
     "NANORUST_CACHED_VERSION",
     "NANORUST_CACHED_BACKEND_PATH",
     "NANORUST_CACHED_BACKEND_DIGEST",
+    "NANORUST_CACHED_LINKER_KEY",
+    "NANORUST_CACHED_LINKER_ID",
 ];
 pub const JOBS_MAX: usize = 64;
 
@@ -66,6 +70,10 @@ impl Unit {
 
 pub fn units_path(plan: &Plan) -> PathBuf {
     plan.path.with_extension("units")
+}
+
+pub fn index_path(units_file: &Path) -> PathBuf {
+    units_file.with_extension("units-idx")
 }
 
 fn split(text: &str, separator: char) -> Vec<String> {
@@ -128,6 +136,7 @@ pub struct Units {
     pub units: Vec<Unit>,
 }
 
+#[allow(dead_code)]
 pub fn encode(units: &Units) -> String {
     let field = UNIT_FIELD.to_string();
     let env: Vec<String> = units.driver_env.iter().map(|(name, value)| format!("{name}={value}")).collect();
@@ -137,6 +146,155 @@ pub fn encode(units: &Units) -> String {
         out.push('\n');
     }
     out
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, value: i64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    put_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn put_stamp(out: &mut Vec<u8>, s: Stamp) {
+    put_u64(out, s.size);
+    put_i64(out, s.mtime);
+    put_i64(out, s.ctime);
+    put_u64(out, s.inode);
+}
+
+fn take_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    let slice = bytes.get(*pos..*pos + 4)?;
+    *pos += 4;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn take_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn take_i64(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(i64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn take_stamp(bytes: &[u8], pos: &mut usize) -> Option<Stamp> {
+    Some(Stamp {
+        size: take_u64(bytes, pos)?,
+        mtime: take_i64(bytes, pos)?,
+        ctime: take_i64(bytes, pos)?,
+        inode: take_u64(bytes, pos)?,
+    })
+}
+
+fn take_bytes<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = take_u32(bytes, pos)? as usize;
+    let slice = bytes.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(slice)
+}
+
+fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let slice = take_bytes(bytes, pos)?;
+    std::str::from_utf8(slice).ok().map(str::to_string)
+}
+
+pub fn encode_bytes(units: &Units) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + units.units.len() * 512);
+    out.extend_from_slice(BIN_MAGIC);
+    put_u32(&mut out, units.driver_env.len() as u32);
+    for (k, v) in &units.driver_env {
+        put_str(&mut out, k);
+        put_str(&mut out, v);
+    }
+    put_u32(&mut out, units.units.len() as u32);
+    for unit in &units.units {
+        put_str(&mut out, &unit.cwd);
+        put_u32(&mut out, unit.argv.len() as u32);
+        for a in &unit.argv {
+            put_str(&mut out, a);
+        }
+        put_u32(&mut out, unit.env.len() as u32);
+        for (k, v) in &unit.env {
+            put_str(&mut out, k);
+            put_str(&mut out, v);
+        }
+        put_u32(&mut out, unit.outputs.len() as u32);
+        for o in &unit.outputs {
+            put_str(&mut out, o);
+        }
+        put_u32(&mut out, unit.uplifts.len() as u32);
+        for (from, to) in &unit.uplifts {
+            put_str(&mut out, from);
+            put_str(&mut out, to);
+        }
+    }
+    out
+}
+
+pub fn decode_bytes(bytes: &[u8]) -> Option<Units> {
+    if bytes.starts_with(BIN_MAGIC) {
+        let mut pos = BIN_MAGIC.len();
+        let env_len = take_u32(bytes, &mut pos)? as usize;
+        let mut driver_env = Vec::with_capacity(env_len);
+        for _ in 0..env_len {
+            let k = take_str(bytes, &mut pos)?;
+            let v = take_str(bytes, &mut pos)?;
+            driver_env.push((k, v));
+        }
+        let unit_len = take_u32(bytes, &mut pos)? as usize;
+        let mut units = Vec::with_capacity(unit_len);
+        for _ in 0..unit_len {
+            let cwd = take_str(bytes, &mut pos)?;
+            let argv_len = take_u32(bytes, &mut pos)? as usize;
+            let mut argv = Vec::with_capacity(argv_len);
+            for _ in 0..argv_len {
+                argv.push(take_str(bytes, &mut pos)?);
+            }
+            let uenv_len = take_u32(bytes, &mut pos)? as usize;
+            let mut env = Vec::with_capacity(uenv_len);
+            for _ in 0..uenv_len {
+                let k = take_str(bytes, &mut pos)?;
+                let v = take_str(bytes, &mut pos)?;
+                env.push((k, v));
+            }
+            let out_len = take_u32(bytes, &mut pos)? as usize;
+            let mut outputs = Vec::with_capacity(out_len);
+            for _ in 0..out_len {
+                outputs.push(take_str(bytes, &mut pos)?);
+            }
+            let up_len = take_u32(bytes, &mut pos)? as usize;
+            let mut uplifts = Vec::with_capacity(up_len);
+            for _ in 0..up_len {
+                let from = take_str(bytes, &mut pos)?;
+                let to = take_str(bytes, &mut pos)?;
+                uplifts.push((from, to));
+            }
+            units.push(Unit {
+                cwd,
+                argv,
+                env,
+                outputs,
+                uplifts,
+            });
+        }
+        return Some(Units { driver_env, units });
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    decode(text)
 }
 
 pub fn decode(text: &str) -> Option<Units> {
@@ -150,6 +308,179 @@ pub fn decode(text: &str) -> Option<Units> {
         .map(parse_unit)
         .collect::<Option<Vec<Unit>>>()?;
     Some(Units { driver_env, units })
+}
+
+pub fn write_index(units_file: &Path, units: &Units) {
+    let units_stamp = stamp(units_file);
+    if units_stamp == Stamp::ABSENT || units.units.is_empty() {
+        return;
+    }
+    let unit_count = units.units.len();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .min(16)
+        .min(unit_count.div_ceil(4))
+        .max(1);
+    let chunk = unit_count.div_ceil(threads);
+    type IndexPart = (Vec<(String, Stamp)>, Vec<(String, u32)>);
+    let parts: Vec<Option<IndexPart>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (part, slice) in units.units.chunks(chunk).enumerate() {
+            let base = part * chunk;
+            handles.push(scope.spawn(move || {
+                let mut deps = Vec::with_capacity(slice.len());
+                let mut pairs = Vec::new();
+                for (offset, unit) in slice.iter().enumerate() {
+                    let index = (base + offset) as u32;
+                    let dep_info = unit.dep_info()?;
+                    let d_stamp = stamp(Path::new(dep_info));
+                    if d_stamp == Stamp::ABSENT {
+                        return None;
+                    }
+                    deps.push((dep_info.clone(), d_stamp));
+                    let raw = fs::read(dep_info).ok()?;
+                    let text = std::str::from_utf8(&raw).ok()?;
+                    let parsed = nanorust::depinfo::parse(text).ok()?;
+                    for file in &parsed.files {
+                        pairs.push((resolve(file, &unit.cwd), index));
+                    }
+                }
+                Some((deps, pairs))
+            }));
+        }
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut all_deps: Vec<(String, Stamp)> = Vec::with_capacity(unit_count);
+    let mut all_pairs: Vec<(String, u32)> = Vec::new();
+    for part in parts {
+        let Some((deps, pairs)) = part else {
+            return;
+        };
+        all_deps.extend(deps);
+        all_pairs.extend(pairs);
+    }
+    all_pairs.sort_unstable();
+    all_pairs.dedup();
+    let mut grouped: Vec<(&str, Vec<u32>)> = Vec::new();
+    for (path, unit_idx) in &all_pairs {
+        if let Some(last) = grouped.last_mut()
+            && last.0 == path.as_str()
+        {
+            last.1.push(*unit_idx);
+        } else {
+            grouped.push((path.as_str(), vec![*unit_idx]));
+        }
+    }
+    let mut out = Vec::with_capacity(64 + all_deps.len() * 96 + grouped.len() * 96);
+    out.extend_from_slice(IDX_MAGIC);
+    put_stamp(&mut out, units_stamp);
+    put_u32(&mut out, all_deps.len() as u32);
+    for (path, s) in &all_deps {
+        put_str(&mut out, path);
+        put_stamp(&mut out, *s);
+    }
+    put_u32(&mut out, grouped.len() as u32);
+    let offsets_pos = out.len();
+    out.resize(offsets_pos + grouped.len() * 4, 0);
+    let data_base = out.len();
+    for (i, (path, idxs)) in grouped.iter().enumerate() {
+        let rel = (out.len() - data_base) as u32;
+        out[offsets_pos + i * 4..offsets_pos + (i + 1) * 4].copy_from_slice(&rel.to_le_bytes());
+        put_str(&mut out, path);
+        put_u32(&mut out, idxs.len() as u32);
+        for &u in idxs {
+            put_u32(&mut out, u);
+        }
+    }
+    let _ = crate::store::write_atomic(&index_path(units_file), &out, 0o644);
+}
+
+fn lookup_index(units_file: &Path, changes: &[String], trust_dep_stamps: bool) -> Option<BTreeMap<String, Vec<usize>>> {
+    let bytes = fs::read(index_path(units_file)).ok()?;
+    if !bytes.starts_with(IDX_MAGIC) {
+        return None;
+    }
+    let mut pos = IDX_MAGIC.len();
+    let recorded_units = take_stamp(&bytes, &mut pos)?;
+    if !recorded_units.unchanged(stamp(units_file)) {
+        return None;
+    }
+    let dep_count = take_u32(&bytes, &mut pos)? as usize;
+    if trust_dep_stamps {
+        for _ in 0..dep_count {
+            let _ = take_bytes(&bytes, &mut pos)?;
+            let _ = take_stamp(&bytes, &mut pos)?;
+        }
+    } else {
+        let mut dep_entries: Vec<(&[u8], Stamp)> = Vec::with_capacity(dep_count);
+        for _ in 0..dep_count {
+            let p = take_bytes(&bytes, &mut pos)?;
+            let s = take_stamp(&bytes, &mut pos)?;
+            dep_entries.push((p, s));
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get())
+            .min(16)
+            .min(dep_count.div_ceil(16))
+            .max(1);
+        let chunk = dep_count.div_ceil(threads);
+        let ok = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for slice in dep_entries.chunks(chunk) {
+                handles.push(scope.spawn(move || {
+                    for (raw, recorded) in slice {
+                        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+                        if !recorded.unchanged(stamp(path)) {
+                            return false;
+                        }
+                    }
+                    true
+                }));
+            }
+            handles.into_iter().all(|h| h.join().unwrap_or(false))
+        });
+        if !ok {
+            return None;
+        }
+    }
+    let source_count = take_u32(&bytes, &mut pos)? as usize;
+    let offsets_start = pos;
+    let data_base = offsets_start.checked_add(source_count.checked_mul(4)?)?;
+    if data_base > bytes.len() {
+        return None;
+    }
+    let entry_at = |i: usize| -> Option<(&[u8], usize)> {
+        let off_slice = bytes.get(offsets_start + i * 4..offsets_start + (i + 1) * 4)?;
+        let rel = u32::from_le_bytes(off_slice.try_into().ok()?) as usize;
+        let mut p = data_base + rel;
+        let path_bytes = take_bytes(&bytes, &mut p)?;
+        Some((path_bytes, p))
+    };
+    let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for change in changes {
+        let target = change.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = source_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (path_bytes, mut after_path) = entry_at(mid)?;
+            match path_bytes.cmp(target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let count = take_u32(&bytes, &mut after_path)? as usize;
+                    let mut list = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        list.push(take_u32(&bytes, &mut after_path)? as usize);
+                    }
+                    readers.insert(change.clone(), list);
+                    break;
+                }
+            }
+        }
+    }
+    Some(readers)
 }
 
 fn inode(path: &str) -> Option<(u64, u64)> {
@@ -180,7 +511,7 @@ fn borrow(by_key: &mut BTreeMap<String, Unit>, siblings: &Path, own: &Path) {
         .collect();
     files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (recorded, path) in files {
-        let Some(units) = fs::read_to_string(&path).ok().and_then(|text| decode(&text)) else {
+        let Some(units) = fs::read(&path).ok().and_then(|bytes| decode_bytes(&bytes)) else {
             continue;
         };
         for unit in units.units {
@@ -375,12 +706,14 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
 
 pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> Outcome {
     let clock = Instant::now();
-    let Some(text) = fs::read_to_string(units_path(plan)).ok() else {
+    let u_path = units_path(plan);
+    let Ok(unit_bytes) = fs::read(&u_path) else {
         return Outcome::Cargo("no unit record".to_string());
     };
-    let Some(units) = decode(&text) else {
+    let Some(units) = decode_bytes(&unit_bytes) else {
         return Outcome::Cargo("unit record unreadable".to_string());
     };
+    let only_rs_changed = hint.and_then(|info| info.changed_rs.as_ref()).is_some();
     let changes = match hint.and_then(|info| info.changed_rs.as_ref()) {
         Some(list) => list.iter().map(|(_, path, _, _)| path.clone()).collect(),
         None => {
@@ -393,98 +726,103 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
     if changes.is_empty() {
         return Outcome::Cargo("nothing changed".to_string());
     }
-    let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
-    let change_names: Vec<&str> = changes
-        .iter()
-        .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
-        .collect();
-    let skip_registry = changes.iter().all(|p| p.ends_with(".rs") && !p.contains("/registry/src/"));
-    let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    if units.units.len() < 16 {
-        for (index, unit) in units.units.iter().enumerate() {
-            let Some(dep_info) = unit.dep_info() else {
-                return Outcome::Cargo("a unit has no dep-info".to_string());
-            };
-            let Ok(raw) = fs::read(dep_info) else {
-                return Outcome::Cargo(format!("{dep_info} unreadable"));
-            };
-            if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&raw) else {
-                return Outcome::Cargo(format!("{dep_info} unreadable"));
-            };
-            let Ok(parsed) = nanorust::depinfo::parse(text) else {
-                return Outcome::Cargo(format!("{dep_info} unparsable"));
-            };
-            for file in &parsed.files {
-                let resolved = resolve(file, &unit.cwd);
-                if change_set.contains(resolved.as_str()) {
-                    readers.entry(resolved).or_default().push(index);
-                }
-            }
-        }
+    let readers: BTreeMap<String, Vec<usize>> = if let Some(indexed) = lookup_index(&u_path, &changes, only_rs_changed) {
+        indexed
     } else {
-        let unit_count = units.units.len();
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .min(16)
-            .min(unit_count.div_ceil(4))
-            .max(1);
-        let chunk = unit_count.div_ceil(threads);
-        let scan_results: Vec<Result<Vec<(String, usize)>, String>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for (part, slice) in units.units.chunks(chunk).enumerate() {
-                let (change_names, change_set) = (&change_names, &change_set);
-                let base = part * chunk;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    for (offset, unit) in slice.iter().enumerate() {
-                        let index = base + offset;
-                        let Some(dep_info) = unit.dep_info() else {
-                            return Err("a unit has no dep-info".to_string());
-                        };
-                        if skip_registry && unit.argv.iter().any(|a| a.ends_with(".rs") && a.contains("/registry/src/")) {
-                            continue;
-                        }
-                        let Ok(raw) = fs::read(dep_info) else {
-                            return Err(format!("{dep_info} unreadable"));
-                        };
-                        if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
-                            continue;
-                        }
-                        let Ok(text) = std::str::from_utf8(&raw) else {
-                            return Err(format!("{dep_info} unreadable"));
-                        };
-                        let Ok(parsed) = nanorust::depinfo::parse(text) else {
-                            return Err(format!("{dep_info} unparsable"));
-                        };
-                        for file in &parsed.files {
-                            let resolved = resolve(file, &unit.cwd);
-                            if change_set.contains(resolved.as_str()) {
-                                local.push((resolved, index));
-                            }
-                        }
-                    }
-                    Ok(local)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("dep-info scan panicked".to_string())))
-                .collect()
-        });
-        for result in scan_results {
-            match result {
-                Ok(list) => {
-                    for (resolved, index) in list {
+        let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
+        let change_names: Vec<&str> = changes
+            .iter()
+            .filter_map(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .collect();
+        let skip_registry = changes.iter().all(|p| p.ends_with(".rs") && !p.contains("/registry/src/"));
+        let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        if units.units.len() < 16 {
+            for (index, unit) in units.units.iter().enumerate() {
+                let Some(dep_info) = unit.dep_info() else {
+                    return Outcome::Cargo("a unit has no dep-info".to_string());
+                };
+                let Ok(raw) = fs::read(dep_info) else {
+                    return Outcome::Cargo(format!("{dep_info} unreadable"));
+                };
+                if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&raw) else {
+                    return Outcome::Cargo(format!("{dep_info} unreadable"));
+                };
+                let Ok(parsed) = nanorust::depinfo::parse(text) else {
+                    return Outcome::Cargo(format!("{dep_info} unparsable"));
+                };
+                for file in &parsed.files {
+                    let resolved = resolve(file, &unit.cwd);
+                    if change_set.contains(resolved.as_str()) {
                         readers.entry(resolved).or_default().push(index);
                     }
                 }
-                Err(reason) => return Outcome::Cargo(reason),
+            }
+        } else {
+            let unit_count = units.units.len();
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |cores| cores.get())
+                .min(16)
+                .min(unit_count.div_ceil(4))
+                .max(1);
+            let chunk = unit_count.div_ceil(threads);
+            let scan_results: Vec<Result<Vec<(String, usize)>, String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for (part, slice) in units.units.chunks(chunk).enumerate() {
+                    let (change_names, change_set) = (&change_names, &change_set);
+                    let base = part * chunk;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (offset, unit) in slice.iter().enumerate() {
+                            let index = base + offset;
+                            let Some(dep_info) = unit.dep_info() else {
+                                return Err("a unit has no dep-info".to_string());
+                            };
+                            if skip_registry && unit.argv.iter().any(|a| a.ends_with(".rs") && a.contains("/registry/src/")) {
+                                continue;
+                            }
+                            let Ok(raw) = fs::read(dep_info) else {
+                                return Err(format!("{dep_info} unreadable"));
+                            };
+                            if !change_names.iter().any(|name| crate::store::contains_bytes(&raw, name.as_bytes())) {
+                                continue;
+                            }
+                            let Ok(text) = std::str::from_utf8(&raw) else {
+                                return Err(format!("{dep_info} unreadable"));
+                            };
+                            let Ok(parsed) = nanorust::depinfo::parse(text) else {
+                                return Err(format!("{dep_info} unparsable"));
+                            };
+                            for file in &parsed.files {
+                                let resolved = resolve(file, &unit.cwd);
+                                if change_set.contains(resolved.as_str()) {
+                                    local.push((resolved, index));
+                                }
+                            }
+                        }
+                        Ok(local)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("dep-info scan panicked".to_string())))
+                    .collect()
+            });
+            for result in scan_results {
+                match result {
+                    Ok(list) => {
+                        for (resolved, index) in list {
+                            readers.entry(resolved).or_default().push(index);
+                        }
+                    }
+                    Err(reason) => return Outcome::Cargo(reason),
+                }
             }
         }
-    }
+        readers
+    };
     let mut root_dirty: BTreeSet<usize> = BTreeSet::new();
     let dep_infos: BTreeSet<&str> = units.units.iter().filter_map(|unit| unit.dep_info().map(String::as_str)).collect();
     for path in &changes {
@@ -498,7 +836,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
         }
     }
     let mut dirty = root_dirty.clone();
-    let producer: BTreeMap<&str, usize> = units
+    let producer: std::collections::HashMap<&str, usize> = units
         .units
         .iter()
         .enumerate()
@@ -509,13 +847,19 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>) -> 
         .iter()
         .map(|unit| unit.externs().iter().filter_map(|path| producer.get(path).copied()).collect())
         .collect();
-    let mut grew = !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
-    while grew {
-        grew = false;
-        for (index, list) in deps.iter().enumerate() {
-            if !dirty.contains(&index) && list.iter().any(|dep| dirty.contains(dep)) {
-                dirty.insert(index);
-                grew = true;
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); units.units.len()];
+    for (index, list) in deps.iter().enumerate() {
+        for &dep in list {
+            dependents[dep].push(index);
+        }
+    }
+    if !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents) {
+        let mut queue: Vec<usize> = dirty.iter().copied().collect();
+        while let Some(node) = queue.pop() {
+            for &next in &dependents[node] {
+                if dirty.insert(next) {
+                    queue.push(next);
+                }
             }
         }
     }
@@ -572,14 +916,12 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                 added = true;
             }
         }
-        if added {
-            let mut grew = !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
-            while grew {
-                grew = false;
-                for (index, list) in deps.iter().enumerate() {
-                    if !dirty.contains(&index) && list.iter().any(|dep| dirty.contains(dep)) {
-                        dirty.insert(index);
-                        grew = true;
+        if added && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents) {
+            let mut queue: Vec<usize> = dirty.iter().copied().collect();
+            while let Some(node) = queue.pop() {
+                for &next in &dependents[node] {
+                    if dirty.insert(next) {
+                        queue.push(next);
                     }
                 }
             }
@@ -681,7 +1023,7 @@ fn update_journals_live(
         journal_patched = crate::noop::patch_stamps_in_place(&plan.path, info.journal_count, &patches);
     }
     if !journal_patched && let Ok(mut bytes) = fs::read(&plan.path) {
-        let mut change_bytes: BTreeSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
+        let mut change_bytes: std::collections::HashSet<&[u8]> = changes.iter().map(String::as_bytes).collect();
         for path in patched_paths {
             change_bytes.insert(path.as_os_str().as_bytes());
         }
@@ -719,7 +1061,7 @@ fn update_journals_live(
             }
         }
         let mut all_patched = true;
-        let mut touched = false;
+        let mut writes: Vec<(u64, nanorust::sha256::Digest)> = Vec::new();
         for path in changes {
             let normalized = nanorust_syntax::crate_table::normalize(path);
             if !Path::new(&normalized).is_file() {
@@ -731,13 +1073,18 @@ fn update_journals_live(
                 crate::neutral::digest_of(&src)
             });
             if let Some(digest) = digest
-                && crate::neutral::patch_journal_inplace(&mut existing_bytes, &normalized, &digest)
+                && let Some(offset) = crate::neutral::find_journal_offset(&existing_bytes, &normalized)
             {
-                touched = true;
+                writes.push((offset, digest));
             }
         }
         if all_patched {
-            if touched {
+            if !writes.is_empty() && !crate::neutral::patch_journal_file_inplace(&neutral_file, &writes) {
+                for (offset, digest) in writes {
+                    let pos = offset as usize;
+                    let hex = digest.hex();
+                    existing_bytes[pos..pos + 64].copy_from_slice(hex.as_bytes());
+                }
                 let _ = crate::store::write_atomic(&neutral_file, &existing_bytes, 0o644);
             }
         } else if let Some(mut digests) = crate::neutral::decode_journal(&existing_bytes) {

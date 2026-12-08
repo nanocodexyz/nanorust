@@ -463,13 +463,21 @@ pub fn cargo_command_with(
             .env("NANORUST_CACHED_SYSROOT", &tc.sysroot)
             .env("NANORUST_CACHED_VERSION", &tc.version);
     }
-    if let (Some(store_dir), Some(backend)) = (&config.store, &config.backend)
+    if let Some(store_dir) = &config.store
         && let Ok(store) = crate::store::Store::open(store_dir)
-        && let Ok(digest) = store.file_digest(backend)
     {
-        command
-            .env("NANORUST_CACHED_BACKEND_PATH", backend)
-            .env("NANORUST_CACHED_BACKEND_DIGEST", digest.hex());
+        if let Some(backend) = &config.backend
+            && let Ok(digest) = store.file_digest(backend)
+        {
+            command
+                .env("NANORUST_CACHED_BACKEND_PATH", backend)
+                .env("NANORUST_CACHED_BACKEND_DIGEST", digest.hex());
+        }
+        if let Ok(linker_id) = crate::toolchain::linker_identity(&store, None) {
+            command
+                .env("NANORUST_CACHED_LINKER_KEY", "cc")
+                .env("NANORUST_CACHED_LINKER_ID", linker_id);
+        }
     }
     if config.backend.is_none() && !llvm && config.debug {
         eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");

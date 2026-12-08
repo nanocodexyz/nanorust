@@ -220,16 +220,47 @@ pub fn mtime_nanos(metadata: &fs::Metadata) -> i128 {
 
 fn patch_file_offsets(file: &mut fs::File, offsets: &[u64], expected: &[u8], replacement: &[u8]) -> io::Result<()> {
     assert_eq!(expected.len(), replacement.len());
-    let mut probe = vec![0u8; expected.len()];
-    for &offset in offsets {
-        file.read_exact_at(&mut probe, offset)?;
-        if probe.as_slice() != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("relocation offset {offset} does not hold sentinel"),
-            ));
+    if offsets.is_empty() {
+        return Ok(());
+    }
+    const COALESCE_WINDOW: u64 = 128 * 1024;
+    let needle_len = expected.len() as u64;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut idx = 0usize;
+    while idx < offsets.len() {
+        let win_start = offsets[idx];
+        let mut win_end = win_start + needle_len;
+        let mut next = idx + 1;
+        while next < offsets.len() {
+            let candidate_end = offsets[next] + needle_len;
+            if offsets[next] >= win_start && candidate_end - win_start <= COALESCE_WINDOW {
+                if candidate_end > win_end {
+                    win_end = candidate_end;
+                }
+                next += 1;
+            } else {
+                break;
+            }
         }
-        file.write_all_at(replacement, offset)?;
+        let span = (win_end - win_start) as usize;
+        if buf.len() < span {
+            buf.resize(span, 0);
+        }
+        let slice = &mut buf[..span];
+        file.read_exact_at(slice, win_start)?;
+        for &offset in &offsets[idx..next] {
+            let rel = (offset - win_start) as usize;
+            let end = rel + expected.len();
+            if &slice[rel..end] != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("relocation offset {offset} does not hold sentinel"),
+                ));
+            }
+            slice[rel..end].copy_from_slice(replacement);
+        }
+        file.write_all_at(slice, win_start)?;
+        idx = next;
     }
     Ok(())
 }

@@ -471,10 +471,10 @@ pub fn lookup_journal(bytes: &[u8], target: &str) -> Option<Digest> {
     None
 }
 
-pub fn patch_journal_inplace(bytes: &mut [u8], target: &str, digest: &Digest) -> bool {
+pub fn find_journal_offset(bytes: &[u8], target: &str) -> Option<u64> {
     let prefix_len = JOURNAL_SCHEMA.len() + 1;
     if bytes.len() < prefix_len || &bytes[..JOURNAL_SCHEMA.len()] != JOURNAL_SCHEMA.as_bytes() || bytes[JOURNAL_SCHEMA.len()] != b'\n' {
-        return false;
+        return None;
     }
     let target = target.as_bytes();
     let mut pos = prefix_len;
@@ -485,11 +485,26 @@ pub fn patch_journal_inplace(bytes: &mut [u8], target: &str, digest: &Digest) ->
             .map_or(bytes.len(), |offset| pos + offset);
         let line_len = end - pos;
         if line_len > 65 && bytes[pos + 64] == b' ' && &bytes[pos + 65..end] == target {
-            let hex = digest.hex();
-            bytes[pos..pos + 64].copy_from_slice(hex.as_bytes());
-            return true;
+            return Some(pos as u64);
         }
         pos = end + 1;
     }
-    false
+    None
+}
+
+pub fn patch_journal_file_inplace(path: &Path, writes: &[(u64, Digest)]) -> bool {
+    use std::os::unix::fs::FileExt;
+    if writes.is_empty() {
+        return true;
+    }
+    let Ok(file) = fs::OpenOptions::new().write(true).open(path) else {
+        return false;
+    };
+    for (offset, digest) in writes {
+        let hex = digest.hex();
+        if file.write_all_at(hex.as_bytes(), *offset).is_err() {
+            return false;
+        }
+    }
+    true
 }

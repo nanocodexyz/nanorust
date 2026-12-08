@@ -169,6 +169,14 @@ pub fn resolve_program(program: &str) -> Option<PathBuf> {
 
 pub fn linker_identity(store: &Store, linker: Option<&str>) -> Result<String, String> {
     let program = linker.unwrap_or("cc");
+    if let (Ok(cached_key), Ok(cached_id)) = (
+        std::env::var("NANORUST_CACHED_LINKER_KEY"),
+        std::env::var("NANORUST_CACHED_LINKER_ID"),
+    ) && cached_key == program
+        && !cached_id.is_empty()
+    {
+        return Ok(cached_id);
+    }
     let mut identity = String::new();
     let resolved = resolve_program(program).ok_or_else(|| format!("linker {program} not found"))?;
     let canonical = fs::canonicalize(&resolved).map_err(|error| io_at(&resolved)(error).to_string())?;

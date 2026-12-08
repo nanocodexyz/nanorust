@@ -275,13 +275,59 @@ pub fn stamp(path: &Path) -> Stamp {
             let digest = listing(path);
             Stamp {
                 size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
-                mtime: 0,
-                ctime: 0,
+                mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
+                ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
                 inode: metadata.ino(),
             }
         }
         Ok(metadata) => stamp_from_file_meta(&metadata),
         Err(_) => Stamp::ABSENT,
+    }
+}
+
+fn check_entry_stamp(path: &Path, recorded: Stamp, ignore_times: bool) -> (Stamp, bool) {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            let cur_mtime = metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec();
+            let cur_ctime = metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec();
+            let cur_ino = metadata.ino();
+            if !ignore_times
+                && recorded != Stamp::ABSENT
+                && recorded.mtime != 0
+                && cur_ino == recorded.inode
+                && cur_mtime == recorded.mtime
+                && cur_ctime == recorded.ctime
+            {
+                return (recorded, true);
+            }
+            let digest = listing(path);
+            let current = Stamp {
+                size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                mtime: cur_mtime,
+                ctime: cur_ctime,
+                inode: cur_ino,
+            };
+            let unchanged = current.size == recorded.size && current.inode == recorded.inode;
+            (current, unchanged)
+        }
+        Ok(metadata) => {
+            let current = stamp_from_file_meta(&metadata);
+            let unchanged = if ignore_times {
+                recorded.size == current.size && recorded.inode == current.inode
+            } else {
+                recorded.unchanged(current)
+            };
+            (current, unchanged)
+        }
+        Err(_) => {
+            let current = Stamp::ABSENT;
+            let unchanged = if ignore_times {
+                recorded.size == current.size && recorded.inode == current.inode
+            } else {
+                recorded.unchanged(current)
+            };
+            (current, unchanged)
+        }
     }
 }
 
@@ -322,12 +368,8 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
                     }
                     let raw = view.path(index);
                     let recorded = view.stamp(index);
-                    let current = stamp(path_of(raw));
-                    let unchanged = if nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes) {
-                        recorded.size == current.size && recorded.inode == current.inode
-                    } else {
-                        recorded.unchanged(current)
-                    };
+                    let ignore_times = nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes);
+                    let (current, unchanged) = check_entry_stamp(path_of(raw), recorded, ignore_times);
                     if !unchanged {
                         let candidate = neutral_enabled
                             && raw.ends_with(b".rs")
@@ -560,11 +602,12 @@ pub fn record(
 ) -> Result<usize, String> {
     let units_file = crate::direct::units_path(plan);
     let held = units_file.with_extension("units-held");
-    let previous = fs::read_to_string(&units_file)
-        .or_else(|_| fs::read_to_string(&held))
+    let previous = fs::read(&units_file)
+        .or_else(|_| fs::read(&held))
         .ok()
-        .and_then(|text| crate::direct::decode(&text));
+        .and_then(|bytes| crate::direct::decode_bytes(&bytes));
     let _ = fs::remove_file(&units_file);
+    let _ = fs::remove_file(crate::direct::index_path(&units_file));
     let _ = fs::remove_file(&held);
     let mut dep_infos: BTreeMap<String, (String, bool)> = BTreeMap::new();
     for (candidates, manifest, custom_build) in &units.candidates {
@@ -716,7 +759,9 @@ pub fn record(
     if let Some(directory) = units_dir {
         match crate::direct::collect(directory, previous, driver_env, &units.outputs, &units_file) {
             Ok(recorded) => {
-                let _ = crate::store::write_atomic(&units_file, crate::direct::encode(&recorded).as_bytes(), 0o644);
+                if crate::store::write_atomic(&units_file, &crate::direct::encode_bytes(&recorded), 0o644).is_ok() {
+                    crate::direct::write_index(&units_file, &recorded);
+                }
             }
             Err(reason) if config.debug => eprintln!("nanorust: debug: no unit record: {reason}"),
             Err(_) => {}
@@ -740,7 +785,7 @@ pub fn record(
 pub fn restore_with_hint(plan: &Plan, hint: Option<&Path>) -> Option<String> {
     let (ws, manifest, key) = plan.worktree.as_ref()?;
     let root = Config::from_env().store?;
-    let store = crate::store::Store::open(&root).ok()?;
+    let store = crate::store::Store::open_existing(&root).ok()?;
     crate::worktree::restore_with_hint(plan, &store, ws, manifest, key, hint)
 }
 

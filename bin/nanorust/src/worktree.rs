@@ -151,8 +151,8 @@ fn stamp_from_file_metadata(metadata: &fs::Metadata) -> Stamp {
 fn stamp_from_dir_listing(metadata: &fs::Metadata, digest: &Digest) -> Stamp {
     Stamp {
         size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
-        mtime: 0,
-        ctime: 0,
+        mtime: metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec(),
+        ctime: metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec(),
         inode: metadata.ino(),
     }
 }
@@ -174,8 +174,15 @@ fn hash_file_stream(path: &Path, buffer: &mut [u8; HASH_STACK_BYTES]) -> Result<
     Ok((hasher.finish(), stamp_from_file_metadata(&metadata)))
 }
 
-fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: &mut [u8; HASH_STACK_BYTES]) -> Option<Stamp> {
-    if recorded != Stamp::ABSENT {
+fn validate_file_stream(
+    path: &Path,
+    recorded: Stamp,
+    expected: Digest,
+    buffer: &mut [u8; HASH_STACK_BYTES],
+    fresh_ws: Option<&AtomicBool>,
+) -> Option<Stamp> {
+    let skip_prestat = fresh_ws.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if recorded != Stamp::ABSENT && !skip_prestat {
         let meta = fs::metadata(path).ok()?;
         if meta.is_dir() {
             return None;
@@ -187,6 +194,11 @@ fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: 
         if current.size != recorded.size {
             return None;
         }
+        if let Some(flag) = fresh_ws
+            && current.inode != recorded.inode
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
     let mut file = fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -194,6 +206,9 @@ fn validate_file_stream(path: &Path, recorded: Stamp, expected: Digest, buffer: 
         return None;
     }
     let current = stamp_from_file_metadata(&metadata);
+    if recorded != Stamp::ABSENT && recorded.unchanged(current) {
+        return Some(current);
+    }
     if recorded != Stamp::ABSENT && current.size != recorded.size {
         return None;
     }
@@ -495,19 +510,37 @@ pub fn record(
     Ok(count)
 }
 
-fn validate_and_stamp(view: &TreeView<'_>, index: usize, ws: &Path, store: &Store, buffer: &mut [u8; HASH_STACK_BYTES]) -> Option<Stamp> {
+fn validate_and_stamp(
+    view: &TreeView<'_>,
+    index: usize,
+    ws: &Path,
+    store: &Store,
+    buffer: &mut [u8; HASH_STACK_BYTES],
+    fresh_ws: Option<&AtomicBool>,
+) -> Option<Stamp> {
     use std::os::unix::ffi::OsStrExt;
     let raw = std::ffi::OsStr::from_bytes(view.path(index));
     match view.kind(index) {
         KIND_FILE => {
             let path = ws.join(raw);
-            validate_file_stream(&path, view.stamp(index), view.digest(index), buffer)
+            validate_file_stream(&path, view.stamp(index), view.digest(index), buffer, fresh_ws)
         }
         KIND_DIRECTORY => {
             let path = ws.join(raw);
             let metadata = fs::metadata(&path).ok()?;
             if !metadata.is_dir() {
                 return None;
+            }
+            let recorded = view.stamp(index);
+            let cur_mtime = metadata.mtime() * 1_000_000_000 + metadata.mtime_nsec();
+            let cur_ctime = metadata.ctime() * 1_000_000_000 + metadata.ctime_nsec();
+            if recorded != Stamp::ABSENT
+                && recorded.mtime != 0
+                && metadata.ino() == recorded.inode
+                && cur_mtime == recorded.mtime
+                && cur_ctime == recorded.ctime
+            {
+                return Some(recorded);
             }
             let digest = listing(&path);
             (digest == view.digest(index)).then_some(stamp_from_dir_listing(&metadata, &digest))
@@ -552,7 +585,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             let kind = view.kind(index);
             if matches!(kind, KIND_FILE | KIND_DIRECTORY | KIND_ABSENT) && view.path(index) == rel_bytes {
                 let mut buffer = [0u8; HASH_STACK_BYTES];
-                validate_and_stamp(&view, index, ws, store, &mut buffer)?;
+                validate_and_stamp(&view, index, ws, store, &mut buffer, None)?;
                 break;
             }
         }
@@ -670,6 +703,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     }
 
     let stale = AtomicBool::new(false);
+    let fresh_ws = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let stage_next = AtomicUsize::new(0);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
@@ -681,13 +715,14 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     } else {
         0
     };
+    let per_file_threads = (threads / stage_threads.max(1)).clamp(1, 8);
     let mut stamps = vec![Stamp::ABSENT; count];
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
     let (plain_parts, prestaged_results, dir_ok) = std::thread::scope(|scope| {
         let mut valid_handles = Vec::with_capacity(valid_threads);
         for _ in 0..valid_threads {
-            let (view, input_indices, stale, next) = (&view, &input_indices, &stale, &next);
+            let (view, input_indices, stale, next, fresh_ws) = (&view, &input_indices, &stale, &next, &fresh_ws);
             valid_handles.push(scope.spawn(move || {
                 let mut local: Vec<(usize, Stamp)> = Vec::new();
                 let mut buffer = [0u8; HASH_STACK_BYTES];
@@ -704,7 +739,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         if stale.load(Ordering::Relaxed) {
                             return local;
                         }
-                        match validate_and_stamp(view, index, ws, store, &mut buffer) {
+                        match validate_and_stamp(view, index, ws, store, &mut buffer, Some(fresh_ws)) {
                             Some(current) => local.push((index, current)),
                             None => {
                                 if debug {
@@ -743,7 +778,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                         spec.executable,
                         ws_plain,
                         Some(stale),
-                        1,
+                        per_file_threads,
                     );
                     local.push((pos, staged.ok()));
                 }
