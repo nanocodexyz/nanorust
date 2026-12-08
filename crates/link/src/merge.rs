@@ -18,7 +18,7 @@ const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 const MERGE_ALIGN_MAX: u64 = 32;
 const MERGE_ENTSIZE_MAX: u64 = 32;
-const MERGE_SHARDS: usize = 64;
+const MERGE_SHARDS: usize = 128;
 const TAIL_BUCKETS: usize = 256;
 
 pub struct MergePool {
@@ -57,7 +57,7 @@ struct FixedShard {
 
 fn shard_of(hash: u64) -> usize {
     let mixed = hash ^ (hash >> 31);
-    (mixed >> (64 - 6)) as usize
+    (mixed >> (64 - 7)) as usize
 }
 
 fn rev_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
@@ -65,47 +65,95 @@ fn rev_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 }
 
 fn build_tail_string_pool<'a>(linker: &Linker<'a>, items: &[Prepared], section_ids: &[u32], sections: &mut [MergedSection]) -> MergePool {
-    let mut counts = [0usize; MERGE_SHARDS];
-    for &sid in section_ids {
-        let item = &items[sid as usize];
-        for piece in &item.pieces {
-            counts[shard_of(piece.hash)] += 1;
-        }
-    }
-    let mut buckets: Vec<Vec<PoolPiece<'a>>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
-    for &sid in section_ids {
-        let item = &items[sid as usize];
-        let data = linker.objects[item.object as usize].data(item.section);
-        for (piece_idx, piece) in item.pieces.iter().enumerate() {
-            let slice = &data[piece.start as usize..piece.end as usize];
-            buckets[shard_of(piece.hash)].push(PoolPiece {
-                section: sid,
-                piece: piece_idx as u32,
-                hash: piece.hash,
-                bytes: slice,
-            });
-        }
-    }
-    let sharded: Vec<StringShard<'a>> = crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
-        let list = &buckets[shard_idx];
-        let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
-        map.reserve(list.len() / 2);
-        let mut uniques: Vec<&'a [u8]> = Vec::new();
-        let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(list.len());
-        for entry in list {
-            let uid = match map.get(&(entry.hash, entry.bytes)) {
-                Some(&existing) => existing,
-                None => {
-                    let id = uniques.len() as u32;
-                    uniques.push(entry.bytes);
-                    map.insert((entry.hash, entry.bytes), id);
-                    id
+    let workers = crate::par::threads().max(1);
+    let sharded: Vec<StringShard<'a>> = if section_ids.len() >= 32 && workers > 1 {
+        let chunks = (workers * 2).min(section_ids.len()).max(1);
+        let step = section_ids.len().div_ceil(chunks);
+        let tiled: Vec<Vec<Vec<PoolPiece<'a>>>> = crate::par::map_unit(chunks, |chunk| {
+            let start = chunk * step;
+            let end = (start + step).min(section_ids.len());
+            let mut local: Vec<Vec<PoolPiece<'a>>> = (0..MERGE_SHARDS).map(|_| Vec::new()).collect();
+            for &sid in &section_ids[start..end] {
+                let item = &items[sid as usize];
+                let data = linker.objects[item.object as usize].data(item.section);
+                for (piece_idx, piece) in item.pieces.iter().enumerate() {
+                    let slice = &data[piece.start as usize..piece.end as usize];
+                    local[shard_of(piece.hash)].push(PoolPiece {
+                        section: sid,
+                        piece: piece_idx as u32,
+                        hash: piece.hash,
+                        bytes: slice,
+                    });
                 }
-            };
-            refs.push((entry.section, entry.piece, uid));
+            }
+            local
+        });
+        let tiled_ref: &[Vec<Vec<PoolPiece<'a>>>] = &tiled;
+        crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
+            let total: usize = tiled_ref.iter().map(|w| w[shard_idx].len()).sum();
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(total / 2);
+            let mut uniques: Vec<&'a [u8]> = Vec::new();
+            let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(total);
+            for w in tiled_ref {
+                for entry in &w[shard_idx] {
+                    let uid = match map.get(&(entry.hash, entry.bytes)) {
+                        Some(&existing) => existing,
+                        None => {
+                            let id = uniques.len() as u32;
+                            uniques.push(entry.bytes);
+                            map.insert((entry.hash, entry.bytes), id);
+                            id
+                        }
+                    };
+                    refs.push((entry.section, entry.piece, uid));
+                }
+            }
+            StringShard { uniques, refs }
+        })
+    } else {
+        let mut counts = [0usize; MERGE_SHARDS];
+        for &sid in section_ids {
+            let item = &items[sid as usize];
+            for piece in &item.pieces {
+                counts[shard_of(piece.hash)] += 1;
+            }
         }
-        StringShard { uniques, refs }
-    });
+        let mut buckets: Vec<Vec<PoolPiece<'a>>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+        for &sid in section_ids {
+            let item = &items[sid as usize];
+            let data = linker.objects[item.object as usize].data(item.section);
+            for (piece_idx, piece) in item.pieces.iter().enumerate() {
+                let slice = &data[piece.start as usize..piece.end as usize];
+                buckets[shard_of(piece.hash)].push(PoolPiece {
+                    section: sid,
+                    piece: piece_idx as u32,
+                    hash: piece.hash,
+                    bytes: slice,
+                });
+            }
+        }
+        crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
+            let list = &buckets[shard_idx];
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(list.len() / 2);
+            let mut uniques: Vec<&'a [u8]> = Vec::new();
+            let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(list.len());
+            for entry in list {
+                let uid = match map.get(&(entry.hash, entry.bytes)) {
+                    Some(&existing) => existing,
+                    None => {
+                        let id = uniques.len() as u32;
+                        uniques.push(entry.bytes);
+                        map.insert((entry.hash, entry.bytes), id);
+                        id
+                    }
+                };
+                refs.push((entry.section, entry.piece, uid));
+            }
+            StringShard { uniques, refs }
+        })
+    };
     let mut tail_buckets: Vec<Vec<TailItem<'a>>> = (0..TAIL_BUCKETS).map(|_| Vec::new()).collect();
     let mut empty_refs: Vec<(u8, u32)> = Vec::new();
     for (shard_idx, shard) in sharded.iter().enumerate() {
@@ -196,51 +244,103 @@ fn build_fixed_pool<'a>(
     align: u64,
     sections: &mut [MergedSection],
 ) -> MergePool {
-    let mut counts = [0usize; MERGE_SHARDS];
-    for &sid in section_ids {
-        let item = &items[sid as usize];
-        for piece in &item.pieces {
-            counts[shard_of(piece.hash)] += 1;
-        }
-    }
-    let mut buckets: Vec<Vec<PoolPiece<'a>>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
-    for &sid in section_ids {
-        let item = &items[sid as usize];
-        let data = linker.objects[item.object as usize].data(item.section);
-        for (piece_idx, piece) in item.pieces.iter().enumerate() {
-            let slice = &data[piece.start as usize..piece.end as usize];
-            buckets[shard_of(piece.hash)].push(PoolPiece {
-                section: sid,
-                piece: piece_idx as u32,
-                hash: piece.hash,
-                bytes: slice,
-            });
-        }
-    }
-    let sharded: Vec<FixedShard> = crate::par::map(MERGE_SHARDS, |shard_idx| {
-        let list = &buckets[shard_idx];
-        let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
-        map.reserve(list.len() / 2);
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(list.len());
-        for entry in list {
-            let out_off = match map.get(&(entry.hash, entry.bytes)) {
-                Some(&existing) => existing,
-                None => {
-                    let aligned = align_up(bytes.len() as u64, align) as usize;
-                    if aligned > bytes.len() {
-                        bytes.resize(aligned, 0);
-                    }
-                    let at = bytes.len() as u32;
-                    bytes.extend_from_slice(entry.bytes);
-                    map.insert((entry.hash, entry.bytes), at);
-                    at
+    let workers = crate::par::threads().max(1);
+    let sharded: Vec<FixedShard> = if section_ids.len() >= 32 && workers > 1 {
+        let chunks = (workers * 2).min(section_ids.len()).max(1);
+        let step = section_ids.len().div_ceil(chunks);
+        let tiled: Vec<Vec<Vec<PoolPiece<'a>>>> = crate::par::map(chunks, |chunk| {
+            let start = chunk * step;
+            let end = (start + step).min(section_ids.len());
+            let mut local: Vec<Vec<PoolPiece<'a>>> = (0..MERGE_SHARDS).map(|_| Vec::new()).collect();
+            for &sid in &section_ids[start..end] {
+                let item = &items[sid as usize];
+                let data = linker.objects[item.object as usize].data(item.section);
+                for (piece_idx, piece) in item.pieces.iter().enumerate() {
+                    let slice = &data[piece.start as usize..piece.end as usize];
+                    local[shard_of(piece.hash)].push(PoolPiece {
+                        section: sid,
+                        piece: piece_idx as u32,
+                        hash: piece.hash,
+                        bytes: slice,
+                    });
                 }
-            };
-            refs.push((entry.section, entry.piece, out_off));
+            }
+            local
+        });
+        let tiled_ref: &[Vec<Vec<PoolPiece<'a>>>] = &tiled;
+        crate::par::map(MERGE_SHARDS, |shard_idx| {
+            let total: usize = tiled_ref.iter().map(|w| w[shard_idx].len()).sum();
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(total / 2);
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(total);
+            for w in tiled_ref {
+                for entry in &w[shard_idx] {
+                    let out_off = match map.get(&(entry.hash, entry.bytes)) {
+                        Some(&existing) => existing,
+                        None => {
+                            let aligned = align_up(bytes.len() as u64, align) as usize;
+                            if aligned > bytes.len() {
+                                bytes.resize(aligned, 0);
+                            }
+                            let at = bytes.len() as u32;
+                            bytes.extend_from_slice(entry.bytes);
+                            map.insert((entry.hash, entry.bytes), at);
+                            at
+                        }
+                    };
+                    refs.push((entry.section, entry.piece, out_off));
+                }
+            }
+            FixedShard { bytes, refs }
+        })
+    } else {
+        let mut counts = [0usize; MERGE_SHARDS];
+        for &sid in section_ids {
+            let item = &items[sid as usize];
+            for piece in &item.pieces {
+                counts[shard_of(piece.hash)] += 1;
+            }
         }
-        FixedShard { bytes, refs }
-    });
+        let mut buckets: Vec<Vec<PoolPiece<'a>>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+        for &sid in section_ids {
+            let item = &items[sid as usize];
+            let data = linker.objects[item.object as usize].data(item.section);
+            for (piece_idx, piece) in item.pieces.iter().enumerate() {
+                let slice = &data[piece.start as usize..piece.end as usize];
+                buckets[shard_of(piece.hash)].push(PoolPiece {
+                    section: sid,
+                    piece: piece_idx as u32,
+                    hash: piece.hash,
+                    bytes: slice,
+                });
+            }
+        }
+        crate::par::map(MERGE_SHARDS, |shard_idx| {
+            let list = &buckets[shard_idx];
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(list.len() / 2);
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(list.len());
+            for entry in list {
+                let out_off = match map.get(&(entry.hash, entry.bytes)) {
+                    Some(&existing) => existing,
+                    None => {
+                        let aligned = align_up(bytes.len() as u64, align) as usize;
+                        if aligned > bytes.len() {
+                            bytes.resize(aligned, 0);
+                        }
+                        let at = bytes.len() as u32;
+                        bytes.extend_from_slice(entry.bytes);
+                        map.insert((entry.hash, entry.bytes), at);
+                        at
+                    }
+                };
+                refs.push((entry.section, entry.piece, out_off));
+            }
+            FixedShard { bytes, refs }
+        })
+    };
     let mut total_bytes = 0usize;
     let mut bases = [0u32; MERGE_SHARDS];
     for (shard_idx, shard) in sharded.iter().enumerate() {

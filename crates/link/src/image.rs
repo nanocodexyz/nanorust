@@ -5,6 +5,7 @@ use crate::input::STATE_LIVE;
 use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, STRONG_REF, State};
 use crate::{FastMap, LinkError, state};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const R_X86_64_NONE: u32 = 0;
 pub const R_X86_64_64: u32 = 1;
@@ -127,7 +128,8 @@ struct SymbolTable {
     units: Vec<SymbolUnit>,
     per_unit: Vec<u64>,
     listed: Vec<Vec<u32>>,
-    name_offsets: Vec<Vec<u32>>,
+    name_offsets: Vec<u32>,
+    name_bases: Vec<usize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -138,7 +140,7 @@ struct SymbolUnit {
     globals: bool,
 }
 
-type SymtabPlan = (Vec<SymbolUnit>, Vec<u64>, Vec<Vec<u32>>, Vec<u8>, Vec<Vec<u32>>);
+type SymtabPlan = (Vec<SymbolUnit>, Vec<u64>, Vec<Vec<u32>>, Vec<u8>, Vec<u32>, Vec<usize>);
 
 const SYMTAB_UNIT_SYMBOLS: u32 = 1 << 14;
 
@@ -438,10 +440,16 @@ impl<'l, 'a> Image<'l, 'a> {
         mark: &mut dyn FnMut(&'static str),
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
-        let incremental = output.wants_incremental() && !self.linker.options.strip_all && self.linker.options.icf == crate::args::Icf::None;
+        let incremental = output.wants_incremental()
+            && !self.linker.options.strip_all
+            && !self.linker.options.strip_debug
+            && self.linker.options.optimize == 0
+            && self.linker.options.icf == crate::args::Icf::None;
         let dedup_lsdas = !incremental && self.linker.options.gc_sections;
         self.merge = MergeTable::build(self.linker);
+        mark("merge");
         self.icf = icf::fold(self.linker, self.frames, self.linker.options.icf, dedup_lsdas, &self.merge);
+        mark("icf");
         self.scan()?;
         mark("scan");
         self.dynamic_symbols();
@@ -1814,7 +1822,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if !options.strip_all {
             self.shstrtab.extend_from_slice(b".symtab\0.strtab\0");
             cursor = file_end + self.shstrtab.len() as u64;
-            let (units, per_unit, listed, strings_pool, name_offsets) = self.symtab_plan();
+            let (units, per_unit, listed, strings_pool, name_offsets, name_bases) = self.symtab_plan();
             let locals: u64 = units
                 .iter()
                 .zip(per_unit.iter())
@@ -1840,6 +1848,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 per_unit,
                 listed,
                 name_offsets,
+                name_bases,
             };
             self.symtab.strings_offset = self.symtab.offset + self.symtab.count * elf::SYM_BYTES as u64;
             cursor = self.symtab.strings_offset + self.symtab.strings_bytes;
@@ -1869,7 +1878,13 @@ impl<'l, 'a> Image<'l, 'a> {
                 return false;
             }
             let name = file.symbol_name(sym);
-            if name.is_empty() || name.starts_with(b".L") {
+            if name.is_empty()
+                || name.starts_with(b".L")
+                || name.starts_with(b"__nanorust_alloc.")
+                || name.starts_with(b"__nanorust_lsda.")
+                || name.starts_with(b"GCC_except_table")
+                || name.starts_with(b".gcc_except_table.")
+            {
                 return false;
             }
             if (self.linker.options.discard_locals || self.linker.options.strip_debug)
@@ -1926,10 +1941,9 @@ impl<'l, 'a> Image<'l, 'a> {
             per_unit.push(count);
             listed.push(symbols);
         }
-        let tail_compress =
-            self.linker.options.optimize > 0 || self.linker.options.strip_debug || self.linker.options.icf != crate::args::Icf::None;
-        let (strings_pool, name_offsets) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
-        (units, per_unit, listed, strings_pool, name_offsets)
+        let tail_compress = self.linker.options.optimize >= 2;
+        let (strings_pool, name_offsets, name_bases) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
+        (units, per_unit, listed, strings_pool, name_offsets, name_bases)
     }
 
     fn write_symbols(&self, unit: &SymbolUnit, symbols: &[u32], name_offsets: &[u32], entries: &mut [u8]) {
@@ -1987,7 +2001,10 @@ impl<'l, 'a> Image<'l, 'a> {
             }
         }
         crate::par::for_each_mut(&mut jobs, |_, (index, entries)| {
-            self.write_symbols(&table.units[*index], &table.listed[*index], &table.name_offsets[*index], entries);
+            let base = table.name_bases[*index];
+            let syms = &table.listed[*index];
+            let offsets = &table.name_offsets[base..base + syms.len()];
+            self.write_symbols(&table.units[*index], syms, offsets, entries);
         });
         let pool = &table.strings_pool;
         if strings.len() >= 1 << 18 {
@@ -2131,10 +2148,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let linker = self.linker;
         let bounds = |name: &[u8]| self.output_named(name).map(|out| (out.address, out.address + out.size));
         let mut values: FastMap<u32, u64> = FastMap::default();
-        for (id, symbol) in linker.symbols.iter().enumerate() {
-            if symbol.state != State::Synthetic {
-                continue;
-            }
+        for &id_u32 in &linker.synthetic_ids {
+            let id = id_u32 as usize;
+            let symbol = &linker.symbols[id];
             let name = symbol.name;
             let value = match name {
                 b"__ehdr_start" | b"__executable_start" | b"__dso_handle" => 0,
@@ -4255,7 +4271,7 @@ impl<'l, 'a> Image<'l, 'a> {
     }
 }
 
-const STRTAB_SHARDS: usize = 64;
+const STRTAB_SHARDS: usize = 128;
 const STRTAB_TAIL_BUCKETS: usize = 256;
 
 fn strtab_hash(bytes: &[u8]) -> u64 {
@@ -4288,16 +4304,21 @@ fn strtab_rev_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
-fn build_strtab_pool<'a>(linker: &Linker<'a>, units: &[SymbolUnit], listed: &[Vec<u32>], tail_compress: bool) -> (Vec<u8>, Vec<Vec<u32>>) {
+fn build_strtab_pool<'a>(
+    linker: &Linker<'a>,
+    units: &[SymbolUnit],
+    listed: &[Vec<u32>],
+    tail_compress: bool,
+) -> (Vec<u8>, Vec<u32>, Vec<usize>) {
+    #[derive(Clone, Copy)]
     struct ShardInput<'a> {
-        unit: u32,
-        pos: u32,
+        flat_pos: u32,
         hash: u64,
         bytes: &'a [u8],
     }
     struct ShardOut<'a> {
         uniques: Vec<&'a [u8]>,
-        refs: Vec<(u32, u32, u32)>,
+        refs: Vec<(u32, u32)>,
     }
     struct TailItem<'a> {
         shard: u8,
@@ -4308,61 +4329,112 @@ fn build_strtab_pool<'a>(linker: &Linker<'a>, units: &[SymbolUnit], listed: &[Ve
         bytes: Vec<u8>,
         placements: Vec<(u8, u32, u32)>,
     }
-    let per_unit_entries: Vec<Vec<ShardInput<'a>>> = crate::par::map_unit(units.len(), |unit_idx| {
-        let symbols = &listed[unit_idx];
-        if symbols.is_empty() {
-            return Vec::new();
-        }
-        let file = &linker.objects[units[unit_idx].object as usize];
-        let mut items = Vec::with_capacity(symbols.len());
-        for (pos, &sym_idx) in symbols.iter().enumerate() {
-            let sym = file.symbol(sym_idx);
-            let bytes = file.symbol_name(&sym);
-            items.push(ShardInput {
-                unit: unit_idx as u32,
-                pos: pos as u32,
-                hash: strtab_hash(bytes),
-                bytes,
-            });
-        }
-        items
-    });
-    let mut counts = [0usize; STRTAB_SHARDS];
-    for items in &per_unit_entries {
-        for item in items {
-            if !item.bytes.is_empty() {
-                counts[(item.hash >> 58) as usize] += 1;
-            }
-        }
+    let mut unit_bases = Vec::with_capacity(listed.len());
+    let mut total_listed = 0usize;
+    for syms in listed {
+        unit_bases.push(total_listed);
+        total_listed += syms.len();
     }
-    let mut buckets: Vec<Vec<ShardInput<'a>>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
-    for items in per_unit_entries {
-        for item in items {
-            if !item.bytes.is_empty() {
-                buckets[(item.hash >> 58) as usize].push(item);
-            }
-        }
+    if total_listed == 0 {
+        return (vec![0u8], Vec::new(), unit_bases);
     }
-    let sharded: Vec<ShardOut<'a>> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
-        let entries = &buckets[shard_idx];
-        let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
-        map.reserve(entries.len() / 2);
-        let mut uniques: Vec<&'a [u8]> = Vec::new();
-        let mut refs: Vec<(u32, u32, u32)> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let uid = match map.get(&(entry.hash, entry.bytes)) {
-                Some(&id) => id,
-                None => {
-                    let id = uniques.len() as u32;
-                    uniques.push(entry.bytes);
-                    map.insert((entry.hash, entry.bytes), id);
-                    id
+    let workers = crate::par::threads().max(1);
+    let sharded: Vec<ShardOut<'a>> = if total_listed >= 4096 && workers > 1 {
+        let chunks = (workers * 2).min(units.len()).max(1);
+        let step = units.len().div_ceil(chunks);
+        let tiled: Vec<Vec<Vec<ShardInput<'a>>>> = crate::par::map_unit(chunks, |chunk| {
+            let start = chunk * step;
+            let end = (start + step).min(units.len());
+            let mut local: Vec<Vec<ShardInput<'a>>> = (0..STRTAB_SHARDS).map(|_| Vec::new()).collect();
+            for unit_idx in start..end {
+                let symbols = &listed[unit_idx];
+                if symbols.is_empty() {
+                    continue;
                 }
-            };
-            refs.push((entry.unit, entry.pos, uid));
+                let base = unit_bases[unit_idx];
+                let file = &linker.objects[units[unit_idx].object as usize];
+                for (pos, &sym_idx) in symbols.iter().enumerate() {
+                    let sym = file.symbol(sym_idx);
+                    let bytes = file.symbol_name(&sym);
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let hash = strtab_hash(bytes);
+                    local[(hash >> 57) as usize].push(ShardInput {
+                        flat_pos: (base + pos) as u32,
+                        hash,
+                        bytes,
+                    });
+                }
+            }
+            local
+        });
+        let tiled_ref: &[Vec<Vec<ShardInput<'a>>>] = &tiled;
+        crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+            let count: usize = tiled_ref.iter().map(|w| w[shard_idx].len()).sum();
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(count / 2);
+            let mut uniques: Vec<&'a [u8]> = Vec::new();
+            let mut refs: Vec<(u32, u32)> = Vec::with_capacity(count);
+            for w in tiled_ref {
+                for entry in &w[shard_idx] {
+                    let uid = match map.get(&(entry.hash, entry.bytes)) {
+                        Some(&id) => id,
+                        None => {
+                            let id = uniques.len() as u32;
+                            uniques.push(entry.bytes);
+                            map.insert((entry.hash, entry.bytes), id);
+                            id
+                        }
+                    };
+                    refs.push((entry.flat_pos, uid));
+                }
+            }
+            ShardOut { uniques, refs }
+        })
+    } else {
+        let mut buckets: Vec<Vec<ShardInput<'a>>> = (0..STRTAB_SHARDS).map(|_| Vec::new()).collect();
+        for (unit_idx, symbols) in listed.iter().enumerate() {
+            if symbols.is_empty() {
+                continue;
+            }
+            let base = unit_bases[unit_idx];
+            let file = &linker.objects[units[unit_idx].object as usize];
+            for (pos, &sym_idx) in symbols.iter().enumerate() {
+                let sym = file.symbol(sym_idx);
+                let bytes = file.symbol_name(&sym);
+                if bytes.is_empty() {
+                    continue;
+                }
+                let hash = strtab_hash(bytes);
+                buckets[(hash >> 57) as usize].push(ShardInput {
+                    flat_pos: (base + pos) as u32,
+                    hash,
+                    bytes,
+                });
+            }
         }
-        ShardOut { uniques, refs }
-    });
+        crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+            let entries = &buckets[shard_idx];
+            let mut map: FastMap<(u64, &'a [u8]), u32> = FastMap::default();
+            map.reserve(entries.len() / 2);
+            let mut uniques: Vec<&'a [u8]> = Vec::new();
+            let mut refs: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let uid = match map.get(&(entry.hash, entry.bytes)) {
+                    Some(&id) => id,
+                    None => {
+                        let id = uniques.len() as u32;
+                        uniques.push(entry.bytes);
+                        map.insert((entry.hash, entry.bytes), id);
+                        id
+                    }
+                };
+                refs.push((entry.flat_pos, uid));
+            }
+            ShardOut { uniques, refs }
+        })
+    };
     let mut shard_offsets: Vec<Vec<u32>> = sharded.iter().map(|s| vec![0u32; s.uniques.len()]).collect();
     let pool_bytes = if tail_compress {
         let mut tail_buckets: Vec<Vec<TailItem<'a>>> = (0..STRTAB_TAIL_BUCKETS).map(|_| Vec::new()).collect();
@@ -4441,14 +4513,33 @@ fn build_strtab_pool<'a>(linker: &Linker<'a>, units: &[SymbolUnit], listed: &[Ve
         });
         pool
     };
-    let mut name_offsets: Vec<Vec<u32>> = listed.iter().map(|syms| vec![0u32; syms.len()]).collect();
-    for (shard_idx, shard) in sharded.iter().enumerate() {
-        let table = &shard_offsets[shard_idx];
-        for &(unit_idx, pos, uid) in &shard.refs {
-            name_offsets[unit_idx as usize][pos as usize] = table[uid as usize];
+    let name_offsets = if total_listed >= 4096 && workers > 1 {
+        let mut raw = vec![0u32; total_listed];
+        let ptr = raw.as_mut_ptr() as *mut AtomicU32;
+        let cap = raw.capacity();
+        std::mem::forget(raw);
+        let atomic_offsets: Vec<AtomicU32> = unsafe { Vec::from_raw_parts(ptr, total_listed, cap) };
+        crate::par::for_each(STRTAB_SHARDS, |shard_idx| {
+            let table = &shard_offsets[shard_idx];
+            for &(flat_pos, uid) in &sharded[shard_idx].refs {
+                atomic_offsets[flat_pos as usize].store(table[uid as usize], Ordering::Relaxed);
+            }
+        });
+        let out_ptr = atomic_offsets.as_ptr() as *mut u32;
+        let out_cap = atomic_offsets.capacity();
+        std::mem::forget(atomic_offsets);
+        unsafe { Vec::from_raw_parts(out_ptr, total_listed, out_cap) }
+    } else {
+        let mut raw = vec![0u32; total_listed];
+        for (shard_idx, shard) in sharded.iter().enumerate() {
+            let table = &shard_offsets[shard_idx];
+            for &(flat_pos, uid) in &shard.refs {
+                raw[flat_pos as usize] = table[uid as usize];
+            }
         }
-    }
-    (pool_bytes, name_offsets)
+        raw
+    };
+    (pool_bytes, name_offsets, unit_bases)
 }
 
 fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
@@ -4491,27 +4582,10 @@ fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
 }
 
 fn write_spans_parallel(sink: &dyn crate::OutputSink, spans: &[MixedSpan]) -> Result<(), LinkError> {
-    let mut jobs: Vec<(u64, &[u8])> = Vec::new();
     for span in spans {
-        let mut pos = 0usize;
-        while pos < span.bytes.len() {
-            let end = (pos + DIGEST_CHUNK_BYTES).min(span.bytes.len());
-            jobs.push((span.start + pos as u64, &span.bytes[pos..end]));
-            pos = end;
+        if !span.bytes.is_empty() {
+            sink.write_at(span.start, &span.bytes).map_err(LinkError::Output)?;
         }
-    }
-    if jobs.len() <= 1 || crate::par::threads() <= 1 {
-        for (offset, bytes) in jobs {
-            sink.write_at(offset, bytes).map_err(LinkError::Output)?;
-        }
-        return Ok(());
-    }
-    let results: Vec<Result<(), String>> = crate::par::map_unit(jobs.len(), |idx| {
-        let (offset, bytes) = jobs[idx];
-        sink.write_at(offset, bytes)
-    });
-    for res in results {
-        res.map_err(LinkError::Output)?;
     }
     Ok(())
 }

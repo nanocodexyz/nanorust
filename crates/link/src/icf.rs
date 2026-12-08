@@ -6,7 +6,7 @@ use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastHasher, FastMap};
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 const R_X86_64_NONE: u32 = 0;
 const R_X86_64_PC32: u32 = 2;
@@ -17,7 +17,15 @@ const R_X86_64_REX_GOTPCRELX: u32 = 42;
 const R_AARCH64_JUMP26: u32 = 282;
 const R_AARCH64_CALL26: u32 = 283;
 const REFINE_ROUNDS_MAX: usize = 12;
-const ICF_SHARDS: usize = 64;
+const ICF_SHARDS: usize = 128;
+
+fn canonical_reloc_kind(machine: u16, kind: u32) -> u32 {
+    if machine == elf::EM_X86_64 && kind == R_X86_64_PLT32 {
+        R_X86_64_PC32
+    } else {
+        kind
+    }
+}
 const KIND_EXEC: u8 = 0;
 const KIND_RODATA: u8 = 1;
 const KIND_RELRO: u8 = 2;
@@ -476,10 +484,12 @@ fn relas_equal(
     }
     let ca = ra.as_chunks::<{ elf::RELA_BYTES }>().0;
     let cb = rb.as_chunks::<{ elf::RELA_BYTES }>().0;
+    let ma = linker.objects[obj_a as usize].machine;
+    let mb = linker.objects[obj_b as usize].machine;
     for (ea, eb) in ca.iter().zip(cb.iter()) {
         let xa = elf::rela_at(ea, 0);
         let xb = elf::rela_at(eb, 0);
-        if xa.offset != xb.offset || xa.kind != xb.kind {
+        if xa.offset != xb.offset || canonical_reloc_kind(ma, xa.kind) != canonical_reloc_kind(mb, xb.kind) {
             return false;
         }
         if reloc_target(linker, global_defs, merge, hint, obj_a, xa, cand_of, class_of)
@@ -550,40 +560,91 @@ fn shard_groups_from_hashes(items: Vec<(u64, u32)>) -> Vec<Vec<u32>> {
     if items.len() < 2 {
         return Vec::new();
     }
-    let mut counts = [0usize; ICF_SHARDS];
-    for &(h, _) in &items {
-        counts[(h >> 58) as usize] += 1;
-    }
-    type ShardSlot = (Vec<(u64, u32)>, Vec<Vec<u32>>);
-    let mut shards: Vec<ShardSlot> = counts.iter().map(|&c| (Vec::with_capacity(c), Vec::new())).collect();
-    for item in items {
-        shards[(item.0 >> 58) as usize].0.push(item);
-    }
-    crate::par::for_each_mut(&mut shards, |_, (bucket, out)| {
-        if bucket.len() < 2 {
-            return;
-        }
-        bucket.sort_unstable();
-        let mut i = 0;
-        while i < bucket.len() {
-            let h = bucket[i].0;
-            let mut j = i + 1;
-            while j < bucket.len() && bucket[j].0 == h {
-                j += 1;
+    let workers = crate::par::threads();
+    let per_shard: Vec<Vec<Vec<u32>>> = if items.len() >= 4096 && workers > 1 {
+        let chunks = (workers * 2).min(items.len().div_ceil(1024)).max(1);
+        let step = items.len().div_ceil(chunks);
+        let items_ref: &[(u64, u32)] = &items;
+        let tiled: Vec<Vec<Vec<(u64, u32)>>> = crate::par::map(chunks, |chunk| {
+            let start = chunk * step;
+            let end = (start + step).min(items_ref.len());
+            let mut counts = [0usize; ICF_SHARDS];
+            for &(h, _) in &items_ref[start..end] {
+                counts[(h >> 57) as usize] += 1;
             }
-            if j - i > 1 {
-                let mut group = Vec::with_capacity(j - i);
-                for &(_, idx) in &bucket[i..j] {
-                    group.push(idx);
+            let mut local: Vec<Vec<(u64, u32)>> = counts.iter().map(|&c| Vec::with_capacity(c)).collect();
+            for &item in &items_ref[start..end] {
+                local[(item.0 >> 57) as usize].push(item);
+            }
+            local
+        });
+        let tiled_ref: &[Vec<Vec<(u64, u32)>>] = &tiled;
+        crate::par::map(ICF_SHARDS, |shard_idx| {
+            let total: usize = tiled_ref.iter().map(|w| w[shard_idx].len()).sum();
+            if total < 2 {
+                return Vec::new();
+            }
+            let mut bucket = Vec::with_capacity(total);
+            for w in tiled_ref {
+                bucket.extend_from_slice(&w[shard_idx]);
+            }
+            bucket.sort_unstable();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bucket.len() {
+                let h = bucket[i].0;
+                let mut j = i + 1;
+                while j < bucket.len() && bucket[j].0 == h {
+                    j += 1;
                 }
-                out.push(group);
+                if j - i > 1 {
+                    let mut group = Vec::with_capacity(j - i);
+                    for &(_, idx) in &bucket[i..j] {
+                        group.push(idx);
+                    }
+                    out.push(group);
+                }
+                i = j;
             }
-            i = j;
+            out
+        })
+    } else {
+        let mut counts = [0usize; ICF_SHARDS];
+        for &(h, _) in &items {
+            counts[(h >> 57) as usize] += 1;
         }
-    });
-    let total: usize = shards.iter().map(|(_, out)| out.len()).sum();
+        type ShardSlot = (Vec<(u64, u32)>, Vec<Vec<u32>>);
+        let mut shards: Vec<ShardSlot> = counts.iter().map(|&c| (Vec::with_capacity(c), Vec::new())).collect();
+        for item in items {
+            shards[(item.0 >> 57) as usize].0.push(item);
+        }
+        crate::par::for_each_mut(&mut shards, |_, (bucket, out)| {
+            if bucket.len() < 2 {
+                return;
+            }
+            bucket.sort_unstable();
+            let mut i = 0;
+            while i < bucket.len() {
+                let h = bucket[i].0;
+                let mut j = i + 1;
+                while j < bucket.len() && bucket[j].0 == h {
+                    j += 1;
+                }
+                if j - i > 1 {
+                    let mut group = Vec::with_capacity(j - i);
+                    for &(_, idx) in &bucket[i..j] {
+                        group.push(idx);
+                    }
+                    out.push(group);
+                }
+                i = j;
+            }
+        });
+        shards.into_iter().map(|(_, out)| out).collect()
+    };
+    let total: usize = per_shard.iter().map(Vec::len).sum();
     let mut groups = Vec::with_capacity(total);
-    for (_, out) in shards {
+    for out in per_shard {
         groups.extend(out);
     }
     groups
@@ -795,21 +856,24 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     }
     synthetic_bounds.sort_unstable();
     synthetic_bounds.dedup();
-    let mut lsda_of: Vec<Vec<u32>> = crate::par::map(obj_count, |i| vec![NONE; linker.objects[i].sections.len()]);
-    for frame in frames.iter() {
+    let lsda_of: Vec<Vec<AtomicU32>> = crate::par::map(obj_count, |i| {
+        (0..linker.objects[i].sections.len()).map(|_| AtomicU32::new(NONE)).collect()
+    });
+    let frames_ref: &[EhFrame] = frames;
+    crate::par::for_each(frames_ref.len(), |fi| {
+        let frame = &frames_ref[fi];
         let obj = frame.object as usize;
         let object = &linker.objects[obj];
         let table = object.relocations(frame.section);
         let flags = &sec_flags[obj];
-        let lsdas = &mut lsda_of[obj];
+        let lsdas = &lsda_of[obj];
         for record in frame.records.iter().filter(|r| r.live && r.cie != NONE && r.target != NONE) {
             let sec = record.target as usize;
-            let prev = flags[sec].load(Ordering::Relaxed);
+            let prev = flags[sec].fetch_or(SEC_FDE_SEEN, Ordering::Relaxed);
             if prev & SEC_FDE_SEEN != 0 {
-                flags[sec].store(prev | SEC_EXCLUDED, Ordering::Relaxed);
+                flags[sec].fetch_or(SEC_EXCLUDED, Ordering::Relaxed);
                 continue;
             }
-            flags[sec].store(prev | SEC_FDE_SEEN, Ordering::Relaxed);
             if record.relocation_end > record.relocation_first + 1 {
                 if record.relocation_end > record.relocation_first + 2 {
                     flags[sec].fetch_or(SEC_EXCLUDED, Ordering::Relaxed);
@@ -819,7 +883,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 if lsda_rela.symbol < object.first_global {
                     let sym = object.symbol(lsda_rela.symbol);
                     if sym.regular() && sym.value == 0 && lsda_rela.addend == 0 {
-                        lsdas[sec] = sym.shndx;
+                        lsdas[sec].store(sym.shndx, Ordering::Relaxed);
                     } else {
                         flags[sec].fetch_or(SEC_EXCLUDED, Ordering::Relaxed);
                     }
@@ -828,7 +892,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 }
             }
         }
-    }
+    });
     let need_taken = mode == Icf::Safe || dedup_lsdas;
     let only_lsda_taken = mode != Icf::Safe;
     let global_icf_target: Vec<u64> = if need_taken {
@@ -990,7 +1054,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 }
                 KIND_RODATA
             };
-            let lsda = lsdas[section_index];
+            let lsda = lsdas[section_index].load(Ordering::Relaxed);
             let data = object.data(section_index as u32);
             let relas_len = object.relocations(section_index as u32).len();
             let (lsda_data, lsda_relas_len) = if lsda != NONE {
@@ -1061,7 +1125,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     for chunk in lsda_relas.as_chunks::<{ elf::RELA_BYTES }>().0 {
                         let rela = elf::rela_at(chunk, 0);
                         hasher.write_u64(rela.offset);
-                        hasher.write_u32(rela.kind);
+                        hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
                         let (target, addend) = reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &cand_of, &[]);
                         if matches!(target, RelocTarget::Candidate { .. }) {
                             has_cand_reloc = true;
@@ -1077,7 +1141,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 for chunk in table.as_chunks::<{ elf::RELA_BYTES }>().0 {
                     let rela = elf::rela_at(chunk, 0);
                     hasher.write_u64(rela.offset);
-                    hasher.write_u32(rela.kind);
+                    hasher.write_u32(canonical_reloc_kind(object.machine, rela.kind));
                     let (target, addend) = reloc_target(linker, &global_defs, merge, &hint, cand.object, rela, &cand_of, &[]);
                     if matches!(target, RelocTarget::Candidate { .. }) {
                         has_cand_reloc = true;
@@ -1174,7 +1238,7 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                                 let mut h = FastHasher::default();
                                 h.write_u8(is_lsda);
                                 h.write_u64(rela.offset);
-                                h.write_u32(rela.kind);
+                                h.write_u32(canonical_reloc_kind(object.machine, rela.kind));
                                 h.write_u64(target_offset);
                                 h.write_u64(rela.addend as u64);
                                 edges.push(RefineEdge {
@@ -1350,6 +1414,14 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     let cand = candidates[member as usize];
                     max_align = max_align.max(linker.objects[cand.object as usize].sections[cand.section as usize].align);
                     result.set_folded(linker, cand.object, cand.section, rep.object, rep.section);
+                    if cand.lsda != NONE
+                        && rep.lsda != NONE
+                        && sec_flags[cand.object as usize][cand.lsda as usize].load(Ordering::Relaxed)
+                            & (SEC_TAKEN | SEC_GLOBAL | SEC_EXCLUDED)
+                            == 0
+                    {
+                        result.set_folded(linker, cand.object, cand.lsda, rep.object, rep.lsda);
+                    }
                     any_folded = true;
                 }
                 result.raise_align(rep.object, rep.section, default_align, max_align);

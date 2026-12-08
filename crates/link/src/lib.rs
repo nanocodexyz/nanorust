@@ -183,27 +183,31 @@ fn mark_exports(linker: &mut resolve::Linker, files: &dyn Files) -> Result<(), L
         None => None,
     };
     let extra = &linker.options.export_dynamic_symbols;
-    let shared = linker.options.shared;
-    for index in 0..linker.symbols.len() {
-        let symbol = &linker.symbols[index];
-        let resolve::State::Defined { object, index: at } = symbol.state else {
-            continue;
-        };
-        let sym = linker.objects[object as usize].symbol(at);
-        let visible = sym.visibility() == elf::STV_DEFAULT || sym.visibility() == elf::STV_PROTECTED;
-        let from_script = match &script {
-            Some(script) => script.exports(symbol.name),
-            None => shared,
-        };
-        let from_flag = extra.iter().any(|pattern| version::matches(pattern, symbol.name));
-        let wanted = visible && symbol.version.is_empty() && (from_script || from_flag);
-        let symbol = &mut linker.symbols[index];
-        if wanted {
-            symbol.flags |= resolve::EXPORT;
-        } else {
-            symbol.flags &= !resolve::EXPORT;
+    let export_all = linker.options.shared || linker.options.export_dynamic;
+    let objects = &linker.objects;
+    let script_ref = script.as_ref();
+    const CHUNK: usize = 1 << 13;
+    let mut slices: Vec<&mut [resolve::Symbol<'_>]> = linker.symbols.chunks_mut(CHUNK).collect();
+    par::for_each_mut(&mut slices, |_, chunk| {
+        for symbol in chunk.iter_mut() {
+            let resolve::State::Defined { object, index: at } = symbol.state else {
+                continue;
+            };
+            let sym = objects[object as usize].symbol(at);
+            let visible = sym.visibility() == elf::STV_DEFAULT || sym.visibility() == elf::STV_PROTECTED;
+            let from_script = match script_ref {
+                Some(script) => script.exports(symbol.name),
+                None => export_all,
+            };
+            let from_flag = extra.iter().any(|pattern| version::matches(pattern, symbol.name));
+            let wanted = visible && symbol.version.is_empty() && (from_script || from_flag);
+            if wanted {
+                symbol.flags |= resolve::EXPORT;
+            } else {
+                symbol.flags &= !resolve::EXPORT;
+            }
         }
-    }
+    });
     Ok(())
 }
 
@@ -228,7 +232,7 @@ pub fn link(
         options.icf = args::Icf::Safe;
     }
     par::set_threads(options.threads);
-    if output.wants_incremental() && !options.strip_all && options.icf == args::Icf::None {
+    if output.wants_incremental() && !options.strip_all && !options.strip_debug && options.optimize == 0 && options.icf == args::Icf::None {
         match patch::try_patch(arguments, &options, files, output, mark) {
             Ok(outcome) => {
                 mark("patch");
@@ -248,7 +252,7 @@ pub fn link(
     }
     linker.define_synthetic();
     linker.materialize_commons();
-    if options.shared || options.version_script.is_some() || !options.export_dynamic_symbols.is_empty() {
+    if options.shared || options.export_dynamic || options.version_script.is_some() || !options.export_dynamic_symbols.is_empty() {
         mark_exports(&mut linker, files)?;
     }
     gc::classify(&mut linker);
@@ -276,9 +280,10 @@ pub fn link(
         gc::mark(&mut linker, &frames)?;
     }
     mark("gc");
-    for frame in &mut frames {
-        frame.decide(&linker.objects[frame.object as usize]);
-    }
+    let objects_ref = &linker.objects;
+    par::for_each_mut(&mut frames, |_, frame| {
+        frame.decide(&objects_ref[frame.object as usize]);
+    });
     let (bytes, state) = image::Image::new(&linker, &mut frames).build(output, mark, state::fingerprint(arguments))?;
     Ok(Outcome::Linked {
         path: options.output.clone(),

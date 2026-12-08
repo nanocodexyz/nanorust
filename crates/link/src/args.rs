@@ -184,7 +184,15 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
                 };
                 icf_explicit = true;
             }
-            "-rpath-link" | "-hash-style" | "-plugin" | "-plugin-opt" | "-sysroot" | "-build-id-style" | "-exclude-libs" => {
+            "-rpath-link"
+            | "-hash-style"
+            | "-plugin"
+            | "-plugin-opt"
+            | "-sysroot"
+            | "-build-id-style"
+            | "-exclude-libs"
+            | "-compress-debug-sections"
+            | "-unresolved-symbols" => {
                 take(inline)?;
             }
             "-pie" | "-pic-executable" => options.pie = true,
@@ -260,7 +268,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         }
     }
     options.icf_explicit = icf_explicit;
-    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all) {
+    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all || options.strip_debug) {
         options.icf = Icf::Safe;
     }
     Ok(options)

@@ -5,11 +5,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-pub const THREADS_MAX: usize = 64;
+pub const THREADS_MAX: usize = 128;
 
 pub const INPUT_BYTES_PER_THREAD: u64 = 2 << 20;
 
-const SPIN_ITERS: usize = 256;
+const SPIN_ITERS: usize = 1024;
 
 static LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);
 static USER_LIMIT: AtomicUsize = AtomicUsize::new(THREADS_MAX);

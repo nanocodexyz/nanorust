@@ -140,10 +140,10 @@ impl EhFrame {
 }
 
 pub fn drop_folded(frames: &mut [EhFrame], folded: &[Vec<u64>]) {
-    for frame in frames {
+    crate::par::for_each_mut(frames, |_, frame| {
         let object_folded = &folded[frame.object as usize];
         if object_folded.is_empty() {
-            continue;
+            return;
         }
         for record in &mut frame.records {
             if record.cie == NONE || (record.live && record.target != NONE && object_folded[record.target as usize] != u64::MAX) {
@@ -159,5 +159,5 @@ pub fn drop_folded(frames: &mut [EhFrame], folded: &[Vec<u64>]) {
                 frame.records[cie as usize].live = true;
             }
         }
-    }
+    });
 }

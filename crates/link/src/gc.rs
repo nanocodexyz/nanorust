@@ -3,10 +3,10 @@ use crate::elf;
 use crate::input::{STATE_DEAD, STATE_DISCARDED, STATE_EH_FRAME, STATE_IGNORED, STATE_LIVE};
 use crate::resolve::{EXPORT, Linker, State};
 use crate::{FastMap, LinkError};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 const SHF_EXCLUDE: u64 = 0x8000_0000;
-const PARALLEL_FRONTIER_MIN: usize = 128;
+const PARALLEL_FRONTIER_MIN: usize = 512;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
@@ -217,14 +217,32 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         base.push(total);
         total += object.sections.len();
     }
-    let mut has_fde = vec![0u64; total.div_ceil(64).max(1)];
-    for frame in eh {
-        let obj_base = base[frame.object as usize];
-        for &(target, _) in &frame.by_target {
-            let bit = obj_base + target as usize;
-            has_fde[bit >> 6] |= 1u64 << (bit & 63);
+    let fde_words = total.div_ceil(64).max(1);
+    let has_fde = if eh.len() >= 64 && crate::par::threads() > 1 {
+        let atomic_fde: Vec<AtomicU64> = (0..fde_words).map(|_| AtomicU64::new(0)).collect();
+        crate::par::for_each(eh.len(), |index| {
+            let frame = &eh[index];
+            let obj_base = base[frame.object as usize];
+            for &(target, _) in &frame.by_target {
+                let bit = obj_base + target as usize;
+                atomic_fde[bit >> 6].fetch_or(1u64 << (bit & 63), Ordering::Relaxed);
+            }
+        });
+        let raw_ptr = atomic_fde.as_ptr() as *mut u64;
+        let raw_cap = atomic_fde.capacity();
+        std::mem::forget(atomic_fde);
+        unsafe { Vec::from_raw_parts(raw_ptr, fde_words, raw_cap) }
+    } else {
+        let mut raw = vec![0u64; fde_words];
+        for frame in eh {
+            let obj_base = base[frame.object as usize];
+            for &(target, _) in &frame.by_target {
+                let bit = obj_base + target as usize;
+                raw[bit >> 6] |= 1u64 << (bit & 63);
+            }
         }
-    }
+        raw
+    };
     const SYM_CHUNK: usize = 1 << 14;
     let sym_count = shared.symbols.len();
     let mut global_def = vec![(u32::MAX, u32::MAX); sym_count];
@@ -300,7 +318,7 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         }
     }
     for (id, symbol) in shared.symbols.iter().enumerate() {
-        if symbol.flags & EXPORT != 0 || (options.export_dynamic && matches!(symbol.state, State::Defined { .. })) {
+        if symbol.flags & EXPORT != 0 {
             marker.global(id as u32, &mut work);
         }
     }
@@ -348,7 +366,7 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             for &(object, section) in &frontier_ref[start..end] {
                 marker_ref.visit(object, section, &mut local)?;
                 let mut burst = 0usize;
-                while burst < 32 && local.len() < 256 {
+                while burst < 64 && local.len() < 512 {
                     let Some((next_obj, next_sec)) = local.pop() else {
                         break;
                     };
