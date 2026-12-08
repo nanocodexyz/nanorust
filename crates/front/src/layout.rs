@@ -3,13 +3,13 @@ use crate::world::{Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, World};
 use crate::{R, unsupported};
 
 pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
-    let ty = if !world.opaque_concrete.is_empty() {
+    let ty = if world.tys.has_alias_or_opaque(ty) {
         world.normalize_deep(ty)
     } else {
         ty
     };
-    if let Some(id) = world.layout_of.get(&ty) {
-        return Ok(*id);
+    if let Some(id) = world.layout_id(ty) {
+        return Ok(id);
     }
     if world.exported && !exact_without_export(world, ty) {
         if let Some(id) = crate::import::lookup_layout(world, ty) {
@@ -29,8 +29,8 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
     }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;
-    world.layouts.push(computed);
-    world.layout_of.insert(ty, id);
+    world.layouts.push(std::rc::Rc::new(computed));
+    world.set_layout_id(ty, id);
     Ok(id)
 }
 
@@ -229,7 +229,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             let resolved = world.normalize_deep(ty);
             if resolved != ty {
                 let id = layout(world, resolved)?;
-                return Ok(world.layouts[id as usize].clone());
+                return Ok((*world.layouts[id as usize]).clone());
             }
             let def = world.tys.a(ty);
             let args: Vec<Ty> = world
@@ -248,7 +248,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     && resolved != ty
                 {
                     let id = layout(world, resolved)?;
-                    return Ok(world.layouts[id as usize].clone());
+                    return Ok((*world.layouts[id as usize]).clone());
                 }
             }
             return unsupported("layout of this type", NONE);
@@ -417,13 +417,14 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
         size = size.max(variant_layout.size);
         align = align.max(variant_layout.align);
         let id = world.layouts.len() as u32;
-        world.layouts.push(variant_layout);
+        world.layouts.push(std::rc::Rc::new(variant_layout));
         ids.push(id);
     }
     let size = align_to(size, align);
     for id in &ids {
-        world.layouts[*id as usize].size = size;
-        world.layouts[*id as usize].align = align;
+        let vl = std::rc::Rc::make_mut(&mut world.layouts[*id as usize]);
+        vl.size = size;
+        vl.align = align;
     }
     Ok(Layout {
         size,
@@ -447,8 +448,8 @@ pub fn pass_of(world: &World, id: u32) -> Pass {
         Repr::Uninhabited => Pass::Ignore,
         _ if layout.size == 0 => Pass::Ignore,
         Repr::Scalar(_) => Pass::Direct,
-        Repr::Pair(..) => Pass::Pair,
-        Repr::Memory => Pass::Indirect,
+        Repr::Pair(a, b) if a.prim != Prim::I128 && b.prim != Prim::I128 => Pass::Pair,
+        Repr::Pair(..) | Repr::Memory => Pass::Indirect,
         Repr::Unsized => Pass::Indirect,
     }
 }

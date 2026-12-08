@@ -1,6 +1,5 @@
 use crate::ty::{K, Ty, Tys};
 use nanorust_ir::{FastMap, FastSet, Signature};
-use std::collections::HashMap;
 
 pub const NONE: u32 = u32::MAX;
 
@@ -193,6 +192,16 @@ pub struct Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StdInitKind {
+    Once,
+    OnceLock,
+    Mutex(Box<ConstVal>),
+    RwLock(Box<ConstVal>),
+    VecEmpty,
+    BTreeMapEmpty,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstVal {
     Int(u128),
     Float(u64),
@@ -204,6 +213,7 @@ pub enum ConstVal {
     Tuple(Vec<ConstVal>),
     Struct(u32, Vec<ConstVal>),
     Ref(Box<ConstVal>),
+    StdInit(StdInitKind),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -252,6 +262,7 @@ pub struct World {
     pub def_node: Vec<u32>,
     pub def_has_self: Vec<bool>,
     pub def_variants: Vec<Vec<u32>>,
+    pub def_variant_idx: FastMap<u32, u32>,
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
     pub def_ctor_fn: Vec<bool>,
@@ -269,8 +280,8 @@ pub struct World {
     pub trait_items: FastMap<(u32, u32), u32>,
     pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
-    pub layouts: Vec<Layout>,
-    pub layout_of: FastMap<Ty, u32>,
+    pub layouts: Vec<std::rc::Rc<Layout>>,
+    pub layout_of: Vec<u32>,
     pub monos: FastMap<(u32, Ty), u32>,
     pub mono: Vec<Mono>,
     pub prelude: Vec<u32>,
@@ -278,12 +289,13 @@ pub struct World {
     pub unwind: bool,
     pub exported: bool,
     pub def_hash: FastMap<u32, u128>,
-    pub panic_symbols: HashMap<String, (String, Signature)>,
+    pub panic_symbols: std::collections::HashMap<String, (String, Signature)>,
     pub ext: crate::deps::Ext,
     pub bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
     pub proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
     pub const_values: FastMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
+    pub closures_by_parent: FastMap<u32, Vec<u32>>,
     pub extern_symbols: FastMap<u32, String>,
     pub foreign_defs: FastSet<u32>,
     pub workspace_crates: FastMap<u32, u32>,
@@ -382,6 +394,21 @@ impl World {
     pub fn inherent_owned(&self, adt: u32) -> crate::ty::SmallU32s {
         let s = self.inherent.get(&adt).map(Vec::as_slice).unwrap_or(&[]);
         crate::ty::SmallU32s::from_slice(s)
+    }
+
+    #[inline]
+    pub fn layout_id(&self, ty: Ty) -> Option<u32> {
+        let id = *self.layout_of.get(ty.0 as usize)?;
+        if id == NONE { None } else { Some(id) }
+    }
+
+    #[inline]
+    pub fn set_layout_id(&mut self, ty: Ty, id: u32) {
+        let idx = ty.0 as usize;
+        if idx >= self.layout_of.len() {
+            self.layout_of.resize(idx + 1, NONE);
+        }
+        self.layout_of[idx] = id;
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {

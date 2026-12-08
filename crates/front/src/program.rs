@@ -194,7 +194,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         let func = module.declare_func(&name, sig.clone(), linkage, Visibility::Default);
         ctx.fns.insert(
             def,
-            FnAbi {
+            std::rc::Rc::new(FnAbi {
                 can_unwind: false,
                 func,
                 args,
@@ -202,7 +202,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
                 sig,
                 arg_casts: Vec::new(),
                 ret_cast: Vec::new(),
-            },
+            }),
         );
     }
     let start = clock();
@@ -443,7 +443,7 @@ pub fn build_crate_with_deps_timed(
         let func = ctx.get_or_declare_func(&mut module, &symbol, sig.clone(), linkage, Visibility::Default);
         ctx.fns.insert(
             def,
-            FnAbi {
+            std::rc::Rc::new(FnAbi {
                 can_unwind: !world.foreign_defs.contains(&def),
                 func,
                 args,
@@ -451,16 +451,15 @@ pub fn build_crate_with_deps_timed(
                 sig,
                 arg_casts: Vec::new(),
                 ret_cast: Vec::new(),
-            },
+            }),
         );
     }
 
     timings.declare_ns = t4.elapsed().as_nanos() as u64;
     let t5 = std::time::Instant::now();
     let mut lowered = 0usize;
-    let mut verify_ns = 0u64;
     let mut lower_scratch = LowerScratch::default();
-    let mut verify_scratch = nanorust_ir::VerifyScratch::default();
+    let mut to_verify: Vec<(nanorust_ir::FuncId, u32, u8)> = Vec::with_capacity(checked_map.len());
     for (&def, t) in &checked_map {
         if world.def_params[def as usize] != 0 {
             continue;
@@ -484,19 +483,7 @@ pub fn build_crate_with_deps_timed(
         match l.lower_fn_with_scratch(&mut lower_scratch) {
             Ok(body) => {
                 module.funcs[abi.func.index()].body = Some(body);
-                let tv = std::time::Instant::now();
-                let verified = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch);
-                verify_ns += tv.elapsed().as_nanos() as u64;
-                match verified {
-                    Ok(()) => {
-                        lowered += 1;
-                    }
-                    Err(error) => {
-                        module.funcs[abi.func.index()].body = None;
-                        module.funcs[abi.func.index()].linkage = Linkage::Import;
-                        refused.push((world.path(def), Error::Missing(format!("ir verify: {error:?}"))));
-                    }
-                }
+                to_verify.push((abi.func, def, 0));
             }
             Err(error) => {
                 module.funcs[abi.func.index()].linkage = Linkage::Import;
@@ -504,12 +491,11 @@ pub fn build_crate_with_deps_timed(
             }
         }
     }
-    timings.lower_ns = (t5.elapsed().as_nanos() as u64).saturating_sub(verify_ns);
+    timings.lower_ns = t5.elapsed().as_nanos() as u64;
 
     let t6 = std::time::Instant::now();
-    let mut mono_verify_ns = 0u64;
     let mut monomorphized = 0usize;
-    let mut per_def_instances: HashMap<u32, usize> = HashMap::new();
+    let mut per_def_instances: nanorust_ir::FastMap<u32, usize> = nanorust_ir::FastMap::default();
     let mut cursor = 0usize;
     while cursor < ctx.mono_queue.len() {
         let (def, subst, abi) = ctx.mono_queue[cursor].clone();
@@ -538,19 +524,7 @@ pub fn build_crate_with_deps_timed(
             Ok(body) => {
                 module.funcs[abi.func.index()].linkage = Linkage::Export;
                 module.funcs[abi.func.index()].body = Some(body);
-                let tv = std::time::Instant::now();
-                let verified = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch);
-                mono_verify_ns += tv.elapsed().as_nanos() as u64;
-                match verified {
-                    Ok(()) => {
-                        monomorphized += 1;
-                    }
-                    Err(error) => {
-                        module.funcs[abi.func.index()].body = None;
-                        module.funcs[abi.func.index()].linkage = Linkage::Import;
-                        refused.push((world.path(def), Error::Missing(format!("ir verify: {error:?}"))));
-                    }
-                }
+                to_verify.push((abi.func, def, 1));
             }
             Err(error) => {
                 module.funcs[abi.func.index()].linkage = Linkage::Import;
@@ -558,21 +532,88 @@ pub fn build_crate_with_deps_timed(
             }
         }
     }
-    timings.mono_ns = (t6.elapsed().as_nanos() as u64).saturating_sub(mono_verify_ns);
+    timings.mono_ns = t6.elapsed().as_nanos() as u64;
 
     let tv_end = std::time::Instant::now();
-    let closure_ab: Vec<(u32, FnAbi)> = ctx.closure_fns.iter().map(|((id, _), abi)| (*id, abi.clone())).collect();
+    let mut closure_ab: Vec<(u32, std::rc::Rc<FnAbi>)> = ctx
+        .closure_fns
+        .iter()
+        .map(|((id, _), abi)| (*id, std::rc::Rc::clone(abi)))
+        .collect();
+    closure_ab.sort_by_key(|(id, abi)| (*id, abi.func.index()));
     for (cid, abi) in closure_ab {
-        if module.funcs[abi.func.index()].body.is_some()
-            && let Err(error) = nanorust_ir::verify_function_scratch(&module, abi.func, &mut verify_scratch)
-        {
-            module.funcs[abi.func.index()].body = None;
-            module.funcs[abi.func.index()].linkage = Linkage::Import;
-            let parent = world.closures[cid as usize].parent_def;
-            refused.push((
-                format!("{}::__closure_{cid}", world.path(parent)),
-                Error::Missing(format!("ir verify: {error:?}")),
-            ));
+        if module.funcs[abi.func.index()].body.is_some() {
+            to_verify.push((abi.func, cid, 2));
+        }
+    }
+    let verify_errors: Vec<(usize, String)> = if to_verify.len() < 64 {
+        let mut scratch = nanorust_ir::VerifyScratch::default();
+        let mut errs = Vec::new();
+        for (idx, &(func, _, _)) in to_verify.iter().enumerate() {
+            if let Err(error) = nanorust_ir::verify_function_scratch(&module, func, &mut scratch) {
+                errs.push((idx, format!("ir verify: {error:?}")));
+            }
+        }
+        errs
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(to_verify.len());
+        let chunk_size = to_verify.len().div_ceil(workers);
+        let module_ref = &module;
+        let to_verify_ref = &to_verify;
+        let mut all_errs = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let start = w * chunk_size;
+                let end = (start + chunk_size).min(to_verify_ref.len());
+                if start >= end {
+                    continue;
+                }
+                handles.push(scope.spawn(move || {
+                    let mut scratch = nanorust_ir::VerifyScratch::default();
+                    let mut local_errs = Vec::new();
+                    for (offset, item) in to_verify_ref[start..end].iter().enumerate() {
+                        let idx = start + offset;
+                        if let Err(error) = nanorust_ir::verify_function_scratch(module_ref, item.0, &mut scratch) {
+                            local_errs.push((idx, format!("ir verify: {error:?}")));
+                        }
+                    }
+                    local_errs
+                }));
+            }
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all_errs.extend(part);
+                }
+            }
+        });
+        all_errs
+    };
+    let mut failed_verify = vec![false; to_verify.len()];
+    for (idx, msg) in verify_errors {
+        failed_verify[idx] = true;
+        let (func, id, kind) = to_verify[idx];
+        module.funcs[func.index()].body = None;
+        module.funcs[func.index()].linkage = Linkage::Import;
+        let label = if kind == 2 {
+            let parent = world.closures[id as usize].parent_def;
+            format!("{}::__closure_{id}", world.path(parent))
+        } else {
+            world.path(id)
+        };
+        refused.push((label, Error::Missing(msg)));
+    }
+    for (idx, &(_, _, kind)) in to_verify.iter().enumerate() {
+        if !failed_verify[idx] {
+            if kind == 0 {
+                lowered += 1;
+            } else if kind == 1 {
+                monomorphized += 1;
+            }
         }
     }
     for f in &mut module.funcs {
@@ -580,7 +621,7 @@ pub fn build_crate_with_deps_timed(
             f.linkage = Linkage::Import;
         }
     }
-    timings.verify_ns = verify_ns + mono_verify_ns + tv_end.elapsed().as_nanos() as u64;
+    timings.verify_ns = tv_end.elapsed().as_nanos() as u64;
 
     Ok((
         ColdProgram {

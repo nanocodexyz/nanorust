@@ -254,7 +254,7 @@ fn layout(world: &mut World, rec: &Record, memo: &mut FastMap<u32, u32>, id: u32
     } else {
         None
     };
-    world.layouts.push(Layout {
+    world.layouts.push(std::rc::Rc::new(Layout {
         size,
         align,
         repr,
@@ -263,7 +263,7 @@ fn layout(world: &mut World, rec: &Record, memo: &mut FastMap<u32, u32>, id: u32
         tag,
         variants,
         flags,
-    });
+    }));
     memo.insert(id, my);
     Some(my)
 }
@@ -411,7 +411,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
             if world.rec_ty(rec_id, ty_id) == Some(ty) {
                 let mut memo = FastMap::default();
                 let id = layout(world, &rec, &mut memo, row)?;
-                world.layout_of.insert(ty, id);
+                world.set_layout_id(ty, id);
                 return Some(id);
             }
         }
@@ -439,7 +439,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
                         let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
-                        world.layout_of.insert(ty, id);
+                        world.set_layout_id(ty, id);
                         return Some(id);
                     }
                 }
@@ -461,7 +461,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
                         let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
-                        world.layout_of.insert(ty, id);
+                        world.set_layout_id(ty, id);
                         return Some(id);
                     }
                 }
@@ -483,7 +483,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
                         let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
-                        world.layout_of.insert(ty, id);
+                        world.set_layout_id(ty, id);
                         return Some(id);
                     }
                 }
@@ -514,7 +514,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
                         let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
-                        world.layout_of.insert(ty, id);
+                        world.set_layout_id(ty, id);
                         return Some(id);
                     }
                 }
@@ -525,7 +525,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
 }
 
 pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
-    if let Some(&id) = world.layout_of.get(&ty) {
+    if let Some(id) = world.layout_id(ty) {
         return Some(id);
     }
     if world.ext.layout_miss.contains(&ty) {

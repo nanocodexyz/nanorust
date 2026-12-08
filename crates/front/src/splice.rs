@@ -268,7 +268,7 @@ pub fn splice_crate_with_upstream(
         };
         ctx.fns.insert(
             t.def,
-            FnAbi {
+            std::rc::Rc::new(FnAbi {
                 can_unwind: mono.can_unwind,
                 func,
                 args: mono.args.clone(),
@@ -276,7 +276,7 @@ pub fn splice_crate_with_upstream(
                 sig: mono.sig.clone(),
                 arg_casts: mono.arg_casts.clone(),
                 ret_cast: mono.ret_cast.clone(),
-            },
+            }),
         );
     }
     lap(&mut phases, "declare");
@@ -287,7 +287,7 @@ pub fn splice_crate_with_upstream(
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
         let path = world.path(t.def);
-        let mut jobs: Vec<(FnAbi, Vec<Ty>)> = Vec::new();
+        let mut jobs: Vec<(std::rc::Rc<FnAbi>, Vec<Ty>)> = Vec::new();
         if world.def_params[t.def as usize] == 0 {
             match ctx.fns.get(&t.def).cloned() {
                 Some(abi) => jobs.push((abi, Vec::new())),
@@ -303,7 +303,7 @@ pub fn splice_crate_with_upstream(
                     Some(func) => func,
                     None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
                 };
-                let abi = FnAbi {
+                let abi = std::rc::Rc::new(FnAbi {
                     can_unwind: mono.can_unwind,
                     func,
                     args: mono.args.clone(),
@@ -311,7 +311,7 @@ pub fn splice_crate_with_upstream(
                     sig: mono.sig.clone(),
                     arg_casts: mono.arg_casts.clone(),
                     ret_cast: mono.ret_cast.clone(),
-                };
+                });
                 jobs.push((abi, world.tys.args_of(args).to_vec()));
             }
             if jobs.is_empty() {

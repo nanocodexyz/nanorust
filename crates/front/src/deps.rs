@@ -15,6 +15,8 @@ type ImplSelfArgs = (u32, Ty, Vec<Ty>);
 type ImplTraitPreds = Vec<(u128, Vec<Ty>)>;
 type DefProjection = (u128, String, Vec<Ty>, Ty);
 
+pub(crate) type ScopeTraitMethods = Rc<FastMap<u32, Vec<(u32, u32)>>>;
+
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
@@ -27,7 +29,7 @@ pub struct Ext {
     pub def_src: FastMap<u32, (u16, u32)>,
     pub ty_memo: FastMap<(u16, u32), Ty>,
     pub adt_loaded: FastMap<u32, bool>,
-    pub drop_memo: FastMap<Ty, bool>,
+    pub drop_memo: Vec<u8>,
     pub prelude: FastMap<(u32, bool), u32>,
     pub local_rec: Option<u16>,
     pub local_shards: FastSet<u16>,
@@ -73,6 +75,10 @@ pub struct Ext {
     mono_by_def_sorted: Vec<(u64, u16, u32)>,
     layout_index_recs_len: usize,
     pub(crate) layout_by_key_sorted: Vec<(u64, u16, u32)>,
+    pub(crate) scope_trait_methods: FastMap<u32, ScopeTraitMethods>,
+    pub(crate) trait_self_methods: FastMap<u32, Rc<[(u32, u32)]>>,
+    pub(crate) local_trait_methods_built: bool,
+    pub(crate) local_trait_methods: FastMap<u32, Vec<(u32, u32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -891,6 +897,9 @@ impl World {
             }
         }
         if is_enum {
+            for (i, &v) in variants.iter().enumerate() {
+                self.def_variant_idx.insert(v, i as u32);
+            }
             self.def_variants[def as usize] = variants;
         }
         if !ok {
@@ -1692,34 +1701,62 @@ impl World {
     }
 
     pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
-        if !self.tys.has_alias(ty) && self.opaque_concrete.is_empty() {
+        if !self.tys.has_alias_or_opaque(ty) {
             return ty;
         }
         let kind = self.tys.kind(ty);
         match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
-                let inner = self.normalize_deep(self.tys.inner(ty));
+                let old = self.tys.inner(ty);
+                let inner = self.normalize_deep(old);
+                if inner == old {
+                    return ty;
+                }
                 let b = self.tys.b(ty);
                 self.tys.intern(kind, inner.0, b, &[])
             }
             K::ArrayConst => {
-                let inner = self.normalize_deep(self.tys.inner(ty));
-                let len = self.normalize_deep(Ty(self.tys.b(ty)));
+                let old_inner = self.tys.inner(ty);
+                let old_len = Ty(self.tys.b(ty));
+                let inner = self.normalize_deep(old_inner);
+                let len = self.normalize_deep(old_len);
+                if inner == old_inner && len == old_len {
+                    return ty;
+                }
                 self.tys.array_const(inner, len)
             }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
-                let args: Vec<Ty> = self.tys.args_of(ty).to_vec();
-                let args: Vec<Ty> = args.into_iter().map(|arg| self.normalize_deep(arg)).collect();
                 let (a, b) = (self.tys.a(ty), self.tys.b(ty));
+                let orig = self.tys.args_small(ty);
+                let count = orig.len();
+                let mut stack_buf = [Ty::NONE; 8];
+                let mut heap_buf = Vec::new();
+                let mut changed = false;
+                let norm_args: &[Ty] = if count <= 8 {
+                    for i in 0..count {
+                        let na = self.normalize_deep(orig[i]);
+                        changed |= na != orig[i];
+                        stack_buf[i] = na;
+                    }
+                    &stack_buf[..count]
+                } else {
+                    heap_buf.reserve(count);
+                    for &arg in orig.iter() {
+                        let na = self.normalize_deep(arg);
+                        changed |= na != arg;
+                        heap_buf.push(na);
+                    }
+                    &heap_buf
+                };
                 if kind == K::Adt
                     && let Some(&concrete) = self.opaque_concrete.get(&a)
                 {
-                    let sub = self.tys.subst(concrete, &args);
+                    let sub = self.tys.subst(concrete, norm_args);
                     return self.normalize_deep(sub);
                 }
-                let rebuilt = self.tys.intern(kind, a, b, &args);
+                let rebuilt = if changed { self.tys.intern(kind, a, b, norm_args) } else { ty };
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {
-                    return self.normalize_assoc(a, &args).unwrap_or(rebuilt);
+                    return self.normalize_assoc(a, norm_args).unwrap_or(rebuilt);
                 }
                 rebuilt
             }
@@ -2176,6 +2213,50 @@ impl World {
         res
     }
 
+    pub fn trait_all_self_methods(&mut self, trait_def: u32) -> Rc<[(u32, u32)]> {
+        self.sync_ext_caches();
+        if let Some(cached) = self.ext.trait_self_methods.get(&trait_def) {
+            return Rc::clone(cached);
+        }
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        if !self.ext.def_src.contains_key(&trait_def) {
+            if !self.ext.local_trait_methods_built {
+                self.ext.local_trait_methods_built = true;
+                for (&(parent, sym), &item) in &self.impl_items {
+                    if self.kind(parent) == DefKind::Trait && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
+                        self.ext.local_trait_methods.entry(parent).or_default().push((sym, item));
+                    }
+                }
+            }
+            if let Some(list) = self.ext.local_trait_methods.get(&trait_def) {
+                out.extend_from_slice(list);
+            }
+        } else if let Some(&(rec_id, row)) = self.ext.def_src.get(&trait_def) {
+            let rec = self.ext.recs[rec_id as usize];
+            let trait_row = rec.def_extra(row);
+            if trait_row != NONE && (trait_row as usize) < rec.rows(S::TraitDef) {
+                let mut pairs: Vec<(u32, u128)> = Vec::new();
+                for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+                    let assoc = assoc as usize;
+                    if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && (rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF) != 0 {
+                        let sym = self.syms.intern(rec.str(rec.u32(S::AssocName, assoc)));
+                        let hash = rec.def_hash(rec.u32(S::AssocDef, assoc));
+                        pairs.push((sym, hash));
+                    }
+                }
+                for (sym, hash) in pairs {
+                    if let Some(def) = self.def_for_hash(hash) {
+                        self.def_has_self[def as usize] = true;
+                        out.push((sym, def));
+                    }
+                }
+            }
+        }
+        let rc: Rc<[(u32, u32)]> = Rc::from(out);
+        self.ext.trait_self_methods.insert(trait_def, Rc::clone(&rc));
+        rc
+    }
+
     pub fn trait_method(&mut self, trait_def: u32, name: &str) -> Option<u32> {
         let sym = self.syms.intern(name);
         self.trait_method_sym(trait_def, sym)
@@ -2604,21 +2685,32 @@ impl World {
         Some((mono.symbol.clone(), mono.sig.clone()))
     }
 
-    pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
-        if let Some(found) = self.ext.drop_memo.get(&ty) {
-            return Some(*found);
+    #[inline]
+    fn set_drop_memo(&mut self, ty: Ty, val: u8) {
+        let idx = ty.0 as usize;
+        if idx >= self.ext.drop_memo.len() {
+            self.ext.drop_memo.resize(idx + 1, 0);
         }
-        if !self.ext.layout_recs.is_empty() && !self.layout_of.contains_key(&ty) && self.tys.kind(ty) == K::Adt {
+        self.ext.drop_memo[idx] = val;
+    }
+
+    pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
+        if let Some(&cached) = self.ext.drop_memo.get(ty.0 as usize)
+            && cached != 0
+        {
+            return Some(cached == 2);
+        }
+        if !self.ext.layout_recs.is_empty() && self.layout_id(ty).is_none() && self.tys.kind(ty) == K::Adt {
             let _ = crate::import::lookup_layout(self, ty);
         }
-        if let Some(id) = self.layout_of.get(&ty)
-            && let Some(flags) = self.layouts[*id as usize].flags
+        if let Some(id) = self.layout_id(ty)
+            && let Some(flags) = self.layouts[id as usize].flags
         {
             let found = flags & schema::LAYOUT_NEEDS_DROP != 0;
-            self.ext.drop_memo.insert(ty, found);
+            self.set_drop_memo(ty, if found { 2 } else { 1 });
             return Some(found);
         }
-        self.ext.drop_memo.insert(ty, false);
+        self.set_drop_memo(ty, 1);
         let kind = self.tys.kind(ty);
         let result = match kind {
             K::Array => self.needs_drop(self.tys.inner(ty))?,
@@ -2651,11 +2743,13 @@ impl World {
                         let sub = self.tys.subst(concrete, &args);
                         let res = self.needs_drop(sub);
                         if let Some(v) = res {
-                            self.ext.drop_memo.insert(ty, v);
+                            self.set_drop_memo(ty, if v { 2 } else { 1 });
+                        } else {
+                            self.set_drop_memo(ty, 0);
                         }
                         return res;
                     }
-                    self.ext.drop_memo.remove(&ty);
+                    self.set_drop_memo(ty, 0);
                     return Some(true);
                 }
                 let args = self.tys.args_of(ty).to_vec();
@@ -2699,7 +2793,7 @@ impl World {
             K::Param | K::Var | K::IntVar | K::FloatVar | K::Foreign | K::Error => return None,
             _ => false,
         };
-        self.ext.drop_memo.insert(ty, result);
+        self.set_drop_memo(ty, if result { 2 } else { 1 });
         Some(result)
     }
 }

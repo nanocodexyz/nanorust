@@ -1,4 +1,4 @@
-use nanorust_ir::FastMap;
+use nanorust_ir::FastSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ty(pub u32);
@@ -153,6 +153,8 @@ pub const ARGS_MAX: usize = 1 << 28;
 const FLAG_PARAM: u8 = 1;
 const FLAG_INFER: u8 = 2;
 const FLAG_ALIAS: u8 = 4;
+const FLAG_OPAQUE: u8 = 8;
+const FLAG_ERROR: u8 = 16;
 
 pub struct Tys {
     pub kind: Vec<K>,
@@ -161,10 +163,12 @@ pub struct Tys {
     pub args_start: Vec<u32>,
     pub args: Vec<Ty>,
     flags: Vec<u8>,
-    first: FastMap<u64, u32>,
-    next: Vec<u32>,
+    hashes: Vec<u64>,
+    buckets: Vec<u32>,
+    pub opaque_defs: FastSet<u32>,
 }
 
+#[inline]
 fn mix(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x0100_0000_01b3).rotate_left(29) ^ (value >> 7)
 }
@@ -172,18 +176,19 @@ fn mix(hash: u64, value: u64) -> u64 {
 impl Default for Tys {
     fn default() -> Tys {
         let mut tys = Tys {
-            kind: Vec::with_capacity(256),
-            a: Vec::with_capacity(256),
-            b: Vec::with_capacity(256),
+            kind: Vec::with_capacity(1024),
+            a: Vec::with_capacity(1024),
+            b: Vec::with_capacity(1024),
             args_start: {
-                let mut v = Vec::with_capacity(257);
+                let mut v = Vec::with_capacity(1025);
                 v.push(0);
                 v
             },
-            args: Vec::with_capacity(512),
-            flags: Vec::with_capacity(256),
-            first: FastMap::default(),
-            next: Vec::with_capacity(256),
+            args: Vec::with_capacity(2048),
+            flags: Vec::with_capacity(1024),
+            hashes: Vec::with_capacity(1024),
+            buckets: vec![u32::MAX; 4096],
+            opaque_defs: FastSet::default(),
         };
         for kind in [
             K::Bool,
@@ -246,6 +251,20 @@ impl Tys {
         self.kind.is_empty()
     }
 
+    fn grow_buckets(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        let mask = new_len - 1;
+        let mut new_buckets = vec![u32::MAX; new_len];
+        for (id, &h) in self.hashes.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while new_buckets[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = id as u32;
+        }
+        self.buckets = new_buckets;
+    }
+
     pub fn intern(&mut self, kind: K, a: u32, b: u32, args: &[Ty]) -> Ty {
         let mut hash = mix(0xcbf2_9ce4_8422_2325, kind as u64);
         hash = mix(hash, a as u64);
@@ -253,14 +272,23 @@ impl Tys {
         for arg in args {
             hash = mix(hash, arg.0 as u64);
         }
-        let mut cursor = self.first.get(&hash).copied().unwrap_or(u32::MAX);
-        let head = cursor;
-        while cursor != u32::MAX {
-            let index = cursor as usize;
-            if self.kind[index] == kind && self.a[index] == a && self.b[index] == b && self.args_of(Ty(cursor)) == args {
-                return Ty(cursor);
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == u32::MAX {
+                break;
             }
-            cursor = self.next[index];
+            let index = entry as usize;
+            if self.hashes[index] == hash
+                && self.kind[index] == kind
+                && self.a[index] == a
+                && self.b[index] == b
+                && self.args_of(Ty(entry)) == args
+            {
+                return Ty(entry);
+            }
+            slot = (slot + 1) & mask;
         }
         assert!(self.kind.len() < TYS_MAX, "type table full");
         assert!(self.args.len() + args.len() < ARGS_MAX, "type argument table full");
@@ -268,6 +296,14 @@ impl Tys {
             K::Param => FLAG_PARAM,
             K::Var | K::IntVar | K::FloatVar => FLAG_INFER,
             K::Alias => FLAG_ALIAS,
+            K::Error => FLAG_ERROR,
+            K::Adt => {
+                if !self.opaque_defs.is_empty() && self.opaque_defs.contains(&a) {
+                    FLAG_OPAQUE
+                } else {
+                    0
+                }
+            }
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[a as usize],
             K::ArrayConst => self.flags[a as usize] | self.flags[b as usize],
             _ => 0,
@@ -282,8 +318,12 @@ impl Tys {
         self.args.extend_from_slice(args);
         self.args_start.push(self.args.len() as u32);
         self.flags.push(flag);
-        self.next.push(head);
-        self.first.insert(hash, id);
+        self.hashes.push(hash);
+        if (id as usize + 1) * 8 >= self.buckets.len() * 5 {
+            self.grow_buckets();
+        } else {
+            self.buckets[slot] = id;
+        }
         Ty(id)
     }
 
@@ -388,6 +428,16 @@ impl Tys {
         self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ALIAS) != 0
     }
 
+    #[inline]
+    pub fn has_alias_or_opaque(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & (FLAG_ALIAS | FLAG_OPAQUE) != 0
+    }
+
+    #[inline]
+    pub fn has_infer_or_error(&self, ty: Ty) -> bool {
+        self.flags[ty.0 as usize] & (FLAG_INFER | FLAG_ERROR) != 0
+    }
+
     pub fn subst(&mut self, ty: Ty, args: &[Ty]) -> Ty {
         if args.is_empty() || !self.has_param(ty) {
             return ty;
@@ -427,16 +477,28 @@ impl Tys {
                 let (a, b) = (self.a(ty), self.b(ty));
                 if count <= 8 {
                     let mut buf = [Ty::NONE; 8];
+                    let mut changed = false;
                     for (index, slot) in buf.iter_mut().enumerate().take(count) {
                         let arg = self.args[start + index];
-                        *slot = self.subst(arg, args);
+                        let sub = self.subst(arg, args);
+                        changed |= sub != arg;
+                        *slot = sub;
+                    }
+                    if !changed {
+                        return ty;
                     }
                     self.intern(kind, a, b, &buf[..count])
                 } else {
                     let mut out = Vec::with_capacity(count);
+                    let mut changed = false;
                     for index in 0..count {
                         let arg = self.args[start + index];
-                        out.push(self.subst(arg, args));
+                        let sub = self.subst(arg, args);
+                        changed |= sub != arg;
+                        out.push(sub);
+                    }
+                    if !changed {
+                        return ty;
                     }
                     self.intern(kind, a, b, &out)
                 }
@@ -479,6 +541,45 @@ impl std::ops::Deref for SmallTys {
             Self::Inline(buf, len) => &buf[..*len as usize],
             Self::Heap(v) => v,
         }
+    }
+}
+
+pub struct SmallTysIter {
+    inner: SmallTys,
+    pos: usize,
+}
+
+impl Iterator for SmallTysIter {
+    type Item = Ty;
+
+    #[inline]
+    fn next(&mut self) -> Option<Ty> {
+        let slice: &[Ty] = &self.inner;
+        if self.pos < slice.len() {
+            let item = slice[self.pos];
+            self.pos += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.inner.len() - self.pos;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for SmallTysIter {}
+
+impl IntoIterator for SmallTys {
+    type Item = Ty;
+    type IntoIter = SmallTysIter;
+
+    #[inline]
+    fn into_iter(self) -> SmallTysIter {
+        SmallTysIter { inner: self, pos: 0 }
     }
 }
 
