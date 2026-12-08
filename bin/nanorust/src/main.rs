@@ -25,7 +25,10 @@ const USAGE: &str = "usage: nanorust <command> [args]
                          run cargo with nanorust as the codegen backend and the store
       --llvm             compile every crate with LLVM
       --no-store         neither restore from nor add to the store
-      --jit              with test, run tests through sibling nanorust-jit
+      --cold-front       compile eligible debug crates in-process via nanorust-front
+      --no-rustc         panic loudly if any crate cannot compile without rustc
+      --trace-rustc      print one line for every crate that still required rustc
+      --jit              with test, run cached test objects through sibling nanorust-jit
   setup [--source DIR]   build the backend and install it into ~/.nanorust
   doctor                 check the toolchain, backend and store
   verify [--timeout S] [--bisect] test|run [args...]
@@ -60,6 +63,10 @@ environment:
   NANORUST_LINKER=mold   link with ld.mold instead of the nanorust-ld beside this driver
   NANORUST_BACKEND_BY_PATH=1
                          pass the backend to rustc by its path, not installed under a content name
+  NANORUST_COLD_FRONT=1  compile eligible debug crates in-process via nanorust-front
+  NANORUST_NO_RUSTC=1    panic loudly whenever a crate cannot compile without rustc
+  NANORUST_TRACE_RUSTC=1 print one line for every crate that still required rustc
+  NANORUST_TEST_JIT=1    run tests through sibling nanorust-jit without cargo or linker
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {
@@ -153,57 +160,6 @@ fn run(args: &[String]) -> i32 {
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
-        Some(_) => {
-            if let Some(code) = try_test_jit(args) {
-                return code;
-            }
-            driver::cargo(args)
-        }
-    }
-}
-
-fn try_test_jit(args: &[String]) -> Option<i32> {
-    let separator = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
-    let head = &args[..separator];
-    let mut subcommand_idx: Option<usize> = None;
-    let mut jit_idx: Option<usize> = None;
-    for (index, arg) in head.iter().enumerate() {
-        if arg == "--jit" {
-            if jit_idx.is_none() {
-                jit_idx = Some(index);
-            }
-            continue;
-        }
-        if subcommand_idx.is_none() && !arg.starts_with('-') && !arg.starts_with('+') {
-            subcommand_idx = Some(index);
-        }
-    }
-    let sub_idx = subcommand_idx?;
-    let sub = head[sub_idx].as_str();
-    if (sub != "test" && sub != "t") || jit_idx.is_none() {
-        return None;
-    }
-    let mut forwarded = Vec::with_capacity(args.len());
-    forwarded.push("test".to_string());
-    for (index, arg) in head.iter().enumerate() {
-        if index == sub_idx || arg == "--jit" {
-            continue;
-        }
-        forwarded.push(arg.clone());
-    }
-    if separator < args.len() {
-        forwarded.extend(args[separator..].iter().cloned());
-    }
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("nanorust-jit")))
-        .filter(|path| path.is_file());
-    let program = sibling.unwrap_or_else(|| std::path::PathBuf::from("nanorust-jit"));
-    match std::process::Command::new(&program).args(&forwarded).status() {
-        Ok(status) => Some(status.code().unwrap_or(1)),
-        Err(error) => {
-            eprintln!("nanorust: failed to launch {}: {error}", program.display());
-            Some(1)
-        }
+        Some(_) => driver::cargo(args),
     }
 }

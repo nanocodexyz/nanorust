@@ -62,20 +62,121 @@ pub fn chosen_toolchain() -> String {
     }
 }
 
+fn manifest_has_section(text: &str, target: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == target || trimmed.starts_with(&format!("{target}."))
+    })
+}
+
+fn manifest_has_workspace_exclude(text: &str) -> bool {
+    let mut in_ws = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_ws = trimmed == "[workspace]";
+            continue;
+        }
+        if in_ws
+            && let Some((key, _)) = trimmed.split_once('=')
+            && key.trim() == "exclude"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn manifest_has_no_deps(manifest_dir: &Path) -> bool {
+    if manifest_dir.join("build.rs").is_file() {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let mut section = "";
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            if section == "[workspace]" || section.starts_with("[workspace.") {
+                return false;
+            }
+            continue;
+        }
+        if matches!(section, "[dependencies]" | "[build-dependencies]" | "[dev-dependencies]") || section.ends_with(".dependencies]") {
+            return false;
+        }
+    }
+    true
+}
+
+fn workspace_of_fast(cwd: &Path, manifest_path: Option<&str>) -> Option<PathBuf> {
+    let start = match manifest_path {
+        Some(path) => {
+            let candidate = Path::new(path);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                cwd.join(candidate)
+            };
+            let canonical = fs::canonicalize(&joined).unwrap_or(joined);
+            if canonical.is_file() {
+                canonical.parent()?.to_path_buf()
+            } else {
+                canonical
+            }
+        }
+        None => fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+    };
+    let mut nearest: Option<PathBuf> = None;
+    let mut workspace: Option<PathBuf> = None;
+    let mut current: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = current {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            let text = fs::read_to_string(&manifest).ok()?;
+            if nearest.is_none() {
+                nearest = Some(dir.to_path_buf());
+            }
+            if manifest_has_section(&text, "[workspace]") {
+                if nearest.as_deref() != Some(dir) && manifest_has_workspace_exclude(&text) {
+                    return None;
+                }
+                workspace = Some(dir.to_path_buf());
+                break;
+            }
+        }
+        current = dir.parent();
+    }
+    workspace.or(nearest)
+}
+
 fn workspace_of(cargo: &Path, cwd: &Path, manifest_path: Option<&str>) -> Option<(PathBuf, String)> {
-    let mut command = Command::new(cargo);
-    command
-        .args(["locate-project", "--workspace", "--message-format", "plain"])
-        .current_dir(cwd);
-    if let Some(path) = manifest_path {
-        command.args(["--manifest-path", path]);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let manifest = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let manifest_dir = manifest.parent()?.to_path_buf();
+    let manifest_dir = match workspace_of_fast(cwd, manifest_path) {
+        Some(dir) => dir,
+        None => {
+            let mut command = Command::new(cargo);
+            command
+                .args(["locate-project", "--workspace", "--message-format", "plain"])
+                .current_dir(cwd);
+            if let Some(path) = manifest_path {
+                command.args(["--manifest-path", path]);
+            }
+            let output = command.output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let manifest = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            manifest.parent()?.to_path_buf()
+        }
+    };
     let base = workspace_root(&manifest_dir, &nanorust::roots::plain(&cargo_home()))?;
     let scoped = crate::worktree::workspace_scope(&manifest_dir);
     let ws = if scoped != manifest_dir {
@@ -172,7 +273,12 @@ pub fn summarize(log: &Path) -> Option<String> {
 }
 
 fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, manifest_dir: &Path, cargo_args: &[String]) -> Option<String> {
-    let lock = fs::read(manifest_dir.join("Cargo.lock")).ok();
+    if manifest_has_no_deps(manifest_dir) {
+        return Some(String::new());
+    }
+    let lock = fs::read(manifest_dir.join("Cargo.lock"))
+        .ok()
+        .or_else(|| fs::read(manifest_dir.join("Cargo.toml")).ok());
     let cached = lock.as_ref().map(|lock| {
         let mut hasher = nanorust::sha256::Sha256::new();
         hasher.field("ws", manifest_dir.as_os_str().as_encoded_bytes());
@@ -325,6 +431,9 @@ fn choice_wrapper(config: &Config, exe: &Path, llvm: bool, ir_libraries: bool) -
         "NANORUST_ATTEMPT_SECONDS",
         "NANORUST_HOST_UNITS",
         "NANORUST_OPT_GATE",
+        "NANORUST_COLD_FRONT",
+        "NANORUST_NO_RUSTC",
+        "NANORUST_TRACE_RUSTC",
     ] {
         hasher.field(name, std::env::var(name).unwrap_or_default().as_bytes());
     }
@@ -572,12 +681,25 @@ pub fn cargo(args: &[String]) -> i32 {
     let mut cargo_args = Vec::with_capacity(args.len());
     let mut llvm = false;
     let mut no_store = false;
+    let mut cold_front = false;
+    let mut no_rustc = false;
+    let mut trace_rustc = false;
+    let mut jit = false;
     let mut passthrough = false;
     for arg in args {
         if !passthrough && arg == "--llvm" {
             llvm = true;
         } else if !passthrough && arg == "--no-store" {
             no_store = true;
+        } else if !passthrough && arg == "--cold-front" {
+            cold_front = true;
+        } else if !passthrough && arg == "--no-rustc" {
+            no_rustc = true;
+            cold_front = true;
+        } else if !passthrough && arg == "--trace-rustc" {
+            trace_rustc = true;
+        } else if !passthrough && arg == "--jit" {
+            jit = true;
         } else {
             if arg == "--" {
                 passthrough = true;
@@ -585,7 +707,23 @@ pub fn cargo(args: &[String]) -> i32 {
             cargo_args.push(arg.clone());
         }
     }
-    if let Some(code) = crate::runfast::run(&cargo_args, llvm, no_store) {
+    if no_rustc {
+        unsafe {
+            std::env::set_var("NANORUST_NO_RUSTC", "1");
+            std::env::set_var("NANORUST_COLD_FRONT", "1");
+        }
+    } else if cold_front {
+        unsafe {
+            std::env::set_var("NANORUST_COLD_FRONT", "1");
+        }
+    }
+    if trace_rustc {
+        unsafe {
+            std::env::set_var("NANORUST_TRACE_RUSTC", "1");
+        }
+    }
+    let test_jit = jit || Config::from_env().test_jit;
+    if let Some(code) = crate::runfast::run(&cargo_args, llvm, no_store, test_jit) {
         return code;
     }
     let journal = crate::noop::plan(&cargo_args, llvm, no_store);

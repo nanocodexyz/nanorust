@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::store::{Store, append_line, io_at, mtime_nanos, replace_bytes, write_atomic};
 use crate::toolchain::{self, Toolchain};
 use nanorust::derive::{self, Facts, Identity, Kind, absolute, under};
-use nanorust::invocation::{self, Emit, Invocation};
+use nanorust::invocation::{self, CrateType, Emit, Invocation};
 use nanorust::key::{self, Action, Backend, Output};
 use nanorust::policy::{self, Choice, Failure, LlvmReason};
 use nanorust::roots::{Root, Roots};
@@ -1482,17 +1482,17 @@ fn launch_through_store(invocation: &Invocation, prepared: &Prepared, program: &
     }
 }
 
-fn log_event(
+pub(crate) fn log_event_backend(
     config: &Config,
     store: Option<&Store>,
     event: &str,
-    invocation: &Invocation,
-    backend: Backend,
+    crate_name: &str,
+    backend_name: &str,
     elapsed_ms: u128,
     detail: &str,
 ) {
     let detail = detail.replace('\n', " ");
-    let line = format!("{event} {} {} {elapsed_ms} {detail}", invocation.crate_name, backend.name());
+    let line = format!("{event} {crate_name} {backend_name} {elapsed_ms} {detail}");
     if let Some(path) = &config.build_log {
         append_line(path, &line);
     }
@@ -1502,6 +1502,18 @@ fn log_event(
     if config.debug {
         eprintln!("nanorust: debug: {line}");
     }
+}
+
+fn log_event(
+    config: &Config,
+    store: Option<&Store>,
+    event: &str,
+    invocation: &Invocation,
+    backend: Backend,
+    elapsed_ms: u128,
+    detail: &str,
+) {
+    log_event_backend(config, store, event, &invocation.crate_name, backend.name(), elapsed_ms, detail);
 }
 
 pub const HOST_OPT_LEVEL: &str = "2";
@@ -1896,6 +1908,38 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
+            if should_try_cold_front(&config, &invocation) {
+                match try_cold_front(&config, &invocation, args, &prepared.cwd, rustc) {
+                    ColdFrontOutcome::Compiled {
+                        elapsed_ms,
+                        bodies,
+                        lowered,
+                        monomorphized,
+                    } => {
+                        if !prepared.syntax.is_empty() {
+                            let _ = write_atomic(&tables, &prepared.syntax, 0o644);
+                        }
+                        let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}{edit_detail}");
+                        log_event_backend(
+                            &config,
+                            Some(store),
+                            "unstored",
+                            &invocation.crate_name,
+                            "cold-front",
+                            elapsed_ms,
+                            &detail,
+                        );
+                        return 0;
+                    }
+                    ColdFrontOutcome::Skipped {
+                        crate_name,
+                        source,
+                        reason,
+                    } => {
+                        enforce_rustc_policy(&config, &crate_name, &source, &reason);
+                    }
+                }
+            }
             let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
                 rustc,
@@ -1986,6 +2030,36 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             0
         }
         (Err(reason), _) => {
+            let cold_cwd = cwd.as_deref().unwrap_or(".");
+            if should_try_cold_front(&config, &invocation) {
+                match try_cold_front(&config, &invocation, args, cold_cwd, rustc) {
+                    ColdFrontOutcome::Compiled {
+                        elapsed_ms,
+                        bodies,
+                        lowered,
+                        monomorphized,
+                    } => {
+                        let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized} {reason}");
+                        log_event_backend(
+                            &config,
+                            store_ref,
+                            "uncacheable",
+                            &invocation.crate_name,
+                            "cold-front",
+                            elapsed_ms,
+                            &detail,
+                        );
+                        return 0;
+                    }
+                    ColdFrontOutcome::Skipped {
+                        crate_name,
+                        source,
+                        reason: skip_reason,
+                    } => {
+                        enforce_rustc_policy(&config, &crate_name, &source, &skip_reason);
+                    }
+                }
+            }
             let mut extra_env: Vec<(&str, String)> = Vec::new();
             if disable_incremental_linker(&invocation) {
                 extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
@@ -2023,5 +2097,1183 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             compiled.code
         }
         (Ok(_), None) => unreachable!("prepared without a store"),
+    }
+}
+
+pub(crate) enum ColdFrontOutcome {
+    Compiled {
+        elapsed_ms: u128,
+        bodies: usize,
+        lowered: usize,
+        monomorphized: usize,
+    },
+    Skipped {
+        crate_name: String,
+        source: String,
+        reason: String,
+    },
+}
+
+pub(crate) fn is_standalone_bin(invocation: &Invocation) -> bool {
+    !invocation.test
+        && !invocation.is_build_script()
+        && !invocation.is_proc_macro()
+        && invocation.target.is_none()
+        && invocation.crate_types.len() == 1
+        && invocation.crate_types[0] == CrateType::Bin
+        && invocation.externs.is_empty()
+}
+
+pub(crate) fn should_try_cold_front(config: &Config, invocation: &Invocation) -> bool {
+    if config.cold_front || config.no_rustc || config.trace_rustc {
+        return true;
+    }
+    if config.mode == policy::Mode::Llvm {
+        return false;
+    }
+    if config.llvm_crates.iter().any(|name| name == "*" || name == &invocation.crate_name) {
+        return false;
+    }
+    is_standalone_bin(invocation)
+}
+
+pub(crate) fn enforce_rustc_policy(config: &Config, crate_name: &str, source: &str, reason: &str) {
+    if config.trace_rustc {
+        eprintln!("nanorust: trace-rustc crate={crate_name} src={source} reason={reason}");
+    }
+    if config.no_rustc {
+        panic!("NANORUST_NO_RUSTC: refused to spawn rustc for crate '{crate_name}' ({source}): {reason}");
+    }
+}
+
+fn cold_host_cfg() -> Vec<(String, Option<String>)> {
+    vec![
+        ("unix".to_string(), None),
+        ("debug_assertions".to_string(), None),
+        ("overflow_checks".to_string(), None),
+        ("target_os".to_string(), Some(std::env::consts::OS.to_string())),
+        ("target_family".to_string(), Some(std::env::consts::FAMILY.to_string())),
+        ("target_arch".to_string(), Some(std::env::consts::ARCH.to_string())),
+        ("target_env".to_string(), Some("gnu".to_string())),
+        ("target_endian".to_string(), Some("little".to_string())),
+        ("target_pointer_width".to_string(), Some("64".to_string())),
+    ]
+}
+
+fn parse_cold_cfgs(args: &[String]) -> Vec<(String, Option<String>)> {
+    let mut cfgs = cold_host_cfg();
+    let mut index = 0usize;
+    while index < args.len() {
+        let spec = if args[index] == "--cfg" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("--cfg=")
+        };
+        if let Some(raw) = spec {
+            let parsed = if let Some((k, v)) = raw.split_once('=') {
+                (k.trim().to_string(), Some(v.trim().trim_matches('"').to_string()))
+            } else {
+                (raw.trim().to_string(), None)
+            };
+            if !parsed.0.is_empty() && !cfgs.contains(&parsed) {
+                cfgs.push(parsed);
+            }
+        }
+        index += 1;
+    }
+    cfgs
+}
+
+fn parse_cold_edition(args: &[String]) -> nanorust_syntax::Edition {
+    let mut index = 0usize;
+    while index < args.len() {
+        let value = if args[index] == "--edition" {
+            index += 1;
+            args.get(index).map(String::as_str)
+        } else {
+            args[index].strip_prefix("--edition=")
+        };
+        if let Some(ed) = value {
+            return match ed {
+                "2024" => nanorust_syntax::Edition::E2024,
+                _ => nanorust_syntax::Edition::E2021,
+            };
+        }
+        index += 1;
+    }
+    nanorust_syntax::Edition::E2021
+}
+
+fn parse_explicit_output(args: &[String]) -> Option<String> {
+    let mut index = 0usize;
+    while index < args.len() {
+        if args[index] == "-o" {
+            return args.get(index + 1).cloned();
+        }
+        if let Some(rest) = args[index].strip_prefix("-o")
+            && !rest.is_empty()
+        {
+            return Some(rest.to_string());
+        }
+        index += 1;
+    }
+    None
+}
+
+fn cold_opt_level_disallowed(invocation: &Invocation, args: &[String]) -> Option<String> {
+    if args.iter().any(|arg| arg == "-O") {
+        return Some("opt-level=2".to_string());
+    }
+    if let Some(level) = invocation.codegen_option("opt-level")
+        && matches!(level.as_str(), "2" | "3" | "s" | "z")
+    {
+        return Some(format!("opt-level={level}"));
+    }
+    None
+}
+
+fn discover_sysroot_export(home: &Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("NANORUST_SYSROOT_EXPORT")
+        && !env_dir.is_empty()
+    {
+        let path = PathBuf::from(env_dir);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let base = home.join("sysroot-export");
+    let entries = fs::read_dir(&base).ok()?;
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && fs::read_dir(path).is_ok_and(|iter| {
+                    iter.flatten().any(|file| {
+                        file.file_name()
+                            .to_str()
+                            .is_some_and(|name| name.ends_with(".nrx") && (name.starts_with("core") || name.starts_with("std")))
+                    })
+                })
+        })
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+type SysrootNrxEntries = Vec<(String, &'static [u8])>;
+
+static SYSROOT_NRX_CACHE: std::sync::OnceLock<(PathBuf, SysrootNrxEntries)> = std::sync::OnceLock::new();
+
+fn load_sysroot_nrx(home: &Path) -> Vec<(String, &'static [u8])> {
+    let Some(dir) = discover_sysroot_export(home) else {
+        return Vec::new();
+    };
+    if let Some((cached_dir, cached)) = SYSROOT_NRX_CACHE.get()
+        && *cached_dir == dir
+    {
+        return cached.clone();
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("nrx"))
+        .collect();
+    files.sort();
+    let mut seen = std::collections::HashSet::new();
+    let mut loaded = Vec::with_capacity(files.len());
+    for file in files {
+        let Some(bytes) = nanorust_front::import::map_file(&file) else {
+            continue;
+        };
+        let Ok(rec) = nanorust_export::Record::parse(bytes) else {
+            continue;
+        };
+        let krate = rec.krate().to_string();
+        if seen.insert(krate.clone()) {
+            loaded.push((krate, bytes));
+        }
+    }
+    let _ = SYSROOT_NRX_CACHE.set((dir, loaded.clone()));
+    loaded
+}
+
+fn load_cold_dep_records(home: &Path, cwd: &str, invocation: &Invocation) -> (Vec<&'static [u8]>, std::collections::BTreeSet<String>) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut records = Vec::new();
+    let mut candidate_files: Vec<PathBuf> = Vec::new();
+    if let Ok(export_dir) = std::env::var("NANORUST_EXPORT")
+        && !export_dir.is_empty()
+    {
+        let dir = PathBuf::from(export_dir);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("nrx") {
+                    candidate_files.push(path);
+                }
+            }
+        }
+    }
+    for ext in &invocation.externs {
+        if let Some(path) = &ext.path {
+            let resolved = PathBuf::from(absolute(cwd, path));
+            let beside = resolved.with_extension("nrx");
+            if beside.is_file() {
+                candidate_files.push(beside);
+            }
+            if let Some(parent) = resolved.parent() {
+                let by_name = parent.join(format!("{}.nrx", ext.name));
+                if by_name.is_file() {
+                    candidate_files.push(by_name);
+                }
+            }
+        }
+    }
+    candidate_files.sort();
+    candidate_files.dedup();
+    for path in candidate_files {
+        let Some(bytes) = nanorust_front::import::map_file(&path) else {
+            continue;
+        };
+        let Ok(rec) = nanorust_export::Record::parse(bytes) else {
+            continue;
+        };
+        let krate = rec.krate().to_string();
+        if krate != invocation.crate_name && seen.insert(krate) {
+            records.push(bytes);
+        }
+    }
+    for (krate, bytes) in load_sysroot_nrx(home) {
+        if krate != invocation.crate_name && seen.insert(krate) {
+            records.push(bytes);
+        }
+    }
+    (records, seen)
+}
+
+fn cold_manifest_dep_paths(manifest_dir: &Path) -> (Option<String>, Vec<PathBuf>) {
+    let manifest = manifest_dir.join("Cargo.toml");
+    let Ok(text) = fs::read_to_string(&manifest) else {
+        return (None, Vec::new());
+    };
+    let mut section = "";
+    let mut pkg_name: Option<String> = None;
+    let mut lib_name: Option<String> = None;
+    let mut dep_dirs = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed;
+            continue;
+        }
+        if section == "[package]" {
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "name"
+            {
+                pkg_name = Some(v.trim().trim_matches('"').replace('-', "_"));
+            }
+        } else if section == "[lib]" {
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "name"
+            {
+                lib_name = Some(v.trim().trim_matches('"').to_string());
+            }
+        } else if section == "[dependencies]"
+            && let Some((_, rhs)) = trimmed.split_once('=')
+            && let Some(idx) = rhs.find("path")
+        {
+            let rest = &rhs[idx + 4..];
+            if let Some((_, after_eq)) = rest.split_once('=') {
+                let trimmed_val = after_eq.trim();
+                if let Some(q1) = trimmed_val.find('"')
+                    && let Some(q2) = trimmed_val[q1 + 1..].find('"')
+                {
+                    let rel = &trimmed_val[q1 + 1..q1 + 1 + q2];
+                    let joined = manifest_dir.join(rel);
+                    if let Ok(canon) = fs::canonicalize(&joined) {
+                        dep_dirs.push(canon);
+                    }
+                }
+            }
+        }
+    }
+    (lib_name.or(pkg_name), dep_dirs)
+}
+
+fn cold_workspace_deps(root_path: &Path) -> Vec<(String, PathBuf)> {
+    let mut cur = root_path.parent();
+    let mut manifest_dir = None;
+    while let Some(dir) = cur {
+        if dir.join("Cargo.toml").is_file() {
+            manifest_dir = fs::canonicalize(dir).ok();
+            break;
+        }
+        cur = dir.parent();
+    }
+    let Some(start_dir) = manifest_dir else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut order = Vec::new();
+    visited.insert(start_dir.clone());
+    fn visit(dir: &Path, visited: &mut std::collections::HashSet<PathBuf>, order: &mut Vec<(String, PathBuf)>, include_self: bool) {
+        let (name, deps) = cold_manifest_dep_paths(dir);
+        for dep in deps {
+            if visited.insert(dep.clone()) {
+                visit(&dep, visited, order, true);
+            }
+        }
+        if include_self && let Some(crate_name) = name {
+            let lib_rs = dir.join("src").join("lib.rs");
+            if lib_rs.is_file() {
+                order.push((crate_name, lib_rs));
+            }
+        }
+    }
+    let root_canon = fs::canonicalize(root_path).ok();
+    let lib_canon = fs::canonicalize(start_dir.join("src").join("lib.rs")).ok();
+    let include_self = lib_canon.is_some() && root_canon != lib_canon;
+    visit(&start_dir, &mut visited, &mut order, include_self);
+    order
+}
+
+fn cold_cargo_env(root_path: &Path) -> std::collections::BTreeMap<String, String> {
+    let mut env_vars = std::collections::BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if k.starts_with("CARGO_") || k == "OUT_DIR" {
+            env_vars.insert(k, v);
+        }
+    }
+    let mut cur = root_path.parent();
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = fs::read_to_string(&manifest) {
+            let mut in_pkg = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('[') {
+                    in_pkg = trimmed == "[package]";
+                    continue;
+                }
+                if !in_pkg {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"');
+                    match key {
+                        "name" => {
+                            env_vars.entry("CARGO_PKG_NAME".to_string()).or_insert_with(|| val.to_string());
+                        }
+                        "version" => {
+                            env_vars.entry("CARGO_PKG_VERSION".to_string()).or_insert_with(|| val.to_string());
+                        }
+                        "description" => {
+                            env_vars
+                                .entry("CARGO_PKG_DESCRIPTION".to_string())
+                                .or_insert_with(|| val.to_string());
+                        }
+                        "authors" => {
+                            env_vars.entry("CARGO_PKG_AUTHORS".to_string()).or_insert_with(|| val.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(dir_str) = dir.to_str() {
+                env_vars
+                    .entry("CARGO_MANIFEST_DIR".to_string())
+                    .or_insert_with(|| dir_str.to_string());
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    env_vars
+}
+
+fn format_cold_refusals(program: &nanorust_front::program::ColdProgram, missing_deps: &[String]) -> String {
+    let mut parts = Vec::new();
+    if program.signature_errors > 0 {
+        parts.push(format!("sig_err={}", program.signature_errors));
+    }
+    if !program.refused.is_empty() {
+        parts.push(format!("refused={}", program.refused.len()));
+    }
+    if program.unresolved_extern_calls > 0 {
+        parts.push(format!("unresolved_ext={}", program.unresolved_extern_calls));
+    }
+    if !missing_deps.is_empty() {
+        parts.push(format!("missing_deps=[{}]", missing_deps.join(",")));
+    }
+    if !program.refused.is_empty() {
+        let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for (_, err) in &program.refused {
+            *counts.entry(format!("{err:?}")).or_default() += 1;
+        }
+        let mut ranked: Vec<(usize, String)> = counts.into_iter().map(|(msg, count)| (count, msg)).collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top: Vec<String> = ranked.iter().take(2).map(|(count, msg)| format!("{count}x {msg}")).collect();
+        let (first_fn, _) = &program.refused[0];
+        parts.push(format!("top=[{}]; first={first_fn}", top.join(", ")));
+    }
+    format!("nanorust-front: {}", parts.join(" "))
+}
+
+fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
+    let Some(main_idx) = module
+        .funcs
+        .iter()
+        .position(|func| func.name == "main" && func.linkage == nanorust_ir::Linkage::Export && func.body.is_some())
+    else {
+        return;
+    };
+    if !module.funcs[main_idx].sig.returns.is_empty() || !module.funcs[main_idx].sig.params.is_empty() {
+        return;
+    }
+    module.funcs[main_idx].name = "__nanorust_user_main".to_string();
+    module.funcs[main_idx].linkage = nanorust_ir::Linkage::Local;
+    let user_main_id = nanorust_ir::FuncId::new(main_idx);
+    let wrapper_sig = nanorust_ir::Signature::new(&[], &[nanorust_ir::Type::I32]);
+    let mut builder = nanorust_ir::FunctionBuilder::new(&wrapper_sig);
+    builder.call(user_main_id, &[], &[]);
+    let zero = builder.iconst(nanorust_ir::Type::I32, 0);
+    builder.ret(&[zero]);
+    module.funcs.push(nanorust_ir::Function {
+        name: "main".to_string(),
+        sig: wrapper_sig,
+        linkage: nanorust_ir::Linkage::Export,
+        visibility: nanorust_ir::Visibility::Default,
+        target_features: 0,
+        inline: nanorust_ir::InlineHint::None,
+        cold: false,
+        body: Some(builder.finish()),
+    });
+}
+
+fn extract_elf64_defined_globals(obj: &[u8]) -> Vec<String> {
+    if obj.len() < 64 || &obj[0..4] != b"\x7fELF" || obj[4] != 2 || obj[5] != 1 {
+        return Vec::new();
+    }
+    let read_u16 = |off: usize| -> u16 { u16::from_le_bytes([obj[off], obj[off + 1]]) };
+    let read_u32 = |off: usize| -> u32 { u32::from_le_bytes([obj[off], obj[off + 1], obj[off + 2], obj[off + 3]]) };
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            obj[off],
+            obj[off + 1],
+            obj[off + 2],
+            obj[off + 3],
+            obj[off + 4],
+            obj[off + 5],
+            obj[off + 6],
+            obj[off + 7],
+        ])
+    };
+    let e_shoff = read_u64(40) as usize;
+    let e_shentsize = read_u16(58) as usize;
+    let e_shnum = read_u16(60) as usize;
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for idx in 0..e_shnum {
+        let sh = e_shoff.saturating_add(idx.saturating_mul(e_shentsize));
+        if sh + 64 > obj.len() {
+            break;
+        }
+        let sh_type = read_u32(sh + 4);
+        if sh_type != 2 {
+            continue;
+        }
+        let sym_off = read_u64(sh + 24) as usize;
+        let sym_size = read_u64(sh + 32) as usize;
+        let sym_link = read_u32(sh + 40) as usize;
+        let sym_entsize = read_u64(sh + 56) as usize;
+        if sym_entsize < 24 || sym_link >= e_shnum {
+            continue;
+        }
+        let str_sh = e_shoff.saturating_add(sym_link.saturating_mul(e_shentsize));
+        if str_sh + 64 > obj.len() {
+            continue;
+        }
+        let str_off = read_u64(str_sh + 24) as usize;
+        let str_size = read_u64(str_sh + 32) as usize;
+        if str_off + str_size > obj.len() || sym_off + sym_size > obj.len() {
+            continue;
+        }
+        let strtab = &obj[str_off..str_off + str_size];
+        let count = sym_size / sym_entsize;
+        for s in 0..count {
+            let ent = sym_off + s * sym_entsize;
+            let st_name = read_u32(ent) as usize;
+            let st_info = obj[ent + 4];
+            let st_shndx = read_u16(ent + 6);
+            let bind = st_info >> 4;
+            if (bind == 1 || bind == 2) && st_shndx != 0 && st_name < strtab.len() {
+                let tail = &strtab[st_name..];
+                let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                if len > 0
+                    && let Ok(name) = std::str::from_utf8(&tail[..len])
+                {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn push_ar_header(out: &mut Vec<u8>, name: &str, mode: &str, size: usize) {
+    let mut header = [b' '; 60];
+    let name_bytes = name.as_bytes();
+    let copy_len = name_bytes.len().min(16);
+    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+    header[16] = b'0';
+    header[28] = b'0';
+    header[34] = b'0';
+    let mode_bytes = mode.as_bytes();
+    header[40..40 + mode_bytes.len().min(8)].copy_from_slice(&mode_bytes[..mode_bytes.len().min(8)]);
+    let size_text = size.to_string();
+    let size_bytes = size_text.as_bytes();
+    header[48..48 + size_bytes.len().min(10)].copy_from_slice(&size_bytes[..size_bytes.len().min(10)]);
+    header[58] = 0x60;
+    header[59] = b'\n';
+    out.extend_from_slice(&header);
+}
+
+fn build_gnu_archive(obj: &[u8]) -> Vec<u8> {
+    let symbols = extract_elf64_defined_globals(obj);
+    let sym_names_bytes: usize = symbols.iter().map(|s| s.len() + 1).sum();
+    let symtab_size = if symbols.is_empty() {
+        0
+    } else {
+        4 + symbols.len() * 4 + sym_names_bytes
+    };
+    let symtab_padded = symtab_size + (symtab_size & 1);
+    let obj_offset: u32 = if symbols.is_empty() { 8 } else { (8 + 60 + symtab_padded) as u32 };
+    let total_cap = 8 + (if symtab_size > 0 { 60 + symtab_padded } else { 0 }) + 60 + obj.len() + 1;
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(b"!<arch>\n");
+    if !symbols.is_empty() {
+        push_ar_header(&mut out, "/", "0", symtab_size);
+        out.extend_from_slice(&(symbols.len() as u32).to_be_bytes());
+        for _ in &symbols {
+            out.extend_from_slice(&obj_offset.to_be_bytes());
+        }
+        for sym in &symbols {
+            out.extend_from_slice(sym.as_bytes());
+            out.push(0);
+        }
+        if symtab_size & 1 == 1 {
+            out.push(b'\n');
+        }
+    }
+    push_ar_header(&mut out, "cgu0.rcgu.o/", "100644", obj.len());
+    out.extend_from_slice(obj);
+    if obj.len() & 1 == 1 {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn discover_alloc_shim_prefix(syslib: &Path) -> Option<String> {
+    let entries = fs::read_dir(syslib).ok()?;
+    let std_rlib = entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+    })?;
+    let bytes = fs::read(&std_rlib).ok()?;
+    let needle = b"11___rdl_alloc\0";
+    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    let start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
+        .map_or(0, |idx| idx + 1);
+    std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
+}
+
+static ALLOC_SHIM_CACHE: std::sync::OnceLock<(PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
+
+fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
+    if let Some((cached_dir, cached)) = ALLOC_SHIM_CACHE.get()
+        && *cached_dir == syslib
+    {
+        return Ok(cached.clone());
+    }
+    let prefix = discover_alloc_shim_prefix(syslib).ok_or_else(|| "cannot locate ___rdl_alloc prefix in libstd".to_string())?;
+    let mut module = nanorust_ir::Module::new();
+    let add_forward = |module: &mut nanorust_ir::Module,
+                       import_name: String,
+                       export_name: String,
+                       params: &[nanorust_ir::Type],
+                       ret: &[nanorust_ir::Type]| {
+        let sig = nanorust_ir::Signature::new(params, ret);
+        let import_id = nanorust_ir::FuncId::new(module.funcs.len());
+        module.funcs.push(nanorust_ir::Function {
+            name: import_name,
+            sig: sig.clone(),
+            linkage: nanorust_ir::Linkage::Import,
+            visibility: nanorust_ir::Visibility::Default,
+            target_features: 0,
+            inline: nanorust_ir::InlineHint::None,
+            cold: false,
+            body: None,
+        });
+        let mut builder = nanorust_ir::FunctionBuilder::new(&sig);
+        let args = builder.block_params(builder.entry_block()).to_vec();
+        let results = builder.call(import_id, &args, ret);
+        builder.ret(&results);
+        module.funcs.push(nanorust_ir::Function {
+            name: export_name,
+            sig,
+            linkage: nanorust_ir::Linkage::Export,
+            visibility: nanorust_ir::Visibility::Default,
+            target_features: 0,
+            inline: nanorust_ir::InlineHint::None,
+            cold: false,
+            body: Some(builder.finish()),
+        });
+    };
+    add_forward(
+        &mut module,
+        format!("{prefix}11___rdl_alloc"),
+        format!("{prefix}12___rust_alloc"),
+        &[nanorust_ir::Type::I64, nanorust_ir::Type::I64],
+        &[nanorust_ir::Type::I64],
+    );
+    add_forward(
+        &mut module,
+        format!("{prefix}13___rdl_dealloc"),
+        format!("{prefix}14___rust_dealloc"),
+        &[nanorust_ir::Type::I64, nanorust_ir::Type::I64, nanorust_ir::Type::I64],
+        &[],
+    );
+    add_forward(
+        &mut module,
+        format!("{prefix}13___rdl_realloc"),
+        format!("{prefix}14___rust_realloc"),
+        &[
+            nanorust_ir::Type::I64,
+            nanorust_ir::Type::I64,
+            nanorust_ir::Type::I64,
+            nanorust_ir::Type::I64,
+        ],
+        &[nanorust_ir::Type::I64],
+    );
+    add_forward(
+        &mut module,
+        format!("{prefix}18___rdl_alloc_zeroed"),
+        format!("{prefix}19___rust_alloc_zeroed"),
+        &[nanorust_ir::Type::I64, nanorust_ir::Type::I64],
+        &[nanorust_ir::Type::I64],
+    );
+    module.datas.push(nanorust_ir::Data {
+        name: format!("{prefix}35___rust_no_alloc_shim_is_unstable_v2"),
+        linkage: nanorust_ir::Linkage::Export,
+        visibility: nanorust_ir::Visibility::Default,
+        align: 1,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(nanorust_ir::DataInit::Zeros(1)),
+    });
+    let obj = nanorust_front::patch::compile_object(&module)?;
+    let _ = ALLOC_SHIM_CACHE.set((syslib.to_path_buf(), obj.clone()));
+    Ok(obj)
+}
+
+fn sysroot_lib_dir(rustc: &str) -> Option<PathBuf> {
+    let rustc_path = fs::canonicalize(rustc).unwrap_or_else(|_| PathBuf::from(rustc));
+    let sysroot = rustc_path.parent()?.parent()?;
+    let host = invocation::host_triple();
+    let candidate = sysroot.join("lib").join("rustlib").join(host).join("lib");
+    if candidate.is_dir() {
+        return Some(candidate);
+    }
+    let output = Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let printed = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let fallback = printed.join("lib").join("rustlib").join(host).join("lib");
+    fallback.is_dir().then_some(fallback)
+}
+
+fn ordered_sysroot_rlibs(syslib: &Path) -> Vec<PathBuf> {
+    let prefixes = [
+        "libstd-",
+        "libpanic_unwind-",
+        "libobject-",
+        "libmemchr-",
+        "libaddr2line-",
+        "libgimli-",
+        "librustc_demangle-",
+        "libstd_detect-",
+        "libhashbrown-",
+        "librustc_std_workspace_alloc-",
+        "libminiz_oxide-",
+        "libadler2-",
+        "libunwind-",
+        "libcfg_if-",
+        "liblibc-",
+        "liballoc-",
+        "librustc_std_workspace_core-",
+        "libcore-",
+        "libcompiler_builtins-",
+    ];
+    let mut entries: Vec<PathBuf> = fs::read_dir(syslib)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("rlib"))
+        .collect();
+    entries.sort();
+    let mut out = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        if let Some(found) = entries
+            .iter()
+            .find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+        {
+            out.push(found.clone());
+        }
+    }
+    out
+}
+
+fn ensure_ld_dir(home: &Path) -> Option<PathBuf> {
+    let ld = nanorust_linker()?;
+    let dir = home.join("native").join("cold-ld");
+    fs::create_dir_all(&dir).ok()?;
+    let link = dir.join("ld");
+    if fs::read_link(&link).ok().as_deref() != Some(ld.as_path()) {
+        let tmp = dir.join(crate::store::temporary_name("ld"));
+        std::os::unix::fs::symlink(&ld, &tmp).ok()?;
+        fs::rename(&tmp, &link).ok()?;
+    }
+    Some(dir)
+}
+
+fn link_cold_binary(
+    config: &Config,
+    rustc: &str,
+    cwd: &str,
+    invocation: &Invocation,
+    out_dir: &Path,
+    obj_bytes: &[u8],
+    bin_out: &Path,
+) -> Result<(), String> {
+    let syslib = sysroot_lib_dir(rustc).ok_or_else(|| "cannot locate rustc sysroot lib directory".to_string())?;
+    let shim_bytes = alloc_shim_object(&syslib)?;
+    let sysroot_rlibs = ordered_sysroot_rlibs(&syslib);
+    if sysroot_rlibs.is_empty() {
+        return Err("no sysroot rlibs found".to_string());
+    }
+    let tmp_obj = out_dir.join(crate::store::temporary_name("cold.o"));
+    let tmp_shim = out_dir.join(crate::store::temporary_name("shim.o"));
+    write_atomic(&tmp_obj, obj_bytes, 0o644).map_err(|e| e.to_string())?;
+    write_atomic(&tmp_shim, &shim_bytes, 0o644).map_err(|e| e.to_string())?;
+    let mut cmd = Command::new("cc");
+    if let Some(ld_dir) = ensure_ld_dir(&config.home) {
+        cmd.arg(format!("-B{}", ld_dir.display()));
+    }
+    cmd.arg(&tmp_obj).arg(&tmp_shim);
+    for ext in &invocation.externs {
+        if let Some(path) = &ext.path {
+            let resolved = PathBuf::from(absolute(cwd, path));
+            if resolved.extension().and_then(|e| e.to_str()) == Some("rlib") && resolved.is_file() {
+                cmd.arg(&resolved);
+            }
+        }
+    }
+    for rlib in &sysroot_rlibs {
+        cmd.arg(rlib);
+    }
+    cmd.args([
+        "-Wl,-Bdynamic",
+        "-lgcc_s",
+        "-lutil",
+        "-lrt",
+        "-lpthread",
+        "-lm",
+        "-ldl",
+        "-lc",
+        "-o",
+    ])
+    .arg(bin_out)
+    .stdin(Stdio::null());
+    let output = cmd.output();
+    let _ = fs::remove_file(&tmp_obj);
+    let _ = fs::remove_file(&tmp_shim);
+    let output = output.map_err(|e| format!("failed to run linker cc: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().take(6).collect::<Vec<_>>().join(" | ");
+        return Err(format!("cold link failed: {first}"));
+    }
+    let _ = fs::set_permissions(bin_out, fs::Permissions::from_mode(0o755));
+    Ok(())
+}
+
+fn emit_cargo_artifact_json(args: &[String], path: &Path, emit: &str) {
+    let wants_json = args.iter().any(|arg| arg.starts_with("--json=") && arg.contains("artifacts"));
+    if !wants_json {
+        return;
+    }
+    let raw = path.to_string_lossy();
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    eprintln!("{{\"$message_type\":\"artifact\",\"artifact\":\"{escaped}\",\"emit\":\"{emit}\"}}");
+}
+
+fn write_cold_dep_info(dep_path: &Path, primary_out: &Path, sources: &[PathBuf]) -> Result<(), String> {
+    let mut sorted: Vec<String> = sources.iter().map(|p| p.to_string_lossy().replace(' ', "\\ ")).collect();
+    sorted.sort();
+    sorted.dedup();
+    let target = primary_out.to_string_lossy().replace(' ', "\\ ");
+    let mut content = String::with_capacity(target.len() + sorted.len() * 48 + 4);
+    content.push_str(&target);
+    content.push(':');
+    for src in &sorted {
+        content.push(' ');
+        content.push_str(src);
+    }
+    content.push('\n');
+    write_atomic(dep_path, content.as_bytes(), 0o644).map_err(|e| e.to_string())
+}
+
+pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[String], cwd: &str, rustc: &str) -> ColdFrontOutcome {
+    let started = Instant::now();
+    let crate_name = invocation.crate_name.clone();
+    let source_display = invocation.source.clone();
+    let skip = |reason: String| ColdFrontOutcome::Skipped {
+        crate_name: crate_name.clone(),
+        source: source_display.clone(),
+        reason,
+    };
+    if invocation.is_proc_macro() {
+        return skip("ineligible: proc-macro".to_string());
+    }
+    if invocation.is_build_script() {
+        return skip("ineligible: build script".to_string());
+    }
+    if invocation.test {
+        return skip("ineligible: test harness".to_string());
+    }
+    if let Some(opt) = cold_opt_level_disallowed(invocation, args) {
+        return skip(format!("ineligible: {opt}"));
+    }
+    if invocation.target.is_some() {
+        return skip("ineligible: cross-target".to_string());
+    }
+    let crate_types: Vec<CrateType> = if invocation.crate_types.is_empty() {
+        vec![CrateType::Bin]
+    } else {
+        invocation.crate_types.clone()
+    };
+    if crate_types
+        .iter()
+        .any(|ct| !matches!(ct, CrateType::Bin | CrateType::Lib | CrateType::Rlib))
+    {
+        return skip(format!("ineligible: crate-types={crate_types:?}"));
+    }
+    let is_bin = crate_types.contains(&CrateType::Bin);
+    let is_lib = crate_types.iter().any(|ct| matches!(ct, CrateType::Lib | CrateType::Rlib));
+    if is_bin && is_lib {
+        return skip("ineligible: mixed bin and lib crate-types".to_string());
+    }
+    if is_lib && !config.cold_front {
+        return skip("lib crate gated behind NANORUST_COLD_FRONT=1".to_string());
+    }
+    if invocation.source.is_empty() || !invocation.source.ends_with(".rs") {
+        return skip("ineligible: missing .rs source root".to_string());
+    }
+    let root_path = PathBuf::from(absolute(cwd, &invocation.source));
+    let source_text = match fs::read_to_string(&root_path) {
+        Ok(text) => text,
+        Err(error) => return skip(format!("cannot read {}: {error}", root_path.display())),
+    };
+    let edition = parse_cold_edition(args);
+    let cfg = parse_cold_cfgs(args);
+    let (dep_records, loaded_dep_names) = load_cold_dep_records(&config.home, cwd, invocation);
+    let env_vars = cold_cargo_env(&root_path);
+    let ws_specs = cold_workspace_deps(&root_path);
+    let ws_dep_names: std::collections::BTreeSet<String> = ws_specs.iter().map(|(name, _)| name.clone()).collect();
+    let missing_deps: Vec<String> = invocation
+        .externs
+        .iter()
+        .map(|ext| ext.name.clone())
+        .filter(|name| !loaded_dep_names.contains(name) && !ws_dep_names.contains(name))
+        .collect();
+    let disk_read = |path: &str| fs::read(path).ok();
+    let menv = nanorust_front::macros::MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
+    };
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    let mut loaded_sources: Vec<PathBuf> = vec![root_path.clone()];
+    let root_canon = fs::canonicalize(&root_path).ok();
+    let root_dir_canon = root_path.parent().and_then(|dir| fs::canonicalize(dir).ok());
+    let shares_dir = root_dir_canon.as_ref().is_some_and(|rd| {
+        ws_specs
+            .iter()
+            .any(|(_, dep_root)| dep_root.parent().and_then(|dir| fs::canonicalize(dir).ok()).as_ref() == Some(rd))
+    });
+    let mut raw_sources: Vec<(PathBuf, String)> = Vec::new();
+    if !shares_dir && let Some(root_dir) = root_path.parent() {
+        let mut stack = vec![root_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            for path in paths {
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && let Ok(text) = fs::read_to_string(&path)
+                {
+                    if text.contains("macro_rules!") {
+                        let rel = path.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                        let module = nanorust_syntax::expand::module_of(rel);
+                        macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                    }
+                    if path != root_path {
+                        raw_sources.push((path, text));
+                    }
+                }
+            }
+        }
+    } else if source_text.contains("macro_rules!") {
+        macro_lib.add_crate_source_edition("crate", "", &source_text, edition);
+    }
+    let mut workspace_deps: Vec<nanorust_front::program::WorkspaceDep> = Vec::with_capacity(ws_specs.len());
+    let mut exported_macros: Vec<(String, String, String)> = Vec::new();
+    for (dep_name, dep_root) in ws_specs {
+        let Ok(dep_root_src) = fs::read_to_string(&dep_root) else {
+            continue;
+        };
+        loaded_sources.push(dep_root.clone());
+        let mut dep_lib = nanorust_syntax::expand::Library::default();
+        for (ecrate, emod, etext) in &exported_macros {
+            dep_lib.add_crate_source_edition(ecrate, emod, etext, edition);
+        }
+        let mut dep_files_raw = Vec::new();
+        if let Some(dep_dir) = dep_root.parent() {
+            let mut stack = vec![dep_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else { continue };
+                let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                paths.sort();
+                for path in paths {
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && root_canon
+                            .as_ref()
+                            .is_none_or(|rc| fs::canonicalize(&path).ok().as_ref() != Some(rc))
+                        && let Ok(text) = fs::read_to_string(&path)
+                    {
+                        if text.contains("macro_rules!") {
+                            let rel = path.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                            let module = nanorust_syntax::expand::module_of(rel);
+                            dep_lib.add_crate_source_edition("crate", &module, &text, edition);
+                            macro_lib.add_crate_source_edition(&dep_name, &module, &text, edition);
+                            exported_macros.push((dep_name.clone(), module, text.clone()));
+                        }
+                        if path != dep_root {
+                            dep_files_raw.push((path, text));
+                        }
+                    }
+                }
+            }
+        }
+        let dep_lib_ref = (!dep_lib.is_empty()).then_some(&dep_lib);
+        let dep_root_str = dep_root.to_string_lossy().into_owned();
+        let dep_root_sf =
+            nanorust_front::program::expand_file_with_library(&dep_root_str, &dep_root_src, edition, true, Some(&cfg), &menv, dep_lib_ref);
+        let mut dep_map = std::collections::HashMap::with_capacity(dep_files_raw.len());
+        for (path, text) in dep_files_raw {
+            loaded_sources.push(path.clone());
+            let path_str = path.to_string_lossy().into_owned();
+            let sf = nanorust_front::program::expand_file_with_library(&path_str, &text, edition, true, Some(&cfg), &menv, dep_lib_ref);
+            dep_map.insert(path, sf);
+        }
+        workspace_deps.push(nanorust_front::program::WorkspaceDep {
+            name: dep_name,
+            root: dep_root_sf,
+            files: dep_map,
+        });
+    }
+    let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
+    let root_str = root_path.to_string_lossy().into_owned();
+    let root = nanorust_front::program::expand_file_with_library(&root_str, &source_text, edition, true, Some(&cfg), &menv, lib_ref);
+    let mut preloaded = std::collections::HashMap::with_capacity(raw_sources.len());
+    for (path, text) in raw_sources {
+        let path_str = path.to_string_lossy().into_owned();
+        let sf = nanorust_front::program::expand_file_with_library(&path_str, &text, edition, true, Some(&cfg), &menv, lib_ref);
+        preloaded.insert(path, sf);
+    }
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<nanorust_front::collect::SourceFile> {
+        let parent_path = Path::new(parent);
+        let dir = parent_path.parent()?;
+        let stem = parent_path.file_stem()?.to_str()?;
+        let candidates = if matches!(stem, "lib" | "main" | "mod") {
+            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+        } else {
+            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+        };
+        for candidate in candidates {
+            if let Some(sf) = preloaded.remove(&candidate) {
+                loaded_sources.push(candidate);
+                return Some(sf);
+            }
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                loaded_sources.push(candidate.clone());
+                let path_str = candidate.to_string_lossy().into_owned();
+                return Some(nanorust_front::program::expand_file_with_library(
+                    &path_str,
+                    &text,
+                    edition,
+                    true,
+                    Some(&cfg),
+                    &menv,
+                    lib_ref,
+                ));
+            }
+        }
+        None
+    };
+    let cold_config = nanorust_front::program::ColdConfig {
+        crate_name: crate_name.clone(),
+        cfg: Some(cfg.clone()),
+        overflow_checks: true,
+        panic_symbols: std::collections::HashMap::new(),
+        workspace_deps,
+    };
+    let (mut program, _) = match nanorust_front::program::build_crate_with_deps_timed(root, &mut load, dep_records, cold_config) {
+        Ok(built) => built,
+        Err(error) => return skip(format!("nanorust-front error: {error:?}")),
+    };
+    if program.signature_errors > 0 || !program.refused.is_empty() || program.unresolved_extern_calls > 0 {
+        return skip(format_cold_refusals(&program, &missing_deps));
+    }
+    if is_bin {
+        wrap_void_main_for_bin(&mut program.module);
+    }
+    let obj_bytes = match nanorust_front::patch::compile_object(&program.module) {
+        Ok(bytes) if bytes.len() >= 64 && &bytes[0..4] == b"\x7fELF" => bytes,
+        Ok(_) => return skip("nanorust-front emitted invalid ELF object".to_string()),
+        Err(error) => return skip(format!("compile_object failed: {error}")),
+    };
+    if is_lib && !config.no_rustc && invocation.emits.contains(&Emit::Metadata) {
+        return skip(format!(
+            "cold-front compiled cleanly (bodies={} lowered={} mono={} obj={}B), deferred to rustc for .rmeta compatibility with downstream rustc crates (set NANORUST_NO_RUSTC=1 to force pure cold-front)",
+            program.bodies,
+            program.lowered,
+            program.monomorphized,
+            obj_bytes.len()
+        ));
+    }
+    let explicit_out = parse_explicit_output(args).map(|p| PathBuf::from(absolute(cwd, &p)));
+    let out_dir = if !invocation.out_dir.is_empty() {
+        PathBuf::from(absolute(cwd, &invocation.out_dir))
+    } else if let Some(out) = &explicit_out {
+        out.parent().unwrap_or_else(|| Path::new(cwd)).to_path_buf()
+    } else {
+        PathBuf::from(cwd)
+    };
+    if let Err(error) = fs::create_dir_all(&out_dir) {
+        return skip(format!("cannot create out_dir {}: {error}", out_dir.display()));
+    }
+    let mut dep_paths = Vec::new();
+    let mut primary_out: Option<PathBuf> = None;
+    let mut emitted_artifacts: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(out_path) = explicit_out {
+        if out_path.extension().and_then(|ext| ext.to_str()) == Some("o") {
+            if let Err(error) = write_atomic(&out_path, &obj_bytes, 0o644) {
+                return skip(format!("cannot write {}: {error}", out_path.display()));
+            }
+        } else if is_bin {
+            if let Err(error) = link_cold_binary(config, rustc, cwd, invocation, &out_dir, &obj_bytes, &out_path) {
+                return skip(error);
+            }
+        } else {
+            let archive = build_gnu_archive(&obj_bytes);
+            if let Err(error) = write_atomic(&out_path, &archive, 0o644) {
+                return skip(format!("cannot write {}: {error}", out_path.display()));
+            }
+        }
+        primary_out = Some(out_path.clone());
+        emitted_artifacts.push((out_path, "link"));
+    } else {
+        let outputs = invocation.outputs();
+        if outputs.is_empty() {
+            return skip("no output paths derived from invocation".to_string());
+        }
+        let mut rlib_cache: Option<Vec<u8>> = None;
+        for (emit, name) in outputs {
+            let path = out_dir.join(&name);
+            match emit {
+                Emit::DepInfo => {
+                    dep_paths.push(path);
+                }
+                Emit::Metadata => {
+                    let archive = rlib_cache.get_or_insert_with(|| build_gnu_archive(&obj_bytes));
+                    if let Err(error) = write_atomic(&path, archive, 0o644) {
+                        return skip(format!("cannot write {}: {error}", path.display()));
+                    }
+                    if primary_out.is_none() {
+                        primary_out = Some(path.clone());
+                    }
+                    emitted_artifacts.push((path, "metadata"));
+                }
+                Emit::Link => {
+                    if is_bin {
+                        if let Err(error) = link_cold_binary(config, rustc, cwd, invocation, &out_dir, &obj_bytes, &path) {
+                            return skip(error);
+                        }
+                    } else {
+                        let archive = rlib_cache.get_or_insert_with(|| build_gnu_archive(&obj_bytes));
+                        if let Err(error) = write_atomic(&path, archive, 0o644) {
+                            return skip(format!("cannot write {}: {error}", path.display()));
+                        }
+                    }
+                    primary_out = Some(path.clone());
+                    emitted_artifacts.push((path, "link"));
+                }
+            }
+        }
+    }
+    if let Some(primary) = primary_out.as_deref() {
+        for dep_path in dep_paths {
+            if let Err(error) = write_cold_dep_info(&dep_path, primary, &loaded_sources) {
+                return skip(format!("cannot write dep-info {}: {error}", dep_path.display()));
+            }
+            emitted_artifacts.push((dep_path, "dep-info"));
+        }
+    }
+    for (path, emit) in &emitted_artifacts {
+        emit_cargo_artifact_json(args, path, emit);
+    }
+    ColdFrontOutcome::Compiled {
+        elapsed_ms: started.elapsed().as_millis(),
+        bodies: program.bodies,
+        lowered: program.lowered,
+        monomorphized: program.monomorphized,
     }
 }

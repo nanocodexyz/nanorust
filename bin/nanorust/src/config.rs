@@ -16,6 +16,10 @@ pub struct Config {
     pub build_log: Option<PathBuf>,
     pub debug: bool,
     pub host_units_llvm: bool,
+    pub cold_front: bool,
+    pub no_rustc: bool,
+    pub trace_rustc: bool,
+    pub test_jit: bool,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -58,8 +62,15 @@ pub fn installed_toolchain(home: &Path) -> String {
         .unwrap_or_else(|| PINNED_TOOLCHAIN.to_string())
 }
 
+pub fn env_flag(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| {
+        let trimmed = value.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes") || trimmed.eq_ignore_ascii_case("on")
+    })
+}
+
 fn flag(name: &str) -> bool {
-    env::var(name).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+    env_flag(name)
 }
 
 impl Config {
@@ -93,6 +104,10 @@ impl Config {
         let build_log = env::var_os("NANORUST_BUILD_LOG")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
+        let no_rustc = flag("NANORUST_NO_RUSTC");
+        let cold_front = no_rustc || flag("NANORUST_COLD_FRONT");
+        let trace_rustc = flag("NANORUST_TRACE_RUSTC");
+        let test_jit = flag("NANORUST_TEST_JIT");
         Config {
             home,
             store,
@@ -103,6 +118,10 @@ impl Config {
             build_log,
             debug: flag("NANORUST_DEBUG"),
             host_units_llvm: env::var("NANORUST_HOST_UNITS").is_ok_and(|value| value == "llvm"),
+            cold_front,
+            no_rustc,
+            trace_rustc,
+            test_jit,
         }
     }
 }

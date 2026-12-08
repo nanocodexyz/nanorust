@@ -684,6 +684,35 @@ pub enum Outcome {
 }
 
 fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)]) -> Option<i32> {
+    let mut cold_tried = false;
+    if unit.argv.len() >= 2
+        && let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..])
+    {
+        let mut config = crate::config::Config::from_env();
+        config.build_log = Some(log.to_path_buf());
+        if crate::wrapper::should_try_cold_front(&config, &invocation) {
+            cold_tried = true;
+            match crate::wrapper::try_cold_front(&config, &invocation, &unit.argv[1..], &unit.cwd, &unit.argv[0]) {
+                crate::wrapper::ColdFrontOutcome::Compiled {
+                    elapsed_ms,
+                    bodies,
+                    lowered,
+                    monomorphized,
+                } => {
+                    let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}");
+                    crate::wrapper::log_event_backend(&config, None, "direct", &invocation.crate_name, "cold-front", elapsed_ms, &detail);
+                    return None;
+                }
+                crate::wrapper::ColdFrontOutcome::Skipped {
+                    crate_name,
+                    source,
+                    reason,
+                } => {
+                    crate::wrapper::enforce_rustc_policy(&config, &crate_name, &source, &reason);
+                }
+            }
+        }
+    }
     let mut command = Command::new(wrapper);
     command
         .args(&unit.argv)
@@ -700,6 +729,9 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
         .env("NANORUST_BUILD_LOG", log)
         .env_remove("NANORUST_UNITS_DIR")
         .env_remove("CARGO_MAKEFLAGS");
+    if cold_tried {
+        command.env("NANORUST_COLD_FRONT", "0").env("NANORUST_TRACE_RUSTC", "0");
+    }
     match command.output() {
         Ok(output) => {
             render_stderr(&output.stderr);
@@ -735,10 +767,25 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
             changes
         }
     };
-    if changes.is_empty() {
+    let missing_output_units: Vec<usize> = if changes.is_empty() {
+        units
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                unit.outputs.iter().any(|out| !Path::new(out).exists()) || unit.uplifts.iter().any(|(_, to)| !Path::new(to).exists())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if changes.is_empty() && missing_output_units.is_empty() {
         return Outcome::Cargo("nothing changed".to_string());
     }
-    let readers: BTreeMap<String, Vec<usize>> = if let Some(indexed) = lookup_index(&u_path, &changes, only_rs_changed) {
+    let readers: BTreeMap<String, Vec<usize>> = if changes.is_empty() {
+        BTreeMap::new()
+    } else if let Some(indexed) = lookup_index(&u_path, &changes, only_rs_changed) {
         indexed
     } else {
         let change_set: BTreeSet<&str> = changes.iter().map(String::as_str).collect();
@@ -835,7 +882,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
         }
         readers
     };
-    let mut root_dirty: BTreeSet<usize> = BTreeSet::new();
+    let mut root_dirty: BTreeSet<usize> = missing_output_units.into_iter().collect();
     let dep_infos: BTreeSet<&str> = units.units.iter().filter_map(|unit| unit.dep_info().map(String::as_str)).collect();
     for path in &changes {
         if path.ends_with(".d") && !dep_infos.contains(path.as_str()) && !readers.contains_key(path) {

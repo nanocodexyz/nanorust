@@ -486,13 +486,16 @@ fn replay(mode: Mode, invocations: &[Invocation], pre: &[String], post: &[String
     101
 }
 
-pub fn run(args: &[String], llvm: bool, no_store: bool) -> Option<i32> {
+pub fn run(args: &[String], llvm: bool, no_store: bool, jit: bool) -> Option<i32> {
     let subcommand = args.iter().position(|arg| !arg.starts_with('-') && !arg.starts_with('+'))?;
     let mode = match args[subcommand].as_str() {
         "run" | "r" => Mode::Run,
         "test" | "t" => Mode::Test,
         _ => return None,
     };
+    if jit && mode == Mode::Test {
+        return Some(run_jit(args, subcommand));
+    }
     if std::env::var("NANORUST_JOURNAL").is_ok_and(|value| value == "0") {
         return None;
     }
@@ -516,8 +519,7 @@ pub fn run(args: &[String], llvm: bool, no_store: bool) -> Option<i32> {
     }
     let plan = crate::noop::plan(&build_args, llvm, no_store)?;
     let record = match mode {
-        Mode::Run => record_path(&plan.path, mode, pre),
-        Mode::Test => record_path(&plan.path, mode, args),
+        Mode::Run | Mode::Test => record_path(&plan.path, mode, pre),
     };
     let mut driver_args: Vec<String> = Vec::new();
     if llvm {
@@ -593,4 +595,478 @@ pub fn runner(args: &[String]) -> i32 {
     let error = Command::new(binary).args(&args[1..]).env_remove(RECORD_VARIABLE).exec();
     eprintln!("nanorust: cannot run {binary}: {error}");
     1
+}
+
+fn is_jit_input_path(arg: &str) -> bool {
+    !arg.starts_with('-')
+        && (arg.ends_with(".o") || arg.ends_with(".rlib") || arg.ends_with(".a") || arg.ends_with(".so") || arg.ends_with(".nr"))
+}
+
+fn find_jit_binary() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("nanorust-jit");
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("nanorust-jit");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("nanorust test --jit: sibling nanorust-jit binary not found (build or install nanorust-jit alongside nanorust)".to_string())
+}
+
+fn jit_workspace_dir(cwd: &Path, manifest_path: Option<&str>) -> Option<(PathBuf, PathBuf)> {
+    let start = match manifest_path {
+        Some(path) => {
+            let candidate = Path::new(path);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                cwd.join(candidate)
+            };
+            let canonical = fs::canonicalize(&joined).unwrap_or(joined);
+            if canonical.is_file() {
+                canonical.parent()?.to_path_buf()
+            } else {
+                canonical
+            }
+        }
+        None => fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+    };
+    let mut pkg_dir: Option<PathBuf> = None;
+    let mut ws_dir: Option<PathBuf> = None;
+    let mut cur: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if manifest.is_file() {
+            if pkg_dir.is_none() {
+                pkg_dir = Some(dir.to_path_buf());
+            }
+            if let Ok(text) = fs::read_to_string(&manifest)
+                && text.lines().any(|line| line.trim() == "[workspace]")
+            {
+                ws_dir = Some(dir.to_path_buf());
+                break;
+            }
+        }
+        cur = dir.parent();
+    }
+    let pkg = pkg_dir?;
+    let ws = ws_dir.unwrap_or_else(|| pkg.clone());
+    Some((ws, pkg))
+}
+
+fn jit_package_name(pkg_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(pkg_dir.join("Cargo.toml")).ok()?;
+    let mut in_pkg = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_pkg = trimmed == "[package]";
+            continue;
+        }
+        if in_pkg
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == "name"
+        {
+            return Some(v.trim().trim_matches('"').replace('-', "_"));
+        }
+    }
+    None
+}
+
+fn newest_rs_mtime(dir: &Path) -> std::time::SystemTime {
+    let mut newest = std::time::UNIX_EPOCH;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+                && modified > newest
+            {
+                newest = modified;
+            }
+        }
+    }
+    newest
+}
+
+fn collect_cached_jit_objects(dir: &Path, pkg_stem: Option<&str>, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_cached_jit_objects(&path, pkg_stem, out);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".o") {
+            continue;
+        }
+        if let Some(stem) = pkg_stem {
+            let dashed = stem.replace('_', "-");
+            let matches_stem = name.starts_with(stem)
+                || name.starts_with(&format!("lib{stem}"))
+                || name.starts_with(&dashed)
+                || name.starts_with(&format!("lib{dashed}"));
+            if !matches_stem {
+                continue;
+            }
+        }
+        out.push(path);
+    }
+}
+
+fn find_sysroot_std_so() -> Option<PathBuf> {
+    let host = nanorust::invocation::host_triple();
+    let mut candidates = Vec::new();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")));
+    if let Some(rustup) = rustup_home {
+        let toolchains = rustup.join("toolchains");
+        if let Ok(entries) = fs::read_dir(&toolchains) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            let preferred = std::env::var("RUSTUP_TOOLCHAIN").ok();
+            let backend_hint = fs::read_to_string(crate::config::nanorust_home().join("backend").join("last-used")).ok();
+            dirs.sort_by(|a, b| {
+                let rank = |path: &Path| -> u8 {
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        return 4;
+                    };
+                    if preferred.as_deref().is_some_and(|pref| name.starts_with(pref)) {
+                        0
+                    } else if backend_hint
+                        .as_deref()
+                        .is_some_and(|hint| hint.contains(name) || name.starts_with("nightly-20"))
+                    {
+                        1
+                    } else if name.starts_with("nightly-20") {
+                        2
+                    } else if name.starts_with("nightly-") {
+                        3
+                    } else {
+                        4
+                    }
+                };
+                rank(a).cmp(&rank(b)).then_with(|| b.cmp(a))
+            });
+            for dir in dirs {
+                candidates.push(dir.join("lib").join("rustlib").join(host).join("lib"));
+            }
+        }
+    }
+    if let Ok(rustc_bin) = std::env::var("RUSTC")
+        && let Ok(rustc_path) = fs::canonicalize(&rustc_bin)
+        && let Some(sysroot) = rustc_path.parent().and_then(|p| p.parent())
+    {
+        candidates.push(sysroot.join("lib").join("rustlib").join(host).join("lib"));
+    }
+    for dir in candidates {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut libs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".so"))
+            })
+            .collect();
+        libs.sort();
+        if let Some(found) = libs.pop() {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn build_jit_test_object(pkg_dir: &Path, crate_name: &str, out_obj: &Path) -> Result<(), String> {
+    let src_lib = pkg_dir.join("src").join("lib.rs");
+    let src_main = pkg_dir.join("src").join("main.rs");
+    let root = if src_lib.is_file() {
+        src_lib
+    } else if src_main.is_file() {
+        src_main
+    } else {
+        return Err(format!("no src/lib.rs or src/main.rs under {}", pkg_dir.display()));
+    };
+    if let Some(parent) = out_obj.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let config = crate::config::Config::from_env();
+    let edition_str = fs::read_to_string(pkg_dir.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let trimmed = line.trim();
+                let (k, v) = trimmed.split_once('=')?;
+                (k.trim() == "edition").then(|| v.trim().trim_matches('"').to_string())
+            })
+        })
+        .unwrap_or_else(|| "2021".to_string());
+    let cold_args = vec![
+        "--crate-name".to_string(),
+        crate_name.to_string(),
+        "--crate-type".to_string(),
+        "lib".to_string(),
+        "--edition".to_string(),
+        edition_str.clone(),
+        "--emit=link".to_string(),
+        "-o".to_string(),
+        out_obj.to_string_lossy().into_owned(),
+        root.to_string_lossy().into_owned(),
+    ];
+    if let Ok(invocation) = nanorust::invocation::parse(&cold_args) {
+        let mut front_cfg = config.clone();
+        front_cfg.cold_front = true;
+        let cwd_str = pkg_dir.to_string_lossy();
+        match crate::wrapper::try_cold_front(&front_cfg, &invocation, &cold_args, &cwd_str, "rustc") {
+            crate::wrapper::ColdFrontOutcome::Compiled { .. } => return Ok(()),
+            crate::wrapper::ColdFrontOutcome::Skipped { source, reason, .. } => {
+                crate::wrapper::enforce_rustc_policy(&config, crate_name, &source, &reason);
+            }
+        }
+    }
+    if config.no_rustc {
+        panic!(
+            "NANORUST_NO_RUSTC: refused to spawn rustc to build JIT test object for crate '{crate_name}' ({})",
+            root.display()
+        );
+    }
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = Command::new(&rustc)
+        .args([
+            "--crate-name",
+            crate_name,
+            "--crate-type",
+            "lib",
+            "--edition",
+            &edition_str,
+            "--emit=obj",
+            "-o",
+        ])
+        .arg(out_obj)
+        .arg(&root)
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .map_err(|e| format!("failed to run {rustc}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let first = stderr.lines().take(6).collect::<Vec<_>>().join(" | ");
+        return Err(format!("rustc --emit=obj failed for {crate_name}: {first}"));
+    }
+    Ok(())
+}
+
+fn run_jit(args: &[String], subcommand: usize) -> i32 {
+    let jit_bin = match find_jit_binary() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let rest = &args[subcommand + 1..];
+    let has_direct_inputs = rest.iter().any(|arg| is_jit_input_path(arg));
+    if has_direct_inputs {
+        let mut forwarded = Vec::with_capacity(rest.len() + 1);
+        forwarded.push("test".to_string());
+        for arg in rest {
+            if arg != "--" {
+                forwarded.push(arg.clone());
+            }
+        }
+        return match Command::new(&jit_bin).args(&forwarded).status() {
+            Ok(status) => status.code().unwrap_or(1),
+            Err(error) => {
+                eprintln!("nanorust test --jit: failed to launch {}: {error}", jit_bin.display());
+                1
+            }
+        };
+    }
+    let split = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let pre = &args[subcommand + 1..split];
+    let post = args.get(split + 1..).unwrap_or(&[]);
+    let mut manifest_path: Option<String> = None;
+    let mut package: Option<String> = None;
+    let mut release = false;
+    let mut filter: Option<String> = None;
+    let mut list = false;
+    let mut all = false;
+    let mut json = false;
+    let mut quiet = false;
+    let mut extra_jit_flags: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < pre.len() {
+        let arg = &pre[index];
+        if arg == "--manifest-path" {
+            index += 1;
+            manifest_path = pre.get(index).cloned();
+        } else if let Some(rest) = arg.strip_prefix("--manifest-path=") {
+            manifest_path = Some(rest.to_string());
+        } else if arg == "-p" || arg == "--package" {
+            index += 1;
+            package = pre.get(index).cloned();
+        } else if let Some(rest) = arg.strip_prefix("--package=") {
+            package = Some(rest.to_string());
+        } else if arg == "--release" || arg == "-r" {
+            release = true;
+        } else if arg == "--list" {
+            list = true;
+        } else if arg == "--all" {
+            all = true;
+        } else if arg == "--json" {
+            json = true;
+        } else if arg == "--quiet" || arg == "-q" {
+            quiet = true;
+        } else if arg == "--filter" {
+            index += 1;
+            filter = pre.get(index).cloned();
+        } else if let Some(rest) = arg.strip_prefix("--filter=") {
+            filter = Some(rest.to_string());
+        } else if arg == "--changed" || arg == "--changed-symbol" || arg == "--entry" || arg == "--lib" {
+            extra_jit_flags.push(arg.clone());
+            index += 1;
+            if let Some(val) = pre.get(index) {
+                extra_jit_flags.push(val.clone());
+            }
+        } else if !arg.starts_with('-') && filter.is_none() {
+            filter = Some(arg.clone());
+        }
+        index += 1;
+    }
+    let mut p_idx = 0usize;
+    while p_idx < post.len() {
+        let arg = &post[p_idx];
+        match arg.as_str() {
+            "--list" => list = true,
+            "--all" => all = true,
+            "--json" => json = true,
+            "--quiet" | "-q" => quiet = true,
+            "--nocapture" | "--exact" | "--show-output" => {}
+            _ if arg == "--filter" => {
+                p_idx += 1;
+                filter = post.get(p_idx).cloned();
+            }
+            _ if arg.starts_with("--filter=") => {
+                filter = arg.strip_prefix("--filter=").map(str::to_string);
+            }
+            _ if !arg.starts_with('-') && filter.is_none() => {
+                filter = Some(arg.clone());
+            }
+            _ => {}
+        }
+        p_idx += 1;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        eprintln!("nanorust test --jit: cannot determine current directory");
+        return 1;
+    };
+    let Some((ws_dir, pkg_dir)) = jit_workspace_dir(&cwd, manifest_path.as_deref()) else {
+        eprintln!("nanorust test --jit: no Cargo.toml found from {}", cwd.display());
+        return 1;
+    };
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ws_dir.join("target"));
+    let profile = if release { "release" } else { "debug" };
+    let pkg_stem = package
+        .as_deref()
+        .map(|name| name.replace('-', "_"))
+        .or_else(|| jit_package_name(&pkg_dir));
+    let jit_cache_dir = target_dir.join(".nanorust").join("jit-tests");
+    let mut objects: Vec<PathBuf> = Vec::new();
+    collect_cached_jit_objects(&jit_cache_dir, pkg_stem.as_deref(), &mut objects);
+    if !objects.is_empty() {
+        let src_dir = pkg_dir.join("src");
+        let newest_src = newest_rs_mtime(&src_dir);
+        let stale = objects
+            .iter()
+            .any(|obj| fs::metadata(obj).and_then(|m| m.modified()).is_ok_and(|mtime| newest_src > mtime));
+        if stale {
+            objects.clear();
+        }
+    }
+    if objects.is_empty() {
+        let deps_dir = target_dir.join(profile).join("deps");
+        collect_cached_jit_objects(&deps_dir, pkg_stem.as_deref(), &mut objects);
+    }
+    if objects.is_empty() {
+        let inc_dir = target_dir.join(profile).join("incremental");
+        collect_cached_jit_objects(&inc_dir, pkg_stem.as_deref(), &mut objects);
+    }
+    if objects.is_empty() {
+        if let Some(stem) = &pkg_stem {
+            let out_obj = jit_cache_dir.join(format!("{stem}.o"));
+            if let Err(error) = build_jit_test_object(&pkg_dir, stem, &out_obj) {
+                eprintln!("nanorust test --jit: no cached test objects found and object emit failed: {error}");
+                return 1;
+            }
+            objects.push(out_obj);
+        } else {
+            eprintln!(
+                "nanorust test --jit: no cached test objects found in {} (pass <file.o> explicitly or specify -p <crate>)",
+                target_dir.display()
+            );
+            return 1;
+        }
+    }
+    objects.sort();
+    objects.dedup();
+    let cache_file = target_dir.join(".nanorust").join("jit-test-cache.txt");
+    if let Some(parent) = cache_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut cmd = Command::new(&jit_bin);
+    cmd.arg("test");
+    for obj in &objects {
+        cmd.arg(obj);
+    }
+    if !extra_jit_flags.iter().any(|flag| flag == "--lib")
+        && let Some(std_so) = find_sysroot_std_so()
+    {
+        cmd.arg("--lib").arg(std_so);
+    }
+    cmd.arg("--cache").arg(&cache_file);
+    if let Some(pat) = filter {
+        cmd.arg("--filter").arg(pat);
+    }
+    if list {
+        cmd.arg("--list");
+    }
+    if all {
+        cmd.arg("--all");
+    }
+    if json {
+        cmd.arg("--json");
+    }
+    if quiet {
+        cmd.arg("--quiet");
+    }
+    cmd.args(&extra_jit_flags);
+    match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            eprintln!("nanorust test --jit: failed to launch {}: {error}", jit_bin.display());
+            1
+        }
+    }
 }
