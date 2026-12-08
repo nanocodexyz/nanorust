@@ -999,7 +999,6 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
         .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
         .collect();
     let mut devirt: Vec<FuncId> = Vec::new();
-    let mut devirt_seen: Vec<bool> = vec![false; module.funcs.len()];
     for scc in graph.order.clone() {
         let mut scc_snap: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
         if scc.len() > 1 && scc.len() <= INLINE_SCC_MEMBERS_MAX {
@@ -1021,13 +1020,10 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 base: &base,
                 scc: &scc_snap,
             };
-            let (_, hit_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind, &|callee| {
-                devirt_seen[callee.index()]
-            });
+            inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind);
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
-            if hit_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
-                devirt_seen[func.index()] = true;
+            if ind_before > 0 && indirect_calls(&body) < ind_before {
                 devirt.push(func);
             }
             costs[func.index()] = cost(&body);
@@ -1046,7 +1042,7 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
                 continue;
             };
             let base = InModule { module, costs: &costs };
-            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind, &|_| false).0 {
+            if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind) {
                 let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
                 let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1155,12 +1151,10 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(body) = body else {
                     continue;
                 };
-                let (_, hit_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind, &|callee| {
-                    devirt_flags[callee.index()].load(Ordering::Acquire)
-                });
+                inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind);
                 let ind_before = indirect_calls(body);
                 early(shared, *func, body, &nounwind);
-                if hit_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
+                if ind_before > 0 && indirect_calls(body) < ind_before {
                     devirt_flags[func.index()].store(true, Ordering::Release);
                 }
             }
@@ -1234,7 +1228,7 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind, &|_| false).0 {
+                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind) {
                     let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
                     let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1274,15 +1268,13 @@ fn inline_into(
     body: &mut Body,
     resume: Option<FuncId>,
     nounwind: &[bool],
-    callee_devirt: &dyn Fn(FuncId) -> bool,
-) -> (bool, bool) {
+) -> bool {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
-        return (false, false);
+        return false;
     }
     crate::cfgopt::mark_cold(module, body);
     let mut did_inline = false;
-    let mut saw_devirt = false;
     let original = crate::util::placed_insts(body);
     let budget = (original * CALLER_GROWTH_FACTOR)
         .max(original + CALLER_GROWTH_SLACK)
@@ -1368,9 +1360,6 @@ fn inline_into(
                 scc_inlined += 1;
             }
             did_inline = true;
-            if callee_devirt(callee) {
-                saw_devirt = true;
-            }
             let (cont, cont_reachable, inserted) = inline_site(body, block, position, callee_body, resume, nounwind);
             if block.index() >= layout_after.len() {
                 layout_after.resize_with(block.index() + 1, Vec::new);
@@ -1435,7 +1424,7 @@ fn inline_into(
         }
         body.layout = new_layout;
     }
-    (did_inline, saw_devirt)
+    did_inline
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1847,6 +1836,73 @@ pub fn is_stub(body: &Body) -> bool {
         let inst = body.blocks[body.layout[0].index()].insts[0];
         matches!(body.insts[inst.index()], InstData::Unreachable)
     }
+}
+
+pub fn strip_noop_calls(module: &mut Module) -> bool {
+    let count = module.funcs.len();
+    let mut is_noop = vec![false; count];
+    let mut any_noop = false;
+    for (idx, func) in module.funcs.iter().enumerate() {
+        if !matches!(func.linkage, Linkage::Local | Linkage::Export) || !func.sig.returns.is_empty() {
+            continue;
+        }
+        let Some(body) = &func.body else { continue };
+        let entry = body.entry();
+        let insts = &body.blocks[entry.index()].insts;
+        if insts.len() == 1
+            && let InstData::Return { args } = body.insts[insts[0].index()]
+            && body.list(args).is_empty()
+        {
+            is_noop[idx] = true;
+            any_noop = true;
+        }
+    }
+    if !any_noop {
+        return false;
+    }
+    let mut changed = false;
+    for func in &mut module.funcs {
+        let Some(body) = &mut func.body else { continue };
+        let mut fn_changed = false;
+        let mut invoke_changed = false;
+        for &block in &body.layout {
+            let insts = &mut body.blocks[block.index()].insts;
+            let mut w = 0usize;
+            for r in 0..insts.len() {
+                let inst = insts[r];
+                match body.insts[inst.index()] {
+                    InstData::Call {
+                        callee: Callee::Direct(cid),
+                        ..
+                    } if is_noop[cid.index()] => {
+                        fn_changed = true;
+                        continue;
+                    }
+                    InstData::Invoke {
+                        callee: Callee::Direct(cid),
+                        normal,
+                        ..
+                    } if is_noop[cid.index()] => {
+                        body.insts[inst.index()] = InstData::Jump { dest: normal };
+                        fn_changed = true;
+                        invoke_changed = true;
+                    }
+                    _ => {}
+                }
+                insts[w] = inst;
+                w += 1;
+            }
+            insts.truncate(w);
+        }
+        if fn_changed {
+            if invoke_changed {
+                crate::util::remove_unreachable(body);
+            }
+            crate::dce::run(body);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn strip_dead_locals(module: &mut Module) {

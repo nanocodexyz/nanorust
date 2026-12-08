@@ -1,5 +1,7 @@
 use crate::util::{Repl, def_data, iconst, iconst_of};
-use nanorust_ir::{BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, MemFlags, Module, OverflowOp, Type, UnaryOp, Value};
+use nanorust_ir::{
+    BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value,
+};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ADDRESS_CHAIN_MAX: u32 = 16;
@@ -698,6 +700,62 @@ fn address_base(body: &Body, mut addr: Value, mut offset: i64) -> (Value, i64) {
     (addr, offset)
 }
 
+fn same_addr_depth(body: &Body, a: Value, b: Value, depth: u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match (def_data(body, a), def_data(body, b)) {
+        (Some(InstData::DataAddr { data: d1, offset: o1 }), Some(InstData::DataAddr { data: d2, offset: o2 })) => d1 == d2 && o1 == o2,
+        (Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 })) => s1 == s2 && o1 == o2,
+        (
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: x,
+            }),
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: y,
+            }),
+        ) => {
+            (same_addr_depth(body, x[0], y[0], depth - 1) && same_addr_depth(body, x[1], y[1], depth - 1))
+                || (same_addr_depth(body, x[0], y[1], depth - 1) && same_addr_depth(body, x[1], y[0], depth - 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_no_mem(data: &InstData) -> bool {
+    matches!(
+        data,
+        InstData::Iconst { .. }
+            | InstData::Fconst { .. }
+            | InstData::StackAddr { .. }
+            | InstData::FuncAddr { .. }
+            | InstData::DataAddr { .. }
+            | InstData::Unary { .. }
+            | InstData::Binary { .. }
+            | InstData::Icmp { .. }
+            | InstData::Fcmp { .. }
+            | InstData::Select { .. }
+            | InstData::Cast { .. }
+            | InstData::Overflow { .. }
+            | InstData::Splat { .. }
+            | InstData::ExtractLane { .. }
+            | InstData::InsertLane { .. }
+            | InstData::Shuffle { .. }
+            | InstData::Movemask { .. }
+            | InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+    )
+}
+
+fn is_no_mem_write(data: &InstData) -> bool {
+    is_pure_no_mem(data) || matches!(data, InstData::Load { flags, .. } if !flags.volatile)
+}
+
 impl Folder<'_> {
     fn replace(&mut self, body: &Body, inst: Inst, value: Value) -> Action {
         let result = body.inst_results(inst)[0];
@@ -894,7 +952,123 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::InsertLane {
+                lanes: Lanes::I64x2,
+                lane: 1,
+                args,
+            } => {
+                if let Some(InstData::Splat {
+                    lanes: Lanes::I64x2,
+                    arg: lo,
+                }) = def_data(body, args[0])
+                    && let nanorust_ir::ValueDef::Result(lo_inst, 0) = body.values[lo.index()].def
+                    && let nanorust_ir::ValueDef::Result(hi_inst, 0) = body.values[args[1].index()].def
+                    && let InstData::Load {
+                        ty: Type::I64,
+                        flags: f1,
+                        offset: off1,
+                        addr: addr1,
+                    } = body.insts[lo_inst.index()]
+                    && let InstData::Load {
+                        ty: Type::I64,
+                        flags: f2,
+                        offset: off2,
+                        addr: addr2,
+                    } = body.insts[hi_inst.index()]
+                    && !f1.volatile
+                    && !f2.volatile
+                {
+                    let (b1, o1) = address_base(body, addr1, i64::from(off1));
+                    let (b2, o2) = address_base(body, addr2, i64::from(off2));
+                    if o2 == o1.wrapping_add(8) && same_addr_depth(body, b1, b2, 4) {
+                        let mut seen_lo = false;
+                        let mut seen_hi = false;
+                        let mut safe = true;
+                        for &prev in out.iter().rev() {
+                            if prev == lo_inst {
+                                seen_lo = true;
+                            }
+                            if prev == hi_inst {
+                                seen_hi = true;
+                            }
+                            if seen_lo && seen_hi {
+                                break;
+                            }
+                            if !is_no_mem_write(&body.insts[prev.index()]) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                        if safe && seen_lo && seen_hi {
+                            return self.mutate(
+                                body,
+                                inst,
+                                InstData::Load {
+                                    ty: Type::V128,
+                                    flags: MemFlags::aligned(1),
+                                    offset: off1,
+                                    addr: addr1,
+                                },
+                            );
+                        }
+                    }
+                }
+                Action::Keep
+            }
             InstData::Store { flags, offset, args } => {
+                if !flags.volatile
+                    && let Some(InstData::ExtractLane {
+                        lanes: Lanes::I64x2,
+                        lane: lane2,
+                        arg: vec2,
+                    }) = def_data(body, args[0])
+                    && (lane2 == 0 || lane2 == 1)
+                {
+                    let (b2, o2) = address_base(body, args[1], i64::from(offset));
+                    for idx in (0..out.len()).rev() {
+                        let prev = out[idx];
+                        let pdata = body.insts[prev.index()];
+                        if is_pure_no_mem(&pdata) {
+                            continue;
+                        }
+                        if let InstData::Store {
+                            flags: f1,
+                            offset: off1,
+                            args: a1,
+                        } = pdata
+                            && !f1.volatile
+                            && let Some(InstData::ExtractLane {
+                                lanes: Lanes::I64x2,
+                                lane: lane1,
+                                arg: vec1,
+                            }) = def_data(body, a1[0])
+                            && vec1 == vec2
+                            && lane1 != lane2
+                            && (lane1 == 0 || lane1 == 1)
+                        {
+                            let (b1, o1) = address_base(body, a1[1], i64::from(off1));
+                            let contiguous = if lane1 == 0 {
+                                o2 == o1.wrapping_add(8)
+                            } else {
+                                o1 == o2.wrapping_add(8)
+                            };
+                            if contiguous && same_addr_depth(body, b1, b2, 4) {
+                                let (store_addr, store_off) = if lane1 == 0 { (a1[1], off1) } else { (args[1], offset) };
+                                out.remove(idx);
+                                return self.mutate(
+                                    body,
+                                    inst,
+                                    InstData::Store {
+                                        flags: MemFlags::aligned(1),
+                                        offset: store_off,
+                                        args: [vec2, store_addr],
+                                    },
+                                );
+                            }
+                        }
+                        break;
+                    }
+                }
                 let (base, total) = address_base(body, args[1], i64::from(offset));
                 if base != args[1]
                     && let Ok(offset) = i32::try_from(total)

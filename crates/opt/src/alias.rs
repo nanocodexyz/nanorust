@@ -451,7 +451,27 @@ pub fn escapes(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block)) -> Vec<
     escapes_with_owners(body, cfg, seen).1
 }
 
+pub fn escapes_nc(
+    body: &Body,
+    cfg: &Cfg,
+    nocapture: &[u64],
+    seen: &mut dyn FnMut(u32, Block),
+    call_arg: &mut dyn FnMut(u32, Block),
+) -> Vec<bool> {
+    escapes_with_owners_nc(body, cfg, nocapture, seen, call_arg).1
+}
+
 fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block)) -> (Vec<u32>, Vec<bool>) {
+    escapes_with_owners_nc(body, cfg, &[], seen, &mut |_, _| {})
+}
+
+fn escapes_with_owners_nc(
+    body: &Body,
+    cfg: &Cfg,
+    nocapture: &[u64],
+    seen: &mut dyn FnMut(u32, Block),
+    call_arg: &mut dyn FnMut(u32, Block),
+) -> (Vec<u32>, Vec<bool>) {
     if body.slots.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -559,12 +579,37 @@ fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block))
                         }
                     });
                 }
-                InstData::Invoke { args, .. } => {
-                    for &arg in body.list(args) {
+                InstData::Call {
+                    callee: nanorust_ir::Callee::Direct(func),
+                    args,
+                } => {
+                    let mask = nocapture.get(func.index()).copied().unwrap_or(0);
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
                         let s = addr[arg.index()];
                         if s != NO_OWNER {
-                            escaped[s as usize] = true;
-                            seen(s, block);
+                            if arg_idx < 64 && ((mask >> arg_idx) & 1) != 0 {
+                                call_arg(s, block);
+                            } else {
+                                escaped[s as usize] = true;
+                                seen(s, block);
+                            }
+                        }
+                    }
+                }
+                InstData::Invoke { callee, args, .. } => {
+                    let mask = match callee {
+                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                        _ => 0,
+                    };
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                        let s = addr[arg.index()];
+                        if s != NO_OWNER {
+                            if arg_idx < 64 && ((mask >> arg_idx) & 1) != 0 {
+                                call_arg(s, block);
+                            } else {
+                                escaped[s as usize] = true;
+                                seen(s, block);
+                            }
                         }
                     }
                     crate::cfg::for_each_successor(body, inst, |call| {
@@ -1091,4 +1136,205 @@ pub fn compute_readonly(module: &Module) -> Vec<bool> {
         }
     }
     readonly
+}
+
+fn is_nocapture_import(name: &str) -> bool {
+    matches!(
+        name,
+        "memcpy" | "memmove" | "memset" | "memcmp" | "bcmp" | "strlen" | "strnlen" | "strcmp" | "strncmp" | "memchr" | "memrchr"
+    )
+}
+
+pub fn compute_nocapture(module: &Module) -> Vec<u64> {
+    let count = module.funcs.len();
+    let mut nc: Vec<u64> = vec![0; count];
+    let mut deps: Vec<(u32, u64, u32, u8)> = Vec::new();
+    let mut derived: Vec<u64> = Vec::new();
+    for (idx, func) in module.funcs.iter().enumerate() {
+        let Some(body) = &func.body else {
+            if func.linkage == nanorust_ir::Linkage::Import && is_nocapture_import(&func.name) {
+                let mut mask = 0u64;
+                for (p, param) in func.sig.params.iter().enumerate() {
+                    if p < 64 && param.ty == Type::Ptr {
+                        mask |= 1u64 << p;
+                    }
+                }
+                nc[idx] = mask;
+            }
+            continue;
+        };
+        let entry = body.entry();
+        let mut init_mask = 0u64;
+        derived.clear();
+        derived.resize(body.values.len(), 0);
+        for (p, &val) in body.blocks[entry.index()].params.iter().enumerate() {
+            if p < 64 && body.value_type(val) == Type::Ptr {
+                let bit = 1u64 << p;
+                derived[val.index()] = bit;
+                init_mask |= bit;
+            }
+        }
+        if init_mask == 0 {
+            continue;
+        }
+        for _ in 0..8 {
+            let mut grew = false;
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    let data = body.insts[inst.index()];
+                    match data {
+                        InstData::Binary {
+                            op: BinaryOp::Iadd | BinaryOp::Isub,
+                            args,
+                        } => {
+                            let res = body.inst_results(inst)[0];
+                            if body.value_type(res) == Type::Ptr {
+                                let m = derived[args[0].index()] | derived[args[1].index()];
+                                if (derived[res.index()] | m) != derived[res.index()] {
+                                    derived[res.index()] |= m;
+                                    grew = true;
+                                }
+                            }
+                        }
+                        InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg,
+                        } if body.value_type(arg) == Type::Ptr => {
+                            let res = body.inst_results(inst)[0];
+                            let m = derived[arg.index()];
+                            if (derived[res.index()] | m) != derived[res.index()] {
+                                derived[res.index()] |= m;
+                                grew = true;
+                            }
+                        }
+                        InstData::Select { args } => {
+                            let res = body.inst_results(inst)[0];
+                            if body.value_type(res) == Type::Ptr {
+                                let m = derived[args[1].index()] | derived[args[2].index()];
+                                if (derived[res.index()] | m) != derived[res.index()] {
+                                    derived[res.index()] |= m;
+                                    grew = true;
+                                }
+                            }
+                        }
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
+                            crate::cfg::for_each_successor(body, inst, |call| {
+                                let target = body.block_call(call).block;
+                                let params = &body.blocks[target.index()].params;
+                                let cargs = body.block_call_args(call);
+                                for (&arg, &param) in cargs.iter().zip(params.iter()) {
+                                    if body.value_type(param) == Type::Ptr {
+                                        let m = derived[arg.index()];
+                                        if (derived[param.index()] | m) != derived[param.index()] {
+                                            derived[param.index()] |= m;
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let mut bad = 0u64;
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Load { .. } | InstData::Icmp { .. } | InstData::Jump { .. } => {}
+                    InstData::Brif { cond, .. } => {
+                        bad |= derived[cond.index()];
+                    }
+                    InstData::Switch { arg, .. } => {
+                        bad |= derived[arg.index()];
+                    }
+                    InstData::Store { args, .. } => {
+                        bad |= derived[args[0].index()];
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } => {
+                        bad |= derived[args[2].index()];
+                    }
+                    InstData::Memset { args } => {
+                        bad |= derived[args[1].index()] | derived[args[2].index()];
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args,
+                    } => {
+                        let res = body.inst_results(inst)[0];
+                        if body.value_type(res) != Type::Ptr {
+                            bad |= derived[args[0].index()] | derived[args[1].index()];
+                        } else {
+                            let m0 = derived[args[0].index()];
+                            let m1 = derived[args[1].index()];
+                            if (m0 != 0 && m1 != 0) || (matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }) && m1 != 0) {
+                                bad |= m0 | m1;
+                            }
+                        }
+                    }
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg,
+                    } if body.value_type(arg) == Type::Ptr => {}
+                    InstData::Select { args } => {
+                        let res = body.inst_results(inst)[0];
+                        bad |= derived[args[0].index()];
+                        if body.value_type(res) != Type::Ptr {
+                            bad |= derived[args[1].index()] | derived[args[2].index()];
+                        }
+                    }
+                    InstData::Call {
+                        callee: nanorust_ir::Callee::Direct(cid),
+                        args,
+                    }
+                    | InstData::Invoke {
+                        callee: nanorust_ir::Callee::Direct(cid),
+                        args,
+                        ..
+                    } => {
+                        for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                            let m = derived[arg.index()];
+                            if m != 0 {
+                                if arg_idx < 64 {
+                                    deps.push((idx as u32, m, cid.index() as u32, arg_idx as u8));
+                                } else {
+                                    bad |= m;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        body.for_each_arg(inst, |value| {
+                            bad |= derived[value.index()];
+                        });
+                    }
+                }
+            }
+        }
+        nc[idx] = init_mask & !bad;
+    }
+    loop {
+        let mut changed = false;
+        for &(caller, caller_mask, callee, callee_param) in &deps {
+            let cur = nc[caller as usize];
+            if (cur & caller_mask) == 0 {
+                continue;
+            }
+            if ((nc[callee as usize] >> callee_param) & 1) == 0 {
+                nc[caller as usize] = cur & !caller_mask;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    nc
 }

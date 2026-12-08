@@ -773,6 +773,79 @@ impl Facts {
                 return Some(ans);
             }
         }
+        if let Some(ans) = self.query_bitwise_bound(body, cond, a, b) {
+            return Some(ans);
+        }
+        None
+    }
+
+    fn bitwise_rel(&self, body: &Body, lhs: Value, rhs: Value) -> Option<IntCC> {
+        let ty = body.value_type(lhs);
+        if !ty.is_int() {
+            return None;
+        }
+        match def_data(body, lhs) {
+            Some(InstData::Binary {
+                op: BinaryOp::Band,
+                args: [x, y],
+            }) => {
+                if x == rhs || y == rhs {
+                    return Some(IntCC::Ule);
+                }
+                for m in [x, y] {
+                    let is_minus_one = match def_data(body, m) {
+                        Some(InstData::Binary {
+                            op: BinaryOp::Isub,
+                            args: [base, one],
+                        }) => base == rhs && iconst_of(body, one) == Some(1),
+                        Some(InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [base, neg1],
+                        }) => {
+                            (base == rhs && iconst_of(body, neg1) == Some(ty.mask()))
+                                || (neg1 == rhs && iconst_of(body, base) == Some(ty.mask()))
+                        }
+                        _ => false,
+                    };
+                    if is_minus_one && (self.is_nonzero(rhs) || self.eval_range(body, rhs, 0).lo >= 1) {
+                        return Some(IntCC::Ult);
+                    }
+                }
+                let r = self.eval_range(body, rhs, 0);
+                if r.lo > 0 {
+                    let rx = self.eval_range(body, x, 0);
+                    let ry = self.eval_range(body, y, 0);
+                    if rx.hi < r.lo || ry.hi < r.lo {
+                        return Some(IntCC::Ult);
+                    }
+                }
+                None
+            }
+            Some(InstData::Binary {
+                op: BinaryOp::Urem,
+                args: [_, denom],
+            }) if denom == rhs => {
+                if self.is_nonzero(rhs) || self.eval_range(body, rhs, 0).lo >= 1 {
+                    Some(IntCC::Ult)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn query_bitwise_bound(&self, body: &Body, cond: IntCC, a: Value, b: Value) -> Option<bool> {
+        if let Some(rel) = self.bitwise_rel(body, a, b)
+            && let Some(ans) = implies(rel, cond)
+        {
+            return Some(ans);
+        }
+        if let Some(rel) = self.bitwise_rel(body, b, a)
+            && let Some(ans) = implies(rel, swap_cond(cond))
+        {
+            return Some(ans);
+        }
         None
     }
 

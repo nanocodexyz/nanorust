@@ -26,6 +26,10 @@ struct Plan {
 pub fn run(body: &mut Body) -> bool {
     remove_unreachable(body);
     let mut changed = false;
+    if !armed(Canary::OptUnroll) && split_shared_tail(body) {
+        remove_unreachable(body);
+        changed = true;
+    }
     for _ in 0..ROUNDS_MAX {
         let cfg = crate::cfg::borrow_cfg(body);
         let Some(plan) = find(body, &cfg) else { break };
@@ -493,8 +497,13 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
             continue;
         }
         if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
+            let limit = if has_iv_branch(body, &plan) {
+                UNROLLED_INSTS_MAX * 2
+            } else {
+                UNROLLED_INSTS_MAX
+            };
             let unrolled = size * plan.trips as usize;
-            if unrolled <= UNROLLED_INSTS_MAX {
+            if unrolled <= limit {
                 plans.push(plan);
             }
         }
@@ -526,6 +535,297 @@ fn latch_test(body: &Body, header: Block, latches: &[Block], in_loop: &[bool]) -
         (false, true) if !in_loop[then_block.index()] => Some((*latch, then_dest)),
         _ => None,
     }
+}
+
+fn has_iv_branch(body: &Body, plan: &Plan) -> bool {
+    for &block in &plan.blocks {
+        if block == plan.header {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        if let InstData::Brif { cond, .. } = body.insts[term.index()]
+            && let Some(InstData::Icmp { args, .. }) = def_data(body, cond)
+        {
+            let is_header_param = |v: Value| matches!(body.values[v.index()].def, ValueDef::Param(b, _) if b == plan.header);
+            if (is_header_param(args[0]) && iconst_of(body, args[1]).is_some())
+                || (is_header_param(args[1]) && iconst_of(body, args[0]).is_some())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_shared_tail(body: &mut Body) -> bool {
+    let cfg = crate::cfg::borrow_cfg(body);
+    struct SplitPlan {
+        chain: Vec<Block>,
+        h1: Block,
+        h2: Block,
+        p_inner: Block,
+        inner_entry: Block,
+        inner_on_then: bool,
+        forwarded: Vec<Value>,
+        inner_blocks: Vec<Block>,
+    }
+    let mut candidate: Option<SplitPlan> = None;
+    'outer: for &h1 in &body.layout {
+        let preds = cfg.preds(h1);
+        if preds.len() != 2 || body.blocks[h1.index()].catch {
+            continue;
+        }
+        let (p_outer, p_inner) = if cfg.dominates(h1, preds[1]) && !cfg.dominates(h1, preds[0]) {
+            (preds[0], preds[1])
+        } else if cfg.dominates(h1, preds[0]) && !cfg.dominates(h1, preds[1]) {
+            (preds[1], preds[0])
+        } else {
+            continue;
+        };
+        let Some(pin_term) = body.terminator(p_inner) else { continue };
+        let InstData::Jump { dest: pin_dest } = body.insts[pin_term.index()] else {
+            continue;
+        };
+        if body.block_call(pin_dest).block != h1 {
+            continue;
+        }
+        let Some(h1_term) = body.terminator(h1) else { continue };
+        let InstData::Brif {
+            cond: h1_cond,
+            then_dest: h1_then,
+            else_dest: h1_else,
+        } = body.insts[h1_term.index()]
+        else {
+            continue;
+        };
+        let Some(InstData::Icmp {
+            cond: h1_cc,
+            args: h1_args,
+        }) = def_data(body, h1_cond)
+        else {
+            continue;
+        };
+        let (h1_stay_true, h2) = {
+            let t = body.block_call(h1_then).block;
+            let e = body.block_call(h1_else).block;
+            if cfg.preds(t) == [h1] && cfg.dominates(t, p_inner) {
+                (true, t)
+            } else if cfg.preds(e) == [h1] && cfg.dominates(e, p_inner) {
+                (false, e)
+            } else {
+                continue;
+            }
+        };
+        let h1_eff_cc = if h1_stay_true { h1_cc } else { invert_cc(h1_cc) };
+        let (iv_h1, lim_m) = match h1_eff_cc {
+            IntCC::Ult => match iconst_of(body, h1_args[1]) {
+                Some(m) => (h1_args[0], m),
+                None => continue,
+            },
+            IntCC::Ugt => match iconst_of(body, h1_args[0]) {
+                Some(m) => (h1_args[1], m),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let ValueDef::Param(iv_blk, iv_idx) = body.values[iv_h1.index()].def else {
+            continue;
+        };
+        if iv_blk != h1 {
+            continue;
+        }
+        let iv_ty = body.value_type(iv_h1);
+        if !iv_ty.is_int() {
+            continue;
+        }
+        let Some(h2_term) = body.terminator(h2) else { continue };
+        let InstData::Brif {
+            cond: h2_cond,
+            then_dest: h2_then,
+            else_dest: h2_else,
+        } = body.insts[h2_term.index()]
+        else {
+            continue;
+        };
+        let Some(InstData::Icmp {
+            cond: h2_cc,
+            args: h2_args,
+        }) = def_data(body, h2_cond)
+        else {
+            continue;
+        };
+        let h2_then_blk = body.block_call(h2_then).block;
+        let h2_else_blk = body.block_call(h2_else).block;
+        let (outer_hdr, inner_entry, inner_on_then) = if cfg.dominates(h2_then_blk, h1) && cfg.dominates(h2_else_blk, p_inner) {
+            (h2_then_blk, h2_else_blk, false)
+        } else if cfg.dominates(h2_else_blk, h1) && cfg.dominates(h2_then_blk, p_inner) {
+            (h2_else_blk, h2_then_blk, true)
+        } else {
+            continue;
+        };
+        if outer_hdr == h1 || inner_entry == h1 || inner_entry == h2 || outer_hdr == inner_entry || !cfg.dominates(outer_hdr, p_outer) {
+            continue;
+        }
+        if cfg.preds(inner_entry) != [h2] {
+            continue;
+        }
+        let inner_cc = if inner_on_then { h2_cc } else { invert_cc(h2_cc) };
+        let (iv_h2, lim_k) = match inner_cc {
+            IntCC::Uge => match iconst_of(body, h2_args[1]) {
+                Some(k) => (h2_args[0], k),
+                None => continue,
+            },
+            IntCC::Ule => match iconst_of(body, h2_args[0]) {
+                Some(k) => (h2_args[1], k),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if iv_h2 != iv_h1 || lim_k == 0 || lim_k >= lim_m {
+            continue;
+        }
+        let inner_call = if inner_on_then { h2_then } else { h2_else };
+        let inner_args = body.block_call_args(inner_call);
+        let pin_args = body.block_call_args(pin_dest);
+        let Some(&next_iv) = pin_args.get(iv_idx as usize) else {
+            continue;
+        };
+        let step_val = if let Some(pos) = body.blocks[inner_entry.index()].params.iter().position(|&p| p == next_iv) {
+            inner_args.get(pos).copied()
+        } else {
+            Some(next_iv)
+        };
+        let step_ok = step_val.is_some_and(|v| match def_data(body, v) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) => {
+                let s = if a == iv_h1 {
+                    iconst_of(body, b)
+                } else if b == iv_h1 {
+                    iconst_of(body, a)
+                } else {
+                    None
+                };
+                s.is_some_and(|st| st >= 1 && lim_m.checked_add(st).is_some_and(|sum| sum <= iv_ty.mask()))
+            }
+            _ => false,
+        });
+        if !step_ok {
+            continue;
+        }
+        let chain = vec![h1, h2];
+        let total_insts: usize = chain.iter().map(|b| body.blocks[b.index()].insts.len()).sum();
+        if total_insts > 48 {
+            continue;
+        }
+        let mut defined_in_chain = vec![false; body.values.len()];
+        for &b in &chain {
+            for &p in &body.blocks[b.index()].params {
+                defined_in_chain[p.index()] = true;
+            }
+            for &i in &body.blocks[b.index()].insts {
+                for &r in body.inst_results(i) {
+                    defined_in_chain[r.index()] = true;
+                }
+            }
+        }
+        let mut inner_blocks: Vec<Block> = Vec::new();
+        let mut forwarded: Vec<Value> = Vec::new();
+        for &b in &body.layout {
+            if b == h1 || b == h2 {
+                continue;
+            }
+            let in_inner = cfg.dominates(inner_entry, b);
+            if in_inner {
+                inner_blocks.push(b);
+            }
+            for &i in &body.blocks[b.index()].insts {
+                let mut bad_leak = false;
+                body.for_each_arg(i, |v| {
+                    if defined_in_chain.get(v.index()).copied().unwrap_or(false) {
+                        if in_inner {
+                            if !forwarded.contains(&v) {
+                                forwarded.push(v);
+                            }
+                        } else {
+                            bad_leak = true;
+                        }
+                    }
+                });
+                if bad_leak {
+                    continue 'outer;
+                }
+            }
+        }
+        candidate = Some(SplitPlan {
+            chain,
+            h1,
+            h2,
+            p_inner,
+            inner_entry,
+            inner_on_then,
+            forwarded,
+            inner_blocks,
+        });
+        break;
+    }
+    drop(cfg);
+    let Some(plan) = candidate else {
+        return false;
+    };
+    let mut inserted: Vec<Block> = Vec::new();
+    let (h1_clone, _, _, value_map) = clone_loop(body, &plan.chain, plan.h1, None, &mut inserted);
+    let h2_clone = inserted[1];
+    let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(plan.forwarded.len());
+    let mut orig_extra: Vec<Value> = Vec::with_capacity(plan.forwarded.len());
+    let mut clone_extra: Vec<Value> = Vec::with_capacity(plan.forwarded.len());
+    for &v in &plan.forwarded {
+        let ty = body.value_type(v);
+        let fresh = body.append_block_param(plan.inner_entry, ty);
+        pairs.push((v, fresh));
+        orig_extra.push(v);
+        clone_extra.push(value_map.get(v.index()).copied().flatten().unwrap_or(v));
+    }
+    let mut repl = crate::util::Repl::new(body);
+    for (old, fresh) in pairs {
+        repl.set(old, fresh);
+    }
+    if !plan.forwarded.is_empty() {
+        for &b in &plan.inner_blocks {
+            for inst in body.blocks[b.index()].insts.clone() {
+                repl.rewrite_inst(body, inst);
+            }
+        }
+    }
+    if let Some(h2_term) = body.terminator(plan.h2)
+        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2_term.index()]
+    {
+        let call = if plan.inner_on_then { then_dest } else { else_dest };
+        let mut args = body.block_call_args(call).to_vec();
+        args.extend_from_slice(&orig_extra);
+        set_call(body, call, plan.inner_entry, &args);
+    }
+    if let Some(h2c_term) = body.terminator(h2_clone)
+        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[h2c_term.index()]
+    {
+        let keep = if plan.inner_on_then { then_dest } else { else_dest };
+        let mut args = body.block_call_args(keep).to_vec();
+        args.extend_from_slice(&clone_extra);
+        set_call(body, keep, plan.inner_entry, &args);
+        body.insts[h2c_term.index()] = InstData::Jump { dest: keep };
+    }
+    if let Some(pin_term) = body.terminator(plan.p_inner)
+        && let InstData::Jump { dest } = body.insts[pin_term.index()]
+    {
+        let args = body.block_call_args(dest).to_vec();
+        set_call(body, dest, h1_clone, &args);
+    }
+    let at = body.layout.iter().position(|&b| b == plan.h2).unwrap_or(body.layout.len() - 1) + 1;
+    body.layout.splice(at..at, inserted);
+    true
 }
 
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &[bool]) -> Option<Plan> {
@@ -628,6 +928,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             if is_latch {
                 let step = match def_data(body, arg) {
                     Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[0] == iv => iconst_of(body, args[1]),
+                    Some(InstData::Binary { op: BinaryOp::Iadd, args }) if args[1] == iv => iconst_of(body, args[0]),
                     _ => None,
                 };
                 steps.push(step);

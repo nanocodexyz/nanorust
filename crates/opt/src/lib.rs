@@ -225,18 +225,31 @@ fn gate_allows(pass: Pass) -> bool {
     }
 }
 
-fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn step_facts(
+    module: &Module,
+    body: &mut Body,
+    pass: Pass,
+    observer: &mut dyn Observer,
+    noalias: &[Option<u32>],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> bool {
     if !gate_allows(pass) {
         return false;
     }
     observer.before(pass);
     let changed = match pass {
         Pass::Gvn => gvn::run_with_readonly(module, body, noalias, readonly),
-        Pass::Licm => licm::run_with_readonly(module, body, noalias, readonly),
+        Pass::Licm => licm::run_with_facts(module, body, noalias, readonly, nocapture),
         _ => run_function_pass(module, body, pass, noalias),
     };
     observer.after(pass, changed);
     changed
+}
+
+fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+    step_facts(module, body, pass, observer, noalias, readonly, &[])
 }
 
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
@@ -383,11 +396,20 @@ fn late(
     resume: Option<FuncId>,
     nounwind: &[bool],
     readonly: &[bool],
+    nocapture: &[u64],
 ) {
     if inline::is_stub(body) || !branchy(body) {
         return;
     }
     let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+    for _ in 0..3 {
+        if !has_cycle(body) || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+            break;
+        }
+        early(module, func, body, observer, noalias, resume, nounwind);
+        step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+        changed = true;
+    }
     if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
         early(module, func, body, observer, noalias, resume, nounwind);
         step_ro(module, body, Pass::Cond, observer, noalias, readonly);
@@ -409,7 +431,7 @@ fn late(
             loop_xformed = true;
             changed = true;
         }
-        let hoisted = step_ro(module, body, Pass::Licm, observer, noalias, readonly);
+        let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
         changed |= hoisted;
         if hoisted {
             step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
@@ -436,7 +458,7 @@ fn late(
         if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
-        if sroa::forward_slot_copies(body) | sroa::elide_slot_sret_copies(module, body) {
+        if sroa::forward_slot_copies(body) | sroa::elide_slot_sret_copies(module, func, body) {
             sroa::forward_slot_copies(body);
         }
         dse::run(module, body, noalias);
@@ -505,15 +527,18 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
     });
     ipcp::run(module);
+    inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);
+    let late_nocapture = alias::compute_nocapture(module);
     after_inline();
     let mut bodies: Vec<Option<Body>> = module.funcs.iter_mut().map(|function| function.body.take()).collect();
     {
         let shared: &Module = module;
         let nounwind_ref: &[bool] = &late_nounwind;
         let readonly_ref: &[bool] = &late_readonly;
+        let nocapture_ref: &[u64] = &late_nocapture;
         let chunks: Vec<std::sync::Mutex<&mut [Option<Body>]>> =
             bodies.chunks_mut(PARALLEL_CHUNK_FUNCTIONS).map(std::sync::Mutex::new).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -533,7 +558,17 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             let func = FuncId::new(index * PARALLEL_CHUNK_FUNCTIONS + offset);
                             let noalias = noalias_params(shared, func);
                             enter(&shared.func(func).name);
-                            late(shared, func, body, &mut Quiet, &noalias, resume, nounwind_ref, readonly_ref);
+                            late(
+                                shared,
+                                func,
+                                body,
+                                &mut Quiet,
+                                &noalias,
+                                resume,
+                                nounwind_ref,
+                                readonly_ref,
+                                nocapture_ref,
+                            );
                         }
                     }
                 });
@@ -543,6 +578,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     for (function, body) in module.funcs.iter_mut().zip(bodies) {
         function.body = body;
     }
+    inline::strip_noop_calls(module);
     inline::lower_nounwind_invokes(module);
     inline::dedup_local_funcs(module, false);
     inline::strip_dead_locals(module);
@@ -559,9 +595,11 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
         early(module, func, body, observer, &noalias, resume, nounwind);
     });
     ipcp::run(module);
+    inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly(module);
+    let late_nocapture = alias::compute_nocapture(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
@@ -577,9 +615,11 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             resume,
             &late_nounwind,
             &late_readonly,
+            &late_nocapture,
         );
         module.funcs[index].body = Some(body);
     }
+    inline::strip_noop_calls(module);
     inline::lower_nounwind_invokes(module);
     inline::dedup_local_funcs(module, false);
     inline::strip_dead_locals(module);

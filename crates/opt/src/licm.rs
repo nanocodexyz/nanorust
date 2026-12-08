@@ -1,4 +1,4 @@
-use crate::alias::{Loc, Memory, Root, escapes, root_of};
+use crate::alias::{Loc, Memory, Root, escapes_nc, root_of};
 use crate::cfg::Cfg;
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
@@ -367,11 +367,15 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
 }
 
 pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+    run_with_facts(module, body, noalias, readonly, &[])
+}
+
+pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     let max_rounds = if body.blocks.len() > 256 { 2 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias, readonly);
+        let (round, restart) = round(module, body, noalias, readonly, nocapture);
         changed |= round;
         if !restart {
             break;
@@ -646,12 +650,38 @@ impl Hoist<'_> {
             _ => false,
         };
         if !dereferenceable {
-            dereferenceable = self.dom_derefs.iter().any(|&(d, align)| {
-                d.root == loc.root
-                    && d.offset <= loc.offset
-                    && loc.offset + i64::from(loc.size) <= d.offset + i64::from(d.size)
-                    && align >= flags.align()
-            });
+            let mut min_off = i64::MAX;
+            let mut max_end = i64::MIN;
+            let mut min_align = 0u32;
+            let mut exact = false;
+            for &(d, align) in self.dom_derefs {
+                if d.root != loc.root {
+                    continue;
+                }
+                let d_end = d.offset.saturating_add(i64::from(d.size));
+                if d.offset <= loc.offset && loc.offset + i64::from(loc.size) <= d_end && align >= flags.align() {
+                    exact = true;
+                    break;
+                }
+                if d.offset < min_off {
+                    min_off = d.offset;
+                    min_align = align;
+                } else if d.offset == min_off {
+                    min_align = min_align.max(align);
+                }
+                if d_end > max_end {
+                    max_end = d_end;
+                }
+            }
+            if exact
+                || (min_off <= loc.offset
+                    && loc.offset + i64::from(loc.size) <= max_end
+                    && max_end - min_off <= 256
+                    && min_align >= flags.align()
+                    && ((loc.offset - min_off) as u64).is_multiple_of(u64::from(flags.align().max(1))))
+            {
+                dereferenceable = true;
+            }
         }
         if dereferenceable {
             (true, false)
@@ -689,19 +719,31 @@ thread_local! {
     static LICM_SCRATCH: std::cell::RefCell<LicmScratch> = const { std::cell::RefCell::new(LicmScratch::new()) };
 }
 
-fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> (bool, bool) {
+fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> (bool, bool) {
     let cfg = crate::cfg::borrow_cfg(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
         return (false, false);
     }
     let mut escape_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
-    let _escaped_all = escapes(body, &cfg, &mut |slot, block| {
-        let list = &mut escape_blocks[slot as usize];
-        if list.last().copied() != Some(block) {
-            list.push(block);
-        }
-    });
+    let mut call_arg_blocks: Vec<Vec<Block>> = vec![Vec::new(); body.slots.len()];
+    let _escaped_all = escapes_nc(
+        body,
+        &cfg,
+        nocapture,
+        &mut |slot, block| {
+            let list = &mut escape_blocks[slot as usize];
+            if list.last().copied() != Some(block) {
+                list.push(block);
+            }
+        },
+        &mut |slot, block| {
+            let list = &mut call_arg_blocks[slot as usize];
+            if list.last().copied() != Some(block) {
+                list.push(block);
+            }
+        },
+    );
 
     LICM_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -738,7 +780,8 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
             let reaches = blocks_reaching_loop(body, &cfg, lp);
             let early_slots: Vec<bool> = escape_blocks
                 .iter()
-                .map(|blocks| blocks.iter().any(|block| reaches[block.index()]))
+                .zip(call_arg_blocks.iter())
+                .map(|(esc, carg)| esc.iter().any(|block| reaches[block.index()]) || carg.iter().any(|block| in_loop[block.index()]))
                 .collect();
             let memory = Memory::with_loop_scope(early_slots, &reaches, module, body, &cfg, noalias);
             ordered_blocks.clear();
