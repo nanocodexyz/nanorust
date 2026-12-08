@@ -152,14 +152,109 @@ struct LoopTarget {
 }
 
 #[derive(Default)]
+struct ScopeArena {
+    items: Vec<Owned>,
+    marks: Vec<usize>,
+}
+
+impl ScopeArena {
+    #[inline]
+    fn clear(&mut self) {
+        self.items.clear();
+        self.marks.clear();
+    }
+
+    #[inline]
+    fn push_empty(&mut self) {
+        self.marks.push(self.items.len());
+    }
+
+    #[inline]
+    fn push_vec(&mut self, xs: Vec<Owned>) {
+        self.marks.push(self.items.len());
+        self.items.extend(xs);
+    }
+
+    #[inline]
+    fn pop_discard(&mut self) {
+        let mark = self.marks.pop().expect("scope");
+        self.items.truncate(mark);
+    }
+
+    #[inline]
+    fn pop_vec(&mut self) -> Vec<Owned> {
+        let mark = self.marks.pop().expect("scope");
+        if mark == self.items.len() {
+            Vec::new()
+        } else {
+            self.items.split_off(mark)
+        }
+    }
+
+    #[inline]
+    fn push_item(&mut self, item: Owned) {
+        self.items.push(item);
+    }
+
+    #[inline]
+    fn extend_top(&mut self, iter: impl IntoIterator<Item = Owned>) {
+        self.items.extend(iter);
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.marks.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    #[inline]
+    fn is_empty_items(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    fn items_from(&self, depth: usize) -> &[Owned] {
+        let start = self.marks.get(depth).copied().unwrap_or(self.items.len());
+        &self.items[start..]
+    }
+
+    #[inline]
+    fn top_len(&self) -> usize {
+        self.items.len() - *self.marks.last().expect("scope")
+    }
+
+    #[inline]
+    fn scope_len(&self, depth: usize) -> usize {
+        let s = self.marks[depth];
+        let e = self.marks.get(depth + 1).copied().unwrap_or(self.items.len());
+        e - s
+    }
+
+    #[inline]
+    fn split_off_top(&mut self, rel: usize) -> Vec<Owned> {
+        let start = *self.marks.last().expect("scope") + rel;
+        if start == self.items.len() {
+            Vec::new()
+        } else {
+            self.items.split_off(start)
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct LowerScratch {
     builder: FunctionBuilderScratch,
     locals: Vec<Place>,
     local_init: Vec<bool>,
     addr_taken: Vec<bool>,
     loops: Vec<LoopTarget>,
-    scopes: Vec<Vec<Owned>>,
+    scopes: ScopeArena,
     temps: Vec<Owned>,
+    pad_scratch: Vec<Owned>,
     flags: FastMap<u32, StackSlot>,
     moves: FastMap<u32, u8>,
     partial_locals: FastSet<u32>,
@@ -186,8 +281,9 @@ pub struct Lower<'a> {
     sret: Option<Value>,
     abi: FnAbi,
     subst: Vec<Ty>,
-    scopes: Vec<Vec<Owned>>,
+    scopes: ScopeArena,
     temps: Vec<Owned>,
+    pad_scratch: Vec<Owned>,
     flags: FastMap<u32, StackSlot>,
     no_temps: u32,
     allow_pat_move: bool,
@@ -409,8 +505,9 @@ impl<'a> Lower<'a> {
         scratch.addr_taken.resize(n_locals, false);
         scratch.loops.clear();
         scratch.scopes.clear();
-        scratch.scopes.push(Vec::new());
+        scratch.scopes.push_empty();
         scratch.temps.clear();
+        scratch.pad_scratch.clear();
         scratch.flags.clear();
         scratch.moves.clear();
         scratch.partial_locals.clear();
@@ -437,6 +534,7 @@ impl<'a> Lower<'a> {
             subst,
             scopes: scratch.scopes,
             temps: scratch.temps,
+            pad_scratch: scratch.pad_scratch,
             flags: scratch.flags,
             no_temps: 0,
             allow_pat_move: false,
@@ -464,6 +562,7 @@ impl<'a> Lower<'a> {
             loops: self.loops,
             scopes: self.scopes,
             temps: self.temps,
+            pad_scratch: self.pad_scratch,
             flags: self.flags,
             moves: self.moves,
             partial_locals: self.partial_locals,
@@ -499,17 +598,20 @@ impl<'a> Lower<'a> {
     }
 
     fn live_owned(&self, depth: usize) -> Vec<Owned> {
-        let mut out: Vec<Owned> = self.temps.iter().rev().copied().collect();
-        for scope in self.scopes[depth..].iter().rev() {
-            out.extend(scope.iter().rev().copied());
+        let items = self.scopes.items_from(depth);
+        if self.temps.is_empty() && items.is_empty() {
+            return Vec::new();
         }
+        let mut out = Vec::with_capacity(self.temps.len() + items.len());
+        out.extend(self.temps.iter().rev().copied());
+        out.extend(items.iter().rev().copied());
         out
     }
 
     fn drop_glue(&mut self, addr: Value, ty: Ty, pad: Option<Block>) -> R<()> {
         if self.world.tys.kind(ty) == K::Closure {
             let id = self.world.tys.a(ty) as usize;
-            let args = self.world.tys.args_of(ty).to_vec();
+            let args = self.world.tys.args_small(ty);
             let captures = self.world.closures[id].captures.clone();
             let lay = self.lay(ty)?;
             for (idx, cap) in captures.iter().enumerate() {
@@ -739,11 +841,23 @@ impl<'a> Lower<'a> {
     }
 
     fn cleanup_pad(&mut self) -> R<Option<Block>> {
-        let live = self.live_owned(0);
-        self.pad_for(&live)
+        if self.temps.is_empty() && self.scopes.is_empty_items() {
+            return Ok(None);
+        }
+        let mut live = std::mem::take(&mut self.pad_scratch);
+        live.clear();
+        live.extend(self.temps.iter().rev().copied());
+        live.extend(self.scopes.items_from(0).iter().rev().copied());
+        let res = self.pad_for(&live);
+        self.pad_scratch = live;
+        res
     }
 
     fn drop_to(&mut self, depth: usize) -> R<()> {
+        let items = self.scopes.items_from(depth);
+        if self.temps.is_empty() && items.is_empty() {
+            return Ok(());
+        }
         let live = self.live_owned(depth);
         self.drop_list(&live, false)
     }
@@ -754,18 +868,20 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let temps: Vec<Owned> = self.temps.iter().rev().copied().collect();
-        let mut rest: Vec<Owned> = Vec::new();
-        for scope in self.scopes.iter().rev() {
-            rest.extend(scope.iter().rev().copied());
-        }
+        let mut remaining = std::mem::take(&mut self.pad_scratch);
         for (index, owned) in temps.iter().enumerate() {
-            let mut remaining: Vec<Owned> = temps[index + 1..].to_vec();
-            remaining.extend(rest.iter().copied());
+            remaining.clear();
+            remaining.extend_from_slice(&temps[index + 1..]);
+            remaining.extend(self.scopes.items_from(0).iter().rev().copied());
             let pad = self.pad_for(&remaining)?;
-            if let Owned::Temp { addr, ty } = *owned {
-                self.drop_glue(addr, ty, pad)?;
+            if let Owned::Temp { addr, ty } = *owned
+                && let Err(err) = self.drop_glue(addr, ty, pad)
+            {
+                self.pad_scratch = remaining;
+                return Err(err);
             }
         }
+        self.pad_scratch = remaining;
         self.temps.clear();
         Ok(())
     }
@@ -984,6 +1100,7 @@ impl<'a> Lower<'a> {
                     loops: self.loops,
                     scopes: self.scopes,
                     temps: self.temps,
+                    pad_scratch: self.pad_scratch,
                     flags: self.flags,
                     moves: self.moves,
                     partial_locals: self.partial_locals,
@@ -1279,7 +1396,7 @@ impl<'a> Lower<'a> {
                     self.field_flags.insert((local, index as u32), (flag, key));
                     list.push((flag, key));
                     self.moves.insert(key, 0);
-                    self.scopes.last_mut().expect("a drop scope").push(Owned::Local {
+                    self.scopes.push_item(Owned::Local {
                         addr: field_addr,
                         flag,
                         ty: field_ty,
@@ -1291,10 +1408,7 @@ impl<'a> Lower<'a> {
                 let flag = self.alloc_flag(1);
                 self.flags.insert(local, flag);
                 self.moves.insert(local, 0);
-                self.scopes
-                    .last_mut()
-                    .expect("a drop scope")
-                    .push(Owned::Local { addr, flag, ty, local });
+                self.scopes.push_item(Owned::Local { addr, flag, ty, local });
             }
         }
         Ok(())
@@ -1365,23 +1479,36 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_block(&mut self, block: u32) -> R<V> {
-        self.scopes.push(Vec::new());
+        self.scopes.push_empty();
         let result = self.lower_block_inner(block);
-        let scope = self.scopes.pop().expect("block scope");
+        let top_empty = self.scopes.top_len() == 0;
+        if top_empty {
+            self.scopes.pop_discard();
+            return result;
+        }
+        let scope = self.scopes.pop_vec();
         let value = result?;
         if !self.dead() {
             let list: Vec<Owned> = scope.iter().rev().copied().collect();
+            let mut rest = std::mem::take(&mut self.pad_scratch);
             let mut index = 0;
             while index < list.len() {
-                let mut rest: Vec<Owned> = list[index + 1..].to_vec();
-                rest.extend(self.live_owned(0));
+                rest.clear();
+                rest.extend_from_slice(&list[index + 1..]);
+                rest.extend(self.temps.iter().rev().copied());
+                rest.extend(self.scopes.items_from(0).iter().rev().copied());
                 let pad = self.pad_for(&rest)?;
-                match list[index] {
-                    Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad)?,
-                    Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
+                let drop_res = match list[index] {
+                    Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad),
+                    Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad),
+                };
+                if let Err(err) = drop_res {
+                    self.pad_scratch = rest;
+                    return Err(err);
                 }
                 index += 1;
             }
+            self.pad_scratch = rest;
         }
         Ok(value)
     }
@@ -1396,6 +1523,9 @@ impl<'a> Lower<'a> {
             let last = index + 1 == stmts.len();
             match self.src.kind(*stmt) {
                 N::StmtLet => {
+                    if self.t.ty(*stmt).is_none() {
+                        continue;
+                    }
                     let children = self.src.children(*stmt);
                     let pat = children[0];
                     let ty = self.node_ty(*stmt);
@@ -1430,7 +1560,7 @@ impl<'a> Lower<'a> {
                             self.temps = saved_temps;
                             match value {
                                 Ok(value) if !self.dead() => {
-                                    self.scopes.last_mut().expect("scope").extend(ext_temps);
+                                    self.scopes.extend_top(ext_temps);
                                     self.bind_irrefutable(pat, value, ty)
                                 }
                                 Ok(_) => Ok(()),
@@ -1451,7 +1581,17 @@ impl<'a> Lower<'a> {
                     self.flush_temps()?;
                 }
                 N::StmtSemi => {
-                    let expr = self.src.children(*stmt)[0];
+                    let Some(expr) = self
+                        .src
+                        .children(*stmt)
+                        .into_iter()
+                        .find(|&c| self.src.kind(c).category() == nanorust_syntax::Category::Expr)
+                    else {
+                        continue;
+                    };
+                    if self.t.ty(expr).is_none() {
+                        continue;
+                    }
                     let ty = self.node_ty(expr);
                     let value = self.operand(expr)?;
                     if !self.dead() && self.needs_drop(ty)? {
@@ -1478,6 +1618,10 @@ impl<'a> Lower<'a> {
                     self.flush_temps()?;
                 }
                 N::StmtEmpty | N::StmtItem => {}
+                k if k.category() == nanorust_syntax::Category::Expr => {
+                    let _ = self.operand(*stmt)?;
+                    self.flush_temps()?;
+                }
                 _ => return unsupported("statement kind", *stmt),
             }
         }
@@ -1506,7 +1650,7 @@ impl<'a> Lower<'a> {
         } else {
             (false, false)
         };
-        let scope_mark = self.scopes.last().expect("scope").len();
+        let scope_mark = self.scopes.top_len();
         let temp_mark = self.temps.len();
         let fail_moves = self.moves.clone();
         let fail = self.b.create_block();
@@ -1516,7 +1660,7 @@ impl<'a> Lower<'a> {
             && let Place::Mem(addr, _) = place
         {
             let flag = self.alloc_flag(1);
-            self.scopes.last_mut().expect("scope").push(Owned::Local {
+            self.scopes.push_item(Owned::Local {
                 local: NONE,
                 addr,
                 ty,
@@ -1525,7 +1669,7 @@ impl<'a> Lower<'a> {
         }
         let cont = self.b.current_block();
         let cont_moves = self.moves.clone();
-        let cont_scope = self.scopes.last_mut().expect("scope").split_off(scope_mark);
+        let cont_scope = self.scopes.split_off_top(scope_mark);
         let cont_temps = self.temps.split_off(temp_mark);
         let outer_temps = std::mem::take(&mut self.temps);
         self.moves = fail_moves;
@@ -1555,7 +1699,7 @@ impl<'a> Lower<'a> {
                 self.b.unreachable();
             }
         }
-        self.scopes.last_mut().expect("scope").extend(cont_scope);
+        self.scopes.extend_top(cont_scope);
         self.temps = outer_temps;
         self.temps.extend(init_temps);
         self.temps.extend(cont_temps);
@@ -1905,7 +2049,7 @@ impl<'a> Lower<'a> {
                     let place = self.locals[local as usize];
                     Ok(place)
                 }
-                Res::Def(def) if self.world.kind(def) == DefKind::Static => {
+                Res::Def(def) if self.world.kind(def) == DefKind::Static && !self.world.tls_statics.contains_key(&def) => {
                     let ty = self.node_ty(expr);
                     let id = self.static_data(def, ty, expr)?;
                     let ptr = self.b.data_addr(id, 0);
@@ -2135,7 +2279,7 @@ impl<'a> Lower<'a> {
             K::Tuple => Ok((lay, self.world.tys.args_of(ty).to_vec())),
             K::Adt => {
                 let def = self.world.tys.a(ty);
-                let args = self.world.tys.args_of(ty).to_vec();
+                let args = self.world.tys.args_small(ty);
                 let (fields_def, variant_lay) = if self.world.kind(def) == DefKind::Enum {
                     let index = self.world.def_variants[def as usize]
                         .iter()
@@ -2188,7 +2332,7 @@ impl<'a> Lower<'a> {
                 let field_ty = if !self.world.tys.has_param(raw_field_ty) {
                     raw_field_ty
                 } else {
-                    let args = self.world.tys.args_of(ty).to_vec();
+                    let args = self.world.tys.args_small(ty);
                     self.world.tys.subst(raw_field_ty, &args)
                 };
                 (offset, field_ty)
@@ -2260,6 +2404,9 @@ impl<'a> Lower<'a> {
                         }
                     }
                     DefKind::Static => {
+                        if let Some(&init_fn) = self.world.tls_statics.get(&def) {
+                            return self.lower_tls_static(def, init_fn, ty, expr);
+                        }
                         let id = self.static_data(def, ty, expr)?;
                         let ptr = self.b.data_addr(id, 0);
                         self.read(Place::Mem(ptr, None), ty)
@@ -2374,6 +2521,72 @@ impl<'a> Lower<'a> {
             N::ExprBinary => self.binary(expr, ty),
             N::ExprAssign => {
                 let children = self.src.children(expr);
+                if self.src.kind(children[0]) == N::ExprUnderscore {
+                    let rhs_ty = self.adjusted_ty(children[1]);
+                    let rhs = self.operand(children[1])?;
+                    if !self.dead() && self.needs_drop(rhs_ty)? {
+                        let sp = self.spill(rhs, rhs_ty)?;
+                        let addr = self.place_addr(sp, rhs_ty, expr)?;
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(addr, rhs_ty, pad)?;
+                    }
+                    return Ok(V::Zst);
+                }
+                if self.src.kind(children[0]) == N::ExprTuple {
+                    let lhs_ty = self.node_ty(children[0]);
+                    let rhs = self.operand(children[1])?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let rhs_place = self.spill(rhs, lhs_ty)?;
+                    let elems = self.src.children(children[0]);
+                    for (idx, &el) in elems.iter().enumerate() {
+                        let el_ty = self.node_ty(el);
+                        let src_place = self.project_field(rhs_place, lhs_ty, NONE, idx as u32, expr)?;
+                        let val = self.read(src_place, el_ty)?;
+                        if self.src.kind(el) == N::ExprUnderscore {
+                            if self.needs_drop(el_ty)? {
+                                let sp = self.spill(val, el_ty)?;
+                                let addr = self.place_addr(sp, el_ty, el)?;
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(addr, el_ty, pad)?;
+                            }
+                            continue;
+                        }
+                        let dst = self.place_mut(el)?;
+                        if self.dead() {
+                            return Ok(V::Zst);
+                        }
+                        if self.needs_drop(el_ty)? {
+                            if let (N::ExprPath, Res::Local(local)) = (self.src.kind(el), self.t.res(el))
+                                && let Some(flag) = self.flags.get(&local).copied()
+                            {
+                                let Place::Mem(addr, _) = dst else {
+                                    return unsupported("droppable local outside memory", expr);
+                                };
+                                let held = self.hold_temp(val, el_ty)?;
+                                let pad = self.cleanup_pad()?;
+                                self.drop_local(addr, flag, el_ty, local, pad)?;
+                                self.release_temps(1);
+                                self.store(dst, held, el_ty)?;
+                                self.set_flag(flag, 1);
+                                self.moves.insert(local, 0);
+                            } else {
+                                let Place::Mem(addr, _) = dst else {
+                                    return unsupported("assignment of a droppable value to a place other than a local", expr);
+                                };
+                                let held = self.hold_temp(val, el_ty)?;
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(addr, el_ty, pad)?;
+                                self.release_temps(1);
+                                self.store(dst, held, el_ty)?;
+                            }
+                        } else {
+                            self.store(dst, val, el_ty)?;
+                        }
+                    }
+                    return Ok(V::Zst);
+                }
                 let lhs_ty = self.node_ty(children[0]);
                 let value = self.operand(children[1])?;
                 if self.dead() {
@@ -2502,7 +2715,10 @@ impl<'a> Lower<'a> {
                 })
             }
             N::ExprBlock | N::ExprConstBlock => {
-                let block = *self.src.children(expr).last().expect("block");
+                let mut block = *self.src.children(expr).last().expect("block");
+                if self.src.kind(block) == N::ExprBlock {
+                    block = *self.src.children(block).last().expect("block");
+                }
                 let value = self.lower_block(block)?;
                 if self.dead() {
                     return Ok(V::Zst);
@@ -2586,6 +2802,9 @@ impl<'a> Lower<'a> {
                 for init in &children[1..] {
                     if self.src.kind(*init) == N::StructBase {
                         base_node = Some(self.src.children(*init)[0]);
+                        continue;
+                    }
+                    if matches!(self.t.res(*init), Res::None) {
                         continue;
                     }
                     let Res::Field(index) = self.t.res(*init) else {
@@ -3254,7 +3473,7 @@ impl<'a> Lower<'a> {
             return unsupported("extern non-memory global alloc", expr);
         }
         let alloc = a as usize;
-        let align = u32::from(rec.u8(S::AllocAlign, alloc)).max(1);
+        let align = 1u32 << rec.u8(S::AllocAlign, alloc).min(30);
         let byte_range = rec.csr(S::AllocByteStart, alloc);
         let bytes: Vec<u8> = byte_range.map(|at| rec.u8(S::AllocBytes, at)).collect();
         let provs: Vec<(u64, u32)> = rec
@@ -3559,6 +3778,53 @@ impl<'a> Lower<'a> {
         Some(bytes)
     }
 
+    fn lower_tls_static(&mut self, def: u32, init_fn: u32, ty: Ty, expr: u32) -> R<V> {
+        let inner_ty = self.world.tys.arg(ty, 0);
+        let lay = self.lay(inner_ty)?;
+        let val_align = lay.align.max(1);
+        let val_off = (1u64).div_ceil(u64::from(val_align)) * u64::from(val_align);
+        let total = (val_off + lay.size).max(1);
+        let data_id = if let Some(&id) = self.ctx.statics.get(&def) {
+            id
+        } else {
+            let name = format!("__front_tls_static_{def}");
+            let id = self.module.declare_data(Data {
+                name,
+                linkage: Linkage::Local,
+                visibility: Visibility::Default,
+                align: val_align.max(8),
+                mutable: true,
+                tls: true,
+                section: None,
+                init: Some(DataInit::Zeros(total)),
+            });
+            self.ctx.statics.insert(def, id);
+            id
+        };
+        let base = self.b.tls_addr(data_id);
+        let flag = self.b.load(Type::I8, MemFlags::aligned(1), base, 0);
+        let zero = self.b.iconst(Type::I8, 0);
+        let is_uninit = self.b.icmp(IntCC::Eq, flag, zero);
+        let init_blk = self.b.create_block();
+        let done_blk = self.b.create_block();
+        self.b.brif(is_uninit, init_blk, &[], done_blk, &[]);
+        self.b.switch_to_block(init_blk);
+        let abi = self.abi_for(init_fn, Tys::UNIT, expr)?;
+        let val = self.call_args(&abi, &[], inner_ty)?;
+        if !self.dead() {
+            let val_off_v = self.b.iconst(Type::Ptr, val_off as u128);
+            let val_ptr = self.b.binary(BinaryOp::Iadd, base, val_off_v);
+            self.store(Place::Mem(val_ptr, None), val, inner_ty)?;
+            let one = self.b.iconst(Type::I8, 1);
+            self.b.store(MemFlags::aligned(1), one, base, 0);
+            self.b.jump(done_blk, &[]);
+        }
+        self.b.switch_to_block(done_blk);
+        let val_off_v = self.b.iconst(Type::Ptr, val_off as u128);
+        let val_ptr = self.b.binary(BinaryOp::Iadd, base, val_off_v);
+        Ok(V::Scalar(val_ptr))
+    }
+
     fn static_data(&mut self, def: u32, ty: Ty, expr: u32) -> R<nanorust_ir::DataId> {
         if let Some(&id) = self.ctx.statics.get(&def) {
             return Ok(id);
@@ -3621,6 +3887,46 @@ impl<'a> Lower<'a> {
     fn lower_clone_value(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<V> {
         if self.is_bitwise_copy(ty) {
             return self.read(Place::Mem(ptr, None), ty);
+        }
+        if self.world.tys.kind(ty) == K::Array {
+            let elem_ty = self.world.tys.inner(ty);
+            let count = self.world.tys.b(ty) as u64;
+            let lay = self.lay(ty)?;
+            if lay.size == 0 || count == 0 {
+                return Ok(V::Zst);
+            }
+            let elem_lay = self.lay(elem_ty)?;
+            let out = self.slot(lay.size, lay.align)?;
+            if !self.needs_drop(elem_ty)? && self.is_bitwise_copy(elem_ty) {
+                let len = self.b.iconst(Type::I64, lay.size as u128);
+                self.b.memcpy(out, ptr, len);
+                return self.read(Place::Mem(out, None), ty);
+            }
+            let header = self.b.create_block();
+            let body = self.b.create_block();
+            let exit = self.b.create_block();
+            let index = self.b.append_block_param(header, Type::I64);
+            let zero = self.b.iconst(Type::I64, 0);
+            self.b.jump(header, &[zero]);
+            self.b.switch_to_block(header);
+            let limit = self.b.iconst(Type::I64, count as u128);
+            let more = self.b.icmp(IntCC::Ult, index, limit);
+            self.b.brif(more, body, &[], exit, &[]);
+            self.b.switch_to_block(body);
+            let esize = self.b.iconst(Type::I64, elem_lay.size as u128);
+            let off = self.b.binary(BinaryOp::Imul, index, esize);
+            let off = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
+            let src_el = self.b.binary(BinaryOp::Iadd, ptr, off);
+            let dst_el = self.b.binary(BinaryOp::Iadd, out, off);
+            let cloned = self.lower_clone_value(src_el, elem_ty, clone_def, expr)?;
+            if !self.dead() {
+                self.store(Place::Mem(dst_el, None), cloned, elem_ty)?;
+                let one = self.b.iconst(Type::I64, 1);
+                let next = self.b.binary(BinaryOp::Iadd, index, one);
+                self.b.jump(header, &[next]);
+            }
+            self.b.switch_to_block(exit);
+            return self.read(Place::Mem(out, None), ty);
         }
         if self.world.tys.kind(ty) == K::Tuple {
             let elems = self.world.tys.args_of(ty).to_vec();
@@ -4353,7 +4659,9 @@ impl<'a> Lower<'a> {
                 if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
                     return Ok(val);
                 }
-                if values.len() == 1 && self.is_clone_trait_method(def) && (self.is_bitwise_copy(ty) || self.world.tys.kind(ty) == K::Tuple)
+                if values.len() == 1
+                    && self.is_clone_trait_method(def)
+                    && (self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array))
                 {
                     let ptr = self.scalar(values[0].0, values[0].1)?;
                     return self.lower_clone_value(ptr, ty, def, expr);
@@ -5245,7 +5553,10 @@ impl<'a> Lower<'a> {
         if let Some(val) = self.try_vec_or_string_method(def, &values, ty)? {
             return Ok(val);
         }
-        if values.len() == 1 && self.is_clone_trait_method(def) && (self.is_bitwise_copy(ty) || self.world.tys.kind(ty) == K::Tuple) {
+        if values.len() == 1
+            && self.is_clone_trait_method(def)
+            && (self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array))
+        {
             let ptr = self.scalar(values[0].0, values[0].1)?;
             return self.lower_clone_value(ptr, ty, def, expr);
         }
@@ -5375,7 +5686,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(closure) == N::ExprClosure {
             let (pats, body) = self.closure_parts(closure);
             if !Self::closure_has_escape(self.src, body, 0) {
-                self.scopes.push(Vec::new());
+                self.scopes.push_empty();
                 let saved_temps = std::mem::take(&mut self.temps);
                 for (&pat, &(val, ty)) in pats.iter().zip(arg_vals.iter()) {
                     self.bind_irrefutable(pat, val, ty)?;
@@ -5389,7 +5700,7 @@ impl<'a> Lower<'a> {
                     self.temps.clear();
                 }
                 self.temps = saved_temps;
-                self.scopes.pop();
+                self.scopes.pop_discard();
                 return val;
             }
             let closure_ty = self.node_ty(closure);
@@ -5482,7 +5793,7 @@ impl<'a> Lower<'a> {
             ret_cast: Vec::new(),
         };
         self.ctx.ctor_fns.insert((def, fn_ptr_ty), func);
-        let body = {
+        let built = (|| -> R<nanorust_ir::Body> {
             let mut child = Lower::instance(self.world, self.src, self.t, self.module, self.ctx, abi, Vec::new())?;
             child.ret_ty = ret_ty;
             let params: Vec<Value> = child.b.block_params(child.b.entry_block()).to_vec();
@@ -5514,10 +5825,18 @@ impl<'a> Lower<'a> {
             let res = child.construct(ret_ty, def, &vals)?;
             child.emit_return(res)?;
             child.b.seal_all_blocks();
-            child.b.finish()
-        };
-        self.module.funcs[func.index()].body = Some(body);
-        Ok(func)
+            Ok(child.b.finish())
+        })();
+        match built {
+            Ok(body) => {
+                self.module.funcs[func.index()].body = Some(body);
+                Ok(func)
+            }
+            Err(err) => {
+                self.module.funcs[func.index()].linkage = Linkage::Import;
+                Err(err)
+            }
+        }
     }
 
     fn ensure_closure_fn(&mut self, id: u32, cargs: &[Ty], expr: u32) -> R<FnAbi> {
@@ -5570,15 +5889,24 @@ impl<'a> Lower<'a> {
         };
         self.ctx.closure_fns.insert((id, key_ty), abi.clone());
         if self.t.def != info.parent_def {
+            self.module.funcs[func.index()].linkage = Linkage::Import;
             return unsupported("closure defined in another function without prior emission", expr);
         }
-        let body = {
+        let built = (|| -> R<nanorust_ir::Body> {
             let mut child = Lower::instance(self.world, self.src, self.t, self.module, self.ctx, abi.clone(), cargs.to_vec())?;
             child.ret_ty = ret_ty;
-            child.lower_closure_body(id, closure_ty, env_param_ty, &param_tys)?
-        };
-        self.module.funcs[func.index()].body = Some(body);
-        Ok(abi)
+            child.lower_closure_body(id, closure_ty, env_param_ty, &param_tys)
+        })();
+        match built {
+            Ok(body) => {
+                self.module.funcs[func.index()].body = Some(body);
+                Ok(abi)
+            }
+            Err(err) => {
+                self.module.funcs[func.index()].linkage = Linkage::Import;
+                Err(err)
+            }
+        }
     }
 
     fn lower_closure_body(mut self, id: u32, closure_ty: Ty, env_param_ty: Option<Ty>, param_tys: &[Ty]) -> R<nanorust_ir::Body> {
@@ -6400,7 +6728,7 @@ impl<'a> Lower<'a> {
             31..=34 => self.lower_slice_sort(tag, receiver, args[0], expr),
             35 | 36 => self.lower_binary_search(tag, receiver, &args, ret_ty, expr),
             37 => self.lower_vec_retain(receiver, args[0], expr),
-            40..=62 => self.lower_iter_pipeline(tag, expr, &args, ret_ty, NONE, NONE),
+            40..=64 => self.lower_iter_pipeline(tag, expr, &args, ret_ty, NONE, NONE),
             _ => unsupported("combinator", expr),
         }
     }
@@ -7221,36 +7549,48 @@ impl<'a> Lower<'a> {
             self.b.def_var(v, z);
             v
         });
-        let vec_state = if tag == 41 {
-            let vec_args = self.world.tys.args_of(ret_ty).to_vec();
+        let vec_state = if matches!(tag, 41 | 63 | 64) {
+            let col_vec_ty = if tag == 41 { ret_ty } else { self.world.tys.arg(ret_ty, 0) };
+            let col_elem_ty = if tag == 41 {
+                out_item_ty
+            } else {
+                self.world.tys.arg(col_vec_ty, 0)
+            };
+            let vec_args = self.world.tys.args_of(col_vec_ty).to_vec();
             let new_def = self
                 .world
-                .ext_methods(ret_ty, "new", false)
+                .ext_methods(col_vec_ty, "new", false)
                 .first()
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Vec::new", expr))?;
             let push_def = self
                 .world
-                .ext_methods(ret_ty, "push", true)
+                .ext_methods(col_vec_ty, "push", true)
                 .first()
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Vec::push", expr))?;
             let push_args = self.world.tys.tuple(&vec_args);
             let push_abi = self.abi_for(push_def, push_args, expr)?;
-            let vec_val = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], ret_ty, expr)? {
+            let vec_val = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], col_vec_ty, expr)? {
                 inlined
             } else {
-                let new_args = self.world.tys.tuple(&[out_item_ty]);
+                let new_args = self.world.tys.tuple(&[col_elem_ty]);
                 let new_abi = self.abi_for(new_def, new_args, expr)?;
-                self.call_args(&new_abi, &[], ret_ty)?
+                self.call_args(&new_abi, &[], col_vec_ty)?
             };
-            let vec_place = self.spill(vec_val, ret_ty)?;
-            let vec_addr = self.place_addr(vec_place, ret_ty, expr)?;
-            let vec_ref = self.world.tys.reference(ret_ty, true);
-            Some((vec_place, vec_addr, vec_ref, push_abi))
+            let vec_place = self.spill(vec_val, col_vec_ty)?;
+            let vec_addr = self.place_addr(vec_place, col_vec_ty, expr)?;
+            let vec_ref = self.world.tys.reference(col_vec_ty, true);
+            Some((vec_place, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty))
         } else {
             None
         };
+        let collect_failed = matches!(tag, 63 | 64).then(|| {
+            let v = self.b.declare_var(Type::I8);
+            let z = self.b.iconst(Type::I8, 0);
+            self.b.def_var(v, z);
+            v
+        });
         let str_state = if tag == 42 {
             let new_def = self
                 .world
@@ -7345,7 +7685,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let dest = if matches!(tag, 46..=50 | 53..=59 | 61) {
+        let dest = if matches!(tag, 46..=50 | 53..=59 | 61 | 63 | 64) {
             let d = self.dest(ret_ty)?;
             match tag {
                 46 => {
@@ -7681,11 +8021,95 @@ impl<'a> Lower<'a> {
                     self.b.jump(header, &[]);
                 }
                 41 => {
-                    let (_, vec_addr, vec_ref, push_abi) = vec_state.as_ref().unwrap();
+                    let (_, vec_addr, vec_ref, push_abi, _, _) = vec_state.as_ref().unwrap();
                     let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (cur_val, out_item_ty)], Tys::UNIT)?;
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
+                }
+                63 => {
+                    let (_, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty) = vec_state.as_ref().unwrap();
+                    let item_adt = self.world.tys.a(cur_ty);
+                    let ok_v = self
+                        .adt_variant_by_name(item_adt, "Ok")
+                        .ok_or(Error::Unsupported("Result::Ok", expr))?;
+                    let err_v = self
+                        .adt_variant_by_name(item_adt, "Err")
+                        .ok_or(Error::Unsupported("Result::Err", expr))?;
+                    let err_ty = self.world.tys.arg(ret_ty, 1);
+                    let ip = self.spill(cur_val, cur_ty)?;
+                    let is_ok = self.variant_test(ip, cur_ty, ok_v)?;
+                    let ok_bb = self.b.create_block();
+                    let err_bb = self.b.create_block();
+                    if let Some(cond) = is_ok {
+                        self.b.brif(cond, ok_bb, &[], err_bb, &[]);
+                    } else {
+                        self.b.jump(ok_bb, &[]);
+                    }
+                    self.b.switch_to_block(ok_bb);
+                    let ok_f = self.project_field(ip, cur_ty, ok_v, 0, expr)?;
+                    let ok_val = self.read(ok_f, *col_elem_ty)?;
+                    let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (ok_val, *col_elem_ty)], Tys::UNIT)?;
+                    if !self.dead() {
+                        self.b.jump(header, &[]);
+                    }
+                    self.b.switch_to_block(err_bb);
+                    let err_f = self.project_field(ip, cur_ty, err_v, 0, expr)?;
+                    let err_val = self.read(err_f, err_ty)?;
+                    let ret_adt = self.world.tys.a(ret_ty);
+                    let ret_err_v = self
+                        .adt_variant_by_name(ret_adt, "Err")
+                        .ok_or(Error::Unsupported("Result::Err", expr))?;
+                    let ev = self.construct(ret_ty, ret_err_v, &[err_val])?;
+                    if let Some(d) = dest {
+                        self.store(d, ev, ret_ty)?;
+                    }
+                    if self.needs_drop(*col_vec_ty)? {
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(*vec_addr, *col_vec_ty, pad)?;
+                    }
+                    let one = self.b.iconst(Type::I8, 1);
+                    self.b.def_var(collect_failed.unwrap(), one);
+                    self.b.jump(exit, &[]);
+                }
+                64 => {
+                    let (_, vec_addr, vec_ref, push_abi, col_vec_ty, col_elem_ty) = vec_state.as_ref().unwrap();
+                    let item_adt = self.world.tys.a(cur_ty);
+                    let some_v_in = self
+                        .adt_variant_by_name(item_adt, "Some")
+                        .ok_or(Error::Unsupported("Option::Some", expr))?;
+                    let ip = self.spill(cur_val, cur_ty)?;
+                    let is_some = self.variant_test(ip, cur_ty, some_v_in)?;
+                    let some_bb = self.b.create_block();
+                    let none_bb = self.b.create_block();
+                    if let Some(cond) = is_some {
+                        self.b.brif(cond, some_bb, &[], none_bb, &[]);
+                    } else {
+                        self.b.jump(some_bb, &[]);
+                    }
+                    self.b.switch_to_block(some_bb);
+                    let sf = self.project_field(ip, cur_ty, some_v_in, 0, expr)?;
+                    let sval = self.read(sf, *col_elem_ty)?;
+                    let _ = self.call_args(push_abi, &[(V::Scalar(*vec_addr), *vec_ref), (sval, *col_elem_ty)], Tys::UNIT)?;
+                    if !self.dead() {
+                        self.b.jump(header, &[]);
+                    }
+                    self.b.switch_to_block(none_bb);
+                    let ret_adt = self.world.tys.a(ret_ty);
+                    let ret_none_v = self
+                        .adt_variant_by_name(ret_adt, "None")
+                        .ok_or(Error::Unsupported("Option::None", expr))?;
+                    let nv = self.construct(ret_ty, ret_none_v, &[])?;
+                    if let Some(d) = dest {
+                        self.store(d, nv, ret_ty)?;
+                    }
+                    if self.needs_drop(*col_vec_ty)? {
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(*vec_addr, *col_vec_ty, pad)?;
+                    }
+                    let one = self.b.iconst(Type::I8, 1);
+                    self.b.def_var(collect_failed.unwrap(), one);
+                    self.b.jump(exit, &[]);
                 }
                 42 => {
                     let (_, saddr, sref, push_abi, is_char) = str_state.as_ref().unwrap();
@@ -8024,7 +8448,7 @@ impl<'a> Lower<'a> {
                 }
                 60 => {
                     let depth = self.scopes.len();
-                    self.scopes.push(Vec::new());
+                    self.scopes.push_empty();
                     self.loops.push(LoopTarget {
                         depth,
                         brk: exit,
@@ -8038,7 +8462,7 @@ impl<'a> Lower<'a> {
                         self.drop_to(depth)?;
                         self.b.jump(header, &[]);
                     }
-                    self.scopes.pop();
+                    self.scopes.pop_discard();
                 }
                 61 => {
                     let sv = self.construct(ret_ty, some_v, &[cur_val])?;
@@ -8061,6 +8485,32 @@ impl<'a> Lower<'a> {
         match tag {
             40 => Ok(V::Scalar(self.b.use_var(count_var.unwrap()))),
             41 => self.read(vec_state.unwrap().0, ret_ty),
+            63 | 64 => {
+                let (vec_place, _, _, _, col_vec_ty, _) = vec_state.unwrap();
+                let failed = self.b.use_var(collect_failed.unwrap());
+                let zero = self.b.iconst(Type::I8, 0);
+                let is_ok = self.b.icmp(IntCC::Eq, failed, zero);
+                let wrap_bb = self.b.create_block();
+                let done_bb = self.b.create_block();
+                self.b.brif(is_ok, wrap_bb, &[], done_bb, &[]);
+                self.b.switch_to_block(wrap_bb);
+                let vval = self.read(vec_place, col_vec_ty)?;
+                let ret_adt = self.world.tys.a(ret_ty);
+                let ok_name = if tag == 63 { "Ok" } else { "Some" };
+                let ok_v = self
+                    .adt_variant_by_name(ret_adt, ok_name)
+                    .ok_or(Error::Unsupported(ok_name, expr))?;
+                let wrapped = self.construct(ret_ty, ok_v, &[vval])?;
+                if let Some(d) = dest {
+                    self.store(d, wrapped, ret_ty)?;
+                }
+                self.b.jump(done_bb, &[]);
+                self.b.switch_to_block(done_bb);
+                match dest {
+                    Some(d) => self.read(d, ret_ty),
+                    None => Ok(V::Zst),
+                }
+            }
             42 => self.read(str_state.unwrap().0, ret_ty),
             43 | 62 => self.read(map_state.unwrap().0, ret_ty),
             44 | 45 => Ok(V::Scalar(self.b.use_var(num_acc.unwrap()))),
@@ -8141,12 +8591,12 @@ impl<'a> Lower<'a> {
         let lay = self.lay(into_iter_ty)?;
         let addr = self.slot(lay.size.max(1), lay.align)?;
         self.store(Place::Mem(addr, None), iterator, into_iter_ty)?;
-        self.scopes.push(Vec::new());
+        self.scopes.push_empty();
         if self.needs_drop(into_iter_ty)? {
             let flag = self.alloc_flag(1);
             let local = u32::MAX - self.scopes.len() as u32;
             self.moves.insert(local, 0);
-            self.scopes.last_mut().expect("iterator scope").push(Owned::Local {
+            self.scopes.push_item(Owned::Local {
                 addr,
                 flag,
                 ty: into_iter_ty,
@@ -8170,7 +8620,7 @@ impl<'a> Lower<'a> {
                 None => return unsupported("Option layout without a tag", expr),
             }
             self.b.switch_to_block(body_block);
-            self.scopes.push(Vec::new());
+            self.scopes.push_empty();
             let item_place = self.project_field_any(place, option_ty, some, 0, expr)?;
             let item = self.read(item_place, item_ty)?;
             self.bind_irrefutable(pat, item, item_ty)?;
@@ -8189,12 +8639,12 @@ impl<'a> Lower<'a> {
                 self.drop_to(depth)?;
                 self.b.jump(header, &[]);
             }
-            self.scopes.pop();
+            self.scopes.pop_discard();
             Ok(())
         })();
         self.b.switch_to_block(exit);
         result?;
-        let scope = self.scopes.pop().expect("iterator scope");
+        let scope = self.scopes.pop_vec();
         let list: Vec<Owned> = scope.iter().rev().copied().collect();
         for (index, owned) in list.iter().enumerate() {
             let mut remaining: Vec<Owned> = list[index + 1..].to_vec();
@@ -8444,7 +8894,7 @@ impl<'a> Lower<'a> {
         } else {
             self.read(Place::Mem(elem_addr, None), elem_ty)?
         };
-        self.scopes.push(Vec::new());
+        self.scopes.push_empty();
         self.bind_irrefutable(pat, item, item_ty)?;
         self.loops.push(LoopTarget {
             depth: self.scopes.len() - 1,
@@ -8461,7 +8911,7 @@ impl<'a> Lower<'a> {
             self.drop_to(depth)?;
             self.b.jump(header, &[]);
         }
-        self.scopes.pop();
+        self.scopes.pop_discard();
         self.b.switch_to_block(exit);
         Ok(V::Zst)
     }
@@ -8915,8 +9365,8 @@ impl<'a> Lower<'a> {
                 let place = self.place_or_temp(init)?;
                 let init_temps = std::mem::replace(&mut self.temps, saved_temps);
                 self.no_temps = saved_no;
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.extend(init_temps);
+                if !self.scopes.is_empty() {
+                    self.scopes.extend_top(init_temps);
                 } else {
                     self.temps.extend(init_temps);
                 }
@@ -9068,7 +9518,7 @@ impl<'a> Lower<'a> {
                 if !is_variant && self.world.kind(def) != DefKind::Struct {
                     return Ok(None);
                 }
-                let args = self.world.tys.args_of(ty).to_vec();
+                let args = self.world.tys.args_small(ty);
                 let fields = self.world.def_fields[def as usize].clone();
                 let mut covered = vec![false; fields.len()];
                 let mut any_moved = false;
@@ -9156,7 +9606,7 @@ impl<'a> Lower<'a> {
         };
         let fail = self.b.create_block();
         let init_temps_len = init_temps.len();
-        self.scopes.push(init_temps);
+        self.scopes.push_vec(init_temps);
         self.test_pat_two_phase(pat, place, init_ty, fail, moved_all, drop_wild)?;
         if !self.dead() {
             if needs_drop
@@ -9164,7 +9614,7 @@ impl<'a> Lower<'a> {
                 && let Some(addr) = place_addr
             {
                 let flag = self.alloc_flag(1);
-                self.scopes.last_mut().expect("while let scope").push(Owned::Local {
+                self.scopes.push_item(Owned::Local {
                     addr,
                     flag,
                     ty: init_ty,
@@ -9180,7 +9630,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut fail_temps = self.scopes.pop().expect("while let scope");
+        let mut fail_temps = self.scopes.pop_vec();
         fail_temps.truncate(init_temps_len);
         self.b.switch_to_block(fail);
         if needs_drop && let Some(addr) = place_addr {
@@ -9227,19 +9677,63 @@ impl<'a> Lower<'a> {
         let mut chain_clauses = Vec::new();
         self.flatten_and_chain(cond, &mut chain_clauses);
         let let_count = chain_clauses.iter().filter(|&&c| self.src.kind(c) == N::ExprLet).count();
-        if let_count >= 1
+        let chain_supported = let_count >= 1
             && (let_count >= 2
                 || (let_count == 1
                     && let_node.is_none_or(|le| {
                         let init = self.src.children(le)[1];
                         self.src.kind(init) == N::ExprField
                     })))
-        {
+            && chain_clauses.iter().all(|&clause| {
+                if self.src.kind(clause) != N::ExprLet {
+                    return true;
+                }
+                let parts = self.src.children(clause);
+                let (pat, init) = (parts[0], parts[1]);
+                let init_ty = self.node_ty(init);
+                let is_rvalue = !matches!(
+                    self.src.kind(init),
+                    N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
+                );
+                let init_needs_drop = self.needs_drop(init_ty).unwrap_or(true);
+                if is_rvalue || !init_needs_drop {
+                    return true;
+                }
+                let init_local = if self.src.kind(init) == N::ExprPath
+                    && let Res::Local(local) = self.t.res(init)
+                {
+                    Some(local)
+                } else {
+                    None
+                };
+                let init_field = self.src.kind(init) == N::ExprField
+                    && self.t.adj(init).derefs == 0
+                    && self.t.adj(init).autoref == 0
+                    && matches!(self.t.res(init), Res::Field(_))
+                    && {
+                        let base = self.src.children(init)[0];
+                        if let Res::Field(fidx) = self.t.res(init)
+                            && self.src.kind(base) == N::ExprPath
+                            && self.t.adj(base).derefs == 0
+                            && let Res::Local(local) = self.t.res(base)
+                        {
+                            self.field_flags.contains_key(&(local, fidx))
+                        } else {
+                            false
+                        }
+                    };
+                if let Some((moves_any, _)) = self.pat_moves_or_drops_all(pat, init_ty, true).ok().flatten() {
+                    !moves_any || init_local.is_some() || init_field
+                } else {
+                    false
+                }
+            });
+        if chain_supported {
             let else_body = self.b.create_block();
             let join = self.b.create_block();
             let dest = self.dest(ty)?;
             let scope_depth = self.scopes.len();
-            self.scopes.push(Vec::new());
+            self.scopes.push_empty();
             type ChainFail = (Block, FastMap<u32, u8>, Option<(Value, Ty)>, usize);
             let mut fail_entries: Vec<ChainFail> = Vec::new();
             let mut ok = true;
@@ -9250,7 +9744,7 @@ impl<'a> Lower<'a> {
                 if self.src.kind(clause) != N::ExprLet {
                     let fblk = self.b.create_block();
                     let snap = self.moves.clone();
-                    let cur_len = self.scopes[scope_depth].len();
+                    let cur_len = self.scopes.scope_len(scope_depth);
                     self.cond(clause, fblk)?;
                     fail_entries.push((fblk, snap, None, cur_len));
                     continue;
@@ -9312,10 +9806,10 @@ impl<'a> Lower<'a> {
                         _ if init_needs_drop => return unsupported("if let temp address", init),
                         _ => None,
                     };
-                    self.scopes[scope_depth].extend(init_temps);
+                    self.scopes.extend_top(init_temps);
                     let fblk = self.b.create_block();
                     let snap = self.moves.clone();
-                    let cur_len = self.scopes[scope_depth].len();
+                    let cur_len = self.scopes.scope_len(scope_depth);
                     self.test_pat_two_phase(
                         pat,
                         place,
@@ -9330,7 +9824,7 @@ impl<'a> Lower<'a> {
                         && !moved_all
                         && let Some(addr) = place_addr
                     {
-                        self.scopes[scope_depth].push(Owned::Temp { addr, ty: init_ty });
+                        self.scopes.push_item(Owned::Temp { addr, ty: init_ty });
                     }
                 } else if let Some(local) = init_local
                     && init_needs_drop
@@ -9339,7 +9833,7 @@ impl<'a> Lower<'a> {
                     let place = self.locals[local as usize];
                     let fblk = self.b.create_block();
                     let snap = self.moves.clone();
-                    let cur_len = self.scopes[scope_depth].len();
+                    let cur_len = self.scopes.scope_len(scope_depth);
                     self.test_pat_two_phase(pat, place, init_ty, fblk, true, drop_wild)?;
                     if !self.dead() {
                         self.mark_moved_local(local);
@@ -9355,7 +9849,7 @@ impl<'a> Lower<'a> {
                     }
                     let fblk = self.b.create_block();
                     let snap = self.moves.clone();
-                    let cur_len = self.scopes[scope_depth].len();
+                    let cur_len = self.scopes.scope_len(scope_depth);
                     self.test_pat_two_phase(pat, place, init_ty, fblk, true, drop_wild)?;
                     if !self.dead() {
                         self.set_flag(flag, 0);
@@ -9365,8 +9859,18 @@ impl<'a> Lower<'a> {
                 } else if !init_needs_drop {
                     let fblk = self.b.create_block();
                     let snap = self.moves.clone();
-                    let cur_len = self.scopes[scope_depth].len();
+                    let cur_len = self.scopes.scope_len(scope_depth);
                     self.cond(clause, fblk)?;
+                    fail_entries.push((fblk, snap, None, cur_len));
+                } else if let Some((false, _)) = move_plan {
+                    let place = self.place(init)?;
+                    if self.dead() {
+                        break;
+                    }
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes.scope_len(scope_depth);
+                    self.test_pat_two_phase(pat, place, init_ty, fblk, false, false)?;
                     fail_entries.push((fblk, snap, None, cur_len));
                 } else {
                     ok = false;
@@ -9393,7 +9897,7 @@ impl<'a> Lower<'a> {
                     }
                     self.temps = saved_temps;
                 }
-                let full_scope = self.scopes.pop().expect("scope");
+                let full_scope = self.scopes.pop_vec();
                 let mut fail_moves = Vec::with_capacity(fail_entries.len());
                 for (fblk, snap, drop_scrut, scope_prefix_len) in fail_entries {
                     self.moves = snap;
@@ -9404,9 +9908,9 @@ impl<'a> Lower<'a> {
                     }
                     if !self.dead() && scope_prefix_len > 0 {
                         let prefix: Vec<Owned> = full_scope[..scope_prefix_len].to_vec();
-                        self.scopes.push(prefix);
+                        self.scopes.push_vec(prefix);
                         self.drop_to(scope_depth)?;
-                        self.scopes.pop();
+                        self.scopes.pop_discard();
                     }
                     if !self.dead() {
                         fail_moves.push(self.moves.clone());
@@ -9437,7 +9941,7 @@ impl<'a> Lower<'a> {
                     self.moves = self.merge_moves(&reached);
                 }
                 self.b.switch_to_block(join);
-                if self.world.tys.kind(ty) == K::Never {
+                if self.world.tys.kind(ty) == K::Never || reached.is_empty() {
                     self.b.unreachable();
                     return Ok(V::Zst);
                 }
@@ -9446,7 +9950,7 @@ impl<'a> Lower<'a> {
                     None => Ok(V::Zst),
                 };
             }
-            self.scopes.pop();
+            self.scopes.pop_discard();
         }
         if let Some(let_expr) = let_node {
             let parts = self.src.children(let_expr);
@@ -9551,7 +10055,7 @@ impl<'a> Lower<'a> {
                 let chain_fail = chain_rhs.map(|_| self.b.create_block());
                 let scope_depth = self.scopes.len();
                 let init_temps_len = init_temps.len();
-                self.scopes.push(init_temps);
+                self.scopes.push_vec(init_temps);
                 self.test_pat_two_phase(
                     pat,
                     place,
@@ -9609,7 +10113,7 @@ impl<'a> Lower<'a> {
                         self.b.jump(else_body, &[]);
                     }
                 }
-                let mut else_temps = self.scopes.pop().expect("if let scope");
+                let mut else_temps = self.scopes.pop_vec();
                 else_temps.truncate(init_temps_len);
                 self.moves = start.clone();
                 self.b.switch_to_block(else_block);
@@ -9655,7 +10159,7 @@ impl<'a> Lower<'a> {
                 }
                 self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
                 self.b.switch_to_block(join);
-                if self.world.tys.kind(ty) == K::Never {
+                if self.world.tys.kind(ty) == K::Never || reached.is_empty() {
                     self.b.unreachable();
                     return Ok(V::Zst);
                 }
@@ -9678,7 +10182,7 @@ impl<'a> Lower<'a> {
                     self.cond(pre, else_block)?;
                 }
                 let scope_depth = self.scopes.len();
-                self.scopes.push(Vec::new());
+                self.scopes.push_empty();
                 if !self.dead() {
                     self.test_pat_two_phase(pat, place, init_ty, else_block, true, drop_wild)?;
                 }
@@ -9718,13 +10222,13 @@ impl<'a> Lower<'a> {
                     if !self.dead() {
                         self.b.jump(body_blk, &[]);
                     }
-                    self.scopes.pop();
+                    self.scopes.pop_discard();
                     self.b.switch_to_block(else_block);
                     self.b.jump(body_blk, &[]);
                     self.moves = self.merge_moves(&[start.clone(), moved_state]);
                     body_blk
                 } else {
-                    self.scopes.pop();
+                    self.scopes.pop_discard();
                     self.moves = start.clone();
                     else_block
                 };
@@ -9747,7 +10251,7 @@ impl<'a> Lower<'a> {
                 }
                 self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
                 self.b.switch_to_block(join);
-                if self.world.tys.kind(ty) == K::Never {
+                if self.world.tys.kind(ty) == K::Never || reached.is_empty() {
                     self.b.unreachable();
                     return Ok(V::Zst);
                 }
@@ -9855,7 +10359,7 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
-        self.scopes.push(scrut_temps);
+        self.scopes.push_vec(scrut_temps);
         let join = self.b.create_block();
         let dest = self.dest(ty)?;
         let start = self.moves.clone();
@@ -9866,7 +10370,7 @@ impl<'a> Lower<'a> {
             let has_guard = self.src.kind(parts[1]) == N::Guard;
             let next = self.b.create_block();
             let arm_scope = self.scopes.len();
-            self.scopes.push(Vec::new());
+            self.scopes.push_empty();
             let saved_temps = std::mem::take(&mut self.temps);
             let (moved_all, drop_wild) = if scrut_needs_drop {
                 match self.pat_moves_or_drops_all(parts[0], scrut_ty, true)? {
@@ -9924,21 +10428,21 @@ impl<'a> Lower<'a> {
                 }
             }
             self.temps = saved_temps;
-            self.scopes.pop();
+            self.scopes.pop_discard();
             self.b.switch_to_block(next);
         }
         self.moves = if reached.is_empty() { start } else { self.merge_moves(&reached) };
         self.b.unreachable();
         self.b.switch_to_block(join);
         if reached.is_empty() {
-            self.scopes.pop();
+            self.scopes.pop_discard();
             self.b.unreachable();
             return Ok(V::Zst);
         }
         if !self.dead() {
             self.drop_to(match_scope)?;
         }
-        self.scopes.pop();
+        self.scopes.pop_discard();
         if self.world.tys.kind(ty) == K::Never {
             self.b.unreachable();
             return Ok(V::Zst);
@@ -10330,8 +10834,7 @@ impl<'a> Lower<'a> {
                                 let flag = self.alloc_flag(0);
                                 self.flags.insert(local, flag);
                                 self.moves.insert(local, 1);
-                                let scope = self.scopes.last_mut().expect("scope");
-                                scope.push(Owned::Local {
+                                self.scopes.push_item(Owned::Local {
                                     addr,
                                     flag,
                                     ty: local_ty,

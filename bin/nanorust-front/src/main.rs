@@ -949,8 +949,18 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                             let sf = if dl.is_none()
                                 && !text.contains("include!")
                                 && !text.contains("macro_rules!")
-                                && let Ok(parsed) = parse_file(&path_str, text.clone())
+                                && !text.contains("thread_local!")
+                                && let Ok(mut parsed) = parse_file(&path_str, text.clone())
                             {
+                                if text.contains("derive")
+                                    && let Some(derived) = nanorust_front::derive::synthesize(&parsed.source, &parsed.file)
+                                {
+                                    let mut reparsed = File::default();
+                                    if reparsed.parse(&derived, edition).is_none() {
+                                        parsed.source = derived;
+                                        parsed.file = reparsed;
+                                    }
+                                }
                                 parsed
                             } else {
                                 expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, dl)

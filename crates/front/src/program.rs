@@ -575,6 +575,11 @@ pub fn build_crate_with_deps_timed(
             ));
         }
     }
+    for f in &mut module.funcs {
+        if f.body.is_none() && f.linkage != Linkage::Import {
+            f.linkage = Linkage::Import;
+        }
+    }
     timings.verify_ns = verify_ns + mono_verify_ns + tv_end.elapsed().as_nanos() as u64;
 
     Ok((

@@ -184,13 +184,30 @@ fn collect_edits(
     let count = file.ast.kind.len();
     for node in 0..count {
         let kind = file.ast.kind[node];
-        if kind != N::ExprMac && kind != N::StmtMac {
+        if kind != N::ExprMac && kind != N::StmtMac && kind != N::ItemMacCall {
             continue;
         }
-        let lo = file.ast.lo[node] as usize;
+        let mut lo = file.ast.lo[node] as usize;
         let hi = file.ast.hi[node] as usize;
         if lo >= hi || hi > file.tokens.kind.len() {
             continue;
+        }
+        if kind == N::ItemMacCall {
+            while lo < hi && file.tokens.kind[lo] == T::Pound {
+                lo += 1;
+                if lo < hi && file.tokens.kind[lo] == T::Bang {
+                    lo += 1;
+                }
+                if lo < hi && file.tokens.kind[lo] == T::OpenBracket {
+                    let Some(c) = matching_close(&file.tokens.kind, lo, hi) else {
+                        break;
+                    };
+                    lo = c + 1;
+                }
+            }
+            if lo >= hi {
+                continue;
+            }
         }
         if let Some(ranges) = &ranges
             && !ranges.iter().any(|&(rlo, rhi)| (lo as u32) >= rlo && (hi as u32) <= rhi)
@@ -215,6 +232,14 @@ fn collect_edits(
         }
         let span_start = file.tokens.start[lo] as usize;
         let span_end = file.tokens.end[hi - 1] as usize;
+        if kind == N::ItemMacCall {
+            if name == "thread_local"
+                && let Some(repl) = expand_thread_local_item(source, file, open + 1, close, span_start)
+            {
+                edits.push((span_start, span_end, repl));
+            }
+            continue;
+        }
         let replacement = expand_one(
             name.as_str(),
             source,
@@ -373,6 +398,100 @@ fn expand_thread_local(source: &str, file: &File, lo: usize, hi: usize) -> Optio
             i += 1;
         }
         out.push_str(&format!("let {name} = __nr_tls(|| -> {ty_str} {{ {init_str} }});"));
+        count += 1;
+    }
+    if count > 0 { Some(out) } else { None }
+}
+
+fn expand_thread_local_item(source: &str, file: &File, lo: usize, hi: usize, span_start: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut i = lo;
+    let kinds = &file.tokens.kind;
+    let starts = &file.tokens.start;
+    let ends = &file.tokens.end;
+    let mut count = 0usize;
+    while i < hi {
+        while i < hi && kinds[i] == T::Pound {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenBracket {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        if i >= hi {
+            break;
+        }
+        let vis_lo = i;
+        if kinds[i] == T::KwPub {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenParen {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        let vis_str = if i > vis_lo {
+            &source[starts[vis_lo] as usize..ends[i - 1] as usize]
+        } else {
+            ""
+        };
+        if i >= hi || kinds[i] != T::KwStatic {
+            return None;
+        }
+        i += 1;
+        if i >= hi || !kinds[i].is_ident_like() {
+            return None;
+        }
+        let name = &source[starts[i] as usize..ends[i] as usize];
+        i += 1;
+        if i >= hi || kinds[i] != T::Colon {
+            return None;
+        }
+        i += 1;
+        let ty_lo = i;
+        let mut depth = 0i32;
+        while i < hi && !(depth == 0 && kinds[i] == T::Eq) {
+            if kinds[i].is_open() {
+                depth += 1;
+            } else if kinds[i].is_close() {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if i >= hi || kinds[i] != T::Eq || i <= ty_lo {
+            return None;
+        }
+        let ty_str = &source[starts[ty_lo] as usize..ends[i - 1] as usize];
+        i += 1;
+        if i < hi && kinds[i] == T::KwConst && i + 1 < hi && kinds[i + 1] == T::OpenBrace {
+            i += 1;
+        }
+        let init_lo = i;
+        let mut depth = 0i32;
+        while i < hi && !(depth == 0 && kinds[i] == T::Semi) {
+            if kinds[i].is_open() {
+                depth += 1;
+            } else if kinds[i].is_close() {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        if i <= init_lo {
+            return None;
+        }
+        let init_str = &source[starts[init_lo] as usize..ends[i - 1] as usize];
+        if i < hi && kinds[i] == T::Semi {
+            i += 1;
+        }
+        let init_fn = format!("__nr_tls_init_{span_start}_{count}_{name}");
+        if vis_str.is_empty() {
+            out.push_str(&format!(
+                "fn {init_fn}() -> {ty_str} {{ {init_str} }} static {name}: std::thread::LocalKey<{ty_str}> = __nr_tls({init_fn});"
+            ));
+        } else {
+            out.push_str(&format!(
+                "fn {init_fn}() -> {ty_str} {{ {init_str} }} {vis_str} static {name}: std::thread::LocalKey<{ty_str}> = __nr_tls({init_fn});"
+            ));
+        }
         count += 1;
     }
     if count > 0 { Some(out) } else { None }

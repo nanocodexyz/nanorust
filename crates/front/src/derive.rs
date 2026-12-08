@@ -46,16 +46,17 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
         }
         let name = tok_text(source, file, kw_tok + 1).to_string();
         let generics = parse_generics(source, file, node as u32);
+        let has_copy = traits.iter().any(|t| t == "Copy");
         let mut generated = String::new();
         if kind == N::ItemStruct {
             let fields = parse_struct_fields(source, file, node as u32);
             for tr in &traits {
-                emit_struct_derive(&mut generated, tr, &name, &generics, &fields);
+                emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
             }
         } else {
             let variants = parse_enum_variants(source, file, node as u32);
             for tr in &traits {
-                emit_enum_derive(&mut generated, tr, &name, &generics, &variants);
+                emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
             }
         }
         if !generated.is_empty() {
@@ -315,7 +316,7 @@ fn impl_header(generics: &GenericSpec, trait_path: &str, name: &str, extra_bound
     }
 }
 
-fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, fields: &FieldsShape) {
+fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, fields: &FieldsShape, has_copy: bool) {
     match tr {
         "Copy" => {
             let hdr = impl_header(generics, "core::marker::Copy", name, "core::marker::Copy");
@@ -342,15 +343,19 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
         }
         "Clone" => {
             let hdr = impl_header(generics, "core::clone::Clone", name, "core::clone::Clone");
-            let body = match fields {
-                FieldsShape::Unit => "Self".to_string(),
-                FieldsShape::Tuple(n) => {
-                    let items: Vec<String> = (0..*n).map(|i| format!("core::clone::Clone::clone(&self.{i})")).collect();
-                    format!("Self({})", items.join(", "))
-                }
-                FieldsShape::Named(fs) => {
-                    let items: Vec<String> = fs.iter().map(|f| format!("{f}: core::clone::Clone::clone(&self.{f})")).collect();
-                    format!("Self {{ {} }}", items.join(", "))
+            let body = if has_copy {
+                "*self".to_string()
+            } else {
+                match fields {
+                    FieldsShape::Unit => "Self".to_string(),
+                    FieldsShape::Tuple(n) => {
+                        let items: Vec<String> = (0..*n).map(|i| format!("core::clone::Clone::clone(&self.{i})")).collect();
+                        format!("Self({})", items.join(", "))
+                    }
+                    FieldsShape::Named(fs) => {
+                        let items: Vec<String> = fs.iter().map(|f| format!("{f}: core::clone::Clone::clone(&self.{f})")).collect();
+                        format!("Self {{ {} }}", items.join(", "))
+                    }
                 }
             };
             out.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ {body} }} }}\n"));
@@ -480,7 +485,7 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
     }
 }
 
-fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, variants: &[VariantSpec], has_copy: bool) {
     match tr {
         "Copy" => {
             let hdr = impl_header(generics, "core::marker::Copy", name, "core::marker::Copy");
@@ -510,6 +515,10 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
         }
         "Clone" => {
             let hdr = impl_header(generics, "core::clone::Clone", name, "core::clone::Clone");
+            if has_copy {
+                out.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ *self }} }}\n"));
+                return;
+            }
             if variants.is_empty() {
                 out.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ match *self {{}} }} }}\n"));
                 return;

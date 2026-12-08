@@ -1559,7 +1559,7 @@ impl World {
         let deref_trait = *self.ext.lang.get("deref")?;
         if let Some(deref_def) = self.def_for_hash(deref_trait) {
             let target_sym = self.syms.intern("Target");
-            for imp in self.trait_impls.get(&deref_def).cloned().unwrap_or_default() {
+            for &imp in &*self.trait_impls_for_owned(deref_def, ty) {
                 let Some(&impl_self) = self.impl_self.get(&imp) else {
                     continue;
                 };
@@ -1817,7 +1817,7 @@ impl World {
         }
         if let Some(trait_def) = self.def_for_hash(trait_hash) {
             let assoc_sym = self.syms.intern(assoc);
-            for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+            for &imp in &*self.trait_impls_for_owned(trait_def, ty) {
                 let Some(&impl_self) = self.impl_self.get(&imp) else {
                     continue;
                 };
@@ -2267,7 +2267,7 @@ impl World {
         let name = self.name(method).to_string();
         let sym = self.syms.intern(&name);
         let mut found: Vec<(u32, Vec<Ty>)> = Vec::new();
-        for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
+        for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
             let Some(impl_self) = self.impl_self.get(&imp).copied() else {
                 continue;
             };

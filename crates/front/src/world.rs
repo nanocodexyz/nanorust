@@ -263,7 +263,11 @@ pub struct World {
     pub inherent: FastMap<u32, Vec<u32>>,
     pub prim_inherent: FastMap<K, Vec<u32>>,
     pub trait_impls: FastMap<u32, Vec<u32>>,
+    pub trait_impls_by_adt: FastMap<(u32, u32), Vec<u32>>,
+    pub trait_impls_non_adt: FastMap<u32, Vec<u32>>,
+    pub trait_impls_by_method: FastMap<u32, Vec<u32>>,
     pub trait_items: FastMap<(u32, u32), u32>,
+    pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
     pub layouts: Vec<Layout>,
     pub layout_of: FastMap<Ty, u32>,
@@ -353,19 +357,31 @@ impl World {
                 return true;
             }
             if let Some(&trait_def) = self.ext.def_of_hash.get(&drop_trait)
-                && let Some(impls) = self.trait_impls.get(&trait_def)
+                && self.trait_impls_by_adt.contains_key(&(trait_def, def))
             {
-                for imp in impls {
-                    if let Some(&self_ty) = self.impl_self.get(imp)
-                        && self.tys.kind(self_ty) == K::Adt
-                        && self.tys.a(self_ty) == def
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
         }
         false
+    }
+
+    #[inline]
+    pub fn trait_impls_for_owned(&self, trait_def: u32, self_ty: Ty) -> crate::ty::SmallU32s {
+        if self.tys.kind(self_ty) == K::Adt {
+            let adt = self.tys.a(self_ty);
+            let a = self.trait_impls_by_adt.get(&(trait_def, adt)).map(Vec::as_slice).unwrap_or(&[]);
+            let b = self.trait_impls_non_adt.get(&trait_def).map(Vec::as_slice).unwrap_or(&[]);
+            crate::ty::SmallU32s::from_two(a, b)
+        } else {
+            let all = self.trait_impls.get(&trait_def).map(Vec::as_slice).unwrap_or(&[]);
+            crate::ty::SmallU32s::from_slice(all)
+        }
+    }
+
+    #[inline]
+    pub fn inherent_owned(&self, adt: u32) -> crate::ty::SmallU32s {
+        let s = self.inherent.get(&adt).map(Vec::as_slice).unwrap_or(&[]);
+        crate::ty::SmallU32s::from_slice(s)
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {

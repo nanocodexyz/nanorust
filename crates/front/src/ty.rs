@@ -444,4 +444,87 @@ impl Tys {
             _ => ty,
         }
     }
+
+    #[inline]
+    pub fn args_small(&self, ty: Ty) -> SmallTys {
+        SmallTys::from_slice(self.args_of(ty))
+    }
+}
+
+pub enum SmallTys {
+    Inline([Ty; 8], u8),
+    Heap(Vec<Ty>),
+}
+
+impl SmallTys {
+    #[inline]
+    pub fn from_slice(src: &[Ty]) -> Self {
+        let len = src.len();
+        if len <= 8 {
+            let mut buf = [Ty::NONE; 8];
+            buf[..len].copy_from_slice(src);
+            Self::Inline(buf, len as u8)
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+}
+
+impl std::ops::Deref for SmallTys {
+    type Target = [Ty];
+
+    #[inline]
+    fn deref(&self) -> &[Ty] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+pub enum SmallU32s {
+    Inline([u32; 8], u8),
+    Heap(Vec<u32>),
+}
+
+impl SmallU32s {
+    #[inline]
+    pub fn from_slice(src: &[u32]) -> Self {
+        let len = src.len();
+        if len <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..len].copy_from_slice(src);
+            Self::Inline(buf, len as u8)
+        } else {
+            Self::Heap(src.to_vec())
+        }
+    }
+
+    #[inline]
+    pub fn from_two(a: &[u32], b: &[u32]) -> Self {
+        let total = a.len() + b.len();
+        if total <= 8 {
+            let mut buf = [0u32; 8];
+            buf[..a.len()].copy_from_slice(a);
+            buf[a.len()..total].copy_from_slice(b);
+            Self::Inline(buf, total as u8)
+        } else {
+            let mut v = Vec::with_capacity(total);
+            v.extend_from_slice(a);
+            v.extend_from_slice(b);
+            Self::Heap(v)
+        }
+    }
+}
+
+impl std::ops::Deref for SmallU32s {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        match self {
+            Self::Inline(buf, len) => &buf[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
 }
