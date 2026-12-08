@@ -1044,7 +1044,6 @@ impl Engine {
     }
 
     pub fn with_config(module: Module, custom_symbols: BTreeMap<String, usize>, config: JitConfig) -> Result<Engine, JitError> {
-        nanorust_template::prewarm_hot_stencils();
         verify_decls(&module).map_err(JitError::Verify)?;
         let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         let funcs_len = module.funcs.len();
@@ -1109,7 +1108,7 @@ impl Engine {
             state: Mutex::new(EngineState {
                 module,
                 arena,
-                x86: Some(X86Compiler::new()),
+                x86: None,
                 scratch_code: Vec::new(),
                 scratch_relocs: Vec::new(),
                 custom_symbols,

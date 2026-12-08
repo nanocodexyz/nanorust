@@ -43,23 +43,61 @@ struct CachedSymIndex {
 }
 
 static ARCHIVE_INDEX_CACHE: Mutex<Vec<CachedSymIndex>> = Mutex::new(Vec::new());
+static ARCHIVE_SEEN: Mutex<[(usize, usize, usize); ARCHIVE_CACHE_MAX]> = Mutex::new([(0, 0, 0); ARCHIVE_CACHE_MAX]);
+const LINEAR_SCAN_BUDGET: u8 = 8;
+
+fn mark_archive_seen(sig: (usize, usize, usize)) -> bool {
+    let Ok(mut seen) = ARCHIVE_SEEN.lock() else {
+        return false;
+    };
+    if seen.contains(&sig) {
+        return true;
+    }
+    for slot in seen.iter_mut() {
+        if *slot == (0, 0, 0) {
+            *slot = sig;
+            return false;
+        }
+    }
+    seen.rotate_left(1);
+    seen[ARCHIVE_CACHE_MAX - 1] = sig;
+    false
+}
 
 #[inline]
 fn fast_table_digest(bytes: &[u8]) -> (u64, u64) {
-    let mut h0 = 0x517cc1b727220a95u64 ^ (bytes.len() as u64);
-    let mut h1 = 0x9e3779b97f4a7c15u64 ^ ((bytes.len() as u64).rotate_left(17));
-    let (chunks, rem) = bytes.as_chunks::<16>();
+    let len = bytes.len() as u64;
+    let mut h0 = 0x517cc1b727220a95u64 ^ len;
+    let mut h1 = 0x9e3779b97f4a7c15u64 ^ len.rotate_left(17);
+    let mut h2 = 0x94d049bb133111ebu64 ^ len.rotate_left(31);
+    let mut h3 = 0xbf58476d1ce4e5b9u64 ^ len.rotate_right(13);
+    let (chunks, rem) = bytes.as_chunks::<32>();
     for chunk in chunks {
-        let a = u64::from_le_bytes(chunk[0..8].try_into().expect("8"));
-        let b = u64::from_le_bytes(chunk[8..16].try_into().expect("8"));
+        let a = u64::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let b = u64::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let c = u64::from_le_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        let d = u64::from_le_bytes([
+            chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30], chunk[31],
+        ]);
         h0 = (h0.rotate_left(5) ^ a).wrapping_mul(0x517cc1b727220a95);
         h1 = (h1.rotate_left(7) ^ b).wrapping_mul(0x9e3779b97f4a7c15);
+        h2 = (h2.rotate_left(11) ^ c).wrapping_mul(0x94d049bb133111eb);
+        h3 = (h3.rotate_left(13) ^ d).wrapping_mul(0xbf58476d1ce4e5b9);
     }
-    for &b in rem {
-        h0 = (h0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    let (tail8, tail1) = rem.as_chunks::<8>();
+    for chunk in tail8 {
+        let a = u64::from_le_bytes(*chunk);
+        h0 = (h0.rotate_left(5) ^ a).wrapping_mul(0x517cc1b727220a95);
     }
-    h0 ^= h1.rotate_left(23);
-    h1 ^= h0.rotate_right(19);
+    for &b in tail1 {
+        h1 = (h1.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+    }
+    h0 ^= h2.rotate_left(23);
+    h1 ^= h3.rotate_right(19);
+    h0 = h0.wrapping_mul(0x517cc1b727220a95) ^ h1.rotate_left(17);
+    h1 = h1.wrapping_mul(0x9e3779b97f4a7c15) ^ h0.rotate_right(29);
     (h0, h1)
 }
 
@@ -72,6 +110,8 @@ pub struct Archive<'a> {
     sym_count: usize,
     lazy: bool,
     built: bool,
+    linear_checked_cache: bool,
+    linear_scans: u8,
     slots: Arc<[SymSlot]>,
     manual_entries: Vec<(&'a [u8], usize)>,
     manual_slots: Vec<u32>,
@@ -94,10 +134,84 @@ impl<'a> Archive<'a> {
         self.lookup_manual(key)
     }
 
+    fn lookup_symtab_linear(&self, key: &[u8]) -> Option<usize> {
+        let (table, is_64) = self.symtab?;
+        let key_len = key.len();
+        if key_len == 0 || self.sym_count == 0 {
+            return None;
+        }
+        let first = key[0];
+        let last = key[key_len - 1];
+        let entry_bytes = if is_64 { 8 } else { 4 };
+        let offsets_start = entry_bytes;
+        let strings = &table[self.sym_strings_start..];
+        let mut pos = 0usize;
+        for sym_idx in 0..self.sym_count {
+            if pos >= strings.len() {
+                break;
+            }
+            let rel_nul = find_nul(&strings[pos..]).unwrap_or(strings.len() - pos);
+            if rel_nul == key_len && strings[pos] == first && strings[pos + key_len - 1] == last && &strings[pos..pos + key_len] == key {
+                let at = offsets_start + sym_idx * entry_bytes;
+                let member_off = if is_64 {
+                    u64::from_be_bytes(table[at..at + 8].try_into().expect("8 bytes")) as usize
+                } else {
+                    u32::from_be_bytes(table[at..at + 4].try_into().expect("4 bytes")) as usize
+                };
+                return Some(member_off);
+            }
+            pos += rel_nul + 1;
+        }
+        None
+    }
+
+    fn try_attach_cached(&mut self) -> bool {
+        let Some((table, is_64)) = self.symtab else { return false };
+        let has_entries = ARCHIVE_INDEX_CACHE.lock().map(|c| !c.is_empty()).unwrap_or(false);
+        if !has_entries {
+            return false;
+        }
+        let digest = fast_table_digest(table);
+        if let Ok(cache) = ARCHIVE_INDEX_CACHE.lock()
+            && let Some(hit) = cache.iter().find(|entry| {
+                entry.raw_len == self.raw.len()
+                    && entry.table_len == table.len()
+                    && entry.sym_count == self.sym_count
+                    && entry.is_64 == is_64
+                    && entry.digest == digest
+            })
+        {
+            self.slots = Arc::clone(&hit.slots);
+            self.built = true;
+            return true;
+        }
+        false
+    }
+
     fn lookup_symtab_offset(&mut self, key: &[u8]) -> Option<usize> {
         if !self.built {
+            if !self.linear_checked_cache {
+                self.linear_checked_cache = true;
+                if self.try_attach_cached() {
+                    return self.lookup_symtab_indexed(key);
+                }
+                if let Some((table, _)) = self.symtab
+                    && self.sym_count >= 512
+                    && !mark_archive_seen((self.raw.len(), table.len(), self.sym_count))
+                {
+                    self.linear_scans = 1;
+                    return self.lookup_symtab_linear(key);
+                }
+            } else if self.linear_scans > 0 && self.linear_scans < LINEAR_SCAN_BUDGET {
+                self.linear_scans += 1;
+                return self.lookup_symtab_linear(key);
+            }
             self.build_compact_index();
         }
+        self.lookup_symtab_indexed(key)
+    }
+
+    fn lookup_symtab_indexed(&self, key: &[u8]) -> Option<usize> {
         let (table, _) = self.symtab?;
         if self.slots.is_empty() {
             return None;
@@ -406,6 +520,8 @@ pub fn parse_archive_indexed(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
             sym_count,
             lazy: true,
             built: false,
+            linear_checked_cache: false,
+            linear_scans: 0,
             slots: Arc::from([] as [SymSlot; 0]),
             manual_entries: Vec::new(),
             manual_slots: Vec::new(),
@@ -530,6 +646,8 @@ fn parse_archive_eager(bytes: &[u8]) -> Result<Archive<'_>, JitError> {
         sym_count,
         lazy: false,
         built: false,
+        linear_checked_cache: false,
+        linear_scans: 0,
         slots: Arc::from([] as [SymSlot; 0]),
         manual_entries: Vec::new(),
         manual_slots: Vec::new(),

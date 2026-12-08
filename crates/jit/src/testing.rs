@@ -198,7 +198,18 @@ impl HashCache {
         self.entries.insert(case.name.clone(), (case.reach.hex(), passed));
     }
 
+    pub fn has_reach(&self, name: &str) -> bool {
+        self.reach_symbols.contains_key(name) && self.reach_inputs.contains_key(name)
+    }
+
     pub fn retain_tests(&mut self, cases: &[TestCase]) {
+        if self.entries.len() == cases.len()
+            && self.reach_symbols.len() <= cases.len()
+            && self.reach_inputs.len() <= cases.len()
+            && cases.iter().all(|case| self.entries.contains_key(&case.name))
+        {
+            return;
+        }
         let names: BTreeSet<&str> = cases.iter().map(|case| case.name.as_str()).collect();
         self.entries.retain(|name, _| names.contains(name.as_str()));
         self.reach_symbols.retain(|name, _| names.contains(name.as_str()));
@@ -1280,12 +1291,13 @@ pub struct ElfTestSuite<'a> {
     scratch_bytes: Vec<u8>,
     scratch_keys: Vec<Key>,
     scratch_leaves: Vec<&'a str>,
-    scratch_queue: VecDeque<Node>,
+    scratch_queue: Vec<Node>,
     scratch_targets: Vec<(&'a str, Option<usize>, bool)>,
     scratch_relas: Vec<ParsedRela>,
     tests: Vec<TestCase>,
     test_symbols: Vec<String>,
-    reached: Vec<Vec<Node>>,
+    reached_nodes: Vec<Node>,
+    reached_spans: Vec<(u32, u32)>,
     reached_symbols: OnceCell<Vec<Vec<String>>>,
     reached_inputs: OnceCell<Vec<Vec<String>>>,
 }
@@ -1483,12 +1495,13 @@ impl<'a> ElfTestSuite<'a> {
             scratch_bytes: Vec::new(),
             scratch_keys: Vec::with_capacity(128),
             scratch_leaves: Vec::with_capacity(64),
-            scratch_queue: VecDeque::with_capacity(128),
+            scratch_queue: Vec::with_capacity(128),
             scratch_targets: Vec::with_capacity(64),
             scratch_relas: Vec::with_capacity(64),
             tests: Vec::new(),
             test_symbols: Vec::new(),
-            reached: Vec::new(),
+            reached_nodes: Vec::with_capacity(1024),
+            reached_spans: Vec::with_capacity(64),
             reached_symbols: OnceCell::new(),
             reached_inputs: OnceCell::new(),
         };
@@ -1555,17 +1568,23 @@ impl<'a> ElfTestSuite<'a> {
         roots.sort();
         roots.dedup_by(|a, b| a.0 == b.0);
         for (name, sym_name, root) in roots {
-            let (reach, nodes) = suite.reach(&name, root)?;
+            let (reach, span) = suite.reach(&name, root)?;
             suite.tests.push(TestCase {
                 should_panic: expects_panic(&name),
                 name,
                 reach,
-                reached: nodes.len(),
+                reached: span.1 as usize,
             });
             suite.test_symbols.push(sym_name);
-            suite.reached.push(nodes);
+            suite.reached_spans.push(span);
         }
         Ok(suite)
+    }
+
+    #[inline]
+    fn reached_slice(&self, idx: usize) -> &[Node] {
+        let (start, len) = self.reached_spans[idx];
+        &self.reached_nodes[start as usize..(start + len) as usize]
     }
 
     pub fn tests(&self) -> &[TestCase] {
@@ -1576,13 +1595,53 @@ impl<'a> ElfTestSuite<'a> {
         &self.test_symbols[idx]
     }
 
+    pub fn reached_symbols_for(&self, idx: usize) -> Vec<String> {
+        if let Some(all) = self.reached_symbols.get() {
+            return all[idx].clone();
+        }
+        let mut scratch: Vec<&str> = Vec::new();
+        for &(u, sec) in self.reached_slice(idx) {
+            let unit = &self.units[u as usize];
+            for &sym_idx in unit.sec_global_syms(sec as usize) {
+                if let Some(sym) = unit.sym_at(sym_idx as usize) {
+                    scratch.push(sym.name);
+                }
+            }
+        }
+        scratch.sort_unstable();
+        scratch.dedup();
+        scratch.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    pub fn reached_inputs_for(&self, idx: usize) -> Vec<String> {
+        if let Some(all) = self.reached_inputs.get() {
+            return all[idx].clone();
+        }
+        let mut unit_seen = vec![false; self.units.len()];
+        let mut scratch: Vec<&str> = Vec::new();
+        for &(u, _) in self.reached_slice(idx) {
+            let u = u as usize;
+            if !unit_seen[u] {
+                unit_seen[u] = true;
+                if let Some(label) = self.unit_labels.get(u)
+                    && !label.is_empty()
+                {
+                    scratch.push(label.as_str());
+                }
+            }
+        }
+        scratch.sort_unstable();
+        scratch.dedup();
+        scratch.iter().map(|s| (*s).to_string()).collect()
+    }
+
     pub fn reached_symbols(&self, idx: usize) -> &[String] {
         let all = self.reached_symbols.get_or_init(|| {
-            let mut out = Vec::with_capacity(self.reached.len());
+            let mut out = Vec::with_capacity(self.reached_spans.len());
             let mut scratch: Vec<&str> = Vec::new();
-            for nodes in &self.reached {
+            for i in 0..self.reached_spans.len() {
                 scratch.clear();
-                for &(u, sec) in nodes {
+                for &(u, sec) in self.reached_slice(i) {
                     let unit = &self.units[u as usize];
                     for &sym_idx in unit.sec_global_syms(sec as usize) {
                         if let Some(sym) = unit.sym_at(sym_idx as usize) {
@@ -1601,14 +1660,14 @@ impl<'a> ElfTestSuite<'a> {
 
     pub fn reached_inputs(&self, idx: usize) -> &[String] {
         let all = self.reached_inputs.get_or_init(|| {
-            let mut out = Vec::with_capacity(self.reached.len());
+            let mut out = Vec::with_capacity(self.reached_spans.len());
             let mut unit_seen = vec![0u32; self.units.len()];
             let mut stamp = 0u32;
             let mut scratch: Vec<&str> = Vec::new();
-            for nodes in &self.reached {
+            for i in 0..self.reached_spans.len() {
                 stamp += 1;
                 scratch.clear();
-                for &(u, _) in nodes {
+                for &(u, _) in self.reached_slice(i) {
                     let u = u as usize;
                     if unit_seen[u] != stamp {
                         unit_seen[u] = stamp;
@@ -1630,9 +1689,9 @@ impl<'a> ElfTestSuite<'a> {
 
     pub fn tests_reaching_symbols(&self, changed: &BTreeSet<String>) -> Vec<usize> {
         let mut out = Vec::new();
-        for (idx, nodes) in self.reached.iter().enumerate() {
+        for idx in 0..self.reached_spans.len() {
             let mut hit = false;
-            'nodes: for &(u, sec) in nodes {
+            'nodes: for &(u, sec) in self.reached_slice(idx) {
                 let unit = &self.units[u as usize];
                 for &sym_idx in unit.sec_global_syms(sec as usize) {
                     if unit.sym_at(sym_idx as usize).is_some_and(|sym| changed.contains(sym.name)) {
@@ -1982,14 +2041,14 @@ impl<'a> ElfTestSuite<'a> {
         key
     }
 
-    fn reach(&mut self, name: &str, root: Node) -> Result<(Key, Vec<Node>), JitError> {
+    fn reach(&mut self, name: &str, root: Node) -> Result<(Key, (u32, u32)), JitError> {
         self.seen_gen = self.seen_gen.wrapping_add(1);
         if self.seen_gen == 0 {
             self.seen_stamp.fill(0);
             self.seen_gen = 1;
         }
         let stamp = self.seen_gen;
-        let mut nodes = Vec::with_capacity(64);
+        let nodes_start = self.reached_nodes.len() as u32;
         let mut queue = std::mem::take(&mut self.scratch_queue);
         let mut keys = std::mem::take(&mut self.scratch_keys);
         let mut leaves = std::mem::take(&mut self.scratch_leaves);
@@ -1998,18 +2057,21 @@ impl<'a> ElfTestSuite<'a> {
         leaves.clear();
         let root_fid = self.flat_id(root);
         self.seen_stamp[root_fid] = stamp;
-        nodes.push(root);
-        queue.push_back(root);
+        self.reached_nodes.push(root);
+        queue.push(root);
         for i in 0..self.init_nodes.len() {
             let init_node = self.init_nodes[i];
             let fid = self.flat_id(init_node);
             if self.seen_stamp[fid] != stamp {
                 self.seen_stamp[fid] = stamp;
-                nodes.push(init_node);
-                queue.push_back(init_node);
+                self.reached_nodes.push(init_node);
+                queue.push(init_node);
             }
         }
-        while let Some(node) = queue.pop_front() {
+        let mut q_head = 0usize;
+        while q_head < queue.len() {
+            let node = queue[q_head];
+            q_head += 1;
             keys.push(self.own_key(node));
             self.ensure_node_edges(node)?;
             let (start, len) = self.edge_span[self.flat_id(node)];
@@ -2020,20 +2082,20 @@ impl<'a> ElfTestSuite<'a> {
                         let nfid = self.flat_id(next);
                         if self.seen_stamp[nfid] != stamp {
                             self.seen_stamp[nfid] = stamp;
-                            nodes.push(next);
-                            queue.push_back(next);
+                            self.reached_nodes.push(next);
+                            queue.push(next);
                         }
                     }
                     Edge::Leaf(leaf) => leaves.push(leaf),
                 }
             }
         }
-        nodes.sort_unstable();
+        let nodes_len = self.reached_nodes.len() as u32 - nodes_start;
         let key = combine_with_buf(name, &mut keys, &mut leaves, &mut self.scratch_bytes);
         self.scratch_queue = queue;
         self.scratch_keys = keys;
         self.scratch_leaves = leaves;
-        Ok((key, nodes))
+        Ok((key, (nodes_start, nodes_len)))
     }
 
     pub fn load(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
@@ -2048,7 +2110,7 @@ impl<'a> ElfTestSuite<'a> {
         let mut keep: Vec<Vec<bool>> = self.units.iter().map(|unit| vec![false; unit.sections().len()]).collect();
         let mut used = vec![false; self.units.len()];
         for &idx in selected {
-            for &(unit, sec) in &self.reached[idx] {
+            for &(unit, sec) in self.reached_slice(idx) {
                 keep[unit as usize][sec as usize] = true;
                 used[unit as usize] = true;
             }

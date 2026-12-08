@@ -188,11 +188,10 @@ pub fn run_labeled_slices(inputs: &[(&str, &[u8])], cache: &mut HashCache, optio
     let (selected, matching, skipped) = select_tests(suite.tests(), cache, options, hint_affected.as_ref());
     if selected.is_empty() {
         for idx in 0..suite.tests().len() {
-            cache.record_reach(
-                &suite.tests()[idx].name,
-                suite.reached_symbols(idx).to_vec(),
-                suite.reached_inputs(idx).to_vec(),
-            );
+            let name = &suite.tests()[idx].name;
+            if !cache.has_reach(name) {
+                cache.record_reach(name, suite.reached_symbols_for(idx), suite.reached_inputs_for(idx));
+            }
         }
         cache.retain_tests(suite.tests());
         return Ok(TestReport {
@@ -221,12 +220,27 @@ pub fn run_labeled_slices(inputs: &[(&str, &[u8])], cache: &mut HashCache, optio
         outcomes.push(outcome);
     }
     let run_us = run_started.elapsed().as_secs_f64() * 1e6;
-    for idx in 0..suite.tests().len() {
-        cache.record_reach(
-            &suite.tests()[idx].name,
-            suite.reached_symbols(idx).to_vec(),
-            suite.reached_inputs(idx).to_vec(),
-        );
+    let mut is_selected = vec![false; suite.tests().len()];
+    for &idx in &selected {
+        is_selected[idx] = true;
+    }
+    let need_all = is_selected
+        .iter()
+        .enumerate()
+        .filter(|&(i, &s)| s || !cache.has_reach(&suite.tests()[i].name))
+        .count()
+        * 2
+        >= suite.tests().len();
+    for (idx, &was_selected) in is_selected.iter().enumerate() {
+        let name = &suite.tests()[idx].name;
+        if was_selected || !cache.has_reach(name) {
+            let (syms, ins) = if need_all {
+                (suite.reached_symbols(idx).to_vec(), suite.reached_inputs(idx).to_vec())
+            } else {
+                (suite.reached_symbols_for(idx), suite.reached_inputs_for(idx))
+            };
+            cache.record_reach(name, syms, ins);
+        }
     }
     cache.retain_tests(suite.tests());
     let passed = outcomes.iter().filter(|outcome| outcome.passed).count();

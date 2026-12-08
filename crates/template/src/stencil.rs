@@ -518,6 +518,15 @@ fn home_bin_imm8_insts(a: usize, b: usize, imm: i32) -> Vec<Inst> {
     }]
 }
 
+fn home_cmp_imm8_insts(a: usize, imm: i32) -> Vec<Inst> {
+    vec![Inst::AluRI {
+        op: AluOp::Cmp,
+        width: Width::W64,
+        dst: HOME_REGS[a],
+        imm,
+    }]
+}
+
 fn bin_imm8_insts(a: usize, b: usize, imm: i32) -> Vec<Inst> {
     let width = if b == 0 { Width::W32 } else { Width::W64 };
     let op = if a < BIN_OPS.len() {
@@ -747,14 +756,26 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 }]
             }
         }
-        Shape::HomeCmpReg => {
-            vec![Inst::AluRR {
+        Shape::HomeCmpReg => match b {
+            11 => vec![Inst::TestRR {
+                width: Width::W64,
+                dst: HOME_REGS[a],
+                src: HOME_REGS[a],
+            }],
+            12 => home_cmp_imm8_insts(a, IMM8_PROBES[0]),
+            13 => vec![Inst::AluRI {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: HOME_REGS[a],
+                imm: IMM32_SENTINEL,
+            }],
+            _ => vec![Inst::AluRR {
                 op: AluOp::Cmp,
                 width: Width::W64,
                 dst: HOME_REGS[a],
                 src: ALL_REGS[b],
-            }]
-        }
+            }],
+        },
         Shape::Shift => {
             let op = SHIFT_OPS[a];
             let value = match (op, b) {
@@ -4339,6 +4360,7 @@ impl Table {
                 | Shape::IcmpImmFlags8
                 | Shape::CmpImm8
         ) || (matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 0)
+            || (shape == Shape::HomeCmpReg && b == 12)
         {
             let mut probe = Encoder::new();
             let mut other = match shape {
@@ -4350,6 +4372,7 @@ impl Table {
                 Shape::IcmpImm8 | Shape::IcmpImmFlags8 => icmp_imm8_insts(shape, a, b, IMM8_PROBES[1]),
                 Shape::CmpImm8 => cmp_imm8_insts(IMM8_PROBES[1]),
                 Shape::StoreSlotImm | Shape::StoreImm => store_imm_insts(shape, a, b, IMM8_PROBES[1]),
+                Shape::HomeCmpReg => home_cmp_imm8_insts(a, IMM8_PROBES[1]),
                 _ => unreachable!(),
             };
             if variant & KEEP != 0 {

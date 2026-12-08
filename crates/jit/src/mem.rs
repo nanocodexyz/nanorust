@@ -23,7 +23,7 @@ const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_POPULATE: i32 = 0x08000;
 const RECYCLE_POOL_MAX: usize = 4;
 const RECYCLE_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024;
-const RECYCLE_SLAB_MAX_BYTES: usize = 1024 * 1024;
+const RECYCLE_SLAB_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 static RECYCLED_ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -243,18 +243,41 @@ impl Arena {
         } else {
             MAP_SHARED
         };
-        let rw = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_WRITE, rw_flags, fd, 0) };
-        if rw.is_null() || rw as usize == usize::MAX {
+        let total_va = slab_len.saturating_mul(2);
+        let pair_base = if slab_len <= 512 * 1024 * 1024 {
+            unsafe { mmap(null_mut(), total_va, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+        } else {
+            null_mut()
+        };
+        let (rw, rx_addr) = if !pair_base.is_null() && pair_base as usize != usize::MAX {
+            let rx_target = pair_base;
+            let rw_target = unsafe { pair_base.add(slab_len) };
+            let rx = unsafe { mmap(rx_target, slab_len, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 0) };
+            let rw = if rx == rx_target {
+                unsafe { mmap(rw_target, slab_len, PROT_READ | PROT_WRITE, rw_flags | MAP_FIXED, fd, 0) }
+            } else {
+                null_mut()
+            };
             unsafe { close(fd) };
-            return Err(JitError::MmapFailed { bytes: slab_len });
-        }
-        let rx = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) };
-        unsafe { close(fd) };
-        if rx.is_null() || rx as usize == usize::MAX {
-            unsafe { munmap(rw, slab_len) };
-            return Err(JitError::MmapFailed { bytes: slab_len });
-        }
-        let rx_addr = rx as usize;
+            if rx != rx_target || rw != rw_target {
+                let _ = unsafe { munmap(pair_base, total_va) };
+                return Err(JitError::MmapFailed { bytes: slab_len });
+            }
+            (rw, rx as usize)
+        } else {
+            let rw = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_WRITE, rw_flags, fd, 0) };
+            if rw.is_null() || rw as usize == usize::MAX {
+                unsafe { close(fd) };
+                return Err(JitError::MmapFailed { bytes: slab_len });
+            }
+            let rx = unsafe { mmap(null_mut(), slab_len, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) };
+            unsafe { close(fd) };
+            if rx.is_null() || rx as usize == usize::MAX {
+                unsafe { munmap(rw, slab_len) };
+                return Err(JitError::MmapFailed { bytes: slab_len });
+            }
+            (rw, rx as usize)
+        };
         let arena = Arena {
             base: null_mut(),
             capacity_bytes: 0,

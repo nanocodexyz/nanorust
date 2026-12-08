@@ -264,6 +264,30 @@ impl<'a> StrSet<'a> {
     }
 
     #[inline]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let hash = fx_hash_bytes(key.as_bytes());
+        let tag = hash & 0xffff_ffff_0000_0000;
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == 0 {
+                return false;
+            }
+            if (slot & 0xffff_ffff_0000_0000) == tag {
+                let idx = (slot as u32 - 1) as usize;
+                if self.entries[idx].1 == key {
+                    return true;
+                }
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
     pub(crate) fn insert(&mut self, key: &'a str) -> bool {
         self.grow_if_needed();
         let hash = fx_hash_bytes(key.as_bytes());
@@ -299,6 +323,13 @@ impl<V> IntMap<V> {
         Self {
             slots: Vec::new(),
             entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.slots.fill(u32::MAX);
         }
     }
 
