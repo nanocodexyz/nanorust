@@ -4,12 +4,16 @@ use nanorust_sim_core::{Canary, armed};
 use nanorust_syntax::Edition;
 use nanorust_syntax::expand::{Library, STANDARD_CRATES};
 use nanorust_syntax::resolve::{Externs, Ns, Res};
+use std::collections::HashMap;
+use std::sync::RwLock;
 
 pub const IMPLICIT_EXTERNS: [&str; 2] = ["std", "core"];
 
 pub struct World<'a> {
     pub universe: Universe<'a>,
-    externs: Vec<(String, Def)>,
+    externs: HashMap<String, Def>,
+    globals: HashMap<String, Def>,
+    res_cache: RwLock<HashMap<u64, Res>>,
     prelude: Option<Def>,
 }
 
@@ -84,28 +88,35 @@ fn prelude_module(edition: Edition) -> &'static str {
 impl<'a> World<'a> {
     pub fn new(blobs: &[&'a [u8]], externs: &[&str], edition: Edition) -> Result<World<'a>, UniverseError> {
         let universe = Universe::new(blobs)?;
-        let mut roots = Vec::with_capacity(IMPLICIT_EXTERNS.len() + externs.len());
-        for name in IMPLICIT_EXTERNS.iter().chain(externs) {
-            if roots.iter().any(|(known, _)| known == name) {
-                continue;
+        let mut globals = HashMap::with_capacity(universe.records.len());
+        for (index, record) in universe.records.iter().enumerate() {
+            let name = record.krate();
+            if !globals.contains_key(name)
+                && let Some(root) = universe.crate_root(index as u32)
+            {
+                globals.insert(name.to_string(), root);
             }
-            let Some(record) = universe.records.iter().position(|record| record.krate() == *name) else {
-                continue;
-            };
-            if let Some(root) = universe.crate_root(record as u32) {
-                roots.push((name.to_string(), root));
+        }
+        let mut roots = HashMap::with_capacity(IMPLICIT_EXTERNS.len() + externs.len());
+        for &name in IMPLICIT_EXTERNS.iter().chain(externs) {
+            if !roots.contains_key(name)
+                && let Some(&root) = globals.get(name)
+            {
+                roots.insert(name.to_string(), root);
             }
         }
         let mut world = World {
             universe,
             externs: roots,
+            globals,
+            res_cache: RwLock::new(HashMap::with_capacity(128)),
             prelude: None,
         };
         world.prelude = world
             .externs
-            .iter()
-            .find(|(name, _)| name == "std")
-            .and_then(|(_, root)| world.public_child(*root, "prelude", schema::CHILD_NS_TYPE))
+            .get("std")
+            .copied()
+            .and_then(|root| world.public_child(root, "prelude", schema::CHILD_NS_TYPE))
             .and_then(|prelude| world.public_child(prelude, prelude_module(edition), schema::CHILD_NS_TYPE));
         Ok(world)
     }
@@ -132,8 +143,14 @@ impl<'a> World<'a> {
     }
 
     pub fn res(&self, def: Def) -> Res {
+        let key = handle(def);
+        if let Some(cached) = self.res_cache.read().expect("res cache read").get(&key) {
+            return cached.clone();
+        }
         let record = &self.universe.records[def.record as usize];
-        Res::Extern(handle(def), kind_name(record, def.def), record.def_path_string(def.def))
+        let res = Res::Extern(key, kind_name(record, def.def), record.def_path_string(def.def));
+        self.res_cache.write().expect("res cache write").insert(key, res.clone());
+        res
     }
 
     pub fn def(&self, handle: u64) -> Def {
@@ -148,15 +165,11 @@ impl<'a> World<'a> {
 
 impl Externs for World<'_> {
     fn krate(&self, name: &str) -> Option<Res> {
-        self.externs
-            .iter()
-            .find(|(known, _)| known == name)
-            .map(|(_, root)| self.res(*root))
+        self.externs.get(name).map(|root| self.res(*root))
     }
 
     fn global(&self, name: &str) -> Option<Res> {
-        let record = self.universe.records.iter().position(|record| record.krate() == name)?;
-        self.universe.crate_root(record as u32).map(|root| self.res(root))
+        self.globals.get(name).map(|root| self.res(*root))
     }
 
     fn child(&self, parent: u64, name: &str, ns: Ns) -> Option<Res> {

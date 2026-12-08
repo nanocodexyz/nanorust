@@ -7,6 +7,7 @@ mod incr_corpus;
 mod ir;
 mod journalsim;
 mod keys;
+mod link_gc;
 mod machine;
 mod mirror;
 mod programs;
@@ -297,8 +298,15 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .collect::<Result<Vec<_>, _>>()?;
             }
             "--canary" => {
-                if value == ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME {
-                    options.sim_canary = Some(ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME);
+                if let Some(sim_name) = match value.as_str() {
+                    ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME => Some(ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME),
+                    ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY => Some(ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY),
+                    ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY => Some(ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY),
+                    link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => Some(link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY),
+                    link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => Some(link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY),
+                    _ => None,
+                } {
+                    options.sim_canary = Some(sim_name);
                 } else {
                     options.canary = Canary::from_name(&value).ok_or_else(|| format!("unknown canary {value}"))?;
                 }
@@ -693,55 +701,92 @@ fn emit(options: &Options, dir: &PathBuf) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn canary_weight(check: Check) -> u8 {
+    match check {
+        Check::Incremental => 0,
+        Check::RustCrates => 1,
+        Check::RustPrograms => 2,
+        Check::Native => 3,
+        Check::Objects | Check::Encodings => 4,
+        Check::Syntax | Check::Export | Check::Front => 5,
+        _ => 6,
+    }
+}
+
 fn run_canaries(jobs: usize) -> ExitCode {
     let executable = std::env::current_exe().expect("current executable");
     let mut specs: Vec<(&'static str, Check)> = Canary::PLANTED.iter().map(|canary| (canary.name(), canary.check())).collect();
     specs.push((ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME, Check::Opt));
+    specs.push((ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY, Check::FunctionCache));
+    specs.push((ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY, Check::FunctionCache));
+    specs.push((link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY, Check::Objects));
+    specs.push((link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY, Check::Objects));
     let total = specs.len();
-    let concurrency = jobs.max(1);
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
+    let concurrency = jobs.max(1).min(total.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<(bool, String, String)>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..concurrency {
+            scope.spawn(|| {
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= total {
+                        break;
+                    }
+                    let idx = order[pos];
+                    let (name, check) = specs[idx];
+                    let seeds = match check {
+                        Check::RustPrograms | Check::RustCrates => 3,
+                        Check::Incremental => 2,
+                        Check::Native => CANARY_NATIVE_SEEDS_MAX,
+                        Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                        _ => CANARY_CHEAP_SEEDS_MAX,
+                    };
+                    let output = Command::new(&executable)
+                        .args([
+                            "--canary",
+                            name,
+                            "--check",
+                            check.name(),
+                            "--no-reduce",
+                            "--no-forge",
+                            "--jobs",
+                            "1",
+                        ])
+                        .args(["--seeds", &format!("0..{seeds}")])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .output()
+                        .expect("run canary");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let wanted = format!("violation check={check:?} ");
+                    let caught = !output.status.success() && stdout.contains(&wanted);
+                    let line = stdout
+                        .lines()
+                        .find(|line| line.starts_with("violation"))
+                        .unwrap_or("no violation")
+                        .to_string();
+                    let stderr = if caught {
+                        String::new()
+                    } else {
+                        String::from_utf8_lossy(&output.stderr).into_owned()
+                    };
+                    *results[idx].lock().expect("canary result") = Some((caught, line, stderr));
+                }
+            });
+        }
+    });
     let mut survived = 0;
-    for chunk in specs.chunks(concurrency) {
-        let children: Vec<_> = chunk
-            .iter()
-            .map(|&(name, check)| {
-                let seeds = match check {
-                    Check::RustPrograms | Check::RustCrates => 3,
-                    Check::Incremental => 2,
-                    Check::Native => CANARY_NATIVE_SEEDS_MAX,
-                    Check::Encodings | Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
-                    _ => CANARY_CHEAP_SEEDS_MAX,
-                };
-                Command::new(&executable)
-                    .args([
-                        "--canary",
-                        name,
-                        "--check",
-                        check.name(),
-                        "--no-reduce",
-                        "--no-forge",
-                        "--jobs",
-                        "1",
-                    ])
-                    .args(["--seeds", &format!("0..{seeds}")])
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .expect("spawn canary run")
-            })
-            .collect();
-        for (&(name, check), child) in chunk.iter().zip(children) {
-            let output = child.wait_with_output().expect("canary run output");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let wanted = format!("violation check={check:?} ");
-            let caught = !output.status.success() && stdout.contains(&wanted);
-            let line = stdout.lines().find(|line| line.starts_with("violation")).unwrap_or("no violation");
-            if caught {
-                println!("canary {name} caught by {check:?}: {line}");
-            } else {
-                survived += 1;
-                println!("canary {name} SURVIVED (wanted {check:?}): {line}");
-                print!("{}", String::from_utf8_lossy(&output.stderr));
-            }
+    for (idx, &(name, check)) in specs.iter().enumerate() {
+        let (caught, line, stderr) = results[idx].lock().expect("canary result").take().expect("canary completed");
+        if caught {
+            println!("canary {name} caught by {check:?}: {line}");
+        } else {
+            survived += 1;
+            println!("canary {name} SURVIVED (wanted {check:?}): {line}");
+            print!("{stderr}");
         }
     }
     println!("canaries: {} caught, {survived} survived", total - survived);
@@ -784,8 +829,15 @@ fn main() -> ExitCode {
     }
     arm(options.canary);
     let canary_name = if let Some(name) = options.sim_canary {
-        if name == ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME {
-            ir::opt::arm_invoke_normal_shared(true);
+        match name {
+            ir::opt::INVOKE_NORMAL_SHARED_CANARY_NAME => ir::opt::arm_invoke_normal_shared(true),
+            ir::fncache::PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY => ir::fncache::arm_preopt_strip_drops_callee(true),
+            ir::fncache::FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY => {
+                ir::fncache::arm_fncache_local_dedup_stubs_exported(true);
+            }
+            link_gc::LINK_GC_DROPS_TRANSITIVE_DATA_CANARY => link_gc::arm_gc_drops_live(true),
+            link_gc::LINK_ICF_MERGES_DISTINCT_RELOCS_CANARY => link_gc::arm_icf_merges_distinct_relocs(true),
+            _ => {}
         }
         name
     } else {

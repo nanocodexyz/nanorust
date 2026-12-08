@@ -6,7 +6,12 @@ use crate::module::{
 };
 use crate::types::Type;
 use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use std::cell::RefCell;
 use std::fmt;
+
+thread_local! {
+    static ENCODE_BODY_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const BINARY_MAGIC: &[u8; 8] = b"NRIRBIN1";
 pub const BINARY_CHUNK_BODIES_MAX: usize = 256;
@@ -49,14 +54,23 @@ impl Writer {
             self.out.push(value as u8);
             return;
         }
+        if value < 0x4000 {
+            self.out.extend_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
+            return;
+        }
+        let mut buf = [0u8; 10];
+        let mut len = 0usize;
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
             if value == 0 {
-                self.out.push(byte);
+                buf[len] = byte;
+                len += 1;
+                self.out.extend_from_slice(&buf[..len]);
                 return;
             }
-            self.out.push(byte | 0x80);
+            buf[len] = byte | 0x80;
+            len += 1;
         }
     }
 
@@ -564,20 +578,27 @@ pub fn encode_module_threads_into(module: &Module, threads: usize, out: &mut Vec
             out: std::mem::take(out),
             loses_flags,
         };
-        let mut scratch = Writer::with_capacity(512, loses_flags);
         write_module_header(&mut writer, module);
-        for function in &module.funcs {
-            write_function_meta(&mut writer, function);
-            match &function.body {
-                None => writer.u8(0),
-                Some(body) => {
-                    scratch.out.clear();
-                    scratch.body(body);
-                    writer.u8(1);
-                    writer.bytes(&scratch.out);
+        ENCODE_BODY_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let mut scratch = Writer {
+                out: std::mem::take(&mut *buf),
+                loses_flags,
+            };
+            for function in &module.funcs {
+                write_function_meta(&mut writer, function);
+                match &function.body {
+                    None => writer.u8(0),
+                    Some(body) => {
+                        scratch.out.clear();
+                        scratch.body(body);
+                        writer.u8(1);
+                        writer.bytes(&scratch.out);
+                    }
                 }
             }
-        }
+            *buf = scratch.out;
+        });
         *out = writer.out;
         return;
     }

@@ -265,7 +265,9 @@ pub fn check_objects(seed: u64, tools: &Tools, work: &Path, stats: &mut Stats) -
     stats.object_bytes += bytes as u64;
     let dir = work.join(format!("objects-{seed}"));
     std::fs::create_dir_all(&dir).map_err(|error| violation(Check::Objects, "Harness", seed, format!("mkdir: {error}")))?;
-    let result = check_with_readers(seed, tools, &dir).and_then(|()| check_aarch64_codegen_invariants(seed, tools, &dir));
+    let result = check_with_readers(seed, tools, &dir)
+        .and_then(|()| check_aarch64_codegen_invariants(seed, tools, &dir))
+        .and_then(|()| crate::link_gc::check(seed, stats));
     let _ = std::fs::remove_dir_all(&dir);
     result
 }

@@ -1790,6 +1790,39 @@ impl Lower<'_> {
                         );
                         return Ok(());
                     }
+                    let rhs_uses = self.use_counts[self.body.resolve(args[1]).index()];
+                    if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
+                        let hi = (magnitude >> 12) as u16;
+                        let lo = (magnitude & 0xfff) as u16;
+                        let mid = self.int();
+                        self.rr(
+                            Inst::AddImm {
+                                op: add,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: x(1),
+                                imm12: hi,
+                                shift12: true,
+                            },
+                            mid,
+                            a,
+                        );
+                        self.rr(
+                            Inst::AddImm {
+                                op: add,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: x(1),
+                                imm12: lo,
+                                shift12: false,
+                            },
+                            dst,
+                            mid,
+                        );
+                        return Ok(());
+                    }
                 }
                 let b = self.get_one(args[1])?;
                 let add = if op == BinaryOp::Iadd { AddOp::Add } else { AddOp::Sub };
@@ -1840,6 +1873,46 @@ impl Lower<'_> {
                                 rm: x(2),
                                 shift: Shift::Lsl,
                                 amount: (val - 1).trailing_zeros() as u8,
+                            },
+                            dst,
+                            a,
+                            a,
+                        );
+                        return Ok(());
+                    }
+                    let neg = val.wrapping_neg() & mask;
+                    if neg.is_power_of_two() && (neg.trailing_zeros() as u8) < size.bits() as u8 {
+                        self.rr(
+                            Inst::AddShifted {
+                                op: AddOp::Sub,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: Hw::ZR,
+                                rm: x(1),
+                                shift: Shift::Lsl,
+                                amount: neg.trailing_zeros() as u8,
+                            },
+                            dst,
+                            a,
+                        );
+                        return Ok(());
+                    }
+                    if neg > 2
+                        && let Some(p) = neg.checked_add(1)
+                        && p.is_power_of_two()
+                        && (p.trailing_zeros() as u8) < size.bits() as u8
+                    {
+                        self.rrr(
+                            Inst::AddShifted {
+                                op: AddOp::Sub,
+                                flags: false,
+                                size,
+                                rd: x(0),
+                                rn: x(1),
+                                rm: x(2),
+                                shift: Shift::Lsl,
+                                amount: p.trailing_zeros() as u8,
                             },
                             dst,
                             a,

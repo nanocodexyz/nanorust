@@ -2,6 +2,11 @@ use crate::entity::{DataId, FuncId};
 use crate::hash::FastSet;
 use crate::inst::{Callee, InstData};
 use crate::module::{Linkage, Module, SymbolRef};
+use std::cell::RefCell;
+
+thread_local! {
+    static PRUNE_SCRATCH: RefCell<PruneScratch> = RefCell::new(PruneScratch::default());
+}
 
 pub struct PruneStats {
     pub internalized: usize,
@@ -19,8 +24,10 @@ pub struct PruneScratch {
 }
 
 pub fn internalize_and_prune(module: &mut Module, keep: &dyn Fn(&str) -> bool, extra_roots: &[String]) -> PruneStats {
-    let mut scratch = PruneScratch::default();
-    internalize_and_prune_with(module, keep, extra_roots, &mut scratch)
+    PRUNE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        internalize_and_prune_with(module, keep, extra_roots, &mut scratch)
+    })
 }
 
 pub fn internalize_and_prune_with(

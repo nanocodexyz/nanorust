@@ -4,10 +4,39 @@ use nanorust_backend::{BackendError, OptLevel, Target};
 use nanorust_fncache::{
     FNID_SECTION, Key, KeyContext, RecordStore, SALT_BYTES, Stats as CacheStats, compile_module, decode_fnids, generate_functions_threads,
 };
-use nanorust_ir::{InstData, Linkage, Module, Visibility, print_module};
+use nanorust_ir::{
+    BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, InstData, Linkage, MemFlags, Module, Reloc, Signature,
+    SymbolRef, Type, Visibility, internalize_and_prune, print_module, verify_module,
+};
+use nanorust_link::{Files, MemoryOutput};
 use nanorust_sim_core::{Check, Prng};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const PREOPT_STRIP_DROPS_EXPORTED_CALLEE_CANARY: &str = "preopt-strip-drops-exported-callee";
+pub const FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED_CANARY: &str = "fncache-local-dedup-stubs-exported";
+
+static ARM_PREOPT_STRIP_DROPS_CALLEE: AtomicBool = AtomicBool::new(false);
+static ARM_FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED: AtomicBool = AtomicBool::new(false);
+
+pub fn arm_preopt_strip_drops_callee(armed: bool) {
+    ARM_PREOPT_STRIP_DROPS_CALLEE.store(armed, Ordering::Relaxed);
+}
+
+pub fn arm_fncache_local_dedup_stubs_exported(armed: bool) {
+    ARM_FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED.store(armed, Ordering::Relaxed);
+}
+
+struct CrossCguFiles {
+    entries: BTreeMap<String, Vec<u8>>,
+}
+
+impl Files for CrossCguFiles {
+    fn read(&self, path: &str) -> Option<&[u8]> {
+        self.entries.get(path).map(Vec::as_slice)
+    }
+}
 
 const TARGETS: [Target; 2] = [Target::X86_64Linux, Target::Aarch64Linux];
 const OPTS: [OptLevel; 2] = [OptLevel::None, OptLevel::Speed];
@@ -293,7 +322,286 @@ fn check_renamed_ids(seed: u64, module: &Module, before: &Ids, after: &Ids) -> R
     Ok(())
 }
 
+fn check_cross_cgu_preopt_fncache(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & 0xffff) + 7;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) & 0xffff) + 19;
+    let k3 = ((seed.wrapping_mul(0x94d0_49bb_1331_11eb)) & 0xffff) + 41;
+    let k4 = ((seed.wrapping_mul(0x517c_c1b7_2722_0a95)) & 0xffff) + 83;
+
+    let mut cgu_a = Module::new();
+    let sig = Signature::new(&[Type::I64], &[Type::I64]);
+    let sig_id = cgu_a.add_sig(sig.clone());
+
+    let f_local_leaf = FuncId::new(0);
+    let f_local_cb = FuncId::new(1);
+    let f_local_mid = FuncId::new(2);
+    let f_dup_local = FuncId::new(3);
+    let f_dead_local = FuncId::new(5);
+
+    let d_local_tbl = DataId::new(0);
+    cgu_a.datas.push(Data {
+        name: "preopt_local_tbl".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: vec![Reloc {
+                offset: 0,
+                target: SymbolRef::Func(f_local_cb),
+                addend: 0,
+            }],
+        }),
+    });
+    cgu_a.datas.push(Data {
+        name: "preopt_dead_data".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 8,
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes {
+            bytes: vec![0; 8],
+            relocs: vec![Reloc {
+                offset: 0,
+                target: SymbolRef::Func(f_dead_local),
+                addend: 0,
+            }],
+        }),
+    });
+
+    let make_simple = |op: BinaryOp, bias: u64| {
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let x = b.block_params(entry)[0];
+        b.switch_to_block(entry);
+        let c = b.iconst(Type::I64, u128::from(bias));
+        let out = b.binary(op, x, c);
+        b.ret(&[out]);
+        b.seal_all_blocks();
+        b.finish()
+    };
+
+    let make_mid = || {
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let x = b.block_params(entry)[0];
+        b.switch_to_block(entry);
+        let r0 = b.call(f_local_leaf, &[x], &[Type::I64])[0];
+        let tbl = b.data_addr(d_local_tbl, 0);
+        let cb = b.load(Type::Ptr, MemFlags::aligned(8), tbl, 0);
+        let r1 = b.call_indirect(sig_id, cb, &[r0], &[Type::I64])[0];
+        b.ret(&[r1]);
+        b.seal_all_blocks();
+        b.finish()
+    };
+
+    let make_entry_a = || {
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let x = b.block_params(entry)[0];
+        b.switch_to_block(entry);
+        let r0 = b.call(f_local_mid, &[x], &[Type::I64])[0];
+        let r1 = b.call(f_dup_local, &[r0], &[Type::I64])[0];
+        b.ret(&[r1]);
+        b.seal_all_blocks();
+        b.finish()
+    };
+
+    let funcs_a = [
+        ("preopt_local_leaf", Linkage::Local, make_simple(BinaryOp::Imul, k1 | 1)),
+        ("preopt_local_cb", Linkage::Local, make_simple(BinaryOp::Iadd, k2)),
+        ("preopt_local_mid", Linkage::Local, make_mid()),
+        ("preopt_dup_local", Linkage::Local, make_simple(BinaryOp::Bxor, k3)),
+        ("preopt_dup_export", Linkage::Export, make_simple(BinaryOp::Bxor, k3)),
+        ("preopt_dead_local", Linkage::Local, make_simple(BinaryOp::Iadd, k4)),
+        ("preopt_entry_a", Linkage::Export, make_entry_a()),
+    ];
+    for (name, linkage, body) in funcs_a {
+        cgu_a.funcs.push(Function {
+            name: name.to_string(),
+            sig: sig.clone(),
+            linkage,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(body),
+        });
+    }
+    verify_module(&cgu_a).map_err(|e| violation("CrossCguVerifyA", seed, format!("{e}"), &cgu_a))?;
+
+    let mut cgu_b = Module::new();
+    let imp_entry_a = FuncId::new(0);
+    let imp_dup_export = FuncId::new(1);
+    cgu_b.funcs.push(Function {
+        name: "preopt_entry_a".to_string(),
+        sig: sig.clone(),
+        linkage: Linkage::Import,
+        visibility: Visibility::Default,
+        target_features: 0,
+        inline: InlineHint::None,
+        cold: false,
+        body: None,
+    });
+    cgu_b.funcs.push(Function {
+        name: "preopt_dup_export".to_string(),
+        sig: sig.clone(),
+        linkage: Linkage::Import,
+        visibility: Visibility::Default,
+        target_features: 0,
+        inline: InlineHint::None,
+        cold: false,
+        body: None,
+    });
+    let mut bb = FunctionBuilder::new(&sig);
+    let b0 = bb.entry_block();
+    let x = bb.block_params(b0)[0];
+    bb.switch_to_block(b0);
+    let r0 = bb.call(imp_entry_a, &[x], &[Type::I64])[0];
+    let one = bb.iconst(Type::I64, 1);
+    let x1 = bb.binary(BinaryOp::Iadd, x, one);
+    let r1 = bb.call(imp_dup_export, &[x1], &[Type::I64])[0];
+    let out = bb.binary(BinaryOp::Iadd, r0, r1);
+    bb.ret(&[out]);
+    bb.seal_all_blocks();
+    cgu_b.funcs.push(Function {
+        name: "preopt_caller_b".to_string(),
+        sig: sig.clone(),
+        linkage: Linkage::Export,
+        visibility: Visibility::Default,
+        target_features: 0,
+        inline: InlineHint::None,
+        cold: false,
+        body: Some(bb.finish()),
+    });
+    verify_module(&cgu_b).map_err(|e| violation("CrossCguVerifyB", seed, format!("{e}"), &cgu_b))?;
+
+    let mut pruned_a = cgu_a.clone();
+    let keep = |name: &str| name == "preopt_entry_a" || name == "preopt_dup_export";
+    let prune_stats = internalize_and_prune(&mut pruned_a, &keep, &[]);
+    if prune_stats.removed_funcs == 0 || prune_stats.removed_datas == 0 {
+        return Err(violation(
+            "CrossCguPreoptDidNotPruneDead",
+            seed,
+            format!(
+                "expected dead local func+data stripped: removed_funcs={} removed_datas={}",
+                prune_stats.removed_funcs, prune_stats.removed_datas
+            ),
+            &pruned_a,
+        ));
+    }
+    if ARM_PREOPT_STRIP_DROPS_CALLEE.load(Ordering::Relaxed)
+        && let Some(cb) = pruned_a.funcs.iter_mut().find(|f| f.name == "preopt_local_cb")
+    {
+        cb.body = None;
+        cb.linkage = Linkage::Import;
+    }
+    if ARM_FNCACHE_LOCAL_DEDUP_STUBS_EXPORTED.load(Ordering::Relaxed)
+        && let Some(dup) = pruned_a.funcs.iter_mut().find(|f| f.name == "preopt_dup_export")
+    {
+        dup.linkage = Linkage::Local;
+    }
+    for required in [
+        "preopt_entry_a",
+        "preopt_local_mid",
+        "preopt_local_leaf",
+        "preopt_local_cb",
+        "preopt_dup_local",
+        "preopt_dup_export",
+    ] {
+        let preserved = pruned_a.funcs.iter().any(|f| f.name == required && f.body.is_some());
+        if !preserved {
+            return Err(violation(
+                "CrossCguPreoptDroppedTransitiveCallee",
+                seed,
+                format!("transitive live callee {required} lost body during preopt stripping"),
+                &pruned_a,
+            ));
+        }
+    }
+    verify_module(&pruned_a).map_err(|e| violation("CrossCguPrunedVerify", seed, format!("{e}"), &pruned_a))?;
+
+    for target in TARGETS {
+        let context = KeyContext {
+            target,
+            opt: OptLevel::Speed,
+            salt: [seed.wrapping_add(0x5a) as u8; SALT_BYTES],
+        };
+        let store = MemoryStore::default();
+        let plain_a = nanorust_backend::compile_module(&pruned_a, target, OptLevel::Speed)
+            .map_err(|e| violation("CrossCguPlainA", seed, format!("{target:?}: {e}"), &pruned_a))?;
+        let plain_b = nanorust_backend::compile_module(&cgu_b, target, OptLevel::Speed)
+            .map_err(|e| violation("CrossCguPlainB", seed, format!("{target:?}: {e}"), &cgu_b))?;
+
+        let mut cold_a = CacheStats::default();
+        let cached_a = compile_module(&pruned_a, &context, &BTreeMap::new(), &store, false, &mut cold_a)
+            .map_err(|e| violation("CrossCguCacheA", seed, format!("{target:?}: {e}"), &pruned_a))?;
+        let mut cold_b = CacheStats::default();
+        let cached_b = compile_module(&cgu_b, &context, &BTreeMap::new(), &store, false, &mut cold_b)
+            .map_err(|e| violation("CrossCguCacheB", seed, format!("{target:?}: {e}"), &cgu_b))?;
+        if cached_a != plain_a || cached_b != plain_b {
+            return Err(violation(
+                "CrossCguCacheMismatch",
+                seed,
+                format!("{target:?}: cached cross-CGU object differed from plain compile"),
+                &pruned_a,
+            ));
+        }
+        stats.keys += u64::from(cold_a.functions + cold_b.functions);
+
+        let summary_a = nanorust_object::read::read(&cached_a)
+            .map_err(|e| violation("CrossCguReadObjA", seed, format!("{target:?}: {e}"), &pruned_a))?;
+        for exported in ["preopt_entry_a", "preopt_dup_export"] {
+            let exported_global = summary_a
+                .symbols
+                .iter()
+                .any(|sym| sym.name == exported && sym.binding == 'G' && sym.definition != "undefined");
+            if !exported_global {
+                return Err(violation(
+                    "CrossCguExportStubbedOrLocal",
+                    seed,
+                    format!("{target:?}: exported symbol {exported} missing global definition in CGU A"),
+                    &pruned_a,
+                ));
+            }
+        }
+        if target == Target::X86_64Linux {
+            let mut entries = BTreeMap::new();
+            entries.insert("cgu_a.o".to_string(), cached_a);
+            entries.insert("cgu_b.o".to_string(), cached_b);
+            let files = CrossCguFiles { entries };
+            let args = vec![
+                "-shared".to_string(),
+                "--gc-sections".to_string(),
+                "--icf=safe".to_string(),
+                "-o".to_string(),
+                "cross_cgu.so".to_string(),
+                "cgu_a.o".to_string(),
+                "cgu_b.o".to_string(),
+            ];
+            let mut output = MemoryOutput { bytes: Vec::new() };
+            let mut notes = Vec::new();
+            let mut mark = |_: &'static str| {};
+            nanorust_link::link(&args, &files, &mut output, &mut mark, &mut notes).map_err(|e| {
+                violation(
+                    "CrossCguLinkFailed",
+                    seed,
+                    format!("{target:?}: cross-CGU link failed (exported callee stripped or stubbed): {e}"),
+                    &pruned_a,
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    check_cross_cgu_preopt_fncache(seed, stats)?;
     let generated = generate(seed);
     let module = &generated.module;
     let mut prng = Prng::new(seed ^ 0x666e_6361_6368_6531);

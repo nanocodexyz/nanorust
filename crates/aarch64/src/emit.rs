@@ -115,7 +115,7 @@ impl Frame {
                     self.spill_base = save_bytes;
                     self.slot_base = save_bytes + slot_base as u32;
                 }
-            } else if body > 0 && !self.int_pairs.is_empty() {
+            } else if body > 0 && (!self.int_pairs.is_empty() || !self.float_pairs.is_empty()) {
                 let save_bytes = 16 * self.pair_count();
                 let total = u64::from(save_bytes) + body;
                 if total <= 504 && (u64::from(save_bytes) + spill_end <= u64::from(SPILL_AREA_MAX_BYTES) || wide) {
@@ -705,47 +705,90 @@ impl Emitter<'_> {
                 }
                 return Ok(());
             }
-            let (first0, second0) = frame.int_pairs[0];
+            if !frame.int_pairs.is_empty() {
+                let (first0, second0) = frame.int_pairs[0];
+                self.put(Inst::Pair {
+                    op: PairOp::Stp,
+                    class: PairClass::X,
+                    rt: Hw::x(second0),
+                    rt2: Hw::x(first0),
+                    base: Hw::SP,
+                    offset: -(total as i16),
+                    mode: PairMode::PreIndex,
+                })?;
+                self.mark(Cfi::DefCfaOffset(i64::from(total)));
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(second0),
+                    cfa_offset: -i64::from(total),
+                });
+                self.mark(Cfi::Offset {
+                    register: dwarf_int(first0),
+                    cfa_offset: -i64::from(total) + 8,
+                });
+                let mut offset = 16i16;
+                for &(first, second) in &frame.int_pairs[1..] {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: dwarf_int(second),
+                        cfa_offset: -i64::from(total) + i64::from(offset),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: dwarf_int(first),
+                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                    });
+                    offset += 16;
+                }
+                for &(first, second) in &frame.float_pairs {
+                    self.put(Inst::Pair {
+                        op: PairOp::Stp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                    self.mark(Cfi::Offset {
+                        register: dwarf_float(second),
+                        cfa_offset: -i64::from(total) + i64::from(offset),
+                    });
+                    self.mark(Cfi::Offset {
+                        register: dwarf_float(first),
+                        cfa_offset: -i64::from(total) + i64::from(offset) + 8,
+                    });
+                    offset += 16;
+                }
+                return Ok(());
+            }
+            let (first0, second0) = frame.float_pairs[0];
             self.put(Inst::Pair {
                 op: PairOp::Stp,
-                class: PairClass::X,
-                rt: Hw::x(second0),
-                rt2: Hw::x(first0),
+                class: PairClass::D,
+                rt: Hw::v(second0),
+                rt2: Hw::v(first0),
                 base: Hw::SP,
                 offset: -(total as i16),
                 mode: PairMode::PreIndex,
             })?;
             self.mark(Cfi::DefCfaOffset(i64::from(total)));
             self.mark(Cfi::Offset {
-                register: dwarf_int(second0),
+                register: dwarf_float(second0),
                 cfa_offset: -i64::from(total),
             });
             self.mark(Cfi::Offset {
-                register: dwarf_int(first0),
+                register: dwarf_float(first0),
                 cfa_offset: -i64::from(total) + 8,
             });
             let mut offset = 16i16;
-            for &(first, second) in &frame.int_pairs[1..] {
-                self.put(Inst::Pair {
-                    op: PairOp::Stp,
-                    class: PairClass::X,
-                    rt: Hw::x(second),
-                    rt2: Hw::x(first),
-                    base: Hw::SP,
-                    offset,
-                    mode: PairMode::Offset,
-                })?;
-                self.mark(Cfi::Offset {
-                    register: dwarf_int(second),
-                    cfa_offset: -i64::from(total) + i64::from(offset),
-                });
-                self.mark(Cfi::Offset {
-                    register: dwarf_int(first),
-                    cfa_offset: -i64::from(total) + i64::from(offset) + 8,
-                });
-                offset += 16;
-            }
-            for &(first, second) in &frame.float_pairs {
+            for &(first, second) in &frame.float_pairs[1..] {
                 self.put(Inst::Pair {
                     op: PairOp::Stp,
                     class: PairClass::D,
@@ -1093,7 +1136,43 @@ impl Emitter<'_> {
                 });
             }
             let mut offset = 16i16 * (frame.int_pairs.len() as i16 + frame.float_pairs.len() as i16);
-            for &(first, second) in frame.float_pairs.iter().rev() {
+            if !frame.int_pairs.is_empty() {
+                for &(first, second) in frame.float_pairs.iter().rev() {
+                    offset -= 16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::D,
+                        rt: Hw::v(second),
+                        rt2: Hw::v(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                for &(first, second) in frame.int_pairs[1..].iter().rev() {
+                    offset -= 16;
+                    self.put(Inst::Pair {
+                        op: PairOp::Ldp,
+                        class: PairClass::X,
+                        rt: Hw::x(second),
+                        rt2: Hw::x(first),
+                        base: Hw::SP,
+                        offset,
+                        mode: PairMode::Offset,
+                    })?;
+                }
+                let (first0, second0) = frame.int_pairs[0];
+                return self.put(Inst::Pair {
+                    op: PairOp::Ldp,
+                    class: PairClass::X,
+                    rt: Hw::x(second0),
+                    rt2: Hw::x(first0),
+                    base: Hw::SP,
+                    offset: total as i16,
+                    mode: PairMode::PostIndex,
+                });
+            }
+            for &(first, second) in frame.float_pairs[1..].iter().rev() {
                 offset -= 16;
                 self.put(Inst::Pair {
                     op: PairOp::Ldp,
@@ -1105,24 +1184,12 @@ impl Emitter<'_> {
                     mode: PairMode::Offset,
                 })?;
             }
-            for &(first, second) in frame.int_pairs[1..].iter().rev() {
-                offset -= 16;
-                self.put(Inst::Pair {
-                    op: PairOp::Ldp,
-                    class: PairClass::X,
-                    rt: Hw::x(second),
-                    rt2: Hw::x(first),
-                    base: Hw::SP,
-                    offset,
-                    mode: PairMode::Offset,
-                })?;
-            }
-            let (first0, second0) = frame.int_pairs[0];
+            let (first0, second0) = frame.float_pairs[0];
             return self.put(Inst::Pair {
                 op: PairOp::Ldp,
-                class: PairClass::X,
-                rt: Hw::x(second0),
-                rt2: Hw::x(first0),
+                class: PairClass::D,
+                rt: Hw::v(second0),
+                rt2: Hw::v(first0),
                 base: Hw::SP,
                 offset: total as i16,
                 mode: PairMode::PostIndex,
@@ -2183,48 +2250,44 @@ pub fn emit_function(
                 continue;
             }
             let inst_edits = allocation.inst_edits(inst);
-            emit_edits(&mut emitter, inst_edits, false)?;
-            let mut physical = func.insts[inst as usize];
+            let has_after_edit = if !inst_edits.is_empty() {
+                emit_edits(&mut emitter, inst_edits, false)?;
+                inst_edits.iter().any(|e| e.after)
+            } else {
+                false
+            };
+            let raw_inst = &func.insts[inst as usize];
             let pregs = allocation.inst_pregs(inst);
-            let mut cursor = 0usize;
-            physical.visit(&mut |reg, _| {
-                *reg = Reg::Physical(pregs[cursor]);
-                cursor += 1;
-            });
-            assert!(cursor == pregs.len(), "operand order is stable");
-            let has_after_edit = inst_edits.iter().any(|e| e.after);
             let mut paired = false;
             let mut advance = 1u32;
-            if !has_after_edit
+            let first_pair = if !has_after_edit {
+                pair_mem_of_raw(raw_inst, pregs, frame)
+            } else {
+                None
+            };
+            let first_step_or_mem = !has_after_edit && (first_pair.is_some() || may_step_or_mem(raw_inst));
+            if first_step_or_mem
                 && inst + 1 < block.insts_end
                 && (skip_mask & 2) == 0
+                && may_step_or_mem(&func.insts[(inst + 1) as usize])
                 && !allocation.inst_edits(inst + 1).iter().any(|e| !e.after)
             {
-                let mut next_phys = func.insts[(inst + 1) as usize];
+                let next_raw = &func.insts[(inst + 1) as usize];
                 let next_pregs = allocation.inst_pregs(inst + 1);
-                let mut nc = 0usize;
-                next_phys.visit(&mut |reg, _| {
-                    *reg = Reg::Physical(next_pregs[nc]);
-                    nc += 1;
-                });
-                if let Some(first) = pair_mem_of(&physical, pregs, frame)
-                    && let Some(second) = pair_mem_of(&next_phys, next_pregs, frame)
+                if let Some(first) = first_pair
+                    && let Some(second) = pair_mem_of_raw(next_raw, next_pregs, frame)
                     && let Some(pair_inst) = combine_pair(first, second)
                 {
                     let mut final_inst = pair_inst;
                     if inst + 2 < block.insts_end
                         && (skip_mask & 4) == 0
+                        && may_base_step(&func.insts[(inst + 2) as usize])
                         && !allocation.inst_edits(inst + 1).iter().any(|e| e.after)
                         && !allocation.inst_edits(inst + 2).iter().any(|e| !e.after)
                     {
-                        let mut third_phys = func.insts[(inst + 2) as usize];
+                        let third_raw = &func.insts[(inst + 2) as usize];
                         let third_pregs = allocation.inst_pregs(inst + 2);
-                        let mut tc = 0usize;
-                        third_phys.visit(&mut |reg, _| {
-                            *reg = Reg::Physical(third_pregs[tc]);
-                            tc += 1;
-                        });
-                        if let Some(post_pair) = combine_pair_post_index(pair_inst, &third_phys, third_pregs) {
+                        if let Some(post_pair) = combine_pair_post_index(pair_inst, third_raw, third_pregs) {
                             final_inst = post_pair;
                             advance = 3;
                         } else {
@@ -2235,73 +2298,105 @@ pub fn emit_function(
                     }
                     emitter.put(final_inst)?;
                     paired = true;
-                } else if let Some(fused_mem) = combine_post_index(&physical, pregs, &next_phys, next_pregs)
-                    .or_else(|| combine_pre_index(&physical, pregs, &next_phys, next_pregs))
+                } else if let Some(fused_mem) = combine_post_index(raw_inst, pregs, next_raw, next_pregs)
+                    .or_else(|| combine_pre_index(raw_inst, pregs, next_raw, next_pregs))
                 {
                     emitter.put(fused_mem)?;
                     advance = 2;
                     paired = true;
                 }
             }
-            if !paired
-                && !has_after_edit
-                && let Some(first) = pair_mem_of(&physical, pregs, frame)
-            {
+            if !paired && let Some(first) = first_pair {
                 let max_delta = (block.insts_end - inst - 1).min(8);
                 for delta in 2..=max_delta {
                     if (skip_mask & (1u16 << delta)) != 0 {
                         continue;
                     }
                     let cand = inst + delta;
+                    let cand_raw = &func.insts[cand as usize];
+                    if !may_pair_mem(cand_raw) {
+                        continue;
+                    }
                     if !allocation.inst_edits(cand).is_empty() {
                         continue;
                     }
-                    let mut cand_phys = func.insts[cand as usize];
                     let cand_pregs = allocation.inst_pregs(cand);
-                    let mut cc = 0usize;
-                    cand_phys.visit(&mut |reg, _| {
-                        *reg = Reg::Physical(cand_pregs[cc]);
-                        cc += 1;
-                    });
-                    let Some(second) = pair_mem_of(&cand_phys, cand_pregs, frame) else {
+                    let Some(second) = pair_mem_of_raw(cand_raw, cand_pregs, frame) else {
                         continue;
                     };
                     let Some(pair_inst) = combine_pair(first, second) else {
                         continue;
                     };
+                    let mut cand_phys = *cand_raw;
+                    let mut cc = 0usize;
+                    cand_phys.visit(&mut |reg, _| {
+                        *reg = Reg::Physical(cand_pregs[cc]);
+                        cc += 1;
+                    });
                     if can_hoist_pair_partner(func, allocation, frame, inst, cand, skip_mask, &cand_phys, second) {
                         emitter.put(pair_inst)?;
                         skip_mask |= 1u16 << delta;
                         paired = true;
                         break;
                     }
-                    if !first.load && can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, &physical, first) {
-                        for mid_idx in (inst + 1)..cand {
-                            let bit = mid_idx - inst;
-                            if (skip_mask & (1u16 << bit)) != 0 {
-                                continue;
+                    if !first.load {
+                        let mut physical = *raw_inst;
+                        let mut cursor = 0usize;
+                        physical.visit(&mut |reg, _| {
+                            *reg = Reg::Physical(pregs[cursor]);
+                            cursor += 1;
+                        });
+                        if can_sink_pair_first(func, allocation, frame, inst, cand, skip_mask, &physical, first) {
+                            for mid_idx in (inst + 1)..cand {
+                                let bit = mid_idx - inst;
+                                if (skip_mask & (1u16 << bit)) != 0 {
+                                    continue;
+                                }
+                                let mid_raw = &func.insts[mid_idx as usize];
+                                let mid_pregs = allocation.inst_pregs(mid_idx);
+                                if matches!(mid_raw, MInst::Op { .. }) {
+                                    emitter.inst(mid_raw, mid_pregs, labels, next_block)?;
+                                } else {
+                                    let mut mid_phys = *mid_raw;
+                                    let mut mc = 0usize;
+                                    mid_phys.visit(&mut |reg, _| {
+                                        *reg = Reg::Physical(mid_pregs[mc]);
+                                        mc += 1;
+                                    });
+                                    emitter.inst(&mid_phys, mid_pregs, labels, next_block)?;
+                                }
                             }
-                            let mut mid_phys = func.insts[mid_idx as usize];
-                            let mid_pregs = allocation.inst_pregs(mid_idx);
-                            let mut mc = 0usize;
-                            mid_phys.visit(&mut |reg, _| {
-                                *reg = Reg::Physical(mid_pregs[mc]);
-                                mc += 1;
-                            });
-                            emitter.inst(&mid_phys, mid_pregs, labels, next_block)?;
+                            emitter.put(pair_inst)?;
+                            advance = delta + 1;
+                            paired = true;
+                            break;
                         }
-                        emitter.put(pair_inst)?;
-                        advance = delta + 1;
-                        paired = true;
-                        break;
                     }
                 }
             }
             if !paired {
-                emitter.inst(&physical, pregs, labels, next_block)?;
+                if matches!(raw_inst, MInst::Op { .. }) {
+                    emitter.inst(raw_inst, pregs, labels, next_block)?;
+                } else {
+                    let mut physical = *raw_inst;
+                    let mut cursor = 0usize;
+                    physical.visit(&mut |reg, _| {
+                        *reg = Reg::Physical(pregs[cursor]);
+                        cursor += 1;
+                    });
+                    assert!(cursor == pregs.len(), "operand order is stable");
+                    emitter.inst(&physical, pregs, labels, next_block)?;
+                }
             }
             let last_emitted = inst + advance - 1;
-            emit_edits(&mut emitter, allocation.inst_edits(last_emitted), true)?;
+            let after_edits = if advance == 1 {
+                inst_edits
+            } else {
+                allocation.inst_edits(last_emitted)
+            };
+            if !after_edits.is_empty() {
+                emit_edits(&mut emitter, after_edits, true)?;
+            }
             skip_mask >>= advance;
             inst += advance;
         }
@@ -2336,15 +2431,63 @@ fn pair_class_of(op: MemOp) -> Option<(bool, PairClass)> {
     })
 }
 
-fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
+#[inline(always)]
+fn may_pair_mem(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::SlotMem { .. }
+            | MInst::SlotZero { .. }
+            | MInst::ArgMem { .. }
+            | MInst::Op {
+                inst: Inst::Mem {
+                    addr: Addr::Scaled { .. } | Addr::Unscaled { .. },
+                    ..
+                },
+                ..
+            }
+    )
+}
+
+#[inline(always)]
+fn may_base_step(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Op {
+            inst: Inst::AddImm {
+                flags: false,
+                size: Size::X,
+                shift12: false,
+                ..
+            },
+            ..
+        }
+    )
+}
+
+#[inline(always)]
+fn may_step_or_mem(inst: &MInst) -> bool {
+    may_pair_mem(inst) || may_base_step(inst)
+}
+
+#[inline(always)]
+fn map_one_reg(reg: Hw, pregs: &[PReg]) -> Hw {
+    if reg.is_sp() || reg.is_zr() {
+        reg
+    } else {
+        hw(pregs[reg.number() as usize])
+    }
+}
+
+#[inline(always)]
+fn pair_mem_of_raw(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
     match *inst {
-        MInst::SlotMem { op, rt, slot, offset } => {
+        MInst::SlotMem { op, slot, offset, .. } => {
             let (load, class) = pair_class_of(op)?;
             let total = i64::from(frame.slot_base) + i64::from(frame.slot_offsets[slot as usize]) + offset;
             Some(PairMem {
                 load,
                 class,
-                rt: phys(rt),
+                rt: hw(pregs[0]),
                 base: Hw::SP,
                 offset: total,
             })
@@ -2363,7 +2506,7 @@ fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
                 offset: total,
             })
         }
-        MInst::ArgMem { op, rt, offset, incoming } => {
+        MInst::ArgMem { op, offset, incoming, .. } => {
             let (load, class) = pair_class_of(op)?;
             let (base, total) = if incoming {
                 let (arg_reg, arg_base) = frame.incoming_arg_base();
@@ -2374,26 +2517,25 @@ fn pair_mem_of(inst: &MInst, pregs: &[PReg], frame: &Frame) -> Option<PairMem> {
             Some(PairMem {
                 load,
                 class,
-                rt: phys(rt),
+                rt: hw(pregs[0]),
                 base,
                 offset: total,
             })
         }
-        MInst::Op { inst, .. } => {
-            let mapped = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize]));
-            let Inst::Mem { op, rt, addr } = mapped else {
-                return None;
-            };
+        MInst::Op {
+            inst: Inst::Mem { op, rt, addr },
+            ..
+        } => {
             let (load, class) = pair_class_of(op)?;
             let (base, offset) = match addr {
-                Addr::Scaled { base, offset } => (base, i64::from(offset)),
-                Addr::Unscaled { base, offset } => (base, i64::from(offset)),
+                Addr::Scaled { base, offset } => (map_one_reg(base, pregs), i64::from(offset)),
+                Addr::Unscaled { base, offset } => (map_one_reg(base, pregs), i64::from(offset)),
                 _ => return None,
             };
             Some(PairMem {
                 load,
                 class,
-                rt,
+                rt: map_one_reg(rt, pregs),
                 base,
                 offset,
             })
@@ -2439,40 +2581,50 @@ fn combine_pair(a: PairMem, b: PairMem) -> Option<Inst> {
     })
 }
 
+#[inline(always)]
 fn zero_offset_mem(inst: &MInst, pregs: &[PReg]) -> Option<(MemOp, Hw, Hw)> {
-    let MInst::Op { inst, .. } = *inst else {
-        return None;
-    };
-    let Inst::Mem { op, rt, addr } = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize])) else {
-        return None;
-    };
-    let base = match addr {
-        Addr::Scaled { base, offset: 0 } | Addr::Unscaled { base, offset: 0 } => base,
-        _ => return None,
-    };
-    if base.is_sp() || base.is_zr() || base.is_vector() {
-        return None;
-    }
-    Some((op, rt, base))
-}
-
-fn base_step_imm(inst: &MInst, pregs: &[PReg]) -> Option<(Hw, i64)> {
-    let MInst::Op { inst, .. } = *inst else {
-        return None;
-    };
-    let Inst::AddImm {
-        op,
-        flags: false,
-        size: Size::X,
-        rd,
-        rn,
-        imm12,
-        shift12: false,
-    } = map_regs(&inst, &mut |placeholder| hw(pregs[placeholder.number() as usize]))
+    let MInst::Op {
+        inst: Inst::Mem { op, rt, addr },
+        ..
+    } = *inst
     else {
         return None;
     };
-    if rd != rn || rd.is_sp() || rd.is_zr() || rd.is_vector() || imm12 == 0 {
+    let raw_base = match addr {
+        Addr::Scaled { base, offset: 0 } | Addr::Unscaled { base, offset: 0 } => base,
+        _ => return None,
+    };
+    let base = map_one_reg(raw_base, pregs);
+    if base.is_sp() || base.is_zr() || base.is_vector() {
+        return None;
+    }
+    Some((op, map_one_reg(rt, pregs), base))
+}
+
+#[inline(always)]
+fn base_step_imm(inst: &MInst, pregs: &[PReg]) -> Option<(Hw, i64)> {
+    let MInst::Op {
+        inst:
+            Inst::AddImm {
+                op,
+                flags: false,
+                size: Size::X,
+                rd,
+                rn,
+                imm12,
+                shift12: false,
+            },
+        ..
+    } = *inst
+    else {
+        return None;
+    };
+    if imm12 == 0 {
+        return None;
+    }
+    let rd = map_one_reg(rd, pregs);
+    let rn = map_one_reg(rn, pregs);
+    if rd != rn || rd.is_sp() || rd.is_zr() || rd.is_vector() {
         return None;
     }
     let delta = match op {

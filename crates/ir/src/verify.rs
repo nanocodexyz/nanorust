@@ -5,7 +5,12 @@ use crate::inst::{AtomicOrdering, Callee, CastOp, InstData};
 use crate::module::{DataInit, Linkage, Module, ParamKind, Signature, SymbolRef};
 use crate::types::Type;
 use crate::{ALIGN_BYTES_MAX, BLOCK_PARAMS_MAX, CALL_ARGS_MAX, STACK_SLOT_BYTES_MAX, SYMBOL_NAME_BYTES_MAX};
+use std::cell::RefCell;
 use std::fmt;
+
+thread_local! {
+    static VERIFY_SCRATCH: RefCell<VerifyScratch> = RefCell::new(VerifyScratch::default());
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Location {
@@ -160,11 +165,13 @@ pub fn verify_module_threads(module: &Module, threads: usize) -> Result<(), Veri
     verify_decls(module)?;
     let count = module.funcs.len();
     if threads == 1 || count < 2 {
-        let mut scratch = VerifyScratch::default();
-        for index in 0..count {
-            verify_function_scratch(module, FuncId::new(index), &mut scratch)?;
-        }
-        return Ok(());
+        return VERIFY_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            for index in 0..count {
+                verify_function_scratch(module, FuncId::new(index), &mut scratch)?;
+            }
+            Ok(())
+        });
     }
     let chunk = (count / (threads * 8)).clamp(1, VERIFY_CHUNK_FUNCTIONS_MAX);
     let last_error = nanorust_sim_core::armed(nanorust_sim_core::Canary::VerifyParallelLastError);
@@ -311,7 +318,10 @@ impl VerifyScratch {
 }
 
 pub fn verify_function(module: &Module, func: FuncId) -> Result<(), VerifyError> {
-    verify_function_scratch(module, func, &mut VerifyScratch::default())
+    VERIFY_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        verify_function_scratch(module, func, &mut scratch)
+    })
 }
 
 #[inline]

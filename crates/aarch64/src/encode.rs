@@ -100,14 +100,6 @@ fn branch_field(what: &'static str, offset: i32, bits: u32) -> Encoded {
     Ok((words as u32) & ((1u32 << bits) - 1))
 }
 
-fn rotate_right(value: u64, rotation: u32, element: u32, mask: u64) -> u64 {
-    if rotation == 0 {
-        value
-    } else {
-        ((value >> rotation) | (value << (element - rotation))) & mask
-    }
-}
-
 pub fn logical_immediate(imm: u64, size: Size) -> Option<(u32, u32, u32)> {
     let value = match size {
         Size::X => imm,
@@ -123,9 +115,9 @@ pub fn logical_immediate(imm: u64, size: Size) -> Option<(u32, u32, u32)> {
     }
     let mut element = 64u32;
     while element > 2 {
-        let half = element / 2;
+        let half = element >> 1;
         let mask = (1u64 << half) - 1;
-        if value & mask != (value >> half) & mask {
+        if (value & mask) != ((value >> half) & mask) {
             break;
         }
         element = half;
@@ -135,14 +127,25 @@ pub fn logical_immediate(imm: u64, size: Size) -> Option<(u32, u32, u32)> {
     let ones = pattern.count_ones();
     assert!(ones > 0 && ones < element);
     let low = (1u64 << ones) - 1;
-    for rotation in 0..element {
-        if rotate_right(low, rotation, element, mask) == pattern {
-            let n = u32::from(element == 64);
-            let imms = (!((element << 1) - 1) & 0x3f) | (ones - 1);
-            return Some((n, rotation, imms));
+    let rotation = if (pattern & 1) == 0 {
+        let tz = pattern.trailing_zeros();
+        if (pattern >> tz) != low {
+            return None;
         }
-    }
-    None
+        element - tz
+    } else {
+        let inv = (!pattern) & mask;
+        let tz_zero = inv.trailing_zeros();
+        let zeros = element - ones;
+        let zero_low = (1u64 << zeros) - 1;
+        if (inv >> tz_zero) != zero_low {
+            return None;
+        }
+        if tz_zero == ones { 0 } else { ones - tz_zero }
+    };
+    let n = u32::from(element == 64);
+    let imms = (!((element << 1) - 1) & 0x3f) | (ones - 1);
+    Some((n, rotation, imms))
 }
 
 fn sysreg_bits(sysreg: SysReg) -> u32 {

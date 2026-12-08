@@ -237,7 +237,7 @@ pub struct Lower<'a> {
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
     vals: Vec<Option<Vals>>,
-    use_counts: Vec<u32>,
+    pub(crate) use_counts: Vec<u32>,
     incoming: Vec<u32>,
     block_ids: Vec<u32>,
     pub block_positions: Vec<u32>,
