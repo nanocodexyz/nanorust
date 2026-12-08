@@ -132,6 +132,11 @@ pub enum Canary {
     BinaryLosesMemflags,
     FrontDropIgnoresMoves,
     AssertIgnoresUnwind,
+    BackendParallelOrder,
+    OptSroaAliasBounds,
+    LtoCrossCguIcfSpec,
+    RegallocEdgeMoveCycle,
+    IncrMultiCrateDepGraph,
 }
 
 impl Check {
@@ -289,6 +294,11 @@ impl Canary {
         Canary::BinaryLosesMemflags,
         Canary::FrontDropIgnoresMoves,
         Canary::AssertIgnoresUnwind,
+        Canary::BackendParallelOrder,
+        Canary::OptSroaAliasBounds,
+        Canary::LtoCrossCguIcfSpec,
+        Canary::RegallocEdgeMoveCycle,
+        Canary::IncrMultiCrateDepGraph,
     ];
 
     pub fn name(self) -> &'static str {
@@ -405,6 +415,11 @@ impl Canary {
             Canary::NeutralDigestIgnoresText => "neutral-digest-ignores-text",
             Canary::VerifyParallelLastError => "verify-parallel-last-error",
             Canary::BinaryLosesMemflags => "binary-loses-memflags",
+            Canary::BackendParallelOrder => "backend-parallel-order",
+            Canary::OptSroaAliasBounds => "opt-sroa-alias-bounds",
+            Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
+            Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
+            Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
         }
     }
 
@@ -460,7 +475,8 @@ impl Canary {
             | Canary::OptParallelStaleCost
             | Canary::OptSroaCopy
             | Canary::OptNoAlias
-            | Canary::OptFill => Check::Opt,
+            | Canary::OptFill
+            | Canary::OptSroaAliasBounds => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -480,7 +496,9 @@ impl Canary {
             | Canary::LtoFastKeepsUpstreamWeak
             | Canary::LtoFastSkipsDataRefs
             | Canary::LtoMiniDropsDataDefinitions
-            | Canary::LtoRootsSkipHelperRelocs => Check::FunctionCache,
+            | Canary::LtoRootsSkipHelperRelocs
+            | Canary::BackendParallelOrder
+            | Canary::LtoCrossCguIcfSpec => Check::FunctionCache,
             Canary::Aarch64ExtendOption
             | Canary::X86EncodeRexBase
             | Canary::X86StencilHoleOffset
@@ -508,7 +526,8 @@ impl Canary {
             | Canary::LocalSkipsGlobalStore
             | Canary::LocalInheritsAnyBlock
             | Canary::LocalPinsClobbered
-            | Canary::Aarch64AbsorbsSharedAdd => Check::Native,
+            | Canary::Aarch64AbsorbsSharedAdd
+            | Canary::RegallocEdgeMoveCycle => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
@@ -518,7 +537,8 @@ impl Canary {
             | Canary::FncacheIgnoresImmediates
             | Canary::DirectSkipsDependents
             | Canary::WorktreeKeepsUnits
-            | Canary::RunIgnoresShape => Check::Incremental,
+            | Canary::RunIgnoresShape
+            | Canary::IncrMultiCrateDepGraph => Check::Incremental,
             Canary::AssertIgnoresUnwind => Check::RustPrograms,
         }
     }
