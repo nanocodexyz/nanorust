@@ -178,7 +178,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: gpr(rng),
             src: gpr(rng),
         },
-        7 => match rng.below(4) {
+        7 => match rng.below(6) {
             0 => Inst::TestRI {
                 width,
                 dst: gpr(rng),
@@ -189,7 +189,12 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 dst: mem(rng),
                 imm: imm(rng, width),
             },
-            2 => {
+            2 => Inst::TestMR {
+                width,
+                dst: mem(rng),
+                src: gpr(rng),
+            },
+            3 => {
                 let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
                 let bit = rng.below(if w == Width::W64 { 64 } else { 32 }) as u8;
                 Inst::BtRI {
@@ -198,6 +203,11 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                     bit,
                 }
             }
+            4 => Inst::BtRR {
+                width: wide(rng),
+                dst: gpr(rng),
+                bit: gpr(rng),
+            },
             _ => {
                 let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
                 let bit = rng.below(if w == Width::W64 { 64 } else { 32 }) as u8;
@@ -325,11 +335,20 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
         },
         25 => {
             let width = wide(rng);
-            Inst::ImulRRI {
-                width,
-                dst: gpr(rng),
-                src: gpr(rng),
-                imm: imm(rng, width),
+            if rng.below(2) == 0 {
+                Inst::ImulRRI {
+                    width,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                    imm: imm(rng, width),
+                }
+            } else {
+                Inst::ImulRMI {
+                    width,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                    imm: imm(rng, width),
+                }
             }
         }
         26 => Inst::SignExtendAccumulator { width },

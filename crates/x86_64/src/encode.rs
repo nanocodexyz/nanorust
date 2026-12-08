@@ -62,6 +62,7 @@ struct Branch {
     cond: Option<Cond>,
     label: Label,
     short: bool,
+    elided: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +83,13 @@ impl Branch {
     }
 
     fn shrink_bytes(&self) -> u32 {
-        if self.short { self.long_bytes() - BRANCH_SHORT_BYTES } else { 0 }
+        if self.elided {
+            self.long_bytes()
+        } else if self.short {
+            self.long_bytes() - BRANCH_SHORT_BYTES
+        } else {
+            0
+        }
     }
 }
 
@@ -551,7 +558,23 @@ impl Encoder {
             }
             Inst::TestRI { width, dst, imm } => self.test_ri(width, dst, imm),
             Inst::TestMI { width, dst, imm } => self.test_mi(width, &dst, imm),
+            Inst::TestMR { width, dst, src } => {
+                let force = width == Width::W8 && src.needs_rex_as_byte();
+                let opcode = byte_opcode(width, 0x85);
+                self.op_rm(width_prefix(width), width == Width::W64, &[opcode], src.number(), &dst, force, 0);
+            }
             Inst::BtRI { width, dst, bit } => self.bt_ri(width, dst, bit),
+            Inst::BtRR { width, dst, bit } => {
+                assert!(width != Width::W8, "bt has no byte form");
+                self.op_rr(
+                    width_prefix(width),
+                    width == Width::W64,
+                    &[0x0f, 0xa3],
+                    bit.number(),
+                    dst.number(),
+                    false,
+                );
+            }
             Inst::BitRI { op, width, dst, bit } => self.bit_ri(op, width, dst, bit),
             Inst::MovRR { width, dst, src } => {
                 let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
@@ -757,6 +780,26 @@ impl Encoder {
                     self.put_imm(width, imm as i64);
                 }
             }
+            Inst::ImulRMI { width, dst, src, imm } => {
+                assert!(width != Width::W8, "three-operand imul has no byte form");
+                assert_imm_fits(width, imm as i64);
+                if fits_i8(imm as i64) {
+                    self.op_rm(width_prefix(width), width == Width::W64, &[0x6b], dst.number(), &src, false, 1);
+                    self.put(imm as u8);
+                } else {
+                    let trailing = width.bytes().min(4);
+                    self.op_rm(
+                        width_prefix(width),
+                        width == Width::W64,
+                        &[0x69],
+                        dst.number(),
+                        &src,
+                        false,
+                        trailing,
+                    );
+                    self.put_imm(width, imm as i64);
+                }
+            }
             Inst::SignExtendAccumulator { width } => match width {
                 Width::W8 => self.put_slice(&[0x66, 0x98]),
                 Width::W16 => self.put_slice(&[0x66, 0x99]),
@@ -883,6 +926,7 @@ impl Encoder {
                     cond: None,
                     label: target,
                     short: false,
+                    elided: false,
                 });
                 self.put_slice(&[0xe9, 0, 0, 0, 0]);
             }
@@ -892,6 +936,7 @@ impl Encoder {
                     cond: Some(cond),
                     label: target,
                     short: false,
+                    elided: false,
                 });
                 self.put_slice(&[0x0f, 0x80 + cond.code(), 0, 0, 0, 0]);
             }
@@ -1296,8 +1341,37 @@ impl Encoder {
             self.added_through.push(0);
             return;
         }
-        for branch in &mut self.branches {
-            branch.short = true;
+        for index in 0..self.branches.len() {
+            let mut lbl = self.branches[index].label;
+            for _ in 0..8 {
+                let raw = self.labels[lbl.0 as usize];
+                if raw == LABEL_UNBOUND {
+                    break;
+                }
+                let bi = self.label_branch_idx[lbl.0 as usize] as usize;
+                if bi < self.branches.len()
+                    && bi != index
+                    && self.branches[bi].start == raw
+                    && self.branches[bi].cond.is_none()
+                    && self.branches[bi].label != lbl
+                {
+                    lbl = self.branches[bi].label;
+                } else {
+                    break;
+                }
+            }
+            self.branches[index].label = lbl;
+        }
+        for index in 0..self.branches.len() {
+            let branch = self.branches[index];
+            if branch.cond.is_none() {
+                let raw = self.labels[branch.label.0 as usize];
+                if raw != LABEL_UNBOUND && raw == branch.start + branch.long_bytes() {
+                    self.branches[index].elided = true;
+                    continue;
+                }
+            }
+            self.branches[index].short = true;
         }
         let align_len = self.aligns.len();
         let has_aligns = align_len > 0;
@@ -1314,7 +1388,7 @@ impl Encoder {
             let mut align_cursor = 0usize;
             for index in 0..self.branches.len() {
                 let branch = self.branches[index];
-                if !branch.short {
+                if branch.elided || !branch.short {
                     continue;
                 }
                 while align_cursor < align_len && self.aligns[align_cursor].at <= branch.start {
@@ -1378,7 +1452,8 @@ impl Encoder {
                     let start = branch.start as usize;
                     bytes.extend_from_slice(&old[cursor..start]);
                     let long = branch.long_bytes() as usize;
-                    if branch.short {
+                    if branch.elided {
+                    } else if branch.short {
                         match branch.cond {
                             None => bytes.extend_from_slice(&[0xeb, 0]),
                             Some(cond) => bytes.extend_from_slice(&[0x70 + cond.code(), 0]),
@@ -1452,6 +1527,9 @@ impl Encoder {
         let mut align_cursor = 0usize;
         for index in 0..self.branches.len() {
             let branch = self.branches[index];
+            if branch.elided {
+                continue;
+            }
             while align_cursor < align_len && self.aligns[align_cursor].at <= branch.start {
                 align_cursor += 1;
             }

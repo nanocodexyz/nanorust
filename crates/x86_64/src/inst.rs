@@ -221,10 +221,20 @@ pub enum Inst {
         dst: Mem,
         imm: i32,
     },
+    TestMR {
+        width: Width,
+        dst: Mem,
+        src: Gpr,
+    },
     BtRI {
         width: Width,
         dst: Gpr,
         bit: u8,
+    },
+    BtRR {
+        width: Width,
+        dst: Gpr,
+        bit: Gpr,
     },
     BitRI {
         op: BitImmOp,
@@ -345,6 +355,12 @@ pub enum Inst {
         width: Width,
         dst: Gpr,
         src: Gpr,
+        imm: i32,
+    },
+    ImulRMI {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
         imm: i32,
     },
     SignExtendAccumulator {

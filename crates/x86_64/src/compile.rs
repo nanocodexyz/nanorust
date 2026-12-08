@@ -166,10 +166,7 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
 
 fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
     let mut writes = PRegSet::EMPTY;
-    let mut operands: Vec<nanorust_codegen::Operand> = Vec::new();
     for (index, inst) in func.insts.iter().enumerate() {
-        operands.clear();
-        inst.collect_operands(&mut operands);
         let pregs = allocation.inst_pregs(index as u32);
         if let MInst::Copy { .. } = inst
             && pregs.len() == 2
@@ -177,11 +174,14 @@ fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &
         {
             continue;
         }
-        for (operand, preg) in operands.iter().zip(pregs) {
-            if operand.kind != nanorust_codegen::OperandKind::Use {
-                writes.insert(*preg);
+        let mut cursor = 0usize;
+        let mut copy = *inst;
+        copy.visit(&mut |_, kind| {
+            if kind != nanorust_codegen::OperandKind::Use {
+                writes.insert(pregs[cursor]);
             }
-        }
+            cursor += 1;
+        });
         for preg in inst.clobbers().iter() {
             writes.insert(preg);
         }

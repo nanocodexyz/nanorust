@@ -76,9 +76,43 @@ impl Lower<'_> {
     pub fn lower_binary_float(&mut self, inst: Inst, op: BinaryOp, args: [Value; 2]) -> Lowered<()> {
         let ty = self.value_type(args[0]);
         let precision = precision(ty);
+        let dst = self.result(inst, 0).one();
+        if matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv) {
+            let sse = match op {
+                BinaryOp::Fadd => SseOp::Add,
+                BinaryOp::Fsub => SseOp::Sub,
+                BinaryOp::Fmul => SseOp::Mul,
+                _ => SseOp::Div,
+            };
+            if let Some((offset, addr)) = self.folded_load_of(args[1]) {
+                let left = self.get_one(args[0])?;
+                let src = self.amode(addr, offset)?;
+                self.copy(RegClass::Float, dst, left);
+                self.push(MInst::SseMem {
+                    op: sse,
+                    precision,
+                    dst: virt(dst),
+                    src,
+                });
+                return Ok(());
+            }
+            if matches!(op, BinaryOp::Fadd | BinaryOp::Fmul)
+                && let Some((offset, addr)) = self.folded_load_of(args[0])
+            {
+                let right = self.get_one(args[1])?;
+                let src = self.amode(addr, offset)?;
+                self.copy(RegClass::Float, dst, right);
+                self.push(MInst::SseMem {
+                    op: sse,
+                    precision,
+                    dst: virt(dst),
+                    src,
+                });
+                return Ok(());
+            }
+        }
         let left = self.get_one(args[0])?;
         let right = self.get_one(args[1])?;
-        let dst = self.result(inst, 0).one();
         let sse = match op {
             BinaryOp::Fadd => SseOp::Add,
             BinaryOp::Fsub => SseOp::Sub,
@@ -171,8 +205,6 @@ impl Lower<'_> {
     pub fn lower_fcmp(&mut self, inst: Inst, cond: FloatCC, args: [Value; 2]) -> Lowered<()> {
         let ty = self.value_type(args[0]);
         let precision = precision(ty);
-        let left = self.get_one(args[0])?;
-        let right = self.get_one(args[1])?;
         let dst = self.result(inst, 0).one();
         let (swap, flag) = match cond {
             FloatCC::Ogt => (false, Cond::A),
@@ -189,11 +221,31 @@ impl Lower<'_> {
             FloatCC::Uno => (false, Cond::P),
             FloatCC::Oeq | FloatCC::Une => {
                 let parity = self.int();
-                self.push(MInst::Ucomi {
-                    precision,
-                    left: virt(left),
-                    right: virt(right),
-                });
+                if let Some((offset, addr)) = self.folded_load_of(args[1]) {
+                    let left = self.get_one(args[0])?;
+                    let right = self.amode(addr, offset)?;
+                    self.push(MInst::UcomiMem {
+                        precision,
+                        left: virt(left),
+                        right,
+                    });
+                } else if let Some((offset, addr)) = self.folded_load_of(args[0]) {
+                    let right = self.get_one(args[1])?;
+                    let left = self.amode(addr, offset)?;
+                    self.push(MInst::UcomiMem {
+                        precision,
+                        left: virt(right),
+                        right: left,
+                    });
+                } else {
+                    let left = self.get_one(args[0])?;
+                    let right = self.get_one(args[1])?;
+                    self.push(MInst::Ucomi {
+                        precision,
+                        left: virt(left),
+                        right: virt(right),
+                    });
+                }
                 if cond == FloatCC::Oeq {
                     self.push(MInst::Setcc {
                         cond: Cond::E,
@@ -228,12 +280,33 @@ impl Lower<'_> {
                 return Ok(());
             }
         };
-        let (a, b) = if swap { (right, left) } else { (left, right) };
-        self.push(MInst::Ucomi {
-            precision,
-            left: virt(a),
-            right: virt(b),
-        });
+        let (a_val, b_val) = if swap { (args[1], args[0]) } else { (args[0], args[1]) };
+        let symmetric = matches!(cond, FloatCC::One | FloatCC::Ueq | FloatCC::Ord | FloatCC::Uno);
+        if let Some((offset, addr)) = self.folded_load_of(b_val) {
+            let a = self.get_one(a_val)?;
+            let b = self.amode(addr, offset)?;
+            self.push(MInst::UcomiMem {
+                precision,
+                left: virt(a),
+                right: b,
+            });
+        } else if symmetric && let Some((offset, addr)) = self.folded_load_of(a_val) {
+            let b = self.get_one(b_val)?;
+            let a = self.amode(addr, offset)?;
+            self.push(MInst::UcomiMem {
+                precision,
+                left: virt(b),
+                right: a,
+            });
+        } else {
+            let a = self.get_one(a_val)?;
+            let b = self.get_one(b_val)?;
+            self.push(MInst::Ucomi {
+                precision,
+                left: virt(a),
+                right: virt(b),
+            });
+        }
         self.push(MInst::Setcc {
             cond: flag,
             dst: virt(dst),

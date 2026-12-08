@@ -157,7 +157,9 @@ impl fmt::Display for Inst {
             Inst::TestRR { width, dst, src } => write!(f, "test {}, {}", gpr(dst, width), gpr(src, width)),
             Inst::TestRI { width, dst, imm } => write!(f, "test {}, {}", gpr(dst, width), imm_text(width, imm as i64)),
             Inst::TestMI { width, dst, imm } => write!(f, "test {}, {}", mem(&dst, width), imm_text(width, imm as i64)),
+            Inst::TestMR { width, dst, src } => write!(f, "test {}, {}", mem(&dst, width), gpr(src, width)),
             Inst::BtRI { width, dst, bit } => write!(f, "bt {}, {}", gpr(dst, width), bit),
+            Inst::BtRR { width, dst, bit } => write!(f, "bt {}, {}", gpr(dst, width), gpr(bit, width)),
             Inst::BitRI { op, width, dst, bit } => {
                 let name = match op {
                     BitImmOp::Bts => "bts",
@@ -207,6 +209,9 @@ impl fmt::Display for Inst {
             Inst::ImulRM { width, dst, src } => write!(f, "imul {}, {}", gpr(dst, width), mem(&src, width)),
             Inst::ImulRRI { width, dst, src, imm } => {
                 write!(f, "imul {}, {}, {}", gpr(dst, width), gpr(src, width), imm_or_short(width, imm))
+            }
+            Inst::ImulRMI { width, dst, src, imm } => {
+                write!(f, "imul {}, {}, {}", gpr(dst, width), mem(&src, width), imm_or_short(width, imm))
             }
             _ => fmt_rest(self, f),
         }

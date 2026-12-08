@@ -48,15 +48,31 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
-        if let Some((base, index, scale, disp)) = self.scaled_add(inst) {
+        if let Some((base, index, pre_scale, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
+            let width = op_width(ty);
+            let idx_reg = if let Some(ps) = pre_scale {
+                let tmp = self.int();
+                self.push_lea(
+                    width,
+                    tmp,
+                    Amode::Base {
+                        base: virt(index),
+                        index: Some((virt(index), ps)),
+                        disp: 0,
+                    },
+                );
+                tmp
+            } else {
+                index
+            };
             self.push_lea(
-                op_width(ty),
+                width,
                 dst,
                 Amode::Base {
                     base: virt(base),
-                    index: Some((virt(index), scale)),
+                    index: Some((virt(idx_reg), scale)),
                     disp,
                 },
             );
@@ -185,14 +201,28 @@ impl Lower<'_> {
             unreachable!("only adds sink to the terminator");
         };
         let dst = self.result(inst, 0).one();
-        if let Some((base, index, scale, disp)) = self.scaled_add(inst) {
+        if let Some((base, index, pre_scale, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
+            let idx_reg = if let Some(ps) = pre_scale {
+                let tmp = self.int();
+                self.push(MInst::Lea {
+                    dst: virt(tmp),
+                    src: Amode::Base {
+                        base: virt(index),
+                        index: Some((virt(index), ps)),
+                        disp: 0,
+                    },
+                });
+                tmp
+            } else {
+                index
+            };
             self.push(MInst::Lea {
                 dst: virt(dst),
                 src: Amode::Base {
                     base: virt(base),
-                    index: Some((virt(index), scale)),
+                    index: Some((virt(idx_reg), scale)),
                     disp,
                 },
             });
@@ -273,8 +303,17 @@ impl Lower<'_> {
     fn lower_imul(&mut self, ty: Type, dst: VReg, args: [Value; 2]) -> Lowered<()> {
         let width = op_width(ty);
         if let Some((offset, addr)) = self.folded_load_of(args[1]) {
-            let left = self.get_one(args[0])?;
             let src = self.amode(addr, offset)?;
+            if let Some(imm) = self.imm32_of(args[0]) {
+                self.push(MInst::ImulMemImm {
+                    width,
+                    dst: virt(dst),
+                    src,
+                    imm,
+                });
+                return Ok(());
+            }
+            let left = self.get_one(args[0])?;
             self.copy(RegClass::Int, dst, left);
             self.push(MInst::ImulMem {
                 width,
@@ -284,8 +323,17 @@ impl Lower<'_> {
             return Ok(());
         }
         if let Some((offset, addr)) = self.folded_load_of(args[0]) {
-            let left = self.get_one(args[1])?;
             let src = self.amode(addr, offset)?;
+            if let Some(imm) = self.imm32_of(args[1]) {
+                self.push(MInst::ImulMemImm {
+                    width,
+                    dst: virt(dst),
+                    src,
+                    imm,
+                });
+                return Ok(());
+            }
+            let left = self.get_one(args[1])?;
             self.copy(RegClass::Int, dst, left);
             self.push(MInst::ImulMem {
                 width,
@@ -309,6 +357,15 @@ impl Lower<'_> {
             }
             if imm == 1 {
                 self.copy(RegClass::Int, dst, left);
+                return Ok(());
+            }
+            if imm == -1 {
+                self.copy(RegClass::Int, dst, left);
+                self.push(MInst::Unary {
+                    op: XUnary::Neg,
+                    width,
+                    dst: virt(dst),
+                });
                 return Ok(());
             }
             if let Some(scale) = match imm {
@@ -1618,6 +1675,54 @@ impl Lower<'_> {
                 });
             }
             return Ok(());
+        }
+        if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+            let folded_true = self.folded_load_of(args[1]);
+            let folded_false = if folded_true.is_none() {
+                self.folded_load_of(args[2])
+            } else {
+                None
+            };
+            if let Some((offset, addr)) = folded_true.or(folded_false) {
+                let dst = self.result(inst, 0).one();
+                let mem_is_true = folded_true.is_some();
+                let base_val = if mem_is_true { args[2] } else { args[1] };
+                let base = self.get_one(base_val)?;
+                let src = self.amode(addr, offset)?;
+                self.copy(RegClass::Int, dst, base);
+                let cc = if let Some((code, compared)) = fused {
+                    let flag = self.emit_icmp(code, compared)?;
+                    if mem_is_true { flag } else { flag.invert() }
+                } else {
+                    let (cond, cond_ty) = if cond_ty == Type::I128 {
+                        let (lo, hi) = self.get_two(args[0])?;
+                        let merged = self.int();
+                        self.copy(RegClass::Int, merged, lo);
+                        self.push(MInst::Alu {
+                            op: AluOp::Or,
+                            width: Width::W64,
+                            dst: virt(merged),
+                            src: virt(hi),
+                        });
+                        (merged, Type::I64)
+                    } else {
+                        (self.get_one(args[0])?, cond_ty)
+                    };
+                    self.push(MInst::Test {
+                        width: int_width(cond_ty),
+                        left: virt(cond),
+                        right: virt(cond),
+                    });
+                    if mem_is_true { Cond::Ne } else { Cond::E }
+                };
+                self.push(MInst::CmovMem {
+                    cond: cc,
+                    width: op_width(ty),
+                    dst: virt(dst),
+                    src,
+                });
+                return Ok(());
+            }
         }
         let when_true = self.get(args[1])?;
         let when_false = self.get(args[2])?;

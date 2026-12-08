@@ -822,27 +822,16 @@ impl Lower<'_> {
         self.end();
         self.begin(test, &[]);
         let bits = self.imm_reg(mask as i64);
-        let shifted = self.int();
-        self.copy(RegClass::Int, shifted, bits);
-        self.push(MInst::Copy {
-            class: RegClass::Int,
-            dst: gpr_reg(Gpr::Rcx),
-            src: virt(idx),
-        });
-        self.push(MInst::ShiftCl {
-            op: ShiftOp::Shr,
-            width: Width::W64,
-            dst: virt(shifted),
-        });
-        self.push(MInst::TestImm {
-            width: Width::W32,
-            left: virt(shifted),
-            imm: 1,
+        let bt_width = if span <= 32 { Width::W32 } else { Width::W64 };
+        self.push(MInst::Bt {
+            width: bt_width,
+            left: virt(bits),
+            bit: virt(idx),
         });
         let taken = self.block_target(hit, false)?;
         let miss = self.block_target(data.default, false)?;
         self.push(MInst::Jcc {
-            cond: Cond::Ne,
+            cond: Cond::B,
             taken,
             not_taken: miss,
         });

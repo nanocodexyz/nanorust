@@ -14,10 +14,30 @@ use std::hash::{BuildHasherDefault, Hasher};
 struct ScaledAddMatch {
     base: Value,
     index: Value,
+    pre_scale: Option<Scale>,
     scale: Scale,
     disp: i32,
     absorb_a: Option<Inst>,
     absorb_b: Option<Inst>,
+}
+
+pub(crate) fn mul_scale_split(c: u128) -> Option<(Scale, Scale)> {
+    match c {
+        6 => Some((Scale::S2, Scale::S2)),
+        10 => Some((Scale::S4, Scale::S2)),
+        12 => Some((Scale::S2, Scale::S4)),
+        18 => Some((Scale::S8, Scale::S2)),
+        20 => Some((Scale::S4, Scale::S4)),
+        24 => Some((Scale::S2, Scale::S8)),
+        36 => Some((Scale::S8, Scale::S4)),
+        40 => Some((Scale::S4, Scale::S8)),
+        72 => Some((Scale::S8, Scale::S8)),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_cheap_imul(imm: i32) -> bool {
+    imm == 0 || imm == 1 || imm == -1 || (imm > 0 && (imm as u32).is_power_of_two()) || matches!(imm, 3 | 5 | 9)
 }
 
 #[derive(Default)]
@@ -96,6 +116,7 @@ pub const ADDRESS_ABSORBED_MAX: usize = ADDRESS_FOLD_DEPTH_MAX as usize + 2;
 pub struct AddressPlan {
     pub base: Value,
     pub index: Option<(Value, Scale)>,
+    pub pre_scale: Option<Scale>,
     pub disp: i32,
     pub absorbed: [Option<Inst>; ADDRESS_ABSORBED_MAX],
     pub overflowed: bool,
@@ -471,7 +492,7 @@ pub struct LowerScratch {
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     inst_flags: Vec<u8>,
     pub(crate) val_flags: Vec<u8>,
-    scaled_adds: Vec<(u32, Value, Value, Scale, i32)>,
+    scaled_adds: Vec<(u32, Value, Value, Option<Scale>, Scale, i32)>,
     block_insts: Vec<Inst>,
     address_uses: Vec<u32>,
     addresses: Vec<(Value, i32)>,
@@ -696,7 +717,7 @@ impl<'a> Lower<'a> {
             if matches!(
                 lower.defining(resolved),
                 Some(InstData::Binary {
-                    op: nanorust_ir::BinaryOp::Iadd,
+                    op: nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub,
                     ..
                 })
             ) {
@@ -736,7 +757,7 @@ impl<'a> Lower<'a> {
         for &inst in &cand_insts {
             if let Some(m) = lower.scaled_add_of(inst) {
                 lower.s.inst_flags[inst.index()] |= INST_SCALED_ADD;
-                lower.s.scaled_adds.push((inst.0, m.base, m.index, m.scale, m.disp));
+                lower.s.scaled_adds.push((inst.0, m.base, m.index, m.pre_scale, m.scale, m.disp));
                 if let Some(a) = m.absorb_a {
                     lower.s.inst_flags[a.index()] |= INST_ABSORBED;
                     lower.s.inst_flags[a.index()] &= !INST_SCALED_ADD;
@@ -1407,39 +1428,38 @@ impl<'a> Lower<'a> {
             absorbed_count += 1;
         };
         let mut chain = true;
+        let mut strict_single = true;
         let mut peeled = 0u32;
         while peeled < ADDRESS_FOLD_DEPTH_MAX {
-            let Some((
-                inst,
-                InstData::Binary {
-                    op: nanorust_ir::BinaryOp::Iadd,
-                    args,
-                },
-                single,
-            )) = self.def_of(current)
-            else {
+            let Some((inst, InstData::Binary { op, args }, single)) = self.def_of(current) else {
                 break;
             };
-            let Some((other, imm)) = self
-                .imm32_of(args[1])
-                .map(|imm| (args[0], imm))
-                .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], imm)))
-            else {
+            let delta = match op {
+                nanorust_ir::BinaryOp::Iadd => self
+                    .imm32_of(args[1])
+                    .map(|imm| (args[0], i64::from(imm)))
+                    .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], i64::from(imm)))),
+                nanorust_ir::BinaryOp::Isub => self.imm32_of(args[1]).map(|imm| (args[0], -i64::from(imm))),
+                _ => None,
+            };
+            let Some((other, delta)) = delta else {
                 break;
             };
             if self.folded_load_of(other).is_some() {
                 break;
             }
+            strict_single &= self.use_count(current) == 1;
             chain &= single;
             if chain {
                 absorb(inst);
             }
-            disp += i64::from(imm);
+            disp += delta;
             current = self.body.resolve(other);
             peeled += 1;
         }
         let mut base = current;
         let mut index: Option<(Value, Scale)> = None;
+        let mut pre_scale: Option<Scale> = None;
         if let Some((
             inst,
             InstData::Binary {
@@ -1453,6 +1473,7 @@ impl<'a> Lower<'a> {
             && self.folded_load_of(args[0]).is_none()
             && self.folded_load_of(args[1]).is_none()
         {
+            strict_single &= self.use_count(current) == 1;
             chain &= single;
             if chain {
                 absorb(inst);
@@ -1466,19 +1487,15 @@ impl<'a> Lower<'a> {
                     }) if self.imm32_of(inner[1]).is_some() || self.imm32_of(inner[0]).is_some()
                 );
             let mut chosen = if base_add_right {
-                (args[1], args[0], Scale::S1)
+                (args[1], args[0], None, Scale::S1)
             } else {
-                (args[0], args[1], Scale::S1)
+                (args[0], args[1], None, Scale::S1)
             };
             for (left, right) in [(args[0], args[1]), (args[1], args[0])] {
-                if let Some((
-                    shift,
-                    InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Ishl,
-                        args: shifted,
-                    },
-                    single,
-                )) = self.def_of(right)
+                let Some((shift, InstData::Binary { op, args: shifted }, single)) = self.def_of(right) else {
+                    continue;
+                };
+                if op == nanorust_ir::BinaryOp::Ishl
                     && let Some(amount) = self.const_of(shifted[1])
                     && (1..=3).contains(&amount)
                     && self.const_of(shifted[0]).is_none()
@@ -1487,30 +1504,61 @@ impl<'a> Lower<'a> {
                         absorb(shift);
                     }
                     let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
-                    chosen = (left, shifted[0], scale);
+                    chosen = (left, shifted[0], None, scale);
                     break;
+                }
+                if op == nanorust_ir::BinaryOp::Imul {
+                    let pair = self
+                        .const_of(shifted[1])
+                        .map(|c| (shifted[0], c))
+                        .or_else(|| self.const_of(shifted[0]).map(|c| (shifted[1], c)));
+                    if let Some((idx_val, c)) = pair
+                        && self.const_of(idx_val).is_none()
+                    {
+                        let direct = match c {
+                            2 => Some(Scale::S2),
+                            4 => Some(Scale::S4),
+                            8 => Some(Scale::S8),
+                            _ => None,
+                        };
+                        if let Some(scale) = direct {
+                            if chain && single {
+                                absorb(shift);
+                            }
+                            chosen = (left, idx_val, None, scale);
+                            break;
+                        }
+                        if strict_single
+                            && self.use_count(right) == 1
+                            && matches!(self.value_type(right), Type::I64 | Type::Ptr)
+                            && let Some((ps, scale)) = mul_scale_split(c)
+                        {
+                            if chain && single {
+                                absorb(shift);
+                            }
+                            chosen = (left, idx_val, Some(ps), scale);
+                            break;
+                        }
+                    }
                 }
             }
             base = self.body.resolve(chosen.0);
-            index = Some((self.body.resolve(chosen.1), chosen.2));
+            index = Some((self.body.resolve(chosen.1), chosen.3));
+            pre_scale = chosen.2;
             let mut base_chain = chain;
             while peeled < ADDRESS_FOLD_DEPTH_MAX {
-                let Some((
-                    inst,
-                    InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Iadd,
-                        args,
-                    },
-                    single,
-                )) = self.def_of(base)
-                else {
+                let Some((inst, InstData::Binary { op, args }, single)) = self.def_of(base) else {
                     break;
                 };
-                let Some((other, imm)) = self
-                    .imm32_of(args[1])
-                    .map(|imm| (args[0], imm))
-                    .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], imm)))
-                else {
+                let delta = match op {
+                    nanorust_ir::BinaryOp::Iadd => self
+                        .imm32_of(args[1])
+                        .map(|imm| (args[0], i64::from(imm)))
+                        .or_else(|| self.imm32_of(args[0]).map(|imm| (args[1], i64::from(imm)))),
+                    nanorust_ir::BinaryOp::Isub => self.imm32_of(args[1]).map(|imm| (args[0], -i64::from(imm))),
+                    _ => None,
+                };
+                let Some((other, delta)) = delta else {
                     break;
                 };
                 if self.folded_load_of(other).is_some() {
@@ -1520,7 +1568,7 @@ impl<'a> Lower<'a> {
                 if base_chain {
                     absorb(inst);
                 }
-                disp += i64::from(imm);
+                disp += delta;
                 base = self.body.resolve(other);
                 peeled += 1;
             }
@@ -1529,6 +1577,7 @@ impl<'a> Lower<'a> {
             Ok(disp) => AddressPlan {
                 base,
                 index,
+                pre_scale,
                 disp,
                 absorbed,
                 overflowed: false,
@@ -1536,6 +1585,7 @@ impl<'a> Lower<'a> {
             Err(_) => AddressPlan {
                 base: self.body.resolve(addr),
                 index: None,
+                pre_scale: None,
                 disp: offset,
                 absorbed: [None; ADDRESS_ABSORBED_MAX],
                 overflowed: true,
@@ -1546,7 +1596,23 @@ impl<'a> Lower<'a> {
     pub fn amode(&mut self, addr: Value, offset: i32) -> Lowered<Amode> {
         let plan = self.fold_plan(addr, offset);
         let index = match plan.index {
-            Some((value, scale)) => Some((Reg::Virtual(self.get_one(value)?), scale)),
+            Some((value, scale)) => {
+                let reg = self.get_one(value)?;
+                if let Some(ps) = plan.pre_scale {
+                    let tmp = self.int();
+                    self.push(MInst::Lea {
+                        dst: Reg::Virtual(tmp),
+                        src: Amode::Base {
+                            base: Reg::Virtual(reg),
+                            index: Some((Reg::Virtual(reg), ps)),
+                            disp: 0,
+                        },
+                    });
+                    Some((Reg::Virtual(tmp), scale))
+                } else {
+                    Some((Reg::Virtual(reg), scale))
+                }
+            }
             None => None,
         };
         if let Some(InstData::StackAddr { slot, offset: base }) = self.defining(plan.base).copied()
@@ -2616,7 +2682,7 @@ impl<'a> Lower<'a> {
         let InstData::Load { ty, flags, .. } = self.body.insts[inst.index()] else {
             return false;
         };
-        if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr) {
+        if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
             return false;
         }
         let result = self.body.inst_results(inst)[0];
@@ -2742,8 +2808,82 @@ impl<'a> Lower<'a> {
             }
             return false;
         }
+        if matches!(ty, Type::F32 | Type::F64) {
+            match self.body.insts[user.index()] {
+                InstData::Binary { op, args }
+                    if matches!(
+                        op,
+                        nanorust_ir::BinaryOp::Fadd
+                            | nanorust_ir::BinaryOp::Fsub
+                            | nanorust_ir::BinaryOp::Fmul
+                            | nanorust_ir::BinaryOp::Fdiv
+                    ) =>
+                {
+                    let left = self.body.resolve(args[0]);
+                    let right = self.body.resolve(args[1]);
+                    if self.value_type(left) != ty || left == right {
+                        return false;
+                    }
+                    let commutative = matches!(op, nanorust_ir::BinaryOp::Fadd | nanorust_ir::BinaryOp::Fmul);
+                    let other = if right == loaded {
+                        left
+                    } else if commutative && left == loaded {
+                        right
+                    } else {
+                        return false;
+                    };
+                    return self.folded_load_of(other).is_none();
+                }
+                InstData::Fcmp { cond, args } => {
+                    let left = self.body.resolve(args[0]);
+                    let right = self.body.resolve(args[1]);
+                    if self.value_type(left) != ty || left == right {
+                        return false;
+                    }
+                    let swap = matches!(
+                        cond,
+                        nanorust_ir::FloatCC::Olt | nanorust_ir::FloatCC::Ole | nanorust_ir::FloatCC::Uge | nanorust_ir::FloatCC::Ugt
+                    );
+                    let symmetric = matches!(
+                        cond,
+                        nanorust_ir::FloatCC::Oeq
+                            | nanorust_ir::FloatCC::Une
+                            | nanorust_ir::FloatCC::One
+                            | nanorust_ir::FloatCC::Ueq
+                            | nanorust_ir::FloatCC::Ord
+                            | nanorust_ir::FloatCC::Uno
+                    );
+                    let (a, b) = if swap { (right, left) } else { (left, right) };
+                    let other = if b == loaded {
+                        a
+                    } else if symmetric && a == loaded {
+                        b
+                    } else {
+                        return false;
+                    };
+                    return self.folded_load_of(other).is_none();
+                }
+                _ => return false,
+            }
+        }
         if !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
             return false;
+        }
+        if let InstData::Select { args } = self.body.insts[user.index()] {
+            let cond = self.body.resolve(args[0]);
+            let when_true = self.body.resolve(args[1]);
+            let when_false = self.body.resolve(args[2]);
+            if self.value_type(when_true) != ty || cond == loaded || when_true == when_false {
+                return false;
+            }
+            let other = if when_true == loaded {
+                when_false
+            } else if when_false == loaded {
+                when_true
+            } else {
+                return false;
+            };
+            return self.folded_load_of(other).is_none();
         }
         let InstData::Binary { op, args } = self.body.insts[user.index()] else {
             return false;
@@ -2772,95 +2912,121 @@ impl<'a> Lower<'a> {
         } else {
             return false;
         };
-        self.folded_load_of(other).is_none() && self.imm32_of(other).is_none()
+        if self.folded_load_of(other).is_some() {
+            return false;
+        }
+        if let Some(imm) = self.imm32_of(other) {
+            return op == nanorust_ir::BinaryOp::Imul && !is_cheap_imul(imm);
+        }
+        true
     }
 
     fn scaled_add_of(&self, inst: Inst) -> Option<ScaledAddMatch> {
-        let InstData::Binary {
-            op: nanorust_ir::BinaryOp::Iadd,
-            args,
-        } = self.body.insts[inst.index()]
-        else {
+        let InstData::Binary { op: outer_op, args } = self.body.insts[inst.index()] else {
             return None;
         };
+        if !matches!(outer_op, nanorust_ir::BinaryOp::Iadd | nanorust_ir::BinaryOp::Isub) {
+            return None;
+        }
         let ty = self.value_type(args[0]);
         if (!ty.is_int() && ty != Type::Ptr) || ty == Type::I128 || (self.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
             return None;
         }
-        for (shifted, other) in [(args[1], args[0]), (args[0], args[1])] {
-            let shifted = self.body.resolve(shifted);
-            let other = self.body.resolve(other);
-            let Some((
-                shift,
-                InstData::Binary {
-                    op: nanorust_ir::BinaryOp::Ishl,
-                    args: operands,
-                },
-                _,
-            )) = self.def_of(shifted)
-            else {
-                continue;
-            };
-            let Some(amount) = self.const_of(operands[1]) else {
-                continue;
-            };
-            if !(1..=3).contains(&amount)
-                || self.use_count(shifted) != 1
-                || (self.s.inst_flags[shift.index()] & INST_ABSORBED) != 0
-                || (self.s.val_flags[shifted.index()] & VAL_PLAN_OPERAND) != 0
-                || self.const_of(operands[0]).is_some()
-                || shifted == other
-            {
-                continue;
-            }
-            let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
-            if matches!(ty, Type::I32 | Type::I64 | Type::Ptr)
-                && self.use_count(other) == 1
-                && (self.s.val_flags[other.index()] & VAL_PLAN_OPERAND) == 0
-                && self.s.address_uses[other.index()] == 0
-                && let Some((
-                    base_inst,
-                    InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Iadd,
-                        args: bargs,
-                    },
-                    _,
-                )) = self.def_of(other)
-                && (self.s.inst_flags[base_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) == 0
-            {
-                let pair = if let Some(d) = self.imm32_of(bargs[1]) {
-                    Some((self.body.resolve(bargs[0]), d))
-                } else {
-                    self.imm32_of(bargs[0]).map(|d| (self.body.resolve(bargs[1]), d))
+        if outer_op == nanorust_ir::BinaryOp::Iadd {
+            for (shifted, other) in [(args[1], args[0]), (args[0], args[1])] {
+                let shifted = self.body.resolve(shifted);
+                let other = self.body.resolve(other);
+                let Some((shift, InstData::Binary { op: sop, args: operands }, _)) = self.def_of(shifted) else {
+                    continue;
                 };
-                if let Some((real_base, disp)) = pair
-                    && self.const_of(real_base).is_none()
+                if self.use_count(shifted) != 1
+                    || (self.s.inst_flags[shift.index()] & INST_ABSORBED) != 0
+                    || (self.s.val_flags[shifted.index()] & VAL_PLAN_OPERAND) != 0
+                    || shifted == other
                 {
-                    return Some(ScaledAddMatch {
-                        base: real_base,
-                        index: self.body.resolve(operands[0]),
-                        scale,
-                        disp,
-                        absorb_a: Some(base_inst),
-                        absorb_b: Some(shift),
-                    });
+                    continue;
                 }
+                let scaled = match sop {
+                    nanorust_ir::BinaryOp::Ishl => self
+                        .const_of(operands[1])
+                        .filter(|a| (1..=3).contains(a))
+                        .map(|a| (operands[0], None, [Scale::S1, Scale::S2, Scale::S4, Scale::S8][a as usize])),
+                    nanorust_ir::BinaryOp::Imul => {
+                        let pair = self
+                            .const_of(operands[1])
+                            .map(|c| (operands[0], c))
+                            .or_else(|| self.const_of(operands[0]).map(|c| (operands[1], c)));
+                        pair.and_then(|(idx_val, c)| match c {
+                            2 => Some((idx_val, None, Scale::S2)),
+                            4 => Some((idx_val, None, Scale::S4)),
+                            8 => Some((idx_val, None, Scale::S8)),
+                            _ if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) => {
+                                mul_scale_split(c).map(|(ps, sc)| (idx_val, Some(ps), sc))
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                let Some((idx_val, pre_scale, scale)) = scaled else {
+                    continue;
+                };
+                if self.const_of(idx_val).is_some() {
+                    continue;
+                }
+                if matches!(ty, Type::I32 | Type::I64 | Type::Ptr)
+                    && self.use_count(other) == 1
+                    && (self.s.val_flags[other.index()] & VAL_PLAN_OPERAND) == 0
+                    && self.s.address_uses[other.index()] == 0
+                    && let Some((base_inst, InstData::Binary { op: bop, args: bargs }, _)) = self.def_of(other)
+                    && (self.s.inst_flags[base_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) == 0
+                {
+                    let pair = match bop {
+                        nanorust_ir::BinaryOp::Iadd => self
+                            .imm32_of(bargs[1])
+                            .map(|d| (self.body.resolve(bargs[0]), d))
+                            .or_else(|| self.imm32_of(bargs[0]).map(|d| (self.body.resolve(bargs[1]), d))),
+                        nanorust_ir::BinaryOp::Isub => self
+                            .imm32_of(bargs[1])
+                            .and_then(|d| d.checked_neg().map(|nd| (self.body.resolve(bargs[0]), nd))),
+                        _ => None,
+                    };
+                    if let Some((real_base, disp)) = pair
+                        && self.const_of(real_base).is_none()
+                    {
+                        return Some(ScaledAddMatch {
+                            base: real_base,
+                            index: self.body.resolve(idx_val),
+                            pre_scale,
+                            scale,
+                            disp,
+                            absorb_a: Some(base_inst),
+                            absorb_b: Some(shift),
+                        });
+                    }
+                }
+                if self.const_of(other).is_some() {
+                    continue;
+                }
+                return Some(ScaledAddMatch {
+                    base: other,
+                    index: self.body.resolve(idx_val),
+                    pre_scale,
+                    scale,
+                    disp: 0,
+                    absorb_a: None,
+                    absorb_b: Some(shift),
+                });
             }
-            if self.const_of(other).is_some() {
-                continue;
-            }
-            return Some(ScaledAddMatch {
-                base: other,
-                index: self.body.resolve(operands[0]),
-                scale,
-                disp: 0,
-                absorb_a: None,
-                absorb_b: Some(shift),
-            });
         }
         if matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
-            for (inner_val, disp_val) in [(args[0], args[1]), (args[1], args[0])] {
-                let Some(disp) = self.imm32_of(disp_val) else {
+            let candidates: [(Value, Option<i32>); 2] = if outer_op == nanorust_ir::BinaryOp::Iadd {
+                [(args[0], self.imm32_of(args[1])), (args[1], self.imm32_of(args[0]))]
+            } else {
+                [(args[0], self.imm32_of(args[1]).and_then(i32::checked_neg)), (args[1], None)]
+            };
+            for (inner_val, maybe_disp) in candidates {
+                let Some(disp) = maybe_disp else {
                     continue;
                 };
                 let inner = self.body.resolve(inner_val);
@@ -2876,11 +3042,12 @@ impl<'a> Lower<'a> {
                 if (self.s.inst_flags[inner_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
                 }
-                if let Some((base, index, scale, inner_disp)) = self.scaled_add(inner_inst) {
+                if let Some((base, index, pre_scale, scale, inner_disp)) = self.scaled_add(inner_inst) {
                     if let Some(total) = inner_disp.checked_add(disp) {
                         return Some(ScaledAddMatch {
                             base,
                             index,
+                            pre_scale,
                             scale,
                             disp: total,
                             absorb_a: Some(inner_inst),
@@ -2900,6 +3067,7 @@ impl<'a> Lower<'a> {
                         return Some(ScaledAddMatch {
                             base: b,
                             index: idx,
+                            pre_scale: None,
                             scale: Scale::S1,
                             disp,
                             absorb_a: Some(inner_inst),
@@ -2912,7 +3080,7 @@ impl<'a> Lower<'a> {
         None
     }
 
-    pub fn scaled_add(&self, inst: Inst) -> Option<(Value, Value, Scale, i32)> {
+    pub fn scaled_add(&self, inst: Inst) -> Option<(Value, Value, Option<Scale>, Scale, i32)> {
         if (self.s.inst_flags[inst.index()] & INST_SCALED_ADD) == 0 {
             return None;
         }
@@ -2920,8 +3088,8 @@ impl<'a> Lower<'a> {
             .scaled_adds
             .iter()
             .rev()
-            .find(|&&(id, _, _, _, _)| id == inst.0)
-            .map(|&(_, b, idx, sc, d)| (b, idx, sc, d))
+            .find(|&&(id, _, _, _, _, _)| id == inst.0)
+            .map(|&(_, b, idx, ps, sc, d)| (b, idx, ps, sc, d))
     }
 
     fn operand_vregs(&self, inst: Inst) -> [Option<VReg>; 2] {
@@ -2998,7 +3166,7 @@ impl<'a> Lower<'a> {
     }
 
     pub fn sunk_add_preserves_flags(&self, inst: Inst) -> bool {
-        if let Some((base, index, _, _)) = self.scaled_add(inst) {
+        if let Some((base, index, _, _, _)) = self.scaled_add(inst) {
             return !self.is_remat(base) && !self.is_remat(index);
         }
         let InstData::Binary { args, .. } = self.body.insts[inst.index()] else {

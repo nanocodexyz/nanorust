@@ -130,6 +130,11 @@ pub enum MInst {
         left: Reg,
         bit: u8,
     },
+    Bt {
+        width: Width,
+        left: Reg,
+        bit: Reg,
+    },
     BitImm {
         op: BitImmOp,
         width: Width,
@@ -218,6 +223,12 @@ pub enum MInst {
         src: Reg,
         imm: i32,
     },
+    ImulMemImm {
+        width: Width,
+        dst: Reg,
+        src: Amode,
+        imm: i32,
+    },
     SignExtendAccumulator {
         width: Width,
     },
@@ -230,6 +241,12 @@ pub enum MInst {
         width: Width,
         dst: Reg,
         src: Reg,
+    },
+    CmovMem {
+        cond: Cond,
+        width: Width,
+        dst: Reg,
+        src: Amode,
     },
     BitScan {
         op: BitCountOp,
@@ -293,6 +310,12 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    SseMem {
+        op: SseOp,
+        precision: Precision,
+        dst: Reg,
+        src: Amode,
+    },
     FloatLoad {
         precision: Precision,
         dst: Reg,
@@ -317,6 +340,11 @@ pub enum MInst {
         precision: Precision,
         left: Reg,
         right: Reg,
+    },
+    UcomiMem {
+        precision: Precision,
+        left: Reg,
+        right: Amode,
     },
     CvtIntToFloat {
         width: Width,
@@ -460,13 +488,25 @@ impl MInst {
                 src.visit(f);
                 f(dst, Def);
             }
-            MInst::ImulMem { dst, src, .. } => {
+            MInst::ImulMem { dst, src, .. } | MInst::CmovMem { dst, src, .. } | MInst::SseMem { dst, src, .. } => {
                 f(dst, Mod);
                 src.visit(f);
+            }
+            MInst::ImulMemImm { dst, src, .. } => {
+                src.visit(f);
+                f(dst, Def);
             }
             MInst::Test { left, right, .. } => {
                 f(left, Use);
                 f(right, Use);
+            }
+            MInst::Bt { left, bit, .. } => {
+                f(left, Use);
+                f(bit, Use);
+            }
+            MInst::UcomiMem { left, right, .. } => {
+                f(left, Use);
+                right.visit(f);
             }
             MInst::TestImm { left, .. } | MInst::BtImm { left, .. } => f(left, Use),
             MInst::BitImm { dst, .. } => f(dst, Mod),
