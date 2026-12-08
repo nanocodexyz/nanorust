@@ -1,0 +1,19 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "choose"
+; CHECK: block0:
+; CHECK-NEXT: [[RESULT:v[0-9]+]] = iconst.i64 17
+; CHECK-NEXT: return [[RESULT]]
+; CHECK-NEXT: }
+func f0 "choose" export default c () -> (i64) {
+block0:
+    v0 = iconst.i8 1
+    brif v0, block1, block2
+block1:
+    v1 = iconst.i64 17
+    return v1
+block2:
+    v2 = iconst.i64 23
+    return v2
+}

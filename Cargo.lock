@@ -126,6 +126,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-ir-cli"
+version = "0.1.0"
+dependencies = [
+ "nanorust-backend",
+ "nanorust-ir",
+ "nanorust-opt",
+]
+
+[[package]]
 name = "nanorust-jit"
 version = "0.1.0"
 dependencies = [
