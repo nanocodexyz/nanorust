@@ -716,8 +716,14 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 }
                             }
                         }
-                        if ty.is_int()
-                            && ty != Type::Ptr
+                        let sub_int_ty = match ty {
+                            Type::Ptr => Some(Type::I64),
+                            Type::F64 => Some(Type::I64),
+                            Type::F32 => Some(Type::I32),
+                            _ if ty.is_int() => Some(ty),
+                            _ => None,
+                        };
+                        if let Some(extract_ty) = sub_int_ty
                             && let Some(entry) = st
                                 .cur_avail
                                 .iter()
@@ -735,8 +741,8 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                             let src = repl.get(entry.value);
                             if body.value_type(src) == entry.ty {
                                 let delta = (loc.offset - entry.loc.offset) as u32;
-                                let forwarded = if let Some(imm) = iconst_of(body, src) {
-                                    crate::util::iconst(body, &mut out, ty, (imm >> (delta * 8)) & ty.mask())
+                                let raw_bits = if let Some(imm) = iconst_of(body, src) {
+                                    crate::util::iconst(body, &mut out, extract_ty, (imm >> (delta * 8)) & extract_ty.mask())
                                 } else {
                                     let shifted = if delta == 0 {
                                         src
@@ -757,8 +763,22 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                         &mut out,
                                         InstData::Cast {
                                             op: CastOp::Trunc,
-                                            to: ty,
+                                            to: extract_ty,
                                             arg: shifted,
+                                        },
+                                        extract_ty,
+                                    )
+                                };
+                                let forwarded = if extract_ty == ty {
+                                    raw_bits
+                                } else {
+                                    crate::util::new_value(
+                                        body,
+                                        &mut out,
+                                        InstData::Cast {
+                                            op: CastOp::Bitcast,
+                                            to: ty,
+                                            arg: raw_bits,
                                         },
                                         ty,
                                     )
@@ -819,15 +839,36 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                             changed = true;
                             continue;
                         }
-                        let mut killed_store: Option<Inst> = None;
+                        let safe_cover = matches!(
+                            loc.root,
+                            crate::alias::Root::Slot(s)
+                                if loc.offset >= 0
+                                    && (loc.offset as u64)
+                                        .checked_add(u64::from(loc.size))
+                                        .is_some_and(|end| end <= u64::from(body.slots[s as usize].size))
+                        );
+                        let loc_end = loc.offset.checked_add(i64::from(loc.size));
+                        let mut killed: [Option<Inst>; 8] = [None; 8];
+                        let mut killed_len = 0usize;
                         st.cur_avail.retain(|entry| {
-                            if entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset && entry.store.is_some() {
-                                killed_store = entry.store;
+                            let exact = entry.ty == ty && entry.loc.root == loc.root && entry.loc.offset == loc.offset;
+                            let covered = safe_cover
+                                && entry.loc.root == loc.root
+                                && entry.loc.offset >= loc.offset
+                                && loc_end
+                                    .is_some_and(|le| entry.loc.offset.checked_add(i64::from(entry.loc.size)).is_some_and(|ee| ee <= le));
+                            if (exact || covered)
+                                && let Some(s) = entry.store
+                            {
+                                if killed_len < killed.len() {
+                                    killed[killed_len] = Some(s);
+                                    killed_len += 1;
+                                }
                                 return false;
                             }
                             memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, loc)
                         });
-                        if let Some(dead) = killed_store {
+                        for dead in killed.into_iter().take(killed_len).flatten() {
                             st.dead_stores.push(dead);
                             changed = true;
                         }
@@ -880,6 +921,71 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 } else {
                                     block_had_unknown = true;
                                 }
+                                let mut fwd_avail: [Option<Avail>; 16] = [None; 16];
+                                let mut fwd_avail_len = 0usize;
+                                let mut fwd_memset: [Option<MemsetAvail>; 4] = [None; 4];
+                                let mut fwd_memset_len = 0usize;
+                                let src_loc = if !is_set {
+                                    let (sroot, sbase) = root_of(body, args[1], 0);
+                                    let src = Loc {
+                                        root: sroot,
+                                        offset: sbase,
+                                        size: len as u32,
+                                    };
+                                    if len > 0
+                                        && let Some(src_end) = src.offset.checked_add(i64::from(src.size))
+                                    {
+                                        for entry in &st.cur_avail {
+                                            if entry.loc.root == src.root
+                                                && entry.loc.offset >= src.offset
+                                                && entry
+                                                    .loc
+                                                    .offset
+                                                    .checked_add(i64::from(entry.loc.size))
+                                                    .is_some_and(|e_end| e_end <= src_end)
+                                                && let Some(new_off) = dst.offset.checked_add(entry.loc.offset - src.offset)
+                                                && fwd_avail_len < fwd_avail.len()
+                                            {
+                                                fwd_avail[fwd_avail_len] = Some(Avail {
+                                                    ty: entry.ty,
+                                                    value: entry.value,
+                                                    loc: Loc {
+                                                        root: dst.root,
+                                                        offset: new_off,
+                                                        size: entry.loc.size,
+                                                    },
+                                                    store: None,
+                                                });
+                                                fwd_avail_len += 1;
+                                            }
+                                        }
+                                        for ms in &st.cur_memsets {
+                                            if ms.loc.root == src.root
+                                                && let Some(ms_end) = ms.loc.offset.checked_add(i64::from(ms.loc.size))
+                                            {
+                                                let lo = ms.loc.offset.max(src.offset);
+                                                let hi = ms_end.min(src_end);
+                                                if lo < hi
+                                                    && let Some(new_off) = dst.offset.checked_add(lo - src.offset)
+                                                    && fwd_memset_len < fwd_memset.len()
+                                                {
+                                                    fwd_memset[fwd_memset_len] = Some(MemsetAvail {
+                                                        loc: Loc {
+                                                            root: dst.root,
+                                                            offset: new_off,
+                                                            size: (hi - lo) as u32,
+                                                        },
+                                                        byte: ms.byte,
+                                                    });
+                                                    fwd_memset_len += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(src)
+                                } else {
+                                    None
+                                };
                                 st.cur_avail
                                     .retain(|entry| memory.is_readonly_data(entry.loc) || !memory.may_alias(entry.loc, dst));
                                 st.cur_memsets.retain(|entry| !memory.may_alias(entry.loc, dst));
@@ -895,17 +1001,20 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                         byte: byte as u8,
                                     });
                                 }
-                                if !is_set {
-                                    let (root, base) = root_of(body, args[1], 0);
-                                    let src = Loc {
-                                        root,
-                                        offset: base,
-                                        size: len as u32,
-                                    };
+                                if let Some(src) = src_loc {
                                     for entry in st.cur_avail.iter_mut() {
                                         if memory.may_alias(entry.loc, src) {
                                             entry.store = None;
                                         }
+                                    }
+                                    for entry in fwd_avail.into_iter().take(fwd_avail_len).flatten() {
+                                        push_avail(&mut st.cur_avail, entry);
+                                    }
+                                    for ms in fwd_memset.into_iter().take(fwd_memset_len).flatten() {
+                                        if st.cur_memsets.len() >= MEMSET_AVAIL_MAX {
+                                            st.cur_memsets.remove(0);
+                                        }
+                                        st.cur_memsets.push(ms);
                                     }
                                 }
                             }

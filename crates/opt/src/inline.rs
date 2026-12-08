@@ -472,6 +472,12 @@ pub fn compute_nounwind(module: &Module) -> Vec<bool> {
 }
 
 pub fn simplify_invokes(body: &mut Body, resume: Option<FuncId>, nounwind: &[bool]) -> bool {
+    if !body.layout.iter().any(|&b| {
+        body.terminator(b)
+            .is_some_and(|t| matches!(body.insts[t.index()], InstData::Invoke { .. }))
+    }) {
+        return false;
+    }
     let mut changed = false;
     for block in body.layout.clone() {
         let Some(term) = body.terminator(block) else {
@@ -502,7 +508,27 @@ pub fn simplify_invokes(body: &mut Body, resume: Option<FuncId>, nounwind: &[boo
     changed
 }
 
+fn module_has_invoke(module: &Module) -> bool {
+    for function in &module.funcs {
+        let Some(body) = &function.body else {
+            continue;
+        };
+        for &block in &body.layout {
+            if body
+                .terminator(block)
+                .is_some_and(|t| matches!(body.insts[t.index()], InstData::Invoke { .. }))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn lower_nounwind_invokes(module: &mut Module) -> bool {
+    if !module_has_invoke(module) {
+        return false;
+    }
     let nounwind = compute_nounwind(module);
     let resume = resume_func(module);
     let mut any = false;
@@ -521,6 +547,30 @@ pub fn lower_nounwind_invokes(module: &mut Module) -> bool {
         }
     }
     any
+}
+
+pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module) -> (bool, Vec<bool>) {
+    let nounwind = compute_nounwind(module);
+    if !module_has_invoke(module) {
+        return (false, nounwind);
+    }
+    let resume = resume_func(module);
+    let mut any = false;
+    for function in &mut module.funcs {
+        let Some(body) = &mut function.body else {
+            continue;
+        };
+        if is_stub(body) {
+            continue;
+        }
+        if simplify_invokes(body, resume, &nounwind) {
+            crate::dce::run(body);
+            crate::cfgopt::run(body);
+            crate::compact::run(body);
+            any = true;
+        }
+    }
+    if any { (true, compute_nounwind(module)) } else { (false, nounwind) }
 }
 
 fn has_any_call(body: &Body) -> bool {
@@ -1224,9 +1274,23 @@ fn inline_into(
     let mut reachable = reachable_blocks(body);
     let mut in_loop = loop_blocks(body);
     let mut scc_inlined = 0usize;
-    let mut work: Vec<Block> = body.layout.clone();
+    let mut work: Vec<Block> = Vec::with_capacity(body.layout.len());
+    for &b in body.layout.iter().rev() {
+        if body.blocks[b.index()].cold {
+            work.push(b);
+        }
+    }
+    for &b in body.layout.iter().rev() {
+        if !body.blocks[b.index()].cold && !in_loop.get(b.index()).copied().unwrap_or(false) {
+            work.push(b);
+        }
+    }
+    for &b in body.layout.iter().rev() {
+        if !body.blocks[b.index()].cold && in_loop.get(b.index()).copied().unwrap_or(false) {
+            work.push(b);
+        }
+    }
     let mut layout_after: Vec<Vec<Block>> = Vec::new();
-    work.reverse();
     while let Some(block) = work.pop() {
         if !reachable.get(block.index()).copied().unwrap_or(false) {
             continue;
@@ -1309,15 +1373,43 @@ fn inline_into(
     if did_inline {
         let old_layout = std::mem::take(&mut body.layout);
         let mut new_layout: Vec<Block> = Vec::with_capacity(body.blocks.len());
+        let mut cold_roots: Vec<Block> = Vec::new();
         let mut stack: Vec<Block> = Vec::with_capacity(old_layout.len());
         for &root in old_layout.iter().rev() {
             stack.push(root);
         }
         while let Some(b) = stack.pop() {
             new_layout.push(b);
+            let parent_cold = body.blocks[b.index()].cold;
             if let Some(children) = layout_after.get(b.index()) {
-                for &child in children.iter().rev() {
-                    stack.push(child);
+                if !parent_cold {
+                    for &child in children {
+                        if body.blocks[child.index()].cold {
+                            cold_roots.push(child);
+                        }
+                    }
+                    for &child in children.iter().rev() {
+                        if !body.blocks[child.index()].cold {
+                            stack.push(child);
+                        }
+                    }
+                } else {
+                    for &child in children.iter().rev() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        if !cold_roots.is_empty() {
+            for &root in cold_roots.iter().rev() {
+                stack.push(root);
+            }
+            while let Some(b) = stack.pop() {
+                new_layout.push(b);
+                if let Some(children) = layout_after.get(b.index()) {
+                    for &child in children.iter().rev() {
+                        stack.push(child);
+                    }
                 }
             }
         }

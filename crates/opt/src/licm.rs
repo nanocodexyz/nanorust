@@ -1214,92 +1214,127 @@ fn forward_loop_loads(
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
     let header_insts = body.blocks[lp.header.index()].insts.clone();
-    let mut removed: Vec<Inst> = Vec::new();
+    let header_has_mem_write = header_insts.iter().any(|i| {
+        matches!(
+            body.insts[i.index()],
+            InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }
+        )
+    });
+    let mut scan_blocks: Vec<Block> = Vec::with_capacity(2);
+    scan_blocks.push(lp.header);
+    if !header_has_mem_write {
+        for &b in &lp.blocks {
+            if b != lp.header && !body.blocks[b.index()].cold && cfg.edges_in[b.index()] == 1 && cfg.preds(b)[0] == lp.header {
+                scan_blocks.push(b);
+            }
+        }
+    }
+    let mut removed: Vec<(Block, Inst)> = Vec::new();
     let mut pairs: Vec<(Value, Value)> = Vec::new();
-    let mut saw_trap = false;
-    for &inst in &header_insts {
-        let data = body.insts[inst.index()];
-        if let InstData::Load { ty, flags, offset, addr } = data
-            && !flags.volatile
-            && invariant(addr)
-        {
-            let (root, base) = root_of(body, addr, i64::from(offset));
-            let dereferenceable = match root {
-                Root::Value(value) => params.iter().zip(noalias).any(|(param, facts)| {
-                    *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
-                }),
-                Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
-                _ => false,
-            };
-            if saw_trap && !dereferenceable {
-                continue;
-            }
-            let loc = Loc {
-                root,
-                offset: base,
-                size: ty.bytes(),
-            };
-            if has_calls && memory.call_clobbers(loc) {
-                continue;
-            }
-            let mut matched_store: Option<(Block, Value)> = None;
-            let mut ok = true;
-            for &(sblock, _, sloc, sty, sval) in &stores {
-                if !memory.may_alias(loc, sloc) {
+    let mut promoted: Vec<(Loc, Type, Value)> = Vec::new();
+    for &scan_block in &scan_blocks {
+        let block_insts = if scan_block == lp.header {
+            header_insts.clone()
+        } else {
+            body.blocks[scan_block.index()].insts.clone()
+        };
+        let mut saw_trap = scan_block != lp.header;
+        for (load_pos, &inst) in block_insts.iter().enumerate() {
+            let data = body.insts[inst.index()];
+            if let InstData::Load { ty, flags, offset, addr } = data
+                && !flags.volatile
+                && invariant(addr)
+            {
+                let (root, base) = root_of(body, addr, i64::from(offset));
+                let dereferenceable = match root {
+                    Root::Value(value) => params.iter().zip(noalias).any(|(param, facts)| {
+                        *param == value && facts.is_some_and(|bytes| base >= 0 && base + i64::from(ty.bytes()) <= i64::from(bytes))
+                    }),
+                    Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size),
+                    _ => false,
+                };
+                if saw_trap && !dereferenceable {
                     continue;
                 }
-                if sloc.root == loc.root && sloc.offset == loc.offset && sty == ty && matched_store.is_none() {
-                    matched_store = Some((sblock, sval));
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let Some((sblock, sval)) = matched_store else {
-                continue;
-            };
-            if !cfg.dominates(sblock, latch) {
-                continue;
-            }
-            if sblock == lp.header {
-                let load_pos = header_insts.iter().position(|i| *i == inst).unwrap();
-                let store_pos = header_insts
+                let loc = Loc {
+                    root,
+                    offset: base,
+                    size: ty.bytes(),
+                };
+                if let Some(&(_, _, existing_phi)) = promoted
                     .iter()
-                    .position(|i| matches!(body.insts[i.index()], InstData::Store { .. }) && stores.iter().any(|(_, si, _, _, _)| si == i))
-                    .unwrap_or(usize::MAX);
-                if store_pos < load_pos {
+                    .find(|&&(ploc, pty, _)| ploc.root == loc.root && ploc.offset == loc.offset && pty == ty)
+                {
+                    let old_val = body.inst_results(inst)[0];
+                    removed.push((scan_block, inst));
+                    pairs.push((old_val, existing_phi));
                     continue;
                 }
+                if has_calls && memory.call_clobbers(loc) {
+                    continue;
+                }
+                let mut matched_store: Option<(Block, Inst, Value)> = None;
+                let mut ok = true;
+                for &(sblock, sinst, sloc, sty, sval) in &stores {
+                    if !memory.may_alias(loc, sloc) {
+                        continue;
+                    }
+                    if sloc.root == loc.root && sloc.offset == loc.offset && sty == ty && matched_store.is_none() {
+                        matched_store = Some((sblock, sinst, sval));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+                let Some((sblock, sinst, sval)) = matched_store else {
+                    continue;
+                };
+                if !cfg.dominates(sblock, latch) {
+                    continue;
+                }
+                if sblock == scan_block {
+                    let store_pos = block_insts.iter().position(|&i| i == sinst).unwrap_or(usize::MAX);
+                    if store_pos < load_pos {
+                        continue;
+                    }
+                } else if scan_block != lp.header && sblock == lp.header {
+                    continue;
+                }
+                let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+                let init = body.append_inst(pre, InstData::Load { ty, flags, offset, addr }, &[ty]);
+                let init_val = body.inst_results(init)[0];
+                body.blocks[pre.index()].insts.push(term);
+                let phi = body.append_block_param(lp.header, ty);
+                let mut pre_args = body.block_call_args(pre_call).to_vec();
+                pre_args.push(init_val);
+                set_call(body, pre_call, lp.header, &pre_args);
+                let mut latch_args = body.block_call_args(latch_call).to_vec();
+                latch_args.push(sval);
+                set_call(body, latch_call, lp.header, &latch_args);
+                let old_val = body.inst_results(inst)[0];
+                removed.push((scan_block, inst));
+                pairs.push((old_val, phi));
+                promoted.push((loc, ty, phi));
             }
-            let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
-            let init = body.append_inst(pre, InstData::Load { ty, flags, offset, addr }, &[ty]);
-            let init_val = body.inst_results(init)[0];
-            body.blocks[pre.index()].insts.push(term);
-            let phi = body.append_block_param(lp.header, ty);
-            let mut pre_args = body.block_call_args(pre_call).to_vec();
-            pre_args.push(init_val);
-            set_call(body, pre_call, lp.header, &pre_args);
-            let mut latch_args = body.block_call_args(latch_call).to_vec();
-            latch_args.push(sval);
-            set_call(body, latch_call, lp.header, &latch_args);
-            let old_val = body.inst_results(inst)[0];
-            removed.push(inst);
-            pairs.push((old_val, phi));
-        }
-        if matches!(data, InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }) {
-            break;
-        }
-        if can_trap(body, &data) {
-            saw_trap = true;
+            if matches!(data, InstData::Store { .. } | InstData::Call { .. } | InstData::Invoke { .. }) {
+                break;
+            }
+            if can_trap(body, &data) {
+                saw_trap = true;
+            }
         }
     }
     if pairs.is_empty() {
         return false;
     }
-    body.blocks[lp.header.index()].insts.retain(|i| !removed.contains(i));
+    for &scan_block in &scan_blocks {
+        body.blocks[scan_block.index()]
+            .insts
+            .retain(|i| !removed.iter().any(|&(b, ri)| b == scan_block && ri == *i));
+    }
     let mut repl = crate::util::Repl::new(body);
     for (old_val, phi) in pairs {
         repl.set(old_val, phi);
@@ -1446,7 +1481,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], 
                 }
                 let tid = if let Some(pos) = targets.iter().position(|&(i, k)| i == iv_idx && k == s) {
                     pos
-                } else if targets.len() < 2 {
+                } else if targets.len() < 4 && header_params.len() + targets.len() < 14 {
                     let pos = targets.len();
                     targets.push((iv_idx, s));
                     pos

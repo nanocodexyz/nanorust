@@ -497,9 +497,8 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         enter(&module.func(func).name);
         early(module, func, body, &mut Quiet, &noalias, resume, nounwind);
     });
-    inline::lower_nounwind_invokes(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
-    let late_nounwind = inline::compute_nounwind(module);
     let late_readonly = alias::compute_readonly(module);
     after_inline();
     let mut bodies: Vec<Option<Body>> = module.funcs.iter_mut().map(|function| function.body.take()).collect();
@@ -551,9 +550,8 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
         enter(&module.func(func).name);
         early(module, func, body, observer, &noalias, resume, nounwind);
     });
-    inline::lower_nounwind_invokes(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
     inline::strip_dead_locals(module);
-    let late_nounwind = inline::compute_nounwind(module);
     let late_readonly = alias::compute_readonly(module);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
