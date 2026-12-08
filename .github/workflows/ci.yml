@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: LLVM lit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install LLVM test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y llvm-18 llvm-18-tools
+          mkdir -p "$RUNNER_TEMP/ui-bin"
+          cat > "$RUNNER_TEMP/ui-bin/lit" <<'SCRIPT'
+          #!/usr/bin/env bash
+          exec python3 /usr/lib/llvm-18/build/utils/lit/lit.py "$@"
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/ui-bin/lit"
+          printf '%s\n' "$RUNNER_TEMP/ui-bin" /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+
+      - name: Install pinned Rust toolchain
+        run: rustc --version
+
+      - name: Run UI tests
+        run: scripts/ui
+
+  clippy:
+    name: Formatting and Clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint workspace
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+
+  simulator:
+    name: Simulator and canaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install simulator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y llvm-18 llvm-18-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          printf '%s\n' /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          rustc --version
+          rustup target add aarch64-unknown-linux-gnu
+
+      - name: Build release workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Run simulator sweep and canaries
+        run: bin/nanorust-sim/sweep.sh
+
+  jit:
+    name: JIT verification
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build JIT verifier
+        run: cargo build --locked --release -p nanorust-jit-cli
+
+      - name: Verify JIT
+        run: RUSTC="$(rustup which rustc)" target/release/nanorust-jit verify
