@@ -125,8 +125,7 @@ impl LocalAllocator {
         out.operand_starts.clear();
         out.operand_pregs.clear();
         self.used_mask = 0;
-        self.collect(func);
-        self.scan_blocks(func);
+        self.collect_and_scan(func);
         self.next_slot = 0;
         self.free_slots.clear();
         if self.any_global {
@@ -146,43 +145,9 @@ impl LocalAllocator {
         for block in 0..func.blocks.len() as u32 {
             self.allocate_block(func, env, block, out);
         }
-        if out.operand_starts.capacity() < self.starts.len() {
-            out.operand_starts.reserve(self.starts.len());
-        }
-        out.operand_starts.extend_from_slice(&self.starts);
+        std::mem::swap(&mut out.operand_starts, &mut self.starts);
         out.spill_slots = self.next_slot;
         out.used.0 = self.used_mask;
-    }
-
-    fn collect<I: MachInst>(&mut self, func: &MachFunction<I>) {
-        let inst_count = func.insts.len();
-        self.operands.clear();
-        if self.operands.capacity() < inst_count.saturating_mul(3) {
-            self.operands.reserve(inst_count.saturating_mul(3));
-        }
-        self.starts.clear();
-        if self.starts.capacity() < inst_count + 1 {
-            self.starts.reserve(inst_count + 1);
-        }
-        for inst in &func.insts {
-            self.starts.push(self.operands.len() as u32);
-            inst.collect_operands(&mut self.operands);
-        }
-        self.starts.push(self.operands.len() as u32);
-        let vregs = func.vreg_classes.len();
-        reset(&mut self.vregs, vregs, LocalVReg::EMPTY);
-        reset(&mut self.block_has_phys, func.blocks.len(), false);
-        if func.blocks.len() > 1 {
-            reset(&mut self.sole_pred, func.blocks.len(), NONE);
-        } else {
-            self.sole_pred.clear();
-        }
-        self.touched = PRegSet::EMPTY;
-        self.calls = false;
-        self.any_global = false;
-        self.any_phys_or_clobber = false;
-        self.pressure = 0;
-        self.reserved = PRegSet::EMPTY;
     }
 
     #[inline(always)]
@@ -247,8 +212,31 @@ impl LocalAllocator {
         }
     }
 
-    fn scan_blocks<I: MachInst>(&mut self, func: &MachFunction<I>) {
+    fn collect_and_scan<I: MachInst>(&mut self, func: &MachFunction<I>) {
+        let inst_count = func.insts.len();
+        self.operands.clear();
+        if self.operands.capacity() < inst_count.saturating_mul(3) {
+            self.operands.reserve(inst_count.saturating_mul(3));
+        }
+        self.starts.clear();
+        if self.starts.capacity() < inst_count + 1 {
+            self.starts.reserve(inst_count + 1);
+        }
+        let vregs = func.vreg_classes.len();
+        reset(&mut self.vregs, vregs, LocalVReg::EMPTY);
+        reset(&mut self.block_has_phys, func.blocks.len(), false);
         let multi_block = func.blocks.len() > 1;
+        if multi_block {
+            reset(&mut self.sole_pred, func.blocks.len(), NONE);
+        } else {
+            self.sole_pred.clear();
+        }
+        self.touched = PRegSet::EMPTY;
+        self.calls = false;
+        self.any_global = false;
+        self.any_phys_or_clobber = false;
+        self.pressure = 0;
+        self.reserved = PRegSet::EMPTY;
         for (index, block) in func.blocks.iter().enumerate() {
             let index = index as u32;
             for param in func.block_params(index) {
@@ -260,13 +248,16 @@ impl LocalAllocator {
             let mut block_has_phys = false;
             let mut max_operands = 0usize;
             for inst in block.insts_start..block.insts_end {
-                let first = self.starts[inst as usize] as usize;
-                let last = self.starts[inst as usize + 1] as usize;
+                let first = self.operands.len();
+                self.starts.push(first as u32);
+                let machine = &func.insts[inst as usize];
+                machine.collect_operands(&mut self.operands);
+                let last = self.operands.len();
                 let count = last - first;
                 if count > max_operands {
                     max_operands = count;
                 }
-                let clobbers = func.insts[inst as usize].clobbers();
+                let clobbers = machine.clobbers();
                 if !clobbers.is_empty() {
                     self.calls = true;
                     self.touched.0 |= clobbers.0;
@@ -309,7 +300,11 @@ impl LocalAllocator {
                     let mut defined = PRegSet::EMPTY;
                     let mut used = PRegSet::EMPTY;
                     let first = self.starts[inst as usize] as usize;
-                    let last = self.starts[inst as usize + 1] as usize;
+                    let last = if inst + 1 < block.insts_end {
+                        self.starts[inst as usize + 1] as usize
+                    } else {
+                        self.operands.len()
+                    };
                     for &operand in &self.operands[first..last] {
                         if let Reg::Physical(preg) = operand.reg {
                             match operand.kind {
@@ -331,6 +326,7 @@ impl LocalAllocator {
                 }
             }
         }
+        self.starts.push(self.operands.len() as u32);
     }
 
     #[inline(always)]
