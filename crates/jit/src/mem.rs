@@ -30,6 +30,7 @@ static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new()
 const SC_PAGESIZE: i32 = 30;
 const SYS_MEMFD_CREATE: i64 = 319;
 const MFD_CLOEXEC: u32 = 1;
+const INITIAL_CODE_SLAB_BYTES: usize = 64 * 1024;
 const CODE_SLAB_BYTES: usize = 256 * 1024;
 const RW_BUMP_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -353,7 +354,12 @@ impl Arena {
 
     fn alloc_dual_slab(&mut self, min_bytes: usize) -> Result<bool, JitError> {
         let page = self.page_bytes;
-        let slab_len = min_bytes.max(CODE_SLAB_BYTES).next_multiple_of(page);
+        let min_slab = if self.slabs.is_empty() {
+            INITIAL_CODE_SLAB_BYTES
+        } else {
+            CODE_SLAB_BYTES
+        };
+        let slab_len = min_bytes.max(min_slab).next_multiple_of(page);
         let start = self.used_bytes.next_multiple_of(page);
         if start.checked_add(slab_len).is_none_or(|end| end > self.capacity_bytes) {
             return Err(JitError::ArenaExhausted {

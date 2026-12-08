@@ -1201,6 +1201,334 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
     })
 }
 
+struct SingleParseScratch {
+    sections: Vec<ParsedSection>,
+    symbols: Vec<CompactSym>,
+    rela_for_sec: Vec<u32>,
+    extra_rela_secs: Vec<(u32, u32)>,
+    rela_secs: Vec<u32>,
+    groups: Vec<CompactGroup>,
+}
+
+impl SingleParseScratch {
+    fn new() -> Self {
+        Self {
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            rela_for_sec: Vec::new(),
+            extra_rela_secs: Vec::new(),
+            rela_secs: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SINGLE_PARSE_SCRATCH: std::cell::RefCell<SingleParseScratch> = std::cell::RefCell::new(SingleParseScratch::new());
+}
+
+fn load_single_object_compact(data: &[u8], custom_symbols: &BTreeMap<String, usize>, patchable: bool) -> Result<ElfModule, JitError> {
+    SINGLE_PARSE_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let parsed = parse_elf(data)?;
+            let unit = [LoadUnit {
+                bytes: data,
+                parsed: ParsedRef::Owned(&parsed),
+                live_secs: None,
+            }];
+            return ElfModule::load_units_ext(&unit, &[], custom_symbols, patchable);
+        };
+        let meta = parse_elf_compact_into(data, &mut scratch)?;
+        let unit = [LoadUnit {
+            bytes: data,
+            parsed: ParsedRef::Compact {
+                sections: &scratch.sections,
+                symbols: &scratch.symbols,
+                first_global: meta.first_global,
+                strtab: meta.strtab,
+                rela_for_sec: &scratch.rela_for_sec,
+                extra_rela_secs: &scratch.extra_rela_secs,
+                rela_secs: &scratch.rela_secs,
+                groups: &scratch.groups,
+                sec_syms_off: &[],
+                sec_syms_idx: &[],
+                sec_local_off: &[],
+                sec_local_idx: &[],
+                has_common: meta.has_common,
+                has_abs: meta.has_abs,
+                eh_frame_sec: meta.eh_frame_sec,
+            },
+            live_secs: None,
+        }];
+        ElfModule::load_units_ext(&unit, &[], custom_symbols, patchable)
+    })
+}
+
+struct CompactParseMeta<'a> {
+    first_global: usize,
+    strtab: &'a [u8],
+    has_common: bool,
+    has_abs: bool,
+    eh_frame_sec: Option<u32>,
+}
+
+fn parse_elf_compact_into<'a>(data: &'a [u8], scratch: &mut SingleParseScratch) -> Result<CompactParseMeta<'a>, JitError> {
+    if data.len() < 64 || data[0..4] != ELF_MAGIC {
+        return Err(elf_err("bad ELF magic"));
+    }
+    if read_u8(data, 4)? != ELFCLASS64 || read_u8(data, 5)? != ELFDATA2LSB {
+        return Err(elf_err("expected ELF64 little-endian"));
+    }
+    if read_u16(data, 16)? != ET_REL {
+        return Err(elf_err("expected relocatable ELF ET_REL"));
+    }
+    if read_u16(data, 18)? != EM_X86_64 {
+        return Err(elf_err("expected EM_X86_64 ELF"));
+    }
+    let shoff = read_u64(data, 40)? as usize;
+    let shentsize = read_u16(data, 58)? as usize;
+    if shentsize < 64 {
+        return Err(elf_err("invalid section header size"));
+    }
+    let mut shnum = read_u16(data, 60)? as usize;
+    if shnum == 0 && shoff != 0 {
+        shnum = read_u64(data, shoff + 32)? as usize;
+    }
+    let mut shstrndx = u32::from(read_u16(data, 62)?);
+    if shstrndx == SHN_XINDEX && shoff != 0 {
+        shstrndx = read_u32(data, shoff + 40)?;
+    }
+    let sh_total = shnum
+        .checked_mul(shentsize)
+        .and_then(|bytes| shoff.checked_add(bytes))
+        .ok_or_else(|| elf_err("ELF section header table overflow"))?;
+    let sh_table = data
+        .get(shoff..sh_total)
+        .ok_or_else(|| elf_err("truncated ELF section header table"))?;
+    let shstrtab = if (shstrndx as usize) < shnum {
+        let sh = &sh_table[(shstrndx as usize) * shentsize..(shstrndx as usize + 1) * shentsize];
+        let off = u64::from_le_bytes(sh[24..32].try_into().expect("u64")) as usize;
+        let sz = u64::from_le_bytes(sh[32..40].try_into().expect("u64")) as usize;
+        let end = off.checked_add(sz).ok_or_else(|| elf_err("shstrtab overflow"))?;
+        data.get(off..end).ok_or_else(|| elf_err("shstrtab out of bounds"))?
+    } else {
+        &[]
+    };
+    scratch.sections.clear();
+    scratch.sections.reserve(shnum);
+    scratch.symbols.clear();
+    scratch.rela_for_sec.clear();
+    scratch.rela_for_sec.resize(shnum, u32::MAX);
+    scratch.extra_rela_secs.clear();
+    scratch.rela_secs.clear();
+    scratch.groups.clear();
+    let mut symtab_idx = None;
+    let mut shndx_idx = None;
+    let mut has_groups = false;
+    let mut eh_frame_sec = None;
+    for idx in 0..shnum {
+        let sh = &sh_table[idx * shentsize..(idx + 1) * shentsize];
+        let name_off = u32::from_le_bytes(sh[0..4].try_into().expect("u32"));
+        let kind = u32::from_le_bytes(sh[4..8].try_into().expect("u32"));
+        let flags = u64::from_le_bytes(sh[8..16].try_into().expect("u64"));
+        let offset = u64::from_le_bytes(sh[24..32].try_into().expect("u64")) as usize;
+        let size = u64::from_le_bytes(sh[32..40].try_into().expect("u64")) as usize;
+        let link = u32::from_le_bytes(sh[40..44].try_into().expect("u32"));
+        let info = u32::from_le_bytes(sh[44..48].try_into().expect("u32"));
+        let align = u64::from_le_bytes(sh[48..56].try_into().expect("u64")) as usize;
+        let entsize = u64::from_le_bytes(sh[56..64].try_into().expect("u64")) as usize;
+        if kind == SHT_SYMTAB {
+            symtab_idx = Some(idx);
+        } else if kind == SHT_SYMTAB_SHNDX {
+            shndx_idx = Some(idx);
+        } else if kind == SHT_GROUP {
+            has_groups = true;
+        }
+        let group = if flags & SHF_ALLOC != 0 {
+            if flags & SHF_TLS != 0 {
+                Some(PermGroup::Tls)
+            } else if flags & SHF_EXECINSTR != 0 {
+                Some(PermGroup::Rx)
+            } else if flags & SHF_WRITE != 0 {
+                Some(PermGroup::Rw)
+            } else {
+                Some(PermGroup::Ro)
+            }
+        } else {
+            None
+        };
+        if kind != SHT_NOBITS && group.is_some() && offset.checked_add(size).is_none_or(|end| end > data.len()) {
+            return Err(elf_err("section bytes out of bounds"));
+        }
+        let mut is_eh_frame = false;
+        let mut is_init_array = kind == SHT_INIT_ARRAY || kind == SHT_PREINIT_ARRAY;
+        let mut is_fini_array = kind == SHT_FINI_ARRAY;
+        let mut priority = u32::MAX;
+        if group.is_some() {
+            let tail = shstrtab.get(name_off as usize..).unwrap_or(&[]);
+            if !tail.is_empty() && tail[0] == b'.' && matches!(tail.get(1), Some(b'e' | b'i' | b'p' | b'f')) {
+                let sec_name = read_cstr(shstrtab, name_off as usize).unwrap_or("");
+                if sec_name == ".eh_frame" {
+                    is_eh_frame = true;
+                    if eh_frame_sec.is_none() {
+                        eh_frame_sec = Some(idx as u32);
+                    }
+                } else if sec_name == ".init_array" || sec_name.starts_with(".init_array.") {
+                    is_init_array = true;
+                    if let Some(p) = sec_name.strip_prefix(".init_array.") {
+                        priority = p.parse::<u32>().unwrap_or(u32::MAX);
+                    }
+                } else if sec_name == ".preinit_array" || sec_name.starts_with(".preinit_array.") {
+                    is_init_array = true;
+                    priority = 0;
+                } else if sec_name == ".fini_array" || sec_name.starts_with(".fini_array.") {
+                    is_fini_array = true;
+                    if let Some(p) = sec_name.strip_prefix(".fini_array.") {
+                        priority = p.parse::<u32>().unwrap_or(u32::MAX);
+                    }
+                }
+            }
+        }
+        scratch.sections.push(ParsedSection {
+            name_off,
+            kind,
+            flags,
+            offset,
+            size,
+            link,
+            info,
+            align,
+            entsize,
+            group,
+            is_eh_frame,
+            is_init_array,
+            is_fini_array,
+            priority,
+        });
+    }
+    let mut strtab_slice: &'a [u8] = &[];
+    let mut first_global = 0usize;
+    let mut has_common = false;
+    let mut has_abs = false;
+    if let Some(st_idx) = symtab_idx {
+        let symtab = scratch.sections[st_idx];
+        first_global = symtab.info as usize;
+        let strtab_sec = scratch
+            .sections
+            .get(symtab.link as usize)
+            .ok_or_else(|| elf_err("missing strtab for symtab"))?;
+        let str_end = strtab_sec
+            .offset
+            .checked_add(strtab_sec.size)
+            .ok_or_else(|| elf_err("strtab overflow"))?;
+        strtab_slice = data
+            .get(strtab_sec.offset..str_end)
+            .ok_or_else(|| elf_err("strtab out of bounds"))?;
+        let shndx_off = shndx_idx.and_then(|i| {
+            let s = scratch.sections[i];
+            (s.link as usize == st_idx).then_some(s.offset)
+        });
+        let count = symtab.size / 24;
+        let sym_end = symtab.offset.checked_add(count * 24).ok_or_else(|| elf_err("symtab overflow"))?;
+        let sym_bytes = data.get(symtab.offset..sym_end).ok_or_else(|| elf_err("truncated ELF symtab"))?;
+        scratch.symbols.reserve(count);
+        let mut bad_first_global = false;
+        for (i, chunk) in sym_bytes.as_chunks::<24>().0.iter().enumerate() {
+            let st_name = u32::from_le_bytes(chunk[0..4].try_into().expect("u32"));
+            let st_info = chunk[4];
+            let raw_shndx = u16::from_le_bytes(chunk[6..8].try_into().expect("u16"));
+            let value = u64::from_le_bytes(chunk[8..16].try_into().expect("u64"));
+            let size = u64::from_le_bytes(chunk[16..24].try_into().expect("u64"));
+            let shndx = if u32::from(raw_shndx) == SHN_XINDEX {
+                let base = shndx_off.ok_or_else(|| elf_err("SHN_XINDEX without SHT_SYMTAB_SHNDX"))?;
+                read_u32(data, base + i * 4)?
+            } else {
+                u32::from(raw_shndx)
+            };
+            if shndx == SHN_COMMON {
+                has_common = true;
+            } else if shndx == SHN_ABS {
+                has_abs = true;
+            }
+            let bind = st_info >> 4;
+            if i < first_global && bind != STB_LOCAL {
+                bad_first_global = true;
+            }
+            let name_len = if st_name == 0 || bind == STB_LOCAL {
+                0
+            } else {
+                let s = read_cstr(strtab_slice, st_name as usize).unwrap_or("");
+                s.len() as u32
+            };
+            scratch.symbols.push(CompactSym {
+                name_off: st_name,
+                name_len,
+                bind,
+                kind: st_info & 0x0f,
+                shndx,
+                value,
+                size,
+            });
+        }
+        first_global = if bad_first_global { 0 } else { first_global.min(count) };
+    }
+    if has_groups {
+        for sec in &scratch.sections {
+            if sec.kind != SHT_GROUP || sec.size < 4 {
+                continue;
+            }
+            if sec.offset.checked_add(sec.size).is_none_or(|end| end > data.len()) {
+                return Err(elf_err("group section out of bounds"));
+            }
+            let flags = read_u32(data, sec.offset)?;
+            let (sig_off, sig_len) = scratch.symbols.get(sec.info as usize).map_or((0, 0), |s| {
+                if s.name_len > 0 || s.name_off == 0 {
+                    (s.name_off, s.name_len)
+                } else {
+                    let n = read_cstr(strtab_slice, s.name_off as usize).unwrap_or("");
+                    (s.name_off, n.len() as u32)
+                }
+            });
+            let word_count = sec.size / 4;
+            let mut members = Vec::with_capacity(word_count.saturating_sub(1));
+            for w in 1..word_count {
+                members.push(read_u32(data, sec.offset + w * 4)? as usize);
+            }
+            scratch.groups.push(CompactGroup {
+                sig_off,
+                sig_len,
+                is_comdat: (flags & GRP_COMDAT) != 0,
+                members,
+            });
+        }
+    }
+    for (sec_idx, sec) in scratch.sections.iter().enumerate() {
+        if sec.kind != SHT_RELA {
+            continue;
+        }
+        let target_section = sec.info as usize;
+        if scratch.sections.get(target_section).and_then(|s| s.group).is_none() {
+            continue;
+        }
+        if sec.offset.checked_add(sec.size).is_none_or(|end| end > data.len()) {
+            return Err(elf_err("rela section out of bounds"));
+        }
+        scratch.rela_secs.push(sec_idx as u32);
+        if scratch.rela_for_sec[target_section] == u32::MAX {
+            scratch.rela_for_sec[target_section] = sec_idx as u32;
+        } else {
+            scratch.extra_rela_secs.push((target_section as u32, sec_idx as u32));
+        }
+    }
+    Ok(CompactParseMeta {
+        first_global,
+        strtab: strtab_slice,
+        has_common,
+        has_abs,
+        eh_frame_sec,
+    })
+}
+
 fn align_up(value: usize, align: usize) -> usize {
     let a = align.max(1);
     let mask = a - 1;
@@ -1468,6 +1796,9 @@ impl ElfModule {
     }
 
     pub fn load_objects(objects: &[&[u8]], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
+        if objects.len() == 1 {
+            return load_single_object_compact(objects[0], custom_symbols, false);
+        }
         let mut parsed = Vec::with_capacity(objects.len());
         for obj_bytes in objects {
             parsed.push(parse_elf(obj_bytes)?);
@@ -1756,7 +2087,7 @@ impl ElfModule {
         let plt_cap = plt_need.max(1);
         let plt_off = align_up(rx_size, 16);
         let rx_total = plt_off + plt_cap * PLT_STUB_BYTES;
-        let dual_mode = !patchable && !has_tpoff32 && tls_size == 0 && tls_desc_need == 0;
+        let dual_mode = false;
         let (mut arena, rx_ptr, rx_aligned, ro_region, rw_ptr, rw_delta) = if dual_mode {
             let rx_part = align_up(rx_total.max(1), 16);
             let ro_part = align_up(ro_size, 16);

@@ -9,8 +9,8 @@ mod trampoline;
 
 use mem::Arena;
 use nanorust_ir::{
-    Body, CallConv, DataId, DataInit, FuncId, Module, ParamKind, Signature, SymbolRef, Type, VerifyError, decode_module, parse_module,
-    verify_decls, verify_function,
+    BinaryOp, BlockCall, Body, CallConv, DataId, DataInit, FuncId, InstData, Module, ParamKind, Signature, SymbolRef, Type, Value,
+    VerifyError, decode_module, parse_module, verify_decls, verify_function,
 };
 use nanorust_opt::{Pass, noalias_params, run_function_pass};
 use nanorust_x86_64::{CodeReloc, Compiler as X86Compiler, RelocKind, RelocTarget};
@@ -199,7 +199,7 @@ fn global_tier_worker() -> &'static GlobalTierWorker {
 struct EngineInner {
     id: u64,
     stub_addrs: Vec<usize>,
-    tier_gate_stub_addrs: Vec<usize>,
+    tier_gate_stub_addrs: OnceLock<Vec<usize>>,
     slot_table: *mut AtomicUsize,
     impl_slot_table: *mut AtomicUsize,
     heat_table: *mut AtomicU64,
@@ -267,7 +267,11 @@ fn enqueue_background_job(inner: &EngineInner, func_index: usize, generation: u6
 extern "C" fn jit_enqueue_tier_up(engine_ptr: *mut EngineInner, func_index: usize) -> usize {
     let inner = unsafe { &*engine_ptr };
     let code_addr = unsafe { (*inner.impl_slot_table.add(func_index)).load(Ordering::Acquire) };
-    let gate_addr = inner.tier_gate_stub_addrs[func_index];
+    let gate_addr = inner
+        .tier_gate_stub_addrs
+        .get()
+        .and_then(|v| v.get(func_index).copied())
+        .unwrap_or(0);
     if gate_addr != 0 && code_addr != 0 {
         let _ = unsafe { (*inner.slot_table.add(func_index)).compare_exchange(gate_addr, code_addr, Ordering::AcqRel, Ordering::Acquire) };
     }
@@ -440,7 +444,9 @@ fn compile_and_install(
     if index >= state.module.funcs.len() || state.module.funcs[index].body.is_none() {
         return Err(JitError::FunctionHasNoBody { func });
     }
-    verify_function(&state.module, func).map_err(JitError::Verify)?;
+    if state.tiers[index] == Tier::Uncompiled {
+        verify_function(&state.module, func).map_err(JitError::Verify)?;
+    }
     let (code_addr, tier) = match mode {
         CompileMode::Lazy | CompileMode::Patch => {
             let mut direct_addr: Option<Result<usize, JitError>> = None;
@@ -526,7 +532,13 @@ fn compile_and_install(
     unsafe {
         (*inner.impl_slot_table.add(index)).store(code_addr, Ordering::Release);
     }
-    if mode != CompileMode::Optimize && threshold > 0 && inner.tier_gate_stub_addrs[index] != 0 {
+    let gate_addr = if mode != CompileMode::Optimize && threshold > 0 {
+        let gates = ensure_tier_gate_stubs(inner, state)?;
+        gates.get(index).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    if gate_addr != 0 {
         if from_call && threshold == 1 {
             unsafe {
                 (*inner.slot_table.add(index)).store(code_addr, Ordering::Release);
@@ -536,7 +548,7 @@ fn compile_and_install(
             let remaining = if from_call { threshold - 1 } else { threshold };
             unsafe {
                 (*inner.countdown_table.add(index)).store(remaining as i64, Ordering::Release);
-                (*inner.slot_table.add(index)).store(inner.tier_gate_stub_addrs[index], Ordering::Release);
+                (*inner.slot_table.add(index)).store(gate_addr, Ordering::Release);
             }
         }
     } else {
@@ -580,13 +592,17 @@ fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
                 run_function_pass(module, body, Pass::Sroa, &noalias);
             }
         }
+        lcssa_single_exit_loops(body);
         if run_function_pass(module, body, Pass::Unroll, &noalias) {
+            if reassociate_linear_chains(body) {
+                run_function_pass(module, body, Pass::Licm, &noalias);
+            }
             for pass in [Pass::Fold, Pass::Gvn, Pass::Dce, Pass::Cfg] {
                 run_function_pass(module, body, pass, &noalias);
             }
             need_cleanup = run_function_pass(module, body, Pass::Cond, &noalias);
         }
-        let has_store = body.insts.iter().any(|inst| matches!(inst, nanorust_ir::InstData::Store { .. }));
+        let has_store = body.insts.iter().any(|inst| matches!(inst, InstData::Store { .. }));
         if has_store {
             need_cleanup |= run_function_pass(module, body, Pass::Fill, &noalias);
         }
@@ -597,6 +613,542 @@ fn optimize_body(module: &Module, func: FuncId, body: &mut Body) {
         }
     }
     run_function_pass(module, body, Pass::Compact, &noalias);
+    orient_commutative_two_addr(body);
+}
+
+fn lcssa_single_exit_loops(body: &mut Body) {
+    let n_blocks = body.blocks.len();
+    let mut pred_count = vec![0u32; n_blocks];
+    let mut single_pred = vec![u32::MAX; n_blocks];
+    for &b in &body.layout {
+        let Some(term) = body.terminator(b) else {
+            continue;
+        };
+        let mut add = |dest_call: BlockCall| {
+            let dst = body.block_call(dest_call).block.index();
+            pred_count[dst] = pred_count[dst].saturating_add(1);
+            single_pred[dst] = b.0;
+        };
+        match body.insts[term.index()] {
+            InstData::Jump { dest } => add(dest),
+            InstData::Brif { then_dest, else_dest, .. } => {
+                add(then_dest);
+                add(else_dest);
+            }
+            InstData::Switch { table, .. } => {
+                let jt = &body.jump_tables[table.index()];
+                let default = jt.default;
+                let cases = jt.cases.clone();
+                add(default);
+                for (_, c) in cases {
+                    add(c);
+                }
+            }
+            InstData::Invoke { normal, cleanup, .. } => {
+                add(normal);
+                add(cleanup);
+            }
+            _ => {}
+        }
+    }
+    let mut defined_in = vec![u32::MAX; body.values.len()];
+    for &b in &body.layout {
+        for &p in &body.blocks[b.index()].params {
+            defined_in[p.index()] = b.0;
+        }
+        for &inst in &body.blocks[b.index()].insts {
+            for &r in body.inst_results(inst) {
+                defined_in[r.index()] = b.0;
+            }
+        }
+    }
+    let layout = body.layout.clone();
+    for &header in &layout {
+        if pred_count[header.index()] != 2 {
+            continue;
+        }
+        let Some(term) = body.terminator(header) else {
+            continue;
+        };
+        let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+            continue;
+        };
+        let b_then = body.block_call(then_dest).block;
+        let b_else = body.block_call(else_dest).block;
+        for (exit_call, exit_blk, latch_blk) in [(then_dest, b_then, b_else), (else_dest, b_else, b_then)] {
+            if exit_blk == header || pred_count[exit_blk.index()] != 1 || single_pred[exit_blk.index()] != header.0 {
+                continue;
+            }
+            if body.blocks[exit_blk.index()].catch || latch_blk == exit_blk {
+                continue;
+            }
+            let Some(lt) = body.terminator(latch_blk) else {
+                continue;
+            };
+            let InstData::Jump { dest: back } = body.insts[lt.index()] else {
+                continue;
+            };
+            if body.block_call(back).block != header {
+                continue;
+            }
+            let mut escaped: Vec<Value> = Vec::new();
+            for &b in &layout {
+                if b == header || b == latch_blk {
+                    continue;
+                }
+                for &inst in &body.blocks[b.index()].insts {
+                    body.for_each_arg(inst, |v| {
+                        if defined_in.get(v.index()).copied() == Some(header.0) && !escaped.contains(&v) {
+                            escaped.push(v);
+                        }
+                    });
+                }
+            }
+            if escaped.is_empty() {
+                continue;
+            }
+            let mut map: Vec<(Value, Value)> = Vec::with_capacity(escaped.len());
+            let mut new_args = body.block_call_args(exit_call).to_vec();
+            for v in escaped {
+                let ty = body.value_type(v);
+                let param = body.append_block_param(exit_blk, ty);
+                new_args.push(v);
+                map.push((v, param));
+            }
+            let new_call = body.make_block_call(exit_blk, &new_args);
+            let mut new_term = body.insts[term.index()];
+            if let InstData::Brif {
+                then_dest: ref mut td,
+                else_dest: ref mut ed,
+                ..
+            } = new_term
+            {
+                if *td == exit_call {
+                    *td = new_call;
+                }
+                if *ed == exit_call {
+                    *ed = new_call;
+                }
+            }
+            body.insts[term.index()] = new_term;
+            for &b in &layout {
+                if b == header || b == latch_blk {
+                    continue;
+                }
+                let insts = body.blocks[b.index()].insts.clone();
+                for inst in insts {
+                    let mut data = body.insts[inst.index()];
+                    Body::map_direct_args(&mut data, |v| map.iter().find(|&&(from, _)| from == v).map_or(v, |&(_, to)| to));
+                    body.insts[inst.index()] = data;
+                    let rewrite_call = |body: &mut Body, call: BlockCall| -> BlockCall {
+                        let args = body.block_call_args(call);
+                        if !args.iter().any(|v| map.iter().any(|&(from, _)| from == *v)) {
+                            return call;
+                        }
+                        let blk = body.block_call(call).block;
+                        let nargs: Vec<Value> = args
+                            .iter()
+                            .map(|&v| map.iter().find(|&&(from, _)| from == v).map_or(v, |&(_, to)| to))
+                            .collect();
+                        body.make_block_call(blk, &nargs)
+                    };
+                    match data {
+                        InstData::Jump { dest } => {
+                            let nd = rewrite_call(body, dest);
+                            if nd != dest {
+                                body.insts[inst.index()] = InstData::Jump { dest: nd };
+                            }
+                        }
+                        InstData::Brif {
+                            cond,
+                            then_dest,
+                            else_dest,
+                        } => {
+                            let nt = rewrite_call(body, then_dest);
+                            let ne = rewrite_call(body, else_dest);
+                            if nt != then_dest || ne != else_dest {
+                                body.insts[inst.index()] = InstData::Brif {
+                                    cond,
+                                    then_dest: nt,
+                                    else_dest: ne,
+                                };
+                            }
+                        }
+                        InstData::Switch { table, .. } => {
+                            let default = body.jump_tables[table.index()].default;
+                            let cases = body.jump_tables[table.index()].cases.clone();
+                            let nd = rewrite_call(body, default);
+                            let mut changed_jt = nd != default;
+                            let mut new_cases = Vec::with_capacity(cases.len());
+                            for (k, c) in cases {
+                                let nc = rewrite_call(body, c);
+                                if nc != c {
+                                    changed_jt = true;
+                                }
+                                new_cases.push((k, nc));
+                            }
+                            if changed_jt {
+                                body.jump_tables[table.index()].default = nd;
+                                body.jump_tables[table.index()].cases = new_cases;
+                            }
+                        }
+                        InstData::Invoke {
+                            callee,
+                            args,
+                            normal,
+                            cleanup,
+                        } => {
+                            let nn = rewrite_call(body, normal);
+                            let nc = rewrite_call(body, cleanup);
+                            if nn != normal || nc != cleanup {
+                                body.insts[inst.index()] = InstData::Invoke {
+                                    callee,
+                                    args,
+                                    normal: nn,
+                                    cleanup: nc,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LinearExpr {
+    terms: Vec<(Value, i64)>,
+    const_off: i64,
+    depth: u32,
+}
+
+impl LinearExpr {
+    fn single(v: Value) -> Self {
+        Self {
+            terms: vec![(v, 1)],
+            const_off: 0,
+            depth: 0,
+        }
+    }
+
+    fn constant(c: i64) -> Self {
+        Self {
+            terms: Vec::new(),
+            const_off: c,
+            depth: 0,
+        }
+    }
+
+    fn combine(lhs: &Self, rhs: &Self, sign: i64) -> Option<Self> {
+        let mut terms = lhs.terms.clone();
+        for &(v, c) in &rhs.terms {
+            let delta = c.wrapping_mul(sign);
+            if let Some(entry) = terms.iter_mut().find(|(tv, _)| *tv == v) {
+                entry.1 = entry.1.wrapping_add(delta);
+            } else {
+                terms.push((v, delta));
+            }
+        }
+        terms.retain(|&(_, c)| c != 0);
+        if terms.len() > 6 {
+            return None;
+        }
+        Some(Self {
+            terms,
+            const_off: lhs.const_off.wrapping_add(rhs.const_off.wrapping_mul(sign)),
+            depth: lhs.depth.saturating_add(rhs.depth).saturating_add(1),
+        })
+    }
+}
+
+fn reassociate_linear_chains(body: &mut Body) -> bool {
+    let n_vals = body.values.len();
+    let mut const_i64: Vec<Option<i64>> = vec![None; n_vals];
+    let mut def_block = vec![u32::MAX; n_vals];
+    let mut use_count = vec![0u32; n_vals];
+    let mut is_header_param = vec![false; n_vals];
+    let entry_blk = body.layout.first().copied();
+    for &b in &body.layout {
+        let is_non_entry = Some(b) != entry_blk;
+        for &p in &body.blocks[b.index()].params {
+            def_block[p.index()] = b.0;
+            if is_non_entry {
+                is_header_param[p.index()] = true;
+            }
+        }
+        for &inst in &body.blocks[b.index()].insts {
+            for &r in body.inst_results(inst) {
+                def_block[r.index()] = b.0;
+            }
+            if let InstData::Iconst { ty: Type::I64, imm } = body.insts[inst.index()]
+                && let Some(&r) = body.inst_results(inst).first()
+            {
+                const_i64[r.index()] = Some(imm as i64);
+            }
+            body.for_each_arg(inst, |v| {
+                if let Some(c) = use_count.get_mut(v.index()) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+    }
+    let mut changed = false;
+    let layout = body.layout.clone();
+    for &b in &layout {
+        let insts = body.blocks[b.index()].insts.clone();
+        if insts.len() < 4 {
+            continue;
+        }
+        let mut exprs: Vec<Option<LinearExpr>> = vec![None; n_vals];
+        let mut consumed_by_linear = vec![false; n_vals];
+        for &inst in &insts {
+            if let InstData::Binary {
+                op: BinaryOp::Iadd | BinaryOp::Isub,
+                args: [lhs, rhs],
+            } = body.insts[inst.index()]
+            {
+                let res = match body.inst_results(inst).first().copied() {
+                    Some(v) if body.value_type(v) == Type::I64 => v,
+                    _ => continue,
+                };
+                if use_count[lhs.index()] == 1 && exprs[lhs.index()].is_some() {
+                    consumed_by_linear[lhs.index()] = true;
+                }
+                if use_count[rhs.index()] == 1 && exprs[rhs.index()].is_some() {
+                    consumed_by_linear[rhs.index()] = true;
+                }
+                let sign = if matches!(body.insts[inst.index()], InstData::Binary { op: BinaryOp::Iadd, .. }) {
+                    1
+                } else {
+                    -1
+                };
+                let le = exprs[lhs.index()]
+                    .clone()
+                    .or_else(|| const_i64[lhs.index()].map(LinearExpr::constant))
+                    .unwrap_or_else(|| LinearExpr::single(lhs));
+                let re = exprs[rhs.index()]
+                    .clone()
+                    .or_else(|| const_i64[rhs.index()].map(LinearExpr::constant))
+                    .unwrap_or_else(|| LinearExpr::single(rhs));
+                if let Some(comb) = LinearExpr::combine(&le, &re, sign) {
+                    exprs[res.index()] = Some(comb);
+                }
+            }
+        }
+        let mut new_insts = Vec::with_capacity(insts.len());
+        let mut blk_changed = false;
+        for &inst in &insts {
+            let res_opt = body.inst_results(inst).first().copied();
+            if let Some(res) = res_opt
+                && !consumed_by_linear[res.index()]
+                && let Some(ref expr) = exprs[res.index()]
+                && expr.depth >= 4
+                && expr.terms.iter().any(|&(_, c)| c.unsigned_abs() >= 2)
+            {
+                let mut inv_terms: Vec<(Value, i64)> = Vec::new();
+                let mut var_terms: Vec<(Value, i64)> = Vec::new();
+                for &(v, c) in &expr.terms {
+                    if def_block[v.index()] != b.0 && !is_header_param[v.index()] {
+                        inv_terms.push((v, c));
+                    } else {
+                        var_terms.push((v, c));
+                    }
+                }
+                let materialize_term = |body: &mut Body, out: &mut Vec<nanorust_ir::Inst>, v: Value, abs_c: u64| -> Value {
+                    if abs_c == 1 {
+                        return v;
+                    }
+                    if abs_c.is_power_of_two() {
+                        let sh = abs_c.trailing_zeros() as u64;
+                        let sh_inst = body.make_inst(
+                            InstData::Iconst {
+                                ty: Type::I64,
+                                imm: u128::from(sh),
+                            },
+                            &[Type::I64],
+                        );
+                        out.push(sh_inst);
+                        let sh_val = body.inst_results(sh_inst)[0];
+                        let s_inst = body.make_inst(
+                            InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: [v, sh_val],
+                            },
+                            &[Type::I64],
+                        );
+                        out.push(s_inst);
+                        return body.inst_results(s_inst)[0];
+                    }
+                    let c_inst = body.make_inst(
+                        InstData::Iconst {
+                            ty: Type::I64,
+                            imm: u128::from(abs_c),
+                        },
+                        &[Type::I64],
+                    );
+                    out.push(c_inst);
+                    let c_val = body.inst_results(c_inst)[0];
+                    let m_inst = body.make_inst(
+                        InstData::Binary {
+                            op: BinaryOp::Imul,
+                            args: [v, c_val],
+                        },
+                        &[Type::I64],
+                    );
+                    out.push(m_inst);
+                    body.inst_results(m_inst)[0]
+                };
+                let mut inv_acc: Option<(Value, bool)> = None;
+                for (v, c) in inv_terms {
+                    let abs_c = c.unsigned_abs();
+                    let neg = c < 0;
+                    let tv = materialize_term(body, &mut new_insts, v, abs_c);
+                    inv_acc = match inv_acc {
+                        None => Some((tv, neg)),
+                        Some((acc, false)) => {
+                            let op = if neg { BinaryOp::Isub } else { BinaryOp::Iadd };
+                            let ni = body.make_inst(InstData::Binary { op, args: [acc, tv] }, &[Type::I64]);
+                            new_insts.push(ni);
+                            Some((body.inst_results(ni)[0], false))
+                        }
+                        Some((acc, true)) => {
+                            if !neg {
+                                let ni = body.make_inst(
+                                    InstData::Binary {
+                                        op: BinaryOp::Isub,
+                                        args: [tv, acc],
+                                    },
+                                    &[Type::I64],
+                                );
+                                new_insts.push(ni);
+                                Some((body.inst_results(ni)[0], false))
+                            } else {
+                                let ni = body.make_inst(
+                                    InstData::Binary {
+                                        op: BinaryOp::Iadd,
+                                        args: [acc, tv],
+                                    },
+                                    &[Type::I64],
+                                );
+                                new_insts.push(ni);
+                                Some((body.inst_results(ni)[0], true))
+                            }
+                        }
+                    };
+                }
+                if expr.const_off != 0 {
+                    let cv_inst = body.make_inst(
+                        InstData::Iconst {
+                            ty: Type::I64,
+                            imm: u128::from(expr.const_off as u64),
+                        },
+                        &[Type::I64],
+                    );
+                    new_insts.push(cv_inst);
+                    let cv = body.inst_results(cv_inst)[0];
+                    inv_acc = match inv_acc {
+                        None => Some((cv, false)),
+                        Some((acc, false)) => {
+                            let ni = body.make_inst(
+                                InstData::Binary {
+                                    op: BinaryOp::Iadd,
+                                    args: [acc, cv],
+                                },
+                                &[Type::I64],
+                            );
+                            new_insts.push(ni);
+                            Some((body.inst_results(ni)[0], false))
+                        }
+                        Some((acc, true)) => {
+                            let ni = body.make_inst(
+                                InstData::Binary {
+                                    op: BinaryOp::Isub,
+                                    args: [cv, acc],
+                                },
+                                &[Type::I64],
+                            );
+                            new_insts.push(ni);
+                            Some((body.inst_results(ni)[0], false))
+                        }
+                    };
+                }
+                var_terms.sort_by_key(|&(v, c)| (c != 1, c < 0, v.0));
+                let mut ops: Vec<(Value, bool)> = Vec::with_capacity(var_terms.len() + 1);
+                for (v, c) in var_terms {
+                    let tv = materialize_term(body, &mut new_insts, v, c.unsigned_abs());
+                    ops.push((tv, c < 0));
+                }
+                if let Some(ia) = inv_acc {
+                    ops.push(ia);
+                }
+                if ops.len() >= 2 && !ops[0].1 {
+                    let mut cur = ops[0].0;
+                    for &(rhs_v, neg) in &ops[1..ops.len() - 1] {
+                        let op = if neg { BinaryOp::Isub } else { BinaryOp::Iadd };
+                        let ni = body.make_inst(InstData::Binary { op, args: [cur, rhs_v] }, &[Type::I64]);
+                        new_insts.push(ni);
+                        cur = body.inst_results(ni)[0];
+                    }
+                    let (last_v, last_neg) = ops[ops.len() - 1];
+                    let op = if last_neg { BinaryOp::Isub } else { BinaryOp::Iadd };
+                    body.insts[inst.index()] = InstData::Binary { op, args: [cur, last_v] };
+                    new_insts.push(inst);
+                    blk_changed = true;
+                    continue;
+                }
+            }
+            new_insts.push(inst);
+        }
+        if blk_changed {
+            body.blocks[b.index()].insts = new_insts;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn orient_commutative_two_addr(body: &mut Body) {
+    let n_vals = body.values.len();
+    let mut use_count = vec![0u32; n_vals];
+    let mut def_block = vec![u32::MAX; n_vals];
+    for &b in &body.layout {
+        for &p in &body.blocks[b.index()].params {
+            def_block[p.index()] = b.0;
+        }
+        for &inst in &body.blocks[b.index()].insts {
+            for &r in body.inst_results(inst) {
+                def_block[r.index()] = b.0;
+            }
+            body.for_each_arg(inst, |v| {
+                if let Some(c) = use_count.get_mut(v.index()) {
+                    *c = c.saturating_add(1);
+                }
+            });
+        }
+    }
+    for &b in &body.layout {
+        let insts = body.blocks[b.index()].insts.clone();
+        for inst in insts {
+            if let InstData::Binary { op, args: [lhs, rhs] } = body.insts[inst.index()] {
+                let comm = matches!(
+                    op,
+                    BinaryOp::Iadd | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Fadd | BinaryOp::Fmul
+                );
+                if !comm || lhs == rhs {
+                    continue;
+                }
+                let lu = use_count[lhs.index()];
+                let ru = use_count[rhs.index()];
+                let lb = def_block[lhs.index()] == b.0;
+                let rb = def_block[rhs.index()] == b.0;
+                if (lu > 1 && ru == 1) || (!lb && rb && ru <= lu) {
+                    body.insts[inst.index()] = InstData::Binary { op, args: [rhs, lhs] };
+                }
+            }
+        }
+    }
 }
 
 fn emit_relocated_slice(state: &mut EngineState, stub_addrs: &[usize], code: &[u8], relocs: &[CodeReloc]) -> Result<usize, JitError> {
@@ -781,6 +1333,47 @@ fn alloc_got_plt(state: &mut EngineState, key: GotKeyRef<'_>, target_addr: usize
         }
     }
     Ok(entry)
+}
+
+fn ensure_tier_gate_stubs<'a>(inner: &'a EngineInner, state: &mut EngineState) -> Result<&'a [usize], JitError> {
+    if let Some(gates) = inner.tier_gate_stub_addrs.get() {
+        return Ok(gates.as_slice());
+    }
+    let funcs_len = inner.funcs_len;
+    let stub_count = funcs_len.max(1);
+    let common_stub_reserve = 256usize;
+    let gate_region_reserve = common_stub_reserve + stub_count * TIER_GATE_STUB_BYTES;
+    let res = state.arena.reserve_code(gate_region_reserve, 16)?;
+    let gate_base = res.rx_addr;
+    let gate_slice = unsafe { std::slice::from_raw_parts_mut(res.rw_ptr, gate_region_reserve) };
+    let common_len = common_lazy_trampoline_len();
+    write_common_lazy_trampoline(
+        &mut gate_slice[..common_len],
+        inner as *const EngineInner as usize,
+        jit_enqueue_tier_up as *const () as usize,
+    );
+    let mut gates = vec![0usize; funcs_len];
+    for (idx, gate_slot) in gates.iter_mut().enumerate() {
+        if inner.stub_addrs[idx] == 0 {
+            continue;
+        }
+        let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
+        let gate_addr = gate_base + local_gate_off;
+        *gate_slot = gate_addr;
+        let impl_slot_addr = unsafe { inner.impl_slot_table.add(idx) } as usize;
+        let countdown_addr = unsafe { inner.countdown_table.add(idx) } as usize;
+        write_tier_gate_stub(
+            &mut gate_slice[local_gate_off..local_gate_off + TIER_GATE_STUB_BYTES],
+            gate_addr,
+            countdown_addr,
+            impl_slot_addr,
+            gate_base,
+            idx as u32,
+        );
+    }
+    state.arena.commit_code(res)?;
+    let _ = inner.tier_gate_stub_addrs.set(gates);
+    Ok(inner.tier_gate_stub_addrs.get().expect("gate stubs set").as_slice())
 }
 
 fn materialize_datas(
@@ -1117,6 +1710,7 @@ impl Engine {
         let heat_table = unsafe { tables_ptr.add(heat_off) } as *mut AtomicU64;
         let countdown_table = unsafe { tables_ptr.add(countdown_off) } as *mut AtomicI64;
 
+        let threshold = config.auto_tier_up_threshold.unwrap_or(0);
         let stub_count = funcs_len.max(1);
         let invoke_code = cached_invoke_trampoline();
         let error_code: [u8; 5] = [0x31, 0xc0, 0x31, 0xd2, 0xc3];
@@ -1127,7 +1721,11 @@ impl Engine {
         let lazy_off = (entry_off + entry_bytes).next_multiple_of(16);
         let lazy_region_bytes = common_stub_reserve + stub_count * LAZY_STUB_BYTES;
         let gate_off = (lazy_off + lazy_region_bytes).next_multiple_of(16);
-        let gate_region_reserve = common_stub_reserve + stub_count * TIER_GATE_STUB_BYTES;
+        let gate_region_reserve = if threshold > 0 {
+            common_stub_reserve + stub_count * TIER_GATE_STUB_BYTES
+        } else {
+            0
+        };
         let stubs_total = gate_off + gate_region_reserve;
         let stubs_res = arena.reserve_code(stubs_total, 16)?;
         let stubs_ptr = stubs_res.rw_ptr;
@@ -1136,18 +1734,27 @@ impl Engine {
         let lazy_base = stubs_base + lazy_off;
         let gate_base = stubs_base + gate_off;
         let mut stub_addrs = vec![0usize; funcs_len];
-        let mut tier_gate_stub_addrs = vec![0usize; funcs_len];
-        for (idx, func) in module.funcs.iter().enumerate() {
-            if func.body.is_some() {
-                stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
-                tier_gate_stub_addrs[idx] = gate_base + common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
+        let tier_gate_stub_addrs = OnceLock::new();
+        if threshold > 0 {
+            let mut gates = vec![0usize; funcs_len];
+            for (idx, func) in module.funcs.iter().enumerate() {
+                if func.body.is_some() {
+                    stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
+                    gates[idx] = gate_base + common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
+                }
+            }
+            let _ = tier_gate_stub_addrs.set(gates);
+        } else {
+            for (idx, func) in module.funcs.iter().enumerate() {
+                if func.body.is_some() {
+                    stub_addrs[idx] = entry_base + idx * ENTRY_STUB_BYTES;
+                }
             }
         }
         let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute(stubs_base) };
         let error_stub = stubs_base + error_off;
         let (data_addrs, tls_desc_addrs) = materialize_datas(&module, &mut arena, &stub_addrs, &custom_symbols, engine_id)?;
         let generations = (0..funcs_len).map(|_| AtomicU64::new(0)).collect();
-        let threshold = config.auto_tier_up_threshold.unwrap_or(0);
         let inner = Box::into_raw(Box::new(EngineInner {
             id: engine_id,
             stub_addrs,
@@ -1202,11 +1809,14 @@ impl Engine {
                 engine.inner as usize,
                 jit_resolve as *const () as usize,
             );
-            write_common_lazy_trampoline(
-                &mut stubs_slice[gate_off..gate_off + common_len],
-                engine.inner as usize,
-                jit_enqueue_tier_up as *const () as usize,
-            );
+            if threshold > 0 {
+                write_common_lazy_trampoline(
+                    &mut stubs_slice[gate_off..gate_off + common_len],
+                    engine.inner as usize,
+                    jit_enqueue_tier_up as *const () as usize,
+                );
+            }
+            let gates = inner_ref.tier_gate_stub_addrs.get();
             for idx in 0..funcs_len {
                 if inner_ref.stub_addrs[idx] == 0 {
                     continue;
@@ -1220,14 +1830,9 @@ impl Engine {
                     lazy_base,
                 );
                 let slot_addr = unsafe { slot_table.add(idx) } as usize;
-                let impl_slot_addr = unsafe { impl_slot_table.add(idx) } as usize;
                 let heat_addr = unsafe { heat_table.add(idx) } as usize;
-                let countdown_addr = unsafe { countdown_table.add(idx) } as usize;
                 unsafe {
                     (*slot_table.add(idx)).store(lazy_addr, Ordering::Relaxed);
-                    (*impl_slot_table.add(idx)).store(0, Ordering::Relaxed);
-                    (*heat_table.add(idx)).store(0, Ordering::Relaxed);
-                    (*countdown_table.add(idx)).store(0, Ordering::Relaxed);
                 }
                 write_entry_stub(
                     &mut stubs_slice[entry_off + idx * ENTRY_STUB_BYTES..entry_off + (idx + 1) * ENTRY_STUB_BYTES],
@@ -1235,15 +1840,19 @@ impl Engine {
                     heat_addr,
                     slot_addr,
                 );
-                let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
-                write_tier_gate_stub(
-                    &mut stubs_slice[gate_off + local_gate_off..gate_off + local_gate_off + TIER_GATE_STUB_BYTES],
-                    inner_ref.tier_gate_stub_addrs[idx],
-                    countdown_addr,
-                    impl_slot_addr,
-                    gate_base,
-                    idx as u32,
-                );
+                if let Some(gates) = gates {
+                    let impl_slot_addr = unsafe { impl_slot_table.add(idx) } as usize;
+                    let countdown_addr = unsafe { countdown_table.add(idx) } as usize;
+                    let local_gate_off = common_stub_reserve + idx * TIER_GATE_STUB_BYTES;
+                    write_tier_gate_stub(
+                        &mut stubs_slice[gate_off + local_gate_off..gate_off + local_gate_off + TIER_GATE_STUB_BYTES],
+                        gates[idx],
+                        countdown_addr,
+                        impl_slot_addr,
+                        gate_base,
+                        idx as u32,
+                    );
+                }
             }
             state.arena.commit_code(stubs_res)?;
         }
@@ -1257,6 +1866,10 @@ impl Engine {
         let inner = unsafe { &*self.inner };
         if threshold.is_some_and(|v| v > 0) {
             let _ = global_tier_worker();
+            if inner.tier_gate_stub_addrs.get().is_none() {
+                let mut state = inner.state.lock().expect("jit engine lock");
+                let _ = ensure_tier_gate_stubs(inner, &mut state);
+            }
         }
         inner.auto_tier_up_threshold.store(threshold.unwrap_or(0), Ordering::Relaxed);
     }
