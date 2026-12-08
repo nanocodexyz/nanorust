@@ -322,10 +322,14 @@ fn hash_def_id<'tcx>(mcx: &ModuleCx<'tcx>, crate_hashes: &FxHashMap<CrateNum, u1
     let (hi, lo) = mcx.def_path_hash_parts(def_id);
     hi.hash(sink);
     lo.hash(sink);
-    let crate_hash = crate_hashes
-        .get(&def_id.krate)
-        .copied()
-        .unwrap_or_else(|| mcx.tcx.crate_hash(def_id.krate).as_u128());
+    let crate_hash = if mcx.incremental {
+        mcx.tcx.crate_hash(def_id.krate).as_u128()
+    } else {
+        crate_hashes
+            .get(&def_id.krate)
+            .copied()
+            .unwrap_or_else(|| mcx.tcx.crate_hash(def_id.krate).as_u128())
+    };
     crate_hash.hash(sink);
     Some(())
 }
