@@ -178,10 +178,26 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: gpr(rng),
             src: gpr(rng),
         },
-        7 => Inst::TestRI {
-            width,
-            dst: gpr(rng),
-            imm: imm(rng, width),
+        7 => match rng.below(3) {
+            0 => Inst::TestRI {
+                width,
+                dst: gpr(rng),
+                imm: imm(rng, width),
+            },
+            1 => Inst::TestMI {
+                width,
+                dst: mem(rng),
+                imm: imm(rng, width),
+            },
+            _ => {
+                let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
+                let bit = rng.below(if w == Width::W64 { 64 } else { 32 }) as u8;
+                Inst::BtRI {
+                    width: w,
+                    dst: gpr(rng),
+                    bit,
+                }
+            }
         },
         8 => Inst::MovRR {
             width,

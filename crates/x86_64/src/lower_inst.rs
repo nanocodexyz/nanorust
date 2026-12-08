@@ -226,7 +226,8 @@ impl Lower<'_> {
             match self.body.insts[other.index()] {
                 InstData::Brif { cond, .. } if self.body.resolve(cond) == result => return Some(other),
                 InstData::Select { args } if self.body.resolve(args[0]) == result => {
-                    return self.value_type(args[1]).is_int().then_some(other);
+                    let sty = self.value_type(args[1]);
+                    return (sty.is_int() || sty == Type::Ptr).then_some(other);
                 }
                 _ => {}
             }
@@ -313,26 +314,53 @@ impl Lower<'_> {
                         args: band_args,
                     } = self.body.insts[band_inst.index()]
                 {
-                    let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
+                    let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
                         (band_args[1], band_args[0])
                     } else {
                         (band_args[0], band_args[1])
                     };
-                    let left = self.get_one(lhs)?;
                     if let Some(imm) = self.imm32_of(rhs) {
+                        if let Some((offset, addr)) = self.folded_load_of(lhs) {
+                            let dst = self.amode(addr, offset)?;
+                            let (twidth, timm) = if width != Width::W8 && (0..=0xff).contains(&imm) {
+                                (Width::W8, imm)
+                            } else {
+                                (width, imm)
+                            };
+                            self.push(MInst::TestMemImm {
+                                width: twidth,
+                                dst,
+                                imm: timm,
+                            });
+                            return Ok(int_cond(cond));
+                        }
+                        let left = self.get_one(lhs)?;
                         self.push(MInst::TestImm {
                             width,
                             left: virt(left),
                             imm,
                         });
-                    } else {
-                        let right = self.get_one(rhs)?;
-                        self.push(MInst::Test {
-                            width,
-                            left: virt(left),
-                            right: virt(right),
-                        });
+                        return Ok(int_cond(cond));
                     }
+                    if width == Width::W64
+                        && let Some(c) = self.const_of(rhs)
+                        && (c as u64).is_power_of_two()
+                    {
+                        let left = self.get_one(lhs)?;
+                        self.push(MInst::BtImm {
+                            width: Width::W64,
+                            left: virt(left),
+                            bit: (c as u64).trailing_zeros() as u8,
+                        });
+                        return Ok(if cond == IntCC::Ne { Cond::B } else { Cond::Ae });
+                    }
+                    let left = self.get_one(lhs)?;
+                    let right = self.get_one(rhs)?;
+                    self.push(MInst::Test {
+                        width,
+                        left: virt(left),
+                        right: virt(right),
+                    });
                     return Ok(int_cond(cond));
                 }
             }
@@ -399,27 +427,64 @@ impl Lower<'_> {
                         args: band_args,
                     } = self.body.insts[band_inst.index()]
                 {
-                    let (lhs, rhs) = if self.imm32_of(band_args[1]).is_none() && self.imm32_of(band_args[0]).is_some() {
+                    let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
                         (band_args[1], band_args[0])
                     } else {
                         (band_args[0], band_args[1])
                     };
-                    let left = self.get_one(lhs)?;
                     let width = int_width(ty);
                     if let Some(imm) = self.imm32_of(rhs) {
-                        self.push(MInst::TestImm {
-                            width,
+                        if let Some((offset, addr)) = self.folded_load_of(lhs) {
+                            let dst = self.amode(addr, offset)?;
+                            let (twidth, timm) = if width != Width::W8 && (0..=0xff).contains(&imm) {
+                                (Width::W8, imm)
+                            } else {
+                                (width, imm)
+                            };
+                            self.push(MInst::TestMemImm {
+                                width: twidth,
+                                dst,
+                                imm: timm,
+                            });
+                        } else {
+                            let left = self.get_one(lhs)?;
+                            self.push(MInst::TestImm {
+                                width,
+                                left: virt(left),
+                                imm,
+                            });
+                        }
+                        Cond::Ne
+                    } else if width == Width::W64
+                        && let Some(c) = self.const_of(rhs)
+                        && (c as u64).is_power_of_two()
+                    {
+                        let left = self.get_one(lhs)?;
+                        self.push(MInst::BtImm {
+                            width: Width::W64,
                             left: virt(left),
-                            imm,
+                            bit: (c as u64).trailing_zeros() as u8,
                         });
+                        Cond::B
                     } else {
+                        let left = self.get_one(lhs)?;
                         let right = self.get_one(rhs)?;
                         self.push(MInst::Test {
                             width,
                             left: virt(left),
                             right: virt(right),
                         });
+                        Cond::Ne
                     }
+                } else if ty != Type::I128
+                    && let Some((offset, addr)) = self.folded_load_of(cond)
+                {
+                    let dst = self.amode(addr, offset)?;
+                    self.push(MInst::CmpMemImm {
+                        width: int_width(ty),
+                        dst,
+                        imm: 0,
+                    });
                     Cond::Ne
                 } else {
                     let reg = if ty == Type::I128 {
@@ -1851,6 +1916,35 @@ impl Lower<'_> {
 
     fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
         let const_byte = self.const_of(byte).map(|value| value as u8);
+        if len > 96 {
+            let dst_reg = self.get_one(dst)?;
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rdi),
+                src: virt(dst_reg),
+            });
+            if let Some(c) = const_byte {
+                self.push(MInst::MovImm {
+                    width: Width::W32,
+                    dst: gpr_reg(Gpr::Rax),
+                    imm: i64::from(c),
+                });
+            } else {
+                let byte_reg = self.get_one(byte)?;
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rax),
+                    src: virt(byte_reg),
+                });
+            }
+            self.push(MInst::MovImm {
+                width: Width::W32,
+                dst: gpr_reg(Gpr::Rcx),
+                imm: i64::from(len),
+            });
+            self.push(MInst::RepStosb);
+            return Ok(());
+        }
         let dst = self.amode(dst, 0)?;
         let mut offset = 0u32;
         if let Some(byte_val) = const_byte

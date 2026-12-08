@@ -39,7 +39,7 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
-        if let Some((base, index, scale)) = self.scaled_add(inst) {
+        if let Some((base, index, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
             self.push_lea(
@@ -48,7 +48,7 @@ impl Lower<'_> {
                 Amode::Base {
                     base: virt(base),
                     index: Some((virt(index), scale)),
-                    disp: 0,
+                    disp,
                 },
             );
             return Ok(());
@@ -127,7 +127,7 @@ impl Lower<'_> {
             unreachable!("only adds sink to the terminator");
         };
         let dst = self.result(inst, 0).one();
-        if let Some((base, index, scale)) = self.scaled_add(inst) {
+        if let Some((base, index, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
             self.push(MInst::Lea {
@@ -135,7 +135,7 @@ impl Lower<'_> {
                 src: Amode::Base {
                     base: virt(base),
                     index: Some((virt(index), scale)),
-                    disp: 0,
+                    disp,
                 },
             });
             return Ok(());
@@ -1501,28 +1501,29 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        let fused = match self.defining(args[0]) {
-            Some(InstData::Icmp {
+        let int_or_ptr = ty.is_int() || ty == Type::Ptr;
+        if int_or_ptr
+            && ty != Type::I128
+            && let Some(InstData::Icmp {
                 cond: code,
                 args: compared,
-            }) if ty.is_int() && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
-            _ => None,
-        };
-        if let Some((code, compared)) = fused
-            && ty != Type::I128
-            && matches!(code, IntCC::Ne | IntCC::Eq)
+            }) = self.defining(args[0])
+            && matches!(*code, IntCC::Ne | IntCC::Eq)
         {
-            let zero_other = if self.const_of(compared[1]) == Some(0) {
-                Some(self.body.resolve(compared[0]))
-            } else if self.const_of(compared[0]) == Some(0) {
-                Some(self.body.resolve(compared[1]))
+            let code = *code;
+            let compared = *compared;
+            let pair = if let Some(c) = self.const_of(compared[1]) {
+                Some((self.body.resolve(compared[0]), c))
+            } else if let Some(c) = self.const_of(compared[0]) {
+                Some((self.body.resolve(compared[1]), c))
             } else {
                 None
             };
-            if let Some(x) = zero_other
-                && self.value_type(x) == ty
-                && ((code == IntCC::Ne && self.body.resolve(args[1]) == x && self.const_of(args[2]) == Some(0))
-                    || (code == IntCC::Eq && self.const_of(args[1]) == Some(0) && self.body.resolve(args[2]) == x))
+            if let Some((x, c)) = pair
+                && (self.value_type(x) == ty
+                    || (matches!(self.value_type(x), Type::I64 | Type::Ptr) && matches!(ty, Type::I64 | Type::Ptr)))
+                && ((code == IntCC::Ne && self.body.resolve(args[1]) == x && self.const_of(args[2]) == Some(c))
+                    || (code == IntCC::Eq && self.const_of(args[1]) == Some(c) && self.body.resolve(args[2]) == x))
             {
                 let src = self.get_one(x)?;
                 let dst = self.result(inst, 0).one();
@@ -1530,6 +1531,13 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
+        let fused = match self.defining(args[0]) {
+            Some(InstData::Icmp {
+                cond: code,
+                args: compared,
+            }) if int_or_ptr && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
+            _ => None,
+        };
         if let Some((code, compared)) = fused
             && ty != Type::I128
             && let (Some(ct), Some(cf)) = (self.const_of(args[1]), self.const_of(args[2]))

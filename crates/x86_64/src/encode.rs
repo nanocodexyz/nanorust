@@ -459,6 +459,8 @@ impl Encoder {
                 );
             }
             Inst::TestRI { width, dst, imm } => self.test_ri(width, dst, imm),
+            Inst::TestMI { width, dst, imm } => self.test_mi(width, &dst, imm),
+            Inst::BtRI { width, dst, bit } => self.bt_ri(width, dst, bit),
             Inst::MovRR { width, dst, src } => {
                 let force = width == Width::W8 && (dst.needs_rex_as_byte() || src.needs_rex_as_byte());
                 let opcode = byte_opcode(width, 0x89);
@@ -1057,6 +1059,21 @@ impl Encoder {
             self.op_rr(prefix, w, &[byte_opcode(width, 0xf7)], 0, dst.number(), force);
         }
         self.put_imm(width, imm as i64);
+    }
+
+    fn test_mi(&mut self, width: Width, dst: &Mem, imm: i32) {
+        assert_imm_fits(width, imm as i64);
+        let prefix = width_prefix(width);
+        let w = width == Width::W64;
+        let trailing = width.bytes().min(4);
+        self.op_rm(prefix, w, &[byte_opcode(width, 0xf7)], 0, dst, false, trailing);
+        self.put_imm(width, imm as i64);
+    }
+
+    fn bt_ri(&mut self, width: Width, dst: Gpr, bit: u8) {
+        assert!(matches!(width, Width::W32 | Width::W64));
+        self.op_rr(&[], width == Width::W64, &[0x0f, 0xba], 4, dst.number(), false);
+        self.put(bit & if width == Width::W64 { 63 } else { 31 });
     }
 
     fn mov_ri(&mut self, width: Width, dst: Gpr, imm: i64) {

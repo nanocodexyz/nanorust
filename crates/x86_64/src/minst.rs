@@ -118,6 +118,16 @@ pub enum MInst {
         left: Reg,
         imm: i32,
     },
+    TestMemImm {
+        width: Width,
+        dst: Amode,
+        imm: i32,
+    },
+    BtImm {
+        width: Width,
+        left: Reg,
+        bit: u8,
+    },
     Copy {
         class: RegClass,
         dst: Reg,
@@ -449,7 +459,8 @@ impl MInst {
                 f(left, Use);
                 f(right, Use);
             }
-            MInst::TestImm { left, .. } => f(left, Use),
+            MInst::TestImm { left, .. } | MInst::BtImm { left, .. } => f(left, Use),
+            MInst::TestMemImm { dst, .. } => dst.visit(f),
             MInst::Copy { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);

@@ -209,6 +209,16 @@ pub enum Inst {
         dst: Gpr,
         imm: i32,
     },
+    TestMI {
+        width: Width,
+        dst: Mem,
+        imm: i32,
+    },
+    BtRI {
+        width: Width,
+        dst: Gpr,
+        bit: u8,
+    },
     MovRR {
         width: Width,
         dst: Gpr,

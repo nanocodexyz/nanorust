@@ -777,7 +777,13 @@ impl Mirrors {
                 self.setcc_flags = None;
                 self.flags = if l == r { Some((l, width, true)) } else { None };
             }
-            MInst::TestImm { .. } | MInst::CmpMemImm { .. } | MInst::Ucomi { .. } | MInst::Std | MInst::Cld => {
+            MInst::TestImm { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::BtImm { .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::Ucomi { .. }
+            | MInst::Std
+            | MInst::Cld => {
                 self.flags = None;
                 self.setcc_flags = None;
             }
@@ -966,6 +972,20 @@ pub struct EmitScratch {
     frame_items: Vec<(u32, u32, u32, u32, bool)>,
     stack_accesses: Vec<(i32, bool)>,
     pub calls: Vec<(u32, u32, u32)>,
+    pinned: Vec<bool>,
+    edit_starts: Vec<u32>,
+    dedup_hashes: Vec<u64>,
+    dedup_merged: Vec<bool>,
+    dedup_table: Vec<(u64, u32)>,
+    tm_prefilter: Vec<(u64, u32)>,
+    rem_preds: Vec<u32>,
+    ready_stack: Vec<u32>,
+    tm_groups: Vec<(u64, u32)>,
+    tm_inst_ranges: Vec<(u32, u32)>,
+    tm_insts: Vec<(u64, u32)>,
+    tm_tail_jump: Vec<(u32, u32)>,
+    tm_labels: Vec<(u32, u32, u32)>,
+    tm_label_starts: Vec<u32>,
     pub stencil: bool,
     pub fold_spills: bool,
     elide_forwarded: bool,
@@ -1021,6 +1041,7 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
     for table in tables {
         for target in table {
             referenced[*target as usize] = true;
+            referenced[forward[*target as usize] as usize] = true;
         }
     }
     for (index, block) in func.blocks.iter().enumerate() {
@@ -1043,13 +1064,14 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
         if !plain[index] {
             for &successor in &edges {
                 referenced[successor as usize] = true;
+                referenced[forward[successor as usize] as usize] = true;
                 many[successor as usize] = true;
                 many[forward[successor as usize] as usize] = true;
             }
         }
     }
     for index in 0..count {
-        if !plain[index] || (forward[index] as usize != index && !referenced[index]) {
+        if !plain[index] || (index > 0 && forward[index] as usize != index) {
             continue;
         }
         for edge in func.block_edges(index as u32) {
@@ -1189,6 +1211,7 @@ fn flags_dead_after(insts: &[MInst], allocation: &Allocation, start: u32, end: u
             | MInst::ImulMem { .. }
             | MInst::CmpMemImm { .. }
             | MInst::TestImm { .. }
+            | MInst::TestMemImm { .. }
             | MInst::Shift { .. }
             | MInst::ShiftCl { .. }
             | MInst::DoubleShift { .. }
@@ -1257,6 +1280,8 @@ fn flags_no_cf_after(insts: &[MInst], start: u32, end: u32) -> bool {
             | MInst::AluMemImm { .. }
             | MInst::AluMemReg { .. }
             | MInst::CmpMemImm { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::BtImm { .. }
             | MInst::Test { .. }
             | MInst::TestImm { .. }
             | MInst::Shift { .. }
@@ -1395,6 +1420,7 @@ fn rewrite_pure_def_gpr(inst: &mut MInst, new_dst: PReg) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_insts(
     emitter: &mut Emitter,
     code: &Code,
@@ -1403,14 +1429,29 @@ fn emit_insts(
     insts: (u32, u32),
     next_block: Option<u32>,
     mirrors: &mut Mirrors,
+    tail_labels: &[(u32, u32, u32)],
+    tail_jump: Option<(u32, u32)>,
 ) {
     let keeps_defs = armed(Canary::X86MirrorKeepsDefs);
     let dup_fallthrough = armed(Canary::X86TailDuplicateFallthrough);
     let allocation = code.allocation;
     let mut edit_cursor = allocation.edits.partition_point(|edit| edit.inst < insts.0);
     let mut override_jcc: Option<Cond> = None;
+    let mut tail_idx = 0usize;
+    let loop_end = tail_jump.map_or(insts.1, |(split, _)| split);
     let mut inst = insts.0;
-    while inst < insts.1 {
+    while inst < loop_end {
+        while tail_idx < tail_labels.len() && tail_labels[tail_idx].1 == inst {
+            mirrors.clear();
+            override_jcc = None;
+            emitter.encoder.bind(Label(tail_labels[tail_idx].2));
+            tail_idx += 1;
+        }
+        let seg_end = if tail_idx < tail_labels.len() {
+            tail_labels[tail_idx].1.min(loop_end)
+        } else {
+            loop_end
+        };
         let edit_first = edit_cursor;
         while edit_cursor < allocation.edits.len() && allocation.edits[edit_cursor].inst == inst {
             edit_cursor += 1;
@@ -1805,6 +1846,8 @@ fn emit_insts(
                 (block.insts_start, block.insts_end),
                 next_block,
                 mirrors,
+                &[],
+                None,
             );
             return;
         }
@@ -1842,7 +1885,7 @@ fn emit_insts(
         if let Some(dst_p) = pure_def_gpr(&physical)
             && !keeps_defs
             && !inst_edits.iter().any(|edit| edit.after)
-            && inst + 1 < insts.1
+            && inst + 1 < seg_end
             && copied == BLOCK_NONE
             && (edit_cursor == allocation.edits.len() || allocation.edits[edit_cursor].inst != inst + 1)
             && let MInst::Copy { class: RegClass::Int, .. } = code.func.insts[inst as usize + 1]
@@ -1868,7 +1911,7 @@ fn emit_insts(
                     if class == RegClass::Int
                         && !keeps_defs
                         && !inst_edits.iter().any(|edit| edit.after)
-                        && inst + 1 < insts.1
+                        && inst + 1 < seg_end
                         && copied == BLOCK_NONE
                         && flags_dead_after(&code.func.insts, allocation, inst + 2, insts.1, dst_p)
                     {
@@ -1978,7 +2021,7 @@ fn emit_insts(
                 && disp != 0
                 && !keeps_defs
                 && !inst_edits.iter().any(|edit| edit.after)
-                && inst + 2 < insts.1
+                && inst + 2 < seg_end
                 && copied == BLOCK_NONE
                 && matches!(code.func.insts[inst as usize + 1], MInst::Test { width: Width::W64, .. })
                 && matches!(
@@ -2182,7 +2225,7 @@ fn emit_insts(
                 left: Reg::Physical(l),
                 right: Reg::Physical(r),
             } if l == r => {
-                let next_jcc = if inst + 1 < insts.1 && copied == BLOCK_NONE {
+                let next_jcc = if inst + 1 < seg_end && copied == BLOCK_NONE {
                     match code.func.insts[inst as usize + 1] {
                         MInst::Jcc {
                             cond: c @ (Cond::E | Cond::Ne),
@@ -2207,7 +2250,12 @@ fn emit_insts(
                     && !inst_edits.iter().any(|edit| edit.after)
                 {
                     override_jcc = Some(if jcc_cond == Cond::Ne { cc } else { cc.invert() });
-                } else if width == Width::W64 && !keeps_defs && mirrors.zext32.contains(l) && next_jcc.is_some() {
+                } else if !keeps_defs
+                    && next_jcc.is_some()
+                    && ((width == Width::W64 && mirrors.zext32.contains(l))
+                        || (width == Width::W16 && mirrors.zext16.contains(l))
+                        || (width == Width::W8 && mirrors.zext8.contains(l) && (4..8).contains(&preg_gpr(l).number())))
+                {
                     emitter.put(Inst::TestRR {
                         width: Width::W32,
                         dst: preg_gpr(l),
@@ -2228,7 +2276,7 @@ fn emit_insts(
             } if imm > 0
                 && !keeps_defs
                 && mirrors.zext32.contains(d)
-                && inst + 1 < insts.1
+                && inst + 1 < seg_end
                 && copied == BLOCK_NONE
                 && matches!(
                     code.func.insts[inst as usize + 1],
@@ -2309,7 +2357,7 @@ fn emit_insts(
                 imm,
             } if width != Width::W8
                 && (0x80..=0xff).contains(&imm)
-                && inst + 1 < insts.1
+                && inst + 1 < seg_end
                 && copied == BLOCK_NONE
                 && matches!(
                     code.func.insts[inst as usize + 1],
@@ -2336,7 +2384,7 @@ fn emit_insts(
                 let redundant = match mirrors.flags {
                     Some((freg, fw, true)) if freg == d && fw == width => true,
                     Some((freg, fw, false)) if freg == d && fw == width => {
-                        inst + 1 < insts.1
+                        inst + 1 < seg_end
                             && copied == BLOCK_NONE
                             && matches!(
                                 code.func.insts[inst as usize + 1],
@@ -2487,7 +2535,7 @@ fn emit_insts(
             }
         }
         let next_inst = inst + 1;
-        let next_is_simple = next_inst < insts.1
+        let next_is_simple = next_inst < seg_end
             && copied == BLOCK_NONE
             && !matches!(
                 code.func.insts[next_inst as usize],
@@ -2527,6 +2575,11 @@ fn emit_insts(
             emitter.edit_move(edit.class, edit.from, edit.to, mirrors);
         }
         inst += if fused_copy_next { 2 } else { 1 };
+    }
+    if let Some((_, target_label)) = tail_jump {
+        emitter.put(Inst::Jmp {
+            target: Label(target_label),
+        });
     }
 }
 
@@ -2773,6 +2826,35 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
     s.loop_heads = loop_heads;
     let loop_depth = &s.loop_depth;
     let loop_header = &s.loop_header;
+    let mut rem_preds = std::mem::take(&mut s.rem_preds);
+    refill(&mut rem_preds, count, 0);
+    for (index, block) in func.blocks.iter().enumerate() {
+        if (index > 0 && forward[index] != index as u32) || cold[index] {
+            continue;
+        }
+        let idx = index as u32;
+        match func.insts[block.insts_end as usize - 1] {
+            MInst::Jmp { target } => {
+                let t = forward[target as usize];
+                if t != idx && (!has_loops || !s.loop_heads[t as usize] || loop_depth[idx as usize] < loop_depth[t as usize]) {
+                    rem_preds[t as usize] += 1;
+                }
+            }
+            MInst::Jcc { taken, not_taken, .. } => {
+                let a = forward[not_taken as usize];
+                let b = forward[taken as usize];
+                if a != idx && (!has_loops || !s.loop_heads[a as usize] || loop_depth[idx as usize] < loop_depth[a as usize]) {
+                    rem_preds[a as usize] += 1;
+                }
+                if b != idx && b != a && (!has_loops || !s.loop_heads[b as usize] || loop_depth[idx as usize] < loop_depth[b as usize]) {
+                    rem_preds[b as usize] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ready_stack = std::mem::take(&mut s.ready_stack);
+    ready_stack.clear();
     let mut placed = std::mem::take(&mut s.placed);
     refill(&mut placed, count, false);
     let mut order = std::mem::take(&mut s.order);
@@ -2790,6 +2872,14 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 let candidate = s.hdr_blocks[*cur as usize];
                 *cur += 1;
                 if !placed[candidate as usize] {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() && !cold_pass {
+            while let Some(candidate) = ready_stack.pop() {
+                if !placed[candidate as usize] && !cold[candidate as usize] {
                     chosen = Some(candidate);
                     break;
                 }
@@ -2821,6 +2911,12 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             let next = match func.insts[block.insts_end as usize - 1] {
                 MInst::Jmp { target } => {
                     let t = forward[target as usize];
+                    if !cold_pass && t != current && rem_preds[t as usize] > 0 {
+                        rem_preds[t as usize] -= 1;
+                        if rem_preds[t as usize] == 0 && !placed[t as usize] && !cold[t as usize] {
+                            ready_stack.push(t);
+                        }
+                    }
                     if !placed[t as usize] && cold[t as usize] == cold_pass {
                         Some(t)
                     } else {
@@ -2830,21 +2926,53 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
                 MInst::Jcc { taken, not_taken, .. } => {
                     let a = forward[not_taken as usize];
                     let b = forward[taken as usize];
+                    if !cold_pass {
+                        if a != current && rem_preds[a as usize] > 0 {
+                            rem_preds[a as usize] -= 1;
+                        }
+                        if b != current && b != a && rem_preds[b as usize] > 0 {
+                            rem_preds[b as usize] -= 1;
+                        }
+                    }
+                    let a_ok = !placed[a as usize] && cold[a as usize] == cold_pass;
+                    let b_ok = !placed[b as usize] && cold[b as usize] == cold_pass;
                     let (first, second) = if has_loops {
                         let cur_hdr = loop_header[current as usize];
-                        let score_a = (loop_depth[a as usize], loop_header[a as usize] == cur_hdr);
-                        let score_b = (loop_depth[b as usize], loop_header[b as usize] == cur_hdr);
+                        let score_a = (
+                            loop_depth[a as usize],
+                            loop_header[a as usize] == cur_hdr,
+                            !cold_pass && rem_preds[a as usize] == 0,
+                        );
+                        let score_b = (
+                            loop_depth[b as usize],
+                            loop_header[b as usize] == cur_hdr,
+                            !cold_pass && rem_preds[b as usize] == 0,
+                        );
                         if score_b > score_a { (b, a) } else { (a, b) }
+                    } else if !cold_pass && a_ok && b_ok && rem_preds[a as usize] > 0 && rem_preds[b as usize] == 0 {
+                        (b, a)
                     } else {
                         (a, b)
                     };
-                    if !placed[first as usize] && cold[first as usize] == cold_pass {
+                    let chosen_next = if !placed[first as usize] && cold[first as usize] == cold_pass {
                         Some(first)
                     } else if !placed[second as usize] && cold[second as usize] == cold_pass {
                         Some(second)
                     } else {
                         None
+                    };
+                    if !cold_pass {
+                        for other in [a, b] {
+                            if Some(other) != chosen_next
+                                && !placed[other as usize]
+                                && !cold[other as usize]
+                                && rem_preds[other as usize] == 0
+                            {
+                                ready_stack.push(other);
+                            }
+                        }
                     }
+                    chosen_next
                 }
                 _ => None,
             };
@@ -2854,6 +2982,8 @@ fn block_order(func: &MachFunction<MInst>, cold_blocks: &[bool], has_landing_pad
             current = next;
         }
     }
+    s.rem_preds = rem_preds;
+    s.ready_stack = ready_stack;
     s.forward = forward;
     s.cold = cold;
     s.placed = placed;
@@ -3829,12 +3959,26 @@ impl Emitter<'_> {
                 });
             }
             MInst::Lea32 { dst, src } => {
+                let dst = gpr(dst);
                 let src = self.mem(&src);
-                self.put(Inst::Lea {
-                    width: Width::W32,
-                    dst: gpr(dst),
-                    src,
-                });
+                if let Mem::Base {
+                    base,
+                    index: None,
+                    disp: 0,
+                } = src
+                {
+                    self.put(Inst::MovRR {
+                        width: Width::W32,
+                        dst,
+                        src: base,
+                    });
+                } else {
+                    self.put(Inst::Lea {
+                        width: Width::W32,
+                        dst,
+                        src,
+                    });
+                }
             }
             MInst::ImulMem { width, dst, src } => {
                 let src = self.mem(&src);
@@ -3857,6 +4001,18 @@ impl Emitter<'_> {
                     width,
                     dst: gpr(left),
                     imm,
+                });
+            }
+            MInst::TestMemImm { width, dst, imm } => {
+                let dst = self.mem(&dst);
+                let width = if width == Width::W64 && imm >= 0 { Width::W32 } else { width };
+                self.put(Inst::TestMI { width, dst, imm });
+            }
+            MInst::BtImm { width, left, bit } => {
+                self.put(Inst::BtRI {
+                    width,
+                    dst: gpr(left),
+                    bit,
                 });
             }
             MInst::Copy { class, dst, src } => {
@@ -3943,12 +4099,28 @@ impl Emitter<'_> {
                 src,
             } => self.extend(signed, from, to, gpr(dst), gpr(src)),
             MInst::Lea { dst, src } => {
+                let dst = gpr(dst);
                 let src = self.mem(&src);
-                self.put(Inst::Lea {
-                    width: Width::W64,
-                    dst: gpr(dst),
-                    src,
-                });
+                if let Mem::Base {
+                    base,
+                    index: None,
+                    disp: 0,
+                } = src
+                {
+                    if dst != base {
+                        self.put(Inst::MovRR {
+                            width: Width::W64,
+                            dst,
+                            src: base,
+                        });
+                    }
+                } else {
+                    self.put(Inst::Lea {
+                        width: Width::W64,
+                        dst,
+                        src,
+                    });
+                }
             }
             MInst::Shift { op, width, dst, amount } => self.put(Inst::ShiftRI {
                 op,
@@ -4506,6 +4678,651 @@ fn find_shrink_wrap(
     None
 }
 
+fn inst_reads_flags(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Jcc { .. }
+            | MInst::Setcc { .. }
+            | MInst::Cmov { .. }
+            | MInst::RepMovsb
+            | MInst::RepStosb
+            | MInst::Alu {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluImm {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluMem {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluMemImm {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+            | MInst::AluMemReg {
+                op: AluOp::Adc | AluOp::Sbb,
+                ..
+            }
+    )
+}
+
+fn inst_est_bytes(inst: &MInst) -> u32 {
+    match inst {
+        MInst::Copy { .. } => 3,
+        MInst::MovImm { imm, .. } => {
+            if *imm == 0 {
+                2
+            } else if i32::try_from(*imm).is_ok() {
+                5
+            } else {
+                10
+            }
+        }
+        MInst::Call { .. } => 5,
+        MInst::TailCall { .. } => 5,
+        MInst::Trap => 2,
+        MInst::Jmp { .. } => 0,
+        MInst::Ret { .. } => 1,
+        MInst::Lea {
+            src: Amode::Symbol { .. }, ..
+        } => 7,
+        MInst::StoreImm { .. } => 7,
+        MInst::Load { .. } | MInst::Store { .. } | MInst::FloatLoad { .. } | MInst::FloatStore { .. } => 4,
+        MInst::VectorLoad { .. } | MInst::VectorStore { .. } => 5,
+        MInst::Alu { .. } | MInst::Test { .. } | MInst::Shift { .. } | MInst::Unary { .. } => 3,
+        MInst::AluImm { imm, .. } => {
+            if i8::try_from(*imm).is_ok() {
+                4
+            } else {
+                7
+            }
+        }
+        MInst::CmpMemImm { .. } | MInst::TestMemImm { .. } | MInst::AluMemImm { .. } => 6,
+        MInst::BtImm { .. } => 5,
+        _ => 4,
+    }
+}
+
+fn phys_inst_resolved(func: &MachFunction<MInst>, allocation: &Allocation, forward: &[u32], inst: u32) -> MInst {
+    let mut physical = func.insts[inst as usize];
+    let pregs = allocation.inst_pregs(inst);
+    let mut cursor = 0usize;
+    physical.visit(&mut |reg, _| {
+        *reg = Reg::Physical(pregs[cursor]);
+        cursor += 1;
+    });
+    match &mut physical {
+        MInst::Jmp { target } => *target = forward[*target as usize],
+        MInst::Jcc { taken, not_taken, .. } => {
+            *taken = forward[*taken as usize];
+            *not_taken = forward[*not_taken as usize];
+        }
+        MInst::Call { landing_pad, .. } if *landing_pad != LANDING_PAD_NONE => {
+            *landing_pad = forward[*landing_pad as usize];
+        }
+        _ => {}
+    }
+    physical
+}
+
+fn mix64(h: u64, v: u64) -> u64 {
+    h.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(v)
+}
+
+fn inst_edits_slice<'a>(edits: &'a [nanorust_codegen::Edit], edit_starts: &[u32], inst: u32) -> &'a [nanorust_codegen::Edit] {
+    if edits.is_empty() {
+        return &[];
+    }
+    let start = edit_starts[inst as usize] as usize;
+    let end = edit_starts[inst as usize + 1] as usize;
+    &edits[start..end]
+}
+
+fn inst_has_real_edits(edits: &[nanorust_codegen::Edit]) -> bool {
+    edits.iter().any(|e| e.from != e.to)
+}
+
+fn is_noop_copy(func: &MachFunction<MInst>, allocation: &Allocation, edits: &[nanorust_codegen::Edit], inst: u32) -> bool {
+    if let MInst::Copy { .. } = func.insts[inst as usize] {
+        let pregs = allocation.inst_pregs(inst);
+        if pregs[0] == pregs[1] && !inst_has_real_edits(edits) {
+            return true;
+        }
+    }
+    false
+}
+
+fn edits_equal(a: &[nanorust_codegen::Edit], b: &[nanorust_codegen::Edit]) -> bool {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        while ia < a.len() && a[ia].from == a[ia].to {
+            ia += 1;
+        }
+        while ib < b.len() && b[ib].from == b[ib].to {
+            ib += 1;
+        }
+        if ia == a.len() || ib == b.len() {
+            return ia == a.len() && ib == b.len();
+        }
+        let ea = a[ia];
+        let eb = b[ib];
+        if ea.after != eb.after || ea.class != eb.class || ea.from != eb.from || ea.to != eb.to || ea.stage != eb.stage {
+            return false;
+        }
+        ia += 1;
+        ib += 1;
+    }
+}
+
+fn hash_edit(mut h: u64, e: &nanorust_codegen::Edit) -> u64 {
+    let loc_id = |loc: Location| -> u64 {
+        match loc {
+            Location::Reg(p) => p.index() as u64,
+            Location::Slot(s) => 0x1_0000 | s as u64,
+        }
+    };
+    h = mix64(h, ((e.after as u64) << 16) | ((e.class as u64) << 8) | e.stage as u64);
+    h = mix64(h, loc_id(e.from));
+    mix64(h, loc_id(e.to))
+}
+
+fn hash_phys_inst(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    forward: &[u32],
+    edits: &[nanorust_codegen::Edit],
+    inst: u32,
+) -> u64 {
+    let raw = &func.insts[inst as usize];
+    let disc = std::mem::discriminant(raw);
+    let mut h = match raw {
+        MInst::Jmp { target } => mix64(1, forward[*target as usize] as u64),
+        MInst::Jcc { cond, taken, not_taken } => mix64(
+            mix64(mix64(2, *cond as u64), forward[*taken as usize] as u64),
+            forward[*not_taken as usize] as u64,
+        ),
+        MInst::Call { target, landing_pad, .. } => {
+            let t = match target {
+                CallTarget::Symbol(sym) => sym.0 as u64,
+                CallTarget::Reg(_) => u64::MAX,
+            };
+            let lp = if *landing_pad != LANDING_PAD_NONE {
+                forward[*landing_pad as usize] as u64
+            } else {
+                u64::MAX
+            };
+            mix64(mix64(3, t), lp)
+        }
+        MInst::MovImm { width, imm, .. } => mix64(mix64(4, *width as u64), *imm as u64),
+        MInst::StoreImm { width, imm, .. } => mix64(mix64(5, *width as u64), *imm as u64),
+        MInst::AluImm { op, width, imm, .. } => mix64(mix64(6, ((*op as u64) << 8) | *width as u64), *imm as u64),
+        MInst::CmpMemImm { width, imm, .. } => mix64(mix64(7, *width as u64), *imm as u64),
+        MInst::TestMemImm { width, imm, .. } => mix64(mix64(17, *width as u64), *imm as u64),
+        MInst::BtImm { width, bit, .. } => mix64(mix64(18, *width as u64), *bit as u64),
+        MInst::AluMemImm { op, width, imm, .. } => mix64(mix64(8, ((*op as u64) << 8) | *width as u64), *imm as u64),
+        MInst::Lea {
+            src: Amode::Symbol { symbol, addend, access },
+            ..
+        } => mix64(mix64(9, ((symbol.0 as u64) << 8) | *access as u64), *addend as u64),
+        MInst::Lea {
+            src: Amode::Base { disp, .. },
+            ..
+        } => mix64(10, *disp as u64),
+        MInst::Load { width, extend, .. } => mix64(11, ((*width as u64) << 8) | *extend as u64),
+        MInst::Store { width, .. } => mix64(12, *width as u64),
+        MInst::Alu { op, width, .. } => mix64(13, ((*op as u64) << 8) | *width as u64),
+        MInst::Ret { .. } => 14,
+        MInst::Trap => 15,
+        _ => {
+            let mut d = 0u64;
+            let bytes = std::mem::size_of_val(&disc);
+            let _ = bytes;
+            d = mix64(d, 16);
+            d
+        }
+    };
+    for &p in allocation.inst_pregs(inst) {
+        h = mix64(h, p.index() as u64);
+    }
+    for e in edits {
+        if e.from != e.to {
+            h = hash_edit(h, e);
+        }
+    }
+    h
+}
+
+fn virt_operand_mask(inst: &MInst) -> u8 {
+    let mut copy = *inst;
+    let mut mask = 0u8;
+    let mut bit = 1u8;
+    copy.visit(&mut |reg, _| {
+        if matches!(reg, Reg::Virtual(_)) {
+            mask |= bit;
+        }
+        bit = bit.wrapping_shl(1);
+    });
+    mask
+}
+
+fn phys_insts_equal(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    forward: &[u32],
+    edits: &[nanorust_codegen::Edit],
+    edit_starts: &[u32],
+    ia: u32,
+    ib: u32,
+) -> bool {
+    if std::mem::discriminant(&func.insts[ia as usize]) != std::mem::discriminant(&func.insts[ib as usize]) {
+        return false;
+    }
+    if allocation.inst_pregs(ia) != allocation.inst_pregs(ib) {
+        return false;
+    }
+    let ea = inst_edits_slice(edits, edit_starts, ia);
+    let eb = inst_edits_slice(edits, edit_starts, ib);
+    if !edits_equal(ea, eb) {
+        return false;
+    }
+    if inst_has_real_edits(ea) && virt_operand_mask(&func.insts[ia as usize]) != virt_operand_mask(&func.insts[ib as usize]) {
+        return false;
+    }
+    phys_inst_resolved(func, allocation, forward, ia) == phys_inst_resolved(func, allocation, forward, ib)
+}
+
+fn build_edit_starts(inst_count: usize, edits: &[nanorust_codegen::Edit], edit_starts: &mut Vec<u32>) {
+    if edits.is_empty() {
+        edit_starts.clear();
+        return;
+    }
+    refill(edit_starts, inst_count + 1, 0);
+    let mut cursor = 0usize;
+    for (inst, slot) in edit_starts.iter_mut().enumerate().take(inst_count) {
+        *slot = cursor as u32;
+        while cursor < edits.len() && edits[cursor].inst as usize == inst {
+            cursor += 1;
+        }
+    }
+    edit_starts[inst_count] = cursor as u32;
+}
+
+fn blocks_phys_equal(func: &MachFunction<MInst>, allocation: &Allocation, forward: &[u32], edit_starts: &[u32], ba: u32, bb: u32) -> bool {
+    let edits = allocation.edits.as_slice();
+    let a = func.blocks[ba as usize];
+    let b = func.blocks[bb as usize];
+    let mut ia = a.insts_start;
+    let mut ib = b.insts_start;
+    loop {
+        while ia < a.insts_end && is_noop_copy(func, allocation, inst_edits_slice(edits, edit_starts, ia), ia) {
+            ia += 1;
+        }
+        while ib < b.insts_end && is_noop_copy(func, allocation, inst_edits_slice(edits, edit_starts, ib), ib) {
+            ib += 1;
+        }
+        if ia == a.insts_end || ib == b.insts_end {
+            return ia == a.insts_end && ib == b.insts_end;
+        }
+        if !phys_insts_equal(func, allocation, forward, edits, edit_starts, ia, ib) {
+            return false;
+        }
+        ia += 1;
+        ib += 1;
+    }
+}
+
+fn dedup_blocks(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    cold_blocks: &[bool],
+    catch_pads: &[u32],
+    has_landing_pads: bool,
+    s: &mut EmitScratch,
+) {
+    let count = func.blocks.len();
+    if count <= 3 {
+        return;
+    }
+    let mut pinned = std::mem::take(&mut s.pinned);
+    refill(&mut pinned, count, false);
+    pinned[0] = true;
+    for &cp in catch_pads {
+        if (cp as usize) < count {
+            pinned[cp as usize] = true;
+        }
+    }
+    if has_landing_pads {
+        for block in &func.blocks {
+            for inst in block.insts_start..block.insts_end {
+                if let MInst::Call { landing_pad, .. } = func.insts[inst as usize]
+                    && landing_pad != LANDING_PAD_NONE
+                {
+                    pinned[landing_pad as usize] = true;
+                }
+            }
+        }
+    }
+    let mut edit_starts = std::mem::take(&mut s.edit_starts);
+    build_edit_starts(func.insts.len(), &allocation.edits, &mut edit_starts);
+    let edits = allocation.edits.as_slice();
+    let mut forward = std::mem::take(&mut s.forward);
+    let mut table = std::mem::take(&mut s.dedup_table);
+    let mut hashes = std::mem::take(&mut s.dedup_hashes);
+    refill(&mut hashes, count, 0);
+    let mut merged = std::mem::take(&mut s.dedup_merged);
+    refill(&mut merged, count, false);
+    let cap = (count * 2).next_power_of_two().max(16);
+    let mask = cap - 1;
+    for round in 0..3 {
+        table.clear();
+        table.resize(cap, (0, BLOCK_NONE));
+        let mut changed = false;
+        for pass_cold in [false, true] {
+            for b in 1..count {
+                if forward[b] != b as u32 {
+                    continue;
+                }
+                let is_cold = b < cold_blocks.len() && cold_blocks[b];
+                if is_cold != pass_cold {
+                    continue;
+                }
+                let blk = func.blocks[b];
+                if blk.insts_end <= blk.insts_start {
+                    continue;
+                }
+                let need_hash = if round == 0 {
+                    true
+                } else {
+                    match func.insts[blk.insts_end as usize - 1] {
+                        MInst::Jmp { target } => merged[target as usize],
+                        MInst::Jcc { taken, not_taken, .. } => merged[taken as usize] || merged[not_taken as usize],
+                        _ => false,
+                    }
+                };
+                let h = if need_hash {
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    let mut eff = 0u32;
+                    for inst in blk.insts_start..blk.insts_end {
+                        let ie = inst_edits_slice(edits, &edit_starts, inst);
+                        if is_noop_copy(func, allocation, ie, inst) {
+                            continue;
+                        }
+                        h = mix64(h, hash_phys_inst(func, allocation, &forward, ie, inst));
+                        eff += 1;
+                    }
+                    h = mix64(h, eff as u64);
+                    if h == 0 {
+                        h = 1;
+                    }
+                    hashes[b] = h;
+                    h
+                } else {
+                    hashes[b]
+                };
+                let mut slot = (h as usize) & mask;
+                loop {
+                    let (eh, eb) = table[slot];
+                    if eb == BLOCK_NONE {
+                        table[slot] = (h, b as u32);
+                        break;
+                    }
+                    if eh == h && blocks_phys_equal(func, allocation, &forward, &edit_starts, eb, b as u32) {
+                        if !pinned[b] {
+                            forward[b] = eb;
+                            merged[b] = true;
+                            changed = true;
+                        } else if !pinned[eb as usize] && (eb as usize >= cold_blocks.len() || cold_blocks[eb as usize] == is_cold) {
+                            forward[eb as usize] = b as u32;
+                            merged[eb as usize] = true;
+                            table[slot] = (h, b as u32);
+                            changed = true;
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        for i in 0..count {
+            let mut cur = forward[i];
+            while forward[cur as usize] != cur {
+                cur = forward[cur as usize];
+            }
+            if cur != forward[i] {
+                merged[i] = true;
+            }
+            forward[i] = cur;
+        }
+    }
+    s.pinned = pinned;
+    s.edit_starts = edit_starts;
+    s.dedup_hashes = hashes;
+    s.dedup_merged = merged;
+    s.forward = forward;
+    s.dedup_table = table;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tail_merge_blocks(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    forward: &[u32],
+    cold: &[bool],
+    duplicate: &[u32],
+    inherit: &mut [u32],
+    heirs: &mut [u32],
+    shrink_wrap: Option<(u32, u32)>,
+    epilogue_est: usize,
+    base_label: u32,
+    s: &mut EmitScratch,
+) -> u32 {
+    let count = func.blocks.len();
+    let mut tm_tail_jump = std::mem::take(&mut s.tm_tail_jump);
+    refill(&mut tm_tail_jump, count, (BLOCK_NONE, BLOCK_NONE));
+    let mut tm_labels = std::mem::take(&mut s.tm_labels);
+    tm_labels.clear();
+    let mut tm_label_starts = std::mem::take(&mut s.tm_label_starts);
+    refill(&mut tm_label_starts, count + 1, 0);
+    if count <= 3 {
+        s.tm_tail_jump = tm_tail_jump;
+        s.tm_labels = tm_labels;
+        s.tm_label_starts = tm_label_starts;
+        return 0;
+    }
+    let edits = allocation.edits.as_slice();
+    let mut edit_starts = std::mem::take(&mut s.edit_starts);
+    if !edits.is_empty() && edit_starts.len() != func.insts.len() + 1 {
+        build_edit_starts(func.insts.len(), edits, &mut edit_starts);
+    }
+    let mut groups = std::mem::take(&mut s.tm_groups);
+    groups.clear();
+    let early_ret = shrink_wrap.map(|(e, _)| e);
+    for b in 1..count {
+        let bu = b as u32;
+        if forward[b] != bu || duplicate[b] != BLOCK_NONE || heirs[b] > 0 || early_ret == Some(bu) {
+            continue;
+        }
+        let blk = func.blocks[b];
+        if blk.insts_end <= blk.insts_start {
+            continue;
+        }
+        let last = blk.insts_end - 1;
+        let cold_bit = (cold[b] as u64) << 32;
+        let key = match func.insts[last as usize] {
+            MInst::Jmp { target } => cold_bit | (forward[target as usize] as u64),
+            MInst::Ret { .. } => (1u64 << 33) | cold_bit,
+            MInst::Trap => (2u64 << 33) | cold_bit,
+            _ => continue,
+        };
+        groups.push((key, bu));
+    }
+    groups.sort_unstable();
+    let mut inst_ranges = std::mem::take(&mut s.tm_inst_ranges);
+    refill(&mut inst_ranges, count, (0, 0));
+    let mut insts_buf = std::mem::take(&mut s.tm_insts);
+    insts_buf.clear();
+    let mut prefilter = std::mem::take(&mut s.tm_prefilter);
+    let mut next_label = base_label;
+    let mut g_start = 0usize;
+    while g_start < groups.len() {
+        let key = groups[g_start].0;
+        let mut g_end = g_start + 1;
+        while g_end < groups.len() && groups[g_end].0 == key {
+            g_end += 1;
+        }
+        if g_end - g_start >= 2 {
+            let term_kind = key >> 33;
+            let min_bytes: u32 = match term_kind {
+                0 => 6,
+                1 => 7,
+                _ => 6,
+            };
+            let ret_bonus: u32 = if term_kind == 1 { epilogue_est.min(5) as u32 } else { 0 };
+            prefilter.clear();
+            for &(_, bu) in &groups[g_start..g_end] {
+                let blk = func.blocks[bu as usize];
+                let last = blk.insts_end - 1;
+                let last_edits = inst_edits_slice(edits, &edit_starts, last);
+                let mut h = hash_phys_inst(func, allocation, forward, last_edits, last);
+                let real_edits = last_edits.iter().filter(|e| e.from != e.to).count() as u32;
+                let term_est = inst_est_bytes(&func.insts[last as usize]) + real_edits * 4 + ret_bonus;
+                if term_est < min_bytes {
+                    let mut p = last;
+                    while p > blk.insts_start {
+                        p -= 1;
+                        let ie = inst_edits_slice(edits, &edit_starts, p);
+                        if !is_noop_copy(func, allocation, ie, p) {
+                            h = mix64(h, hash_phys_inst(func, allocation, forward, ie, p));
+                            break;
+                        }
+                    }
+                }
+                prefilter.push((h, bu));
+            }
+            prefilter.sort_unstable();
+            let mut s_start = 0usize;
+            while s_start < prefilter.len() {
+                let sh = prefilter[s_start].0;
+                let mut s_end = s_start + 1;
+                while s_end < prefilter.len() && prefilter[s_end].0 == sh {
+                    s_end += 1;
+                }
+                if s_end - s_start >= 2 {
+                    for &(_, bu) in &prefilter[s_start..s_end] {
+                        let blk = func.blocks[bu as usize];
+                        let r_start = insts_buf.len() as u32;
+                        for inst in blk.insts_start..blk.insts_end {
+                            let ie = inst_edits_slice(edits, &edit_starts, inst);
+                            if !is_noop_copy(func, allocation, ie, inst) {
+                                let h = hash_phys_inst(func, allocation, forward, ie, inst);
+                                insts_buf.push((h, inst));
+                            }
+                        }
+                        inst_ranges[bu as usize] = (r_start, insts_buf.len() as u32);
+                    }
+                    let slice = &mut prefilter[s_start..s_end];
+                    slice.sort_by(|&(_, ba), &(_, bb)| {
+                        let (as0, ae0) = inst_ranges[ba as usize];
+                        let (bs0, be0) = inst_ranges[bb as usize];
+                        let sa = &insts_buf[as0 as usize..ae0 as usize];
+                        let sb = &insts_buf[bs0 as usize..be0 as usize];
+                        let mut ia = sa.len();
+                        let mut ib = sb.len();
+                        while ia > 0 && ib > 0 {
+                            ia -= 1;
+                            ib -= 1;
+                            let ha = sa[ia].0;
+                            let hb = sb[ib].0;
+                            if ha != hb {
+                                return ha.cmp(&hb);
+                            }
+                        }
+                        sb.len().cmp(&sa.len()).then_with(|| ba.cmp(&bb))
+                    });
+                    let mut canon = slice[0].1;
+                    for &(_, donor) in slice.iter().skip(1) {
+                        let (cs0, ce0) = inst_ranges[canon as usize];
+                        let (ds0, de0) = inst_ranges[donor as usize];
+                        let sc = &insts_buf[cs0 as usize..ce0 as usize];
+                        let sd = &insts_buf[ds0 as usize..de0 as usize];
+                        let mut k = 0usize;
+                        let mut best_k = 0usize;
+                        let mut est = ret_bonus;
+                        let max_k = sc.len().min(sd.len());
+                        while k < max_k {
+                            let (hc, ic) = sc[sc.len() - 1 - k];
+                            let (hd, id) = sd[sd.len() - 1 - k];
+                            if hc != hd || !phys_insts_equal(func, allocation, forward, edits, &edit_starts, ic, id) {
+                                break;
+                            }
+                            est += inst_est_bytes(&func.insts[ic as usize]);
+                            for e in inst_edits_slice(edits, &edit_starts, ic) {
+                                if e.from != e.to {
+                                    est += 4;
+                                }
+                            }
+                            k += 1;
+                            if !inst_reads_flags(&func.insts[ic as usize]) && est >= min_bytes {
+                                best_k = k;
+                            }
+                        }
+                        if best_k > 0 {
+                            let canon_split = sc[sc.len() - best_k].1;
+                            let donor_split = sd[sd.len() - best_k].1;
+                            let target_label = if canon_split == func.blocks[canon as usize].insts_start {
+                                let pred = inherit[canon as usize];
+                                if pred != BLOCK_NONE {
+                                    heirs[pred as usize] -= 1;
+                                    inherit[canon as usize] = BLOCK_NONE;
+                                }
+                                canon
+                            } else if let Some(&(_, _, existing)) = tm_labels.iter().find(|&&(cb, si, _)| cb == canon && si == canon_split)
+                            {
+                                existing
+                            } else {
+                                let lbl = next_label;
+                                next_label += 1;
+                                tm_labels.push((canon, canon_split, lbl));
+                                lbl
+                            };
+                            tm_tail_jump[donor as usize] = (donor_split, target_label);
+                        } else {
+                            canon = donor;
+                        }
+                    }
+                }
+                s_start = s_end;
+            }
+        }
+        g_start = g_end;
+    }
+    s.tm_prefilter = prefilter;
+    tm_labels.sort_unstable();
+    let mut cur = 0usize;
+    for (b, slot) in tm_label_starts.iter_mut().enumerate().take(count) {
+        *slot = cur as u32;
+        while cur < tm_labels.len() && tm_labels[cur].0 as usize == b {
+            cur += 1;
+        }
+    }
+    tm_label_starts[count] = cur as u32;
+    s.edit_starts = edit_starts;
+    s.tm_groups = groups;
+    s.tm_inst_ranges = inst_ranges;
+    s.tm_insts = insts_buf;
+    s.tm_tail_jump = tm_tail_jump;
+    s.tm_labels = tm_labels;
+    s.tm_label_starts = tm_label_starts;
+    next_label - base_label
+}
+
 pub fn emit_function(
     lowered: &crate::lower::LoweredFunction,
     allocation: &Allocation,
@@ -4537,7 +5354,7 @@ pub fn emit_function(
         None
     };
     let extra_labels = u32::from(epilogue_label.is_some()) + 1;
-    encoder.labels_reserve(func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32 + extra_labels);
+    let base_extra_labels = func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32 + extra_labels;
     let mut calls = std::mem::take(&mut scratch.calls);
     calls.clear();
     let mut emitter = Emitter {
@@ -4552,10 +5369,11 @@ pub fn emit_function(
         bare_ret: false,
         jcc_remap: None,
     };
-    if func.blocks.len() == 1 && !scratch.stencil {
-        emitter.prologue(cfi);
-    }
     if func.blocks.len() == 1 {
+        emitter.encoder.labels_reserve(base_extra_labels);
+        if !scratch.stencil {
+            emitter.prologue(cfi);
+        }
         const ZERO_U32: [u32; 1] = [0];
         const ZERO_BOOL: [bool; 1] = [false];
         let code = Code {
@@ -4579,6 +5397,8 @@ pub fn emit_function(
             (block.insts_start, block.insts_end),
             None,
             &mut mirrors,
+            &[],
+            None,
         );
         scratch.mirrors = mirrors;
         for (index, table) in tables.iter().enumerate() {
@@ -4604,7 +5424,18 @@ pub fn emit_function(
         scratch.calls = calls;
         return;
     } else {
+        let layout_fallthrough_early = armed(Canary::X86LayoutFallthrough);
         forwarding_targets(func, allocation, scratch);
+        if !scratch.stencil && !layout_fallthrough_early {
+            dedup_blocks(
+                func,
+                allocation,
+                &lowered.cold_blocks,
+                &lowered.catch_pads,
+                lowered.has_landing_pads,
+                scratch,
+            );
+        }
         block_order(func, &lowered.cold_blocks, lowered.has_landing_pads, scratch);
         refill(&mut scratch.position, func.blocks.len(), 0);
         for at in 0..scratch.order.len() {
@@ -4636,6 +5467,30 @@ pub fn emit_function(
     } else {
         None
     };
+    let tail_label_count = if !scratch.stencil && elide_forwarded {
+        let cold_tmp = std::mem::take(&mut scratch.cold);
+        let n = tail_merge_blocks(
+            func,
+            allocation,
+            &forward,
+            &cold_tmp,
+            &duplicate,
+            &mut inherit,
+            &mut heirs,
+            shrink_wrap,
+            epilogue_est,
+            base_extra_labels,
+            scratch,
+        );
+        scratch.cold = cold_tmp;
+        n
+    } else {
+        scratch.tm_tail_jump.clear();
+        scratch.tm_labels.clear();
+        scratch.tm_label_starts.clear();
+        0
+    };
+    emitter.encoder.labels_reserve(base_extra_labels + tail_label_count);
     let mut mirrors = scratch.mirrors;
     if let Some((early_ret, body)) = shrink_wrap {
         if inherit[body as usize] == 0 {
@@ -4673,6 +5528,8 @@ pub fn emit_function(
             (b0.insts_start, b0.insts_end),
             Some(early_ret),
             &mut mirrors,
+            &[],
+            None,
         );
         emitter.jcc_remap = None;
         emitter.encoder.bind(Label(early_ret));
@@ -4689,6 +5546,8 @@ pub fn emit_function(
             (be.insts_start, be.insts_end),
             None,
             &mut mirrors,
+            &[],
+            None,
         );
         emitter.bare_ret = false;
         emitter.encoder.bind(prologue_label);
@@ -4743,6 +5602,19 @@ pub fn emit_function(
         } else {
             order.get(at + 1).copied()
         };
+        let block_tail_labels = if !scratch.tm_label_starts.is_empty() {
+            let ls = scratch.tm_label_starts[block_index] as usize;
+            let le = scratch.tm_label_starts[block_index + 1] as usize;
+            &scratch.tm_labels[ls..le]
+        } else {
+            &[]
+        };
+        let block_tail_jump = if !scratch.tm_tail_jump.is_empty() {
+            let (sp, lbl) = scratch.tm_tail_jump[block_index];
+            if sp != BLOCK_NONE { Some((sp, lbl)) } else { None }
+        } else {
+            None
+        };
         emit_insts(
             &mut emitter,
             &code,
@@ -4751,6 +5623,8 @@ pub fn emit_function(
             (block.insts_start, block.insts_end),
             next_block,
             &mut mirrors,
+            block_tail_labels,
+            block_tail_jump,
         );
         if heirs[block_index] > 0 {
             saved.push((block_index as u32, mirrors));
