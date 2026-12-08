@@ -1,9 +1,9 @@
 use super::check::{Call, calls_for, interpret};
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_ir::{Block, InstData, Module, Type, Value, print_module, verify_module};
+use nanorust_ir::{Block, InstData, Module, Type, Value, parse_module, print_module, verify_module};
 use nanorust_opt::Pass;
-use nanorust_sim_core::Check;
+use nanorust_sim_core::{Canary, Check};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const INVOKE_NORMAL_SHARED_CANARY_NAME: &str = "opt-invoke-normal-shared";
@@ -150,7 +150,213 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             module,
         ));
     }
+    check_sroa_alias_bounds(seed, stats)?;
     stats.ir_modules += 1;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn sroa_alias_bounds_module(seed: u64) -> Module {
+    let k0 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x517c_c1b7_2722_0a95) as i64;
+    let k1 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ 0x94d0_49bb_1331_11eb) as i64;
+    let k2 = ((seed.wrapping_add(17)).wrapping_mul(0x2545_f491_4f6c_dd1d)) as i64;
+    let text = format!(
+        r#"func f0 "sroa_enum_alias" export default c (i64, i64, i64, i64) -> (i64) {{
+    ss0 = slot 32 align 8
+    ss1 = slot 16 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = stack_addr ss0 + 0
+    v5 = stack_addr ss1 + 0
+    v6 = trunc.i32 v0
+    v7 = iconst.i32 1
+    v8 = band.i32 v6, v7
+    v9 = iconst.i32 7
+    store v8, [v4 + 0] align 4
+    store v9, [v4 + 4] align 4
+    v10 = iconst.i64 {k0}
+    v11 = iconst.i64 {k1}
+    v12 = iconst.i64 {k2}
+    store v10, [v4 + 8] align 8
+    store v11, [v4 + 16] align 8
+    store v12, [v4 + 24] align 8
+    store v2, [v5 + 0] align 8
+    store v3, [v5 + 8] align 8
+    v13 = iconst.i32 0
+    v14 = icmp eq v8, v13
+    brif v14, block1, block2
+block1:
+    v15 = iadd.i64 v2, v10
+    v16 = iconst.i32 3
+    store v16, [v4 + 4] align 4
+    store v15, [v4 + 8] align 8
+    jump block3
+block2:
+    v17 = bxor.i64 v3, v11
+    v18 = isub.i64 v12, v2
+    v19 = iconst.i32 5
+    store v19, [v4 + 4] align 4
+    store v17, [v4 + 16] align 8
+    store v18, [v4 + 24] align 8
+    jump block3
+block3:
+    v20 = stack_addr ss0 + 8
+    v21 = stack_addr ss0 + 16
+    v22 = iconst.i64 1
+    v23 = band.i64 v1, v22
+    v24 = iconst.i64 0
+    v25 = icmp ne v23, v24
+    v26 = select.ptr v25, v20, v21
+    v27 = bxor.i64 v2, v3
+    store v27, [v26 + 0] align 8
+    v28 = load.i32 [v4 + 0] align 4
+    v29 = load.i32 [v4 + 4] align 4
+    v30 = load.i64 [v4 + 8] align 8
+    v31 = load.i64 [v4 + 16] align 8
+    v32 = load.i64 [v4 + 24] align 8
+    v33 = load.i64 [v5 + 0] align 8
+    v34 = load.i64 [v5 + 8] align 8
+    v35 = zext.i64 v28
+    v36 = zext.i64 v29
+    v37 = iadd.i64 v30, v31
+    v38 = bxor.i64 v37, v32
+    v39 = iadd.i64 v38, v33
+    v40 = bxor.i64 v39, v34
+    v41 = iadd.i64 v40, v35
+    v42 = bxor.i64 v41, v36
+    return v42
+}}
+func f1 "loop_bounds_alias" export default c (i64, i64, i64) -> (i64) {{
+    ss0 = slot 64 align 8
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = stack_addr ss0 + 0
+    v4 = iconst.i64 {k0}
+    v5 = iconst.i64 {k1}
+    v6 = iconst.i64 {k2}
+    v7 = iadd.i64 v2, v4
+    v8 = bxor.i64 v2, v5
+    v9 = isub.i64 v2, v6
+    v10 = iadd.i64 v7, v8
+    store v7, [v3 + 0] align 8
+    store v8, [v3 + 8] align 8
+    store v9, [v3 + 16] align 8
+    store v10, [v3 + 24] align 8
+    store v4, [v3 + 32] align 8
+    store v5, [v3 + 40] align 8
+    store v6, [v3 + 48] align 8
+    store v2, [v3 + 56] align 8
+    v11 = iconst.i64 7
+    v12 = band.i64 v0, v11
+    v13 = iconst.i64 0
+    jump block1(v13, v2)
+block1(v14: i64, v15: i64):
+    v16 = icmp ult v14, v12
+    brif v16, block2, block5
+block2:
+    v17 = iconst.i64 3
+    v18 = ishl.i64 v14, v17
+    v52 = bitcast.i64 v3
+    v53 = iadd.i64 v52, v18
+    v19 = bitcast.ptr v53
+    v20 = load.i64 [v19 + 0] align 8
+    v21 = iconst.i64 1
+    v22 = iadd.i64 v14, v21
+    v23 = iconst.i64 8
+    v24 = icmp ult v22, v23
+    brif v24, block3, block4(v20)
+block3:
+    v25 = ishl.i64 v22, v17
+    v54 = iadd.i64 v52, v25
+    v26 = bitcast.ptr v54
+    v27 = bxor.i64 v20, v15
+    store v27, [v26 + 0] align 8
+    v28 = iadd.i64 v14, v1
+    v29 = band.i64 v28, v11
+    v30 = ishl.i64 v29, v17
+    v55 = iadd.i64 v52, v30
+    v31 = bitcast.ptr v55
+    v32 = load.i64 [v31 + 0] align 8
+    jump block4(v32)
+block4(v33: i64):
+    v34 = iadd.i64 v15, v33
+    v35 = bxor.i64 v34, v20
+    store v35, [v19 + 0] align 8
+    jump block1(v22, v35)
+block5:
+    v36 = load.i64 [v3 + 0] align 8
+    v37 = load.i64 [v3 + 8] align 8
+    v38 = load.i64 [v3 + 16] align 8
+    v39 = load.i64 [v3 + 24] align 8
+    v40 = load.i64 [v3 + 32] align 8
+    v41 = load.i64 [v3 + 40] align 8
+    v42 = load.i64 [v3 + 48] align 8
+    v43 = load.i64 [v3 + 56] align 8
+    v44 = iadd.i64 v36, v37
+    v45 = bxor.i64 v44, v38
+    v46 = iadd.i64 v45, v39
+    v47 = bxor.i64 v46, v40
+    v48 = iadd.i64 v47, v41
+    v49 = bxor.i64 v48, v42
+    v50 = iadd.i64 v49, v43
+    v51 = bxor.i64 v50, v15
+    return v51
+}}
+"#
+    );
+    parse_module(&text).expect("valid sroa alias bounds stress module")
+}
+
+fn plant_sroa_alias_drop(module: &mut Module) {
+    let Some(body) = module.funcs[0].body.as_mut() else {
+        return;
+    };
+    for &block in &body.layout {
+        let mut drop_pos = None;
+        for (pos, &inst) in body.blocks[block.index()].insts.iter().enumerate() {
+            if let InstData::Store { args: [_, addr], .. } = body.insts[inst.index()] {
+                let resolved = body.resolve(addr);
+                if let nanorust_ir::ValueDef::Result(def, _) = body.values[resolved.index()].def
+                    && matches!(body.insts[def.index()], InstData::Select { .. })
+                {
+                    drop_pos = Some(pos);
+                    break;
+                }
+            }
+        }
+        if let Some(pos) = drop_pos {
+            body.blocks[block.index()].insts.remove(pos);
+            return;
+        }
+    }
+}
+
+fn check_sroa_alias_bounds(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = sroa_alias_bounds_module(seed);
+    verify_module(&module).expect("sroa stress module verifies");
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("sroa_enum_alias".to_string(), vec![0, 0, seed as u128 + 11, seed as u128 * 3 + 7]),
+        ("sroa_enum_alias".to_string(), vec![0, 1, seed as u128 + 19, seed as u128 * 5 + 13]),
+        ("sroa_enum_alias".to_string(), vec![1, 0, seed as u128 + 29, seed as u128 * 7 + 23]),
+        ("sroa_enum_alias".to_string(), vec![1, 1, seed as u128 + 37, seed as u128 * 11 + 31]),
+        ("loop_bounds_alias".to_string(), vec![0, 1, seed as u128 + 5]),
+        ("loop_bounds_alias".to_string(), vec![1, 2, seed as u128 + 13]),
+        ("loop_bounds_alias".to_string(), vec![7, 3, seed as u128 + 41]),
+        ("loop_bounds_alias".to_string(), vec![6, 1, seed as u128 + 97]),
+    ];
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "SroaStressTrap",
+            seed,
+            "sroa alias bounds stress module trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    if nanorust_sim_core::armed(Canary::OptSroaAliasBounds) {
+        plant_sroa_alias_drop(&mut optimized);
+    }
+    compare(seed, "sroa-alias-bounds", &module, &optimized, &calls, &expected)?;
     stats.ir_calls += expected.len() as u64;
     Ok(())
 }

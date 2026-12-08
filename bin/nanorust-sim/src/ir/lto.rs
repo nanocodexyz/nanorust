@@ -403,5 +403,172 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             edit_constant(&mut own, &mut prng);
         }
     }
+    check_cross_cgu_icf_spec(seed)?;
+    Ok(())
+}
+
+fn check_cross_cgu_icf_spec(seed: u64) -> Result<(), Violation> {
+    let k1 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ 0x1234_5678_9abc_def0) as i64;
+    let k2 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) | 1) as i64;
+    let k3 = ((seed.wrapping_add(31)).wrapping_mul(0x2545_f491_4f6c_dd1d)) as i64;
+    let upstream_text = format!(
+        r#"func f0 "icf_alpha" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = iconst.i64 {k2}
+    v4 = iadd.i64 v0, v2
+    v5 = imul.i64 v1, v3
+    v6 = bxor.i64 v4, v5
+    v7 = iconst.i64 3
+    v8 = ushr.i64 v0, v7
+    v9 = iadd.i64 v6, v8
+    return v9
+}}
+func f1 "icf_beta" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = iconst.i64 {k2}
+    v4 = iadd.i64 v0, v2
+    v5 = imul.i64 v1, v3
+    v6 = bxor.i64 v4, v5
+    v7 = iconst.i64 3
+    v8 = ushr.i64 v0, v7
+    v9 = iadd.i64 v6, v8
+    return v9
+}}
+func f2 "icf_near" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k1}
+    v3 = iconst.i64 {k2}
+    v4 = iadd.i64 v0, v2
+    v5 = imul.i64 v1, v3
+    v6 = bxor.i64 v4, v5
+    v7 = iconst.i64 3
+    v8 = sshr.i64 v0, v7
+    v9 = iadd.i64 v6, v8
+    return v9
+}}
+func f3 "spec_hot" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 {k3}
+    v5 = iadd.i64 v0, v4
+    return v5
+block2:
+    v6 = iconst.i64 1
+    v7 = icmp eq v1, v6
+    brif v7, block3, block4
+block3:
+    v8 = iconst.i64 {k2}
+    v9 = bxor.i64 v0, v8
+    return v9
+block4:
+    v10 = imul.i64 v0, v1
+    return v10
+}}
+"#
+    );
+    let own_text = r#"func f0 "icf_alpha" import default c (i64, i64) -> (i64)
+func f1 "icf_beta" import default c (i64, i64) -> (i64)
+func f2 "icf_near" import default c (i64, i64) -> (i64)
+func f3 "spec_hot" import default c (i64, i64) -> (i64)
+func f4 "cgu_entry" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0, v1)
+    v3 = call f1(v1, v0)
+    v4 = call f2(v0, v1)
+    v5 = iconst.i64 0
+    v6 = call f3(v0, v5)
+    v7 = iconst.i64 1
+    v8 = call f3(v1, v7)
+    v9 = iadd.i64 v2, v3
+    v10 = bxor.i64 v9, v4
+    v11 = iadd.i64 v10, v6
+    v12 = bxor.i64 v11, v8
+    return v12
+}
+"#;
+    let upstream = nanorust_ir::parse_module(&upstream_text).expect("valid upstream lto stress");
+    let own = nanorust_ir::parse_module(own_text).expect("valid own lto stress");
+    let exported: BTreeSet<&str> = BTreeSet::from(["cgu_entry"]);
+    let always = |_name: &str| false;
+    let keep = |name: &str| exported.contains(name);
+    let none = BTreeMap::new();
+    let context = KeyContext {
+        target: Target::X86_64Linux,
+        opt: OptLevel::Speed,
+        salt: [seed as u8 ^ 0x3c; SALT_BYTES],
+    };
+    let image = summarize(&upstream, &context, &none, &always, THREADS);
+    let decoded =
+        decode_image(&encode_image(&image, 2, THREADS), THREADS).map_err(|error| violation("LtoIcfImageDecode", seed, error, &upstream))?;
+    let reference_ir =
+        link_modules_owned(vec![upstream.clone(), own.clone()]).map_err(|error| violation("LtoIcfLink", seed, format!("{error}"), &own))?;
+    let mut test_ir = reference_ir.clone();
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::LtoCrossCguIcfSpec)
+        && let (Some(alpha), Some(near)) = (test_ir.func_by_name("icf_alpha"), test_ir.func_by_name("icf_near"))
+    {
+        test_ir.funcs[near.index()].body = test_ir.funcs[alpha.index()].body.clone();
+    }
+    nanorust_opt::optimize(&mut test_ir);
+    let calls = vec![
+        ("cgu_entry".to_string(), vec![0xffff_ffff_ffff_ff01u128, 17]),
+        ("cgu_entry".to_string(), vec![0x8000_0000_0000_0015u128, seed as u128 + 3]),
+        ("cgu_entry".to_string(), vec![seed as u128 + 9, 0xffff_ffff_ffff_fe99u128]),
+    ];
+    let want = super::check::interpret(&reference_ir, &calls);
+    let got = super::check::interpret(&test_ir, &calls);
+    for (w, g) in want.iter().zip(&got) {
+        if w.result != g.result {
+            return Err(violation(
+                "LtoCrossCguIcfSpecMismatch",
+                seed,
+                format!("{}({:x?}): ref {:x?} vs lto {:x?}", w.name, w.args, w.result, g.result),
+                &test_ir,
+            ));
+        }
+    }
+    let store = MemoryStore::default();
+    let (ref_bytes, _) = reference_link_and_generate(ReferenceInput {
+        upstream: upstream.clone(),
+        upstream_precompiled: &none,
+        own: own.clone(),
+        own_precompiled: &none,
+        keep: &keep,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+    })
+    .map_err(|error| violation("LtoIcfRefCompile", seed, format!("{error}"), &own))?;
+    let (fast_bytes, _) = link_and_generate(&LtoInput {
+        image: &decoded,
+        own: &own,
+        own_precompiled: &none,
+        exported: &exported,
+        always_kept: &always,
+        context: &context,
+        store: &store,
+        threads: THREADS,
+        identities: true,
+        pack: None,
+        upstream: Some(&upstream),
+    })
+    .map_err(|error| violation("LtoIcfFastCompile", seed, format!("{error}"), &own))?;
+    if fast_bytes != ref_bytes {
+        return Err(violation(
+            "LtoCrossCguIcfSpecObjectMismatch",
+            seed,
+            format!(
+                "cross-CGU ICF/specialization LTO object ({} bytes) differs from reference ({} bytes)",
+                fast_bytes.len(),
+                ref_bytes.len()
+            ),
+            &own,
+        ));
+    }
     Ok(())
 }

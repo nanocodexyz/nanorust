@@ -155,9 +155,40 @@ fn compare(
 const THREADS: usize = 3;
 
 fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(), Violation> {
-    let Ok(plain) = nanorust_backend::generate_functions_threads(module, context.target, context.opt, THREADS) else {
+    let Ok(single) = nanorust_backend::generate_functions_threads(module, context.target, context.opt, 1) else {
         return Ok(());
     };
+    let plain = nanorust_backend::generate_functions_threads(module, context.target, context.opt, THREADS).map_err(|error| {
+        violation(
+            "BackendParallelThreadsError",
+            seed,
+            format!("{:?}: {error}", context.target),
+            module,
+        )
+    })?;
+    if plain != single {
+        return Err(violation(
+            "BackendParallelOrder",
+            seed,
+            format!("{:?} {:?}: {THREADS} threads differs from 1 thread", context.target, context.opt),
+            module,
+        ));
+    }
+    let wide = nanorust_backend::generate_functions_threads(module, context.target, context.opt, THREADS * 2)
+        .map_err(|error| violation("BackendParallelWideError", seed, format!("{:?}: {error}", context.target), module))?;
+    if wide != single {
+        return Err(violation(
+            "BackendParallelOrder",
+            seed,
+            format!(
+                "{:?} {:?}: {} threads differs from 1 thread",
+                context.target,
+                context.opt,
+                THREADS * 2
+            ),
+            module,
+        ));
+    }
     let store = MemoryStore::default();
     for round in ["cold", "warm"] {
         let mut cache = CacheStats::default();

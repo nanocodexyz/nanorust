@@ -833,11 +833,216 @@ pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Vi
         work: work.clone(),
         optimize,
     };
-    let result = run_steps(seed, &runner, &mut prng, library, binary, &program, stats);
+    let result = check_multi_crate_dep_graph(seed, &runner, stats)
+        .and_then(|()| run_steps(seed, &runner, &mut prng, library, binary, &program, stats));
     if result.is_ok() && !settings.keep {
         let _ = std::fs::remove_dir_all(&work);
     }
     result
+}
+
+fn write_diamond_workspace(dir: &Path, base_seed: u64, mid_a_salt: u64, mid_b_salt: u64) -> Result<(), String> {
+    let files = [
+        (
+            "Cargo.toml",
+            r#"[workspace]
+members = ["base", "mid_a", "mid_b", "main"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 0
+codegen-units = 2
+"#
+            .to_string(),
+        ),
+        (
+            "base/Cargo.toml",
+            r#"[package]
+name = "base"
+version = "0.1.0"
+edition = "2024"
+"#
+            .to_string(),
+        ),
+        (
+            "base/src/lib.rs",
+            format!(
+                r#"pub const BASE_SEED: u64 = {base_seed}u64;
+#[inline]
+pub fn mix(x: u64) -> u64 {{ x.wrapping_mul(6364136223846793005u64).wrapping_add(BASE_SEED) }}
+pub fn shared(x: u64) -> u64 {{ x ^ BASE_SEED.rotate_left(7) }}
+"#
+            ),
+        ),
+        (
+            "mid_a/Cargo.toml",
+            r#"[package]
+name = "mid_a"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base = { path = "../base" }
+"#
+            .to_string(),
+        ),
+        (
+            "mid_a/src/lib.rs",
+            format!(
+                r#"pub fn calc_a(x: u64) -> u64 {{ base::mix(x ^ {mid_a_salt}u64).wrapping_add(base::shared(x)) }}
+"#
+            ),
+        ),
+        (
+            "mid_b/Cargo.toml",
+            r#"[package]
+name = "mid_b"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base = { path = "../base" }
+"#
+            .to_string(),
+        ),
+        (
+            "mid_b/src/lib.rs",
+            format!(
+                r#"pub fn calc_b(x: u64) -> u64 {{ base::shared(x.wrapping_add({mid_b_salt}u64)) ^ base::BASE_SEED }}
+"#
+            ),
+        ),
+        (
+            "main/Cargo.toml",
+            r#"[package]
+name = "main"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+base = { path = "../base" }
+mid_a = { path = "../mid_a" }
+mid_b = { path = "../mid_b" }
+"#
+            .to_string(),
+        ),
+        (
+            "main/src/main.rs",
+            r#"fn main() { let x = 0x1234_5678u64; println!("{} {} {}", mid_a::calc_a(x), mid_b::calc_b(x), base::mix(x)); }
+"#
+            .to_string(),
+        ),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).is_ok_and(|existing| existing == text) {
+            continue;
+        }
+        std::fs::create_dir_all(path.parent().expect("parent")).map_err(|error| format!("mkdir: {error}"))?;
+        std::fs::write(&path, text).map_err(|error| format!("write {name}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn diamond_expected_stdout(base_seed: u64, mid_a_salt: u64, mid_b_salt: u64) -> String {
+    let x = 0x1234_5678u64;
+    let mix = |v: u64| v.wrapping_mul(6364136223846793005u64).wrapping_add(base_seed);
+    let shared = |v: u64| v ^ base_seed.rotate_left(7);
+    let calc_a = mix(x ^ mid_a_salt).wrapping_add(shared(x));
+    let calc_b = shared(x.wrapping_add(mid_b_salt)) ^ base_seed;
+    format!("{calc_a} {calc_b} {}\n", mix(x))
+}
+
+fn check_multi_crate_dep_graph(seed: u64, runner: &Runner<'_>, stats: &mut Stats) -> Result<(), Violation> {
+    let ws = runner.work.join("diamond-ws");
+    let incr_target = runner.work.join("diamond-incr");
+    let knobs = Knobs {
+        plain: 0,
+        inline: 0,
+        generic: 0,
+        two_args: false,
+        ty: 0,
+        flip: false,
+        env: None,
+        extras: Vec::new(),
+        data: String::new(),
+        build_env: None,
+        bin: None,
+        patch: 0,
+        rerun_lines: false,
+        pm: 0,
+        moved_in_genlib: false,
+        moved_value: 0,
+        cfg_flag: false,
+    };
+    let fail = |kind: &str, detail: String| Violation {
+        check: Check::Incremental,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: None,
+    };
+
+    let base0 = seed.wrapping_mul(131).wrapping_add(17);
+    let mid_a0 = seed.wrapping_mul(257).wrapping_add(31);
+    let mid_b0 = seed.wrapping_mul(521).wrapping_add(47);
+    write_diamond_workspace(&ws, base0, mid_a0, mid_b0).map_err(|error| fail("DiamondHarness", error))?;
+
+    let build_step = || -> Result<Built, Violation> {
+        match runner.build(&ws, Some(true), &incr_target, &knobs) {
+            Ok(built) => Ok(built),
+            Err(BuildError::Timeout) => Err(fail("DiamondTimeout", "multi-crate diamond build timed out".to_string())),
+            Err(BuildError::Failed(detail)) => Err(fail("DiamondFailed", first_lines(&detail, 12))),
+        }
+    };
+    let check_out = |kind: &str, built: &Built, expected: String| -> Result<(), Violation> {
+        if built.outcome.stdout != expected {
+            return Err(fail(
+                kind,
+                format!(
+                    "diamond stdout mismatch: expected {:?}, got {:?}",
+                    expected.trim_end(),
+                    built.outcome.stdout.trim_end()
+                ),
+            ));
+        }
+        Ok(())
+    };
+
+    let incr0 = build_step()?;
+    stats.runs += 1;
+    check_out(
+        "MultiCrateDepGraphInitialMismatch",
+        &incr0,
+        diamond_expected_stdout(base0, mid_a0, mid_b0),
+    )?;
+
+    std::thread::sleep(Duration::from_millis(20));
+    let mid_a1 = mid_a0.wrapping_add(0x1001);
+    write_diamond_workspace(&ws, base0, mid_a1, mid_b0).map_err(|error| fail("DiamondHarness", error))?;
+    let incr1 = build_step()?;
+    stats.runs += 1;
+    stats.incr_steps += 1;
+    stats.incr_rebuilt += incr1.compiled;
+    check_out(
+        "MultiCrateDepGraphLeafMismatch",
+        &incr1,
+        diamond_expected_stdout(base0, mid_a1, mid_b0),
+    )?;
+
+    std::thread::sleep(Duration::from_millis(20));
+    let base1 = base0.wrapping_add(0x7777);
+    write_diamond_workspace(&ws, base1, mid_a1, mid_b0).map_err(|error| fail("DiamondHarness", error))?;
+    let incr2 = if nanorust_sim_core::armed(Canary::IncrMultiCrateDepGraph) {
+        incr1
+    } else {
+        build_step()?
+    };
+    stats.runs += 1;
+    stats.incr_steps += 1;
+    stats.incr_rebuilt += incr2.compiled;
+    check_out("MultiCrateDepGraphStale", &incr2, diamond_expected_stdout(base1, mid_a1, mid_b0))?;
+    Ok(())
 }
 
 fn run_steps(

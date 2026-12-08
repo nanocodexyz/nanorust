@@ -402,7 +402,188 @@ pub fn parse_nir(text: &str) -> Result<(Module, Calls), String> {
     Ok((module, calls))
 }
 
+fn regalloc_edge_cycle_module(seed: u64) -> Module {
+    let k0 = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1) as i64;
+    let k1 = ((seed.wrapping_mul(0xbf58_476d_1ce4_e5b9)) ^ 0x55aa_55aa_33cc_33cc) as i64;
+    let text = format!(
+        r#"func f0 "helper_clobber" export default c (i64, i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i64 {k0}
+    v5 = iconst.i64 {k1}
+    v6 = imul.i64 v0, v4
+    v7 = iadd.i64 v6, v1
+    v8 = bxor.i64 v7, v2
+    v9 = iconst.i64 7
+    v10 = ushr.i64 v8, v9
+    v11 = iconst.i64 255
+    v12 = band.i64 v10, v11
+    v13 = isub.i64 v3, v5
+    v14 = iadd.i64 v8, v12
+    v15 = bxor.i64 v14, v13
+    return v15
+}}
+func f1 "cycle_stress" export default c (i64, i64, i64, i64, i64, i64, i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+    v8 = iconst.i64 {k0}
+    v9 = iconst.i64 {k1}
+    v10 = iadd.i64 v0, v8
+    v11 = bxor.i64 v1, v9
+    v12 = fconst.f64 0x3ff8000000000000
+    v13 = fconst.f64 0x4004000000000000
+    v14 = iconst.i64 6
+    jump block1(v14, v0, v1, v2, v3, v4, v5, v6, v7, v10, v11, v12, v13)
+block1(v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64, v21: i64, v22: i64, v23: i64, v24: i64, v25: i64, v26: f64, v27: f64):
+    v28 = iconst.i64 0
+    v29 = icmp sgt v15, v28
+    brif v29, block2, block5
+block2:
+    v30 = bxor.i64 v16, v15
+    v31 = iconst.i64 1
+    v32 = band.i64 v30, v31
+    v33 = icmp eq v32, v28
+    brif v33, block3, block4
+block3:
+    v34 = call f0(v16, v19, v22, v25)
+    v35 = fadd.f64 v26, v27
+    jump block6(v17, v18, v19, v20, v21, v22, v23, v24, v25, v34, v27, v35)
+block4:
+    v36 = iconst.i64 5
+    v37 = ushr.i64 v18, v36
+    v38 = iconst.i64 255
+    v39 = band.i64 v37, v38
+    v40 = iconst.i64 -4081
+    v41 = band.i64 v20, v40
+    v42 = iconst.i64 4
+    v43 = band.i64 v19, v38
+    v44 = ishl.i64 v43, v42
+    v45 = bor.i64 v41, v44
+    v46 = imul.i64 v21, v22
+    v47 = iadd.i64 v46, v23
+    v48 = icmp slt v17, v19
+    v49 = iadd.i64 v24, v31
+    v50 = ineg.i64 v25
+    v51 = select.i64 v48, v49, v50
+    v52 = bxor.i64 v39, v45
+    v53 = iadd.i64 v52, v47
+    v54 = bxor.i64 v53, v51
+    jump block6(v17, v16, v19, v18, v21, v20, v23, v22, v25, v54, v26, v27)
+block6(v55: i64, v56: i64, v57: i64, v58: i64, v59: i64, v60: i64, v61: i64, v62: i64, v63: i64, v64: i64, v65: f64, v66: f64):
+    v67 = iconst.i64 1
+    v68 = isub.i64 v15, v67
+    jump block1(v68, v57, v58, v59, v60, v61, v62, v63, v64, v55, v56, v66, v65)
+block5:
+    v69 = bitcast.i64 v26
+    v70 = bitcast.i64 v27
+    v71 = iadd.i64 v16, v17
+    v72 = bxor.i64 v71, v18
+    v73 = iadd.i64 v72, v19
+    v74 = bxor.i64 v73, v20
+    v75 = iadd.i64 v74, v21
+    v76 = bxor.i64 v75, v22
+    v77 = iadd.i64 v76, v23
+    v78 = bxor.i64 v77, v24
+    v79 = iadd.i64 v78, v25
+    v80 = bxor.i64 v79, v69
+    v81 = iadd.i64 v80, v70
+    return v81
+}}
+"#
+    );
+    parse_module(&text).expect("valid regalloc edge cycle stress module")
+}
+
+fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = regalloc_edge_cycle_module(seed);
+    let s = seed as u128;
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        (
+            "cycle_stress".to_string(),
+            vec![s + 1, s + 2, s + 3, s + 4, s + 5, s + 6, s + 7, s + 8],
+        ),
+        (
+            "cycle_stress".to_string(),
+            vec![s ^ 0x1111, s + 99, s * 7 + 3, 0xffff_ffff_ffff_ff01, s + 42, 13, 29, 71],
+        ),
+    ];
+    let dir = settings.work.join(format!("regalloc-cycle-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native_violation = |kind: &str, detail: String, m: &Module| Violation {
+        check: Check::Native,
+        kind: kind.to_string(),
+        seed,
+        detail,
+        reproducer: Some(print_module(m)),
+    };
+    for a64_opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
+        nanorust_backend::compile_module(&module, nanorust_object::Target::Aarch64Linux, a64_opt)
+            .map_err(|error| native_violation("Aarch64RegallocCycleFailed", format!("aarch64 {a64_opt:?}: {error}"), &module))?;
+    }
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(native_violation(
+            "RegallocCycleTrap",
+            "regalloc edge cycle stress trapped in interpreter".to_string(),
+            &module,
+        ));
+    }
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::RegallocEdgeMoveCycle) {
+        let mut compile_mod = module.clone();
+        if let Some(body) = compile_mod.funcs[1].body.as_mut() {
+            let mut target_range = None;
+            for block_call in &body.block_calls {
+                let range = block_call.args.range();
+                if range.len() == 13 {
+                    target_range = Some(range);
+                    break;
+                }
+            }
+            if let Some(range) = target_range {
+                let first_val = body.pool[range.start + 1];
+                body.pool[range.start + 2] = first_val;
+            }
+        }
+        let target = nanorust_object::Target::X86_64Linux;
+        let object = native::compile_for(&compile_mod, target, nanorust_backend::OptLevel::Speed).map_err(|error| {
+            let detail = match error {
+                native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
+            };
+            native_violation("BackendFailed", detail, &compile_mod)
+        })?;
+        match compare_native(
+            &compile_mod,
+            &calls,
+            &expected,
+            &dir,
+            target,
+            nanorust_backend::OptLevel::Speed,
+            &object,
+        ) {
+            NativeOutcome::Ran(count) => stats.native_calls += count as u64,
+            other => {
+                return Err(native_violation(
+                    "RegallocEdgeMoveCycleMismatch",
+                    format!("{}: {}", other.class(), other.detail()),
+                    &compile_mod,
+                ));
+            }
+        }
+        return Ok(());
+    }
+    match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            "RegallocEdgeCycleFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    }
+}
+
 pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    check_regalloc_edge_cycles(seed, settings, stats)?;
     let generated = generate(seed);
     let module = &generated.module;
     let calls = calls_for(seed, module, &generated.exports);
