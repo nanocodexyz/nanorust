@@ -699,6 +699,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         read_file: Some(&disk_read),
     };
     let mut macro_lib = nanorust_syntax::expand::Library::default();
+    let mut raw_sources: Vec<(std::path::PathBuf, String)> = Vec::new();
     if let Some(root_dir) = root_path.parent() {
         let mut stack = vec![root_dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -710,17 +711,77 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     stack.push(p);
                 } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
                     && let Ok(text) = std::fs::read_to_string(&p)
-                    && text.contains("macro_rules!")
                 {
-                    let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
-                    let module = nanorust_syntax::expand::module_of(rel);
-                    macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                    if text.contains("macro_rules!") {
+                        let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                        let module = nanorust_syntax::expand::module_of(rel);
+                        macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                    }
+                    if p != root_path {
+                        raw_sources.push((p, text));
+                    }
                 }
             }
         }
     }
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
     let root = expand_file_with_library(&root_str, &source, edition, true, Some(&cfg), &menv, lib_ref);
+    let compile_start = Instant::now();
+    let mut preloaded: std::collections::HashMap<std::path::PathBuf, SourceFile> =
+        std::collections::HashMap::with_capacity(raw_sources.len());
+    if !raw_sources.is_empty() {
+        let total_bytes: usize = raw_sources.iter().map(|(_, t)| t.len()).sum();
+        let workers = if raw_sources.len() < 4 || total_bytes < 512 * 1024 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(raw_sources.len())
+                .min(4)
+        };
+        if workers <= 1 {
+            for (p, text) in raw_sources {
+                let path_str = p.to_string_lossy().into_owned();
+                let sf = expand_file_with_library(&path_str, &text, edition, true, Some(&cfg), &menv, lib_ref);
+                preloaded.insert(p, sf);
+            }
+        } else {
+            let chunk_size = raw_sources.len().div_ceil(workers);
+            let mut results: Vec<Vec<(std::path::PathBuf, SourceFile)>> = Vec::new();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in raw_sources.chunks(chunk_size) {
+                    let cfg_ref = &cfg;
+                    let env_ref = &env_vars;
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        let mod_read = |p: &str| std::fs::read(p).ok();
+                        let mod_env = MacroEnv {
+                            env: Some(env_ref),
+                            read_file: Some(&mod_read),
+                        };
+                        for (p, text) in chunk {
+                            let path_str = p.to_string_lossy().into_owned();
+                            let sf = expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, lib_ref);
+                            out.push((p.clone(), sf));
+                        }
+                        out
+                    }));
+                }
+                for h in handles {
+                    if let Ok(batch) = h.join() {
+                        results.push(batch);
+                    }
+                }
+            });
+            for batch in results {
+                for (p, sf) in batch {
+                    preloaded.insert(p, sf);
+                }
+            }
+        }
+    }
     let cfg_clone = cfg.clone();
     let env_clone = env_vars.clone();
     let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
@@ -736,6 +797,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             candidates.push(dir.join(stem).join(name).join("mod.rs"));
         }
         for candidate in candidates {
+            if let Some(sf) = preloaded.remove(&candidate) {
+                return Some(sf);
+            }
             if let Ok(text) = std::fs::read_to_string(&candidate) {
                 let path_str = candidate.to_string_lossy().into_owned();
                 let mod_read = |p: &str| std::fs::read(p).ok();
@@ -756,7 +820,6 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         }
         None
     };
-    let compile_start = Instant::now();
     let config = ColdConfig {
         crate_name,
         cfg: Some(cfg),

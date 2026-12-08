@@ -147,7 +147,10 @@ pub fn parse_edition(path: &str, source: String, edition: nanorust_syntax::Editi
 
 pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>, clock: &mut dyn FnMut() -> u64) -> R<Program> {
     let mut world = World::new();
-    let mut items = Items::default();
+    let mut items = Items {
+        skip_keys: true,
+        ..Items::default()
+    };
     let root_node = root.file.ast.root();
     items.push_file(root, String::new());
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
@@ -354,10 +357,7 @@ pub fn build_crate_with_deps_timed(
         } else {
             Linkage::Import
         };
-        let func = match module.func_by_name(&symbol) {
-            Some(func) => func,
-            None => module.declare_func(&symbol, sig.clone(), linkage, Visibility::Default),
-        };
+        let func = ctx.get_or_declare_func(&mut module, &symbol, sig.clone(), linkage, Visibility::Default);
         ctx.fns.insert(
             def,
             FnAbi {

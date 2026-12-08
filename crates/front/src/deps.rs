@@ -4,8 +4,11 @@ use nanorust_export::Record;
 use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
 use nanorust_ir::{FastMap, FastSet};
+use std::rc::Rc;
 
 pub type DynPred = (u8, u128, Vec<Ty>, Option<Ty>);
+type TraitCandKey = (u128, u32, Option<u128>, bool);
+type ExtMethodEntry = (u32, Ty);
 
 type ImplRowEntry = (u16, u32, bool);
 type ImplSelfArgs = (u32, Ty, Vec<Ty>);
@@ -32,9 +35,9 @@ pub struct Ext {
     pub dyn_preds: Vec<Vec<DynPred>>,
     pub dyn_index: FastMap<u128, u32>,
     pub krates: FastSet<String>,
-    pub scope_traits: FastMap<u32, Vec<u32>>,
-    pub blanket_cache: FastMap<u128, Vec<(u16, u32)>>,
-    pub inherent: FastMap<u128, Vec<(u16, u32)>>,
+    pub scope_traits: FastMap<u32, Rc<[u32]>>,
+    pub blanket_cache: FastMap<u128, Rc<[(u16, u32)]>>,
+    pub inherent: FastMap<u128, Rc<[(u16, u32)]>>,
     pub mono_index: FastMap<u128, FastMap<Ty, (u16, u32)>>,
     pub mono_recs: Vec<u16>,
     pub layout_recs: Vec<u16>,
@@ -48,24 +51,28 @@ pub struct Ext {
     impls_by_self_pool: Vec<(u16, u32)>,
     impls_by_self_ranges: FastMap<u128, (u32, u32)>,
     trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
-    trait_cand_cache: FastMap<(u128, u32, Option<u128>, bool), Vec<TraitCandidate>>,
-    ext_methods_cache: FastMap<(u128, u32, bool), Vec<(u32, Ty)>>,
+    trait_cand_cache: FastMap<TraitCandKey, Rc<[TraitCandidate]>>,
+    ext_methods_cache: FastMap<(u128, u32, bool), Rc<[ExtMethodEntry]>>,
     deref_cache: FastMap<Ty, Option<(Ty, bool)>>,
     assoc_cache: FastMap<(u128, Ty, u32), Option<Ty>>,
-    impl_rows_cache: FastMap<(u128, u128), Vec<ImplRowEntry>>,
+    impl_rows_cache: FastMap<(u128, u128), Rc<[ImplRowEntry]>>,
     path_def_cache: FastMap<Box<str>, Option<u32>>,
     trait_method_cache: FastMap<(u32, u32), Option<u32>>,
-    impl_self_args_cache: FastMap<(u16, u32), Option<ImplSelfArgs>>,
-    impl_preds_cache: FastMap<(u16, u32), Option<ImplTraitPreds>>,
-    def_projs_cache: FastMap<u32, Vec<DefProjection>>,
+    impl_self_args_cache: FastMap<(u16, u32), Option<Rc<ImplSelfArgs>>>,
+    impl_preds_cache: FastMap<(u16, u32), Option<Rc<ImplTraitPreds>>>,
+    def_projs_cache: FastMap<u32, Rc<[DefProjection]>>,
     pub(crate) implemented_cache: FastMap<(u32, Ty), bool>,
     prelude_sym_cache: FastMap<(u32, bool), Option<u32>>,
     pub(crate) lookup_cache: FastMap<(u32, u32, bool), Option<u32>>,
     pub(crate) lookup_cache_gen: (usize, usize, usize),
+    pub(crate) marker_hashes: [u128; 7],
+    pub(crate) marker_hashes_len: usize,
+    pub(crate) layout_miss: FastSet<Ty>,
+    pub(crate) mono_miss: FastSet<(u32, Ty)>,
     mono_index_recs_len: usize,
-    mono_by_def_sorted: Vec<(u128, u16, u32)>,
+    mono_by_def_sorted: Vec<(u64, u16, u32)>,
     layout_index_recs_len: usize,
-    pub(crate) layout_by_key_sorted: Vec<(u128, u16, u32)>,
+    pub(crate) layout_by_key_sorted: Vec<(u64, u16, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +202,133 @@ pub fn int_kind(code: u32, signed: bool) -> Option<K> {
     })
 }
 
+const FP_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+const FP_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fp_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(FP_PRIME)
+}
+
+#[inline]
+fn fp_mix128(h: u64, v: u128) -> u64 {
+    fp_mix(fp_mix(h, v as u64), (v >> 64) as u64)
+}
+
+fn rec_args_fp(rec: &Record<'_>, list: u32, depth: u32) -> Option<u64> {
+    let mut h = fp_mix(fp_mix(FP_SEED, 9), rec.list_len(list) as u64);
+    for item in rec.list(list) {
+        let (tag, id) = untag(item);
+        let elem = match tag {
+            TAG_TY => rec_ty_fp(rec, id, depth + 1)?,
+            TAG_REGION => fp_mix(FP_SEED, 8),
+            _ => return None,
+        };
+        h = fp_mix(h, elem);
+    }
+    Some(h)
+}
+
+fn rec_ty_fp(rec: &Record<'_>, id: u32, depth: u32) -> Option<u64> {
+    if depth > 64 {
+        return None;
+    }
+    let [a, b, _] = rec.ty_ops(id);
+    let list = rec.ty_list(id);
+    Some(match rec.ty_kind(id) {
+        schema::Ty::Bool => fp_mix(FP_SEED, 1),
+        schema::Ty::Char => fp_mix(FP_SEED, 2),
+        schema::Ty::Int => fp_mix(fp_mix(FP_SEED, 3), int_code(int_kind(a, true)?) as u64),
+        schema::Ty::Uint => fp_mix(fp_mix(FP_SEED, 4), int_code(int_kind(a, false)?) as u64),
+        schema::Ty::Float => match a {
+            schema::FLOAT_F32 => fp_mix(fp_mix(FP_SEED, 5), 1),
+            schema::FLOAT_F64 => fp_mix(fp_mix(FP_SEED, 5), 2),
+            _ => return None,
+        },
+        schema::Ty::Str => fp_mix(FP_SEED, 6),
+        schema::Ty::Never => fp_mix(FP_SEED, 7),
+        schema::Ty::Tuple => rec_args_fp(rec, list, depth)?,
+        schema::Ty::Ref => fp_mix(fp_mix(FP_SEED, if b != 0 { 11 } else { 10 }), rec_ty_fp(rec, a, depth + 1)?),
+        schema::Ty::RawPtr => fp_mix(fp_mix(FP_SEED, if b != 0 { 13 } else { 12 }), rec_ty_fp(rec, a, depth + 1)?),
+        schema::Ty::Slice => fp_mix(fp_mix(FP_SEED, 14), rec_ty_fp(rec, a, depth + 1)?),
+        schema::Ty::Pat => rec_ty_fp(rec, a, depth + 1)?,
+        schema::Ty::Array => {
+            if rec.u8(S::ConstKind, b as usize) != schema::Const::Leaf as u8 {
+                return None;
+            }
+            let len = u32::try_from(rec.u128(S::ConstValue, b as usize)).ok()?;
+            fp_mix(fp_mix(fp_mix(FP_SEED, 15), len as u64), rec_ty_fp(rec, a, depth + 1)?)
+        }
+        schema::Ty::Adt => {
+            if a == NONE {
+                return None;
+            }
+            let def_hash = rec.def_hash(a);
+            let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 16), def_hash), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
+        schema::Ty::FnDef => {
+            if a == NONE {
+                return None;
+            }
+            let def_hash = rec.def_hash(a);
+            let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 17), def_hash), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
+        schema::Ty::FnPtr => {
+            let mut h = fp_mix(fp_mix(FP_SEED, 18), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
+        schema::Ty::Param => fp_mix(fp_mix(FP_SEED, 19), a as u64),
+        schema::Ty::Dynamic => fp_mix(FP_SEED, 20),
+        schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
+            if b == NONE {
+                return None;
+            }
+            let def_hash = rec.def_hash(b);
+            let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 21), def_hash), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
+        _ => return None,
+    })
+}
+
 fn int_code(kind: K) -> u128 {
     match kind {
         K::Isize | K::Usize => 0,
@@ -227,7 +361,21 @@ impl World {
             self.ext.recs.push(*rec);
         }
         self.ext.universe = Some(universe);
+        self.refresh_marker_hashes();
         Ok(())
+    }
+
+    pub(crate) fn refresh_marker_hashes(&mut self) {
+        let mut out = [0u128; 7];
+        let mut len = 0usize;
+        for name in ["sized", "meta_sized", "pointee_sized", "send", "sync", "unpin", "freeze"] {
+            if let Some(&h) = self.ext.lang.get(name) {
+                out[len] = h;
+                len += 1;
+            }
+        }
+        self.ext.marker_hashes = out;
+        self.ext.marker_hashes_len = len;
     }
 
     pub fn locate(&self, hash: u128) -> Option<(u16, u32)> {
@@ -239,9 +387,9 @@ impl World {
         Some((found.record as u16, found.def))
     }
 
-    pub fn inherent_rows(&mut self, simple: u128) -> Vec<(u16, u32)> {
+    pub fn inherent_rows(&mut self, simple: u128) -> Rc<[(u16, u32)]> {
         if let Some(found) = self.ext.inherent.get(&simple) {
-            return found.clone();
+            return Rc::clone(found);
         }
         let mut out = Vec::new();
         for (id, rec) in self.ext.recs.iter().enumerate() {
@@ -252,8 +400,9 @@ impl World {
                 }
             }
         }
-        self.ext.inherent.insert(simple, out.clone());
-        out
+        let rc: Rc<[(u16, u32)]> = Rc::from(out);
+        self.ext.inherent.insert(simple, Rc::clone(&rc));
+        rc
     }
 
     #[inline]
@@ -278,6 +427,9 @@ impl World {
             self.ext.implemented_cache.clear();
             self.ext.prelude_sym_cache.clear();
             self.ext.lookup_cache.clear();
+            self.ext.layout_miss.clear();
+            self.ext.mono_miss.clear();
+            self.refresh_marker_hashes();
         }
         let local_impls = self.impl_self.len();
         if self.ext.cache_local_impls != local_impls {
@@ -312,6 +464,7 @@ impl World {
         if self.ext.layout_index_recs_len == len && (len == 0 || !self.ext.layout_by_key_sorted.is_empty()) {
             return;
         }
+        self.ext.layout_miss.clear();
         let mut total = 0usize;
         for &rec_id in &self.ext.layout_recs {
             total += self.ext.recs[rec_id as usize].rows(S::LayTy);
@@ -325,7 +478,7 @@ impl World {
                 if ty_id == NONE {
                     continue;
                 }
-                if let Some(key) = Self::rec_layout_key(rec, ty_id) {
+                if let Some(key) = rec_ty_fp(&rec, ty_id, 0) {
                     sorted.push((key, rec_id, row as u32));
                 }
             }
@@ -335,27 +488,80 @@ impl World {
         self.ext.layout_index_recs_len = len;
     }
 
-    #[inline]
-    pub(crate) fn rec_layout_key(rec: Record<'static>, ty_id: u32) -> Option<u128> {
-        let k = rec.ty_kind(ty_id);
-        match k {
-            schema::Ty::Adt | schema::Ty::Closure => {
-                let def = rec.ty_ops(ty_id)[0];
-                if def == NONE {
-                    return None;
-                }
-                Some(rec.def_hash(def))
-            }
-            schema::Ty::Tuple => {
-                let len = rec.list_len(rec.ty_list(ty_id)) as u128;
-                Some(0x8000_0000_0000_0000_0000_0000_0000_0001u128 | (len << 32))
-            }
-            schema::Ty::Array => Some(0x8000_0000_0000_0000_0000_0000_0000_0002u128),
-            schema::Ty::Ref | schema::Ty::RawPtr | schema::Ty::Slice | schema::Ty::Dynamic | schema::Ty::FnPtr => {
-                Some(0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((k as u128) << 32))
-            }
-            _ => None,
+    pub(crate) fn ty_fp(&self, ty: Ty) -> Option<u64> {
+        self.ty_fp_rec(ty, 0)
+    }
+
+    fn ty_fp_rec(&self, ty: Ty, depth: u32) -> Option<u64> {
+        if depth > 64 {
+            return None;
         }
+        Some(match self.tys.kind(ty) {
+            K::Bool => fp_mix(FP_SEED, 1),
+            K::Char => fp_mix(FP_SEED, 2),
+            k if k.is_signed() => fp_mix(fp_mix(FP_SEED, 3), int_code(k) as u64),
+            k if k.is_int() => fp_mix(fp_mix(FP_SEED, 4), int_code(k) as u64),
+            K::F32 => fp_mix(fp_mix(FP_SEED, 5), 1),
+            K::F64 => fp_mix(fp_mix(FP_SEED, 5), 2),
+            K::Str => fp_mix(FP_SEED, 6),
+            K::Never => fp_mix(FP_SEED, 7),
+            K::Region => fp_mix(FP_SEED, 8),
+            K::Tuple => {
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix(FP_SEED, 9), args.len() as u64);
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
+            K::Ref => fp_mix(fp_mix(FP_SEED, 10), self.ty_fp_rec(self.tys.inner(ty), depth + 1)?),
+            K::RefMut => fp_mix(fp_mix(FP_SEED, 11), self.ty_fp_rec(self.tys.inner(ty), depth + 1)?),
+            K::Ptr => fp_mix(fp_mix(FP_SEED, 12), self.ty_fp_rec(self.tys.inner(ty), depth + 1)?),
+            K::PtrMut => fp_mix(fp_mix(FP_SEED, 13), self.ty_fp_rec(self.tys.inner(ty), depth + 1)?),
+            K::Slice => fp_mix(fp_mix(FP_SEED, 14), self.ty_fp_rec(self.tys.inner(ty), depth + 1)?),
+            K::Array => fp_mix(
+                fp_mix(fp_mix(FP_SEED, 15), self.tys.b(ty) as u64),
+                self.ty_fp_rec(self.tys.inner(ty), depth + 1)?,
+            ),
+            K::Adt => {
+                let def_hash = *self.def_hash.get(&self.tys.a(ty))?;
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 16), def_hash), args.len() as u64);
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
+            K::FnDef => {
+                let def_hash = *self.def_hash.get(&self.tys.a(ty))?;
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 17), def_hash), args.len() as u64);
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
+            K::FnPtr => {
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix(FP_SEED, 18), args.len() as u64);
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
+            K::Param => fp_mix(fp_mix(FP_SEED, 19), self.tys.a(ty) as u64),
+            K::Dyn => fp_mix(FP_SEED, 20),
+            K::Alias => {
+                let def_hash = *self.def_hash.get(&self.tys.a(ty))?;
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 21), def_hash), args.len() as u64);
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
+            _ => return None,
+        })
     }
 
     fn ensure_mono_index(&mut self) {
@@ -363,6 +569,7 @@ impl World {
         if self.ext.mono_index_recs_len == len && (len == 0 || !self.ext.mono_by_def_sorted.is_empty()) {
             return;
         }
+        self.ext.mono_miss.clear();
         let local = self.ext.local_rec;
         let mut order: Vec<u16> = self.ext.mono_recs.clone();
         order.sort_by_key(|rec_id| Some(*rec_id) != local && !self.ext.local_shards.contains(rec_id));
@@ -385,7 +592,11 @@ impl World {
                     continue;
                 }
                 let hash = rec.def_hash(def_row);
-                sorted.push((hash, rec_id, row as u32));
+                let list_id = rec.u32(S::MonoList, row);
+                if let Some(args_fp) = rec_args_fp(&rec, list_id, 0) {
+                    let key = fp_mix(fp_mix128(FP_SEED, hash), args_fp);
+                    sorted.push((key, rec_id, row as u32));
+                }
             }
         }
         sorted.sort_by_key(|e| e.0);
@@ -398,7 +609,7 @@ impl World {
         if self.ext.impls_by_self_built {
             return;
         }
-        let mut counts: FastMap<u128, u32> = FastMap::default();
+        let mut ranges: FastMap<u128, (u32, u32)> = FastMap::default();
         let mut total = 0usize;
         for rec in &self.ext.recs {
             let n = rec.rows(S::ImplDef);
@@ -413,20 +624,16 @@ impl World {
                 if simple == 0 {
                     continue;
                 }
-                *counts.entry(simple).or_insert(0) += 1;
+                ranges.entry(simple).or_insert((0, 0)).1 += 1;
                 total += 1;
             }
         }
         let mut pool = vec![(0u16, 0u32); total];
-        let mut ranges: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher(counts.len(), Default::default());
         let mut cursor = 0u32;
-        for (&simple, &count) in &counts {
-            ranges.insert(simple, (cursor, cursor + count));
+        for range in ranges.values_mut() {
+            let count = range.1;
+            *range = (cursor, cursor);
             cursor += count;
-        }
-        let mut write_pos: FastMap<u128, u32> = FastMap::with_capacity_and_hasher(ranges.len(), Default::default());
-        for (&simple, &(start, _)) in &ranges {
-            write_pos.insert(simple, start);
         }
         for (id, rec) in self.ext.recs.iter().enumerate() {
             let n = rec.rows(S::ImplDef);
@@ -441,9 +648,9 @@ impl World {
                 if simple == 0 {
                     continue;
                 }
-                if let Some(pos) = write_pos.get_mut(&simple) {
-                    pool[*pos as usize] = (id as u16, row as u32);
-                    *pos += 1;
+                if let Some(range) = ranges.get_mut(&simple) {
+                    pool[range.1 as usize] = (id as u16, row as u32);
+                    range.1 += 1;
                 }
             }
         }
@@ -950,19 +1157,21 @@ impl World {
         Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
     }
 
-    pub fn ext_def_projections(&mut self, def: u32) -> Vec<(u128, String, Vec<Ty>, Ty)> {
+    pub fn ext_def_projections(&mut self, def: u32) -> Rc<[DefProjection]> {
         self.sync_ext_caches();
         if let Some(cached) = self.ext.def_projs_cache.get(&def) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let mut out = Vec::new();
         let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
-            return out;
+            return Rc::from([]);
         };
         let rec = self.ext.recs[rec_id as usize];
         let generics = rec.def_generics(row);
         if generics == NONE {
-            return out;
+            let empty: Rc<[DefProjection]> = Rc::from([]);
+            self.ext.def_projs_cache.insert(def, Rc::clone(&empty));
+            return empty;
         }
         let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
         for item in preds {
@@ -995,8 +1204,9 @@ impl World {
             };
             out.push((trait_hash, assoc_name, pred_args, term_ty));
         }
-        self.ext.def_projs_cache.insert(def, out.clone());
-        out
+        let rc: Rc<[DefProjection]> = Rc::from(out);
+        self.ext.def_projs_cache.insert(def, Rc::clone(&rc));
+        rc
     }
 
     pub fn ext_def_ty(&mut self, def: u32) -> Ty {
@@ -1039,18 +1249,18 @@ impl World {
         })
     }
 
-    pub fn ext_methods_sym(&mut self, ty: Ty, name_sym: u32, want_self: bool) -> Vec<(u32, Ty)> {
+    pub fn ext_methods_sym(&mut self, ty: Ty, name_sym: u32, want_self: bool) -> Rc<[(u32, Ty)]> {
         self.sync_ext_caches();
         let Some(key) = self.simple_key(ty) else {
-            return Vec::new();
+            return Rc::from([]);
         };
         let cache_key = (key, name_sym, want_self);
         if let Some(cached) = self.ext.ext_methods_cache.get(&cache_key) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let mut out = Vec::new();
         let impls = self.inherent_rows(key);
-        for (rec_id, row) in impls {
+        for &(rec_id, row) in impls.iter() {
             let rec = self.ext.recs[rec_id as usize];
             let assoc = rec.u32(S::ImplAssoc, row as usize);
             for item in rec.list(assoc) {
@@ -1072,11 +1282,12 @@ impl World {
                 out.push((def, self_ty));
             }
         }
-        self.ext.ext_methods_cache.insert(cache_key, out.clone());
-        out
+        let rc: Rc<[(u32, Ty)]> = Rc::from(out);
+        self.ext.ext_methods_cache.insert(cache_key, Rc::clone(&rc));
+        rc
     }
 
-    pub fn ext_methods(&mut self, ty: Ty, name: &str, want_self: bool) -> Vec<(u32, Ty)> {
+    pub fn ext_methods(&mut self, ty: Ty, name: &str, want_self: bool) -> Rc<[(u32, Ty)]> {
         let name_sym = self.syms.intern(name);
         self.ext_methods_sym(ty, name_sym, want_self)
     }
@@ -1087,7 +1298,7 @@ impl World {
             return out;
         };
         let impls = self.inherent_rows(key);
-        for (rec_id, row) in impls {
+        for &(rec_id, row) in impls.iter() {
             let rec = self.ext.recs[rec_id as usize];
             let assoc = rec.u32(S::ImplAssoc, row as usize);
             let items: Vec<u32> = rec.list(assoc).collect();
@@ -1115,7 +1326,7 @@ impl World {
         (extra != NONE).then_some((rec_id, extra))
     }
 
-    pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Vec<TraitCandidate> {
+    pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Rc<[TraitCandidate]> {
         let found = self.trait_candidates_keyed(ty, name, trait_filter, false);
         if !found.is_empty() || trait_filter.is_none() {
             return found;
@@ -1123,9 +1334,9 @@ impl World {
         self.trait_candidates_keyed(ty, name, trait_filter, true)
     }
 
-    fn blanket_rows(&mut self, trait_hash: u128) -> Vec<(u16, u32)> {
+    fn blanket_rows(&mut self, trait_hash: u128) -> Rc<[(u16, u32)]> {
         if let Some(cached) = self.ext.blanket_cache.get(&trait_hash) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let mut out = Vec::new();
         for (id, rec) in self.ext.recs.iter().enumerate() {
@@ -1137,35 +1348,40 @@ impl World {
                 }
             }
         }
-        self.ext.blanket_cache.insert(trait_hash, out.clone());
-        out
+        let rc: Rc<[(u16, u32)]> = Rc::from(out);
+        self.ext.blanket_cache.insert(trait_hash, Rc::clone(&rc));
+        rc
     }
 
-    fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Vec<TraitCandidate> {
+    fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Rc<[TraitCandidate]> {
         self.sync_ext_caches();
         let simple_key = if blanket {
             if trait_filter.is_none() {
-                return Vec::new();
+                return Rc::from([]);
             }
             0
         } else {
             let Some(key) = self.simple_key(ty) else {
-                return Vec::new();
+                return Rc::from([]);
             };
             key
         };
         let name_sym = self.syms.intern(name);
         let cache_key = (simple_key, name_sym, trait_filter, blanket);
         if let Some(cached) = self.ext.trait_cand_cache.get(&cache_key) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let mut out = Vec::new();
-        let impls = if blanket {
-            self.blanket_rows(trait_filter.unwrap())
+        let blanket_rc;
+        let self_vec;
+        let impls: &[(u16, u32)] = if blanket {
+            blanket_rc = self.blanket_rows(trait_filter.unwrap());
+            &blanket_rc
         } else {
-            self.trait_impl_rows_by_self(simple_key)
+            self_vec = self.trait_impl_rows_by_self(simple_key);
+            &self_vec
         };
-        for (rec_id, row) in impls {
+        for &(rec_id, row) in impls {
             let rec = self.ext.recs[rec_id as usize];
             let row = row as usize;
             if rec.u32(S::ImplFlags, row) & schema::IMPL_NEGATIVE != 0 {
@@ -1216,8 +1432,9 @@ impl World {
                 from_trait: item.is_none(),
             });
         }
-        self.ext.trait_cand_cache.insert(cache_key, out.clone());
-        out
+        let rc: Rc<[TraitCandidate]> = Rc::from(out);
+        self.ext.trait_cand_cache.insert(cache_key, Rc::clone(&rc));
+        rc
     }
 
     pub fn trait_item(&mut self, trait_def: u32, name: &str) -> Option<(u32, bool)> {
@@ -1305,7 +1522,7 @@ impl World {
         }
         let candidates = self.trait_candidates(ty, "deref", Some(deref_trait));
         let mut found = None;
-        for candidate in candidates {
+        for candidate in candidates.iter() {
             let mut binds = Vec::new();
             if !self.match_ty(candidate.self_ty, ty, &mut binds) {
                 continue;
@@ -1531,14 +1748,18 @@ impl World {
         }
         let mut found = None;
         for blanket in [false, true] {
-            let rows = if blanket {
-                self.blanket_rows(trait_hash)
+            let blanket_rc;
+            let self_vec;
+            let rows: &[(u16, u32)] = if blanket {
+                blanket_rc = self.blanket_rows(trait_hash);
+                &blanket_rc
             } else if let Some(key) = self.simple_key(ty) {
-                self.trait_impl_rows_by_self(key)
+                self_vec = self.trait_impl_rows_by_self(key);
+                &self_vec
             } else {
-                Vec::new()
+                &[]
             };
-            for (rec_id, row) in rows {
+            for &(rec_id, row) in rows {
                 let rec = self.ext.recs[rec_id as usize];
                 let trait_row = rec.u32(S::ImplTrait, row as usize);
                 if trait_row == NONE || rec.def_hash(trait_row) != trait_hash {
@@ -1705,12 +1926,12 @@ impl World {
         false
     }
 
-    pub fn impl_rows_for(&mut self, trait_hash: u128, ty: Ty) -> Vec<(u16, u32, bool)> {
+    pub fn impl_rows_for(&mut self, trait_hash: u128, ty: Ty) -> Rc<[ImplRowEntry]> {
         self.sync_ext_caches();
         let simple_key = self.simple_key(ty).unwrap_or(0);
         let cache_key = (trait_hash, simple_key);
         if let Some(cached) = self.ext.impl_rows_cache.get(&cache_key) {
-            return cached.clone();
+            return Rc::clone(cached);
         }
         let mut out = Vec::new();
         if simple_key != 0 {
@@ -1729,14 +1950,16 @@ impl World {
                 }
             }
         }
-        for (rec_id, row) in self.blanket_rows(trait_hash) {
+        let blankets = self.blanket_rows(trait_hash);
+        for &(rec_id, row) in blankets.iter() {
             out.push((rec_id, row, true));
         }
-        self.ext.impl_rows_cache.insert(cache_key, out.clone());
-        out
+        let rc: Rc<[ImplRowEntry]> = Rc::from(out);
+        self.ext.impl_rows_cache.insert(cache_key, Rc::clone(&rc));
+        rc
     }
 
-    pub fn impl_self_and_args(&mut self, rec_id: u16, row: u32) -> Option<(u32, Ty, Vec<Ty>)> {
+    pub fn impl_self_and_args(&mut self, rec_id: u16, row: u32) -> Option<Rc<ImplSelfArgs>> {
         self.sync_ext_caches();
         if let Some(cached) = self.ext.impl_self_args_cache.get(&(rec_id, row)) {
             return cached.clone();
@@ -1746,13 +1969,13 @@ impl World {
             let impl_def = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize)))?;
             let self_ty = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize))?;
             let args = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize))?;
-            Some((impl_def, self_ty, args))
+            Some(Rc::new((impl_def, self_ty, args)))
         })();
         self.ext.impl_self_args_cache.insert((rec_id, row), res.clone());
         res
     }
 
-    pub fn impl_trait_preds(&mut self, rec_id: u16, row: u32) -> Option<Vec<(u128, Vec<Ty>)>> {
+    pub fn impl_trait_preds(&mut self, rec_id: u16, row: u32) -> Option<Rc<ImplTraitPreds>> {
         self.sync_ext_caches();
         if let Some(cached) = self.ext.impl_preds_cache.get(&(rec_id, row)) {
             return cached.clone();
@@ -1763,7 +1986,7 @@ impl World {
             let generics = rec.def_generics(impl_row);
             let mut out = Vec::new();
             if generics == NONE {
-                return Some(out);
+                return Some(Rc::new(out));
             }
             for item in rec.list(rec.u32(S::GenPreds, generics as usize)) {
                 let (_, pred) = untag(item);
@@ -1778,7 +2001,7 @@ impl World {
                 let args = self.rec_args(rec_id, rec.u32(S::PredList, pred))?;
                 out.push((trait_hash, args));
             }
-            Some(out)
+            Some(Rc::new(out))
         })();
         self.ext.impl_preds_cache.insert((rec_id, row), res.clone());
         res
@@ -1939,7 +2162,8 @@ impl World {
         if found.is_empty() && !self.ext.recs.is_empty() {
             let trait_hash = *self.def_hash.get(&trait_def)?;
             let mut ext_found: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
-            for candidate in self.trait_candidates(self_ty, &name, Some(trait_hash)) {
+            let candidates = self.trait_candidates(self_ty, &name, Some(trait_hash));
+            for candidate in candidates.iter() {
                 let mut binds = Vec::new();
                 if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
                     continue;
@@ -1961,7 +2185,7 @@ impl World {
                     {
                         continue;
                     }
-                    ext_found.push((method, args.to_vec(), candidate.trait_args, true));
+                    ext_found.push((method, args.to_vec(), candidate.trait_args.clone(), true));
                     continue;
                 }
                 let count = self.def_params[candidate.impl_def as usize] as usize;
@@ -1975,7 +2199,7 @@ impl World {
                 }
                 let mut all = binds;
                 all.extend_from_slice(own);
-                ext_found.push((candidate.method, all, candidate.trait_args, false));
+                ext_found.push((candidate.method, all, candidate.trait_args.clone(), false));
             }
             let mut dedup: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
             for item in ext_found {
@@ -2068,12 +2292,14 @@ impl World {
         }
         let want_len = self.tys.args_of(args).len();
         if start == 0 && end == self.ext.mono_recs.len() {
+            let args_fp = self.ty_fp(args)?;
+            let key = fp_mix(fp_mix128(FP_SEED, hash), args_fp);
             self.ensure_mono_index();
-            let start_idx = self.ext.mono_by_def_sorted.partition_point(|e| e.0 < hash);
+            let start_idx = self.ext.mono_by_def_sorted.partition_point(|e| e.0 < key);
             let mut i = start_idx;
             while i < self.ext.mono_by_def_sorted.len() {
-                let (h, rec_id, row) = self.ext.mono_by_def_sorted[i];
-                if h != hash {
+                let (k, rec_id, row) = self.ext.mono_by_def_sorted[i];
+                if k != key {
                     break;
                 }
                 i += 1;
@@ -2154,6 +2380,9 @@ impl World {
         if let Some(mono) = self.monos.get(&(def, args)) {
             return Some(*mono);
         }
+        if self.ext.mono_miss.contains(&(def, args)) {
+            return None;
+        }
         let hash = *self.def_hash.get(&def)?;
         if let Some(&(rec_id, row)) = self.ext.mono_index.get(&hash).and_then(|m| m.get(&args)) {
             let mono = crate::import::mono_row(self, rec_id, row)?;
@@ -2166,6 +2395,10 @@ impl World {
                 break;
             }
             found = self.find_mono_in_range(hash, args, prev, self.ext.mono_recs.len());
+        }
+        if found.is_none() {
+            self.ext.mono_miss.insert((def, args));
+            return None;
         }
         let (rec_id, row) = found?;
         self.ext.mono_index.entry(hash).or_default().insert(args, (rec_id, row));

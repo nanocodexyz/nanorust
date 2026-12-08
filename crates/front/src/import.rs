@@ -4,7 +4,7 @@ use nanorust_export::Record;
 use nanorust_export::schema;
 use nanorust_export::section::S;
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Signature, Type};
-use std::collections::HashMap;
+use nanorust_ir::{FastMap, FastSet};
 use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::path::Path;
@@ -197,7 +197,7 @@ fn scalar(rec: &Record, id: u32) -> Option<Scalar> {
     })
 }
 
-fn layout(world: &mut World, rec: &Record, memo: &mut HashMap<u32, u32>, id: u32) -> Option<u32> {
+fn layout(world: &mut World, rec: &Record, memo: &mut FastMap<u32, u32>, id: u32) -> Option<u32> {
     if let Some(found) = memo.get(&id) {
         return Some(*found);
     }
@@ -284,9 +284,9 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         rec.def_flags(d) & schema::DEF_FOREIGN == 0 && rec.def_parent(d) == NONE && rec.str(rec.u32(S::DefKrate, d as usize)) == krate
     });
     let mut matched: Vec<(u32, u32)> = Vec::new();
-    let mut children_by_parent: HashMap<(u32, String), Vec<(u32, bool)>> = HashMap::new();
-    let mut has_children: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut seen: HashMap<(u32, String, bool), u32> = HashMap::new();
+    let mut children_by_parent: FastMap<(u32, String), Vec<(u32, bool)>> = FastMap::default();
+    let mut has_children: FastSet<u32> = FastSet::default();
+    let mut seen: FastMap<(u32, String, bool), u32> = FastMap::default();
     for def in 1..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def) {
             continue;
@@ -302,16 +302,16 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         children_by_parent.entry((parent, seg)).or_default().push((def, value));
     }
     if let Some(root_rec) = rec_root {
-        let mut frontier: HashMap<u32, u32> = HashMap::new();
+        let mut frontier: FastMap<u32, u32> = FastMap::default();
         frontier.insert(root_rec, 0);
         for (&w_def, &(r_id, r_def)) in &world.ext.def_src {
             if r_id == local && has_children.contains(&w_def) {
                 frontier.insert(r_def, w_def);
             }
         }
-        let mut rec_matches: HashMap<(u32, String), u32> = HashMap::new();
+        let mut rec_matches: FastMap<(u32, String), u32> = FastMap::default();
         while !frontier.is_empty() {
-            let mut next_frontier: HashMap<u32, u32> = HashMap::new();
+            let mut next_frontier: FastMap<u32, u32> = FastMap::default();
             rec_matches.clear();
             for d in 0..rec.defs() as u32 {
                 if rec.def_flags(d) & schema::DEF_FOREIGN != 0 {
@@ -396,17 +396,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
     }
     let kind = world.tys.kind(ty);
     if start == 0 {
-        let key = match kind {
-            K::Adt | K::Closure => *world.def_hash.get(&world.tys.a(ty))?,
-            K::Tuple => 0x8000_0000_0000_0000_0000_0000_0000_0001u128 | ((world.tys.args_of(ty).len() as u128) << 32),
-            K::Array => 0x8000_0000_0000_0000_0000_0000_0000_0002u128,
-            K::Ref | K::RefMut => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Ref as u128) << 32),
-            K::Ptr | K::PtrMut => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::RawPtr as u128) << 32),
-            K::Slice => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Slice as u128) << 32),
-            K::Dyn => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::Dynamic as u128) << 32),
-            K::FnPtr => 0x8000_0000_0000_0000_0000_0000_0000_0003u128 | ((schema::Ty::FnPtr as u128) << 32),
-            _ => return None,
-        };
+        let key = world.ty_fp(ty)?;
         world.ensure_layout_index();
         let start_idx = world.ext.layout_by_key_sorted.partition_point(|e| e.0 < key);
         let mut i = start_idx;
@@ -419,7 +409,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
             let rec = world.ext.recs[rec_id as usize];
             let ty_id = rec.u32(S::LayTy, row as usize);
             if world.rec_ty(rec_id, ty_id) == Some(ty) {
-                let mut memo = HashMap::new();
+                let mut memo = FastMap::default();
                 let id = layout(world, &rec, &mut memo, row)?;
                 world.layout_of.insert(ty, id);
                 return Some(id);
@@ -447,7 +437,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                         continue;
                     }
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
-                        let mut memo = HashMap::new();
+                        let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
                         world.layout_of.insert(ty, id);
                         return Some(id);
@@ -469,7 +459,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                         continue;
                     }
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
-                        let mut memo = HashMap::new();
+                        let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
                         world.layout_of.insert(ty, id);
                         return Some(id);
@@ -491,7 +481,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                         continue;
                     }
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
-                        let mut memo = HashMap::new();
+                        let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
                         world.layout_of.insert(ty, id);
                         return Some(id);
@@ -522,7 +512,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                         continue;
                     }
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {
-                        let mut memo = HashMap::new();
+                        let mut memo = FastMap::default();
                         let id = layout(world, &rec, &mut memo, row as u32)?;
                         world.layout_of.insert(ty, id);
                         return Some(id);
@@ -538,6 +528,9 @@ pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
     if let Some(&id) = world.layout_of.get(&ty) {
         return Some(id);
     }
+    if world.ext.layout_miss.contains(&ty) {
+        return None;
+    }
     if let Some(id) = search_layout_recs(world, ty, 0) {
         return Some(id);
     }
@@ -550,5 +543,6 @@ pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
             return Some(id);
         }
     }
+    world.ext.layout_miss.insert(ty);
     None
 }
