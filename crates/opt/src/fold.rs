@@ -4,6 +4,26 @@ use nanorust_sim_core::{Canary, armed};
 
 pub const ADDRESS_CHAIN_MAX: u32 = 16;
 
+fn abi_param_compat(a: nanorust_ir::AbiParam, b: nanorust_ir::AbiParam) -> bool {
+    a.ty == b.ty
+        && match (a.kind, b.kind) {
+            (
+                nanorust_ir::ParamKind::Plain | nanorust_ir::ParamKind::NoAlias { .. },
+                nanorust_ir::ParamKind::Plain | nanorust_ir::ParamKind::NoAlias { .. },
+            ) => true,
+            (x, y) => x == y,
+        }
+}
+
+fn sigs_abi_compat(a: &nanorust_ir::Signature, b: &nanorust_ir::Signature) -> bool {
+    a.call_conv == b.call_conv
+        && a.variadic == b.variadic
+        && a.params.len() == b.params.len()
+        && a.returns.len() == b.returns.len()
+        && a.params.iter().zip(&b.params).all(|(&x, &y)| abi_param_compat(x, y))
+        && a.returns.iter().zip(&b.returns).all(|(&x, &y)| abi_param_compat(x, y))
+}
+
 fn sx(ty: Type, value: u128) -> i128 {
     ty.sign_extend(value)
 }
@@ -451,9 +471,17 @@ impl Folder<'_> {
                         },
                     );
                 }
+                if args[0] == args[1] && iconst_of(body, args[2]) == Some(0) {
+                    return self.replace(body, inst, args[1]);
+                }
                 if let Some(InstData::Icmp { cond, args: cmp }) = def_data(body, args[0])
                     && let Some(k) = iconst_of(body, cmp[1])
                 {
+                    if (cond == IntCC::Ne && args[1] == cmp[0] && iconst_of(body, args[2]) == Some(k))
+                        || (cond == IntCC::Eq && iconst_of(body, args[1]) == Some(k) && args[2] == cmp[0])
+                    {
+                        return self.replace(body, inst, cmp[0]);
+                    }
                     if cond == IntCC::Eq
                         && iconst_of(body, args[1]).is_none()
                         && let Some(val) = eval_under_eq(body, args[1], cmp[0], k, 0)
@@ -696,7 +724,7 @@ impl Folder<'_> {
         let Some(InstData::FuncAddr { func }) = def_data(body, target) else {
             return None;
         };
-        if self.module.func(func).sig != *self.module.sig(sig) {
+        if !sigs_abi_compat(&self.module.func(func).sig, self.module.sig(sig)) {
             return None;
         }
         let rest: Vec<Value> = list[1..].to_vec();

@@ -534,6 +534,36 @@ fn has_any_call(body: &Body) -> bool {
     false
 }
 
+fn is_diverging(body: &Body) -> bool {
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block)
+            && matches!(body.insts[term.index()], InstData::Return { .. })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn slot_bytes(body: &Body) -> u32 {
+    let mut total = 0u32;
+    for slot in &body.slots {
+        total = total.saturating_add(slot.size);
+    }
+    total
+}
+
+fn calls_self(body: &Body, func: FuncId) -> bool {
+    for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            if body.callee_of(inst) == Some(Callee::Direct(func)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn count_unwinding_calls(body: &Body, nounwind: &[bool]) -> u32 {
     let mut count = 0u32;
     for &block in &body.layout {
@@ -941,23 +971,34 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
             module.funcs[func.index()].body = Some(body);
         }
     }
-    if !devirt.is_empty() {
+    for _ in 0..2 {
+        if devirt.is_empty() {
+            break;
+        }
         devirt.sort();
         let empty_scc: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
-        let mut updated: Vec<(FuncId, Body)> = Vec::new();
+        let mut updated: Vec<(FuncId, Body, bool)> = Vec::new();
         for &func in &devirt {
             let Some(mut body) = module.funcs[func.index()].body.clone() else {
                 continue;
             };
             let base = InModule { module, costs: &costs };
             if inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind) {
+                let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
-                updated.push((func, body));
+                let more = ind_before > 0 && indirect_calls(&body) < ind_before;
+                updated.push((func, body, more));
             }
         }
-        for (func, body) in updated {
+        let mut next_devirt = Vec::new();
+        for (func, body, more) in updated {
+            costs[func.index()] = cost(&body);
             module.funcs[func.index()].body = Some(body);
+            if more {
+                next_devirt.push(func);
+            }
         }
+        devirt = next_devirt;
     }
 }
 
@@ -1097,19 +1138,22 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
             module.funcs[index].body = Some(body);
         }
     }
-    let devirt: Vec<FuncId> = devirt_flags
+    let mut devirt: Vec<FuncId> = devirt_flags
         .into_iter()
         .enumerate()
         .filter_map(|(index, flag)| flag.into_inner().then_some(FuncId::new(index)))
         .collect();
-    if !devirt.is_empty() {
+    for _ in 0..2 {
+        if devirt.is_empty() {
+            break;
+        }
         let costs: Vec<u32> = module
             .funcs
             .iter()
             .map(|function| function.body.as_ref().map_or(u32::MAX, cost))
             .collect();
         let empty_scc: BTreeMap<FuncId, (Body, u32)> = BTreeMap::new();
-        let results: Vec<std::sync::Mutex<Option<Body>>> = (0..devirt.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let results: Vec<std::sync::Mutex<Option<(Body, bool)>>> = (0..devirt.len()).map(|_| std::sync::Mutex::new(None)).collect();
         let next = AtomicUsize::new(0);
         {
             let shared: &Module = module;
@@ -1126,8 +1170,10 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                     continue;
                 };
                 if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind) {
+                    let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
-                    *results[pos].lock().expect("unique slot") = Some(body);
+                    let more = ind_before > 0 && indirect_calls(&body) < ind_before;
+                    *results[pos].lock().expect("unique slot") = Some((body, more));
                 }
             };
             if threads == 1 || devirt.len() == 1 {
@@ -1140,11 +1186,16 @@ pub fn run_parallel(module: &mut Module, threads: usize, early: EarlySync<'_>) {
                 });
             }
         }
+        let mut next_devirt = Vec::new();
         for (func, slot) in devirt.into_iter().zip(results) {
-            if let Some(body) = slot.into_inner().expect("unique slot") {
+            if let Some((body, more)) = slot.into_inner().expect("unique slot") {
                 module.funcs[func.index()].body = Some(body);
+                if more {
+                    next_devirt.push(func);
+                }
             }
         }
+        devirt = next_devirt;
     }
 }
 
@@ -1309,6 +1360,9 @@ fn should_inline(
     if callee_function.cold && callee_function.inline != nanorust_ir::InlineHint::Always {
         return false;
     }
+    if callee_function.inline != nanorust_ir::InlineHint::Always && is_diverging(callee_body) {
+        return false;
+    }
     if is_invoke && has_unwind(callee_body) && (caller_cleanup_catch || !can_inline_unwind(callee_body, resume)) {
         return false;
     }
@@ -1340,6 +1394,12 @@ fn should_inline(
         };
         if let Some(cap) = inst_cap
             && total_insts > cap
+        {
+            return false;
+        }
+        if !in_loop
+            && slot_bytes(callee_body) >= 128
+            && (graph.order[graph.scc[caller.index()] as usize].len() > 1 || calls_self(caller_body, caller))
         {
             return false;
         }

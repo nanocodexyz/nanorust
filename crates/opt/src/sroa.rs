@@ -1,9 +1,8 @@
 use crate::alias::{Root, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
-use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, MemFlags, Module, ParamKind, Type, Value};
+use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, Inst, InstData, Lanes, MemFlags, Module, ParamKind, Type, Value};
 use nanorust_sim_core::{Canary, armed};
-use std::collections::BTreeMap;
 
 pub const FIELDS_PER_SLOT_MAX: usize = 64;
 pub const COPY_BYTES_MAX: u64 = 512;
@@ -201,7 +200,7 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
     }
     let mut expanded: Vec<Field> = Vec::with_capacity(fields.len());
     for field in fields.iter() {
-        if field.ty == Type::I128 {
+        if field.ty == Type::I128 || field.ty == Type::V128 {
             expanded.push(Field {
                 offset: field.offset,
                 size: 8,
@@ -465,11 +464,8 @@ pub fn run(body: &mut Body) -> bool {
 }
 
 fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
-    let has_split_i128 = |slot: u32, at: u32| -> bool {
-        !a.fields[slot as usize]
-            .iter()
-            .any(|f| f.offset == at && f.size == 16 && f.ty == Type::I128)
-    };
+    let has_split_16 =
+        |slot: u32, at: u32, ty: Type| -> bool { !a.fields[slot as usize].iter().any(|f| f.offset == at && f.size == 16 && f.ty == ty) };
     let mut repl = Repl::new(body);
     let mut any = false;
     let mut scratch: Vec<Inst> = Vec::new();
@@ -489,7 +485,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     if let Some((slot, off)) = a.addr.get(addr.index()).copied().flatten()
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
-                        && has_split_i128(slot, at)
+                        && has_split_16(slot, at, Type::I128)
                         && let Some(hi_off) = offset.checked_add(8)
                     {
                         let lo = new_value(
@@ -558,11 +554,116 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                         continue;
                     }
                 }
+                InstData::Load {
+                    ty: Type::V128,
+                    flags,
+                    offset,
+                    addr,
+                } if !flags.volatile => {
+                    if let Some((slot, off)) = a.addr.get(addr.index()).copied().flatten()
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_16(slot, at, Type::V128)
+                        && let Some(hi_off) = offset.checked_add(8)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I64,
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                addr,
+                            },
+                            Type::I64,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I64,
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                addr,
+                            },
+                            Type::I64,
+                        );
+                        let v0 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Splat {
+                                lanes: Lanes::I64x2,
+                                arg: lo,
+                            },
+                            Type::V128,
+                        );
+                        let combined = new_value(
+                            body,
+                            &mut out,
+                            InstData::InsertLane {
+                                lanes: Lanes::I64x2,
+                                lane: 1,
+                                args: [v0, hi],
+                            },
+                            Type::V128,
+                        );
+                        repl.set(body.inst_results(inst)[0], combined);
+                        any = true;
+                        continue;
+                    }
+                }
+                InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::V128 => {
+                    if let Some((slot, off)) = a.addr.get(args[1].index()).copied().flatten()
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_16(slot, at, Type::V128)
+                        && let Some(hi_off) = offset.checked_add(8)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::ExtractLane {
+                                lanes: Lanes::I64x2,
+                                lane: 0,
+                                arg: args[0],
+                            },
+                            Type::I64,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::ExtractLane {
+                                lanes: Lanes::I64x2,
+                                lane: 1,
+                                arg: args[0],
+                            },
+                            Type::I64,
+                        );
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                args: [lo, args[1]],
+                            },
+                            &[],
+                        ));
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                args: [hi, args[1]],
+                            },
+                            &[],
+                        ));
+                        any = true;
+                        continue;
+                    }
+                }
                 InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::I128 => {
                     if let Some((slot, off)) = a.addr.get(args[1].index()).copied().flatten()
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
-                        && has_split_i128(slot, at)
+                        && has_split_16(slot, at, Type::I128)
                         && let Some(hi_off) = offset.checked_add(8)
                     {
                         let lo = new_value(
@@ -926,12 +1027,12 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
 }
 
 fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
-    let mut by_inst: BTreeMap<Inst, MemOp> = BTreeMap::new();
-    for memop in &a.memops {
+    let mut memop_idx = vec![u32::MAX; body.insts.len()];
+    for (idx, memop) in a.memops.iter().enumerate() {
         let inst = match memop {
             MemOp::Copy { inst } | MemOp::Set { inst } => *inst,
         };
-        by_inst.insert(inst, *memop);
+        memop_idx[inst.index()] = idx as u32;
     }
     let promoted_range = |pointer: Value, len: u32| -> Option<Vec<Field>> {
         let (slot, off) = a.addr[pointer.index()]?;
@@ -947,10 +1048,12 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
         scratch.extend_from_slice(&out);
         out.clear();
         for inst in scratch.iter().copied() {
-            let Some(memop) = by_inst.get(&inst) else {
+            let mi = memop_idx.get(inst.index()).copied().unwrap_or(u32::MAX);
+            if mi == u32::MAX {
                 out.push(inst);
                 continue;
-            };
+            }
+            let memop = &a.memops[mi as usize];
             let args = body.inst_args(inst);
             let len = iconst_of(body, args[2]).expect("constant length") as u32;
             match memop {

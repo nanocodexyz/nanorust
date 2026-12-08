@@ -46,6 +46,14 @@ impl ByteMask {
             self.0[i] &= !other.0[i];
         }
     }
+
+    fn invert(self) -> Self {
+        Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
+    }
+
+    fn eq_mask(self, other: Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 fn slot_range(body: &Body, slot: u32, off: i64, size: usize) -> Option<ByteMask> {
@@ -149,6 +157,182 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
             }
         }
     }
+    let mut tracked_idx = vec![u32::MAX; slot_count];
+    let mut tracked_slots: Vec<usize> = Vec::new();
+    if has_trackable_slot {
+        for s in 0..slot_count {
+            if !memory.escaped[s]
+                && (body.slots[s].size as usize) <= SLOT_BYTES_MAX
+                && !read_mask[s].disjoint(ByteMask::ALL)
+                && tracked_slots.len() < 64
+            {
+                tracked_idx[s] = tracked_slots.len() as u32;
+                tracked_slots.push(s);
+            }
+        }
+    }
+    let n_tracked = tracked_slots.len();
+    let n_blocks = body.blocks.len();
+    let live_out = if n_tracked > 0 && cfg.rpo.len() > 1 {
+        let mut use_mask = vec![ByteMask::ZERO; n_blocks * n_tracked];
+        let mut kill = vec![ByteMask::ZERO; n_blocks * n_tracked];
+        for &block in &cfg.rpo {
+            let base_i = block.index() * n_tracked;
+            let insts = &body.blocks[block.index()].insts;
+            if insts.len() < 2 {
+                continue;
+            }
+            for &inst in insts[..insts.len() - 1].iter().rev() {
+                match body.insts[inst.index()] {
+                    InstData::Store { flags, offset, args } if !flags.volatile => {
+                        let size = body.value_type(args[0]).bytes();
+                        let (root, off) = root_of(body, args[1], i64::from(offset));
+                        if let Root::Slot(s) = root {
+                            let ti = tracked_idx[s as usize];
+                            if ti != u32::MAX
+                                && let Some(m) = slot_range(body, s, off, size as usize)
+                            {
+                                let idx = base_i + ti as usize;
+                                kill[idx].union_assign(m);
+                                use_mask[idx].clear_assign(m);
+                            }
+                        }
+                    }
+                    InstData::Memset { args } => {
+                        let len_opt = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok());
+                        let (root, off) = root_of(body, args[0], 0);
+                        if let Root::Slot(s) = root {
+                            let ti = tracked_idx[s as usize];
+                            if ti != u32::MAX
+                                && let Some(len) = len_opt
+                                && let Some(m) = slot_range(body, s, off, len)
+                            {
+                                let idx = base_i + ti as usize;
+                                kill[idx].union_assign(m);
+                                use_mask[idx].clear_assign(m);
+                            }
+                        }
+                    }
+                    InstData::Memcpy { args } | InstData::Memmove { args } => {
+                        let len_opt = iconst_of(body, args[2]).and_then(|l| usize::try_from(l).ok());
+                        let (dst_root, dst_off) = root_of(body, args[0], 0);
+                        if let Root::Slot(s) = dst_root {
+                            let ti = tracked_idx[s as usize];
+                            if ti != u32::MAX
+                                && let Some(len) = len_opt
+                                && let Some(m) = slot_range(body, s, dst_off, len)
+                            {
+                                let idx = base_i + ti as usize;
+                                kill[idx].union_assign(m);
+                                use_mask[idx].clear_assign(m);
+                            }
+                        }
+                        let (src_root, src_off) = root_of(body, args[1], 0);
+                        match src_root {
+                            Root::Slot(s) => {
+                                let ti = tracked_idx[s as usize];
+                                if ti != u32::MAX {
+                                    let idx = base_i + ti as usize;
+                                    if let Some(len) = len_opt
+                                        && let Some(m) = slot_range(body, s, src_off, len)
+                                    {
+                                        use_mask[idx].union_assign(m);
+                                    } else {
+                                        use_mask[idx] = ByteMask::ALL;
+                                    }
+                                }
+                            }
+                            Root::Value(_) => {
+                                let s = memory.slot_of_value(args[1]);
+                                if s != NO_OWNER {
+                                    let ti = tracked_idx[s as usize];
+                                    if ti != u32::MAX {
+                                        use_mask[base_i + ti as usize] = ByteMask::ALL;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    InstData::Load { ty, flags, offset, addr } => {
+                        let size = ty.bytes();
+                        let (root, off) = root_of(body, addr, i64::from(offset));
+                        match root {
+                            Root::Slot(s) => {
+                                let ti = tracked_idx[s as usize];
+                                if ti != u32::MAX {
+                                    let idx = base_i + ti as usize;
+                                    if !flags.volatile
+                                        && let Some(m) = slot_range(body, s, off, size as usize)
+                                    {
+                                        use_mask[idx].union_assign(m);
+                                    } else {
+                                        use_mask[idx] = ByteMask::ALL;
+                                    }
+                                }
+                            }
+                            Root::Value(_) => {
+                                let s = memory.slot_of_value(addr);
+                                if s != NO_OWNER {
+                                    let ti = tracked_idx[s as usize];
+                                    if ti != u32::MAX {
+                                        use_mask[base_i + ti as usize] = ByteMask::ALL;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    InstData::AtomicLoad { addr, .. }
+                    | InstData::AtomicStore { args: [_, addr], .. }
+                    | InstData::AtomicRmw { args: [addr, _], .. }
+                    | InstData::AtomicCas { args: [addr, _, _], .. } => {
+                        let s = memory.slot_of_value(addr);
+                        if s != NO_OWNER {
+                            let ti = tracked_idx[s as usize];
+                            if ti != u32::MAX {
+                                use_mask[base_i + ti as usize] = ByteMask::ALL;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut live_in = vec![ByteMask::ZERO; n_blocks * n_tracked];
+        let mut live_out = vec![ByteMask::ZERO; n_blocks * n_tracked];
+        loop {
+            let mut dirty = false;
+            for &block in cfg.rpo.iter().rev() {
+                let b_idx = block.index();
+                let base_i = b_idx * n_tracked;
+                let Some(term) = body.terminator(block) else {
+                    continue;
+                };
+                for ti in 0..n_tracked {
+                    let mut out_m = ByteMask::ZERO;
+                    crate::cfg::for_each_successor(body, term, |call| {
+                        let succ = body.block_call(call).block.index();
+                        out_m.union_assign(live_in[succ * n_tracked + ti]);
+                    });
+                    live_out[base_i + ti] = out_m;
+                    let mut in_m = out_m;
+                    in_m.clear_assign(kill[base_i + ti]);
+                    in_m.union_assign(use_mask[base_i + ti]);
+                    if !in_m.eq_mask(live_in[base_i + ti]) {
+                        live_in[base_i + ti] = in_m;
+                        dirty = true;
+                    }
+                }
+            }
+            if !dirty {
+                break;
+            }
+        }
+        live_out
+    } else {
+        Vec::new()
+    };
     let mut changed = false;
     let mut dead_slots = vec![ByteMask::ZERO; slot_count];
     let mut dead_locs: Vec<Loc> = Vec::with_capacity(DEAD_LOCS_MAX);
@@ -161,7 +345,19 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
         let term = body.insts[insts[insts.len() - 1].index()];
         let exits_func = matches!(term, InstData::Return { .. } | InstData::Trap | InstData::Unreachable);
         if has_trackable_slot {
-            if exits_func {
+            if !live_out.is_empty() {
+                let base_i = block.index() * n_tracked;
+                for s in 0..slot_count {
+                    let ti = tracked_idx[s];
+                    dead_slots[s] = if ti != u32::MAX {
+                        live_out[base_i + ti as usize].invert()
+                    } else if exits_func && !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+                        ByteMask::ALL
+                    } else {
+                        ByteMask::ZERO
+                    };
+                }
+            } else if exits_func {
                 for s in 0..slot_count {
                     dead_slots[s] = if !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
                         ByteMask::ALL
@@ -327,14 +523,23 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
                 InstData::Call { .. } => {
                     dead_locs.retain(|entry| !memory.call_clobbers(*entry));
                 }
-                InstData::Invoke { .. }
-                | InstData::AtomicLoad { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. }
-                | InstData::Arm { .. }
-                | InstData::X86 { .. } => {
+                InstData::AtomicLoad { addr, .. }
+                | InstData::AtomicStore { args: [_, addr], .. }
+                | InstData::AtomicRmw { args: [addr, _], .. }
+                | InstData::AtomicCas { args: [addr, _, _], .. } => {
+                    dead_locs.clear();
+                    if has_trackable_slot {
+                        let s = memory.slot_of_value(addr);
+                        if s != NO_OWNER {
+                            dead_slots[s as usize] = ByteMask::ZERO;
+                        }
+                    }
+                }
+                InstData::Fence { .. } => {
+                    dead_locs.clear();
+                }
+                InstData::Arm { .. } | InstData::X86 { .. } => {}
+                InstData::Invoke { .. } => {
                     dead_locs.clear();
                     if has_trackable_slot {
                         dead_slots.fill(ByteMask::ZERO);

@@ -808,7 +808,8 @@ impl Facts {
             let diff_ok = |d: Value| -> bool {
                 matches!(
                     def_data(body, d),
-                    Some(InstData::Binary { op: BinaryOp::Isub, args }) if args[0] == limit && args[1] == base
+                    Some(InstData::Binary { op: BinaryOp::Isub, args })
+                        if args[1] == base && (args[0] == limit || self.known_ule(args[0], limit))
                 )
             };
             if k == 0 && diff_ok(n) {
@@ -870,12 +871,73 @@ impl Facts {
             }
             false
         };
+        let check_const_diff = |base: Value, k: u128, limit_opt: Option<Value>| -> bool {
+            if k == 0 {
+                return limit_opt.is_none_or(|lim| base == lim || self.known_ule(base, lim));
+            }
+            for f in self.list.iter().rev() {
+                for cand in [f.a, f.b] {
+                    let Some(InstData::Binary {
+                        op: BinaryOp::Isub,
+                        args: sub_args,
+                    }) = def_data(body, cand)
+                    else {
+                        continue;
+                    };
+                    if sub_args[1] != base {
+                        continue;
+                    }
+                    let end = sub_args[0];
+                    if !self.known_ule(base, end) {
+                        continue;
+                    }
+                    if let Some(lim) = limit_opt
+                        && end != lim
+                        && !self.known_ule(end, lim)
+                    {
+                        continue;
+                    }
+                    let rd = self.eval_range(body, cand, 0);
+                    if rd.is_valid() && rd.lo >= k {
+                        return true;
+                    }
+                    for g in self.list.iter().rev() {
+                        let smaller = match g.cond {
+                            IntCC::Ule | IntCC::Ult | IntCC::Eq if g.b == cand => Some(g.a),
+                            IntCC::Uge | IntCC::Ugt if g.a == cand => Some(g.b),
+                            _ => None,
+                        };
+                        if let Some(m) = smaller {
+                            let rm = self.eval_range(body, m, 0);
+                            if rm.is_valid() && rm.lo >= k {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        };
+        if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, a)
+            && let Some(k) = iconst_of(body, args[1])
+            && check_const_diff(args[0], k, Some(b))
+            && let Some(ans) = implies(IntCC::Ule, cond)
+        {
+            return Some(ans);
+        }
+        if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, b)
+            && let Some(k) = iconst_of(body, args[1])
+            && check_const_diff(args[0], k, Some(a))
+            && let Some(ans) = implies(IntCC::Uge, cond)
+        {
+            return Some(ans);
+        }
         if let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = def_data(body, b)
             && let Some(k) = iconst_of(body, args[1])
             && args[0] == a
         {
             let ra = self.eval_range(body, a, 0);
-            if ra.is_valid() && ra.hi <= mask.saturating_sub(k) {
+            if (ra.is_valid() && ra.hi <= mask.saturating_sub(k)) || check_const_diff(a, k, None) {
                 let known = if k > 0 { IntCC::Ult } else { IntCC::Eq };
                 if let Some(ans) = implies(known, cond) {
                     return Some(ans);
@@ -1214,6 +1276,84 @@ fn iv_add_step(body: &Body, iv: Value, next: Value) -> Option<u128> {
         },
         _ => None,
     }
+}
+
+fn is_iv_sub_one(body: &Body, iv: Value, next: Value, mask: u128) -> bool {
+    match body.values[next.index()].def {
+        ValueDef::Result(inst, 0) => match body.insts[inst.index()] {
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [a, b],
+            } => a == iv && iconst_of(body, b) == Some(1),
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } => (a == iv && iconst_of(body, b) == Some(mask)) || (b == iv && iconst_of(body, a) == Some(mask)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_nonzero_branch(body: &Body, from: Block, to: Block, v: Value) -> bool {
+    let Some(term) = body.terminator(from) else {
+        return false;
+    };
+    let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = body.insts[term.index()]
+    else {
+        return false;
+    };
+    let tb = body.block_call(then_dest).block;
+    let eb = body.block_call(else_dest).block;
+    if tb == eb || (to != tb && to != eb) {
+        return false;
+    }
+    let taken = to == tb;
+    if cond == v {
+        return taken;
+    }
+    let Some(InstData::Icmp { cond: cc, args: [a, b] }) = def_data(body, cond) else {
+        return false;
+    };
+    let eff = if taken { cc } else { invert_cond(cc) };
+    let (rhs, norm) = if a == v {
+        (b, eff)
+    } else if b == v {
+        (a, swap_cond(eff))
+    } else {
+        return false;
+    };
+    matches!(
+        (norm, iconst_of(body, rhs)),
+        (IntCC::Ne | IntCC::Ugt, Some(0)) | (IntCC::Uge, Some(1))
+    )
+}
+
+fn is_nonzero_backedge(body: &Body, latch: Block, header: Block, next_val: Value) -> bool {
+    is_nonzero_branch(body, latch, header, next_val)
+}
+
+fn is_nonzero_header_guard(body: &Body, cfg: &Cfg, header: Block, latch: Block, iv: Value) -> bool {
+    let Some(term) = body.terminator(header) else {
+        return false;
+    };
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+        return false;
+    };
+    let tb = body.block_call(then_dest).block;
+    let eb = body.block_call(else_dest).block;
+    let body_entry = if tb != eb && cfg.dominates(tb, latch) && !cfg.dominates(eb, latch) {
+        tb
+    } else if tb != eb && cfg.dominates(eb, latch) && !cfg.dominates(tb, latch) {
+        eb
+    } else {
+        return false;
+    };
+    is_nonzero_branch(body, header, body_entry, iv)
 }
 
 fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Block, target_val: Value) -> Option<(Option<u128>, bool)> {
@@ -1656,6 +1796,39 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
         let mask = ty.mask();
         let init_val = repl.get(pre_args[idx]);
         let next_val = repl.get(latch_args[idx]);
+        if is_iv_sub_one(body, iv, next_val, mask) {
+            let init_r = facts.eval_range(body, init_val, 0);
+            let latch_stops_zero = is_nonzero_backedge(body, latch, block, next_val);
+            let header_stops_zero = is_nonzero_header_guard(body, cfg, block, latch, iv);
+            if header_stops_zero || (latch_stops_zero && (facts.is_nonzero(init_val) || (init_r.is_valid() && init_r.lo >= 1))) {
+                facts.push_fact(
+                    body,
+                    Fact {
+                        a: iv,
+                        b: init_val,
+                        cond: IntCC::Ule,
+                    },
+                );
+                if init_r.is_valid() {
+                    let lo = if latch_stops_zero && !header_stops_zero { 1 } else { 0 };
+                    facts.narrow(body, iv, Range { lo, hi: init_r.hi });
+                    if lo >= 1 {
+                        facts.mark_nonzero(iv);
+                    }
+                }
+                if latch_stops_zero && !header_stops_zero {
+                    facts.push_fact(
+                        body,
+                        Fact {
+                            a: next_val,
+                            b: init_val,
+                            cond: IntCC::Ult,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
         let Some(step) = iv_add_step(body, iv, next_val) else {
             continue;
         };

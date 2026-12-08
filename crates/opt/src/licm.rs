@@ -487,7 +487,7 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, readonly: &[bool]) -> Wr
                 }
                 InstData::Load { flags, .. } if !flags.volatile => {}
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } => {}
-                InstData::Trap | InstData::Unreachable => {}
+                InstData::Trap | InstData::Unreachable | InstData::X86 { .. } | InstData::Arm { .. } => {}
                 other if is_pure(&other) => {}
                 _ => writes.unknown = true,
             }
@@ -850,14 +850,30 @@ fn promote(
                                 && candidate.loc.offset + i64::from(candidate.ty.bytes()) <= i64::from(bytes)
                         })
                 });
-                if !deref {
+                let header_deref = !deref
+                    && !has_calls
+                    && body.blocks[lp.header.index()]
+                        .insts
+                        .iter()
+                        .take_while(|&&inst| {
+                            !can_trap(body, &body.insts[inst.index()])
+                                || accesses
+                                    .iter()
+                                    .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
+                        })
+                        .any(|&inst| {
+                            accesses
+                                .iter()
+                                .any(|a| a.inst == inst && a.loc == candidate.loc && a.ty == candidate.ty)
+                        });
+                if !deref && !header_deref {
                     continue;
                 }
                 needs_dirty = true;
             }
             _ => continue,
         }
-        let same = |other: &Access| other.addr == candidate.addr && other.offset == candidate.offset && other.ty == candidate.ty;
+        let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
         let group: Vec<Access> = accesses.iter().copied().filter(|other| same(other)).collect();
         if !group.iter().any(|access| access.store) {
             continue;

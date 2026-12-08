@@ -173,18 +173,22 @@ pub fn tco(module: &nanorust_ir::Module, func: nanorust_ir::FuncId, body: &mut B
 }
 
 pub fn run(body: &mut Body) -> bool {
-    run_with(body, false)
+    run_with(None, body, &[], false)
+}
+
+pub fn run_with_facts(module: &nanorust_ir::Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    run_with(Some(module), body, noalias, false)
 }
 
 pub fn thread_pass(body: &mut Body) -> bool {
-    run_with(body, true)
+    run_with(None, body, &[], true)
 }
 
-fn run_with(body: &mut Body, repair: bool) -> bool {
+fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Option<u32>], repair: bool) -> bool {
     let mut changed = remove_unreachable(body);
     for _ in 0..ROUNDS_MAX {
         let mut round = false;
-        if if_convert(body) {
+        if if_convert(module, body, noalias) {
             round = true;
             remove_unreachable(body);
         }
@@ -411,7 +415,127 @@ fn select_supported(ty: Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64)
 }
 
-fn simple_jump_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], block: Block) -> Option<(Block, Vec<Value>)> {
+fn peel_ptr_offset(body: &Body, mut addr: Value, mut offset: i64) -> Option<(Value, i64)> {
+    for _ in 0..8 {
+        match crate::util::def_data(body, addr) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    offset = offset.checked_add(k as i64)?;
+                    addr = args[0];
+                    continue;
+                }
+                if let Some(k) = iconst_of(body, args[0]) {
+                    offset = offset.checked_add(k as i64)?;
+                    addr = args[1];
+                    continue;
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Isub, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    offset = offset.checked_sub(k as i64)?;
+                    addr = args[0];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    Some((addr, offset))
+}
+
+fn safe_speculate_load(
+    module: Option<&nanorust_ir::Module>,
+    body: &Body,
+    noalias: &[Option<u32>],
+    flags: nanorust_ir::MemFlags,
+    addr: Value,
+    offset: i64,
+    ty: Type,
+) -> bool {
+    if flags.volatile {
+        return false;
+    }
+    let Some((base, total_off)) = peel_ptr_offset(body, addr, offset) else {
+        return false;
+    };
+    let size = i64::from(ty.bytes());
+    match crate::util::def_data(body, base) {
+        Some(InstData::StackAddr { slot, offset: base_off }) => {
+            let Some(start) = i64::from(base_off).checked_add(total_off) else {
+                return false;
+            };
+            start >= 0
+                && start
+                    .checked_add(size)
+                    .is_some_and(|end| end <= i64::from(body.slots[slot.index()].size))
+        }
+        Some(InstData::DataAddr { data, offset: base_off }) => {
+            let Some(module) = module else { return false };
+            let obj = module.data(data);
+            let Some(init) = obj.init.as_ref() else { return false };
+            if obj.mutable || obj.tls {
+                return false;
+            }
+            let Some(start) = i64::from(base_off).checked_add(total_off) else {
+                return false;
+            };
+            start >= 0 && start.checked_add(size).is_some_and(|end| (end as u64) <= init.size())
+        }
+        _ => {
+            if let ValueDef::Param(block, idx) = body.values[base.index()].def
+                && block == body.entry()
+            {
+                return noalias.get(idx as usize).copied().flatten().is_some_and(|bytes| {
+                    bytes > 0 && total_off >= 0 && total_off.checked_add(size).is_some_and(|end| end <= i64::from(bytes))
+                });
+            }
+            false
+        }
+    }
+}
+
+fn safe_speculate_inst(module: Option<&nanorust_ir::Module>, body: &Body, noalias: &[Option<u32>], data: InstData) -> Option<bool> {
+    match data {
+        InstData::Iconst { .. }
+        | InstData::Fconst { .. }
+        | InstData::StackAddr { .. }
+        | InstData::FuncAddr { .. }
+        | InstData::DataAddr { .. }
+        | InstData::Icmp { .. }
+        | InstData::Fcmp { .. }
+        | InstData::Select { .. }
+        | InstData::Unary { .. } => Some(false),
+        InstData::Cast { .. } => Some(false),
+        InstData::Binary { op, .. } => {
+            if matches!(
+                op,
+                BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem | BinaryOp::Fdiv | BinaryOp::Frem
+            ) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        InstData::Load { ty, flags, addr, offset } => {
+            if safe_speculate_load(module, body, noalias, flags, addr, i64::from(offset), ty) {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn simple_jump_arm(
+    module: Option<&nanorust_ir::Module>,
+    body: &Body,
+    noalias: &[Option<u32>],
+    edges_in: &[usize],
+    used_elsewhere: &[bool],
+    block: Block,
+) -> Option<(Block, Vec<Value>, usize)> {
     if block == body.entry()
         || edges_in[block.index()] != 1
         || body.blocks[block.index()].cold
@@ -423,14 +547,24 @@ fn simple_jump_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], blo
     }
     let insts = &body.blocks[block.index()].insts;
     let (term, rest) = insts.split_last()?;
-    if !rest.is_empty() {
+    if rest.len() > 3 {
         return None;
+    }
+    let mut loads = 0usize;
+    for &inst in rest {
+        let is_load = safe_speculate_inst(module, body, noalias, body.insts[inst.index()])?;
+        if is_load {
+            loads += 1;
+            if loads > 1 {
+                return None;
+            }
+        }
     }
     let InstData::Jump { dest } = body.insts[term.index()] else {
         return None;
     };
     let call = body.block_call(dest);
-    Some((call.block, body.list(call.args).to_vec()))
+    Some((call.block, body.list(call.args).to_vec(), rest.len()))
 }
 
 fn is_min_max_select(body: &Body, cond: Value, va: Value, vb: Value) -> bool {
@@ -472,8 +606,28 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
     }
 }
 
-fn emit_select_jump(body: &mut Body, block: Block, cond: Value, target: Block, then_args: &[Value], else_args: &[Value]) {
+fn hoist_arm_insts(body: &mut Body, dst: Block, arm: Block) {
+    let len = body.blocks[arm.index()].insts.len();
+    if len <= 1 {
+        return;
+    }
+    let moved: Vec<_> = body.blocks[arm.index()].insts.drain(..len - 1).collect();
+    body.blocks[dst.index()].insts.extend(moved);
+}
+
+fn emit_select_jump(
+    body: &mut Body,
+    block: Block,
+    hoist: [Option<Block>; 2],
+    cond: Value,
+    target: Block,
+    then_args: &[Value],
+    else_args: &[Value],
+) {
     let _term = body.blocks[block.index()].insts.pop().expect("brif terminator");
+    for arm in hoist.into_iter().flatten() {
+        hoist_arm_insts(body, block, arm);
+    }
     let mut out_args: Vec<Value> = Vec::with_capacity(then_args.len());
     for (&va, &vb) in then_args.iter().zip(else_args) {
         if va == vb {
@@ -488,7 +642,11 @@ fn emit_select_jump(body: &mut Body, block: Block, cond: Value, target: Block, t
     body.append_inst(block, InstData::Jump { dest }, &[]);
 }
 
-fn if_convert(body: &mut Body) -> bool {
+fn is_bool_diff(body: &Body, a: &[Value], b: &[Value]) -> bool {
+    a.iter().zip(b).any(|(&va, &vb)| va != vb && body.value_type(va) == Type::I8)
+}
+
+fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Option<u32>]) -> bool {
     if body.layout.len() <= 1 {
         return false;
     }
@@ -538,7 +696,7 @@ fn if_convert(body: &mut Body) -> bool {
             let t_args = body.list(tc.args).to_vec();
             let e_args = body.list(ec.args).to_vec();
             if selects_ok(body, cond, &t_args, &e_args, true) {
-                emit_select_jump(body, block, cond, tb, &t_args, &e_args);
+                emit_select_jump(body, block, [None, None], cond, tb, &t_args, &e_args);
                 changed = true;
             }
             continue;
@@ -547,49 +705,54 @@ fn if_convert(body: &mut Body) -> bool {
             continue;
         }
         let t_arm = (!consumed[tb.index()])
-            .then(|| simple_jump_arm(body, &edges_in, &used_elsewhere, tb))
+            .then(|| simple_jump_arm(module, body, noalias, &edges_in, &used_elsewhere, tb))
             .flatten();
         let e_arm = (!consumed[eb.index()])
-            .then(|| simple_jump_arm(body, &edges_in, &used_elsewhere, eb))
+            .then(|| simple_jump_arm(module, body, noalias, &edges_in, &used_elsewhere, eb))
             .flatten();
-        if let Some((t_target, t_args)) = &t_arm
+        if let Some((t_target, t_args, t_len)) = &t_arm
             && *t_target == eb
             && !body.blocks[eb.index()].cold
         {
             let e_args = body.list(ec.args).to_vec();
-            if selects_ok(body, cond, t_args, &e_args, false) {
-                emit_select_jump(body, block, cond, eb, t_args, &e_args);
+            let allow_bool = *t_len > 0 && is_bool_diff(body, t_args, &e_args);
+            if selects_ok(body, cond, t_args, &e_args, allow_bool) {
+                emit_select_jump(body, block, [Some(tb), None], cond, eb, t_args, &e_args);
                 consumed[tb.index()] = true;
                 remove_block(body, tb);
                 changed = true;
                 continue;
             }
         }
-        if let Some((e_target, e_args)) = &e_arm
+        if let Some((e_target, e_args, e_len)) = &e_arm
             && *e_target == tb
             && !body.blocks[tb.index()].cold
         {
             let t_args = body.list(tc.args).to_vec();
-            if selects_ok(body, cond, &t_args, e_args, false) {
-                emit_select_jump(body, block, cond, tb, &t_args, e_args);
+            let allow_bool = *e_len > 0 && is_bool_diff(body, &t_args, e_args);
+            if selects_ok(body, cond, &t_args, e_args, allow_bool) {
+                emit_select_jump(body, block, [None, Some(eb)], cond, tb, &t_args, e_args);
                 consumed[eb.index()] = true;
                 remove_block(body, eb);
                 changed = true;
                 continue;
             }
         }
-        if let (Some((t_target, t_args)), Some((e_target, e_args))) = (t_arm, e_arm)
+        if let (Some((t_target, t_args, t_len)), Some((e_target, e_args, e_len))) = (t_arm, e_arm)
             && t_target == e_target
             && t_target != block
             && !body.blocks[t_target.index()].cold
-            && selects_ok(body, cond, &t_args, &e_args, false)
+            && t_len + e_len <= 4
         {
-            emit_select_jump(body, block, cond, t_target, &t_args, &e_args);
-            consumed[tb.index()] = true;
-            consumed[eb.index()] = true;
-            remove_block(body, tb);
-            remove_block(body, eb);
-            changed = true;
+            let allow_bool = t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args);
+            if selects_ok(body, cond, &t_args, &e_args, allow_bool) {
+                emit_select_jump(body, block, [Some(tb), Some(eb)], cond, t_target, &t_args, &e_args);
+                consumed[tb.index()] = true;
+                consumed[eb.index()] = true;
+                remove_block(body, tb);
+                remove_block(body, eb);
+                changed = true;
+            }
         }
     }
     changed

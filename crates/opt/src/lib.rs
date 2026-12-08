@@ -114,7 +114,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
     match pass {
         Pass::Fold => fold::run(module, body),
         Pass::Dce => dce::run(body),
-        Pass::Cfg => cfgopt::run(body),
+        Pass::Cfg => cfgopt::run_with_facts(module, body, noalias),
         Pass::Sroa => sroa::run(body),
         Pass::Gvn => gvn::run(module, body, noalias),
         Pass::Cond => cond::run(body),
@@ -251,7 +251,9 @@ fn early(
     if step(module, body, Pass::Sroa, observer, noalias) {
         step(module, body, Pass::Fold, observer, noalias);
     }
-    step(module, body, Pass::Gvn, observer, noalias);
+    if step(module, body, Pass::Gvn, observer, noalias) {
+        step(module, body, Pass::Fold, observer, noalias);
+    }
     dse::run(module, body, noalias);
     step(module, body, Pass::Dce, observer, noalias);
     if inline::simplify_invokes(body, resume, nounwind) {
@@ -355,17 +357,25 @@ fn late(
     }
     if changed {
         step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-        step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+        if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+        }
         dse::run(module, body, noalias);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         if step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
-            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         if step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
-            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly)
+                | step_ro(module, body, Pass::Fold, observer, noalias, readonly)
+            {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+            }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         cfgopt::repair_invoke_normal_edges(body);

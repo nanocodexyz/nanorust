@@ -13,7 +13,7 @@ pub enum Root {
     Value(Value),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Loc {
     pub root: Root,
     pub offset: i64,
@@ -326,7 +326,7 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u
     for (index, param) in params.iter().enumerate() {
         entry_param[param.index()] = index as u32;
     }
-    if !has_any {
+    if !has_any && (body.slots.is_empty() || params.is_empty()) {
         return (entry_param, entry_noalias);
     }
     for _ in 0..4 {
@@ -495,13 +495,43 @@ fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block))
                     }
                 }
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
-                    body.for_each_arg(inst, |value| {
-                        let s = addr[value.index()];
+                    match data {
+                        InstData::Brif { cond, .. } => {
+                            let s = addr[cond.index()];
+                            if s != NO_OWNER {
+                                escaped[s as usize] = true;
+                                seen(s, block);
+                            }
+                        }
+                        InstData::Switch { arg, .. } => {
+                            let s = addr[arg.index()];
+                            if s != NO_OWNER {
+                                escaped[s as usize] = true;
+                                seen(s, block);
+                            }
+                        }
+                        _ => {}
+                    }
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let target = body.block_call(call).block;
+                        let params = &body.blocks[target.index()].params;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
+                            let s = addr[arg.index()];
+                            if s != NO_OWNER && addr[param.index()] != s {
+                                escaped[s as usize] = true;
+                                seen(s, block);
+                            }
+                        }
+                    });
+                }
+                InstData::Invoke { args, .. } => {
+                    for &arg in body.list(args) {
+                        let s = addr[arg.index()];
                         if s != NO_OWNER {
                             escaped[s as usize] = true;
                             seen(s, block);
                         }
-                    });
+                    }
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
                         let params = &body.blocks[target.index()].params;
@@ -589,6 +619,18 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
                         let r = body.inst_results(inst)[0].index();
                         owner[r] = next;
                     }
+                    InstData::Select { args } => {
+                        let (a, b) = (owner[args[1].index()], owner[args[2].index()]);
+                        let next = if a == b {
+                            a
+                        } else if a == NO_OWNER && b == NO_OWNER {
+                            NO_OWNER
+                        } else {
+                            MIXED
+                        };
+                        let r = body.inst_results(inst)[0].index();
+                        owner[r] = next;
+                    }
                     _ => {}
                 }
                 if matches!(data, InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }) {
@@ -668,8 +710,35 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
                     capture(&owner, args[2], &mut captured);
                 }
                 InstData::Store { args, .. } => capture(&owner, args[0], &mut captured),
+                InstData::Select { args } => {
+                    capture(&owner, args[0], &mut captured);
+                    if owner[args[1].index()] != owner[args[2].index()] {
+                        capture(&owner, args[1], &mut captured);
+                        capture(&owner, args[2], &mut captured);
+                    }
+                }
+                InstData::Return { .. } => {}
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
-                    body.for_each_arg(inst, |value| capture(&owner, value, &mut captured));
+                    match data {
+                        InstData::Brif { cond, .. } => capture(&owner, cond, &mut captured),
+                        InstData::Switch { arg, .. } => capture(&owner, arg, &mut captured),
+                        _ => {}
+                    }
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let target = body.block_call(call).block;
+                        let target_params = &body.blocks[target.index()].params;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
+                            let src = owner[arg.index()];
+                            if src < MIXED && owner[param.index()] != src {
+                                captured[src as usize] = true;
+                            }
+                        }
+                    });
+                }
+                InstData::Invoke { args, .. } => {
+                    for &arg in body.list(args) {
+                        capture(&owner, arg, &mut captured);
+                    }
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
                         let target_params = &body.blocks[target.index()].params;
@@ -749,26 +818,100 @@ pub fn is_readonly_import(name: &str) -> bool {
             | "log2f"
             | "log10f"
             | "powf"
+            | "copysign"
+            | "copysignf"
+            | "cbrt"
+            | "cbrtf"
+            | "hypot"
+            | "hypotf"
+            | "expm1"
+            | "expm1f"
+            | "log1p"
+            | "log1pf"
+            | "asin"
+            | "asinf"
+            | "acos"
+            | "acosf"
+            | "atan"
+            | "atanf"
+            | "atan2"
+            | "atan2f"
+            | "sinh"
+            | "sinhf"
+            | "cosh"
+            | "coshf"
+            | "tanh"
+            | "tanhf"
+            | "fmod"
+            | "fmodf"
+            | "fmin"
+            | "fminf"
+            | "fmax"
+            | "fmaxf"
+            | "rint"
+            | "rintf"
+            | "nearbyint"
+            | "nearbyintf"
     )
 }
 
 pub fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool {
-    let f = match data {
+    match data {
         InstData::Call {
             callee: nanorust_ir::Callee::Direct(f),
             ..
+        } => {
+            if let Some(&flag) = readonly.get(f.index()) {
+                return flag;
+            }
+            let func = module.func(f);
+            func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
         }
-        | InstData::Invoke {
+        InstData::Invoke {
             callee: nanorust_ir::Callee::Direct(f),
             ..
-        } => f,
-        _ => return false,
-    };
-    if let Some(&flag) = readonly.get(f.index()) {
-        return flag;
+        } => {
+            let func = module.func(f);
+            func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
+        }
+        _ => false,
     }
-    let func = module.func(f);
-    func.linkage == nanorust_ir::Linkage::Import && is_readonly_import(&func.name)
+}
+
+fn reaches_return(body: &Body) -> Vec<bool> {
+    let mut reaches = vec![false; body.blocks.len()];
+    for &block in &body.layout {
+        if let Some(term) = body.terminator(block)
+            && matches!(body.insts[term.index()], InstData::Return { .. })
+        {
+            reaches[block.index()] = true;
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &block in body.layout.iter().rev() {
+            if reaches[block.index()] {
+                continue;
+            }
+            let Some(term) = body.terminator(block) else {
+                continue;
+            };
+            let mut hits = false;
+            crate::cfg::for_each_successor(body, term, |call| {
+                if reaches[body.block_call(call).block.index()] {
+                    hits = true;
+                }
+            });
+            if hits {
+                reaches[block.index()] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    reaches
 }
 
 fn local_slot_of(body: &Body, mut value: Value) -> Option<u32> {
@@ -884,9 +1027,13 @@ pub fn compute_readonly(module: &Module) -> Vec<bool> {
                 }
             }
         }
+        let ret_reach = reaches_return(body);
         let mut ok = true;
         let start = edges.len();
         'blocks: for &block in &body.layout {
+            if !ret_reach[block.index()] {
+                continue;
+            }
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
