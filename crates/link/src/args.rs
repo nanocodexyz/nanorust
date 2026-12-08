@@ -52,6 +52,7 @@ pub struct Options {
     pub discard_locals: bool,
     pub discard_all: bool,
     pub icf: Icf,
+    pub icf_explicit: bool,
     pub optimize: u32,
     pub export_dynamic: bool,
     pub export_dynamic_symbols: Vec<String>,
@@ -109,6 +110,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         discard_locals: false,
         discard_all: false,
         icf: Icf::None,
+        icf_explicit: false,
         optimize: 0,
         export_dynamic: false,
         export_dynamic_symbols: Vec::new(),
@@ -251,13 +253,14 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
             | "-gdb-index"
             | "-no-gdb-index" => {}
             "-O0" => options.optimize = 0,
-            "-O1" => options.optimize = 1,
+            "-O1" | "-Os" | "-Oz" => options.optimize = 1,
             "-O2" => options.optimize = 2,
             "-O3" => options.optimize = 3,
             _ => short(name, &argument, &mut options, mode)?,
         }
     }
-    if !icf_explicit && options.gc_sections && options.optimize > 0 {
+    options.icf_explicit = icf_explicit;
+    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all) {
         options.icf = Icf::Safe;
     }
     Ok(options)

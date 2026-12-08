@@ -218,6 +218,7 @@ pub struct Image<'l, 'a> {
     merge_addr: u64,
     merge_out_index: u32,
     icf: IcfMap,
+    relative_skew: i64,
 }
 
 fn output_name(name: &[u8], kind: u32, flags: u64) -> &[u8] {
@@ -423,6 +424,11 @@ impl<'l, 'a> Image<'l, 'a> {
             merge_addr: 0,
             merge_out_index: u32::MAX,
             icf: IcfMap::default(),
+            relative_skew: if nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkRelativeAddend) {
+                8
+            } else {
+                0
+            },
         }
     }
 
@@ -1920,7 +1926,8 @@ impl<'l, 'a> Image<'l, 'a> {
             per_unit.push(count);
             listed.push(symbols);
         }
-        let tail_compress = self.linker.options.optimize > 0;
+        let tail_compress =
+            self.linker.options.optimize > 0 || self.linker.options.strip_debug || self.linker.options.icf != crate::args::Icf::None;
         let (strings_pool, name_offsets) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
         (units, per_unit, listed, strings_pool, name_offsets)
     }
@@ -2512,6 +2519,18 @@ impl<'l, 'a> Image<'l, 'a> {
             return Ok(0);
         }
         let file = &self.linker.objects[object as usize];
+        if matches!(rela.kind, R_X86_64_PC32 | R_X86_64_PLT32)
+            && let Some(id) = file.global(rela.symbol)
+            && id != u32::MAX
+        {
+            let kind = self.global_kinds[id as usize];
+            if kind != GK_DISCARDED {
+                let s = self.global_values[id as usize] as i64;
+                return write_i32(bytes, at, s.wrapping_add(rela.addend).wrapping_sub(place as i64))
+                    .map(|()| s as u64)
+                    .map_err(|()| self.overflow(object, rela));
+            }
+        }
         let (s, kind, global_id, local_target) = if let Some(id) = file.global(rela.symbol)
             && id != u32::MAX
         {
@@ -2658,15 +2677,10 @@ impl<'l, 'a> Image<'l, 'a> {
             R_X86_64_64 => {
                 match kind {
                     GK_SECTION | GK_SYNTHETIC => {
-                        let skew = if nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkRelativeAddend) {
-                            8
-                        } else {
-                            0
-                        };
                         dynamics.relative.push(Dyn {
                             offset: place,
                             info: R_X86_64_RELATIVE as u64,
-                            addend: s.wrapping_add(a).wrapping_add(skew),
+                            addend: s.wrapping_add(a).wrapping_add(self.relative_skew),
                         });
                         put_u64(bytes, at, s.wrapping_add(a) as u64);
                     }
@@ -3521,20 +3535,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 ),
                 Synthetic::Got => mark(&mut is_mixed, out.address, self.got_slots as u64 * GOT_ENTRY_BYTES),
                 Synthetic::None => {
-                    for &(object, section) in &out.members {
-                        let file = &self.linker.objects[object as usize];
-                        let header = file.sections[section as usize];
-                        if header.kind == elf::SHT_NOBITS || header.size == 0 {
-                            continue;
-                        }
-                        let start = self.addresses[object as usize][section as usize];
-                        mark(&mut has_data, start, header.size);
-                        let c0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
-                        let c1 = ((start + header.size - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
-                        if c0 != c1 && !file.relocations(section).is_empty() {
-                            mark(&mut is_mixed, start, header.size);
-                        }
-                    }
+                    mark(&mut has_data, out.address, out.size);
                 }
                 _ => mark(&mut is_mixed, out.address, out.size),
             }
@@ -3589,10 +3590,14 @@ impl<'l, 'a> Image<'l, 'a> {
             }
         }));
         let mut mixed_jobs: Vec<WriteJob> = Vec::new();
+        let mut last_job_span = usize::MAX;
+        let mut straddlers: Vec<(u32, u32, bool)> = Vec::new();
+        let mut straddler_map: FastMap<(u32, u32), usize> = FastMap::default();
         for output in &self.outputs {
             if output.synthetic != Synthetic::None {
                 continue;
             }
+            let mut span_cursor = 0usize;
             for &(object, section) in &output.members {
                 let file = &linker.objects[object as usize];
                 let header = file.sections[section as usize];
@@ -3604,33 +3609,43 @@ impl<'l, 'a> Image<'l, 'a> {
                 let c0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
                 let c1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
                 let mut any_mixed = false;
+                let mut any_pure = false;
                 for c in c0..=c1 {
                     if is_mixed[c] {
                         any_mixed = true;
                     } else {
+                        any_pure = true;
                         pure_members[c].push((object, section));
                     }
                 }
+                if c0 != c1 && any_pure && !file.relocations(section).is_empty() {
+                    let idx = straddlers.len();
+                    straddlers.push((object, section, any_mixed));
+                    straddler_map.insert((object, section), idx);
+                    continue;
+                }
                 if any_mixed {
-                    if c0 == c1 || !file.relocations(section).is_empty() {
+                    while span_cursor < spans.0.len() && spans.0[span_cursor].start + spans.0[span_cursor].bytes.len() as u64 <= start {
+                        span_cursor += 1;
+                    }
+                    if c0 == c1 || !any_pure {
                         match mixed_jobs.last_mut() {
                             Some(WriteJob {
                                 start: job_start,
                                 end: job_end,
                                 kind: WriteJobKind::Members(members),
-                            }) if *job_end - *job_start < WRITE_JOB_BYTES
-                                && *job_end <= start
-                                && spans.0.partition_point(|s| s.start + s.bytes.len() as u64 <= *job_start)
-                                    == spans.0.partition_point(|s| s.start + s.bytes.len() as u64 <= start) =>
-                            {
+                            }) if *job_end - *job_start < WRITE_JOB_BYTES && *job_end <= start && last_job_span == span_cursor => {
                                 *job_end = end;
                                 members.push((object, section));
                             }
-                            _ => mixed_jobs.push(WriteJob {
-                                start,
-                                end,
-                                kind: WriteJobKind::Members(vec![(object, section)]),
-                            }),
+                            _ => {
+                                last_job_span = span_cursor;
+                                mixed_jobs.push(WriteJob {
+                                    start,
+                                    end,
+                                    kind: WriteJobKind::Members(vec![(object, section)]),
+                                });
+                            }
                         }
                     } else {
                         for span in &mut spans.0 {
@@ -3649,7 +3664,44 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
-        let pure_chunks: Vec<usize> = (0..num_chunks).filter(|&c| !is_mixed[c] && has_data[c]).collect();
+        let mut straddler_bytes: Vec<Vec<u8>> = Vec::with_capacity(straddlers.len());
+        let mut straddler_dynamics: Vec<(u64, Dynamics)> = Vec::with_capacity(straddlers.len());
+        if !straddlers.is_empty() {
+            type StraddlerBuilt = Result<(u64, Vec<u8>, Dynamics), LinkError>;
+            let built: Vec<StraddlerBuilt> = crate::par::map(straddlers.len(), |si| {
+                let (object, section, _) = straddlers[si];
+                let header = linker.objects[object as usize].sections[section as usize];
+                let start = self.addresses[object as usize][section as usize];
+                let mut bytes = vec![0u8; header.size as usize];
+                let mut local = Dynamics::default();
+                self.write_member(object, section, &mut bytes, &mut local)?;
+                Ok((start, bytes, local))
+            });
+            for (si, item) in built.into_iter().enumerate() {
+                let (start, bytes, local) = item?;
+                if straddlers[si].2 {
+                    let end = start + bytes.len() as u64;
+                    for span in &mut spans.0 {
+                        let span_end = span.start + span.bytes.len() as u64;
+                        let lo = start.max(span.start);
+                        let hi = end.min(span_end);
+                        if lo < hi {
+                            let dst_lo = (lo - span.start) as usize;
+                            let src_lo = (lo - start) as usize;
+                            let len = (hi - lo) as usize;
+                            span.bytes[dst_lo..dst_lo + len].copy_from_slice(&bytes[src_lo..src_lo + len]);
+                        }
+                    }
+                }
+                straddler_bytes.push(bytes);
+                if !local.relative.is_empty() || !local.symbolic.is_empty() {
+                    straddler_dynamics.push((start, local));
+                }
+            }
+        }
+        let pure_chunks: Vec<usize> = (0..num_chunks)
+            .filter(|&c| !is_mixed[c] && has_data[c] && !pure_members[c].is_empty())
+            .collect();
         let mut parts: Vec<[u8; BUILD_ID_BYTES]> = if want_build_id {
             vec![[0u8; BUILD_ID_BYTES]; num_chunks]
         } else {
@@ -3658,7 +3710,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if want_build_id {
             let zero = zero_chunk_digest();
             for c in 0..num_chunks {
-                if !is_mixed[c] && !has_data[c] {
+                if !is_mixed[c] && (!has_data[c] || pure_members[c].is_empty()) {
                     parts[c] = zero;
                 }
             }
@@ -3716,6 +3768,9 @@ impl<'l, 'a> Image<'l, 'a> {
                     }
                     if start == lo && end == hi {
                         self.write_member(object, section, &mut slice[at..at + len], &mut local)?;
+                    } else if let Some(&si) = straddler_map.get(&(object, section)) {
+                        let src_lo = (lo - start) as usize;
+                        slice[at..at + len].copy_from_slice(&straddler_bytes[si][src_lo..src_lo + len]);
                     } else {
                         let source = file.data(section);
                         let src_lo = (lo - start) as usize;
@@ -3773,7 +3828,7 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             **result = Ok((job.start, local));
         });
-        let mut ordered_dynamics: Vec<(u64, Dynamics)> = Vec::new();
+        let mut ordered_dynamics: Vec<(u64, Dynamics)> = straddler_dynamics;
         for (idx, result) in pure_results.into_iter().enumerate() {
             let (start, local, hash) = result?;
             if want_build_id {
@@ -4358,17 +4413,32 @@ fn build_strtab_pool<'a>(linker: &Linker<'a>, units: &[SymbolUnit], listed: &[Ve
         }
         pool
     } else {
-        let total: usize = 1 + sharded.iter().flat_map(|s| s.uniques.iter()).map(|b| b.len() + 1).sum::<usize>();
-        let mut pool = Vec::with_capacity(total);
-        pool.push(0);
-        for (shard_idx, shard) in sharded.iter().enumerate() {
-            let table = &mut shard_offsets[shard_idx];
-            for (local_id, &bytes) in shard.uniques.iter().enumerate() {
-                table[local_id] = pool.len() as u32;
-                pool.extend_from_slice(bytes);
-                pool.push(0);
-            }
+        let shard_sizes: Vec<usize> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+            sharded[shard_idx].uniques.iter().map(|b| b.len() + 1).sum()
+        });
+        let mut bases = [0u32; STRTAB_SHARDS];
+        let mut total = 1usize;
+        for shard_idx in 0..STRTAB_SHARDS {
+            bases[shard_idx] = total as u32;
+            total += shard_sizes[shard_idx];
         }
+        let mut pool = vec![0u8; total];
+        let mut slabs: Vec<(usize, &mut [u8], &mut [u32])> = Vec::with_capacity(STRTAB_SHARDS);
+        let mut rest = &mut pool[1..];
+        for (shard_idx, table) in shard_offsets.iter_mut().enumerate() {
+            let (head, tail) = rest.split_at_mut(shard_sizes[shard_idx]);
+            slabs.push((shard_idx, head, table.as_mut_slice()));
+            rest = tail;
+        }
+        crate::par::for_each_mut(&mut slabs, |_, (shard_idx, out, table)| {
+            let base = bases[*shard_idx];
+            let mut at = 0usize;
+            for (local_id, &bytes) in sharded[*shard_idx].uniques.iter().enumerate() {
+                table[local_id] = base + at as u32;
+                out[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len() + 1;
+            }
+        });
         pool
     };
     let mut name_offsets: Vec<Vec<u32>> = listed.iter().map(|syms| vec![0u32; syms.len()]).collect();

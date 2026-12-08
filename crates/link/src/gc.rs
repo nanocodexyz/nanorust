@@ -81,10 +81,7 @@ struct Marker<'l, 'a> {
 impl Marker<'_, '_> {
     fn section(&self, object: u32, section: u32, work: &mut Vec<(u32, u32)>) {
         let flag = &self.flags[self.base[object as usize] + section as usize];
-        if flag.load(Ordering::Relaxed) == 0
-            && self.linker.objects[object as usize].state[section as usize] == STATE_DEAD
-            && flag.swap(1, Ordering::Relaxed) == 0
-        {
+        if flag.load(Ordering::Relaxed) == 0 && flag.swap(1, Ordering::Relaxed) == 0 {
             work.push((object, section));
         }
     }
@@ -253,7 +250,22 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             };
         }
     });
-    let mut raw_flags = vec![0u8; total];
+    let mut raw_flags = vec![2u8; total];
+    let mut flag_slices: Vec<(usize, &mut [u8])> = Vec::with_capacity(shared.objects.len());
+    let mut rest: &mut [u8] = &mut raw_flags;
+    for (object_index, object) in shared.objects.iter().enumerate() {
+        let (head, tail) = rest.split_at_mut(object.sections.len());
+        flag_slices.push((object_index, head));
+        rest = tail;
+    }
+    crate::par::for_each_mut(&mut flag_slices, |_, (object_index, out)| {
+        let state = &shared.objects[*object_index].state;
+        for (dst, &st) in out.iter_mut().zip(state.iter()) {
+            if st == STATE_DEAD {
+                *dst = 0;
+            }
+        }
+    });
     let raw_ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
     let raw_cap = raw_flags.capacity();
     std::mem::forget(raw_flags);
@@ -303,13 +315,24 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     let workers = crate::par::threads();
     let mut frontier = work;
     while !frontier.is_empty() {
-        if frontier.len() < PARALLEL_FRONTIER_MIN || workers <= 1 {
-            let mut next = Vec::new();
-            for &(object, section) in &frontier {
-                marker.visit(object, section, &mut next)?;
+        if workers <= 1 {
+            while let Some((object, section)) = frontier.pop() {
+                marker.visit(object, section, &mut frontier)?;
             }
-            frontier = next;
-            continue;
+            break;
+        }
+        if frontier.len() < PARALLEL_FRONTIER_MIN {
+            let mut steps = 0usize;
+            while frontier.len() < PARALLEL_FRONTIER_MIN && steps < PARALLEL_FRONTIER_MIN {
+                let Some((object, section)) = frontier.pop() else {
+                    break;
+                };
+                marker.visit(object, section, &mut frontier)?;
+                steps += 1;
+            }
+            if frontier.len() < PARALLEL_FRONTIER_MIN {
+                continue;
+            }
         }
         let chunks = (workers * 4).min(frontier.len().div_ceil(64)).max(1);
         let step = frontier.len().div_ceil(chunks);
@@ -324,6 +347,14 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
             let mut local = Vec::new();
             for &(object, section) in &frontier_ref[start..end] {
                 marker_ref.visit(object, section, &mut local)?;
+                let mut burst = 0usize;
+                while burst < 32 && local.len() < 256 {
+                    let Some((next_obj, next_sec)) = local.pop() else {
+                        break;
+                    };
+                    marker_ref.visit(next_obj, next_sec, &mut local)?;
+                    burst += 1;
+                }
             }
             Ok(local)
         });

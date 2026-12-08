@@ -8,6 +8,14 @@ const R_X86_64_NONE: u32 = 0;
 const R_X86_64_64: u32 = 1;
 const R_X86_64_32: u32 = 10;
 const R_X86_64_32S: u32 = 11;
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
+const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
+const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 const MERGE_ALIGN_MAX: u64 = 32;
 const MERGE_ENTSIZE_MAX: u64 = 32;
 const MERGE_SHARDS: usize = 64;
@@ -354,7 +362,7 @@ impl MergeTable {
             eligible.push(flags);
             has_eligible.push(has);
         }
-        let mut map: Vec<Vec<u32>> = linker.objects.iter().map(|object| vec![u32::MAX; object.sections.len()]).collect();
+        let mut map: Vec<Vec<u32>> = crate::par::map(obj_count, |i| vec![u32::MAX; linker.objects[i].sections.len()]);
         if !any_candidate {
             return MergeTable {
                 align: 1,
@@ -426,7 +434,21 @@ impl MergeTable {
                         if sym.regular() && eligible[object_index][sym.shndx as usize] {
                             let target_size = object.sections[sym.shndx as usize].size;
                             if sym.kind() == elf::STT_SECTION {
-                                let ok_kind = matches!(rela.kind, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S);
+                                let ok_kind = if object.machine == elf::EM_X86_64 {
+                                    matches!(rela.kind, R_X86_64_64 | R_X86_64_32 | R_X86_64_32S)
+                                } else {
+                                    matches!(
+                                        rela.kind,
+                                        R_AARCH64_ABS64
+                                            | R_AARCH64_ADR_PREL_PG_HI21
+                                            | R_AARCH64_ADD_ABS_LO12_NC
+                                            | R_AARCH64_LDST8_ABS_LO12_NC
+                                            | R_AARCH64_LDST16_ABS_LO12_NC
+                                            | R_AARCH64_LDST32_ABS_LO12_NC
+                                            | R_AARCH64_LDST64_ABS_LO12_NC
+                                            | R_AARCH64_LDST128_ABS_LO12_NC
+                                    )
+                                };
                                 if !ok_kind || rela.addend < 0 || (rela.addend as u64) >= target_size {
                                     bad.push((object_index as u32, sym.shndx));
                                 }

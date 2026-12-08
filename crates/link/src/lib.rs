@@ -214,7 +214,7 @@ pub fn link(
     mark: &mut dyn FnMut(&'static str),
     notes: &mut Vec<String>,
 ) -> Result<Outcome, LinkError> {
-    let options = args::parse(arguments, files)?;
+    let mut options = args::parse(arguments, files)?;
     if options.print_version {
         return Ok(Outcome::Version);
     }
@@ -223,6 +223,9 @@ pub fn link(
     }
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));
+    }
+    if !options.icf_explicit && options.gc_sections && !output.wants_incremental() {
+        options.icf = args::Icf::Safe;
     }
     par::set_threads(options.threads);
     if output.wants_incremental() && !options.strip_all && options.icf == args::Icf::None {
