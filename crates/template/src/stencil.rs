@@ -1,4 +1,4 @@
-use nanorust_x86_64::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, ShiftOp, SseOp, UnaryOp};
+use nanorust_x86_64::inst::{AluOp, BitCountOp, DoubleShiftOp, ExtendFrom, Scale, ShiftOp, SseOp, UnaryOp};
 use nanorust_x86_64::{Cond, Encoder, Gpr, Inst, Mem, Precision, RelocKind, Symbol, SymbolAccess, Width, Xmm};
 
 pub const DISP_SENTINELS: [i32; 4] = [0x4a5b_0101, 0x4a5b_0202, 0x4a5b_0303, 0x4a5b_0404];
@@ -184,6 +184,8 @@ pub enum Shape {
     HomeBinImm,
     HomeBinReg,
     HomeCmpReg,
+    LoadSib,
+    StoreSib,
 }
 
 pub const ALL_REGS: [Gpr; 11] = [
@@ -206,6 +208,7 @@ pub const ARG_REGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8,
 pub const BIN_OPS: [AluOp; 5] = [AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor];
 pub const SHIFT_OPS: [ShiftOp; 5] = [ShiftOp::Shl, ShiftOp::Shr, ShiftOp::Sar, ShiftOp::Rol, ShiftOp::Ror];
 pub const WIDTHS: [Width; 4] = [Width::W8, Width::W16, Width::W32, Width::W64];
+const SCALES: [Scale; 4] = [Scale::S1, Scale::S2, Scale::S4, Scale::S8];
 pub const PRECISIONS: [Precision; 2] = [Precision::F32, Precision::F64];
 pub type FloatCond = (bool, Cond, Option<(Cond, AluOp)>);
 pub const FLOAT_CONDS: [FloatCond; 14] = [
@@ -237,7 +240,7 @@ pub const CONDS: [Cond; 10] = [
     Cond::Ae,
 ];
 
-pub const SLOTS_MAX: usize = 1 << 19;
+pub const SLOTS_MAX: usize = (Shape::StoreSib as usize + 1) << 12;
 
 pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
     assert!(a < 32 && b < 16 && variant < 8, "stencil parameters are small");
@@ -256,13 +259,14 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         | Shape::IcmpRegFlags
         | Shape::Unary
         | Shape::Copy
-        | Shape::Load
         | Shape::Store
         | Shape::StoreSlot
-        | Shape::StoreImm
+        | Shape::LoadSib
+        | Shape::StoreSib
         | Shape::Test
         | Shape::Overflow
         | Shape::OverflowFlags => true,
+        Shape::Load | Shape::StoreImm => a < 2,
         Shape::IcmpImm | Shape::IcmpImmFlags | Shape::IcmpImm8 | Shape::IcmpImmFlags8 => b >= 2,
         Shape::Shift | Shape::ShiftImm => a == 0 || a >= 3 || b >= 2,
         Shape::Div | Shape::MulHi => b >= 2,
@@ -286,6 +290,7 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::Unary
         | Shape::Copy
         | Shape::Load
+        | Shape::LoadSib
         | Shape::Zext
         | Shape::Sext
         | Shape::ZextRax
@@ -522,7 +527,7 @@ fn home_cmp_imm8_insts(a: usize, imm: i32) -> Vec<Inst> {
     vec![Inst::AluRI {
         op: AluOp::Cmp,
         width: Width::W64,
-        dst: HOME_REGS[a],
+        dst: ALL_REGS[a],
         imm,
     }]
 }
@@ -586,6 +591,10 @@ fn store_imm_insts(shape: Shape, a: usize, b: usize, imm: i32) -> Vec<Inst> {
     let w = WIDTHS[b];
     let (dst, mut insts) = if shape == Shape::StoreSlotImm {
         (slot(0), Vec::new())
+    } else if a >= 2 {
+        let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+        let mem = Mem::base(ALL_REGS[reg_idx], if zero { 0 } else { disp(3) });
+        (mem, Vec::new())
     } else {
         let mem = if a == 1 {
             Mem::base(Gpr::Rax, 0)
@@ -759,20 +768,20 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         Shape::HomeCmpReg => match b {
             11 => vec![Inst::TestRR {
                 width: Width::W64,
-                dst: HOME_REGS[a],
-                src: HOME_REGS[a],
+                dst: ALL_REGS[a],
+                src: ALL_REGS[a],
             }],
             12 => home_cmp_imm8_insts(a, IMM8_PROBES[0]),
             13 => vec![Inst::AluRI {
                 op: AluOp::Cmp,
                 width: Width::W64,
-                dst: HOME_REGS[a],
+                dst: ALL_REGS[a],
                 imm: IMM32_SENTINEL,
             }],
             _ => vec![Inst::AluRR {
                 op: AluOp::Cmp,
                 width: Width::W64,
-                dst: HOME_REGS[a],
+                dst: ALL_REGS[a],
                 src: ALL_REGS[b],
             }],
         },
@@ -1209,20 +1218,82 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 store(2, reg),
             ]
         }
-        Shape::Load => vec![
-            load_plain(Gpr::Rax, 3, slot(0)),
-            load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, if a == 1 { 0 } else { disp(3) })),
-            store(2, Gpr::Rax),
-        ],
-        Shape::Store => vec![
-            load_plain(Gpr::Rax, 3, slot(1)),
-            load_plain(Gpr::Rcx, 3, slot(0)),
-            Inst::Store {
-                width: w,
-                dst: if a == 1 { slot_rcx_zero() } else { slot_rcx() },
-                src: Gpr::Rax,
-            },
-        ],
+        Shape::Load => {
+            if a >= 2 {
+                let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+                vec![
+                    load_plain(Gpr::Rax, b, Mem::base(ALL_REGS[reg_idx], if zero { 0 } else { disp(3) })),
+                    store(2, Gpr::Rax),
+                ]
+            } else {
+                vec![
+                    load_plain(Gpr::Rax, 3, slot(0)),
+                    load_plain(Gpr::Rax, b, Mem::base(Gpr::Rax, if a == 1 { 0 } else { disp(3) })),
+                    store(2, Gpr::Rax),
+                ]
+            }
+        }
+        Shape::Store => {
+            if a >= 2 {
+                let (reg_idx, zero) = if a >= 13 { (a - 13, true) } else { (a - 2, false) };
+                vec![
+                    load_plain(Gpr::Rax, 3, slot(1)),
+                    Inst::Store {
+                        width: w,
+                        dst: Mem::base(ALL_REGS[reg_idx], if zero { 0 } else { disp(3) }),
+                        src: Gpr::Rax,
+                    },
+                ]
+            } else {
+                vec![
+                    load_plain(Gpr::Rax, 3, slot(1)),
+                    load_plain(Gpr::Rcx, 3, slot(0)),
+                    Inst::Store {
+                        width: w,
+                        dst: if a == 1 { slot_rcx_zero() } else { slot_rcx() },
+                        src: Gpr::Rax,
+                    },
+                ]
+            }
+        }
+        Shape::LoadSib => {
+            let breg = ALL_REGS[a & 15];
+            let zero = a >= 16;
+            let scale = SCALES[b >> 2];
+            let width_idx = b & 3;
+            vec![
+                load_plain(Gpr::Rax, 3, slot(0)),
+                load_plain(
+                    Gpr::Rax,
+                    width_idx,
+                    Mem::Base {
+                        base: breg,
+                        index: Some((Gpr::Rax, scale)),
+                        disp: if zero { 0 } else { disp(3) },
+                    },
+                ),
+                store(2, Gpr::Rax),
+            ]
+        }
+        Shape::StoreSib => {
+            let breg = ALL_REGS[a & 15];
+            let zero = a >= 16;
+            let scale = SCALES[b >> 2];
+            let sw = WIDTHS[b & 3];
+            vec![
+                load_plain(Gpr::Rax, 3, slot(1)),
+                load_plain(Gpr::Rcx, 3, slot(0)),
+                Inst::Store {
+                    width: sw,
+                    dst: Mem::Base {
+                        base: breg,
+                        index: Some((Gpr::Rcx, scale)),
+                        disp: if zero { 0 } else { disp(3) },
+                    },
+                    src: Gpr::Rax,
+                },
+            ]
+        }
         Shape::Copy => vec![load_plain(Gpr::Rax, 3, slot(0)), store(2, Gpr::Rax)],
         Shape::Zext => vec![load_plain(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
         Shape::Sext => vec![load_signed(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
@@ -1935,7 +2006,7 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
         Shape::ArgFromRax => vec![Inst::MovRR {
             width: Width::W64,
             dst: ARG_REGS[a],
-            src: Gpr::Rax,
+            src: if b == 0 { Gpr::Rax } else { ALL_REGS[b - 1] },
         }],
         Shape::RspStoreImm => vec![Inst::StoreI {
             width: Width::W64,

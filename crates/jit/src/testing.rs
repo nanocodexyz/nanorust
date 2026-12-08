@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use std::hash::Hasher;
 use crate::archive::{self, Archive};
 use crate::eh::catch_jit_call;
 use crate::elf::{
-    ELF_MAGIC, ElfModule, LoadUnit, ParsedGroup, ParsedObject, ParsedRela, ParsedSection, ParsedSymbol, PatchReport, SHN_COMMON, SHN_UNDEF,
-    SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FUNC, parse_elf,
+    CompactGroup, CompactSym, ELF_MAGIC, ElfModule, LoadUnit, ParsedObject, ParsedRef, ParsedRela, ParsedSection, ParsedSymbol,
+    PatchReport, SHN_COMMON, SHN_UNDEF, SHT_NOBITS, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FUNC, parse_elf,
 };
 use crate::table::{StrMap, StrSet, fx_hash_bytes};
 use crate::{Engine, JitError};
@@ -189,7 +189,23 @@ impl HashCache {
 
     pub fn needs_run(&self, case: &TestCase) -> bool {
         match self.entries.get(&case.name) {
-            Some((hash, passed)) => !*passed || *hash != case.reach.hex(),
+            Some((hash, passed)) => {
+                if !*passed || hash.len() != 32 {
+                    return true;
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let hb = hash.as_bytes();
+                for (w, &word) in case.reach.0.iter().enumerate() {
+                    let base = w * 16;
+                    for nib in 0..16 {
+                        let v = ((word >> ((15 - nib) * 4)) & 0xf) as usize;
+                        if hb[base + nib] != HEX[v] {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
             None => true,
         }
     }
@@ -229,6 +245,11 @@ impl HashCache {
         symbols.dedup();
         inputs.sort();
         inputs.dedup();
+        self.reach_symbols.insert(name.to_string(), symbols);
+        self.reach_inputs.insert(name.to_string(), inputs);
+    }
+
+    pub fn record_reach_sorted(&mut self, name: &str, symbols: Vec<String>, inputs: Vec<String>) {
         self.reach_symbols.insert(name.to_string(), symbols);
         self.reach_inputs.insert(name.to_string(), inputs);
     }
@@ -459,25 +480,6 @@ const UNIT_CACHE_MIN_BYTES: usize = 8 * 1024;
 const UNIT_CACHE_MAX_ENTRIES: usize = 16;
 
 #[derive(Clone, Copy)]
-struct CachedSym {
-    name_off: u32,
-    name_len: u32,
-    bind: u8,
-    kind: u8,
-    shndx: u32,
-    value: u64,
-    size: u64,
-}
-
-#[derive(Clone)]
-struct CachedGroup {
-    sig_off: u32,
-    sig_len: u32,
-    is_comdat: bool,
-    members: Vec<usize>,
-}
-
-#[derive(Clone, Copy)]
 struct GlobalSlot {
     hash: u64,
     name_off: u32,
@@ -500,18 +502,22 @@ struct CachedUnitMeta {
     shnum: usize,
     digest: (u64, u64),
     sections: Vec<ParsedSection>,
-    symbols: Vec<CachedSym>,
+    symbols: Vec<CompactSym>,
     first_global: usize,
     shstrtab_range: (usize, usize),
     strtab_range: (usize, usize),
     rela_for_sec: Vec<u32>,
     extra_rela_secs: Vec<(u32, u32)>,
     rela_secs: Vec<u32>,
-    groups: Vec<CachedGroup>,
+    groups: Vec<CompactGroup>,
     eh_extra_offsets: Vec<u32>,
     eh_extra_syms: Vec<u32>,
     sec_syms: (Vec<u32>, Vec<u32>),
+    sec_local_syms: (Vec<u32>, Vec<u32>),
     global_slots: Vec<GlobalSlot>,
+    has_common: bool,
+    has_abs: bool,
+    eh_frame_sec: Option<u32>,
 }
 
 static UNIT_META_CACHE: Mutex<Vec<Arc<CachedUnitMeta>>> = Mutex::new(Vec::new());
@@ -702,10 +708,56 @@ enum UnitParsed<'a> {
     },
 }
 
+fn build_sec_local_syms(parsed: &ParsedObject<'_>) -> (Vec<u32>, Vec<u32>) {
+    let sec_count = parsed.sections.len();
+    let local_end = if parsed.first_global > 0 {
+        parsed.first_global
+    } else {
+        parsed.symbols.len()
+    };
+    let mut counts = vec![0u32; sec_count];
+    let mut total_syms = 0usize;
+    for sym in &parsed.symbols[..local_end] {
+        if sym.bind == STB_LOCAL
+            && sym.shndx != SHN_UNDEF
+            && sym.shndx < SHN_LORESERVE
+            && sym.name_off != 0
+            && sym.kind != 3
+            && sym.kind != 4
+            && let Some(c) = counts.get_mut(sym.shndx as usize)
+        {
+            *c += 1;
+            total_syms += 1;
+        }
+    }
+    let mut offsets = Vec::with_capacity(sec_count + 1);
+    let mut sum = 0u32;
+    for &c in &counts {
+        offsets.push(sum);
+        sum += c;
+    }
+    offsets.push(sum);
+    let mut data = vec![0u32; total_syms];
+    counts.copy_from_slice(&offsets[..sec_count]);
+    for (idx, sym) in parsed.symbols[..local_end].iter().enumerate() {
+        if sym.bind == STB_LOCAL
+            && sym.shndx != SHN_UNDEF
+            && sym.shndx < SHN_LORESERVE
+            && sym.name_off != 0
+            && sym.kind != 3
+            && sym.kind != 4
+            && let Some(pos) = counts.get_mut(sym.shndx as usize)
+        {
+            data[*pos as usize] = idx as u32;
+            *pos += 1;
+        }
+    }
+    (offsets, data)
+}
+
 struct Unit<'a> {
     bytes: &'a [u8],
     storage: UnitParsed<'a>,
-    materialized: OnceCell<ParsedObject<'a>>,
     sec_syms: OnceCell<(Vec<u32>, Vec<u32>)>,
     eh_indexed: bool,
     eh_extra_offsets: Vec<u32>,
@@ -728,7 +780,6 @@ impl<'a> Unit<'a> {
                 return Ok(Unit {
                     bytes,
                     storage: UnitParsed::Cached { meta, shstrtab, strtab },
-                    materialized: OnceCell::new(),
                     sec_syms: OnceCell::new(),
                     eh_indexed: true,
                     eh_extra_offsets: Vec::new(),
@@ -739,7 +790,6 @@ impl<'a> Unit<'a> {
             let mut unit = Unit {
                 bytes,
                 storage: UnitParsed::Owned(parsed),
-                materialized: OnceCell::new(),
                 sec_syms: OnceCell::new(),
                 eh_indexed: false,
                 eh_extra_offsets: Vec::new(),
@@ -748,6 +798,7 @@ impl<'a> Unit<'a> {
             unit.ensure_eh_indexed();
             let UnitParsed::Owned(parsed) = unit.storage else { unreachable!() };
             let sec_syms = build_sec_global_syms(&parsed);
+            let sec_local_syms = build_sec_local_syms(&parsed);
             let global_slots = build_global_slots(&parsed);
             let base_ptr = bytes.as_ptr() as usize;
             let shstrtab_start = if parsed.shstrtab.is_empty() {
@@ -761,10 +812,10 @@ impl<'a> Unit<'a> {
                 (parsed.strtab.as_ptr() as usize) - base_ptr
             };
             let strtab_ptr = parsed.strtab.as_ptr() as usize;
-            let cached_syms: Vec<CachedSym> = parsed
+            let cached_syms: Vec<CompactSym> = parsed
                 .symbols
                 .iter()
-                .map(|s| CachedSym {
+                .map(|s| CompactSym {
                     name_off: if s.name.is_empty() {
                         s.name_off
                     } else {
@@ -778,10 +829,10 @@ impl<'a> Unit<'a> {
                     size: s.size,
                 })
                 .collect();
-            let cached_groups: Vec<CachedGroup> = parsed
+            let cached_groups: Vec<CompactGroup> = parsed
                 .groups
                 .iter()
-                .map(|g| CachedGroup {
+                .map(|g| CompactGroup {
                     sig_off: if g.signature.is_empty() {
                         0
                     } else {
@@ -811,7 +862,11 @@ impl<'a> Unit<'a> {
                 eh_extra_offsets: unit.eh_extra_offsets,
                 eh_extra_syms: unit.eh_extra_syms,
                 sec_syms,
+                sec_local_syms,
                 global_slots,
+                has_common: parsed.has_common,
+                has_abs: parsed.has_abs,
+                eh_frame_sec: parsed.eh_frame_sec,
             });
             if let Ok(mut cache) = UNIT_META_CACHE.lock() {
                 if cache.len() >= UNIT_CACHE_MAX_ENTRIES {
@@ -822,7 +877,6 @@ impl<'a> Unit<'a> {
             return Ok(Unit {
                 bytes,
                 storage: UnitParsed::Cached { meta, shstrtab, strtab },
-                materialized: OnceCell::new(),
                 sec_syms: OnceCell::new(),
                 eh_indexed: true,
                 eh_extra_offsets: Vec::new(),
@@ -833,7 +887,6 @@ impl<'a> Unit<'a> {
         Ok(Unit {
             bytes,
             storage: UnitParsed::Owned(parsed),
-            materialized: OnceCell::new(),
             sec_syms: OnceCell::new(),
             eh_indexed: false,
             eh_extra_offsets: Vec::new(),
@@ -841,54 +894,27 @@ impl<'a> Unit<'a> {
         })
     }
 
-    fn parsed_for_load(&self) -> &ParsedObject<'a> {
+    #[inline]
+    fn as_parsed_ref(&'a self) -> ParsedRef<'a> {
         match &self.storage {
-            UnitParsed::Owned(p) => p,
-            UnitParsed::Cached { meta, shstrtab, strtab } => self.materialized.get_or_init(|| {
-                let mut symbols = Vec::with_capacity(meta.symbols.len());
-                for s in &meta.symbols {
-                    let name = if s.name_len == 0 {
-                        ""
-                    } else {
-                        let start = s.name_off as usize;
-                        unsafe { std::str::from_utf8_unchecked(&strtab[start..start + s.name_len as usize]) }
-                    };
-                    symbols.push(ParsedSymbol {
-                        name,
-                        name_off: s.name_off,
-                        bind: s.bind,
-                        kind: s.kind,
-                        shndx: s.shndx,
-                        value: s.value,
-                        size: s.size,
-                    });
-                }
-                let mut groups = Vec::with_capacity(meta.groups.len());
-                for g in &meta.groups {
-                    let signature = if g.sig_len == 0 {
-                        ""
-                    } else {
-                        let start = g.sig_off as usize;
-                        unsafe { std::str::from_utf8_unchecked(&strtab[start..start + g.sig_len as usize]) }
-                    };
-                    groups.push(ParsedGroup {
-                        signature,
-                        is_comdat: g.is_comdat,
-                        members: g.members.clone(),
-                    });
-                }
-                ParsedObject {
-                    sections: meta.sections.clone(),
-                    symbols,
-                    first_global: meta.first_global,
-                    shstrtab,
-                    strtab,
-                    rela_for_sec: meta.rela_for_sec.clone(),
-                    extra_rela_secs: meta.extra_rela_secs.clone(),
-                    rela_secs: meta.rela_secs.clone(),
-                    groups,
-                }
-            }),
+            UnitParsed::Owned(p) => ParsedRef::Owned(p),
+            UnitParsed::Cached { meta, strtab, .. } => ParsedRef::Compact {
+                strtab,
+                sections: &meta.sections,
+                symbols: &meta.symbols,
+                first_global: meta.first_global,
+                rela_for_sec: &meta.rela_for_sec,
+                extra_rela_secs: &meta.extra_rela_secs,
+                rela_secs: &meta.rela_secs,
+                groups: &meta.groups,
+                sec_syms_off: &meta.sec_syms.0,
+                sec_syms_idx: &meta.sec_syms.1,
+                sec_local_off: &meta.sec_local_syms.0,
+                sec_local_idx: &meta.sec_local_syms.1,
+                has_common: meta.has_common,
+                has_abs: meta.has_abs,
+                eh_frame_sec: meta.eh_frame_sec,
+            },
         }
     }
 
@@ -1267,7 +1293,107 @@ pub struct ElfSuiteStats {
     pub sections_keyed: usize,
 }
 
-pub struct ElfTestSuite<'a> {
+struct SuiteBuildScratch {
+    unit_sec_base: Vec<usize>,
+    discard_gen: Vec<u32>,
+    edge_gen: Vec<u32>,
+    edge_span: Vec<(u32, u32)>,
+    content_gen: Vec<u32>,
+    content: Vec<Key>,
+    own_gen: Vec<u32>,
+    own: Vec<Key>,
+    seen_stamp: Vec<u32>,
+    seen_gen: u32,
+    build_gen: u32,
+    scratch_bytes: Vec<u8>,
+    scratch_keys: Vec<Key>,
+    scratch_queue: Vec<Node>,
+    scratch_relas: Vec<ParsedRela>,
+}
+
+impl SuiteBuildScratch {
+    fn new() -> Self {
+        Self {
+            unit_sec_base: Vec::new(),
+            discard_gen: Vec::new(),
+            edge_gen: Vec::new(),
+            edge_span: Vec::new(),
+            content_gen: Vec::new(),
+            content: Vec::new(),
+            own_gen: Vec::new(),
+            own: Vec::new(),
+            seen_stamp: Vec::new(),
+            seen_gen: 0,
+            build_gen: 0,
+            scratch_bytes: Vec::new(),
+            scratch_keys: Vec::with_capacity(128),
+            scratch_queue: Vec::with_capacity(128),
+            scratch_relas: Vec::with_capacity(64),
+        }
+    }
+
+    fn begin(&mut self) -> u32 {
+        self.unit_sec_base.clear();
+        self.build_gen = self.build_gen.wrapping_add(1);
+        if self.build_gen == 0 {
+            self.discard_gen.fill(0);
+            self.edge_gen.fill(0);
+            self.content_gen.fill(0);
+            self.own_gen.fill(0);
+            self.build_gen = 1;
+        }
+        self.build_gen
+    }
+
+    fn reserve_unit(&mut self, base: usize, sec_count: usize) {
+        let need = base + sec_count;
+        self.unit_sec_base.push(base);
+        if self.seen_stamp.len() < need {
+            let zero_key = Key([0, 0]);
+            self.seen_stamp.resize(need, 0);
+            self.discard_gen.resize(need, 0);
+            self.edge_gen.resize(need, 0);
+            self.edge_span.resize(need, (0, 0));
+            self.content_gen.resize(need, 0);
+            self.content.resize(need, zero_key);
+            self.own_gen.resize(need, 0);
+            self.own.resize(need, zero_key);
+        }
+    }
+}
+
+thread_local! {
+    static SUITE_BUILD_SCRATCH: RefCell<Option<SuiteBuildScratch>> = const { RefCell::new(None) };
+}
+
+struct SuiteScratchGuard(Option<SuiteBuildScratch>);
+
+impl SuiteScratchGuard {
+    fn take() -> Self {
+        let s = SUITE_BUILD_SCRATCH
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_else(SuiteBuildScratch::new);
+        Self(Some(s))
+    }
+
+    fn get_mut(&mut self) -> &mut SuiteBuildScratch {
+        self.0.as_mut().expect("suite scratch")
+    }
+}
+
+impl Drop for SuiteScratchGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            let _ = SUITE_BUILD_SCRATCH.try_with(|cell| {
+                *cell.borrow_mut() = Some(s);
+            });
+        }
+    }
+}
+
+struct SuiteBuilder<'a, 's> {
     units: Vec<Unit<'a>>,
     unit_labels: Vec<String>,
     archives: Vec<Archive<'a>>,
@@ -1278,22 +1404,26 @@ pub struct ElfTestSuite<'a> {
     pulled_count: usize,
     defs: StrMap<'a, Def>,
     comdat_seen: StrSet<'a>,
-    discarded: Vec<Vec<bool>>,
     init_nodes: Vec<Node>,
-    unit_sec_base: Vec<usize>,
+    total_secs: usize,
+    build_gen: u32,
     edge_pool: Vec<Edge<'a>>,
-    edge_span: Vec<(u32, u32)>,
-    content: Vec<Option<Key>>,
-    own: Vec<Option<Key>>,
     own_count: usize,
-    seen_stamp: Vec<u32>,
-    seen_gen: u32,
-    scratch_bytes: Vec<u8>,
-    scratch_keys: Vec<Key>,
     scratch_leaves: Vec<&'a str>,
-    scratch_queue: Vec<Node>,
     scratch_targets: Vec<(&'a str, Option<usize>, bool)>,
-    scratch_relas: Vec<ParsedRela>,
+    tests: Vec<TestCase>,
+    test_symbols: Vec<String>,
+    reached_nodes: Vec<Node>,
+    reached_spans: Vec<(u32, u32)>,
+    scratch: &'s mut SuiteBuildScratch,
+}
+
+pub struct ElfTestSuite<'a> {
+    units: Vec<Unit<'a>>,
+    unit_labels: Vec<String>,
+    shared_libs: Vec<PathBuf>,
+    pulled_count: usize,
+    own_count: usize,
     tests: Vec<TestCase>,
     test_symbols: Vec<String>,
     reached_nodes: Vec<Node>,
@@ -1471,7 +1601,10 @@ impl<'a> ElfTestSuite<'a> {
         archives: &[(&str, &'a [u8])],
         shared_libs: &[PathBuf],
     ) -> Result<ElfTestSuite<'a>, JitError> {
-        let mut suite = ElfTestSuite {
+        let mut scratch_guard = SuiteScratchGuard::take();
+        let scratch = scratch_guard.get_mut();
+        let build_gen = scratch.begin();
+        let mut builder = SuiteBuilder {
             units: Vec::with_capacity(objects.len()),
             unit_labels: Vec::with_capacity(objects.len()),
             archives: Vec::with_capacity(archives.len()),
@@ -1482,31 +1615,21 @@ impl<'a> ElfTestSuite<'a> {
             pulled_count: 0,
             defs: StrMap::with_capacity(256),
             comdat_seen: StrSet::new(),
-            discarded: Vec::with_capacity(objects.len()),
             init_nodes: Vec::new(),
-            unit_sec_base: Vec::with_capacity(objects.len()),
+            total_secs: 0,
+            build_gen,
             edge_pool: Vec::with_capacity(512),
-            edge_span: Vec::with_capacity(512),
-            content: Vec::with_capacity(512),
-            own: Vec::with_capacity(512),
             own_count: 0,
-            seen_stamp: Vec::with_capacity(512),
-            seen_gen: 0,
-            scratch_bytes: Vec::new(),
-            scratch_keys: Vec::with_capacity(128),
             scratch_leaves: Vec::with_capacity(64),
-            scratch_queue: Vec::with_capacity(128),
             scratch_targets: Vec::with_capacity(64),
-            scratch_relas: Vec::with_capacity(64),
             tests: Vec::new(),
             test_symbols: Vec::new(),
             reached_nodes: Vec::with_capacity(1024),
             reached_spans: Vec::with_capacity(64),
-            reached_symbols: OnceCell::new(),
-            reached_inputs: OnceCell::new(),
+            scratch,
         };
         for &(label, bytes) in objects {
-            suite.push_unit(Unit::new(bytes)?, label.to_string());
+            builder.push_unit(Unit::new(bytes)?, label.to_string());
         }
         for &(label, bytes) in archives {
             let mut parsed = archive::parse_archive_indexed(bytes)?;
@@ -1528,21 +1651,23 @@ impl<'a> ElfTestSuite<'a> {
                 }
                 parsed.indexed = true;
             }
-            suite.pulled.push(vec![None; parsed.members.len()]);
-            suite.archives.push(parsed);
-            suite.archive_labels.push(label.to_string());
+            builder.pulled.push(vec![None; parsed.members.len()]);
+            builder.archives.push(parsed);
+            builder.archive_labels.push(label.to_string());
         }
         let mut init_roots: Vec<Node> = Vec::new();
-        for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
+        for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
+            let base = builder.scratch.unit_sec_base[unit_idx];
             for (sec_idx, sec) in unit.sections().iter().enumerate() {
-                if !suite.discarded[unit_idx][sec_idx] && (sec.is_init_array || sec.is_fini_array) && sec.size > 0 {
+                if builder.scratch.discard_gen[base + sec_idx] != build_gen && (sec.is_init_array || sec.is_fini_array) && sec.size > 0 {
                     init_roots.push((unit_idx as u32, sec_idx as u32));
                 }
             }
         }
-        suite.init_nodes = init_roots;
+        builder.init_nodes = init_roots;
         let mut roots: Vec<(String, String, Node)> = Vec::new();
-        for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
+        for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
+            let base = builder.scratch.unit_sec_base[unit_idx];
             for idx in unit.first_global()..unit.sym_count() {
                 let Some(sym) = unit.sym_at(idx) else { continue };
                 if sym.bind == STB_GLOBAL
@@ -1550,16 +1675,17 @@ impl<'a> ElfTestSuite<'a> {
                     && is_test_name(sym.name)
                     && sym.shndx != SHN_UNDEF
                     && sym.shndx < SHN_LORESERVE
-                    && !suite.discarded[unit_idx][sym.shndx as usize]
+                    && builder.scratch.discard_gen[base + sym.shndx as usize] != build_gen
                 {
                     roots.push((sym.name.to_string(), sym.name.to_string(), (unit_idx as u32, sym.shndx)));
                 }
             }
         }
         if roots.is_empty() {
-            for (unit_idx, unit) in suite.units.iter().enumerate().take(objects.len()) {
+            for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
+                let base = builder.scratch.unit_sec_base[unit_idx];
                 for (display, sym_name, node) in discover_rustc_tests(unit, unit_idx) {
-                    if !suite.discarded[unit_idx][node.1 as usize] {
+                    if builder.scratch.discard_gen[base + node.1 as usize] != build_gen {
                         roots.push((display, sym_name, node));
                     }
                 }
@@ -1568,17 +1694,29 @@ impl<'a> ElfTestSuite<'a> {
         roots.sort();
         roots.dedup_by(|a, b| a.0 == b.0);
         for (name, sym_name, root) in roots {
-            let (reach, span) = suite.reach(&name, root)?;
-            suite.tests.push(TestCase {
+            let (reach, span) = builder.reach(&name, root)?;
+            builder.tests.push(TestCase {
                 should_panic: expects_panic(&name),
                 name,
                 reach,
                 reached: span.1 as usize,
             });
-            suite.test_symbols.push(sym_name);
-            suite.reached_spans.push(span);
+            builder.test_symbols.push(sym_name);
+            builder.reached_spans.push(span);
         }
-        Ok(suite)
+        Ok(ElfTestSuite {
+            units: builder.units,
+            unit_labels: builder.unit_labels,
+            shared_libs: builder.shared_libs,
+            pulled_count: builder.pulled_count,
+            own_count: builder.own_count,
+            tests: builder.tests,
+            test_symbols: builder.test_symbols,
+            reached_nodes: builder.reached_nodes,
+            reached_spans: builder.reached_spans,
+            reached_symbols: OnceCell::new(),
+            reached_inputs: OnceCell::new(),
+        })
     }
 
     #[inline]
@@ -1707,14 +1845,21 @@ impl<'a> ElfTestSuite<'a> {
         out
     }
 
+    pub fn stats(&self) -> ElfSuiteStats {
+        ElfSuiteStats {
+            units: self.units.len(),
+            members_pulled: self.pulled_count,
+            sections_keyed: self.own_count,
+        }
+    }
+}
+
+impl<'a, 's> SuiteBuilder<'a, 's> {
     fn push_unit_storage(&mut self, unit: Unit<'a>, label: String) -> usize {
         let sec_count = unit.sections().len();
-        let base = self.seen_stamp.len();
-        self.unit_sec_base.push(base);
-        self.seen_stamp.resize(base + sec_count, 0);
-        self.edge_span.resize(base + sec_count, (u32::MAX, 0));
-        self.content.resize(base + sec_count, None);
-        self.own.resize(base + sec_count, None);
+        let base = self.total_secs;
+        self.total_secs += sec_count;
+        self.scratch.reserve_unit(base, sec_count);
         self.units.push(unit);
         self.unit_labels.push(label);
         self.units.len() - 1
@@ -1726,33 +1871,29 @@ impl<'a> ElfTestSuite<'a> {
         unit_idx
     }
 
-    pub fn stats(&self) -> ElfSuiteStats {
-        ElfSuiteStats {
-            units: self.units.len(),
-            members_pulled: self.pulled_count,
-            sections_keyed: self.own_count,
-        }
-    }
-
     fn register_unit_comdat_only(&mut self, unit_idx: usize) {
+        let base = self.scratch.unit_sec_base[unit_idx];
         let sec_count = self.units[unit_idx].sections().len();
-        let mut disc = vec![false; sec_count];
+        let build_gen = self.build_gen;
         let comdat_seen = &mut self.comdat_seen;
+        let discard_gen = &mut self.scratch.discard_gen;
         self.units[unit_idx].for_each_comdat_group(|sig, members| {
             if !comdat_seen.insert(sig) {
                 for &member in members {
-                    if let Some(slot) = disc.get_mut(member) {
-                        *slot = true;
+                    if member < sec_count {
+                        discard_gen[base + member] = build_gen;
                     }
                 }
             }
         });
-        self.discarded.push(disc);
     }
 
     fn register_unit_comdat_and_defs(&mut self, unit_idx: usize) {
         self.register_unit_comdat_only(unit_idx);
+        let base = self.scratch.unit_sec_base[unit_idx];
+        let build_gen = self.build_gen;
         let unit = &self.units[unit_idx];
+        let sec_count = unit.sections().len();
         for idx in unit.first_global()..unit.sym_count() {
             let Some(sym) = unit.sym_at(idx) else { continue };
             if !matches!(sym.bind, STB_GLOBAL | STB_WEAK) || sym.name.is_empty() {
@@ -1761,7 +1902,8 @@ impl<'a> ElfTestSuite<'a> {
             if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
                 continue;
             }
-            if self.discarded[unit_idx].get(sym.shndx as usize).copied().unwrap_or(false) {
+            let sidx = sym.shndx as usize;
+            if sidx < sec_count && self.scratch.discard_gen[base + sidx] == build_gen {
                 continue;
             }
             let strong = sym.bind == STB_GLOBAL;
@@ -1782,9 +1924,11 @@ impl<'a> ElfTestSuite<'a> {
         if let Some(def) = self.defs.get(name) {
             return Ok(Some(def.node));
         }
+        let build_gen = self.build_gen;
         for &unit_idx in &self.pulled_archive_units {
+            let base = self.scratch.unit_sec_base[unit_idx];
             if let Some((sym_name, shndx, strong)) = self.units[unit_idx].find_global_def(name)
-                && !self.discarded[unit_idx].get(shndx as usize).copied().unwrap_or(false)
+                && self.scratch.discard_gen[base + shndx as usize] != build_gen
             {
                 let node = (unit_idx as u32, shndx);
                 self.defs.insert(sym_name, Def { node, strong });
@@ -1815,8 +1959,9 @@ impl<'a> ElfTestSuite<'a> {
             if has_lazy {
                 self.register_unit_comdat_only(unit_idx);
                 self.pulled_archive_units.push(unit_idx);
+                let base = self.scratch.unit_sec_base[unit_idx];
                 if let Some((sym_name, shndx, strong)) = self.units[unit_idx].find_global_def(name)
-                    && !self.discarded[unit_idx].get(shndx as usize).copied().unwrap_or(false)
+                    && self.scratch.discard_gen[base + shndx as usize] != build_gen
                 {
                     let node = (unit_idx as u32, shndx);
                     self.defs.insert(sym_name, Def { node, strong });
@@ -1834,12 +1979,12 @@ impl<'a> ElfTestSuite<'a> {
 
     #[inline]
     fn flat_id(&self, node: Node) -> usize {
-        self.unit_sec_base[node.0 as usize] + node.1 as usize
+        self.scratch.unit_sec_base[node.0 as usize] + node.1 as usize
     }
 
     fn ensure_node_edges(&mut self, node: Node) -> Result<(), JitError> {
         let fid = self.flat_id(node);
-        if self.edge_span[fid].0 != u32::MAX {
+        if self.scratch.edge_gen[fid] == self.build_gen {
             return Ok(());
         }
         let unit_idx = node.0 as usize;
@@ -1897,15 +2042,17 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         let len = self.edge_pool.len() as u32 - start;
-        self.edge_span[fid] = (start, len);
+        let fid_after = self.flat_id(node);
+        self.scratch.edge_span[fid_after] = (start, len);
+        self.scratch.edge_gen[fid_after] = self.build_gen;
         self.scratch_targets = targets;
         Ok(())
     }
 
     fn content_key(&mut self, node: Node) -> Key {
         let fid = self.flat_id(node);
-        if let Some(key) = self.content[fid] {
-            return key;
+        if self.scratch.content_gen[fid] == self.build_gen {
+            return self.scratch.content[fid];
         }
         let u = node.0 as usize;
         let s = node.1 as usize;
@@ -1920,7 +2067,8 @@ impl<'a> ElfTestSuite<'a> {
         hasher.write(&hdr);
         hasher.write(unit.section_bytes(s));
         let key = hasher.finish_key();
-        self.content[fid] = Some(key);
+        self.scratch.content[fid] = key;
+        self.scratch.content_gen[fid] = self.build_gen;
         key
     }
 
@@ -1953,8 +2101,8 @@ impl<'a> ElfTestSuite<'a> {
 
     fn own_key(&mut self, node: Node) -> Key {
         let fid = self.flat_id(node);
-        if let Some(key) = self.own[fid] {
-            return key;
+        if self.scratch.own_gen[fid] == self.build_gen {
+            return self.scratch.own[fid];
         }
         let u = node.0 as usize;
         let s = node.1 as usize;
@@ -1964,12 +2112,13 @@ impl<'a> ElfTestSuite<'a> {
             buf[..5].copy_from_slice(b"merge");
             buf[5..13].copy_from_slice(&flags.to_le_bytes());
             let key = digest(&buf);
-            self.own[fid] = Some(key);
+            self.scratch.own[fid] = key;
+            self.scratch.own_gen[fid] = self.build_gen;
             self.own_count += 1;
             return key;
         }
         let self_ck = self.content_key(node);
-        let mut relas = std::mem::take(&mut self.scratch_relas);
+        let mut relas = std::mem::take(&mut self.scratch.scratch_relas);
         relas.clear();
         {
             let unit = &self.units[u];
@@ -2035,35 +2184,36 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         let key = hasher.finish_key();
-        self.scratch_relas = relas;
-        self.own[fid] = Some(key);
+        self.scratch.scratch_relas = relas;
+        self.scratch.own[fid] = key;
+        self.scratch.own_gen[fid] = self.build_gen;
         self.own_count += 1;
         key
     }
 
     fn reach(&mut self, name: &str, root: Node) -> Result<(Key, (u32, u32)), JitError> {
-        self.seen_gen = self.seen_gen.wrapping_add(1);
-        if self.seen_gen == 0 {
-            self.seen_stamp.fill(0);
-            self.seen_gen = 1;
+        self.scratch.seen_gen = self.scratch.seen_gen.wrapping_add(1);
+        if self.scratch.seen_gen == 0 {
+            self.scratch.seen_stamp.fill(0);
+            self.scratch.seen_gen = 1;
         }
-        let stamp = self.seen_gen;
+        let stamp = self.scratch.seen_gen;
         let nodes_start = self.reached_nodes.len() as u32;
-        let mut queue = std::mem::take(&mut self.scratch_queue);
-        let mut keys = std::mem::take(&mut self.scratch_keys);
+        let mut queue = std::mem::take(&mut self.scratch.scratch_queue);
+        let mut keys = std::mem::take(&mut self.scratch.scratch_keys);
         let mut leaves = std::mem::take(&mut self.scratch_leaves);
         queue.clear();
         keys.clear();
         leaves.clear();
         let root_fid = self.flat_id(root);
-        self.seen_stamp[root_fid] = stamp;
+        self.scratch.seen_stamp[root_fid] = stamp;
         self.reached_nodes.push(root);
         queue.push(root);
         for i in 0..self.init_nodes.len() {
             let init_node = self.init_nodes[i];
             let fid = self.flat_id(init_node);
-            if self.seen_stamp[fid] != stamp {
-                self.seen_stamp[fid] = stamp;
+            if self.scratch.seen_stamp[fid] != stamp {
+                self.scratch.seen_stamp[fid] = stamp;
                 self.reached_nodes.push(init_node);
                 queue.push(init_node);
             }
@@ -2074,14 +2224,14 @@ impl<'a> ElfTestSuite<'a> {
             q_head += 1;
             keys.push(self.own_key(node));
             self.ensure_node_edges(node)?;
-            let (start, len) = self.edge_span[self.flat_id(node)];
+            let (start, len) = self.scratch.edge_span[self.flat_id(node)];
             let end = (start + len) as usize;
             for idx in start as usize..end {
                 match self.edge_pool[idx] {
                     Edge::Node(next) => {
                         let nfid = self.flat_id(next);
-                        if self.seen_stamp[nfid] != stamp {
-                            self.seen_stamp[nfid] = stamp;
+                        if self.scratch.seen_stamp[nfid] != stamp {
+                            self.scratch.seen_stamp[nfid] = stamp;
                             self.reached_nodes.push(next);
                             queue.push(next);
                         }
@@ -2091,13 +2241,15 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         let nodes_len = self.reached_nodes.len() as u32 - nodes_start;
-        let key = combine_with_buf(name, &mut keys, &mut leaves, &mut self.scratch_bytes);
-        self.scratch_queue = queue;
-        self.scratch_keys = keys;
+        let key = combine_with_buf(name, &mut keys, &mut leaves, &mut self.scratch.scratch_bytes);
+        self.scratch.scratch_queue = queue;
+        self.scratch.scratch_keys = keys;
         self.scratch_leaves = leaves;
         Ok((key, (nodes_start, nodes_len)))
     }
+}
 
+impl<'a> ElfTestSuite<'a> {
     pub fn load(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
         self.load_ext(selected, custom_symbols, false)
     }
@@ -2107,26 +2259,23 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     fn load_ext(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>, patchable: bool) -> Result<ElfModule, JitError> {
-        let mut keep: Vec<Vec<bool>> = self.units.iter().map(|unit| vec![false; unit.sections().len()]).collect();
-        let mut used = vec![false; self.units.len()];
+        let mut live_lists: Vec<Vec<u32>> = (0..self.units.len()).map(|_| Vec::new()).collect();
         for &idx in selected {
             for &(unit, sec) in self.reached_slice(idx) {
-                keep[unit as usize][sec as usize] = true;
-                used[unit as usize] = true;
+                live_lists[unit as usize].push(sec);
             }
         }
-        let units: Vec<LoadUnit<'_>> = self
-            .units
-            .iter()
-            .zip(&keep)
-            .zip(&used)
-            .filter(|(_, used)| **used)
-            .map(|((unit, keep), _)| LoadUnit {
-                bytes: unit.bytes,
-                parsed: unit.parsed_for_load(),
-                keep: Some(keep.as_slice()),
-            })
-            .collect();
+        let mut units: Vec<LoadUnit<'_>> = Vec::with_capacity(self.units.len());
+        for (u_idx, live) in live_lists.iter().enumerate() {
+            if !live.is_empty() {
+                let unit = &self.units[u_idx];
+                units.push(LoadUnit {
+                    bytes: unit.bytes,
+                    parsed: unit.as_parsed_ref(),
+                    live_secs: Some(live.as_slice()),
+                });
+            }
+        }
         let lib_refs: Vec<&Path> = self.shared_libs.iter().map(PathBuf::as_path).collect();
         ElfModule::load_units_ext(&units, &lib_refs, custom_symbols, patchable)
     }
@@ -2219,28 +2368,31 @@ impl<'a> ElfTestSession<'a> {
         let t_patch = Instant::now();
         let patch = self.module.patch_object(edited_obj, Some(changed_symbols))?;
         let patch_us = t_patch.elapsed().as_secs_f64() * 1e6;
-        let mut affected_set: BTreeSet<usize> = BTreeSet::new();
+        let total_tests = self.suite.tests().len();
+        let mut affected_flags = vec![false; total_tests];
         for sym in changed_symbols {
             if let Some(tests) = self.symbol_to_tests.get(sym) {
                 for &idx in tests {
-                    affected_set.insert(idx);
+                    if idx < total_tests {
+                        affected_flags[idx] = true;
+                    }
                 }
             }
         }
         for (idx, &passed) in self.last_passed.iter().enumerate() {
             if !passed {
-                affected_set.insert(idx);
+                affected_flags[idx] = true;
             }
         }
         let mut selected = Vec::new();
         let mut total_matching = 0usize;
-        for idx in 0..self.suite.tests().len() {
+        for (idx, &is_affected) in affected_flags.iter().enumerate() {
             let name = &self.suite.tests()[idx].name;
             if filter.is_some_and(|needle| !name.contains(needle)) {
                 continue;
             }
             total_matching += 1;
-            if affected_set.contains(&idx) {
+            if is_affected {
                 selected.push(idx);
             }
         }

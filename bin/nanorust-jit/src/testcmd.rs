@@ -224,22 +224,12 @@ pub fn run_labeled_slices(inputs: &[(&str, &[u8])], cache: &mut HashCache, optio
     for &idx in &selected {
         is_selected[idx] = true;
     }
-    let need_all = is_selected
-        .iter()
-        .enumerate()
-        .filter(|&(i, &s)| s || !cache.has_reach(&suite.tests()[i].name))
-        .count()
-        * 2
-        >= suite.tests().len();
     for (idx, &was_selected) in is_selected.iter().enumerate() {
         let name = &suite.tests()[idx].name;
         if was_selected || !cache.has_reach(name) {
-            let (syms, ins) = if need_all {
-                (suite.reached_symbols(idx).to_vec(), suite.reached_inputs(idx).to_vec())
-            } else {
-                (suite.reached_symbols_for(idx), suite.reached_inputs_for(idx))
-            };
-            cache.record_reach(name, syms, ins);
+            let syms = suite.reached_symbols_for(idx);
+            let ins = suite.reached_inputs_for(idx);
+            cache.record_reach_sorted(name, syms, ins);
         }
     }
     cache.retain_tests(suite.tests());

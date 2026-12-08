@@ -203,7 +203,7 @@ impl Arena {
 
     pub fn from_dual_slab(bytes: usize) -> Result<(Arena, *mut u8, usize), JitError> {
         let page = page_bytes();
-        let slab_len = bytes.max(page).next_multiple_of(page);
+        let slab_len = bytes.max(CODE_SLAB_BYTES).next_multiple_of(page);
         if slab_len <= RECYCLE_SLAB_MAX_BYTES
             && let Ok(mut pool) = RECYCLED_SLABS.lock()
             && let Some(pos) = pool
@@ -238,11 +238,7 @@ impl Arena {
             unsafe { close(fd) };
             return Err(JitError::MmapFailed { bytes: slab_len });
         }
-        let rw_flags = if slab_len <= 512 * 1024 {
-            MAP_SHARED | MAP_POPULATE
-        } else {
-            MAP_SHARED
-        };
+        let rw_flags = MAP_SHARED;
         let total_va = slab_len.saturating_mul(2);
         let pair_base = if slab_len <= 512 * 1024 * 1024 {
             unsafe { mmap(null_mut(), total_va, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }

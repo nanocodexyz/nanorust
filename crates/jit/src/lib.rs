@@ -20,8 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Condvar, Mutex, OnceLock};
 use trampoline::{
     CallFrame, ENTRY_STUB_BYTES, LAZY_STUB_BYTES, PLT_STUB_BYTES, TIER_GATE_STUB_BYTES, cached_invoke_trampoline,
     common_lazy_trampoline_len, write_common_lazy_trampoline, write_entry_stub, write_lazy_stub, write_plt_stub, write_tier_gate_stub,
@@ -160,11 +159,39 @@ struct EngineState {
 }
 
 struct WorkerQueue {
-    jobs: VecDeque<(usize, u64)>,
     queued: BTreeSet<usize>,
     in_flight: Option<usize>,
     shutdown: bool,
-    worker: Option<JoinHandle<()>>,
+}
+
+struct GlobalTierQueue {
+    jobs: VecDeque<(usize, usize, u64)>,
+    in_flight_inner: usize,
+}
+
+struct GlobalTierWorker {
+    queue: Mutex<GlobalTierQueue>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+static GLOBAL_TIER_WORKER: OnceLock<GlobalTierWorker> = OnceLock::new();
+
+fn global_tier_worker() -> &'static GlobalTierWorker {
+    GLOBAL_TIER_WORKER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("nanorust-jit-tier".to_string())
+            .spawn(global_background_worker_loop)
+            .expect("spawn jit tier-up worker");
+        GlobalTierWorker {
+            queue: Mutex::new(GlobalTierQueue {
+                jobs: VecDeque::new(),
+                in_flight_inner: 0,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        }
+    })
 }
 
 struct EngineInner {
@@ -182,7 +209,6 @@ struct EngineInner {
     error_stub: usize,
     state: Mutex<EngineState>,
     worker_queue: Mutex<WorkerQueue>,
-    worker_cv: Condvar,
     done_cv: Condvar,
 }
 
@@ -199,15 +225,18 @@ unsafe impl Sync for Engine {}
 impl Drop for Engine {
     fn drop(&mut self) {
         if !self.inner.is_null() {
-            let handle = {
+            let inner_addr = self.inner as usize;
+            {
                 let inner = unsafe { &*self.inner };
                 let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
                 queue.shutdown = true;
-                inner.worker_cv.notify_all();
-                queue.worker.take()
-            };
-            if let Some(handle) = handle {
-                let _ = handle.join();
+            }
+            if let Some(worker) = GLOBAL_TIER_WORKER.get() {
+                let mut gq = worker.queue.lock().expect("global jit worker lock");
+                gq.jobs.retain(|&(addr, _, _)| addr != inner_addr);
+                while gq.in_flight_inner == inner_addr {
+                    gq = worker.done_cv.wait(gq).expect("global jit worker done cv");
+                }
             }
             let boxed = unsafe { Box::from_raw(self.inner) };
             cleanup_tls_for_engine(boxed.id);
@@ -218,22 +247,18 @@ impl Drop for Engine {
 }
 
 fn enqueue_background_job(inner: &EngineInner, func_index: usize, generation: u64) {
-    let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
-    if queue.shutdown {
-        return;
-    }
-    if queue.worker.is_none() {
-        let inner_addr = std::ptr::from_ref(inner) as usize;
-        let engine_id = inner.id;
-        let handle = std::thread::Builder::new()
-            .name(format!("nanorust-jit-tier-{engine_id}"))
-            .spawn(move || background_worker_loop(inner_addr))
-            .expect("spawn jit tier-up worker");
-        queue.worker = Some(handle);
-    }
-    if queue.queued.insert(func_index) {
-        queue.jobs.push_back((func_index, generation));
-        inner.worker_cv.notify_one();
+    let inserted = {
+        let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+        if queue.shutdown {
+            return;
+        }
+        queue.queued.insert(func_index)
+    };
+    if inserted {
+        let worker = global_tier_worker();
+        let mut gq = worker.queue.lock().expect("global jit worker lock");
+        gq.jobs.push_back((std::ptr::from_ref(inner) as usize, func_index, generation));
+        worker.work_cv.notify_one();
     }
 }
 
@@ -320,60 +345,78 @@ fn clone_single_func_module(module: &Module, target: FuncId) -> (Module, Body) {
     )
 }
 
-fn background_worker_loop(inner_addr: usize) {
-    let inner = unsafe { &*(inner_addr as *const EngineInner) };
+fn global_background_worker_loop() {
     let mut worker_x86 = X86Compiler::new();
+    let worker = loop {
+        if let Some(w) = GLOBAL_TIER_WORKER.get() {
+            break w;
+        }
+        std::thread::yield_now();
+    };
     loop {
-        let job = {
-            let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
-            while queue.jobs.is_empty() && !queue.shutdown {
-                queue = inner.worker_cv.wait(queue).expect("jit worker condvar");
+        let (inner_addr, func_index, expected_gen) = {
+            let mut gq = worker.queue.lock().expect("global jit worker lock");
+            while gq.jobs.is_empty() {
+                gq = worker.work_cv.wait(gq).expect("global jit worker condvar");
             }
-            if queue.jobs.is_empty() && queue.shutdown {
-                return;
-            }
-            let next = queue.jobs.pop_front().expect("non-empty jobs");
-            queue.in_flight = Some(next.0);
+            let next = gq.jobs.pop_front().expect("non-empty global jobs");
+            gq.in_flight_inner = next.0;
             next
         };
-        let (func_index, expected_gen) = job;
-        let func = FuncId::new(func_index);
-        let snapshot = {
-            let state = inner.state.lock().expect("jit engine lock");
-            let current_gen = inner.generations[func_index].load(Ordering::Acquire);
-            if current_gen != expected_gen || state.tiers[func_index] == Tier::Optimized || state.module.funcs[func_index].body.is_none() {
-                None
+        let inner = unsafe { &*(inner_addr as *const EngineInner) };
+        let run_job = {
+            let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
+            if queue.shutdown {
+                queue.queued.remove(&func_index);
+                false
             } else {
-                Some(clone_single_func_module(&state.module, func))
+                queue.in_flight = Some(func_index);
+                true
             }
         };
-        if let Some((mut work_module, mut body)) = snapshot {
-            optimize_body(&work_module, func, &mut body);
-            work_module.funcs[func_index].body = Some(body);
-            if verify_function(&work_module, func).is_ok()
-                && let Ok(compiled) = worker_x86.compile_function(&work_module, func)
-            {
-                let mut state = inner.state.lock().expect("jit engine lock");
-                if inner.generations[func_index].load(Ordering::Acquire) == expected_gen
-                    && state.tiers[func_index] != Tier::Optimized
-                    && let Ok(code_addr) = emit_relocated_slice(&mut state, &inner.stub_addrs, &compiled.code, &compiled.relocs)
+        if run_job {
+            let func = FuncId::new(func_index);
+            let snapshot = {
+                let state = inner.state.lock().expect("jit engine lock");
+                let current_gen = inner.generations[func_index].load(Ordering::Acquire);
+                if current_gen != expected_gen
+                    || state.tiers[func_index] == Tier::Optimized
+                    || state.module.funcs[func_index].body.is_none()
                 {
-                    unsafe {
-                        (*inner.impl_slot_table.add(func_index)).store(code_addr, Ordering::Release);
-                        (*inner.slot_table.add(func_index)).store(code_addr, Ordering::Release);
+                    None
+                } else {
+                    Some(clone_single_func_module(&state.module, func))
+                }
+            };
+            if let Some((mut work_module, mut body)) = snapshot {
+                optimize_body(&work_module, func, &mut body);
+                work_module.funcs[func_index].body = Some(body);
+                if verify_function(&work_module, func).is_ok()
+                    && let Ok(compiled) = worker_x86.compile_function(&work_module, func)
+                {
+                    let mut state = inner.state.lock().expect("jit engine lock");
+                    if inner.generations[func_index].load(Ordering::Acquire) == expected_gen
+                        && state.tiers[func_index] != Tier::Optimized
+                        && let Ok(code_addr) = emit_relocated_slice(&mut state, &inner.stub_addrs, &compiled.code, &compiled.relocs)
+                    {
+                        unsafe {
+                            (*inner.impl_slot_table.add(func_index)).store(code_addr, Ordering::Release);
+                            (*inner.slot_table.add(func_index)).store(code_addr, Ordering::Release);
+                        }
+                        state.tiers[func_index] = Tier::Optimized;
+                        state.tiered_up += 1;
+                        state.auto_tier_ups += 1;
                     }
-                    state.tiers[func_index] = Tier::Optimized;
-                    state.tiered_up += 1;
-                    state.auto_tier_ups += 1;
                 }
             }
-        }
-        {
             let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
             queue.in_flight = None;
             queue.queued.remove(&func_index);
             inner.done_cv.notify_all();
         }
+        let mut gq = worker.queue.lock().expect("global jit worker lock");
+        gq.in_flight_inner = 0;
+        worker.done_cv.notify_all();
     }
 }
 
@@ -1124,13 +1167,10 @@ impl Engine {
                 hot_patches: 0,
             }),
             worker_queue: Mutex::new(WorkerQueue {
-                jobs: VecDeque::new(),
                 queued: BTreeSet::new(),
                 in_flight: None,
                 shutdown: false,
-                worker: None,
             }),
-            worker_cv: Condvar::new(),
             done_cv: Condvar::new(),
         }));
         let engine = Engine { inner };
@@ -1192,11 +1232,17 @@ impl Engine {
             }
             state.arena.commit_code(stubs_res)?;
         }
+        if config.auto_tier_up_threshold.is_some_and(|v| v > 0) {
+            let _ = global_tier_worker();
+        }
         Ok(engine)
     }
 
     pub fn set_tier_up_threshold(&self, threshold: Option<u64>) {
         let inner = unsafe { &*self.inner };
+        if threshold.is_some_and(|v| v > 0) {
+            let _ = global_tier_worker();
+        }
         inner.auto_tier_up_threshold.store(threshold.unwrap_or(0), Ordering::Relaxed);
     }
 
@@ -1209,7 +1255,7 @@ impl Engine {
     pub fn pending_tier_ups(&self) -> usize {
         let inner = unsafe { &*self.inner };
         let queue = inner.worker_queue.lock().expect("jit worker queue lock");
-        queue.jobs.len() + usize::from(queue.in_flight.is_some())
+        queue.queued.len() + usize::from(queue.in_flight.is_some())
     }
 
     pub fn wait_for_tier_up(&self, func: FuncId) {
@@ -1224,7 +1270,7 @@ impl Engine {
     pub fn wait_for_all_tier_ups(&self) {
         let inner = unsafe { &*self.inner };
         let mut queue = inner.worker_queue.lock().expect("jit worker queue lock");
-        while !queue.jobs.is_empty() || queue.in_flight.is_some() {
+        while !queue.queued.is_empty() || queue.in_flight.is_some() {
             queue = inner.done_cv.wait(queue).expect("jit done condvar");
         }
     }

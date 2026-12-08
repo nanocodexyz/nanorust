@@ -167,10 +167,6 @@ impl<'a> Archive<'a> {
 
     fn try_attach_cached(&mut self) -> bool {
         let Some((table, is_64)) = self.symtab else { return false };
-        let has_entries = ARCHIVE_INDEX_CACHE.lock().map(|c| !c.is_empty()).unwrap_or(false);
-        if !has_entries {
-            return false;
-        }
         let digest = fast_table_digest(table);
         if let Ok(cache) = ARCHIVE_INDEX_CACHE.lock()
             && let Some(hit) = cache.iter().find(|entry| {

@@ -84,49 +84,321 @@ const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
 static NEXT_ELF_TLS_ID: AtomicU64 = AtomicU64::new(1 << 48);
 
+#[derive(Clone, Copy)]
+pub(crate) struct CompactSym {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub bind: u8,
+    pub kind: u8,
+    pub shndx: u32,
+    pub value: u64,
+    pub size: u64,
+}
+
+pub(crate) struct CompactGroup {
+    pub sig_off: u32,
+    pub sig_len: u32,
+    pub is_comdat: bool,
+    pub members: Vec<usize>,
+}
+
+pub(crate) enum ParsedRef<'a> {
+    Owned(&'a ParsedObject<'a>),
+    Compact {
+        strtab: &'a [u8],
+        sections: &'a [ParsedSection],
+        symbols: &'a [CompactSym],
+        first_global: usize,
+        rela_for_sec: &'a [u32],
+        extra_rela_secs: &'a [(u32, u32)],
+        rela_secs: &'a [u32],
+        groups: &'a [CompactGroup],
+        sec_syms_off: &'a [u32],
+        sec_syms_idx: &'a [u32],
+        sec_local_off: &'a [u32],
+        sec_local_idx: &'a [u32],
+        has_common: bool,
+        has_abs: bool,
+        eh_frame_sec: Option<u32>,
+    },
+}
+
+impl<'a> ParsedRef<'a> {
+    #[inline]
+    fn sections(&self) -> &'a [ParsedSection] {
+        match self {
+            ParsedRef::Owned(obj) => &obj.sections,
+            ParsedRef::Compact { sections, .. } => sections,
+        }
+    }
+
+    #[inline]
+    fn symbols_len(&self) -> usize {
+        match self {
+            ParsedRef::Owned(obj) => obj.symbols.len(),
+            ParsedRef::Compact { symbols, .. } => symbols.len(),
+        }
+    }
+
+    #[inline]
+    fn first_global(&self) -> usize {
+        match self {
+            ParsedRef::Owned(obj) => obj.first_global,
+            ParsedRef::Compact { first_global, .. } => *first_global,
+        }
+    }
+
+    #[inline]
+    fn has_common(&self) -> bool {
+        match self {
+            ParsedRef::Owned(obj) => obj.has_common,
+            ParsedRef::Compact { has_common, .. } => *has_common,
+        }
+    }
+
+    #[inline]
+    fn has_abs(&self) -> bool {
+        match self {
+            ParsedRef::Owned(obj) => obj.has_abs,
+            ParsedRef::Compact { has_abs, .. } => *has_abs,
+        }
+    }
+
+    #[inline]
+    fn eh_frame_sec(&self) -> Option<u32> {
+        match self {
+            ParsedRef::Owned(obj) => obj.eh_frame_sec,
+            ParsedRef::Compact { eh_frame_sec, .. } => *eh_frame_sec,
+        }
+    }
+
+    #[inline]
+    fn has_groups(&self) -> bool {
+        match self {
+            ParsedRef::Owned(obj) => !obj.groups.is_empty(),
+            ParsedRef::Compact { groups, .. } => !groups.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn sym_at(&self, idx: usize) -> Option<ParsedSymbol<'a>> {
+        match self {
+            ParsedRef::Owned(obj) => obj.symbols.get(idx).copied(),
+            ParsedRef::Compact { strtab, symbols, .. } => {
+                let s = symbols.get(idx)?;
+                let name = if s.name_len == 0 {
+                    ""
+                } else {
+                    let start = s.name_off as usize;
+                    let end = start + s.name_len as usize;
+                    strtab.get(start..end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("")
+                };
+                Some(ParsedSymbol {
+                    name,
+                    name_off: s.name_off,
+                    bind: s.bind,
+                    kind: s.kind,
+                    shndx: s.shndx,
+                    value: s.value,
+                    size: s.size,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn sym_name_of(&self, sym: &ParsedSymbol<'a>) -> &'a str {
+        if !sym.name.is_empty() || sym.name_off == 0 {
+            return sym.name;
+        }
+        let strtab = match self {
+            ParsedRef::Owned(obj) => obj.strtab,
+            ParsedRef::Compact { strtab, .. } => strtab,
+        };
+        read_cstr(strtab, sym.name_off as usize).unwrap_or("")
+    }
+
+    #[inline]
+    fn rela_secs(&self) -> &'a [u32] {
+        match self {
+            ParsedRef::Owned(obj) => &obj.rela_secs,
+            ParsedRef::Compact { rela_secs, .. } => rela_secs,
+        }
+    }
+
+    #[inline]
+    fn for_each_comdat_group(&self, mut f: impl FnMut(&'a str, &[usize])) {
+        match self {
+            ParsedRef::Owned(obj) => {
+                for g in &obj.groups {
+                    if g.is_comdat && !g.signature.is_empty() {
+                        f(g.signature, &g.members);
+                    }
+                }
+            }
+            ParsedRef::Compact { strtab, groups, .. } => {
+                for g in *groups {
+                    if g.is_comdat && g.sig_len > 0 {
+                        let start = g.sig_off as usize;
+                        let end = start + g.sig_len as usize;
+                        let sig = strtab.get(start..end).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                        if !sig.is_empty() {
+                            f(sig, &g.members);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_rela_in_sec<E>(&self, data: &[u8], rela_sec_idx: usize, f: impl FnMut(ParsedRela) -> Result<(), E>) -> Result<(), E> {
+        let sec = &self.sections()[rela_sec_idx];
+        for_each_rela_in_slice(data, sec, f)
+    }
+
+    #[inline]
+    fn for_each_section_rela<E>(&self, data: &[u8], target_sec: usize, mut f: impl FnMut(ParsedRela) -> Result<(), E>) -> Result<(), E> {
+        let (sections, rela_for_sec, extra_rela_secs) = match self {
+            ParsedRef::Owned(obj) => (&obj.sections[..], &obj.rela_for_sec[..], &obj.extra_rela_secs[..]),
+            ParsedRef::Compact {
+                sections,
+                rela_for_sec,
+                extra_rela_secs,
+                ..
+            } => (*sections, *rela_for_sec, *extra_rela_secs),
+        };
+        let first = rela_for_sec.get(target_sec).copied().unwrap_or(u32::MAX);
+        if first == u32::MAX {
+            return Ok(());
+        }
+        for_each_rela_in_slice(data, &sections[first as usize], &mut f)?;
+        if !extra_rela_secs.is_empty() {
+            let target_u32 = target_sec as u32;
+            for &(t, r) in extra_rela_secs {
+                if t == target_u32 {
+                    for_each_rela_in_slice(data, &sections[r as usize], &mut f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn sec_global_syms(&self, sec: usize) -> Option<&'a [u32]> {
+        match self {
+            ParsedRef::Owned(_) => None,
+            ParsedRef::Compact {
+                sec_syms_off,
+                sec_syms_idx,
+                ..
+            } => {
+                let s = *sec_syms_off.get(sec)? as usize;
+                let e = *sec_syms_off.get(sec + 1)? as usize;
+                Some(&sec_syms_idx[s..e])
+            }
+        }
+    }
+
+    #[inline]
+    fn sec_local_syms(&self, sec: usize) -> Option<&'a [u32]> {
+        match self {
+            ParsedRef::Owned(_) => None,
+            ParsedRef::Compact {
+                sec_local_off,
+                sec_local_idx,
+                ..
+            } => {
+                let s = *sec_local_off.get(sec)? as usize;
+                let e = *sec_local_off.get(sec + 1)? as usize;
+                Some(&sec_local_idx[s..e])
+            }
+        }
+    }
+}
+
 struct LoadScratch {
     unit_sec_base: Vec<usize>,
-    live: Vec<bool>,
+    live_gen: Vec<u32>,
+    cur_live_gen: u32,
     section_offsets: Vec<usize>,
     section_addrs: Vec<usize>,
     sym_cache: Vec<(usize, usize, u8)>,
+    sym_gen: Vec<u32>,
+    cur_sym_gen: u32,
     eh_sections: Vec<(usize, usize)>,
     init_arrays: Vec<(u32, usize, usize, usize, usize)>,
     fini_arrays: Vec<(u32, usize, usize, usize, usize)>,
     got_map: IntMap<usize>,
     tpoff_got_map: IntMap<usize>,
     plt_map: IntMap<usize>,
+    sparse_live: Vec<u32>,
+    sparse_live_span: Vec<(usize, usize)>,
 }
 
 impl LoadScratch {
     fn new() -> Self {
         Self {
             unit_sec_base: Vec::new(),
-            live: Vec::new(),
+            live_gen: Vec::new(),
+            cur_live_gen: 0,
             section_offsets: Vec::new(),
             section_addrs: Vec::new(),
             sym_cache: Vec::new(),
+            sym_gen: Vec::new(),
+            cur_sym_gen: 0,
             eh_sections: Vec::new(),
             init_arrays: Vec::new(),
             fini_arrays: Vec::new(),
             got_map: IntMap::new(),
             tpoff_got_map: IntMap::new(),
             plt_map: IntMap::new(),
+            sparse_live: Vec::new(),
+            sparse_live_span: Vec::new(),
         }
     }
 
     fn reset(&mut self) {
         self.unit_sec_base.clear();
-        self.live.clear();
-        self.section_offsets.clear();
-        self.section_addrs.clear();
-        self.sym_cache.clear();
         self.eh_sections.clear();
         self.init_arrays.clear();
         self.fini_arrays.clear();
         self.got_map.clear();
         self.tpoff_got_map.clear();
         self.plt_map.clear();
+        self.sparse_live.clear();
+        self.sparse_live_span.clear();
+    }
+
+    fn next_live_gen(&mut self, total_secs: usize) -> u32 {
+        if self.live_gen.len() < total_secs {
+            self.live_gen.resize(total_secs, 0);
+        }
+        if self.section_offsets.len() < total_secs {
+            self.section_offsets.resize(total_secs, usize::MAX);
+        }
+        if self.section_addrs.len() < total_secs {
+            self.section_addrs.resize(total_secs, 0);
+        }
+        self.cur_live_gen = self.cur_live_gen.wrapping_add(1);
+        if self.cur_live_gen == 0 {
+            self.live_gen.fill(0);
+            self.cur_live_gen = 1;
+        }
+        self.cur_live_gen
+    }
+
+    fn next_sym_gen(&mut self, sym_len: usize) -> u32 {
+        if self.sym_gen.len() < sym_len {
+            self.sym_gen.resize(sym_len, 0);
+            self.sym_cache.resize(sym_len, (0, 0, 0));
+        }
+        self.cur_sym_gen = self.cur_sym_gen.wrapping_add(1);
+        if self.cur_sym_gen == 0 {
+            self.sym_gen.fill(0);
+            self.cur_sym_gen = 1;
+        }
+        self.cur_sym_gen
     }
 }
 
@@ -256,6 +528,9 @@ pub(crate) struct ParsedObject<'a> {
     pub extra_rela_secs: Vec<(u32, u32)>,
     pub rela_secs: Vec<u32>,
     pub groups: Vec<ParsedGroup<'a>>,
+    pub has_common: bool,
+    pub has_abs: bool,
+    pub eh_frame_sec: Option<u32>,
 }
 
 impl<'a> ParsedObject<'a> {
@@ -266,14 +541,6 @@ impl<'a> ParsedObject<'a> {
             return "";
         }
         read_cstr(self.shstrtab, off).unwrap_or("")
-    }
-
-    #[inline]
-    pub(crate) fn sym_name(&self, sym: &ParsedSymbol<'a>) -> &'a str {
-        if !sym.name.is_empty() || sym.name_off == 0 {
-            return sym.name;
-        }
-        read_cstr(self.strtab, sym.name_off as usize).unwrap_or("")
     }
 
     #[inline]
@@ -503,6 +770,8 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
     let mut symbols = Vec::new();
     let mut first_global = 0usize;
     let mut strtab_slice: &[u8] = &[];
+    let mut has_common = false;
+    let mut has_abs = false;
     if let Some(symtab_idx) = sections.iter().position(|s| s.kind == SHT_SYMTAB) {
         let symtab = &sections[symtab_idx];
         first_global = symtab.info as usize;
@@ -529,6 +798,10 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
             if shndx == SHN_XINDEX {
                 let table = shndx_sec.ok_or_else(|| elf_err("SHN_XINDEX without SHT_SYMTAB_SHNDX"))?;
                 shndx = read_u32(data, table.offset + idx * 4)?;
+            } else if shndx == SHN_COMMON {
+                has_common = true;
+            } else if shndx == SHN_ABS {
+                has_abs = true;
             }
             let name = if name_off == 0 || bind == STB_LOCAL {
                 ""
@@ -576,7 +849,11 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
     let mut rela_for_sec = vec![u32::MAX; sections.len()];
     let mut extra_rela_secs = Vec::new();
     let mut rela_secs = Vec::new();
+    let mut eh_frame_sec = None;
     for (sec_idx, sec) in sections.iter().enumerate() {
+        if sec.is_eh_frame && eh_frame_sec.is_none() {
+            eh_frame_sec = Some(sec_idx as u32);
+        }
         if sec.kind != SHT_RELA {
             continue;
         }
@@ -608,6 +885,9 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
         extra_rela_secs,
         rela_secs,
         groups,
+        has_common,
+        has_abs,
+        eh_frame_sec,
     })
 }
 
@@ -621,17 +901,44 @@ fn align_up(value: usize, align: usize) -> usize {
     }
 }
 
-pub(crate) struct LoadUnit<'a> {
-    pub bytes: &'a [u8],
-    pub parsed: &'a ParsedObject<'a>,
-    pub keep: Option<&'a [bool]>,
+#[inline]
+fn for_each_rela_in_slice<E>(data: &[u8], sec: &ParsedSection, mut f: impl FnMut(ParsedRela) -> Result<(), E>) -> Result<(), E> {
+    let count = sec.size / 24;
+    let slice = &data[sec.offset..sec.offset + count * 24];
+    for chunk in slice.as_chunks::<24>().0 {
+        let offset = u64::from_le_bytes(chunk[0..8].try_into().expect("u64")) as usize;
+        let info = u64::from_le_bytes(chunk[8..16].try_into().expect("u64"));
+        let addend = i64::from_le_bytes(chunk[16..24].try_into().expect("i64"));
+        f(ParsedRela {
+            offset,
+            sym_idx: (info >> 32) as usize,
+            r_type: (info & 0xffff_ffff) as u32,
+            addend,
+        })?;
+    }
+    Ok(())
 }
 
+pub(crate) struct LoadUnit<'a> {
+    pub bytes: &'a [u8],
+    pub parsed: ParsedRef<'a>,
+    pub live_secs: Option<&'a [u32]>,
+}
+
+#[inline]
 fn symbol_live(sym: &ParsedSymbol<'_>, live: &[bool]) -> bool {
     if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
         return true;
     }
     live.get(sym.shndx as usize).copied().unwrap_or(false)
+}
+
+#[inline]
+fn symbol_live_gen(sym: &ParsedSymbol<'_>, live_gen: &[u32], cur_gen: u32) -> bool {
+    if sym.shndx == SHN_UNDEF || sym.shndx >= SHN_LORESERVE {
+        return true;
+    }
+    live_gen.get(sym.shndx as usize).copied().unwrap_or(0) == cur_gen
 }
 
 fn write_dead_frame_pointer(r_type: u32, place: usize, write_place: usize) {
@@ -849,7 +1156,11 @@ impl ElfModule {
         let units: Vec<LoadUnit<'_>> = selected_bytes
             .iter()
             .zip(&selected_parsed)
-            .map(|(bytes, parsed)| LoadUnit { bytes, parsed, keep: None })
+            .map(|(bytes, parsed)| LoadUnit {
+                bytes,
+                parsed: ParsedRef::Owned(parsed),
+                live_secs: None,
+            })
             .collect();
         Self::load_units_ext(&units, shared_lib_paths, custom_symbols, false)
     }
@@ -862,7 +1173,11 @@ impl ElfModule {
         let units: Vec<LoadUnit<'_>> = objects
             .iter()
             .zip(&parsed)
-            .map(|(bytes, parsed)| LoadUnit { bytes, parsed, keep: None })
+            .map(|(bytes, parsed)| LoadUnit {
+                bytes,
+                parsed: ParsedRef::Owned(parsed),
+                live_secs: None,
+            })
             .collect();
         Self::load_units_ext(&units, &[], custom_symbols, false)
     }
@@ -875,7 +1190,11 @@ impl ElfModule {
         let units: Vec<LoadUnit<'_>> = objects
             .iter()
             .zip(&parsed)
-            .map(|(bytes, parsed)| LoadUnit { bytes, parsed, keep: None })
+            .map(|(bytes, parsed)| LoadUnit {
+                bytes,
+                parsed: ParsedRef::Owned(parsed),
+                live_secs: None,
+            })
             .collect();
         Self::load_units_ext(&units, &[], custom_symbols, true)
     }
@@ -894,46 +1213,59 @@ impl ElfModule {
             let s = path.to_str().ok_or_else(|| elf_err("non-utf8 shared library path"))?;
             shared_libs.push(SharedLib::open(s).map_err(elf_err)?);
         }
-        let parsed: Vec<&ParsedObject<'a>> = units.iter().map(|unit| unit.parsed).collect();
-        let objects: Vec<&[u8]> = units.iter().map(|unit| unit.bytes).collect();
         let mut scratch_guard = LoadScratchGuard::take();
         let scratch = scratch_guard.get_mut();
         let mut total_secs = 0usize;
-        for obj in &parsed {
+        for unit in units {
             scratch.unit_sec_base.push(total_secs);
-            total_secs += obj.sections.len();
+            total_secs += unit.parsed.sections().len();
         }
-        scratch.live.resize(total_secs, true);
-        let mut comdat_discarded_count = 0usize;
-        if parsed.iter().any(|obj| !obj.groups.is_empty()) {
-            let mut seen: StrSet<'a> = StrSet::new();
-            for (obj_idx, obj) in parsed.iter().enumerate() {
-                let base = scratch.unit_sec_base[obj_idx];
-                let n = obj.sections.len();
-                for group in &obj.groups {
-                    if !group.is_comdat || group.signature.is_empty() {
-                        continue;
+        let live_gen = scratch.next_live_gen(total_secs);
+        for (obj_idx, unit) in units.iter().enumerate() {
+            let base = scratch.unit_sec_base[obj_idx];
+            let secs = unit.parsed.sections();
+            if let Some(live_list) = unit.live_secs {
+                let span_start = scratch.sparse_live.len();
+                for &sec_u32 in live_list {
+                    let i = sec_u32 as usize;
+                    if i < secs.len() && secs[i].group.is_some() && scratch.live_gen[base + i] != live_gen {
+                        scratch.live_gen[base + i] = live_gen;
+                        scratch.sparse_live.push(sec_u32);
                     }
-                    if !seen.insert(group.signature) {
-                        for &member in &group.members {
-                            if member < n && scratch.live[base + member] {
-                                scratch.live[base + member] = false;
+                }
+                if let Some(eh) = unit.parsed.eh_frame_sec() {
+                    let i = eh as usize;
+                    if i < secs.len() && secs[i].group.is_some() && scratch.live_gen[base + i] != live_gen {
+                        scratch.live_gen[base + i] = live_gen;
+                        scratch.sparse_live.push(eh);
+                    }
+                }
+                scratch.sparse_live_span.push((span_start, scratch.sparse_live.len()));
+            } else {
+                for (i, sec) in secs.iter().enumerate() {
+                    if sec.group.is_some() {
+                        scratch.live_gen[base + i] = live_gen;
+                    }
+                }
+                scratch.sparse_live_span.push((usize::MAX, 0));
+            }
+        }
+        let mut comdat_discarded_count = 0usize;
+        if units.len() > 1 && units.iter().any(|u| u.parsed.has_groups()) {
+            let mut seen: StrSet<'a> = StrSet::new();
+            for (obj_idx, unit) in units.iter().enumerate() {
+                let base = scratch.unit_sec_base[obj_idx];
+                let n = unit.parsed.sections().len();
+                unit.parsed.for_each_comdat_group(|sig, members| {
+                    if !seen.insert(sig) {
+                        for &member in members {
+                            if member < n && scratch.live_gen[base + member] == live_gen {
+                                scratch.live_gen[base + member] = 0;
                                 comdat_discarded_count += 1;
                             }
                         }
                     }
-                }
-            }
-        }
-        for (obj_idx, unit) in units.iter().enumerate() {
-            let base = scratch.unit_sec_base[obj_idx];
-            for (i, sec) in unit.parsed.sections.iter().enumerate() {
-                if !scratch.live[base + i] {
-                    continue;
-                }
-                if sec.group.is_none() || (!sec.is_eh_frame && !unit.keep.is_none_or(|keep| keep.get(i).copied().unwrap_or(false))) {
-                    scratch.live[base + i] = false;
-                }
+                });
             }
         }
         let invoke_code = cached_invoke_trampoline();
@@ -946,85 +1278,125 @@ impl ElfModule {
         let mut tls_desc_need = 0usize;
         let mut has_tls = false;
         let mut has_tpoff32 = false;
-        let mut has_common = false;
+        let has_common = units.iter().any(|u| u.parsed.has_common());
         let mut sections_loaded = 0usize;
-        scratch.section_offsets.resize(total_secs, usize::MAX);
-        for (obj_idx, obj) in parsed.iter().enumerate() {
+        for (obj_idx, unit) in units.iter().enumerate() {
             let base = scratch.unit_sec_base[obj_idx];
-            if !has_common {
-                for sym in &obj.symbols[obj.first_global..] {
-                    if sym.shndx == SHN_COMMON && !sym.name.is_empty() {
-                        has_common = true;
-                        break;
+            let obj = &unit.parsed;
+            let raw = unit.bytes;
+            let secs = obj.sections();
+            let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+            let mut count_rela = |rela: ParsedRela| -> Result<(), JitError> {
+                match rela.r_type {
+                    R_X86_64_GOTPCREL
+                    | R_X86_64_GOTPCRELX
+                    | R_X86_64_REX_GOTPCRELX
+                    | R_X86_64_GOTPCREL64
+                    | R_X86_64_GOT32
+                    | R_X86_64_GOT64 => got_need += 1,
+                    R_X86_64_PLT32 | R_X86_64_PC32 => {
+                        plt_need += 1;
+                        got_need += 1;
                     }
-                }
-            }
-            let raw = objects[obj_idx];
-            for &rela_sec_idx in &obj.rela_secs {
-                let target_sec = obj.sections[rela_sec_idx as usize].info as usize;
-                if !scratch.live[base + target_sec] {
-                    continue;
-                }
-                let _: Result<(), JitError> = obj.for_each_rela_in_sec(raw, rela_sec_idx as usize, |rela| {
-                    match rela.r_type {
-                        R_X86_64_GOTPCREL
-                        | R_X86_64_GOTPCRELX
-                        | R_X86_64_REX_GOTPCRELX
-                        | R_X86_64_GOTPCREL64
-                        | R_X86_64_GOT32
-                        | R_X86_64_GOT64 => got_need += 1,
-                        R_X86_64_PLT32 | R_X86_64_PC32 => {
-                            plt_need += 1;
-                            got_need += 1;
-                        }
-                        R_X86_64_TLSGD | R_X86_64_TLSLD => {
-                            has_tls = true;
-                            tls_desc_need += 1;
-                        }
-                        R_X86_64_TPOFF32 => {
-                            has_tls = true;
-                            has_tpoff32 = true;
-                        }
-                        R_X86_64_GOTTPOFF => {
-                            has_tls = true;
-                            got_need += 1;
-                        }
-                        R_X86_64_TPOFF64 | R_X86_64_DTPOFF32 | R_X86_64_DTPOFF64 => {
-                            has_tls = true;
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                });
-            }
-            for (sec_idx, sec) in obj.sections.iter().enumerate() {
-                let Some(group) = sec.group else { continue };
-                if !scratch.live[base + sec_idx] {
-                    continue;
-                }
-                sections_loaded += 1;
-                match group {
-                    PermGroup::Rx => {
-                        rx_size = align_up(rx_size, sec.align);
-                        scratch.section_offsets[base + sec_idx] = rx_size;
-                        rx_size += sec.size.max(1);
-                    }
-                    PermGroup::Ro => {
-                        ro_size = align_up(ro_size, sec.align);
-                        scratch.section_offsets[base + sec_idx] = ro_size;
-                        let extra = if sec.is_eh_frame { 4 } else { 0 };
-                        ro_size += sec.size.max(1) + extra;
-                    }
-                    PermGroup::Rw => {
-                        rw_size = align_up(rw_size, sec.align);
-                        scratch.section_offsets[base + sec_idx] = rw_size;
-                        rw_size += sec.size.max(1);
-                    }
-                    PermGroup::Tls => {
+                    R_X86_64_TLSGD | R_X86_64_TLSLD => {
                         has_tls = true;
-                        tls_size = align_up(tls_size, sec.align);
-                        scratch.section_offsets[base + sec_idx] = tls_size;
-                        tls_size += sec.size.max(1);
+                        tls_desc_need += 1;
+                    }
+                    R_X86_64_TPOFF32 => {
+                        has_tls = true;
+                        has_tpoff32 = true;
+                    }
+                    R_X86_64_GOTTPOFF => {
+                        has_tls = true;
+                        got_need += 1;
+                    }
+                    R_X86_64_TPOFF64 | R_X86_64_DTPOFF32 | R_X86_64_DTPOFF64 => {
+                        has_tls = true;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            };
+            if sp_start != usize::MAX {
+                for sp_i in sp_start..sp_end {
+                    let sec_idx = scratch.sparse_live[sp_i] as usize;
+                    if scratch.live_gen[base + sec_idx] != live_gen {
+                        continue;
+                    }
+                    let _ = obj.for_each_section_rela(raw, sec_idx, &mut count_rela);
+                }
+                drop(count_rela);
+                for sp_i in sp_start..sp_end {
+                    let sec_idx = scratch.sparse_live[sp_i] as usize;
+                    if scratch.live_gen[base + sec_idx] != live_gen {
+                        continue;
+                    }
+                    let sec = &secs[sec_idx];
+                    let Some(group) = sec.group else { continue };
+                    sections_loaded += 1;
+                    match group {
+                        PermGroup::Rx => {
+                            rx_size = align_up(rx_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = rx_size;
+                            rx_size += sec.size.max(1);
+                        }
+                        PermGroup::Ro => {
+                            ro_size = align_up(ro_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = ro_size;
+                            let extra = if sec.is_eh_frame { 4 } else { 0 };
+                            ro_size += sec.size.max(1) + extra;
+                        }
+                        PermGroup::Rw => {
+                            rw_size = align_up(rw_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = rw_size;
+                            rw_size += sec.size.max(1);
+                        }
+                        PermGroup::Tls => {
+                            has_tls = true;
+                            tls_size = align_up(tls_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = tls_size;
+                            tls_size += sec.size.max(1);
+                        }
+                    }
+                }
+            } else {
+                for &rela_sec_idx in obj.rela_secs() {
+                    let target_sec = secs[rela_sec_idx as usize].info as usize;
+                    if scratch.live_gen[base + target_sec] != live_gen {
+                        continue;
+                    }
+                    let _ = obj.for_each_rela_in_sec(raw, rela_sec_idx as usize, &mut count_rela);
+                }
+                drop(count_rela);
+                for (sec_idx, sec) in secs.iter().enumerate() {
+                    let Some(group) = sec.group else { continue };
+                    if scratch.live_gen[base + sec_idx] != live_gen {
+                        continue;
+                    }
+                    sections_loaded += 1;
+                    match group {
+                        PermGroup::Rx => {
+                            rx_size = align_up(rx_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = rx_size;
+                            rx_size += sec.size.max(1);
+                        }
+                        PermGroup::Ro => {
+                            ro_size = align_up(ro_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = ro_size;
+                            let extra = if sec.is_eh_frame { 4 } else { 0 };
+                            ro_size += sec.size.max(1) + extra;
+                        }
+                        PermGroup::Rw => {
+                            rw_size = align_up(rw_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = rw_size;
+                            rw_size += sec.size.max(1);
+                        }
+                        PermGroup::Tls => {
+                            has_tls = true;
+                            tls_size = align_up(tls_size, sec.align);
+                            scratch.section_offsets[base + sec_idx] = tls_size;
+                            tls_size += sec.size.max(1);
+                        }
                     }
                 }
             }
@@ -1032,11 +1404,13 @@ impl ElfModule {
         let mut common_offsets: BTreeMap<&'a str, (usize, u64)> = BTreeMap::new();
         if has_common {
             let mut strong_defined: BTreeSet<&'a str> = BTreeSet::new();
-            for (obj_idx, obj) in parsed.iter().enumerate() {
+            for (obj_idx, unit) in units.iter().enumerate() {
+                let obj = &unit.parsed;
                 let base = scratch.unit_sec_base[obj_idx];
-                let live_slice = &scratch.live[base..base + obj.sections.len()];
-                for sym in &obj.symbols[obj.first_global..] {
-                    if !symbol_live(sym, live_slice) {
+                let live_slice = &scratch.live_gen[base..base + obj.sections().len()];
+                for sym_idx in obj.first_global()..obj.symbols_len() {
+                    let Some(sym) = obj.sym_at(sym_idx) else { continue };
+                    if !symbol_live_gen(&sym, live_slice, live_gen) {
                         continue;
                     }
                     if sym.bind == STB_GLOBAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_COMMON && !sym.name.is_empty() {
@@ -1045,8 +1419,13 @@ impl ElfModule {
                 }
             }
             let mut common_specs: BTreeMap<&'a str, (usize, u64)> = BTreeMap::new();
-            for obj in &parsed {
-                for sym in &obj.symbols {
+            for unit in units {
+                let obj = &unit.parsed;
+                if !obj.has_common() {
+                    continue;
+                }
+                for sym_idx in 0..obj.symbols_len() {
+                    let Some(sym) = obj.sym_at(sym_idx) else { continue };
                     if sym.shndx == SHN_COMMON && !sym.name.is_empty() && !strong_defined.contains(sym.name) {
                         let align = (sym.value as usize).max(1);
                         common_specs
@@ -1130,16 +1509,19 @@ impl ElfModule {
             std::ptr::copy_nonoverlapping(invoke_code.as_ptr(), rx_ptr, invoke_code.len());
         }
         let invoke_fn: extern "C" fn(*mut CallFrame) = unsafe { std::mem::transmute((rx_ptr as usize).wrapping_sub(rw_delta)) };
-        scratch.section_addrs.resize(total_secs, 0);
         let mut code_bytes = 0usize;
         let mut data_bytes = 0usize;
-        for (obj_idx, (obj, raw)) in parsed.iter().zip(objects.iter()).enumerate() {
+        for (obj_idx, unit) in units.iter().enumerate() {
             let base = scratch.unit_sec_base[obj_idx];
-            for (sec_idx, sec) in obj.sections.iter().enumerate() {
-                let Some(group) = sec.group else { continue };
-                if !scratch.live[base + sec_idx] {
-                    continue;
+            let secs = unit.parsed.sections();
+            let raw = unit.bytes;
+            let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+            let mut copy_sec = |sec_idx: usize| {
+                if scratch.live_gen[base + sec_idx] != live_gen {
+                    return;
                 }
+                let sec = &secs[sec_idx];
+                let Some(group) = sec.group else { return };
                 let off = scratch.section_offsets[base + sec_idx];
                 let dst = match group {
                     PermGroup::Rx => {
@@ -1191,11 +1573,33 @@ impl ElfModule {
                 if sec.is_fini_array && sec.size > 0 {
                     scratch.fini_arrays.push((sec.priority, obj_idx, sec_idx, exec_addr, sec.size));
                 }
+            };
+            if sp_start != usize::MAX {
+                let mut sp_i = sp_start;
+                while sp_i < sp_end {
+                    copy_sec(scratch.sparse_live[sp_i] as usize);
+                    sp_i += 1;
+                }
+            } else {
+                for sec_idx in 0..secs.len() {
+                    copy_sec(sec_idx);
+                }
             }
         }
         let rw_base = rw_ptr as usize;
-        let sym_cap_hint: usize = parsed.iter().map(|obj| obj.symbols.len()).sum();
-        let mut global_symbols: StrMap<'a, (ElfSymbolInfo, u8)> = StrMap::with_capacity(sym_cap_hint / 2 + 16);
+        let sym_cap_hint: usize = units
+            .iter()
+            .enumerate()
+            .map(|(obj_idx, unit)| {
+                let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+                if sp_start != usize::MAX {
+                    (sp_end - sp_start).saturating_mul(2)
+                } else {
+                    unit.parsed.symbols_len() / 2
+                }
+            })
+            .sum();
+        let mut global_symbols: StrMap<'a, (ElfSymbolInfo, u8)> = StrMap::with_capacity(sym_cap_hint + 16);
         for (&name, &(off, size)) in &common_offsets {
             if size > 0 {
                 unsafe {
@@ -1216,36 +1620,38 @@ impl ElfModule {
             );
         }
         let mut global_func_count = 0usize;
-        for (obj_idx, obj) in parsed.iter().enumerate() {
+        for (obj_idx, unit) in units.iter().enumerate() {
+            let obj = &unit.parsed;
             let base = scratch.unit_sec_base[obj_idx];
-            let n = obj.sections.len();
-            let live_secs = &scratch.live[base..base + n];
+            let n = obj.sections().len();
+            let live_slice = &scratch.live_gen[base..base + n];
             let sec_addrs = &scratch.section_addrs[base..base + n];
-            for sym in &obj.symbols[obj.first_global..] {
+            let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+            let mut register_sym = |sym: ParsedSymbol<'a>| -> Result<(), JitError> {
                 if (sym.bind != STB_GLOBAL && sym.bind != STB_WEAK)
                     || sym.shndx == SHN_UNDEF
                     || sym.shndx == SHN_COMMON
                     || sym.name.is_empty()
                 {
-                    continue;
+                    return Ok(());
                 }
-                if !symbol_live(sym, live_secs) {
-                    continue;
+                if !symbol_live_gen(&sym, live_slice, live_gen) {
+                    return Ok(());
                 }
                 let rank = if sym.bind == STB_GLOBAL { 2u8 } else { 1u8 };
                 let existing = global_symbols.get(sym.name).map(|&(_, r)| r);
                 if let Some(existing_rank) = existing
                     && (existing_rank >= 2 || (existing_rank == 1 && rank == 1))
                 {
-                    continue;
+                    return Ok(());
                 }
                 let addr = if sym.shndx == SHN_ABS {
                     sym.value as usize
                 } else {
-                    let base = *sec_addrs
+                    let sbase = *sec_addrs
                         .get(sym.shndx as usize)
                         .ok_or_else(|| elf_err("symbol section index out of bounds"))?;
-                    base.wrapping_add(sym.value as usize)
+                    sbase.wrapping_add(sym.value as usize)
                 };
                 if sym.kind == STT_FUNC && existing.is_none_or(|r| r == 0) {
                     global_func_count += 1;
@@ -1262,6 +1668,37 @@ impl ElfModule {
                         rank,
                     ),
                 );
+                Ok(())
+            };
+            if sp_start != usize::MAX && obj.sec_global_syms(0).is_some() {
+                for &sec_u32 in &scratch.sparse_live[sp_start..sp_end] {
+                    let sec_idx = sec_u32 as usize;
+                    if live_slice[sec_idx] != live_gen {
+                        continue;
+                    }
+                    if let Some(syms) = obj.sec_global_syms(sec_idx) {
+                        for &sym_idx in syms {
+                            if let Some(sym) = obj.sym_at(sym_idx as usize) {
+                                register_sym(sym)?;
+                            }
+                        }
+                    }
+                }
+                if obj.has_abs() {
+                    for sym_idx in obj.first_global()..obj.symbols_len() {
+                        if let Some(sym) = obj.sym_at(sym_idx)
+                            && sym.shndx == SHN_ABS
+                        {
+                            register_sym(sym)?;
+                        }
+                    }
+                }
+            } else {
+                for sym_idx in obj.first_global()..obj.symbols_len() {
+                    if let Some(sym) = obj.sym_at(sym_idx) {
+                        register_sym(sym)?;
+                    }
+                }
             }
         }
         let mut patch_table = if patchable {
@@ -1272,7 +1709,7 @@ impl ElfModule {
             None
         };
         let mut sec_to_stub: Vec<Vec<usize>> = if patchable {
-            parsed.iter().map(|obj| vec![0usize; obj.sections.len()]).collect()
+            units.iter().map(|u| vec![0usize; u.parsed.sections().len()]).collect()
         } else {
             Vec::new()
         };
@@ -1289,19 +1726,39 @@ impl ElfModule {
             for (name, updated, rank) in patched_globals {
                 global_symbols.insert(name, (updated, rank));
             }
-            for (obj_idx, obj) in parsed.iter().enumerate() {
+            for (obj_idx, unit) in units.iter().enumerate() {
+                let obj = &unit.parsed;
                 let base = scratch.unit_sec_base[obj_idx];
-                let live_slice = &scratch.live[base..base + obj.sections.len()];
-                for sym in &obj.symbols[obj.first_global..] {
+                let live_slice = &scratch.live_gen[base..base + obj.sections().len()];
+                let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+                let mut map_stub = |sym: ParsedSymbol<'a>| {
                     if matches!(sym.bind, STB_GLOBAL | STB_WEAK)
                         && sym.kind == STT_FUNC
                         && sym.value == 0
                         && sym.shndx != SHN_UNDEF
                         && sym.shndx < SHN_LORESERVE
-                        && symbol_live(sym, live_slice)
+                        && symbol_live_gen(&sym, live_slice, live_gen)
                         && let Some(&(info, _)) = global_symbols.get(sym.name)
                     {
                         sec_to_stub[obj_idx][sym.shndx as usize] = info.addr;
+                    }
+                };
+                if sp_start != usize::MAX && obj.sec_global_syms(0).is_some() {
+                    for &sec_u32 in &scratch.sparse_live[sp_start..sp_end] {
+                        let sec_idx = sec_u32 as usize;
+                        if let Some(syms) = obj.sec_global_syms(sec_idx) {
+                            for &sym_idx in syms {
+                                if let Some(sym) = obj.sym_at(sym_idx as usize) {
+                                    map_stub(sym);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for sym_idx in obj.first_global()..obj.symbols_len() {
+                        if let Some(sym) = obj.sym_at(sym_idx) {
+                            map_stub(sym);
+                        }
                     }
                 }
             }
@@ -1323,411 +1780,422 @@ impl ElfModule {
             slot_ptr as usize
         };
 
-        let LoadScratch {
-            unit_sec_base,
-            live: flat_live,
-            section_addrs: flat_addrs,
-            sym_cache,
-            eh_sections,
-            init_arrays,
-            fini_arrays,
-            got_map,
-            tpoff_got_map,
-            plt_map,
-            ..
-        } = scratch;
-        for (obj_idx, obj) in parsed.iter().enumerate() {
-            let raw = objects[obj_idx];
-            let base = unit_sec_base[obj_idx];
-            let n = obj.sections.len();
+        for (obj_idx, unit) in units.iter().enumerate() {
+            let obj = &unit.parsed;
+            let raw = unit.bytes;
+            let base = scratch.unit_sec_base[obj_idx];
+            let secs = obj.sections();
+            let n = secs.len();
+            let cur_sym_gen = scratch.next_sym_gen(obj.symbols_len());
+            let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+            let LoadScratch {
+                live_gen: flat_live,
+                section_addrs: flat_addrs,
+                sym_cache,
+                sym_gen,
+                got_map,
+                tpoff_got_map,
+                plt_map,
+                sparse_live,
+                ..
+            } = scratch;
             let obj_live = &flat_live[base..base + n];
             let obj_addrs = &flat_addrs[base..base + n];
-            sym_cache.clear();
-            sym_cache.resize(obj.symbols.len(), (0, 0, 0));
-            for &rela_sec_idx in &obj.rela_secs {
-                let target_section = obj.sections[rela_sec_idx as usize].info as usize;
-                if !obj_live[target_section] {
-                    continue;
-                }
+            let mut apply_target_rela = |target_section: usize, rela: ParsedRela| -> Result<(), JitError> {
                 let target_base = obj_addrs[target_section];
-                let target_sec = &obj.sections[target_section];
-                obj.for_each_rela_in_sec(raw, rela_sec_idx as usize, |rela| {
-                    if rela.r_type == R_X86_64_NONE {
-                        return Ok(());
-                    }
-                    if rela.offset >= target_sec.size {
-                        return Err(elf_err("relocation offset out of section bounds"));
-                    }
-                    let place = target_base + rela.offset;
-                    let write_place = if matches!(target_sec.group, Some(PermGroup::Rw | PermGroup::Tls)) {
-                        place
-                    } else {
-                        place.wrapping_add(rw_delta)
-                    };
-                    let sym = obj
-                        .symbols
-                        .get(rela.sym_idx)
-                        .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
-                    if target_sec.is_eh_frame && !symbol_live(sym, obj_live) {
-                        write_dead_frame_pointer(rela.r_type, place, write_place);
-                        relocs_applied += 1;
-                        return Ok(());
-                    }
-                    let cached = sym_cache[rela.sym_idx];
-                    let (mut sym_addr, is_external, tls_len) = if cached.2 != 0 {
-                        (cached.0, cached.2 == 2, cached.1)
-                    } else {
-                        let resolved = if sym.name == "_GLOBAL_OFFSET_TABLE_" {
-                            (got_base_addr, false, 0)
-                        } else {
-                            resolve_elf_symbol(
-                                sym,
-                                obj_addrs,
-                                &obj.sections,
-                                |name| global_symbols.get(name).map(|&(info, _)| info),
-                                custom_symbols,
-                                &shared_libs,
-                                &mut ext_cache,
-                            )?
-                        };
-                        sym_cache[rela.sym_idx] = (resolved.0, resolved.2, if resolved.1 { 2 } else { 1 });
-                        resolved
-                    };
-                    if patchable
-                        && !target_sec.is_eh_frame
-                        && sym.kind == STT_SECTION
-                        && sym.shndx < SHN_LORESERVE
-                        && matches!(rela.r_type, R_X86_64_PLT32 | R_X86_64_PC32)
-                    {
-                        let stub = sec_to_stub[obj_idx].get(sym.shndx as usize).copied().unwrap_or(0);
-                        if stub != 0 {
-                            sym_addr = stub;
-                        }
-                    }
-                    let mut get_got = |target_addr: usize| -> usize {
-                        if let Some(&slot) = got_map.get(target_addr as u64) {
-                            return slot;
-                        }
-                        let slot = alloc_got_word(target_addr);
-                        got_map.insert(target_addr as u64, slot);
-                        slot
-                    };
-                    let mut get_plt = |target_addr: usize| -> usize {
-                        if let Some(&stub) = plt_map.get(target_addr as u64) {
-                            return stub;
-                        }
-                        let got_slot = get_got(target_addr);
-                        let stub_ptr = unsafe { plt_ptr.add(plt_used * PLT_STUB_BYTES) };
-                        let stub_addr = (stub_ptr as usize).wrapping_sub(rw_delta);
-                        let buf = unsafe { std::slice::from_raw_parts_mut(stub_ptr, PLT_STUB_BYTES) };
-                        write_plt_stub(buf, stub_addr, got_slot);
-                        plt_used += 1;
-                        plt_map.insert(target_addr as u64, stub_addr);
-                        stub_addr
-                    };
-                    match rela.r_type {
-                        R_X86_64_64 => {
-                            let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_PC64 => {
-                            let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_32 => {
-                            let full = (sym_addr as i64).wrapping_add(rela.addend);
-                            let val = u32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: full,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_32S => {
-                            let full = (sym_addr as i64).wrapping_add(rela.addend);
-                            let val = i32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: full,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_SIZE32 => {
-                            let full = (sym.size as i64).wrapping_add(rela.addend);
-                            let val = u32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: full,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_SIZE64 => {
-                            let val = (sym.size as i64).wrapping_add(rela.addend) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_PC32 => {
-                            let raw_delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = if let Ok(v) = i32::try_from(raw_delta) {
-                                v
-                            } else if is_external && target_sec.flags & SHF_EXECINSTR != 0 {
-                                let stub = get_plt(sym_addr);
-                                let d = (stub as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                                i32::try_from(d).map_err(|_| JitError::RelocOutOfRange {
-                                    offset: rela.offset as u32,
-                                    delta: d,
-                                })?
-                            } else {
-                                return Err(JitError::RelocOutOfRange {
-                                    offset: rela.offset as u32,
-                                    delta: raw_delta,
-                                });
-                            };
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_PLT32 => {
-                            let target = if !is_external {
-                                let d = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                                if i32::try_from(d).is_ok() { sym_addr } else { get_plt(sym_addr) }
-                            } else {
-                                get_plt(sym_addr)
-                            };
-                            let delta = (target as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
-                            let slot_addr = get_got(sym_addr);
-                            let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_TLSGD => {
-                            let eng_id = tls_engine_id.ok_or_else(|| elf_err("TLSGD without TLS engine"))?;
-                            let desc_addr = if let Some(&existing) = tls_map.get(&(sym_addr, tls_len, is_external)) {
-                                existing
-                            } else {
-                                let desc_ptr = unsafe { ((rw_base + tls_desc_off) as *mut TlsDesc).add(tls_used) };
-                                let data_id = tls_used as u32;
-                                tls_used += 1;
-                                let desc = if is_external {
-                                    let tpoff = (sym_addr as isize).wrapping_sub(tp as isize);
-                                    TlsDesc {
-                                        engine_id: 0,
-                                        data_id: 0,
-                                        init_len: 0,
-                                        init_ptr: tpoff as usize as *const u8,
-                                    }
-                                } else {
-                                    TlsDesc {
-                                        engine_id: eng_id,
-                                        data_id,
-                                        init_len: tls_len as u32,
-                                        init_ptr: sym_addr as *const u8,
-                                    }
-                                };
-                                unsafe { desc_ptr.write(desc) };
-                                let addr = desc_ptr as usize;
-                                tls_map.insert((sym_addr, tls_len, is_external), addr);
-                                addr
-                            };
-                            let delta = (desc_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_TLSLD => {
-                            let eng_id = tls_engine_id.ok_or_else(|| elf_err("TLSLD without TLS engine"))?;
-                            let desc_addr = if let Some(existing) = tls_ld_desc {
-                                existing
-                            } else {
-                                let desc_ptr = unsafe { ((rw_base + tls_desc_off) as *mut TlsDesc).add(tls_used) };
-                                tls_used += 1;
-                                unsafe {
-                                    desc_ptr.write(TlsDesc {
-                                        engine_id: eng_id,
-                                        data_id: u32::MAX,
-                                        init_len: tls_size.max(1) as u32,
-                                        init_ptr: tls_base as *const u8,
-                                    });
-                                }
-                                let addr = desc_ptr as usize;
-                                tls_ld_desc = Some(addr);
-                                addr
-                            };
-                            let delta = (desc_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_DTPOFF32 => {
-                            let sym_off = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend);
-                            let val = i32::try_from(sym_off).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: sym_off,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_DTPOFF64 => {
-                            let val = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_16 => {
-                            let full = (sym_addr as i64).wrapping_add(rela.addend);
-                            let val = u16::try_from(full).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: full,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
-                            }
-                        }
-                        R_X86_64_PC16 => {
-                            let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i16::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
-                            }
-                        }
-                        R_X86_64_8 => {
-                            let full = (sym_addr as i64).wrapping_add(rela.addend);
-                            let val = u8::try_from(full).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta: full,
-                            })?;
-                            unsafe { *(write_place as *mut u8) = val };
-                        }
-                        R_X86_64_PC8 => {
-                            let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i8::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe { *(write_place as *mut u8) = val as u8 };
-                        }
-                        R_X86_64_GOTPCREL64 => {
-                            let slot_addr = get_got(sym_addr);
-                            let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_GOT32 => {
-                            let slot_addr = get_got(sym_addr);
-                            let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_GOT64 => {
-                            let slot_addr = get_got(sym_addr);
-                            let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_GOTOFF64 => {
-                            let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_GOTPC32 => {
-                            let delta = (got_base_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_GOTPC64 => {
-                            let val = (got_base_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
-                            }
-                        }
-                        R_X86_64_GOTTPOFF => {
-                            let tpoff = (sym_addr as i64).wrapping_sub(tp as i64);
-                            let slot_addr = if let Some(&slot) = tpoff_got_map.get(tpoff as u64) {
-                                slot
-                            } else {
-                                let slot = alloc_got_word(tpoff as usize);
-                                tpoff_got_map.insert(tpoff as u64, slot);
-                                slot
-                            };
-                            let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_TPOFF32 => {
-                            let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64);
-                            let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
-                                offset: rela.offset as u32,
-                                delta,
-                            })?;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
-                            }
-                        }
-                        R_X86_64_TPOFF64 => {
-                            let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
-                            }
-                        }
-                        other => {
-                            return Err(elf_err(format!("unsupported x86_64 ELF relocation type {other}")));
-                        }
-                    }
+                let target_sec = &secs[target_section];
+                if rela.r_type == R_X86_64_NONE {
+                    return Ok(());
+                }
+                if rela.offset >= target_sec.size {
+                    return Err(elf_err("relocation offset out of section bounds"));
+                }
+                let place = target_base + rela.offset;
+                let write_place = if matches!(target_sec.group, Some(PermGroup::Rw | PermGroup::Tls)) {
+                    place
+                } else {
+                    place.wrapping_add(rw_delta)
+                };
+                let sym = obj
+                    .sym_at(rela.sym_idx)
+                    .ok_or_else(|| elf_err("relocation symbol index out of bounds"))?;
+                if target_sec.is_eh_frame && !symbol_live_gen(&sym, obj_live, live_gen) {
+                    write_dead_frame_pointer(rela.r_type, place, write_place);
                     relocs_applied += 1;
-                    Ok(())
-                })?;
+                    return Ok(());
+                }
+                let (mut sym_addr, is_external, tls_len) = if sym_gen[rela.sym_idx] == cur_sym_gen {
+                    let cached = sym_cache[rela.sym_idx];
+                    (cached.0, cached.2 == 2, cached.1)
+                } else {
+                    let resolved = if sym.name == "_GLOBAL_OFFSET_TABLE_" {
+                        (got_base_addr, false, 0)
+                    } else {
+                        resolve_elf_symbol(
+                            &sym,
+                            obj_addrs,
+                            secs,
+                            |name| global_symbols.get(name).map(|&(info, _)| info),
+                            custom_symbols,
+                            &shared_libs,
+                            &mut ext_cache,
+                        )?
+                    };
+                    sym_gen[rela.sym_idx] = cur_sym_gen;
+                    sym_cache[rela.sym_idx] = (resolved.0, resolved.2, if resolved.1 { 2 } else { 1 });
+                    resolved
+                };
+                if patchable
+                    && !target_sec.is_eh_frame
+                    && sym.kind == STT_SECTION
+                    && sym.shndx < SHN_LORESERVE
+                    && matches!(rela.r_type, R_X86_64_PLT32 | R_X86_64_PC32)
+                {
+                    let stub = sec_to_stub[obj_idx].get(sym.shndx as usize).copied().unwrap_or(0);
+                    if stub != 0 {
+                        sym_addr = stub;
+                    }
+                }
+                let mut get_got = |target_addr: usize| -> usize {
+                    if let Some(&slot) = got_map.get(target_addr as u64) {
+                        return slot;
+                    }
+                    let slot = alloc_got_word(target_addr);
+                    got_map.insert(target_addr as u64, slot);
+                    slot
+                };
+                let mut get_plt = |target_addr: usize| -> usize {
+                    if let Some(&stub) = plt_map.get(target_addr as u64) {
+                        return stub;
+                    }
+                    let got_slot = get_got(target_addr);
+                    let stub_ptr = unsafe { plt_ptr.add(plt_used * PLT_STUB_BYTES) };
+                    let stub_addr = (stub_ptr as usize).wrapping_sub(rw_delta);
+                    let buf = unsafe { std::slice::from_raw_parts_mut(stub_ptr, PLT_STUB_BYTES) };
+                    write_plt_stub(buf, stub_addr, got_slot);
+                    plt_used += 1;
+                    plt_map.insert(target_addr as u64, stub_addr);
+                    stub_addr
+                };
+                match rela.r_type {
+                    R_X86_64_64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_PC64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_32 => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = u32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: full,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_32S => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = i32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: full,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_SIZE32 => {
+                        let full = (sym.size as i64).wrapping_add(rela.addend);
+                        let val = u32::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: full,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_SIZE64 => {
+                        let val = (sym.size as i64).wrapping_add(rela.addend) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_PC32 => {
+                        let raw_delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = if let Ok(v) = i32::try_from(raw_delta) {
+                            v
+                        } else if is_external && target_sec.flags & SHF_EXECINSTR != 0 {
+                            let stub = get_plt(sym_addr);
+                            let d = (stub as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                            i32::try_from(d).map_err(|_| JitError::RelocOutOfRange {
+                                offset: rela.offset as u32,
+                                delta: d,
+                            })?
+                        } else {
+                            return Err(JitError::RelocOutOfRange {
+                                offset: rela.offset as u32,
+                                delta: raw_delta,
+                            });
+                        };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_PLT32 => {
+                        let target = if !is_external {
+                            let d = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                            if i32::try_from(d).is_ok() { sym_addr } else { get_plt(sym_addr) }
+                        } else {
+                            get_plt(sym_addr)
+                        };
+                        let delta = (target as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                        let slot_addr = get_got(sym_addr);
+                        let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_TLSGD => {
+                        let eng_id = tls_engine_id.ok_or_else(|| elf_err("TLSGD without TLS engine"))?;
+                        let desc_addr = if let Some(&existing) = tls_map.get(&(sym_addr, tls_len, is_external)) {
+                            existing
+                        } else {
+                            let desc_ptr = unsafe { ((rw_base + tls_desc_off) as *mut TlsDesc).add(tls_used) };
+                            let data_id = tls_used as u32;
+                            tls_used += 1;
+                            let desc = if is_external {
+                                let tpoff = (sym_addr as isize).wrapping_sub(tp as isize);
+                                TlsDesc {
+                                    engine_id: 0,
+                                    data_id: 0,
+                                    init_len: 0,
+                                    init_ptr: tpoff as usize as *const u8,
+                                }
+                            } else {
+                                TlsDesc {
+                                    engine_id: eng_id,
+                                    data_id,
+                                    init_len: tls_len as u32,
+                                    init_ptr: sym_addr as *const u8,
+                                }
+                            };
+                            unsafe { desc_ptr.write(desc) };
+                            let addr = desc_ptr as usize;
+                            tls_map.insert((sym_addr, tls_len, is_external), addr);
+                            addr
+                        };
+                        let delta = (desc_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_TLSLD => {
+                        let eng_id = tls_engine_id.ok_or_else(|| elf_err("TLSLD without TLS engine"))?;
+                        let desc_addr = if let Some(existing) = tls_ld_desc {
+                            existing
+                        } else {
+                            let desc_ptr = unsafe { ((rw_base + tls_desc_off) as *mut TlsDesc).add(tls_used) };
+                            tls_used += 1;
+                            unsafe {
+                                desc_ptr.write(TlsDesc {
+                                    engine_id: eng_id,
+                                    data_id: u32::MAX,
+                                    init_len: tls_size.max(1) as u32,
+                                    init_ptr: tls_base as *const u8,
+                                });
+                            }
+                            let addr = desc_ptr as usize;
+                            tls_ld_desc = Some(addr);
+                            addr
+                        };
+                        let delta = (desc_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_DTPOFF32 => {
+                        let sym_off = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend);
+                        let val = i32::try_from(sym_off).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: sym_off,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_DTPOFF64 => {
+                        let val = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_16 => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = u16::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: full,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
+                        }
+                    }
+                    R_X86_64_PC16 => {
+                        let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i16::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 2);
+                        }
+                    }
+                    R_X86_64_8 => {
+                        let full = (sym_addr as i64).wrapping_add(rela.addend);
+                        let val = u8::try_from(full).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta: full,
+                        })?;
+                        unsafe { *(write_place as *mut u8) = val };
+                    }
+                    R_X86_64_PC8 => {
+                        let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i8::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe { *(write_place as *mut u8) = val as u8 };
+                    }
+                    R_X86_64_GOTPCREL64 => {
+                        let slot_addr = get_got(sym_addr);
+                        let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_GOT32 => {
+                        let slot_addr = get_got(sym_addr);
+                        let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_GOT64 => {
+                        let slot_addr = get_got(sym_addr);
+                        let val = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_GOTOFF64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(got_base_addr as i64) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_GOTPC32 => {
+                        let delta = (got_base_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_GOTPC64 => {
+                        let val = (got_base_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
+                        }
+                    }
+                    R_X86_64_GOTTPOFF => {
+                        let tpoff = (sym_addr as i64).wrapping_sub(tp as i64);
+                        let slot_addr = if let Some(&slot) = tpoff_got_map.get(tpoff as u64) {
+                            slot
+                        } else {
+                            let slot = alloc_got_word(tpoff as usize);
+                            tpoff_got_map.insert(tpoff as u64, slot);
+                            slot
+                        };
+                        let delta = (slot_addr as i64).wrapping_add(rela.addend).wrapping_sub(place as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_TPOFF32 => {
+                        let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64);
+                        let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
+                            offset: rela.offset as u32,
+                            delta,
+                        })?;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                        }
+                    }
+                    R_X86_64_TPOFF64 => {
+                        let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                        }
+                    }
+                    other => {
+                        return Err(elf_err(format!("unsupported x86_64 ELF relocation type {other}")));
+                    }
+                }
+                relocs_applied += 1;
+                Ok(())
+            };
+            if sp_start != usize::MAX {
+                for &sec_u32 in &sparse_live[sp_start..sp_end] {
+                    let target_section = sec_u32 as usize;
+                    if obj_live[target_section] != live_gen {
+                        continue;
+                    }
+                    obj.for_each_section_rela(raw, target_section, |rela| apply_target_rela(target_section, rela))?;
+                }
+            } else {
+                for &rela_sec_idx in obj.rela_secs() {
+                    let target_section = secs[rela_sec_idx as usize].info as usize;
+                    if obj_live[target_section] != live_gen {
+                        continue;
+                    }
+                    obj.for_each_rela_in_sec(raw, rela_sec_idx as usize, |rela| apply_target_rela(target_section, rela))?;
+                }
             }
         }
         if !dual_mode {
@@ -1736,41 +2204,44 @@ impl ElfModule {
             }
             arena.seal_rx(rx_ptr, rx_aligned)?;
         }
-        let eh_frames = if eh_sections.is_empty() {
+        let eh_frames = if scratch.eh_sections.is_empty() {
             Vec::new()
         } else {
-            vec![RegisteredEhFrames::register_sections(eh_sections)]
+            vec![RegisteredEhFrames::register_sections(&scratch.eh_sections)]
         };
         let mut sym_table: OwnedSymTable<ElfSymbolInfo> =
             OwnedSymTable::with_capacity(global_symbols.len() + 32, global_symbols.len() * 24 + 512);
         for (name, &(info, _)) in global_symbols.iter() {
             sym_table.insert(name, info);
         }
-        for (obj_idx, obj) in parsed.iter().enumerate() {
-            let obj_base = unit_sec_base[obj_idx];
-            let obj_addrs = &flat_addrs[obj_base..obj_base + obj.sections.len()];
-            let local_end = if obj.first_global > 0 {
-                obj.first_global
-            } else {
-                obj.symbols.len()
-            };
-            for sym in &obj.symbols[..local_end] {
+        for (obj_idx, unit) in units.iter().enumerate() {
+            let obj = &unit.parsed;
+            let obj_base = scratch.unit_sec_base[obj_idx];
+            let n = obj.sections().len();
+            let obj_live = &scratch.live_gen[obj_base..obj_base + n];
+            let obj_addrs = &scratch.section_addrs[obj_base..obj_base + n];
+            let (sp_start, sp_end) = scratch.sparse_live_span[obj_idx];
+            let mut insert_local = |sym: ParsedSymbol<'a>| {
                 if sym.bind != STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name_off == 0 {
-                    continue;
+                    return;
                 }
                 if sym.kind == STT_SECTION || sym.kind == STT_FILE {
-                    continue;
+                    return;
                 }
-                let name = obj.sym_name(sym);
+                let name = obj.sym_name_of(&sym);
                 if name.is_empty() || global_symbols.get(name).is_some() {
-                    continue;
+                    return;
                 }
                 let addr = if sym.shndx == SHN_ABS {
                     sym.value as usize
                 } else {
-                    let base = obj_addrs.get(sym.shndx as usize).copied().unwrap_or(0);
+                    let sidx = sym.shndx as usize;
+                    if obj_live.get(sidx).copied().unwrap_or(0) != live_gen {
+                        return;
+                    }
+                    let base = obj_addrs.get(sidx).copied().unwrap_or(0);
                     if base == 0 {
-                        continue;
+                        return;
                     }
                     base.wrapping_add(sym.value as usize)
                 };
@@ -1785,21 +2256,51 @@ impl ElfModule {
                         },
                     );
                 }
+            };
+            if sp_start != usize::MAX && obj.sec_local_syms(0).is_some() {
+                for &sec_u32 in &scratch.sparse_live[sp_start..sp_end] {
+                    let sec_idx = sec_u32 as usize;
+                    if obj_live[sec_idx] != live_gen {
+                        continue;
+                    }
+                    if let Some(syms) = obj.sec_local_syms(sec_idx) {
+                        for &sym_idx in syms {
+                            if let Some(sym) = obj.sym_at(sym_idx as usize) {
+                                insert_local(sym);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let local_end = if obj.first_global() > 0 {
+                    obj.first_global()
+                } else {
+                    obj.symbols_len()
+                };
+                for sym_idx in 0..local_end {
+                    if let Some(sym) = obj.sym_at(sym_idx) {
+                        insert_local(sym);
+                    }
+                }
             }
         }
 
-        init_arrays.sort_unstable_by_key(|&(prio, obj_idx, sec_idx, _, _)| (prio, obj_idx, sec_idx));
+        scratch
+            .init_arrays
+            .sort_unstable_by_key(|&(prio, obj_idx, sec_idx, _, _)| (prio, obj_idx, sec_idx));
         let mut init_fns_run = 0usize;
-        for &(_, _, _, addr, size) in init_arrays.iter() {
+        for &(_, _, _, addr, size) in scratch.init_arrays.iter() {
             for ptr in read_array_ptrs(addr, size) {
                 let func: extern "C" fn() = unsafe { std::mem::transmute(ptr) };
                 func();
                 init_fns_run += 1;
             }
         }
-        fini_arrays.sort_unstable_by_key(|&(prio, obj_idx, sec_idx, _, _)| (prio, obj_idx, sec_idx));
+        scratch
+            .fini_arrays
+            .sort_unstable_by_key(|&(prio, obj_idx, sec_idx, _, _)| (prio, obj_idx, sec_idx));
         let mut fini_fns = Vec::new();
-        for &(_, _, _, addr, size) in fini_arrays.iter() {
+        for &(_, _, _, addr, size) in scratch.fini_arrays.iter() {
             fini_fns.extend(read_array_ptrs(addr, size));
         }
 
@@ -1840,7 +2341,7 @@ impl ElfModule {
         let mut keep = vec![false; parsed.sections.len()];
         let mut target_global_funcs: Vec<(&str, usize, u64, u64)> = Vec::new();
         let mut filtered_eh_secs: Vec<usize> = Vec::new();
-        if let Some(filter) = changed_symbols {
+        let kept_secs: Vec<usize> = if let Some(filter) = changed_symbols {
             let mut worklist: Vec<usize> = Vec::with_capacity(16);
             let mut global_func_secs = vec![false; parsed.sections.len()];
             for sym in &parsed.symbols[parsed.first_global..] {
@@ -1886,8 +2387,10 @@ impl ElfModule {
                     Ok(())
                 });
             }
-            for (idx, sec) in parsed.sections.iter().enumerate() {
-                if sec.is_eh_frame && sec.group.is_some() {
+            if let Some(eh_u32) = parsed.eh_frame_sec {
+                let idx = eh_u32 as usize;
+                let sec = &parsed.sections[idx];
+                if sec.group.is_some() {
                     let mut has_ext64 = false;
                     let data = obj_bytes.get(sec.offset..sec.offset + sec.size).unwrap_or(&[]);
                     let mut pos = 0usize;
@@ -1903,16 +2406,24 @@ impl ElfModule {
                         pos += 4 + len;
                     }
                     if has_ext64 {
-                        keep[idx] = true;
+                        if !keep[idx] {
+                            keep[idx] = true;
+                            worklist.push(idx);
+                        }
                     } else {
                         filtered_eh_secs.push(idx);
                     }
                 }
             }
+            worklist.sort_unstable();
+            worklist.retain(|&i| parsed.sections[i].group.is_some());
+            worklist
         } else {
+            let mut all_kept = Vec::new();
             for (idx, sec) in parsed.sections.iter().enumerate() {
                 if sec.group.is_some() {
                     keep[idx] = true;
+                    all_kept.push(idx);
                 }
             }
             for sym in &parsed.symbols[parsed.first_global..] {
@@ -1925,7 +2436,8 @@ impl ElfModule {
                     target_global_funcs.push((sym.name, sym.shndx as usize, sym.value, sym.size));
                 }
             }
-        }
+            all_kept
+        };
         if target_global_funcs.is_empty() {
             return Ok(PatchReport::default());
         }
@@ -1936,12 +2448,7 @@ impl ElfModule {
         let mut sections_loaded = 0usize;
         let mut got_need = 0usize;
         let mut plt_need = 0usize;
-        let mut kept_secs: Vec<usize> = Vec::new();
-        for (sec_idx, sec) in parsed.sections.iter().enumerate() {
-            if !keep[sec_idx] || sec.group.is_none() {
-                continue;
-            }
-            kept_secs.push(sec_idx);
+        for &sec_idx in &kept_secs {
             let _: Result<(), JitError> = parsed.for_each_section_rela(obj_bytes, sec_idx, |rela| {
                 match rela.r_type {
                     R_X86_64_GOTPCREL
@@ -2005,10 +2512,8 @@ impl ElfModule {
         let mut section_write_addrs = vec![0usize; parsed.sections.len()];
         let mut eh_sections = Vec::new();
         let mut code_bytes = 0usize;
-        for (sec_idx, sec) in parsed.sections.iter().enumerate() {
-            if !keep[sec_idx] {
-                continue;
-            }
+        for &sec_idx in &kept_secs {
+            let sec = &parsed.sections[sec_idx];
             let Some(group) = sec.group else { continue };
             let off = offsets[sec_idx];
             let (dst_write, dst_exec) = match group {
