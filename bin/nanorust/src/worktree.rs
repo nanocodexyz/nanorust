@@ -15,6 +15,18 @@ pub const THREADS_MAX: usize = 48;
 pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
 const VALIDATE_CHUNK_ITEMS: usize = 64;
 const STAGE_FILES_CONCURRENT_MAX: usize = 32;
+const OUTPUT_STAMP_PLAIN: Stamp = Stamp {
+    size: 0,
+    mtime: 0,
+    inode: 1,
+    ctime: 0,
+};
+const OUTPUT_STAMP_RELOC: Stamp = Stamp {
+    size: 0,
+    mtime: 0,
+    inode: 2,
+    ctime: 0,
+};
 pub const INTERMEDIATE: [&str; 4] = ["build", "deps", "incremental", ".fingerprint"];
 pub const HASH_BYTES_PER_US: u128 = 2000;
 pub const LINK_US: u128 = 5;
@@ -349,13 +361,14 @@ pub fn record(
                     if executable {
                         let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
                     }
+                    let has_offsets = store.layout.offsets(&digest).is_file();
                     local.push((
                         *order,
                         Row {
                             kind: if executable { KIND_EXECUTABLE } else { KIND_OUTPUT },
                             path: relative.to_string_lossy().into_owned(),
                             digest,
-                            stamp: Stamp::ABSENT,
+                            stamp: if has_offsets { OUTPUT_STAMP_RELOC } else { OUTPUT_STAMP_PLAIN },
                         },
                     ));
                 }
@@ -596,10 +609,12 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
     let target = target_root(manifest);
     let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
     let ws_alias_ok = store.ws_alias_allowed(&ws_plain, None);
-    let can_prestage = ws_alias_ok && same_device(&store.layout.tmp(), &target);
+    let store_same_dev = same_device(&store.layout.tmp(), &target);
+    let mut local_stage_dir: Option<PathBuf> = None;
+    let mut created_target_for_stage = false;
 
-    let mut output_indices: Vec<usize> = Vec::new();
-    let mut input_indices: Vec<usize> = Vec::new();
+    let mut output_indices: Vec<usize> = Vec::with_capacity(64);
+    let mut input_indices: Vec<usize> = Vec::with_capacity(count);
     for index in 0..count {
         let kind = view.kind(index);
         if kind == KIND_OUTPUT || kind == KIND_EXECUTABLE {
@@ -608,9 +623,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             input_indices.push(index);
         }
     }
-    let mut plain_outputs: Vec<(usize, Digest, bool, Stamp)> = Vec::new();
+    let mut plain_outputs: Vec<(usize, Digest, bool, Stamp)> = Vec::with_capacity(output_indices.len());
     let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
-    if output_indices.len() < 8 {
+    if output_indices.len() < 4 {
         for &index in &output_indices {
             let digest = view.digest(index);
             let executable = view.kind(index) == KIND_EXECUTABLE;
@@ -619,14 +634,19 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
             if !meta.is_file() {
                 return None;
             }
-            if let Some(offsets) = store.read_offsets(&digest) {
+            let offsets = if view.stamp(index) == OUTPUT_STAMP_PLAIN {
+                None
+            } else {
+                store.read_offsets(&digest)
+            };
+            if let Some(offsets) = offsets {
                 relocated_outputs.push(RelocatedSpec {
                     index,
                     digest,
                     offsets,
                     len: meta.len(),
                     executable,
-                    staging: store.layout.tmp().join(temporary_name("wt-stage")),
+                    staging: PathBuf::new(),
                 });
             } else {
                 let mut blob_stamp = stamp_from_file_meta(&meta);
@@ -664,14 +684,19 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                             classify_failed.store(true, Ordering::Relaxed);
                             return (plain, relocated);
                         }
-                        if let Some(offsets) = store.read_offsets(&digest) {
+                        let offsets = if view.stamp(index) == OUTPUT_STAMP_PLAIN {
+                            None
+                        } else {
+                            store.read_offsets(&digest)
+                        };
+                        if let Some(offsets) = offsets {
                             relocated.push(RelocatedSpec {
                                 index,
                                 digest,
                                 offsets,
                                 len: meta.len(),
                                 executable,
-                                staging: store.layout.tmp().join(temporary_name("wt-stage")),
+                                staging: PathBuf::new(),
                             });
                         } else {
                             let mut blob_stamp = stamp_from_file_meta(&meta);
@@ -681,7 +706,7 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                     }
                 }));
             }
-            let mut plain_all = Vec::new();
+            let mut plain_all = Vec::with_capacity(output_indices.len());
             let mut relocated_all = Vec::new();
             for handle in handles {
                 if let Ok((p, r)) = handle.join() {
@@ -696,6 +721,27 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         }
         plain_outputs = classified.0;
         relocated_outputs = classified.1;
+    }
+    let stage_root = if !ws_alias_ok || relocated_outputs.is_empty() {
+        None
+    } else if store_same_dev {
+        Some(store.layout.tmp())
+    } else {
+        let existed = target.exists();
+        let candidate = target.join(temporary_name("wt-stage-dir"));
+        if fs::create_dir_all(&candidate).is_ok() {
+            created_target_for_stage = !existed;
+            local_stage_dir = Some(candidate.clone());
+            Some(candidate)
+        } else {
+            None
+        }
+    };
+    let can_prestage = stage_root.is_some();
+    if let Some(dir) = &stage_root {
+        for spec in &mut relocated_outputs {
+            spec.staging = dir.join(temporary_name("wt-stage"));
+        }
     }
     relocated_outputs.sort_by(|left, right| right.len.cmp(&left.len).then(left.index.cmp(&right.index)));
     if can_prestage && !relocated_outputs.is_empty() {
@@ -909,6 +955,12 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 let _ = fs::remove_file(&spec.staging);
             }
         }
+        if let Some(dir) = &local_stage_dir {
+            let _ = fs::remove_dir_all(dir);
+            if created_target_for_stage {
+                let _ = fs::remove_dir(&target);
+            }
+        }
         return None;
     }
 
@@ -982,7 +1034,13 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
         for spec in &relocated_outputs {
             let _ = fs::remove_file(&spec.staging);
         }
+        if let Some(dir) = &local_stage_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
         return None;
+    }
+    if let Some(dir) = &local_stage_dir {
+        let _ = fs::remove_dir_all(dir);
     }
     let mut restored = 0usize;
     for part in mat_parts {
@@ -1063,7 +1121,9 @@ pub fn restore_with_hint(plan: &Plan, store: &Store, ws: &Path, manifest: &Path,
                 let _ = fs::remove_file(&neutral_file);
             }
         });
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+        }
         entries.dedup_by(|left, right| left.0 == right.0);
         let _ = write_atomic(&plan.path, &journal::encode(&plan.environment, &entries), 0o644);
         let _ = neutral_handle.join();
