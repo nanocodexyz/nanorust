@@ -355,14 +355,11 @@ impl<'tcx> QueryCache<'tcx> {
         self.drop_glues.clear();
         self.has_meta.clear();
         self.vtables.clear();
-        self.signatures.clear();
         self.attrs.clear();
         self.fn_attrs.clear();
         self.fn_sig_info.clear();
         self.instance_mirs.clear();
-        self.erased_tys.clear();
         self.instantiated_tys.clear();
-        self.erased_consts.clear();
         self.lang_items.clear();
         self.item_names.clear();
         self.type_flags.clear();
@@ -378,6 +375,7 @@ pub struct CachePool<'tcx> {
     caches: std::sync::Mutex<Vec<QueryCache<'tcx>>>,
     shared: std::sync::Arc<SharedQueryCache<'tcx>>,
     lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
+    mono_info: std::sync::OnceLock<Option<std::sync::Arc<crate::monoprelower::MonoCrateInfo>>>,
     incremental: bool,
 }
 
@@ -398,8 +396,21 @@ impl<'tcx> CachePool<'tcx> {
             caches: std::sync::Mutex::new(Vec::new()),
             shared: std::sync::Arc::new(shared),
             lowered,
+            mono_info: std::sync::OnceLock::new(),
             incremental,
         }
+    }
+
+    pub fn mono_info(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        target: nanorust_backend::Target,
+        opt: nanorust_backend::OptLevel,
+    ) -> Option<std::sync::Arc<crate::monoprelower::MonoCrateInfo>> {
+        self.mono_info
+            .get_or_init(|| crate::monoprelower::crate_info(tcx, target, opt))
+            .as_ref()
+            .map(std::sync::Arc::clone)
     }
 
     pub fn shared(&self) -> std::sync::Arc<SharedQueryCache<'tcx>> {
@@ -433,7 +444,11 @@ impl<'tcx> CachePool<'tcx> {
 #[derive(Default)]
 pub struct LowerScratch<'tcx> {
     pub builder: nanorust_ir::FunctionBuilderScratch,
-    pub blocks: Vec<Block>,
+    pub blocks: Vec<Option<Block>>,
+    pub extra_trap_blocks: Vec<BasicBlock>,
+    pub reachable: Vec<bool>,
+    pub local_used: Vec<bool>,
+    pub field_checks: Vec<(rustc_middle::mir::Local, rustc_abi::FieldIdx)>,
     pub locals: Vec<crate::place::CPlace<'tcx>>,
     pub layouts: Vec<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub needs_addr: Vec<bool>,
@@ -468,7 +483,7 @@ pub struct ModuleCx<'tcx> {
     pub unwind: bool,
     pub base_features: u64,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
-    pub mono_hits: Vec<(FuncId, nanorust_backend::CompiledFunction)>,
+    pub mono_hits: Vec<crate::monoprelower::MonoHit>,
     pub mono_misses: Vec<(FuncId, nanorust_fncache::Key)>,
     pub mono_prelower: Option<crate::monoprelower::MonoConfig>,
     pub local_prefix: String,
@@ -477,6 +492,7 @@ pub struct ModuleCx<'tcx> {
     pub prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
     pub cache: std::cell::RefCell<QueryCache<'tcx>>,
     pub shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
+    pub pure_shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
     pub lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
 }
 
@@ -540,7 +556,8 @@ impl<'tcx> ModuleCx<'tcx> {
             Some(s) => s.prim_layouts,
             None => build_prim_layouts(tcx),
         };
-        Self::new_inner(tcx, cache, base_features, prim_layouts, shared, None)
+        let pure_shared = shared.clone();
+        Self::new_inner(tcx, cache, base_features, prim_layouts, shared, pure_shared, None)
     }
 
     pub fn new_with_pool(tcx: TyCtxt<'tcx>, pool: &CachePool<'tcx>, use_shared: bool) -> ModuleCx<'tcx> {
@@ -548,8 +565,9 @@ impl<'tcx> ModuleCx<'tcx> {
         let base_features = shared_ref.base_features;
         let prim_layouts = shared_ref.prim_layouts;
         let shared = (use_shared && !pool.incremental).then(|| pool.shared());
+        let pure_shared = use_shared.then(|| pool.shared());
         let lowered = pool.lowered();
-        Self::new_inner(tcx, pool.take(), base_features, prim_layouts, shared, lowered)
+        Self::new_inner(tcx, pool.take(), base_features, prim_layouts, shared, pure_shared, lowered)
     }
 
     fn new_inner(
@@ -558,6 +576,7 @@ impl<'tcx> ModuleCx<'tcx> {
         base_features: u64,
         prim_layouts: [Option<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>; PRIM_LAYOUTS_LEN],
         shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
+        pure_shared: Option<std::sync::Arc<SharedQueryCache<'tcx>>>,
         lowered: Option<std::sync::Arc<LoweredCache<'tcx>>>,
     ) -> ModuleCx<'tcx> {
         let lower_scratch = std::mem::take(&mut cache.lower_scratch);
@@ -594,6 +613,7 @@ impl<'tcx> ModuleCx<'tcx> {
             prim_layouts,
             cache: std::cell::RefCell::new(cache),
             shared,
+            pure_shared,
             lowered,
         }
     }
@@ -1092,14 +1112,14 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&mono) = self.cache.borrow().erased_tys.get(&ty) {
             return mono;
         }
-        if let Some(shared) = &self.shared
+        if let Some(shared) = &self.pure_shared
             && let Some(mono) = shared.erased_tys.get(&ty)
         {
             self.cache.borrow_mut().erased_tys.insert(ty, mono);
             return mono;
         }
         let mono = query(|| self.tcx.erase_and_anonymize_regions(ty));
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = &self.pure_shared {
             shared.erased_tys.insert(ty, mono);
         }
         self.cache.borrow_mut().erased_tys.insert(ty, mono);
@@ -1135,14 +1155,14 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(&mono) = self.cache.borrow().erased_consts.get(&value) {
             return mono;
         }
-        if let Some(shared) = &self.shared
+        if let Some(shared) = &self.pure_shared
             && let Some(mono) = shared.erased_consts.get(&value)
         {
             self.cache.borrow_mut().erased_consts.insert(value, mono);
             return mono;
         }
         let mono = query(|| self.tcx.erase_and_anonymize_regions(value));
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = &self.pure_shared {
             shared.erased_consts.insert(value, mono);
         }
         self.cache.borrow_mut().erased_consts.insert(value, mono);
@@ -1328,14 +1348,14 @@ impl<'tcx> ModuleCx<'tcx> {
         if let Some(sig) = self.cache.borrow().signatures.get(&key) {
             return Ok(sig.clone());
         }
-        if let Some(shared) = &self.shared
+        if let Some(shared) = &self.pure_shared
             && let Some(sig) = shared.signatures.get(&key)
         {
             self.cache.borrow_mut().signatures.insert(key, sig.clone());
             return Ok(sig);
         }
         let sig = crate::abi::signature(self.tcx, fn_abi)?;
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = &self.pure_shared {
             shared.signatures.insert(key, sig.clone());
         }
         self.cache.borrow_mut().signatures.insert(key, sig.clone());
@@ -1401,6 +1421,17 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 
     pub fn declare_instance(&mut self, instance: Instance<'tcx>, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
+        let summary = (linkage != Linkage::Import).then(|| self.fn_attr_summary(instance.def));
+        self.declare_instance_with_summary(instance, linkage, visibility, summary)
+    }
+
+    fn declare_instance_with_summary(
+        &mut self,
+        instance: Instance<'tcx>,
+        linkage: Linkage,
+        visibility: Visibility,
+        summary: Option<FnAttrSummary>,
+    ) -> R<FuncId> {
         let name = self.symbol_name_str(instance);
         if linkage == Linkage::Import
             && let Some(found) = self.names.get(name)
@@ -1418,14 +1449,44 @@ impl<'tcx> ModuleCx<'tcx> {
         let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
-        if linkage != Linkage::Import {
-            let summary = self.fn_attr_summary(instance.def);
+        if let Some(summary) = summary {
             let function = &mut self.module.funcs[id.index()];
             function.target_features = self.base_features | summary.features;
             function.inline = summary.inline;
             function.cold = summary.cold;
         }
         Ok(id)
+    }
+
+    fn declare_instance_deferred(
+        &mut self,
+        instance: Instance<'tcx>,
+        linkage: Linkage,
+        visibility: Visibility,
+        summary: FnAttrSummary,
+    ) -> R<FuncId> {
+        let name = self.symbol_name_str(instance);
+        let sig = Signature {
+            call_conv: CallConv::C,
+            params: Vec::new(),
+            returns: Vec::new(),
+            variadic: None,
+        };
+        let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
+        self.instances.insert(instance, id);
+        self.set_func_origin(id, FuncOrigin::Instance(instance));
+        let function = &mut self.module.funcs[id.index()];
+        function.target_features = self.base_features | summary.features;
+        function.inline = summary.inline;
+        function.cold = summary.cold;
+        Ok(id)
+    }
+
+    fn complete_instance_sig(&mut self, id: FuncId, instance: Instance<'tcx>) -> R<()> {
+        let fn_abi = self.fn_abi(instance);
+        let sig = self.signature_of(fn_abi)?;
+        self.module.funcs[id.index()].sig = sig;
+        Ok(())
     }
 
     pub fn get_func(&mut self, instance: Instance<'tcx>) -> R<FuncId> {
@@ -1470,57 +1531,73 @@ impl<'tcx> ModuleCx<'tcx> {
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
         self.instances.reserve(items.len());
         self.names.reserve(items.len());
+        self.module.funcs.reserve(items.len());
         let mut naked: Vec<usize> = Vec::new();
+        let mono_cfg = self.mono_prelower.take();
+        let mut fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)> = Vec::with_capacity(items.len());
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
                 let summary = self.fn_attr_summary(instance.def);
                 let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                 if summary.naked {
-                    self.declare_instance(*instance, Linkage::Import, Visibility::Default)?;
+                    self.declare_instance_with_summary(*instance, Linkage::Import, Visibility::Default, None)?;
                     naked.push(index);
                     continue;
                 }
-                self.declare_instance(*instance, linkage, visibility)?;
+                let id = if mono_cfg.is_some() {
+                    self.declare_instance_deferred(*instance, linkage, visibility, summary)?
+                } else {
+                    self.declare_instance_with_summary(*instance, linkage, visibility, Some(summary))?
+                };
+                fn_meta.push((index, id, linkage, visibility, summary));
             }
         }
         static SURVEY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
         let survey = SURVEY.get_or_init(|| std::env::var_os("NANORUST_SURVEY"));
         let mut first_error: Option<Unsupported> = None;
+        let mut mono_hit_mask: Vec<bool> = Vec::new();
+        let mut mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>> = Vec::new();
+        if let Some(cfg) = mono_cfg.as_ref() {
+            mono_hit_mask.resize(items.len(), false);
+            mono_miss_keys.resize(items.len(), None);
+            for &(index, func, linkage, visibility, summary) in &fn_meta {
+                if let MonoItem::Fn(instance) = &items[index].0 {
+                    if let Some(key) = crate::monoprelower::mono_key(self, *instance, summary, linkage, visibility, cfg.prefix()) {
+                        if let Some(hit) = crate::monoprelower::try_hit(self, cfg, func, key)? {
+                            self.mono_hits.push(hit);
+                            mono_hit_mask[index] = true;
+                            continue;
+                        }
+                        mono_miss_keys[index] = Some((func, key));
+                    }
+                    self.complete_instance_sig(func, *instance)?;
+                }
+            }
+        }
         for (index, (item, data)) in items.iter().enumerate() {
             match item {
                 MonoItem::Fn(instance) => {
+                    if !mono_hit_mask.is_empty() && mono_hit_mask[index] {
+                        continue;
+                    }
                     let lowered = if !naked.is_empty() && naked.binary_search(&index).is_ok() {
                         let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
                         crate::asm::lower_naked(self, *instance, linkage, visibility)
-                    } else if let Some(cfg) = self.mono_prelower.take() {
-                        let summary = self.fn_attr_summary(instance.def);
-                        let (linkage, visibility) = map_linkage(data.linkage, data.visibility)?;
-                        let lowered =
-                            if let Some(key) = crate::monoprelower::mono_key(self, *instance, summary, linkage, visibility, cfg.prefix) {
-                                let func = self.get_func(*instance)?;
-                                if let Some(compiled) = crate::monoprelower::try_hit(self, &cfg.store, func, key)? {
-                                    self.mono_hits.push((func, compiled));
-                                    Ok(())
-                                } else {
-                                    let res = crate::lower::lower_fn(self, *instance);
-                                    if res.is_ok() {
-                                        self.mono_misses.push((func, key));
-                                    }
-                                    res
-                                }
-                            } else {
-                                crate::lower::lower_fn(self, *instance)
-                            };
-                        self.mono_prelower = Some(cfg);
-                        lowered
                     } else {
-                        crate::lower::lower_fn(self, *instance)
+                        let res = crate::lower::lower_fn(self, *instance);
+                        if res.is_ok()
+                            && let Some(Some((func, key))) = mono_miss_keys.get(index)
+                        {
+                            self.mono_misses.push((*func, *key));
+                        }
+                        res
                     };
                     let Err(error) = lowered else {
                         continue;
                     };
                     let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
                     let Some(path) = survey else {
+                        self.mono_prelower = mono_cfg;
                         return Err(error);
                     };
                     survey_record(path, &error.0);
@@ -1533,6 +1610,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 MonoItem::GlobalAsm(_) => return unsupported("global_asm!"),
             }
         }
+        self.mono_prelower = mono_cfg;
         if let Some(error) = first_error {
             return Err(error);
         }

@@ -27,8 +27,9 @@ pub struct NanoModule {
     pub lower_only: bool,
     pub codegen: bool,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
-    pub mono_hits: Vec<(nanorust_ir::FuncId, nanorust_backend::CompiledFunction)>,
+    pub mono_hits: Vec<crate::monoprelower::MonoHit>,
     pub mono_misses: Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>,
+    pub local_crate_suffix: Option<String>,
     pub threads: usize,
     pub optimized: bool,
     pub merged_sections: bool,
@@ -136,6 +137,18 @@ fn new_module(
     if crate::gate::active() {
         crate::gate::report_names(tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).as_str(), &module);
     }
+    let is_v0 = matches!(
+        tcx.sess.opts.cg.symbol_mangling_version,
+        Some(rustc_session::config::SymbolManglingVersion::V0) | None
+    );
+    let local_crate_suffix = is_v0
+        .then(|| {
+            crate::monoprelower::v0_crate_suffix(
+                tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).as_str(),
+                tcx.stable_crate_id(rustc_span::def_id::LOCAL_CRATE).as_u64(),
+            )
+        })
+        .flatten();
     NanoModule {
         module,
         target,
@@ -146,6 +159,7 @@ fn new_module(
         precompiled,
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
+        local_crate_suffix,
         threads: 1,
         optimized: false,
         merged_sections: false,
@@ -156,7 +170,7 @@ pub const LOWER_SHARD_SIZE: usize = 16 * 1024;
 pub const LOWER_SHARDS_MAX: usize = 64;
 pub const CANARY_SHARD_KEEPS_LOCAL: &str = "lower-shard-keeps-local";
 
-type MonoHits = Vec<(nanorust_ir::FuncId, nanorust_backend::CompiledFunction)>;
+type MonoHits = Vec<crate::monoprelower::MonoHit>;
 type MonoMisses = Vec<(nanorust_ir::FuncId, nanorust_fncache::Key)>;
 type Lowered = Result<
     (
@@ -204,13 +218,15 @@ fn shard_ranges(items: &[(MonoItem<'_>, MonoItemData)]) -> Vec<std::ops::Range<u
     ranges
 }
 
-fn warm_queries<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)]) {
+fn warm_queries<'tcx>(tcx: TyCtxt<'tcx>, items: &[(MonoItem<'tcx>, MonoItemData)], mono_active: bool) {
     rustc_data_structures::sync::par_for_each_in(items, |(item, _)| {
         if let MonoItem::Fn(instance) = item {
             let _ = tcx.symbol_name(*instance);
             let _ = tcx.codegen_instance_attrs(instance.def);
-            let _ = tcx.instance_mir(instance.def);
-            let _ = crate::module::LayoutCx(tcx).fn_abi_of_instance(*instance, rustc_middle::ty::List::empty());
+            if !mono_active || instance.def_id().is_local() {
+                let _ = tcx.instance_mir(instance.def);
+                let _ = crate::module::LayoutCx(tcx).fn_abi_of_instance(*instance, rustc_middle::ty::List::empty());
+            }
         }
     });
 }
@@ -225,13 +241,15 @@ fn opt_level_of(tcx: TyCtxt<'_>) -> OptLevel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_shard<'tcx>(
     tcx: TyCtxt<'tcx>,
     items: &[(MonoItem<'tcx>, MonoItemData)],
     shard: usize,
-    shards: usize,
     primary: bool,
     pool: Option<&CachePool<'tcx>>,
+    mono_info: Option<std::sync::Arc<crate::monoprelower::MonoCrateInfo>>,
+    cgu_local_or_hidden: Option<std::sync::Arc<rustc_data_structures::fx::FxHashSet<String>>>,
 ) -> Lowered {
     let start = std::time::Instant::now();
     let queries_before = crate::module::query_nanos();
@@ -243,9 +261,14 @@ fn lower_shard<'tcx>(
     if shard > 0 {
         mcx.local_prefix = format!("s{shard}.");
     }
-    let opt = opt_level_of(tcx);
-    let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
-    mcx.mono_prelower = crate::monoprelower::active(tcx, target, opt, shards);
+    mcx.mono_prelower = mono_info.and_then(|crate_info| {
+        let (store, _) = crate::fncache::open_mono_store()?;
+        Some(crate::monoprelower::MonoConfig {
+            store,
+            crate_info,
+            cgu_local_or_hidden,
+        })
+    });
     let result = mcx.lower_items(items, primary && shard == 0);
     let queries = crate::module::query_nanos().saturating_sub(queries_before);
     let module = std::mem::replace(&mut mcx.module, Module::new());
@@ -266,15 +289,56 @@ fn lower_shard<'tcx>(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 fn merge_shards(
     parts: Vec<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>)>,
-) -> Result<(Module, std::collections::BTreeMap<String, nanorust_backend::Precompiled>), String> {
+    shard_hits: Vec<MonoHits>,
+    shard_misses: Vec<MonoMisses>,
+) -> Result<
+    (
+        Module,
+        std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+        MonoHits,
+        MonoMisses,
+    ),
+    String,
+> {
     let mut modules = Vec::with_capacity(parts.len());
     let mut precompiled = std::collections::BTreeMap::new();
     let mut promoted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut named_hits: Vec<(
+        String,
+        nanorust_backend::CompiledFunction,
+        nanorust_fncache::Key,
+        nanorust_fncache::Key,
+        Vec<(usize, bool, String)>,
+        Option<(bool, String)>,
+    )> = Vec::new();
+    let mut named_misses: Vec<(String, nanorust_fncache::Key)> = Vec::new();
     static KEEPS_LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keeps_local = *KEEPS_LOCAL.get_or_init(|| std::env::var("NANORUST_CANARY").is_ok_and(|name| name == CANARY_SHARD_KEEPS_LOCAL));
-    for (mut module, helpers) in parts {
+    for (((mut module, helpers), hits), misses) in parts.into_iter().zip(shard_hits).zip(shard_misses) {
+        for hit in hits {
+            let func_name = module.func(hit.func).name.clone();
+            let mut reloc_names = Vec::with_capacity(hit.code.relocs.len());
+            for (ridx, reloc) in hit.code.relocs.iter().enumerate() {
+                if let nanorust_backend::CodeTarget::Symbol(sym) = reloc.target {
+                    match sym {
+                        nanorust_ir::SymbolRef::Func(id) => reloc_names.push((ridx, true, module.func(id).name.clone())),
+                        nanorust_ir::SymbolRef::Data(id) => reloc_names.push((ridx, false, module.data(id).name.clone())),
+                    }
+                }
+            }
+            let pers_name = match hit.code.personality {
+                Some(nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Func(id))) => Some((true, module.func(id).name.clone())),
+                Some(nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Data(id))) => Some((false, module.data(id).name.clone())),
+                _ => None,
+            };
+            named_hits.push((func_name, hit.code, hit.code_key, hit.link_key, reloc_names, pers_name));
+        }
+        for (id, key) in misses {
+            named_misses.push((module.func(id).name.clone(), key));
+        }
         if keeps_local {
             modules.push(module);
             precompiled.extend(helpers);
@@ -288,11 +352,11 @@ fn merge_shards(
             function.linkage = nanorust_ir::Linkage::Export;
             promoted.insert(function.name.clone());
         }
-        for data in module
-            .datas
-            .iter_mut()
-            .filter(|data| data.linkage == nanorust_ir::Linkage::Local && !data.name.starts_with(crate::constant::ALLOC_NAME_PREFIX))
-        {
+        for data in module.datas.iter_mut().filter(|data| {
+            data.linkage == nanorust_ir::Linkage::Local
+                && !data.name.starts_with(crate::constant::ALLOC_NAME_PREFIX)
+                && !data.name.starts_with(crate::monoprelower::MONO_LOCAL_PREFIX)
+        }) {
             data.linkage = nanorust_ir::Linkage::Export;
             promoted.insert(data.name.clone());
         }
@@ -308,7 +372,67 @@ fn merge_shards(
         data.linkage = nanorust_ir::Linkage::Local;
         data.visibility = nanorust_ir::Visibility::Default;
     }
-    Ok((module, precompiled))
+    let mut mono_hits = Vec::with_capacity(named_hits.len());
+    let mut mono_misses = Vec::with_capacity(named_misses.len());
+    if !named_hits.is_empty() || !named_misses.is_empty() {
+        let func_map: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::FuncId> = module
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.as_str(), nanorust_ir::FuncId::new(i)))
+            .collect();
+        let data_map: rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::DataId> = module
+            .datas
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.as_str(), nanorust_ir::DataId::new(i)))
+            .collect();
+        for (func_name, mut code, code_key, link_key, reloc_names, pers_name) in named_hits {
+            let Some(&new_func) = func_map.get(func_name.as_str()) else {
+                continue;
+            };
+            let mut ok = true;
+            for (ridx, is_func, name) in reloc_names {
+                let target = if is_func {
+                    func_map.get(name.as_str()).map(|&id| nanorust_ir::SymbolRef::Func(id))
+                } else {
+                    data_map.get(name.as_str()).map(|&id| nanorust_ir::SymbolRef::Data(id))
+                };
+                if let Some(sym) = target {
+                    code.relocs[ridx].target = nanorust_backend::CodeTarget::Symbol(sym);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && let Some((is_func, name)) = pers_name {
+                let target = if is_func {
+                    func_map.get(name.as_str()).map(|&id| nanorust_ir::SymbolRef::Func(id))
+                } else {
+                    data_map.get(name.as_str()).map(|&id| nanorust_ir::SymbolRef::Data(id))
+                };
+                if let Some(sym) = target {
+                    code.personality = Some(nanorust_backend::CodeTarget::Symbol(sym));
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                mono_hits.push(crate::monoprelower::MonoHit {
+                    func: new_func,
+                    code,
+                    code_key,
+                    link_key,
+                });
+            }
+        }
+        for (func_name, key) in named_misses {
+            if let Some(&new_func) = func_map.get(func_name.as_str()) {
+                mono_misses.push((new_func, key));
+            }
+        }
+    }
+    Ok((module, precompiled, mono_hits, mono_misses))
 }
 
 fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
@@ -324,46 +448,83 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let items = cgu.items_in_deterministic_order(tcx);
     let estimate: u64 = items.iter().map(|(_, data)| data.size_estimate as u64).sum();
     let ranges = shard_ranges(&items);
+    let opt = opt_level_of(tcx);
+    let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+    let local_pool = (pool.is_none() && ranges.len() > 1).then(|| CachePool::new(tcx));
+    let active_pool = pool.or(local_pool.as_ref());
+    let mono_info = match active_pool {
+        Some(p) => p.mono_info(tcx, target, opt),
+        None => crate::monoprelower::crate_info(tcx, target, opt),
+    };
+    let mono_active = mono_info.is_some();
     let warm_us = if !in_parallel && ranges.len() == 1 && items.len() >= 16 && frontend_threads(tcx) > 1 {
         let start = std::time::Instant::now();
-        warm_queries(tcx, &items);
+        warm_queries(tcx, &items, mono_active);
         start.elapsed().as_micros() as u64
     } else {
         0
     };
-    let local_pool = (pool.is_none() && ranges.len() > 1).then(|| CachePool::new(tcx));
-    let active_pool = pool.or(local_pool.as_ref());
     let start = std::time::Instant::now();
     let shard_count = ranges.len();
+    let cgu_local_or_hidden = (shard_count > 1 && mono_active).then(|| {
+        let mut set = rustc_data_structures::fx::FxHashSet::default();
+        for (item, data) in &items {
+            if matches!(
+                crate::module::map_linkage(data.linkage, data.visibility),
+                Ok((nanorust_ir::Linkage::Local, _)) | Ok((_, nanorust_ir::Visibility::Hidden))
+            ) {
+                match item {
+                    MonoItem::Fn(instance) => {
+                        set.insert(tcx.symbol_name(*instance).name.to_owned());
+                    }
+                    MonoItem::Static(def_id) => {
+                        set.insert(tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, *def_id)).name.to_owned());
+                    }
+                    MonoItem::GlobalAsm(_) => {}
+                }
+            }
+        }
+        std::sync::Arc::new(set)
+    });
     let lowered: Vec<Lowered> = if shard_count == 1 {
-        vec![lower_shard(tcx, &items, 0, shard_count, primary, active_pool)]
+        vec![lower_shard(tcx, &items, 0, primary, active_pool, mono_info.clone(), None)]
     } else {
         rustc_data_structures::sync::par_map(ranges.into_iter().enumerate().collect::<Vec<_>>(), |(shard, range)| {
-            lower_shard(tcx, &items[range], shard, shard_count, primary, active_pool)
+            lower_shard(
+                tcx,
+                &items[range],
+                shard,
+                primary,
+                active_pool,
+                mono_info.clone(),
+                cgu_local_or_hidden.clone(),
+            )
         })
     };
     let mut parts = Vec::with_capacity(lowered.len());
-    let (mut mono_hits, mut mono_misses) = (Vec::new(), Vec::new());
+    let mut shard_hits = Vec::with_capacity(lowered.len());
+    let mut shard_misses = Vec::with_capacity(lowered.len());
     let (mut shard_nanos, mut query_nanos) = (0u64, 0u64);
     for part in lowered {
         match part {
             Ok((module, precompiled, hits, misses, nanos, queries)) => {
                 shard_nanos += nanos;
                 query_nanos += queries.min(nanos);
-                if shard_count == 1 {
-                    mono_hits = hits;
-                    mono_misses = misses;
-                }
                 parts.push((module, precompiled));
+                shard_hits.push(hits);
+                shard_misses.push(misses);
             }
             Err(error) => tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0)),
         }
     }
     let shards = parts.len();
-    let (module, precompiled) = if shards == 1 {
-        parts.pop().expect("one shard")
+    let (module, precompiled, mono_hits, mono_misses) = if shards == 1 {
+        let (module, precompiled) = parts.pop().expect("one shard");
+        let hits = shard_hits.pop().expect("one shard");
+        let misses = shard_misses.pop().expect("one shard");
+        (module, precompiled, hits, misses)
     } else {
-        merge_shards(parts).unwrap_or_else(|error| tcx.dcx().fatal(error))
+        merge_shards(parts, shard_hits, shard_misses).unwrap_or_else(|error| tcx.dcx().fatal(error))
     };
     if components() {
         let threads = shards.min(frontend_threads(tcx)).max(1) as u64;
@@ -379,6 +540,7 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let mut out = new_module(tcx, module, precompiled);
     out.mono_hits = mono_hits;
     out.mono_misses = mono_misses;
+    out.local_crate_suffix = mono_info.and_then(|info| info.local_crate_suffix.clone());
     out
 }
 
@@ -523,6 +685,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     &module.precompiled,
                     std::mem::take(&mut module.mono_hits),
                     std::mem::take(&mut module.mono_misses),
+                    module.local_crate_suffix.as_deref(),
                     crate::fncache::CompileOptions {
                         target: module.target,
                         opt: module.opt,
@@ -589,7 +752,14 @@ pub(crate) fn merge_for_lto(
     let Some(first) = parts.first() else {
         return Err("nanorust: -C lto without modules".to_string());
     };
-    let (target, opt, dump, lower_only, codegen) = (first.target, first.opt, first.dump.clone(), first.lower_only, first.codegen);
+    let (target, opt, dump, lower_only, codegen, local_crate_suffix) = (
+        first.target,
+        first.opt,
+        first.dump.clone(),
+        first.lower_only,
+        first.codegen,
+        first.local_crate_suffix.clone(),
+    );
     let threads = lto_threads();
     since_start("crate modules lowered");
     let mut precompiled = std::collections::BTreeMap::new();
@@ -646,6 +816,7 @@ pub(crate) fn merge_for_lto(
             precompiled,
             mono_hits: Vec::new(),
             mono_misses: Vec::new(),
+            local_crate_suffix,
             threads: thin_threads,
             optimized: true,
             merged_sections: false,
@@ -714,6 +885,7 @@ pub(crate) fn merge_for_lto(
         precompiled,
         mono_hits: Vec::new(),
         mono_misses: Vec::new(),
+        local_crate_suffix: None,
         threads,
         optimized: true,
         merged_sections: true,

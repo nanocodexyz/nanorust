@@ -316,6 +316,7 @@ pub fn prelude<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
     needs_addr: &IndexVec<Local, bool>,
+    local_used: &[bool],
 ) -> R<()> {
     let entry = fx.b.entry_block();
     let mut params = std::mem::take(&mut fx.entry_params);
@@ -383,6 +384,13 @@ pub fn prelude<'tcx>(
         return unsupported("parameters left over after the prelude");
     }
     for local in fx.mir.vars_and_temps_iter() {
+        if !local_used[local.index()] {
+            fx.locals.push(CPlace {
+                inner: CPlaceInner::Vars([None, None]),
+                layout: layouts[RETURN_PLACE],
+            });
+            continue;
+        }
         if let Some(constant) = fx.const_locals.get(&local).copied() {
             let value = crate::constant::lower_constant(fx, constant)?;
             if let CValueInner::Ref(ptr, None) = value.inner {

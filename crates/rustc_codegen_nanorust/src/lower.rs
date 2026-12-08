@@ -32,7 +32,8 @@ pub struct FunctionCx<'m, 'tcx> {
     pub mir: &'tcx Body<'tcx>,
     pub fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>,
     pub b: FunctionBuilder,
-    pub blocks: IndexVec<BasicBlock, Block>,
+    pub blocks: IndexVec<BasicBlock, Option<Block>>,
+    pub extra_trap_blocks: Vec<BasicBlock>,
     pub locals: IndexVec<Local, CPlace<'tcx>>,
     pub caller_location: Option<CValue<'tcx>>,
     pub exception: Option<Variable>,
@@ -83,11 +84,10 @@ const CONST_LOCAL_BYTES_MIN: u64 = 32;
 
 struct BodyScan<'a, 'tcx> {
     mir: &'tcx Body<'tcx>,
-    mcx: &'a ModuleCx<'tcx>,
-    lcx: LayoutCx<'tcx>,
-    layouts: &'a IndexVec<Local, TyAndLayout<'tcx>>,
+    reachable: &'a [bool],
+    local_used: &'a mut [bool],
     needs_addr: IndexVec<Local, bool>,
-    track_const: bool,
+    field_checks: &'a mut Vec<(Local, FieldIdx)>,
     stores: IndexVec<Local, u32>,
     constants: IndexVec<Local, Option<&'tcx ConstOperand<'tcx>>>,
     disqualified: IndexVec<Local, bool>,
@@ -97,6 +97,7 @@ impl<'tcx> BodyScan<'_, 'tcx> {
     #[inline]
     fn check_local_use(&mut self, place: &Place<'tcx>, context: PlaceContext) {
         let local = place.local;
+        self.local_used[local.index()] = true;
         if self.needs_addr[local] {
             return;
         }
@@ -116,25 +117,13 @@ impl<'tcx> BodyScan<'_, 'tcx> {
         if place.projection.is_empty() {
             return;
         }
-        let layout = self.layouts[local];
-        let allowed = match place.projection.as_slice() {
+        match place.projection.as_slice() {
             [PlaceElem::Field(field, _)] => {
-                let field_layout = self.mcx.field_layout(layout, field.index());
-                let offset = layout.fields.offset(field.index());
-                field_layout.is_zst()
-                    || match (layout.backend_repr, field_layout.backend_repr) {
-                        (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) => offset.bytes() == 0,
-                        (BackendRepr::ScalarPair { a, b_offset, .. }, BackendRepr::Scalar(field_scalar)) => {
-                            (offset.bytes() == 0 && field_scalar.size(&self.lcx) == a.size(&self.lcx)) || offset == b_offset
-                        }
-                        (BackendRepr::ScalarPair { .. }, BackendRepr::ScalarPair { .. }) => offset.bytes() == 0,
-                        _ => false,
-                    }
+                self.field_checks.push((local, *field));
             }
-            _ => false,
-        };
-        if !allowed {
-            self.needs_addr[local] = true;
+            _ => {
+                self.needs_addr[local] = true;
+            }
         }
     }
 }
@@ -188,28 +177,46 @@ fn compute_empty_cleanup(mir: &Body<'_>, out: &mut Vec<bool>) {
     }
 }
 
-fn prune_elided_cleanup_reachability(
+fn compute_reachable(
     mir: &Body<'_>,
     mono_reachable: &rustc_index::bit_set::DenseBitSet<BasicBlock>,
     empty_cleanup: &[bool],
+    unwind: bool,
     worklist: &mut Vec<BasicBlock>,
-) -> rustc_index::bit_set::DenseBitSet<BasicBlock> {
-    let mut visited = rustc_index::bit_set::DenseBitSet::new_empty(mir.basic_blocks.len());
+    reachable: &mut Vec<bool>,
+) {
+    let n = mir.basic_blocks.len();
+    reachable.clear();
+    reachable.resize(n, false);
     if !mono_reachable.contains(START_BLOCK) {
-        return visited;
+        return;
+    }
+    let prune_cleanup = !unwind || empty_cleanup.iter().any(|&v| v);
+    if !prune_cleanup {
+        for bb in mono_reachable.iter() {
+            reachable[bb.index()] = true;
+        }
+        return;
     }
     worklist.clear();
-    visited.insert(START_BLOCK);
+    reachable[START_BLOCK.index()] = true;
     worklist.push(START_BLOCK);
     while let Some(bb) = worklist.pop() {
         let data = &mir.basic_blocks[bb];
         let term = data.terminator();
-        let elided_unwind = match term.unwind() {
-            Some(UnwindAction::Cleanup(target)) if empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
-            _ => None,
+        let elided_unwind = if unwind {
+            match term.unwind() {
+                Some(UnwindAction::Cleanup(target)) if empty_cleanup.get(target.index()).copied().unwrap_or(false) => Some(*target),
+                _ => None,
+            }
+        } else {
+            None
         };
         for succ in term.successors() {
             if !mono_reachable.contains(succ) {
+                continue;
+            }
+            if !unwind && mir.basic_blocks[succ].is_cleanup {
                 continue;
             }
             if elided_unwind == Some(succ) && !data.is_cleanup {
@@ -227,18 +234,20 @@ fn prune_elided_cleanup_reachability(
                     continue;
                 }
             }
-            if visited.insert(succ) {
+            if !reachable[succ.index()] {
+                reachable[succ.index()] = true;
                 worklist.push(succ);
             }
         }
     }
-    visited
 }
 
 impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
     fn visit_body(&mut self, body: &Body<'tcx>) {
         for (bb, data) in body.basic_blocks.iter_enumerated() {
-            self.visit_basic_block_data(bb, data);
+            if self.reachable[bb.index()] {
+                self.visit_basic_block_data(bb, data);
+            }
         }
     }
 
@@ -262,12 +271,12 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
     fn visit_span(&mut self, _span: Span) {}
 
     fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
-        if self.track_const
-            && place.projection.is_empty()
+        if place.projection.is_empty()
             && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _))
             && let StatementKind::Assign(assign) = &self.mir.basic_blocks[location.block].statements[location.statement_index].kind
             && let (_, Rvalue::Use(Operand::Constant(constant), _)) = &**assign
         {
+            self.local_used[place.local.index()] = true;
             self.stores[place.local] += 1;
             self.constants[place.local] = Some(&**constant);
             return;
@@ -276,9 +285,7 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
     }
 
     fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
-        if self.track_const
-            && let Operand::Move(place) = operand
-        {
+        if let Operand::Move(place) = operand {
             self.disqualified[place.local] = true;
         }
         self.super_operand(operand, location);
@@ -286,14 +293,12 @@ impl<'tcx> Visitor<'tcx> for BodyScan<'_, 'tcx> {
 
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
         self.check_local_use(place, context);
-        if self.track_const {
-            let raw = matches!(
-                context,
-                PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
-            );
-            if raw && place.projection.first() != Some(&PlaceElem::Deref) {
-                self.disqualified[place.local] = true;
-            }
+        let raw = matches!(
+            context,
+            PlaceContext::NonMutatingUse(NonMutatingUseContext::RawBorrow) | PlaceContext::MutatingUse(_)
+        );
+        if raw && place.projection.first() != Some(&PlaceElem::Deref) {
+            self.disqualified[place.local] = true;
         }
         self.super_place(place, context, location);
     }
@@ -330,13 +335,10 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         return unsupported("definition of a C-variadic function");
     }
     let mut scratch = std::mem::take(&mut mcx.lower_scratch);
-    let mut b = FunctionBuilder::new_with_scratch(&mcx.module.func(func).sig, scratch.builder);
-    b.reserve_blocks(mir.basic_blocks.len() + 1);
+    let b = FunctionBuilder::new_with_scratch(&mcx.module.func(func).sig, scratch.builder);
     scratch.blocks.clear();
-    scratch.blocks.reserve(mir.basic_blocks.len());
-    for _ in mir.basic_blocks.indices() {
-        scratch.blocks.push(b.create_block());
-    }
+    scratch.blocks.resize(mir.basic_blocks.len(), None);
+    scratch.extra_trap_blocks.clear();
     scratch.locals.clear();
     scratch.locals.reserve(mir.local_decls.len());
     scratch.pads.clear();
@@ -356,6 +358,9 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     let mut const_operands = std::mem::take(&mut scratch.const_operands);
     let mut const_disqualified = std::mem::take(&mut scratch.const_disqualified);
     let mut worklist = std::mem::take(&mut scratch.worklist);
+    let mut reachable = std::mem::take(&mut scratch.reachable);
+    let mut local_used = std::mem::take(&mut scratch.local_used);
+    let mut field_checks = std::mem::take(&mut scratch.field_checks);
     let lcx = mcx.lcx;
     let mut fx = FunctionCx {
         mcx,
@@ -367,6 +372,7 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         fn_abi,
         b,
         blocks: IndexVec::from_raw(scratch.blocks),
+        extra_trap_blocks: scratch.extra_trap_blocks,
         locals: IndexVec::from_raw(scratch.locals),
         caller_location: None,
         exception: None,
@@ -389,11 +395,15 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         &mut const_operands,
         &mut const_disqualified,
         &mut worklist,
+        &mut reachable,
+        &mut local_used,
+        &mut field_checks,
     );
     let FunctionCx {
         mcx,
         b,
         blocks,
+        extra_trap_blocks,
         locals,
         pads,
         terminate_pads,
@@ -416,6 +426,10 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     mcx.lower_scratch = crate::module::LowerScratch {
         builder,
         blocks: blocks.raw,
+        extra_trap_blocks,
+        reachable,
+        local_used,
+        field_checks,
         locals: locals.raw,
         layouts,
         needs_addr,
@@ -551,10 +565,17 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         Ok(self.b.stack_addr(slot, 0))
     }
 
-    pub fn block(&self, bb: BasicBlock) -> Block {
-        self.blocks[bb]
+    pub fn block(&mut self, bb: BasicBlock) -> Block {
+        if let Some(block) = self.blocks[bb] {
+            return block;
+        }
+        let block = self.b.create_block();
+        self.blocks[bb] = Some(block);
+        self.extra_trap_blocks.push(bb);
+        block
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_body(
         &mut self,
         layouts_buf: &mut Vec<TyAndLayout<'tcx>>,
@@ -563,24 +584,103 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         const_operands_buf: &mut Vec<Option<&'tcx ConstOperand<'tcx>>>,
         const_disqualified_buf: &mut Vec<bool>,
         worklist: &mut Vec<BasicBlock>,
+        reachable: &mut Vec<bool>,
+        local_used: &mut Vec<bool>,
+        field_checks: &mut Vec<(Local, FieldIdx)>,
     ) -> R<()> {
         let mir = self.mir;
-        let local_count = mir.local_decls.len();
-        let mut has_const_candidate = false;
-        let mut any_var = false;
-        layouts_buf.clear();
-        layouts_buf.reserve(local_count);
-        needs_addr_buf.clear();
-        needs_addr_buf.reserve(local_count);
         let direct_args = mir.spread_arg.is_none() && matches!(self.instance.def, ty::InstanceKind::Item(_));
         let abi_arg_limit = if direct_args {
             mir.arg_count.min(self.fn_abi.args.len())
         } else {
             0
         };
+        for local in mir.args_iter() {
+            let layout = if local.as_usize() <= abi_arg_limit {
+                self.fn_abi.args[local.as_usize() - 1].layout
+            } else {
+                let ty = self.monomorphize_ty(mir.local_decls[local].ty);
+                self.layout_of(ty)
+            };
+            if layout.is_uninhabited() {
+                self.b.trap();
+                return Ok(());
+            }
+        }
+        let bb_count = mir.basic_blocks.len();
+        if bb_count <= 1 {
+            reachable.clear();
+            reachable.resize(bb_count, true);
+            if bb_count == 1 && mir.basic_blocks[START_BLOCK].is_cleanup && !self.mcx.unwind {
+                reachable[0] = false;
+            }
+        } else {
+            if self.mcx.unwind {
+                compute_empty_cleanup(mir, &mut self.empty_cleanup);
+            }
+            let mono = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
+            compute_reachable(mir, &mono, &self.empty_cleanup, self.mcx.unwind, worklist, reachable);
+        }
+        let mut reachable_count = 0usize;
+        for &is_reach in reachable.iter() {
+            if is_reach {
+                reachable_count += 1;
+            }
+        }
+        self.b.reserve_blocks(reachable_count + 1);
+        for bb in mir.basic_blocks.indices() {
+            if reachable[bb.index()] {
+                self.blocks[bb] = Some(self.b.create_block());
+            }
+        }
+        let local_count = mir.local_decls.len();
+        local_used.clear();
+        local_used.resize(local_count, false);
+        local_used[RETURN_PLACE.index()] = true;
+        for local in mir.args_iter() {
+            local_used[local.index()] = true;
+        }
+        if let Some(spread) = mir.spread_arg {
+            local_used[spread.index()] = true;
+        }
+        needs_addr_buf.clear();
+        needs_addr_buf.resize(local_count, false);
+        field_checks.clear();
+        const_stores_buf.clear();
+        const_stores_buf.resize(local_count, 0);
+        const_operands_buf.clear();
+        const_operands_buf.resize(local_count, None);
+        const_disqualified_buf.clear();
+        const_disqualified_buf.resize(local_count, false);
+        let mut scan = BodyScan {
+            mir,
+            reachable: reachable.as_slice(),
+            local_used: local_used.as_mut_slice(),
+            needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
+            field_checks,
+            stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
+            constants: IndexVec::from_raw(std::mem::take(const_operands_buf)),
+            disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
+        };
+        scan.visit_body(mir);
+        let BodyScan {
+            mut needs_addr,
+            stores,
+            constants,
+            disqualified,
+            ..
+        } = scan;
+        layouts_buf.clear();
+        layouts_buf.reserve(local_count);
+        let ret_layout = self.fn_abi.ret.layout;
+        let mut has_const_candidate = false;
         for (local, decl) in mir.local_decls.iter_enumerated() {
+            if !local_used[local.index()] {
+                layouts_buf.push(ret_layout);
+                continue;
+            }
             let layout = if local == RETURN_PLACE {
-                self.fn_abi.ret.layout
+                ret_layout
             } else if local.as_usize() <= abi_arg_limit {
                 self.fn_abi.args[local.as_usize() - 1].layout
             } else {
@@ -590,97 +690,65 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             if matches!(layout.backend_repr, BackendRepr::Memory { .. }) && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN {
                 has_const_candidate = true;
             }
-            let var = can_be_var(self.tcx, layout);
-            any_var |= var;
-            needs_addr_buf.push(!var);
+            if !can_be_var(self.tcx, layout) {
+                needs_addr[local] = true;
+            }
             layouts_buf.push(layout);
         }
         let layouts = IndexVec::from_raw(std::mem::take(layouts_buf));
-        let needs_addr = if any_var || has_const_candidate {
-            if has_const_candidate {
-                const_stores_buf.clear();
-                const_stores_buf.resize(local_count, 0);
-                const_operands_buf.clear();
-                const_operands_buf.resize(local_count, None);
-                const_disqualified_buf.clear();
-                const_disqualified_buf.resize(local_count, false);
+        for &(local, field) in field_checks.iter() {
+            if needs_addr[local] {
+                continue;
             }
-            let mut scan = BodyScan {
-                mir,
-                mcx: self.mcx,
-                lcx: self.lcx,
-                layouts: &layouts,
-                needs_addr: IndexVec::from_raw(std::mem::take(needs_addr_buf)),
-                track_const: has_const_candidate,
-                stores: IndexVec::from_raw(std::mem::take(const_stores_buf)),
-                constants: IndexVec::from_raw(std::mem::take(const_operands_buf)),
-                disqualified: IndexVec::from_raw(std::mem::take(const_disqualified_buf)),
-            };
-            scan.visit_body(mir);
-            let BodyScan {
-                needs_addr,
-                stores,
-                constants,
-                disqualified,
-                ..
-            } = scan;
-            if has_const_candidate {
-                for local in mir.vars_and_temps_iter() {
-                    let layout = layouts[local];
-                    let ty = layout.ty;
-                    if stores[local] == 1
-                        && !disqualified[local]
-                        && matches!(layout.backend_repr, BackendRepr::Memory { .. })
-                        && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
-                        && self.mcx.type_const_flags(ty) == 1
-                        && let Some(constant) = constants[local]
-                    {
-                        self.const_locals.insert(local, constant);
+            let layout = layouts[local];
+            let field_layout = self.mcx.field_layout(layout, field.index());
+            let offset = layout.fields.offset(field.index());
+            let allowed = field_layout.is_zst()
+                || match (layout.backend_repr, field_layout.backend_repr) {
+                    (BackendRepr::Scalar(_), BackendRepr::Scalar(_)) => offset.bytes() == 0,
+                    (BackendRepr::ScalarPair { a, b_offset, .. }, BackendRepr::Scalar(field_scalar)) => {
+                        (offset.bytes() == 0 && field_scalar.size(&self.lcx) == a.size(&self.lcx)) || offset == b_offset
                     }
-                }
-            }
-            *const_stores_buf = stores.raw;
-            *const_operands_buf = constants.raw;
-            *const_disqualified_buf = disqualified.raw;
-            needs_addr
-        } else {
-            IndexVec::from_raw(std::mem::take(needs_addr_buf))
-        };
-        for local in mir.args_iter() {
-            if layouts[local].is_uninhabited() {
-                *layouts_buf = layouts.raw;
-                *needs_addr_buf = needs_addr.raw;
-                self.b.trap();
-                return self.terminate_all_blocks();
+                    (BackendRepr::ScalarPair { .. }, BackendRepr::ScalarPair { .. }) => offset.bytes() == 0,
+                    _ => false,
+                };
+            if !allowed {
+                needs_addr[local] = true;
             }
         }
-        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr);
+        if has_const_candidate {
+            for local in mir.vars_and_temps_iter() {
+                if !local_used[local.index()] {
+                    continue;
+                }
+                let layout = layouts[local];
+                let ty = layout.ty;
+                if stores[local] == 1
+                    && !disqualified[local]
+                    && matches!(layout.backend_repr, BackendRepr::Memory { .. })
+                    && layout.size.bytes() >= CONST_LOCAL_BYTES_MIN
+                    && self.mcx.type_const_flags(ty) == 1
+                    && let Some(constant) = constants[local]
+                {
+                    self.const_locals.insert(local, constant);
+                }
+            }
+        }
+        *const_stores_buf = stores.raw;
+        *const_operands_buf = constants.raw;
+        *const_disqualified_buf = disqualified.raw;
+        let prelude_res = crate::abi::prelude(self, &layouts, &needs_addr, local_used.as_slice());
         *layouts_buf = layouts.raw;
         *needs_addr_buf = needs_addr.raw;
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
-        if self.mcx.unwind && mir.basic_blocks.len() > 1 {
-            compute_empty_cleanup(mir, &mut self.empty_cleanup);
-        }
-        let reachable = if mir.basic_blocks.len() <= 1 {
-            None
-        } else {
-            let mono = traversal::mono_reachable_as_bitset(mir, self.tcx, self.instance);
-            if self.mcx.unwind && self.empty_cleanup.iter().any(|&v| v) {
-                Some(prune_elided_cleanup_reachability(mir, &mono, &self.empty_cleanup, worklist))
-            } else {
-                Some(mono)
-            }
-        };
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
-            let block = self.block(bb);
-            self.b.switch_to_block(block);
-            if reachable.as_ref().is_some_and(|set| !set.contains(bb)) || (data.is_cleanup && !self.mcx.unwind) {
-                self.b.set_cold(block);
-                self.b.trap();
+            if !reachable[bb.index()] {
                 continue;
             }
+            let block = self.blocks[bb].expect("reachable block created");
+            self.b.switch_to_block(block);
             if data.is_cleanup {
                 self.b.set_cold(block);
             }
@@ -689,14 +757,14 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             }
             self.lower_terminator(data)?;
         }
-        Ok(())
-    }
-
-    fn terminate_all_blocks(&mut self) -> R<()> {
-        for bb in self.mir.basic_blocks.indices() {
-            let block = self.block(bb);
+        let mut idx = 0;
+        while idx < self.extra_trap_blocks.len() {
+            let bb = self.extra_trap_blocks[idx];
+            let block = self.blocks[bb].expect("lazy trap block created");
             self.b.switch_to_block(block);
+            self.b.set_cold(block);
             self.b.trap();
+            idx += 1;
         }
         Ok(())
     }

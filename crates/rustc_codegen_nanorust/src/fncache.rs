@@ -472,7 +472,22 @@ fn salt_from_hex(hex: &str) -> Option<[u8; SALT_BYTES]> {
 }
 
 fn salt_from_backend() -> Option<[u8; SALT_BYTES]> {
-    let backend = std::env::args().find_map(|arg| arg.strip_prefix(BACKEND_FLAG).map(str::to_string))?;
+    let mut args = std::env::args();
+    let mut backend = None;
+    while let Some(arg) = args.next() {
+        if let Some(path) = arg.strip_prefix(BACKEND_FLAG) {
+            backend = Some(path.to_string());
+            break;
+        }
+        if arg == "-Z"
+            && let Some(next) = args.next()
+            && let Some(path) = next.strip_prefix("codegen-backend=")
+        {
+            backend = Some(path.to_string());
+            break;
+        }
+    }
+    let backend = backend?;
     let metadata = fs::metadata(&backend).ok();
     if metadata.is_none() && !backend.starts_with(BACKEND_NAME_PREFIX) {
         return None;
@@ -594,7 +609,7 @@ fn sync_tier() -> bool {
 pub(crate) fn open_mono_store() -> Option<(DirStore, [u8; SALT_BYTES])> {
     let _ = sync_tier();
     let config = CONFIG.get_or_init(configure).as_ref()?;
-    if config.null || config.identities || config.misses_path.is_some() {
+    if config.null || config.misses_path.is_some() {
         return None;
     }
     let (store, salt) = open()?;
@@ -666,8 +681,9 @@ pub fn compile_owned_with_mono(
     name: &str,
     module: &mut Module,
     precompiled: &BTreeMap<String, Precompiled>,
-    mono_hits: Vec<(FuncId, CompiledFunction)>,
+    mono_hits: Vec<crate::monoprelower::MonoHit>,
     mono_misses: Vec<(FuncId, Key)>,
+    local_crate_suffix: Option<&str>,
     options: CompileOptions,
 ) -> Result<Vec<u8>, BackendError> {
     let CompileOptions {
@@ -694,13 +710,14 @@ pub fn compile_owned_with_mono(
     }
     let with_ids = identities();
     let count = module.funcs.len();
-    let mut pre_hit: Vec<Option<CompiledFunction>> = if mono_hits.is_empty() {
+    let mut pre_hit: Vec<Option<crate::monoprelower::MonoHit>> = if mono_hits.is_empty() {
         Vec::new()
     } else {
-        let mut map: Vec<Option<CompiledFunction>> = (0..count).map(|_| None).collect();
-        for (id, code) in mono_hits {
-            if id.index() < count {
-                map[id.index()] = Some(code);
+        let mut map: Vec<Option<crate::monoprelower::MonoHit>> = (0..count).map(|_| None).collect();
+        for hit in mono_hits {
+            let idx = hit.func.index();
+            if idx < count {
+                map[idx] = Some(hit);
             }
         }
         map
@@ -725,11 +742,18 @@ pub fn compile_owned_with_mono(
         let mut scratch = Vec::new();
         let mut pending_puts: Vec<(usize, Key, Arc<[u8]>)> = Vec::new();
         for (index, function) in module.funcs.iter().enumerate() {
-            if let Some(code) = pre_hit.get_mut(index).and_then(Option::take) {
-                check_code(&function.name, &code)?;
+            if let Some(hit) = pre_hit.get_mut(index).and_then(Option::take) {
+                check_code(&function.name, &hit.code)?;
+                if with_ids {
+                    ids.push(FnId {
+                        func: index,
+                        code: hit.code_key,
+                        link: hit.link_key,
+                    });
+                }
                 stats.functions += 1;
                 stats.hits += 1;
-                compiled.push(Some(code));
+                compiled.push(Some(hit.code));
                 continue;
             }
             if function.body.is_none() {
@@ -739,6 +763,7 @@ pub fn compile_owned_with_mono(
             stats.functions += 1;
             let func = FuncId::new(index);
             let key = keyer.key(module, func, &context);
+            let mkey = miss_keys.get(index).copied().flatten();
             if with_ids {
                 ids.push(FnId {
                     func: index,
@@ -750,12 +775,14 @@ pub fn compile_owned_with_mono(
                 match decoded {
                     Ok(code) => {
                         check_code(&function.name, &code)?;
-                        if let Some(mkey) = miss_keys.get(index).copied().flatten()
-                            && let Some(bytes) = crate::monoprelower::encode_record(module, func, mkey, &code)
+                        if let Some(mkey) = mkey
+                            && let Some(bytes) =
+                                crate::monoprelower::encode_record(module, precompiled, local_crate_suffix, func, mkey, key, &code)
                             && let Some(entry) = store.record_compiled(mkey, &bytes)
                         {
                             pending_puts.push(entry);
                         }
+
                         stats.hits += 1;
                         compiled.push(Some(code));
                         continue;
@@ -780,8 +807,8 @@ pub fn compile_owned_with_mono(
                 } else {
                     stats.unencodable += 1;
                 }
-                if let Some(mkey) = miss_keys.get(index).copied().flatten()
-                    && let Some(bytes) = crate::monoprelower::encode_record(module, func, mkey, &code)
+                if let Some(mkey) = mkey
+                    && let Some(bytes) = crate::monoprelower::encode_record(module, precompiled, local_crate_suffix, func, mkey, key, &code)
                     && let Some(entry) = store.record_compiled(mkey, &bytes)
                 {
                     pending_puts.push(entry);
@@ -823,6 +850,7 @@ pub fn compile_owned_with_mono(
                                 local_stats.functions += 1;
                                 let func = FuncId::new(index);
                                 let key = keyer.key(shared_module, func, &context);
+                                let mkey = miss_keys.get(index).copied().flatten();
                                 let fnid = with_ids.then(|| FnId {
                                     func: index,
                                     code: key,
@@ -835,12 +863,21 @@ pub fn compile_owned_with_mono(
                                                 done.push((index, Err(err), fnid));
                                                 continue;
                                             }
-                                            if let Some(mkey) = miss_keys.get(index).copied().flatten()
-                                                && let Some(bytes) = crate::monoprelower::encode_record(shared_module, func, mkey, &code)
+                                            if let Some(mkey) = mkey
+                                                && let Some(bytes) = crate::monoprelower::encode_record(
+                                                    shared_module,
+                                                    precompiled,
+                                                    local_crate_suffix,
+                                                    func,
+                                                    mkey,
+                                                    key,
+                                                    &code,
+                                                )
                                                 && let Some(entry) = store.record_compiled(mkey, &bytes)
                                             {
                                                 pending_puts.push(entry);
                                             }
+
                                             local_stats.hits += 1;
                                             done.push((index, Ok(code), fnid));
                                             continue;
@@ -873,8 +910,16 @@ pub fn compile_owned_with_mono(
                                             } else {
                                                 local_stats.unencodable += 1;
                                             }
-                                            if let Some(mkey) = miss_keys.get(index).copied().flatten()
-                                                && let Some(bytes) = crate::monoprelower::encode_record(shared_module, func, mkey, &code)
+                                            if let Some(mkey) = mkey
+                                                && let Some(bytes) = crate::monoprelower::encode_record(
+                                                    shared_module,
+                                                    precompiled,
+                                                    local_crate_suffix,
+                                                    func,
+                                                    mkey,
+                                                    key,
+                                                    &code,
+                                                )
                                                 && let Some(entry) = store.record_compiled(mkey, &bytes)
                                             {
                                                 pending_puts.push(entry);
@@ -905,16 +950,23 @@ pub fn compile_owned_with_mono(
         compiled.resize_with(count, || None);
         let mut first_error: Option<(usize, BackendError)> = None;
         for (index, slot) in pre_hit.into_iter().enumerate() {
-            if let Some(code) = slot {
-                if let Err(err) = check_code(&module.funcs[index].name, &code) {
+            if let Some(hit) = slot {
+                if let Err(err) = check_code(&module.funcs[index].name, &hit.code) {
                     if first_error.as_ref().is_none_or(|(at, _)| index < *at) {
                         first_error = Some((index, err));
                     }
                     continue;
                 }
+                if with_ids {
+                    ids.push(FnId {
+                        func: index,
+                        code: hit.code_key,
+                        link: hit.link_key,
+                    });
+                }
                 stats.functions += 1;
                 stats.hits += 1;
-                compiled[index] = Some(code);
+                compiled[index] = Some(hit.code);
             }
         }
         for (done, local_stats) in parts {
@@ -982,6 +1034,7 @@ pub fn generate(
     let verify = crate::lower::verify_ir_enabled();
     let mut stats = Stats::default();
     let count = module.funcs.len();
+
     let mut compiled: Vec<Option<CompiledFunction>> = Vec::new();
     let result: Result<Vec<Option<CompiledFunction>>, BackendError> = if threads <= 1 || count <= CHUNK_FUNCTIONS {
         compiled.reserve(count);
@@ -1005,6 +1058,7 @@ pub fn generate(
                             failure = Some(err);
                             break;
                         }
+
                         stats.hits += 1;
                         compiled.push(Some(code));
                         continue;
@@ -1096,6 +1150,7 @@ pub fn generate(
                                                 done.push((index, Err(err)));
                                                 continue;
                                             }
+
                                             local_stats.hits += 1;
                                             done.push((index, Ok(code)));
                                             continue;
@@ -1157,6 +1212,7 @@ pub fn generate(
         });
         compiled.resize_with(count, || None);
         let mut first_error: Option<(usize, BackendError)> = None;
+
         for (done, local_stats) in parts {
             stats.functions += local_stats.functions;
             stats.hits += local_stats.hits;

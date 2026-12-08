@@ -1,11 +1,15 @@
 use std::hash::{Hash, Hasher};
 
 use nanorust_backend::{CodeTarget, CompiledFunction, ObjectRelocKind as RelocKind, OptLevel, Target};
-use nanorust_fncache::{Key, StreamDigest, decode, encode};
+use nanorust_fncache::{Key, StreamDigest, decode, encode, link_id};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nanorust_backend::Precompiled;
 use nanorust_ir::{
     AbiParam, CallConv, Data, DataId, DataInit, FuncId, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Type, Visibility,
 };
-use rustc_data_structures::fx::FxHashMap;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, ConstKind, GenericArgKind, Instance, Ty, TyCtxt, TyKind};
 use rustc_session::config::Lto;
@@ -14,8 +18,97 @@ use crate::lower::R;
 use crate::module::{FnAttrSummary, ModuleCx};
 
 const MONO_MAGIC: u32 = u32::from_le_bytes(*b"NRMC");
-const MONO_VERSION: u32 = 1;
-const MONO_KEY_DOMAIN: &[u8] = b"NRMPv1";
+const MONO_VERSION: u32 = 3;
+const MONO_KEY_DOMAIN: &[u8] = b"NRMPv3";
+pub const MONO_LOCAL_PREFIX: &str = ".Lmc.";
+const ADDR_MODE_GOT: u8 = 1;
+const ADDR_MODE_LOCAL: u8 = 2;
+const REF_FLAG_EXT_INST: u8 = 0x40;
+const REF_FLAG_LOCAL_INST: u8 = 0x80;
+
+pub fn v0_crate_suffix(crate_name: &str, stable_crate_id: u64) -> Option<String> {
+    if !crate_name.is_ascii() || crate_name.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(24 + crate_name.len());
+    out.push('C');
+    if stable_crate_id != 0 {
+        out.push('s');
+        let x = stable_crate_id - 1;
+        if x != 0 {
+            const ALPHA: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            let mut val = x - 1;
+            let mut buf = [0u8; 16];
+            let mut len = 0;
+            loop {
+                buf[len] = ALPHA[(val % 62) as usize];
+                len += 1;
+                val /= 62;
+                if val == 0 {
+                    break;
+                }
+            }
+            for i in (0..len).rev() {
+                out.push(buf[i] as char);
+            }
+        }
+        out.push('_');
+    }
+    use std::fmt::Write;
+    let _ = write!(out, "{}", crate_name.len());
+    if crate_name.starts_with(|c: char| c == '_' || c.is_ascii_digit()) {
+        out.push('_');
+    }
+    out.push_str(crate_name);
+    Some(out)
+}
+
+fn extract_v0_crate_suffix(name: &str) -> Option<&str> {
+    if !name.starts_with("_R") {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let mut pos = bytes.len();
+    while pos > 2 {
+        pos -= 1;
+        if bytes[pos] != b'C' {
+            continue;
+        }
+        let mut cur = pos + 1;
+        if cur >= bytes.len() {
+            continue;
+        }
+        if bytes[cur] == b's' {
+            cur += 1;
+            while cur < bytes.len() && bytes[cur].is_ascii_alphanumeric() {
+                cur += 1;
+            }
+            if cur >= bytes.len() || bytes[cur] != b'_' {
+                continue;
+            }
+            cur += 1;
+        }
+        let digit_start = cur;
+        let mut ident_len: usize = 0;
+        while cur < bytes.len() && bytes[cur].is_ascii_digit() {
+            ident_len = ident_len.checked_mul(10)?.checked_add((bytes[cur] - b'0') as usize)?;
+            cur += 1;
+        }
+        if cur == digit_start || ident_len == 0 {
+            continue;
+        }
+        if cur < bytes.len() && bytes[cur] == b'_' && bytes.len() - (cur + 1) == ident_len {
+            let ident = &bytes[cur + 1..];
+            if ident.first().is_some_and(|&b| b == b'_' || b.is_ascii_digit()) {
+                return Some(&name[pos..]);
+            }
+        }
+        if bytes.len() - cur == ident_len {
+            return Some(&name[pos..]);
+        }
+    }
+    None
+}
 const MONO_RECORD_BYTES_MAX: usize = 512 * 1024;
 const MONO_LOCAL_DATAS_MAX: usize = 32;
 const MONO_LOCAL_DATA_BYTES_MAX: usize = 64 * 1024;
@@ -31,16 +124,40 @@ const REF_LOCAL_DATA: u8 = 3;
 const INIT_ZEROS: u8 = 0;
 const INIT_BYTES: u8 = 1;
 
-pub struct MonoConfig {
-    pub store: crate::fncache::DirStore,
-    pub prefix: [u64; 2],
+pub struct MonoHit {
+    pub func: FuncId,
+    pub code: CompiledFunction,
+    pub code_key: Key,
+    pub link_key: Key,
 }
 
-pub fn active(tcx: TyCtxt<'_>, target: Target, opt: OptLevel, shards: usize) -> Option<MonoConfig> {
-    if shards != 1 || opt == OptLevel::Speed || tcx.sess.lto() != Lto::No {
+pub struct MonoCrateInfo {
+    pub prefix: [u64; 2],
+    pub local_crate_suffix: Option<String>,
+    pub linked_crate_suffixes: FxHashSet<String>,
+    pub crate_defined_exports: Option<FxHashSet<String>>,
+}
+
+pub struct MonoConfig {
+    pub store: crate::fncache::DirStore,
+    pub crate_info: Arc<MonoCrateInfo>,
+    pub cgu_local_or_hidden: Option<Arc<FxHashSet<String>>>,
+}
+
+impl MonoConfig {
+    pub fn prefix(&self) -> [u64; 2] {
+        self.crate_info.prefix
+    }
+}
+
+pub fn crate_info(tcx: TyCtxt<'_>, target: Target, opt: OptLevel) -> Option<Arc<MonoCrateInfo>> {
+    if opt == OptLevel::Speed || tcx.sess.lto() != Lto::No {
         return None;
     }
     if crate::lower::verify_ir_enabled() || crate::gate::active() {
+        return None;
+    }
+    if tcx.lang_items().iter().any(|(_, def)| def.is_local()) {
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -56,18 +173,78 @@ pub fn active(tcx: TyCtxt<'_>, target: Target, opt: OptLevel, shards: usize) -> 
     if disabled {
         return None;
     }
-    let (store, salt) = crate::fncache::open_mono_store()?;
+    let (_, salt) = crate::fncache::open_mono_store()?;
     let mut prefix_digest = StreamDigest::new();
     prefix_digest.write(MONO_KEY_DOMAIN);
     prefix_digest.write(&salt);
     (target as u8).hash(&mut prefix_digest);
     (opt as u8).hash(&mut prefix_digest);
-    tcx.sess.opts.dep_tracking_hash(false).as_u64().hash(&mut prefix_digest);
     tcx.sess.overflow_checks().hash(&mut prefix_digest);
     tcx.sess.opts.debug_assertions.hash(&mut prefix_digest);
-    tcx.sess.panic_strategy().unwinds().hash(&mut prefix_digest);
+    tcx.sess.ub_checks().hash(&mut prefix_digest);
+    std::mem::discriminant(&tcx.sess.panic_strategy()).hash(&mut prefix_digest);
+    std::mem::discriminant(&tcx.sess.relocation_model()).hash(&mut prefix_digest);
+    tcx.sess.code_model().map(|m| std::mem::discriminant(&m)).hash(&mut prefix_digest);
+    std::mem::discriminant(&tcx.sess.tls_model()).hash(&mut prefix_digest);
+    tcx.sess.must_emit_unwind_tables().hash(&mut prefix_digest);
+    tcx.sess.opts.cg.force_frame_pointers.hash(&mut prefix_digest);
+    tcx.sess.opts.cg.symbol_mangling_version.hash(&mut prefix_digest);
+    tcx.sess.opts.cg.no_redzone.hash(&mut prefix_digest);
+    tcx.sess.opts.cg.target_cpu.hash(&mut prefix_digest);
+    tcx.sess.opts.cg.target_feature.hash(&mut prefix_digest);
+    std::mem::discriminant(&tcx.sess.opts.debuginfo).hash(&mut prefix_digest);
+    tcx.sess.opts.unstable_opts.sanitizer.bits().hash(&mut prefix_digest);
+    tcx.sess.target.llvm_target.hash(&mut prefix_digest);
+    tcx.sess.target.cpu.hash(&mut prefix_digest);
     let prefix = prefix_digest.finish_key().0;
-    Some(MonoConfig { store, prefix })
+    let is_v0 = matches!(
+        tcx.sess.opts.cg.symbol_mangling_version,
+        Some(rustc_session::config::SymbolManglingVersion::V0) | None
+    );
+    let local_crate_suffix = is_v0
+        .then(|| {
+            v0_crate_suffix(
+                tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).as_str(),
+                tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
+            )
+        })
+        .flatten();
+    let mut linked_crate_suffixes = FxHashSet::default();
+    if is_v0 {
+        for &cnum in tcx.crates(()) {
+            if let Some(sfx) = v0_crate_suffix(tcx.crate_name(cnum).as_str(), tcx.stable_crate_id(cnum).as_u64()) {
+                linked_crate_suffixes.insert(sfx);
+            }
+        }
+    }
+    let crate_defined_exports = if !tcx.dep_graph.is_fully_enabled() {
+        let partitions = tcx.collect_and_partition_mono_items(());
+        let mut exports = FxHashSet::default();
+        for cgu in partitions.codegen_units {
+            for (&item, data) in cgu.items() {
+                if !matches!(crate::module::map_linkage(data.linkage, data.visibility), Ok((Linkage::Local, _))) {
+                    match item {
+                        rustc_middle::mono::MonoItem::Fn(instance) => {
+                            exports.insert(tcx.symbol_name(instance).name.to_owned());
+                        }
+                        rustc_middle::mono::MonoItem::Static(def_id) => {
+                            exports.insert(tcx.symbol_name(Instance::mono(tcx, def_id)).name.to_owned());
+                        }
+                        rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
+                    }
+                }
+            }
+        }
+        Some(exports)
+    } else {
+        None
+    };
+    Some(Arc::new(MonoCrateInfo {
+        prefix,
+        local_crate_suffix,
+        linked_crate_suffixes,
+        crate_defined_exports,
+    }))
 }
 
 pub fn mono_key<'tcx>(
@@ -495,17 +672,42 @@ fn decode_sig(cursor: &mut Cursor<'_>) -> Option<Signature> {
     })
 }
 
+fn reloc_addr_mode(kind: RelocKind) -> u8 {
+    match kind {
+        RelocKind::X86GotPcRel | RelocKind::X86GotPcRelX | RelocKind::X86RexGotPcRelX | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
+            ADDR_MODE_GOT
+        }
+        RelocKind::X86Plt32
+        | RelocKind::A64Call26
+        | RelocKind::A64Jump26
+        | RelocKind::Abs64
+        | RelocKind::Abs32
+        | RelocKind::Abs32Signed
+        | RelocKind::X86TlsGd
+        | RelocKind::X86TlsLd
+        | RelocKind::X86DtpOff32
+        | RelocKind::X86GotTpOff
+        | RelocKind::X86TpOff32
+        | RelocKind::DtpOff64
+        | RelocKind::A64TlsLeHi12
+        | RelocKind::A64TlsLeLo12Nc => 0,
+        _ => ADDR_MODE_LOCAL,
+    }
+}
+
 enum RefEntry<'a> {
     SelfFunc,
     FuncImport {
         name: &'a str,
         sig: &'a Signature,
+        addr_mode: u8,
     },
     DataImport {
         name: &'a str,
         mutable: bool,
         tls: bool,
         align: u32,
+        addr_mode: u8,
     },
     LocalData(u32),
 }
@@ -524,6 +726,8 @@ struct LocalDataSpec<'a> {
 
 struct CollectCx<'a> {
     module: &'a Module,
+    precompiled: &'a BTreeMap<String, Precompiled>,
+    local_crate_suffix: Option<&'a str>,
     self_func: FuncId,
     refs: Vec<RefEntry<'a>>,
     ref_map: FxHashMap<SymbolRef, u32>,
@@ -534,8 +738,27 @@ struct CollectCx<'a> {
 }
 
 impl<'a> CollectCx<'a> {
-    fn intern_symbol(&mut self, symbol: SymbolRef, depth: usize) -> Option<u32> {
+    fn classify_symbol_name(&self, name: &'a str) -> (&'a str, u8) {
+        if let Some(sfx) = self.local_crate_suffix
+            && name.starts_with("_R")
+            && let Some(stem) = name.strip_suffix(sfx)
+        {
+            return (stem, REF_FLAG_LOCAL_INST);
+        }
+        if extract_v0_crate_suffix(name).is_some() {
+            return (name, REF_FLAG_EXT_INST);
+        }
+        (name, 0)
+    }
+
+    fn intern_symbol(&mut self, symbol: SymbolRef, mode: u8, depth: usize) -> Option<u32> {
         if let Some(&idx) = self.ref_map.get(&symbol) {
+            match &mut self.refs[idx as usize] {
+                RefEntry::FuncImport { addr_mode, .. } | RefEntry::DataImport { addr_mode, .. } => {
+                    *addr_mode |= mode;
+                }
+                RefEntry::SelfFunc | RefEntry::LocalData(_) => {}
+            }
             return Some(idx);
         }
         match symbol {
@@ -547,13 +770,15 @@ impl<'a> CollectCx<'a> {
                     return Some(idx);
                 }
                 let func = self.module.func(id);
-                if func.linkage == Linkage::Local || func.visibility == Visibility::Hidden {
+                if func.name.starts_with('.') || self.precompiled.contains_key(&func.name) {
                     return None;
                 }
+                let (stored_name, inst_flag) = self.classify_symbol_name(&func.name);
                 let idx = self.refs.len() as u32;
                 self.refs.push(RefEntry::FuncImport {
-                    name: &func.name,
+                    name: stored_name,
                     sig: &func.sig,
+                    addr_mode: mode | inst_flag,
                 });
                 self.ref_map.insert(symbol, idx);
                 Some(idx)
@@ -561,15 +786,17 @@ impl<'a> CollectCx<'a> {
             SymbolRef::Data(id) => {
                 let data = self.module.data(id);
                 if data.linkage != Linkage::Local {
-                    if data.visibility == Visibility::Hidden {
+                    if data.name.starts_with('.') {
                         return None;
                     }
+                    let (stored_name, inst_flag) = self.classify_symbol_name(&data.name);
                     let idx = self.refs.len() as u32;
                     self.refs.push(RefEntry::DataImport {
-                        name: &data.name,
+                        name: stored_name,
                         mutable: data.mutable,
                         tls: data.tls,
                         align: data.align,
+                        addr_mode: mode | inst_flag,
                     });
                     self.ref_map.insert(symbol, idx);
                     return Some(idx);
@@ -598,7 +825,7 @@ impl<'a> CollectCx<'a> {
                             self.total_local_bytes += bytes.len();
                             let mut mapped_relocs = Vec::with_capacity(relocs.len());
                             for reloc in relocs {
-                                let target_idx = match self.intern_symbol(reloc.target, depth + 1) {
+                                let target_idx = match self.intern_symbol(reloc.target, 0, depth + 1) {
                                     Some(idx) => idx,
                                     None => {
                                         self.visiting.pop();
@@ -679,9 +906,20 @@ fn hash_local_data(
     digest.finish_key().to_bytes()
 }
 
-pub fn encode_record(module: &Module, func_id: FuncId, key: Key, compiled: &CompiledFunction) -> Option<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+pub fn encode_record(
+    module: &Module,
+    precompiled: &BTreeMap<String, Precompiled>,
+    local_crate_suffix: Option<&str>,
+    func_id: FuncId,
+    key: Key,
+    code_key: Key,
+    compiled: &CompiledFunction,
+) -> Option<Vec<u8>> {
     let mut cx = CollectCx {
         module,
+        precompiled,
+        local_crate_suffix,
         self_func: func_id,
         refs: Vec::new(),
         ref_map: FxHashMap::default(),
@@ -691,35 +929,47 @@ pub fn encode_record(module: &Module, func_id: FuncId, key: Key, compiled: &Comp
         total_local_bytes: 0,
     };
     if let Some(CodeTarget::Symbol(symbol)) = &compiled.personality {
-        cx.intern_symbol(*symbol, 0)?;
+        cx.intern_symbol(*symbol, 0, 0)?;
     }
     for reloc in &compiled.relocs {
         if let CodeTarget::Symbol(symbol) = &reloc.target {
-            cx.intern_symbol(*symbol, 0)?;
+            cx.intern_symbol(*symbol, reloc_addr_mode(reloc.kind), 0)?;
         }
     }
     let mut inner = Vec::new();
     if !encode(key, compiled, |target| cx.ref_map.get(&target).copied(), &mut inner) {
         return None;
     }
-    let mut out = Vec::with_capacity(64 + inner.len() + cx.total_local_bytes);
+    let mut out = Vec::with_capacity(80 + inner.len() + cx.total_local_bytes);
     push_u32(&mut out, MONO_MAGIC);
     push_u32(&mut out, MONO_VERSION);
     out.extend_from_slice(&key.to_bytes());
+    out.extend_from_slice(&code_key.to_bytes());
+    if !encode_sig(&mut out, &module.func(func_id).sig) {
+        return None;
+    }
     push_u32(&mut out, cx.refs.len() as u32);
     push_u32(&mut out, cx.local_datas.len() as u32);
     push_u32(&mut out, inner.len() as u32);
     for entry in &cx.refs {
         match entry {
             RefEntry::SelfFunc => out.push(REF_SELF_FUNC),
-            RefEntry::FuncImport { name, sig } => {
+            RefEntry::FuncImport { name, sig, addr_mode } => {
                 out.push(REF_FUNC_IMPORT);
+                out.push(*addr_mode);
                 if !push_str(&mut out, name) || !encode_sig(&mut out, sig) {
                     return None;
                 }
             }
-            RefEntry::DataImport { name, mutable, tls, align } => {
+            RefEntry::DataImport {
+                name,
+                mutable,
+                tls,
+                align,
+                addr_mode,
+            } => {
                 out.push(REF_DATA_IMPORT);
+                out.push(*addr_mode);
                 if !push_str(&mut out, name) {
                     return None;
                 }
@@ -809,12 +1059,14 @@ enum DecodedRef {
     FuncImport {
         name: String,
         sig: Signature,
+        addr_mode: u8,
     },
     DataImport {
         name: String,
         mutable: bool,
         tls: bool,
         align: u32,
+        addr_mode: u8,
     },
     LocalData(usize),
 }
@@ -832,20 +1084,29 @@ struct DecodedLocalData {
 }
 
 struct DecodedMono {
+    code_key: Key,
+    self_sig: Signature,
     refs: Vec<DecodedRef>,
     local_datas: Vec<DecodedLocalData>,
     inner: Vec<u8>,
 }
 
 fn format_local_name(hash: &[u8; 16]) -> String {
-    let mut name = String::with_capacity(5 + 32);
-    name.push_str(".Lmc.");
+    let mut name = String::with_capacity(MONO_LOCAL_PREFIX.len() + 32);
+    name.push_str(MONO_LOCAL_PREFIX);
     for byte in hash {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         name.push(HEX[(byte >> 4) as usize] as char);
         name.push(HEX[(byte & 0xf) as usize] as char);
     }
     name
+}
+
+fn read_key(cursor: &mut Cursor<'_>) -> Option<Key> {
+    let slice = cursor.take(16)?;
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(slice);
+    Some(Key::from_bytes(bytes))
 }
 
 fn decode_mono_payload(key: Key, bytes: &[u8]) -> Option<DecodedMono> {
@@ -857,6 +1118,8 @@ fn decode_mono_payload(key: Key, bytes: &[u8]) -> Option<DecodedMono> {
     if stored_key != key.to_bytes() {
         return None;
     }
+    let code_key = read_key(&mut cursor)?;
+    let self_sig = decode_sig(&mut cursor)?;
     let ref_count = cursor.u32()? as usize;
     let local_count = cursor.u32()? as usize;
     let inner_len = cursor.u32()? as usize;
@@ -868,16 +1131,24 @@ fn decode_mono_payload(key: Key, bytes: &[u8]) -> Option<DecodedMono> {
         match cursor.u8()? {
             REF_SELF_FUNC => refs.push(DecodedRef::SelfFunc),
             REF_FUNC_IMPORT => {
+                let addr_mode = cursor.u8()?;
                 let name = cursor.str()?.to_string();
                 let sig = decode_sig(&mut cursor)?;
-                refs.push(DecodedRef::FuncImport { name, sig });
+                refs.push(DecodedRef::FuncImport { name, sig, addr_mode });
             }
             REF_DATA_IMPORT => {
+                let addr_mode = cursor.u8()?;
                 let name = cursor.str()?.to_string();
                 let mutable = cursor.u8()? != 0;
                 let tls = cursor.u8()? != 0;
                 let align = cursor.u32()?;
-                refs.push(DecodedRef::DataImport { name, mutable, tls, align });
+                refs.push(DecodedRef::DataImport {
+                    name,
+                    mutable,
+                    tls,
+                    align,
+                    addr_mode,
+                });
             }
             REF_LOCAL_DATA => {
                 let local_idx = cursor.u32()? as usize;
@@ -930,46 +1201,93 @@ fn decode_mono_payload(key: Key, bytes: &[u8]) -> Option<DecodedMono> {
     if cursor.at != bytes.len() {
         return None;
     }
-    Some(DecodedMono { refs, local_datas, inner })
+    Some(DecodedMono {
+        code_key,
+        self_sig,
+        refs,
+        local_datas,
+        inner,
+    })
 }
 
-fn is_got_reloc(kind: RelocKind) -> bool {
-    matches!(
-        kind,
-        RelocKind::X86GotPcRel | RelocKind::X86GotPcRelX | RelocKind::X86RexGotPcRelX | RelocKind::A64GotPage21 | RelocKind::A64GotLo12
-    )
-}
-
-pub fn try_hit(mcx: &mut ModuleCx<'_>, store: &crate::fncache::DirStore, func_id: FuncId, key: Key) -> R<Option<CompiledFunction>> {
-    let Some(decoded) = store.get_with(key, |bytes| decode_mono_payload(key, bytes)).flatten() else {
+pub fn try_hit(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key: Key) -> R<Option<MonoHit>> {
+    let info = &cfg.crate_info;
+    let Some(mut decoded) = cfg.store.get_with(key, |bytes| decode_mono_payload(key, bytes)).flatten() else {
         return Ok(None);
     };
-    for entry in &decoded.refs {
+    let cgu_local = cfg.cgu_local_or_hidden.as_deref();
+    let local_sfx = info.local_crate_suffix.as_deref();
+    let crate_exports = info.crate_defined_exports.as_ref();
+    for entry in &mut decoded.refs {
         match entry {
-            DecodedRef::FuncImport { name, .. } => {
-                if let Some(&existing) = mcx.names.get(name.as_str()) {
-                    match existing {
-                        SymbolRef::Func(id) => {
-                            let f = mcx.module.func(id);
-                            if f.linkage == Linkage::Local || f.visibility == Visibility::Hidden {
-                                return Ok(None);
-                            }
-                        }
-                        SymbolRef::Data(_) => return Ok(None),
+            DecodedRef::FuncImport { name, addr_mode, .. } => {
+                if *addr_mode & REF_FLAG_LOCAL_INST != 0 {
+                    let Some(sfx) = local_sfx else {
+                        return Ok(None);
+                    };
+                    name.push_str(sfx);
+                    let defined_here = mcx.names.contains_key(name.as_str());
+                    let defined_in_crate = defined_here || crate_exports.is_some_and(|set| set.contains(name.as_str()));
+                    if !defined_in_crate {
+                        return Ok(None);
+                    }
+                } else if *addr_mode & REF_FLAG_EXT_INST != 0 {
+                    let Some(ext_sfx) = extract_v0_crate_suffix(name.as_str()) else {
+                        return Ok(None);
+                    };
+                    if !info.linked_crate_suffixes.contains(ext_sfx) {
+                        return Ok(None);
                     }
                 }
-            }
-            DecodedRef::DataImport { name, .. } => {
-                if let Some(&existing) = mcx.names.get(name.as_str()) {
-                    match existing {
-                        SymbolRef::Data(id) => {
-                            let d = mcx.module.data(id);
-                            if d.linkage == Linkage::Local || d.visibility == Visibility::Hidden {
-                                return Ok(None);
-                            }
-                        }
-                        SymbolRef::Func(_) => return Ok(None),
+                let local_in_module = match mcx.names.get(name.as_str()) {
+                    Some(&SymbolRef::Func(id)) => {
+                        let f = mcx.module.func(id);
+                        f.linkage != Linkage::Import && (f.linkage == Linkage::Local || f.visibility == Visibility::Hidden)
                     }
+                    Some(&SymbolRef::Data(_)) => return Ok(None),
+                    None => false,
+                };
+                let local_in_cgu = local_in_module || cgu_local.is_some_and(|set| set.contains(name.as_str()));
+                if (*addr_mode & ADDR_MODE_GOT != 0) && local_in_cgu {
+                    return Ok(None);
+                }
+                if (*addr_mode & ADDR_MODE_LOCAL != 0) && !local_in_module {
+                    return Ok(None);
+                }
+            }
+            DecodedRef::DataImport { name, addr_mode, .. } => {
+                if *addr_mode & REF_FLAG_LOCAL_INST != 0 {
+                    let Some(sfx) = local_sfx else {
+                        return Ok(None);
+                    };
+                    name.push_str(sfx);
+                    let defined_here = mcx.names.contains_key(name.as_str());
+                    let defined_in_crate = defined_here || crate_exports.is_some_and(|set| set.contains(name.as_str()));
+                    if !defined_in_crate {
+                        return Ok(None);
+                    }
+                } else if *addr_mode & REF_FLAG_EXT_INST != 0 {
+                    let Some(ext_sfx) = extract_v0_crate_suffix(name.as_str()) else {
+                        return Ok(None);
+                    };
+                    if !info.linked_crate_suffixes.contains(ext_sfx) {
+                        return Ok(None);
+                    }
+                }
+                let local_in_module = match mcx.names.get(name.as_str()) {
+                    Some(&SymbolRef::Data(id)) => {
+                        let d = mcx.module.data(id);
+                        d.linkage != Linkage::Import && (d.linkage == Linkage::Local || d.visibility == Visibility::Hidden)
+                    }
+                    Some(&SymbolRef::Func(_)) => return Ok(None),
+                    None => false,
+                };
+                let local_in_cgu = local_in_module || cgu_local.is_some_and(|set| set.contains(name.as_str()));
+                if (*addr_mode & ADDR_MODE_GOT != 0) && local_in_cgu {
+                    return Ok(None);
+                }
+                if (*addr_mode & ADDR_MODE_LOCAL != 0) && !local_in_module {
+                    return Ok(None);
                 }
             }
             DecodedRef::LocalData(local_idx) => {
@@ -1003,7 +1321,7 @@ pub fn try_hit(mcx: &mut ModuleCx<'_>, store: &crate::fncache::DirStore, func_id
     for entry in &decoded.refs {
         let symbol = match entry {
             DecodedRef::SelfFunc => SymbolRef::Func(func_id),
-            DecodedRef::FuncImport { name, sig } => {
+            DecodedRef::FuncImport { name, sig, .. } => {
                 if let Some(&SymbolRef::Func(existing)) = mcx.names.get(name.as_str()) {
                     SymbolRef::Func(existing)
                 } else {
@@ -1011,7 +1329,9 @@ pub fn try_hit(mcx: &mut ModuleCx<'_>, store: &crate::fncache::DirStore, func_id
                     SymbolRef::Func(id)
                 }
             }
-            DecodedRef::DataImport { name, mutable, tls, align } => {
+            DecodedRef::DataImport {
+                name, mutable, tls, align, ..
+            } => {
                 if let Some(&SymbolRef::Data(existing)) = mcx.names.get(name.as_str()) {
                     SymbolRef::Data(existing)
                 } else {
@@ -1032,6 +1352,9 @@ pub fn try_hit(mcx: &mut ModuleCx<'_>, store: &crate::fncache::DirStore, func_id
         };
         resolved_refs.push(symbol);
     }
+    let Ok(compiled) = decode(key, &decoded.inner, &resolved_refs) else {
+        return Ok(None);
+    };
     for (local, &(data_id, is_new)) in decoded.local_datas.into_iter().zip(local_ids.iter()) {
         if !is_new {
             continue;
@@ -1052,19 +1375,15 @@ pub fn try_hit(mcx: &mut ModuleCx<'_>, store: &crate::fncache::DirStore, func_id
         };
         mcx.module.datas[data_id.index()].init = Some(init);
     }
-    let Ok(compiled) = decode(key, &decoded.inner, &resolved_refs) else {
-        return Ok(None);
-    };
-    for reloc in &compiled.relocs {
-        if is_got_reloc(reloc.kind)
-            && let CodeTarget::Symbol(SymbolRef::Func(target_id)) = reloc.target
-        {
-            let target_fn = mcx.module.func(target_id);
-            if target_fn.linkage == Linkage::Local || target_fn.visibility == Visibility::Hidden {
-                return Ok(None);
-            }
-        }
-    }
-    mcx.module.funcs[func_id.index()].body = Some(nanorust_ir::Body::default());
-    Ok(Some(compiled))
+    let mut scratch = Vec::new();
+    let link_key = link_id(&mcx.module, decoded.code_key, &resolved_refs, &mut scratch);
+    let func_entry = &mut mcx.module.funcs[func_id.index()];
+    func_entry.sig = decoded.self_sig;
+    func_entry.body = Some(nanorust_ir::Body::default());
+    Ok(Some(MonoHit {
+        func: func_id,
+        code: compiled,
+        code_key: decoded.code_key,
+        link_key,
+    }))
 }
