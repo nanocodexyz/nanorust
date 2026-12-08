@@ -71,7 +71,12 @@ pub fn lower_intrinsic<'tcx>(
             fx.b.unreachable();
             return Ok(None);
         }
-        "cold_path" | "assume" => None,
+        "cold_path" => {
+            let current = fx.b.current_block().expect("inside a block");
+            fx.b.set_cold(current);
+            None
+        }
+        "assume" => None,
         "float_to_int_unchecked" => {
             let values = operands(fx, args)?;
             let result = crate::num::cast(fx, values[0], layout)?;

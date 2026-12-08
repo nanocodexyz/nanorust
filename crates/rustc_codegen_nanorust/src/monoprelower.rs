@@ -229,7 +229,7 @@ pub fn crate_info<'tcx>(
                             rustc_middle::mono::MonoItem::Fn(instance) => {
                                 let name = tcx.symbol_name(instance).name;
                                 if let Some(s) = shared {
-                                    s.symbols.insert(instance, name);
+                                    s.symbols.insert(instance, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
                                 }
                                 exports.insert(name.to_owned());
                             }
@@ -237,7 +237,7 @@ pub fn crate_info<'tcx>(
                                 let inst = Instance::mono(tcx, def_id);
                                 let name = tcx.symbol_name(inst).name;
                                 if let Some(s) = shared {
-                                    s.symbols.insert(inst, name);
+                                    s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
                                 }
                                 exports.insert(name.to_owned());
                             }

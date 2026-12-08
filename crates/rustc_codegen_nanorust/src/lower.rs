@@ -523,12 +523,34 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
         }
         return Ok(());
     }
+    let should_cache = mcx.should_cache_body(instance);
+    if should_cache {
+        mcx.mark_shared_func(func);
+    }
     let precompiled_before = mcx.precompiled.len();
+    if mcx.incremental && should_cache {
+        let (res, dep_node) = tcx
+            .dep_graph
+            .with_anon_task(tcx, rustc_middle::dep_graph::DepKind::TraitSelect, || {
+                lower_fn_uncached(mcx, func, instance)
+            });
+        res?;
+        if mcx.precompiled.len() == precompiled_before {
+            mcx.record_cached_body(func, instance, dep_node);
+        }
+        return Ok(());
+    }
+    lower_fn_uncached(mcx, func, instance)?;
+    if should_cache && mcx.precompiled.len() == precompiled_before {
+        mcx.record_cached_body(func, instance, rustc_middle::dep_graph::DepNodeIndex::ZERO);
+    }
+    Ok(())
+}
+
+fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Instance<'tcx>) -> R<()> {
+    let tcx = mcx.tcx;
     if let Some(body) = crate::front::body(mcx, instance) {
         mcx_define(mcx, func, body)?;
-        if mcx.precompiled.len() == precompiled_before && mcx.should_cache_body(instance) {
-            mcx.record_cached_body(func, instance);
-        }
         return Ok(());
     }
     let mir = mcx.instance_mir(instance.def);
@@ -652,9 +674,6 @@ pub fn lower_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx>) -> R<(
     };
     result?;
     mcx_define(mcx, func, body.expect("ok result produced body"))?;
-    if mcx.precompiled.len() == precompiled_before && mcx.should_cache_body(instance) {
-        mcx.record_cached_body(func, instance);
-    }
     Ok(())
 }
 
@@ -1239,8 +1258,33 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     && let Some(fill_byte) = self.repeat_fill_byte(constant)
                 {
                     let (ptr, _) = dest.addr()?;
+                    let bytes = dest.layout.size.bytes();
+                    let inline_limit = if self.mcx.fast_debug { 16 } else { 32 };
+                    if bytes <= inline_limit {
+                        let align = dest.layout.align.bytes();
+                        let fill64 = u64::from_ne_bytes([fill_byte; 8]);
+                        let mut off = 0u64;
+                        while off < bytes {
+                            let rem = bytes - off;
+                            let (ty, step, val_bits) = if rem >= 8 {
+                                (Type::I64, 8, u128::from(fill64))
+                            } else if rem >= 4 {
+                                (Type::I32, 4, u128::from(fill64 as u32))
+                            } else if rem >= 2 {
+                                (Type::I16, 2, u128::from(fill64 as u16))
+                            } else {
+                                (Type::I8, 1, u128::from(fill_byte))
+                            };
+                            let val = self.b.iconst(ty, val_bits);
+                            let chunk_align = if off == 0 { align } else { align.min(1u64 << off.trailing_zeros()) };
+                            self.b
+                                .store(nanorust_ir::MemFlags::aligned(chunk_align.min(8) as u32), val, ptr, off as i32);
+                            off += step;
+                        }
+                        return Ok(());
+                    }
                     let byte = self.b.iconst(Type::I8, u128::from(fill_byte));
-                    let len = self.b.iconst(Type::Ptr, u128::from(dest.layout.size.bytes()));
+                    let len = self.b.iconst(Type::Ptr, u128::from(bytes));
                     self.b.memset(ptr, byte, len);
                     return Ok(());
                 }

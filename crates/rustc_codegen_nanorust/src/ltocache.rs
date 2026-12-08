@@ -181,6 +181,8 @@ pub fn fat_lto(
             threads,
             optimized: true,
             merged_sections: true,
+            shared_compiled: None,
+            shared_funcs: Vec::new(),
         })));
     }
     let start = Instant::now();

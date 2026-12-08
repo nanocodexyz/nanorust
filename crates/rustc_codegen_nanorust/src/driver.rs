@@ -34,6 +34,8 @@ pub struct NanoModule {
     pub threads: usize,
     pub optimized: bool,
     pub merged_sections: bool,
+    pub shared_compiled: Option<std::sync::Arc<crate::module::CrateCompiledCache>>,
+    pub shared_funcs: Vec<bool>,
 }
 
 pub const LTO_THREADS_MAX: usize = 64;
@@ -165,6 +167,8 @@ fn new_module(
         threads: 1,
         optimized: false,
         merged_sections: false,
+        shared_compiled: None,
+        shared_funcs: Vec::new(),
     }
 }
 
@@ -180,6 +184,7 @@ type Lowered = Result<
         std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
         MonoHits,
         MonoMisses,
+        Vec<bool>,
         u64,
         u64,
     ),
@@ -277,6 +282,7 @@ fn lower_shard<'tcx>(
     let precompiled = std::mem::take(&mut mcx.precompiled);
     let mono_hits = std::mem::take(&mut mcx.mono_hits);
     let mono_misses = std::mem::take(&mut mcx.mono_misses);
+    let shared_funcs = std::mem::take(&mut mcx.shared_funcs);
     if let Some(pool) = pool {
         pool.put(mcx.into_cache());
     }
@@ -286,6 +292,7 @@ fn lower_shard<'tcx>(
         precompiled,
         mono_hits,
         mono_misses,
+        shared_funcs,
         start.elapsed().as_nanos() as u64,
         queries,
     ))
@@ -506,27 +513,32 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     let mut parts = Vec::with_capacity(lowered.len());
     let mut shard_hits = Vec::with_capacity(lowered.len());
     let mut shard_misses = Vec::with_capacity(lowered.len());
+    let mut shard_shared = Vec::with_capacity(lowered.len());
     let (mut shard_nanos, mut query_nanos) = (0u64, 0u64);
     for part in lowered {
         match part {
-            Ok((module, precompiled, hits, misses, nanos, queries)) => {
+            Ok((module, precompiled, hits, misses, shared_funcs, nanos, queries)) => {
                 shard_nanos += nanos;
                 query_nanos += queries.min(nanos);
                 parts.push((module, precompiled));
                 shard_hits.push(hits);
                 shard_misses.push(misses);
+                shard_shared.push(shared_funcs);
             }
             Err(error) => tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} {}", error.0)),
         }
     }
     let shards = parts.len();
-    let (module, precompiled, mono_hits, mono_misses) = if shards == 1 {
+    let (module, precompiled, mono_hits, mono_misses, shared_funcs) = if shards == 1 {
         let (module, precompiled) = parts.pop().expect("one shard");
         let hits = shard_hits.pop().expect("one shard");
         let misses = shard_misses.pop().expect("one shard");
-        (module, precompiled, hits, misses)
+        let shared = shard_shared.pop().expect("one shard");
+        (module, precompiled, hits, misses, shared)
     } else {
-        merge_shards(parts, shard_hits, shard_misses).unwrap_or_else(|error| tcx.dcx().fatal(error))
+        let (module, precompiled, hits, misses) =
+            merge_shards(parts, shard_hits, shard_misses).unwrap_or_else(|error| tcx.dcx().fatal(error));
+        (module, precompiled, hits, misses, Vec::new())
     };
     if components() {
         let threads = shards.min(frontend_threads(tcx)).max(1) as u64;
@@ -543,6 +555,10 @@ fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<
     out.mono_hits = mono_hits;
     out.mono_misses = mono_misses;
     out.local_crate_suffix = mono_info.and_then(|info| info.local_crate_suffix.clone());
+    if out.opt != OptLevel::Speed {
+        out.shared_compiled = active_pool.and_then(CachePool::compiled);
+        out.shared_funcs = shared_funcs;
+    }
     out
 }
 
@@ -697,14 +713,32 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                         threads: cgu_threads,
                     },
                 ),
-                None => nanorust_backend::compile_module_in_place(
-                    &mut module.module,
-                    module.target,
-                    module.opt,
-                    &module.precompiled,
-                    verify,
-                    cgu_threads,
-                ),
+                None => {
+                    if module.opt != OptLevel::Speed
+                        && let Some(cache) = module.shared_compiled.as_deref()
+                        && module.shared_funcs.iter().any(|&v| v)
+                    {
+                        compile_module_with_shared_cache(
+                            &mut module.module,
+                            module.target,
+                            module.opt,
+                            &module.precompiled,
+                            verify,
+                            module.merged_sections,
+                            cache,
+                            &module.shared_funcs,
+                        )
+                    } else {
+                        nanorust_backend::compile_module_in_place(
+                            &mut module.module,
+                            module.target,
+                            module.opt,
+                            &module.precompiled,
+                            verify,
+                            cgu_threads,
+                        )
+                    }
+                }
             };
             if let Ok(bytes) = &compiled {
                 component("codegen", start, insts * per_inst + object_bound_ns(bytes));
@@ -723,6 +757,179 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         }
     };
     write_compiled(cgcx, bytes, kind, name)
+}
+
+fn target_to_cached(module: &Module, target: &nanorust_backend::CodeTarget) -> Option<crate::module::CachedTarget> {
+    match target {
+        nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Func(id)) => {
+            Some(crate::module::CachedTarget::Func(module.func(*id).name.clone()))
+        }
+        nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Data(id)) => {
+            let name = &module.data(*id).name;
+            if name.starts_with(crate::monoprelower::MONO_LOCAL_PREFIX)
+                || (name.starts_with(crate::constant::ALLOC_NAME_PREFIX) && name.contains('m'))
+            {
+                return None;
+            }
+            Some(crate::module::CachedTarget::Data(name.clone()))
+        }
+        nanorust_backend::CodeTarget::Extern(name) => Some(crate::module::CachedTarget::Extern(name.clone())),
+    }
+}
+
+fn target_from_cached(
+    target: &crate::module::CachedTarget,
+    func_map: &rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::FuncId>,
+    data_map: &rustc_data_structures::fx::FxHashMap<&str, nanorust_ir::DataId>,
+) -> Option<nanorust_backend::CodeTarget> {
+    match target {
+        crate::module::CachedTarget::Func(name) => func_map
+            .get(name.as_str())
+            .map(|&id| nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Func(id))),
+        crate::module::CachedTarget::Data(name) => data_map
+            .get(name.as_str())
+            .map(|&id| nanorust_backend::CodeTarget::Symbol(nanorust_ir::SymbolRef::Data(id))),
+        crate::module::CachedTarget::Extern(name) => Some(nanorust_backend::CodeTarget::Extern(name.clone())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_module_with_shared_cache(
+    module: &mut Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    verify: bool,
+    merged_sections: bool,
+    cache: &crate::module::CrateCompiledCache,
+    shared_funcs: &[bool],
+) -> Result<Vec<u8>, nanorust_backend::BackendError> {
+    if verify {
+        nanorust_ir::verify_module(module).map_err(nanorust_backend::BackendError::Verify)?;
+    }
+    type FuncMap<'a> = rustc_data_structures::fx::FxHashMap<&'a str, nanorust_ir::FuncId>;
+    type DataMap<'a> = rustc_data_structures::fx::FxHashMap<&'a str, nanorust_ir::DataId>;
+    let mut sym_maps: Option<(FuncMap<'_>, DataMap<'_>)> = None;
+    thread_local! {
+        static SHARED_CGU_GEN: std::cell::RefCell<Option<(Target, Box<dyn nanorust_backend::CodeGenerator>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let compiled = SHARED_CGU_GEN.with(
+        |slot| -> Result<Vec<Option<nanorust_backend::CompiledFunction>>, nanorust_backend::BackendError> {
+            let mut guard = slot.borrow_mut();
+            let generator = match guard.as_mut() {
+                Some((cached_target, cg)) if *cached_target == target => cg.as_mut(),
+                _ => {
+                    *guard = Some((target, nanorust_backend::code_generator(target)));
+                    guard.as_mut().expect("just set").1.as_mut()
+                }
+            };
+            let mut out: Vec<Option<nanorust_backend::CompiledFunction>> = Vec::with_capacity(module.funcs.len());
+            for (index, function) in module.funcs.iter().enumerate() {
+                if function.body.is_none() || precompiled.contains_key(&function.name) {
+                    out.push(None);
+                    continue;
+                }
+                let is_shared = shared_funcs.get(index).copied().unwrap_or(false);
+                if is_shared && let Some(cached) = cache.funcs.get(&function.name) {
+                    let (func_map, data_map) = sym_maps.get_or_insert_with(|| {
+                        let fm = module
+                            .funcs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| (f.name.as_str(), nanorust_ir::FuncId::new(i)))
+                            .collect();
+                        let dm = module
+                            .datas
+                            .iter()
+                            .enumerate()
+                            .map(|(i, d)| (d.name.as_str(), nanorust_ir::DataId::new(i)))
+                            .collect();
+                        (fm, dm)
+                    });
+                    let mut relocs = Vec::with_capacity(cached.relocs.len());
+                    let mut ok = true;
+                    for reloc in &cached.relocs {
+                        let Some(resolved) = target_from_cached(&reloc.target, func_map, data_map) else {
+                            ok = false;
+                            break;
+                        };
+                        relocs.push(nanorust_backend::CodeReloc {
+                            offset: reloc.offset,
+                            kind: reloc.kind,
+                            target: resolved,
+                            addend: reloc.addend,
+                        });
+                    }
+                    let personality = if ok {
+                        match &cached.personality {
+                            Some(pers) => match target_from_cached(pers, func_map, data_map) {
+                                Some(resolved) => Some(resolved),
+                                None => {
+                                    ok = false;
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if ok {
+                        let mut cf = cached.base.clone();
+                        cf.relocs = relocs;
+                        cf.personality = personality;
+                        out.push(Some(cf));
+                        continue;
+                    }
+                }
+                let func_id = nanorust_ir::FuncId::new(index);
+                let cf = generator.compile_function(module, func_id, opt)?;
+                if is_shared {
+                    let mut relocs = Vec::with_capacity(cf.relocs.len());
+                    let mut cacheable = true;
+                    for reloc in &cf.relocs {
+                        let Some(cached_target) = target_to_cached(module, &reloc.target) else {
+                            cacheable = false;
+                            break;
+                        };
+                        relocs.push(crate::module::CachedReloc {
+                            offset: reloc.offset,
+                            kind: reloc.kind,
+                            target: cached_target,
+                            addend: reloc.addend,
+                        });
+                    }
+                    let personality = if cacheable {
+                        match &cf.personality {
+                            Some(pers) => match target_to_cached(module, pers) {
+                                Some(cached_pers) => Some(cached_pers),
+                                None => {
+                                    cacheable = false;
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if cacheable {
+                        let mut base = cf.clone();
+                        base.relocs.clear();
+                        base.personality = None;
+                        cache.funcs.insert(
+                            function.name.clone(),
+                            std::sync::Arc::new(crate::module::CachedCompiledFn { base, relocs, personality }),
+                        );
+                    }
+                }
+                out.push(Some(cf));
+            }
+            Ok(out)
+        },
+    )?;
+    nanorust_backend::write_object_owned_sections(module, target, compiled, precompiled, merged_sections)
 }
 
 pub(crate) fn write_compiled(cgcx: &CodegenContext, bytes: Vec<u8>, kind: ModuleKind, name: String) -> Result<CompiledModule, String> {
@@ -1011,6 +1218,8 @@ pub(crate) fn merge_for_lto(
             threads: cg_threads,
             optimized: true,
             merged_sections: false,
+            shared_compiled: None,
+            shared_funcs: Vec::new(),
         });
     }
     let load_start = std::time::Instant::now();
@@ -1081,6 +1290,8 @@ pub(crate) fn merge_for_lto(
         threads,
         optimized: true,
         merged_sections: true,
+        shared_compiled: None,
+        shared_funcs: Vec::new(),
     })
 }
 

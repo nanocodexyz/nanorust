@@ -35,9 +35,12 @@ fn param(ty: Type, attrs: &ArgAttributes) -> AbiParam {
     let kind = if ty.is_int() && ty != Type::Ptr && ty.bits() < 32 {
         kind
     } else if ty == Type::Ptr && attrs.regular.contains(ArgAttribute::NoAlias) {
-        ParamKind::NoAlias {
-            bytes: u32::try_from(attrs.pointee_size.bytes()).unwrap_or(0),
-        }
+        let bytes = if attrs.regular.contains(ArgAttribute::NonNull) {
+            u32::try_from(attrs.pointee_size.bytes()).unwrap_or(0)
+        } else {
+            0
+        };
+        ParamKind::NoAlias { bytes }
     } else {
         ParamKind::Plain
     };
@@ -278,6 +281,22 @@ fn from_cast_parts<'tcx>(
     layout: TyAndLayout<'tcx>,
     parts: &[(u64, Type)],
 ) -> R<CValue<'tcx>> {
+    if parts.len() == 1
+        && parts[0].0 == 0
+        && let BackendRepr::Scalar(scalar) = layout.backend_repr
+        && crate::module::scalar_type(fx.tcx, scalar)? == parts[0].1
+    {
+        return Ok(CValue::by_val(values[0], layout));
+    }
+    if parts.len() == 2
+        && parts[0].0 == 0
+        && let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr
+        && b_offset.bytes() == parts[1].0
+        && crate::module::scalar_type(fx.tcx, a)? == parts[0].1
+        && crate::module::scalar_type(fx.tcx, b)? == parts[1].1
+    {
+        return Ok(CValue::by_val_pair(values[0], values[1], layout));
+    }
     let size = cast_size(parts).max(layout.size.bytes());
     let align = layout.align.bytes().max(8);
     let slot = fx.stack_slot(size, align)?;
@@ -292,10 +311,63 @@ fn from_cast_parts<'tcx>(
     Ok(CValue::by_ref(slot, layout))
 }
 
+fn write_cast_parts_to_place<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    dest: CPlace<'tcx>,
+    values: &[Value],
+    layout: TyAndLayout<'tcx>,
+    parts: &[(u64, Type)],
+) -> R<()> {
+    if let CPlaceInner::Addr(ptr, None) = dest.inner
+        && dest.layout.size.bytes() >= cast_size(parts)
+    {
+        let align = dest.layout.align.bytes();
+        for ((offset, _), value) in parts.iter().zip(values) {
+            fx.b.store(
+                MemFlags::aligned(offset_align(align, *offset).min(8) as u32),
+                *value,
+                ptr,
+                *offset as i32,
+            );
+        }
+        return Ok(());
+    }
+    let value = from_cast_parts(fx, values, layout, parts)?;
+    dest.write_cvalue(fx, value)
+}
+
 fn to_cast_parts_into<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, cast: &CastTarget, out: &mut Vec<Value>) -> R<()> {
     let parts = cast_parts_inline(cast)?;
     let slice = parts.as_slice();
-    let size = cast_size(slice).max(value.layout.size.bytes());
+    let needed = cast_size(slice);
+    match value.inner {
+        CValueInner::Val(v) if slice.len() == 1 && slice[0].0 == 0 && fx.b.body.value_type(v) == slice[0].1 => {
+            out.push(v);
+            return Ok(());
+        }
+        CValueInner::Pair(a, b)
+            if slice.len() == 2
+                && slice[0].0 == 0
+                && let BackendRepr::ScalarPair { b_offset, .. } = value.layout.backend_repr
+                && b_offset.bytes() == slice[1].0
+                && fx.b.body.value_type(a) == slice[0].1
+                && fx.b.body.value_type(b) == slice[1].1 =>
+        {
+            out.push(a);
+            out.push(b);
+            return Ok(());
+        }
+        CValueInner::Ref(ptr, None) if value.layout.size.bytes() >= needed => {
+            let align = value.layout.align.bytes();
+            out.reserve(slice.len());
+            for &(offset, ty) in slice {
+                out.push(fx.b.load(ty, MemFlags::aligned(offset_align(align, offset).min(8) as u32), ptr, offset as i32));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let size = needed.max(value.layout.size.bytes());
     let align = value.layout.align.bytes().max(8);
     let slot = fx.stack_slot(size, align)?;
     let place = CPlace::for_ptr(slot, value.layout);
@@ -358,10 +430,12 @@ pub fn prelude<'tcx>(
                 Some(CValue {
                     inner: CValueInner::Ref(ptr, meta),
                     layout: value_layout,
-                }) if matches!(arg.mode, PassMode::Indirect { .. }) => CPlace {
-                    inner: CPlaceInner::Addr(ptr, meta),
-                    layout: value_layout,
-                },
+                }) if matches!(arg.mode, PassMode::Indirect { .. }) || (matches!(arg.mode, PassMode::Cast { .. }) && needs_addr[local]) => {
+                    CPlace {
+                        inner: CPlaceInner::Addr(ptr, meta),
+                        layout: value_layout,
+                    }
+                }
                 Some(value) => {
                     let place = fx.make_local(layout, needs_addr[local])?;
                     place.write_cvalue(fx, value)?;
@@ -836,10 +910,9 @@ pub fn lower_call<'tcx>(
             _ => unsupported("direct return without a scalar layout"),
         },
         PassMode::Pair(..) => dest.write_cvalue(fx, CValue::by_val_pair(results[0], results[1], ret_abi.layout)),
-        PassMode::Cast { cast, .. } => cast_parts_inline(cast).and_then(|parts| {
-            let value = from_cast_parts(fx, &results, ret_abi.layout, parts.as_slice())?;
-            dest.write_cvalue(fx, value)
-        }),
+        PassMode::Cast { cast, .. } => {
+            cast_parts_inline(cast).and_then(|parts| write_cast_parts_to_place(fx, dest, &results, ret_abi.layout, parts.as_slice()))
+        }
         PassMode::Indirect { .. } => {
             if let Some(temp) = ret_temp {
                 temp.to_cvalue(fx).and_then(|value| dest.write_cvalue(fx, value))

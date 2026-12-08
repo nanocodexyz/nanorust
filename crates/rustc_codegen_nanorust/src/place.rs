@@ -348,8 +348,57 @@ impl<'tcx> CPlace<'tcx> {
                 let align = self.layout.align.bytes();
                 match from.inner {
                     CValueInner::Ref(src, None) => {
-                        let size = fx.b.iconst(Type::Ptr, u128::from(self.layout.size.bytes()));
-                        fx.b.memcpy(ptr, src, size);
+                        if ptr == src {
+                            return Ok(());
+                        }
+                        let src_align = from.layout.align.bytes();
+                        let bytes = self.layout.size.bytes();
+                        match self.layout.backend_repr {
+                            BackendRepr::Scalar(scalar) => {
+                                let ty = crate::module::scalar_type(fx.tcx, scalar)?;
+                                let value = fx.b.load(ty, align_flags(src_align), src, 0);
+                                fx.b.store(align_flags(align), value, ptr, 0);
+                            }
+                            BackendRepr::ScalarPair { a, b, b_offset } => {
+                                let ty_a = crate::module::scalar_type(fx.tcx, a)?;
+                                let ty_b = crate::module::scalar_type(fx.tcx, b)?;
+                                let off_b = b_offset.bytes();
+                                let val_a = fx.b.load(ty_a, align_flags(src_align), src, 0);
+                                let val_b = fx.b.load(ty_b, align_flags(offset_align(src_align, off_b)), src, off_b as i32);
+                                fx.b.store(align_flags(align), val_a, ptr, 0);
+                                fx.b.store(align_flags(offset_align(align, off_b)), val_b, ptr, off_b as i32);
+                            }
+                            _ if bytes <= if fx.mcx.fast_debug { 16 } else { 32 } => {
+                                let mut vals = [Value::new(0); 6];
+                                let mut offs = [0u64; 6];
+                                let mut count = 0usize;
+                                let mut off = 0u64;
+                                while off < bytes {
+                                    let rem = bytes - off;
+                                    let (ty, step) = if rem >= 8 {
+                                        (Type::I64, 8)
+                                    } else if rem >= 4 {
+                                        (Type::I32, 4)
+                                    } else if rem >= 2 {
+                                        (Type::I16, 2)
+                                    } else {
+                                        (Type::I8, 1)
+                                    };
+                                    vals[count] = fx.b.load(ty, align_flags(offset_align(src_align, off)), src, off as i32);
+                                    offs[count] = off;
+                                    count += 1;
+                                    off += step;
+                                }
+                                for index in 0..count {
+                                    let off = offs[index];
+                                    fx.b.store(align_flags(offset_align(align, off)), vals[index], ptr, off as i32);
+                                }
+                            }
+                            _ => {
+                                let size = fx.b.iconst(Type::Ptr, u128::from(bytes));
+                                fx.b.memcpy(ptr, src, size);
+                            }
+                        }
                     }
                     CValueInner::Ref(_, Some(_)) => return unsupported(format!("write of unsized value {}", from.layout.ty)),
                     CValueInner::Val(value) => fx.b.store(align_flags(align), value, ptr, 0),
