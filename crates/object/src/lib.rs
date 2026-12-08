@@ -426,7 +426,7 @@ impl fmt::Display for ObjectError {
 
 impl std::error::Error for ObjectError {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Object {
     pub target: Target,
     pub sections: Vec<Section>,
@@ -437,7 +437,24 @@ pub struct Object {
     pub darwin_sdk_version: DarwinVersion,
     imports: HashMap<u64, SymbolId, BuildHasherDefault<FastHasher>>,
     collided_imports: HashMap<String, SymbolId, BuildHasherDefault<FastHasher>>,
+    section_pool: Vec<Section>,
 }
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.target == other.target
+            && self.sections == other.sections
+            && self.symbols == other.symbols
+            && self.groups == other.groups
+            && self.frames == other.frames
+            && self.darwin_min_version == other.darwin_min_version
+            && self.darwin_sdk_version == other.darwin_sdk_version
+            && self.imports == other.imports
+            && self.collided_imports == other.collided_imports
+    }
+}
+
+impl Eq for Object {}
 
 impl Object {
     pub fn new(target: Target) -> Object {
@@ -459,12 +476,25 @@ impl Object {
             },
             imports: HashMap::default(),
             collided_imports: HashMap::default(),
+            section_pool: Vec::new(),
         }
     }
 
     pub fn clear_for_target(&mut self, target: Target) {
         self.target = target;
-        self.sections.clear();
+        const POOL_MAX: usize = 128;
+        const BUF_MAX: usize = 16 * 1024 * 1024;
+        for mut sec in self.sections.drain(..) {
+            if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX {
+                sec.name.clear();
+                sec.bytes.clear();
+                sec.relocations.clear();
+                sec.zero_fill_bytes = 0;
+                sec.group = None;
+                sec.retain = false;
+                self.section_pool.push(sec);
+            }
+        }
         self.symbols.clear();
         self.groups.clear();
         self.frames.clear();
@@ -500,16 +530,24 @@ impl Object {
         assert!(self.sections.len() < SECTION_COUNT_MAX);
         assert!(align_bytes.is_power_of_two() && align_bytes <= SECTION_ALIGN_MAX_BYTES);
         let id = SectionId(self.sections.len() as u32);
-        self.sections.push(Section {
-            name,
-            kind,
-            align_bytes,
-            bytes: Vec::new(),
-            zero_fill_bytes: 0,
-            relocations: Vec::new(),
-            group: None,
-            retain: false,
-        });
+        let sec = if let Some(mut recycled) = self.section_pool.pop() {
+            recycled.name = name;
+            recycled.kind = kind;
+            recycled.align_bytes = align_bytes;
+            recycled
+        } else {
+            Section {
+                name,
+                kind,
+                align_bytes,
+                bytes: Vec::new(),
+                zero_fill_bytes: 0,
+                relocations: Vec::new(),
+                group: None,
+                retain: false,
+            }
+        };
+        self.sections.push(sec);
         id
     }
 

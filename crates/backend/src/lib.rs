@@ -1,3 +1,5 @@
+mod dedup;
+
 use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
@@ -123,18 +125,27 @@ fn target_slot(target: Target) -> usize {
 
 struct X86Generator {
     compiler: nanorust_x86_64::Compiler,
+    dirty_speed: bool,
 }
 
 impl X86Generator {
     fn new() -> X86Generator {
         X86Generator {
             compiler: nanorust_x86_64::Compiler::new(),
+            dirty_speed: false,
         }
     }
 
     #[inline]
     fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
-        self.compiler.local = matches!(opt, OptLevel::None | OptLevel::Template);
+        let is_local = matches!(opt, OptLevel::None | OptLevel::Template);
+        if !is_local {
+            if self.dirty_speed {
+                self.compiler = nanorust_x86_64::Compiler::new();
+            }
+            self.dirty_speed = true;
+        }
+        self.compiler.local = is_local;
         let templated = if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             nanorust_template::compile_function(module, func).ok()
         } else {
@@ -723,7 +734,9 @@ pub fn optimize_module_marked(
 ) -> Result<(), BackendError> {
     nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     if opt == OptLevel::Speed {
+        let plan = dedup::dedup_before_opt(module);
         nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+        dedup::restore_after_opt(module, plan);
         nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     }
     Ok(())
@@ -731,7 +744,9 @@ pub fn optimize_module_marked(
 
 pub fn optimize_module_unchecked(module: &mut Module, opt: OptLevel, threads: usize, after_inline: &mut dyn FnMut()) {
     if opt == OptLevel::Speed {
+        let plan = dedup::dedup_before_opt(module);
         nanorust_opt::optimize_threads_marked(module, threads, after_inline);
+        dedup::restore_after_opt(module, plan);
     }
 }
 
@@ -751,7 +766,9 @@ pub fn compile_module_in_place(
     }
     let t1 = stats.then(Instant::now);
     if opt == OptLevel::Speed {
+        let plan = dedup::dedup_before_opt(module);
         nanorust_opt::optimize_threads(module, threads);
+        dedup::restore_after_opt(module, plan);
         if verify {
             nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
         }
@@ -1320,7 +1337,8 @@ impl SendMutPtr {
 }
 
 const ICF_MAX_ROUNDS: usize = 4;
-const ICF_STUB_MIN_BYTES: usize = 12;
+const ICF_STUB_MIN_BYTES: usize = 24;
+const ICF_STUB_MIN_BYTES_COLD: usize = 12;
 const ICF_ALLOC_PREFIX: &str = "__nanorust_alloc.";
 const ICF_EMPTY: u32 = u32::MAX;
 const COPY_JOB_COMPILED: u32 = u32::MAX;
@@ -1836,10 +1854,11 @@ fn run_object_icf(
             let Some(code) = compiled[f].as_ref() else {
                 continue;
             };
-            if code.code.len() < ICF_STUB_MIN_BYTES {
+            let func = &module.funcs[f];
+            let min_bytes = if func.cold { ICF_STUB_MIN_BYTES_COLD } else { ICF_STUB_MIN_BYTES };
+            if code.code.len() < min_bytes {
                 continue;
             }
-            let func = &module.funcs[f];
             let hash = icf_hash_func(module, compiled, f, &icf.func_alias, &icf.data_alias);
             let mut matched = ICF_EMPTY;
             let mut cur = icf.table.bucket_head(hash);
@@ -2465,6 +2484,53 @@ fn write_object_with_scratch(
                 object.section_mut(section).relocations.reserve(code.relocs.len());
             }
             for reloc in &code.relocs {
+                if matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::A64Call26 | RelocKind::A64Jump26)
+                    && let CodeTarget::Symbol(SymbolRef::Func(raw_callee)) = reloc.target
+                {
+                    let alias = scratch.icf.func_alias[raw_callee.index()] as usize;
+                    let stub_rep = scratch.icf.func_stub[alias];
+                    if stub_rep != ICF_EMPTY && module.funcs[alias].linkage != Linkage::Weak {
+                        let rep = stub_rep as usize;
+                        if merged
+                            && local_branches
+                            && reloc.kind == RelocKind::X86Plt32
+                            && let Some((callee_section, callee_base, _)) = scratch.func_sections[rep]
+                            && callee_section == section
+                            && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
+                        {
+                            let at = (base + reloc.offset) as usize;
+                            let value = if skip_merged_addend { value - reloc.addend as i32 } else { value };
+                            object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                            continue;
+                        }
+                        let symbol = if is_elf && module.funcs[rep].linkage != Linkage::Local {
+                            if scratch.icf.local_aliases.is_empty() {
+                                scratch.icf.local_aliases.resize(module.funcs.len(), None);
+                            }
+                            *scratch.icf.local_aliases[rep].get_or_insert_with(|| {
+                                let (rep_sec, rep_off, _) = scratch.func_sections[rep].expect("stub target section");
+                                object.define_owned(indexed_name(".L__icf.", rep), Binding::Local, SymbolKind::Func, rep_sec, rep_off, 0)
+                            })
+                        } else {
+                            scratch.func_symbols[rep].expect("stub target defined")
+                        };
+                        let kind = if is_elf && reloc.kind == RelocKind::X86Plt32 && module.funcs[rep].linkage != Linkage::Local {
+                            RelocKind::Pc32
+                        } else {
+                            reloc.kind
+                        };
+                        object.add_relocation(
+                            section,
+                            Relocation {
+                                offset_bytes: base + reloc.offset,
+                                symbol,
+                                addend: reloc.addend,
+                                kind,
+                            },
+                        );
+                        continue;
+                    }
+                }
                 if merged
                     && local_branches
                     && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)

@@ -549,31 +549,41 @@ pub fn generate_functions_threads(
     let count = module.funcs.len();
     let batch = key_and_group(module, context, threads);
     let group_count = batch.groups.len();
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut parts: Vec<(Vec<Generated>, Stats)> = Vec::new();
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(group_count.max(1)))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut worker = Worker::new();
-                    let mut done: Vec<Generated> = Vec::new();
-                    loop {
-                        let start = next.fetch_add(CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
-                        if start >= group_count {
-                            break;
-                        }
-                        for gid in start..(start + CHUNK_FUNCTIONS).min(group_count) {
-                            worker.generate_group(module, &batch, &batch.groups[gid], context, store, &mut done);
-                        }
-                    }
-                    (done, worker.stats)
-                })
-            })
-            .collect();
-        for worker in workers {
-            parts.push(worker.join().expect("codegen worker panicked"));
+    if threads == 1 || group_count <= CHUNK_FUNCTIONS {
+        let mut worker = Worker::new();
+        let mut done: Vec<Generated> = Vec::with_capacity(batch.entries.len());
+        for gid in 0..group_count {
+            worker.generate_group(module, &batch, &batch.groups[gid], context, store, &mut done);
         }
-    });
+        parts.push((done, worker.stats));
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let worker_count = threads.min(group_count.div_ceil(CHUNK_FUNCTIONS));
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut worker = Worker::new();
+                        let mut done: Vec<Generated> = Vec::new();
+                        loop {
+                            let start = next.fetch_add(CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
+                            if start >= group_count {
+                                break;
+                            }
+                            for gid in start..(start + CHUNK_FUNCTIONS).min(group_count) {
+                                worker.generate_group(module, &batch, &batch.groups[gid], context, store, &mut done);
+                            }
+                        }
+                        (done, worker.stats)
+                    })
+                })
+                .collect();
+            for worker in workers {
+                parts.push(worker.join().expect("codegen worker panicked"));
+            }
+        });
+    }
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
     let mut first_error: Option<(usize, BackendError)> = None;
     for (done, local) in parts {

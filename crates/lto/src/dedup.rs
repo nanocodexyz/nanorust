@@ -779,9 +779,23 @@ pub(crate) fn deduplicate(
 }
 
 fn can_stub_func(func: &Function, info: &FuncDedupInfo<'_>) -> bool {
-    info.body_insts >= STUB_MIN_INSTS
-        && func.sig.variadic.is_none()
-        && !func.sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. }))
+    let min_insts = if func.cold { STUB_MIN_INSTS } else { STUB_MIN_INSTS * 2 };
+    if info.body_insts < min_insts || func.sig.variadic.is_some() || func.sig.returns.len() > 2 {
+        return false;
+    }
+    let mut gpr = 0usize;
+    let mut fp = 0usize;
+    for p in &func.sig.params {
+        if matches!(p.kind, ParamKind::ByVal { .. } | ParamKind::Sret) {
+            return false;
+        }
+        match p.ty {
+            nanorust_ir::Type::F32 | nanorust_ir::Type::F64 | nanorust_ir::Type::V128 => fp += 1,
+            nanorust_ir::Type::I128 => gpr += 2,
+            _ => gpr += 1,
+        }
+    }
+    gpr <= 6 && fp <= 8
 }
 
 #[allow(clippy::too_many_arguments)]
