@@ -169,6 +169,9 @@ pub struct Cx<'a> {
     local_globs: Vec<u32>,
     local_types: Vec<(u32, Ty)>,
     deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
+    deferred_collects: Vec<(u32, Ty, Ty)>,
+    probe_args: Vec<Ty>,
+    probe_inherent: Vec<u32>,
 }
 
 pub fn parse_int(text: &str) -> Option<u128> {
@@ -220,6 +223,9 @@ pub struct CheckScratch {
     local_globs: Vec<u32>,
     local_types: Vec<(u32, Ty)>,
     deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
+    deferred_collects: Vec<(u32, Ty, Ty)>,
+    probe_args: Vec<Ty>,
+    probe_inherent: Vec<u32>,
 }
 
 impl<'a> Cx<'a> {
@@ -243,6 +249,9 @@ impl<'a> Cx<'a> {
         scratch.local_globs.clear();
         scratch.local_types.clear();
         scratch.deferred_cmps.clear();
+        scratch.deferred_collects.clear();
+        scratch.probe_args.clear();
+        scratch.probe_inherent.clear();
         let file = items.def_file[&def];
         let node = world.def_node[def as usize];
         let src = items.files[file as usize].src();
@@ -299,6 +308,9 @@ impl<'a> Cx<'a> {
             local_globs: scratch.local_globs,
             local_types: scratch.local_types,
             deferred_cmps: scratch.deferred_cmps,
+            deferred_collects: scratch.deferred_collects,
+            probe_args: scratch.probe_args,
+            probe_inherent: scratch.probe_inherent,
         }
     }
 
@@ -318,6 +330,9 @@ impl<'a> Cx<'a> {
                 local_globs: self.local_globs,
                 local_types: self.local_types,
                 deferred_cmps: self.deferred_cmps,
+                deferred_collects: self.deferred_collects,
+                probe_args: self.probe_args,
+                probe_inherent: self.probe_inherent,
             },
         )
     }
@@ -754,7 +769,149 @@ impl<'a> Cx<'a> {
         res
     }
 
+    fn resolve_collect_target(&mut self, expr: u32, item: Ty, h: Ty) -> R<Option<u8>> {
+        let h = self.normalize(h);
+        if self.world.tys.kind(h) == K::Adt {
+            let hdef = self.world.tys.a(h);
+            let hkind = match self.world.name(hdef) {
+                "String" => 1u8,
+                "BTreeSet" | "HashSet" => 2,
+                "BTreeMap" | "HashMap" => 3,
+                "Result" => 4,
+                "Option" => 5,
+                "Vec" => 6,
+                _ => 0,
+            };
+            if hkind == 1 {
+                let is = self.normalize(item);
+                let ik = self.world.tys.kind(is);
+                let ok_str = ik == K::Char
+                    || (ik == K::Ref && self.world.tys.kind(self.world.tys.inner(is)) == K::Str)
+                    || (ik == K::Adt && self.world.name(self.world.tys.a(is)) == "String");
+                if ok_str {
+                    return Ok(Some(42));
+                }
+            }
+            if hkind == 2 {
+                let hargs = self.world.tys.args_small(h);
+                if let Some(&elem) = hargs.first()
+                    && self.unify(elem, item)
+                {
+                    return Ok(Some(62));
+                }
+            }
+            if hkind == 3 {
+                let hargs = self.world.tys.args_small(h);
+                if hargs.len() >= 2 {
+                    let pair = self.world.tys.tuple(&[hargs[0], hargs[1]]);
+                    if self.unify(pair, item) {
+                        return Ok(Some(43));
+                    }
+                }
+            }
+            if hkind == 4 && self.world.tys.args_of(h).len() >= 2 {
+                let ok_col = self.normalize(self.world.tys.arg(h, 0));
+                let err_ty = self.world.tys.arg(h, 1);
+                if let Some(res_def) = self.world.prelude_def("Result", true) {
+                    if self.world.tys.kind(ok_col) == K::Adt {
+                        let cname = self.world.name(self.world.tys.a(ok_col));
+                        if matches!(cname, "Vec" | "BTreeSet" | "HashSet") && !self.world.tys.args_of(ok_col).is_empty() {
+                            let elem = self.world.tys.arg(ok_col, 0);
+                            let res_item = self.world.tys.adt(res_def, &[elem, err_ty]);
+                            let snap = self.snapshot();
+                            if self.unify(item, res_item) {
+                                return Ok(Some(63));
+                            }
+                            self.rollback(snap);
+                        }
+                    }
+                    if let Some(vec_def) = self.world.prelude_def("Vec", true) {
+                        let mut vec_args = self.fresh_args(vec_def)?;
+                        for idx in 1..vec_args.len() {
+                            if let Some(default) = self.world.param_default(vec_def, idx) {
+                                let resolved = self.world.tys.subst(default, &vec_args[..idx]);
+                                vec_args[idx] = resolved;
+                            }
+                        }
+                        let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                        let res_item = self.world.tys.adt(res_def, &[vec_args[0], err_ty]);
+                        let snap = self.snapshot();
+                        if self.unify(ok_col, vec_ty) && self.unify(item, res_item) {
+                            return Ok(Some(63));
+                        }
+                        self.rollback(snap);
+                    }
+                }
+            }
+            if self.world.name(hdef) == "Option" && !self.world.tys.args_of(h).is_empty() {
+                let some_col = self.normalize(self.world.tys.arg(h, 0));
+                if let Some(opt_def) = self.world.prelude_def("Option", true) {
+                    if self.world.tys.kind(some_col) == K::Adt {
+                        let cname = self.world.name(self.world.tys.a(some_col));
+                        if matches!(cname, "Vec" | "BTreeSet" | "HashSet") && !self.world.tys.args_of(some_col).is_empty() {
+                            let elem = self.world.tys.arg(some_col, 0);
+                            let opt_item = self.world.tys.adt(opt_def, &[elem]);
+                            let snap = self.snapshot();
+                            if self.unify(item, opt_item) {
+                                return Ok(Some(64));
+                            }
+                            self.rollback(snap);
+                        }
+                    }
+                    if let Some(vec_def) = self.world.prelude_def("Vec", true) {
+                        let mut vec_args = self.fresh_args(vec_def)?;
+                        for idx in 1..vec_args.len() {
+                            if let Some(default) = self.world.param_default(vec_def, idx) {
+                                let resolved = self.world.tys.subst(default, &vec_args[..idx]);
+                                vec_args[idx] = resolved;
+                            }
+                        }
+                        let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                        let opt_item = self.world.tys.adt(opt_def, &[vec_args[0]]);
+                        let snap = self.snapshot();
+                        if self.unify(some_col, vec_ty) && self.unify(item, opt_item) {
+                            return Ok(Some(64));
+                        }
+                        self.rollback(snap);
+                    }
+                }
+            }
+            if self.world.name(hdef) == "Vec" && !self.world.tys.args_of(h).is_empty() {
+                let elem = self.world.tys.arg(h, 0);
+                if self.unify(elem, item) {
+                    return Ok(Some(41));
+                }
+            }
+        }
+        let _ = expr;
+        Ok(None)
+    }
+
     fn finish(&mut self) -> R<()> {
+        let collects = std::mem::take(&mut self.deferred_collects);
+        for (expr, item, out_var) in collects {
+            let target = self.normalize(out_var);
+            if let Some(tag) = self.resolve_collect_target(expr, item, target)? {
+                self.set_res(expr, Res::Combinator(tag));
+                continue;
+            }
+            if let Some(vec_def) = self.world.prelude_def("Vec", true) {
+                let mut vec_args = self.fresh_args(vec_def)?;
+                for idx in 1..vec_args.len() {
+                    if let Some(default) = self.world.param_default(vec_def, idx) {
+                        let resolved = self.world.tys.subst(default, &vec_args[..idx]);
+                        vec_args[idx] = resolved;
+                    }
+                }
+                let item_z = self.normalize(item);
+                let _ = self.unify(vec_args[0], item_z);
+                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
+                if !self.unify(out_var, vec_ty) {
+                    return self.mismatch(expr, target, vec_ty);
+                }
+                self.set_res(expr, Res::Combinator(41));
+            }
+        }
         let deferred = std::mem::take(&mut self.deferred_cmps);
         for (expr, lang, path, method, l, r) in deferred {
             let lz = self.zonk(l);
@@ -1322,7 +1479,7 @@ impl<'a> Cx<'a> {
                                 self.local_uses.push((sym, def, false));
                             }
                         }
-                        N::ItemImpl => {}
+                        N::ItemImpl | N::ItemMacroRules | N::ItemMacro => {}
                         _ => return unsupported("item inside a body", *stmt),
                     }
                 }
@@ -1479,7 +1636,10 @@ impl<'a> Cx<'a> {
                 let Some((PathRes::Def(def), _)) = self.tycx.resolve_path(self.world, path) else {
                     return unsupported("partially inferred type", node);
                 };
-                if !matches!(self.world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) {
+                if !matches!(
+                    self.world.kind(def),
+                    DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias
+                ) {
                     return unsupported("partially inferred type", node);
                 }
                 let mut lowered = Vec::new();
@@ -1520,6 +1680,13 @@ impl<'a> Cx<'a> {
                         fresh[idx] = resolved;
                     }
                 }
+                if self.world.kind(def) == DefKind::TyAlias {
+                    let target = self.world.ext_def_ty(def);
+                    if target.is_none() {
+                        return unsupported("partially inferred type", node);
+                    }
+                    return Ok(self.world.tys.subst(target, &fresh));
+                }
                 Ok(self.world.tys.adt(def, &fresh))
             }
             _ if !contains_infer(&self.src, node) => self.tycx.lower_ty(self.world, node),
@@ -1538,7 +1705,7 @@ impl<'a> Cx<'a> {
                 || ((kind == N::PatIdent || kind == N::PatPath) && self.pat_const_is_ref(pat));
             let mut derefs = 0u8;
             loop {
-                let s = self.shallow(expected);
+                let s = self.normalize(expected);
                 let k = self.world.tys.kind(s);
                 if k.is_ref() && !keep_ref {
                     derefs += 1;
@@ -1611,13 +1778,15 @@ impl<'a> Cx<'a> {
                 Ok(())
             }
             N::PatRange => {
+                let expected = self.normalize(expected);
                 for bound in self.src.children(pat) {
                     let ty = self.check_expr(bound, Expect::Has(expected))?;
                     if !self.unify(ty, expected) {
                         return self.mismatch(bound, expected, ty);
                     }
                 }
-                let k = self.kind_of(expected);
+                let expected = self.normalize(expected);
+                let k = self.world.tys.kind(expected);
                 if !(k.is_int() || k == K::Char || k.is_infer()) {
                     return unsupported("range pattern on this type", pat);
                 }
@@ -1630,7 +1799,7 @@ impl<'a> Cx<'a> {
                 let mut mode = mode;
                 let mut derefs = 0u8;
                 loop {
-                    let s0 = self.shallow(cur);
+                    let s0 = self.normalize(cur);
                     let k0 = self.world.tys.kind(s0);
                     if k0 == K::Ref {
                         cur = self.world.tys.inner(s0);
@@ -1886,7 +2055,7 @@ impl<'a> Cx<'a> {
     }
 
     fn adt_args_of(&mut self, ty: Ty) -> Vec<Ty> {
-        let s = self.shallow(ty);
+        let s = self.normalize(ty);
         if self.world.tys.kind(s) == K::Adt {
             self.world.tys.args_of(s).to_vec()
         } else {
@@ -1982,22 +2151,29 @@ impl<'a> Cx<'a> {
         !self.items.def_file.contains_key(&def) && self.world.ext.def_src.contains_key(&def)
     }
 
-    fn fresh_args(&mut self, def: u32) -> R<Vec<Ty>> {
+    fn fresh_args_into(&mut self, def: u32, out: &mut Vec<Ty>) -> R<()> {
+        out.clear();
         if self.is_ext(def) {
-            let kinds = self.world.param_kinds(def).unwrap_or_default();
-            let mut out = Vec::with_capacity(kinds.len());
-            for kind in kinds {
-                match kind {
-                    nanorust_export::schema::PARAM_LIFETIME => out.push(Tys::REGION),
-                    nanorust_export::schema::PARAM_TYPE | nanorust_export::schema::PARAM_CONST => out.push(self.fresh(K::Var)),
-                    _ => return unsupported("const generic parameter", NONE),
+            if let Some((start, len)) = self.world.param_kinds_range(def) {
+                let s = start as usize;
+                let n = len as usize;
+                out.reserve(n);
+                for i in 0..n {
+                    let kind = self.world.ext.param_kinds_pool[s + i];
+                    match kind {
+                        nanorust_export::schema::PARAM_LIFETIME => out.push(Tys::REGION),
+                        nanorust_export::schema::PARAM_TYPE | nanorust_export::schema::PARAM_CONST => {
+                            out.push(self.fresh(K::Var));
+                        }
+                        _ => return unsupported("const generic parameter", NONE),
+                    }
                 }
             }
-            return Ok(out);
+            return Ok(());
         }
         let count = self.world.def_params[def as usize] as usize;
         let names = self.items.params.get(&def);
-        let mut out = Vec::with_capacity(count);
+        out.reserve(count);
         for index in 0..count {
             let is_lifetime = names
                 .and_then(|list| list.get(index))
@@ -2008,6 +2184,12 @@ impl<'a> Cx<'a> {
                 out.push(self.fresh(K::Var));
             }
         }
+        Ok(())
+    }
+
+    fn fresh_args(&mut self, def: u32) -> R<Vec<Ty>> {
+        let mut out = Vec::new();
+        self.fresh_args_into(def, &mut out)?;
         Ok(out)
     }
 
@@ -2535,13 +2717,16 @@ impl<'a> Cx<'a> {
             }
             N::ExprAssignOp => {
                 let children = self.src.children(expr);
-                let lhs = self.check_expr(children[0], Expect::None)?;
+                let lhs_raw = self.check_expr(children[0], Expect::None)?;
+                let lhs = self.normalize(lhs_raw);
                 self.mark_place_mut_capture(children[0]);
                 let op = self.binary_op(expr);
                 let is_shift = op == "<<" || op == ">>";
                 let rhs_expect = if is_shift { Expect::None } else { Expect::Has(lhs) };
                 let rhs = self.check_expr(children[1], rhs_expect)?;
                 let rhs = self.deref_prim_operand(children[1], rhs);
+                let rhs = self.normalize(rhs);
+                let lhs = self.normalize(lhs);
                 let kl = self.kind_of(lhs);
                 let kr = self.kind_of(rhs);
                 if !(kl.is_numeric() || kl == K::Bool || kl.is_infer()) || !(kr.is_numeric() || kr == K::Bool || kr.is_infer()) {
@@ -3051,7 +3236,7 @@ impl<'a> Cx<'a> {
                 let ty = self.check_expr(inner, Expect::None)?;
                 let s = self.shallow(ty);
                 let s = self.zonk(s);
-                let Some((output, residual)) = self.world.try_parts(s) else {
+                let Some((output, _residual)) = self.world.try_parts(s) else {
                     return unsupported("? on a type other than Option or Result", expr);
                 };
                 let mut ret = self.shallow(self.t.ret);
@@ -3067,7 +3252,8 @@ impl<'a> Cx<'a> {
                             ret = self.shallow(self.t.ret);
                         } else if Some(s_def) == res_def {
                             let ok_var = self.fresh(K::Var);
-                            let res_ty = self.world.tys.adt(s_def, &[ok_var, residual]);
+                            let err_ty = self.world.tys.arg(s, 1);
+                            let res_ty = self.world.tys.adt(s_def, &[ok_var, err_ty]);
                             let _ = self.unify(ret, res_ty);
                             ret = self.shallow(self.t.ret);
                         }
@@ -3297,6 +3483,10 @@ impl<'a> Cx<'a> {
                         && let Some(method) = self.world.trait_method(trait_def, mname)
                     {
                         let lz = self.zonk(l);
+                        let r_norm = self.normalize(r);
+                        if !self.has_unresolved(lz) && self.world.tys.kind(r_norm) == K::IntVar {
+                            let _ = self.unify_unique_trait_impl(trait_def, &[lz, r_norm]);
+                        }
                         let rz = self.zonk(r);
                         if !self.has_unresolved(lz) && !self.has_unresolved(rz) {
                             let mut final_rz = if self.implemented(trait_def, &[lz, rz], 0)? {
@@ -3780,15 +3970,21 @@ impl<'a> Cx<'a> {
                 && let Some((_, b_inputs, b_out)) = self.param_fn_bound(def, raw_inner)
             {
                 let s_ty = self.shallow(ty);
-                let s_inner = if self.world.tys.kind(s_ty).is_ref() {
+                let mut s_inner = if self.world.tys.kind(s_ty).is_ref() {
                     self.shallow(self.world.tys.inner(s_ty))
                 } else {
                     s_ty
                 };
+                if self.world.tys.kind(s_inner) == K::Adt
+                    && self.world.name(self.world.tys.a(s_inner)) == "AssertUnwindSafe"
+                    && !self.world.tys.args_of(s_inner).is_empty()
+                {
+                    s_inner = self.shallow(self.world.tys.arg(s_inner, 0));
+                }
                 let fn_sig = match self.world.tys.kind(s_inner) {
                     K::FnDef => {
                         let fdef = self.world.tys.a(s_inner);
-                        let fargs = self.world.tys.args_of(s_inner).to_vec();
+                        let fargs = self.world.tys.args_small(s_inner);
                         let sig = self.world.ext_def_ty(fdef);
                         if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
                             Some(self.world.tys.subst(sig, &fargs))
@@ -3797,6 +3993,14 @@ impl<'a> Cx<'a> {
                         }
                     }
                     K::FnPtr => Some(s_inner),
+                    K::Closure => {
+                        let cid = self.world.tys.a(s_inner) as usize;
+                        let cargs = self.world.tys.args_small(s_inner);
+                        let info = &self.world.closures[cid];
+                        let mut parts: Vec<Ty> = info.params.iter().map(|&p| self.world.tys.subst(p, &cargs)).collect();
+                        parts.push(self.world.tys.subst(info.ret, &cargs));
+                        Some(self.world.tys.fn_ptr(&parts, 0))
+                    }
                     _ => None,
                 };
                 if let Some(sig) = fn_sig {
@@ -4082,19 +4286,35 @@ impl<'a> Cx<'a> {
                 if args.len() < 2 {
                     return unsupported("write macro args", expr);
                 }
-                let _ = self.check_expr(args[0], Expect::None)?;
+                let dst_ty = self.check_expr(args[0], Expect::None)?;
                 let str_ref = self.world.tys.reference(Tys::STR, false);
                 let ty = self.check_expr(args[1], Expect::Has(str_ref))?;
                 self.coerce(args[1], ty, str_ref)?;
                 for &arg in &args[2..] {
                     let _ = self.check_expr(arg, Expect::None)?;
                 }
-                self.set_res(expr, Res::Mac(5));
+                let dst_norm = self.normalize(dst_ty);
+                let dst_inner = if self.world.tys.kind(dst_norm).is_ref() {
+                    self.normalize(self.world.tys.inner(dst_norm))
+                } else {
+                    dst_norm
+                };
+                let use_io = if let Some(io_trait) = self.world.path_def("std::io::Write") {
+                    let has_fmt = self
+                        .world
+                        .path_def("core::fmt::Write")
+                        .is_some_and(|ft| self.implemented(ft, &[dst_inner], 0).unwrap_or(false));
+                    !has_fmt && self.implemented(io_trait, &[dst_inner], 0).unwrap_or(false)
+                } else {
+                    false
+                };
+                self.set_res(expr, Res::Mac(if use_io { 11 } else { 5 }));
                 let Some(result_def) = self.world.prelude_def("Result", true) else {
                     return unsupported("Result prelude type", expr);
                 };
-                let Some(err_def) = self.world.path_def("core::fmt::Error") else {
-                    return unsupported("core::fmt::Error", expr);
+                let err_path = if use_io { "std::io::Error" } else { "core::fmt::Error" };
+                let Some(err_def) = self.world.path_def(err_path) else {
+                    return unsupported(err_path, expr);
                 };
                 let err_ty = self.world.tys.adt(err_def, &[]);
                 Ok(self.world.tys.adt(result_def, &[Tys::UNIT, err_ty]))
@@ -4838,6 +5058,21 @@ impl<'a> Cx<'a> {
                     return Ok(self.world.tys.array(Tys::U8, k.int_bytes()));
                 }
             }
+            if k == K::Tuple
+                && name_text == "cmp"
+                && args.len() == 1
+                && turbo.is_empty()
+                && let Some(ord_def) = self.world.path_def("core::cmp::Ordering")
+            {
+                let ref_s = self.world.tys.reference(s, false);
+                let arg_ty = self.check_expr(args[0], Expect::Has(ref_s))?;
+                self.coerce(args[0], arg_ty, ref_s)?;
+                let adj = self.adj_mut(receiver);
+                adj.derefs = derefs;
+                adj.autoref = 1;
+                self.set_res(expr, Res::Combinator(65));
+                return Ok(self.world.tys.adt(ord_def, &[]));
+            }
             if let Some((method, generic, autoref)) = self.probe_step(s, name, expr)? {
                 if !turbo.is_empty() {
                     let parent = self.world.def_parent[method as usize];
@@ -4887,6 +5122,54 @@ impl<'a> Cx<'a> {
                     self.mark_place_mut_capture(receiver);
                 }
                 self.check_args_for_def(method, &generic, &raw_inputs[1..], &args, &inputs[1..], expr)?;
+                if name_text == "extend"
+                    && args.len() == 1
+                    && self.world.tys.kind(s) == K::Adt
+                    && let Some(into_iter) = self
+                        .world
+                        .path_def("core::iter::IntoIterator")
+                        .or_else(|| self.world.path_def("core::iter::traits::collect::IntoIterator"))
+                    && let Some(&into_hash) = self.world.def_hash.get(&into_iter)
+                {
+                    let arg_ty = self.normalize(self.t.ty(args[0]));
+                    if let Some(item_ty) = self.world.normalize(into_hash, arg_ty, "Item") {
+                        let sname = self.world.name(self.world.tys.a(s));
+                        if matches!(sname, "Vec" | "BTreeSet" | "HashSet" | "VecDeque") && !self.world.tys.args_of(s).is_empty() {
+                            let elem = self.world.tys.arg(s, 0);
+                            let _ = self.unify(elem, item_ty);
+                        } else if matches!(sname, "BTreeMap" | "HashMap") && self.world.tys.args_of(s).len() >= 2 {
+                            let k_ty = self.world.tys.arg(s, 0);
+                            let v_ty = self.world.tys.arg(s, 1);
+                            let pair = self.world.tys.tuple(&[k_ty, v_ty]);
+                            let _ = self.unify(pair, item_ty);
+                        }
+                    }
+                }
+                if name_text == "collect"
+                    && args.is_empty()
+                    && let Some(iter_trait) = self
+                        .world
+                        .path_def("core::iter::Iterator")
+                        .or_else(|| self.world.path_def("core::iter::traits::iterator::Iterator"))
+                    && let Some(&iter_hash) = self.world.def_hash.get(&iter_trait)
+                {
+                    let recv_norm = self.normalize(s);
+                    let out_norm = self.normalize(output);
+                    if let Some(item_ty) = self.world.normalize(iter_hash, recv_norm, "Item")
+                        && self.world.tys.kind(out_norm) == K::Adt
+                    {
+                        let oname = self.world.name(self.world.tys.a(out_norm));
+                        if matches!(oname, "Vec" | "BTreeSet" | "HashSet" | "VecDeque") && !self.world.tys.args_of(out_norm).is_empty() {
+                            let elem = self.world.tys.arg(out_norm, 0);
+                            let _ = self.unify(elem, item_ty);
+                        } else if matches!(oname, "BTreeMap" | "HashMap") && self.world.tys.args_of(out_norm).len() >= 2 {
+                            let k_ty = self.world.tys.arg(out_norm, 0);
+                            let v_ty = self.world.tys.arg(out_norm, 1);
+                            let pair = self.world.tys.tuple(&[k_ty, v_ty]);
+                            let _ = self.unify(pair, item_ty);
+                        }
+                    }
+                }
                 if matches!(name_text, "range" | "range_mut") {
                     let mut range_elem = None;
                     for &g in &generic {
@@ -5588,111 +5871,24 @@ impl<'a> Cx<'a> {
                     return Ok(None);
                 }
                 let hint_ty = turbo.first().copied().unwrap_or_else(|| expect.ty());
-                let hint = (!hint_ty.is_none()).then(|| self.shallow(hint_ty));
-                if let Some(h) = hint
-                    && self.world.tys.kind(h) == K::Adt
-                {
-                    let hdef = self.world.tys.a(h);
-                    let hname = self.world.name(hdef).to_string();
-                    if hname == "Vec" && !self.world.tys.args_of(h).is_empty() {
-                        let elem = self.world.tys.arg(h, 0);
-                        if self.unify(item, elem) {
-                            self.t.iter_chains.insert(expr, chain);
-                            self.set_res(expr, Res::Combinator(41));
-                            return Ok(Some(h));
-                        }
-                    }
-                    if hname == "String" {
+                if !hint_ty.is_none() {
+                    let h = self.normalize(hint_ty);
+                    if let Some(tag) = self.resolve_collect_target(expr, item, h)? {
                         self.t.iter_chains.insert(expr, chain);
-                        self.set_res(expr, Res::Combinator(42));
+                        self.set_res(expr, Res::Combinator(tag));
                         return Ok(Some(h));
                     }
-                    if matches!(hname.as_str(), "BTreeMap" | "HashMap") && self.world.tys.args_of(h).len() >= 2 {
-                        let k = self.world.tys.arg(h, 0);
-                        let v = self.world.tys.arg(h, 1);
-                        let pair_ty = self.world.tys.tuple(&[k, v]);
-                        if self.unify(item, pair_ty) {
-                            self.t.iter_chains.insert(expr, chain);
-                            self.set_res(expr, Res::Combinator(43));
-                            return Ok(Some(h));
-                        }
+                    if self.world.tys.kind(h).is_infer() {
+                        self.t.iter_chains.insert(expr, chain);
+                        self.deferred_collects.push((expr, item, h));
+                        return Ok(Some(h));
                     }
-                    if matches!(hname.as_str(), "BTreeSet" | "HashSet") && !self.world.tys.args_of(h).is_empty() {
-                        let k = self.world.tys.arg(h, 0);
-                        if self.unify(item, k) {
-                            self.t.iter_chains.insert(expr, chain);
-                            self.set_res(expr, Res::Combinator(62));
-                            return Ok(Some(h));
-                        }
-                    }
-                    if hname == "Result" && self.world.tys.args_of(h).len() >= 2 {
-                        let ok_col = self.shallow(self.world.tys.arg(h, 0));
-                        let err_ty = self.world.tys.arg(h, 1);
-                        if let Some(vec_def) = self.world.prelude_def("Vec", true)
-                            && let Some(res_def) = self.world.prelude_def("Result", true)
-                        {
-                            let mut vec_args = self.fresh_args(vec_def)?;
-                            for idx in 1..vec_args.len() {
-                                if let Some(default) = self.world.param_default(vec_def, idx) {
-                                    let resolved = self.world.tys.subst(default, &vec_args[..idx]);
-                                    vec_args[idx] = resolved;
-                                }
-                            }
-                            let vec_ty = self.world.tys.adt(vec_def, &vec_args);
-                            let res_item = self.world.tys.adt(res_def, &[vec_args[0], err_ty]);
-                            let snap = self.snapshot();
-                            if self.unify(ok_col, vec_ty) && self.unify(item, res_item) {
-                                self.t.iter_chains.insert(expr, chain);
-                                self.set_res(expr, Res::Combinator(63));
-                                return Ok(Some(h));
-                            }
-                            self.rollback(snap);
-                        }
-                    }
-                    if hname == "Option" && !self.world.tys.args_of(h).is_empty() {
-                        let some_col = self.shallow(self.world.tys.arg(h, 0));
-                        if let Some(vec_def) = self.world.prelude_def("Vec", true)
-                            && let Some(opt_def) = self.world.prelude_def("Option", true)
-                        {
-                            let mut vec_args = self.fresh_args(vec_def)?;
-                            for idx in 1..vec_args.len() {
-                                if let Some(default) = self.world.param_default(vec_def, idx) {
-                                    let resolved = self.world.tys.subst(default, &vec_args[..idx]);
-                                    vec_args[idx] = resolved;
-                                }
-                            }
-                            let vec_ty = self.world.tys.adt(vec_def, &vec_args);
-                            let opt_item = self.world.tys.adt(opt_def, &[vec_args[0]]);
-                            let snap = self.snapshot();
-                            if self.unify(some_col, vec_ty) && self.unify(item, opt_item) {
-                                self.t.iter_chains.insert(expr, chain);
-                                self.set_res(expr, Res::Combinator(64));
-                                return Ok(Some(h));
-                            }
-                            self.rollback(snap);
-                        }
-                    }
-                }
-                let Some(vec_def) = self.world.prelude_def("Vec", true) else {
-                    return Ok(None);
-                };
-                let mut vec_args = self.fresh_args(vec_def)?;
-                for idx in 1..vec_args.len() {
-                    if let Some(default) = self.world.param_default(vec_def, idx) {
-                        let resolved = self.world.tys.subst(default, &vec_args[..idx]);
-                        vec_args[idx] = resolved;
-                    }
-                }
-                if !self.unify(vec_args[0], item) {
-                    return self.mismatch(expr, vec_args[0], item);
-                }
-                let vec_ty = self.world.tys.adt(vec_def, &vec_args);
-                if let Some(&exp) = turbo.first()
-                    && !self.unify(vec_ty, exp)
-                {
                     return Ok(None);
                 }
-                (41u8, vec_ty)
+                let out_var = self.fresh(K::Var);
+                self.t.iter_chains.insert(expr, chain);
+                self.deferred_collects.push((expr, item, out_var));
+                return Ok(Some(out_var));
             }
             "sum" | "product" => {
                 let item_s = self.shallow(item);
@@ -6443,31 +6639,47 @@ impl<'a> Cx<'a> {
         Some(inputs[0])
     }
 
-    fn trait_prefix(&mut self, trait_def: u32, self_ty: Ty) -> R<Vec<Ty>> {
+    fn trait_prefix_into(&mut self, trait_def: u32, self_ty: Ty, out: &mut Vec<Ty>) -> R<()> {
+        out.clear();
         let count = self.world.def_params[trait_def as usize] as usize;
-        let kinds = self.world.param_kinds(trait_def);
-        let mut prefix = vec![self_ty];
+        let range = self.world.param_kinds_range(trait_def);
+        out.reserve(count.max(1));
+        out.push(self_ty);
         for index in 1..count {
-            match kinds.as_ref().and_then(|kinds| kinds.get(index).copied()) {
-                Some(nanorust_export::schema::PARAM_LIFETIME) => prefix.push(Tys::REGION),
+            let kind = range.and_then(|(s, len)| (index < len as usize).then(|| self.world.ext.param_kinds_pool[s as usize + index]));
+            match kind {
+                Some(nanorust_export::schema::PARAM_LIFETIME) => out.push(Tys::REGION),
                 Some(nanorust_export::schema::PARAM_CONST) => return unsupported("const generic trait", NONE),
-                _ => prefix.push(self.fresh(K::Var)),
+                _ => out.push(self.fresh(K::Var)),
             }
         }
+        Ok(())
+    }
+
+    fn trait_prefix(&mut self, trait_def: u32, self_ty: Ty) -> R<Vec<Ty>> {
+        let mut prefix = Vec::new();
+        self.trait_prefix_into(trait_def, self_ty, &mut prefix)?;
         Ok(prefix)
     }
 
-    fn fill_method_args(&mut self, method: u32, prefix: &[Ty]) -> R<Vec<Ty>> {
+    fn fill_method_args_into(&mut self, method: u32, prefix_len: usize, out: &mut Vec<Ty>) -> R<()> {
         let total = self.world.def_params[method as usize] as usize;
-        let kinds = self.world.param_kinds(method);
-        let mut generic = prefix.to_vec();
-        for index in generic.len()..total {
-            match kinds.as_ref().and_then(|kinds| kinds.get(index).copied()) {
-                Some(nanorust_export::schema::PARAM_LIFETIME) => generic.push(Tys::REGION),
+        let range = self.world.param_kinds_range(method);
+        out.reserve(total.saturating_sub(prefix_len));
+        for index in prefix_len..total {
+            let kind = range.and_then(|(s, len)| (index < len as usize).then(|| self.world.ext.param_kinds_pool[s as usize + index]));
+            match kind {
+                Some(nanorust_export::schema::PARAM_LIFETIME) => out.push(Tys::REGION),
                 Some(nanorust_export::schema::PARAM_CONST) => return unsupported("const generic method", NONE),
-                _ => generic.push(self.fresh(K::Var)),
+                _ => out.push(self.fresh(K::Var)),
             }
         }
+        Ok(())
+    }
+
+    fn fill_method_args(&mut self, method: u32, prefix: &[Ty]) -> R<Vec<Ty>> {
+        let mut generic = prefix.to_vec();
+        self.fill_method_args_into(method, prefix.len(), &mut generic)?;
         Ok(generic)
     }
 
@@ -6744,6 +6956,29 @@ impl<'a> Cx<'a> {
         rc
     }
 
+    fn has_inherent_method(&mut self, s: Ty, name: u32) -> bool {
+        let skind = self.world.tys.kind(s);
+        if skind == K::Param || matches!(skind, K::Ref | K::RefMut) {
+            return false;
+        }
+        let mut is_local_adt = false;
+        if skind == K::Adt {
+            let adt = self.world.tys.a(s);
+            is_local_adt = !self.is_ext(adt);
+            if let Some(imps) = self.world.inherent.get(&adt) {
+                for &imp in imps {
+                    if let Some(&item) = self.world.impl_items.get(&(imp, name))
+                        && self.world.kind(item) == DefKind::AssocFn
+                        && self.world.def_has_self[item as usize]
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        !is_local_adt && !self.world.ext.recs.is_empty() && !self.world.ext_methods_sym(s, name, true).is_empty()
+    }
+
     fn probe_step(&mut self, s: Ty, name: u32, expr: u32) -> R<Option<(u32, Vec<Ty>, u8)>> {
         let skind = self.world.tys.kind(s);
         let is_param = skind == K::Param;
@@ -6801,6 +7036,41 @@ impl<'a> Cx<'a> {
         } else {
             &inherent_buf[..inherent_len]
         };
+        for mode in 0..3u8 {
+            let receiver = match mode {
+                0 => s,
+                1 => self.world.tys.reference(s, false),
+                _ => self.world.tys.reference(s, true),
+            };
+            let mut picks: Vec<u32> = Vec::new();
+            let mut probe_args = std::mem::take(&mut self.probe_args);
+            for method in inherent {
+                let snapshot = self.snapshot();
+                self.fresh_args_into(*method, &mut probe_args)?;
+                let fits = match self.method_xs(*method, &probe_args) {
+                    Some(xs) => self.unify(xs, receiver),
+                    None => false,
+                };
+                self.rollback(snapshot);
+                if fits && !picks.contains(method) {
+                    picks.push(*method);
+                }
+            }
+            self.probe_args = probe_args;
+            if picks.len() > 1 {
+                return unsupported("several applicable methods of that name", expr);
+            }
+            if let Some(method) = picks.pop() {
+                let generic = self.fresh_args(method)?;
+                let Some(xs) = self.method_xs(method, &generic) else {
+                    return unsupported("method signature", expr);
+                };
+                if !self.unify(xs, receiver) {
+                    return unsupported("method receiver", expr);
+                }
+                return Ok(Some((method, generic, mode)));
+            }
+        }
         type TraitMethodHit = (u32, u32, Option<Vec<Ty>>);
         let mut trait_methods_opt: Option<Vec<TraitMethodHit>> = None;
         for mode in 0..3u8 {
@@ -6810,110 +7080,135 @@ impl<'a> Cx<'a> {
                 _ => self.world.tys.reference(s, true),
             };
             let mut picks: Vec<(u32, Option<Vec<Ty>>, u32)> = Vec::new();
-            for method in inherent {
-                let snapshot = self.snapshot();
-                let generic = self.fresh_args(*method)?;
-                let fits = match self.method_xs(*method, &generic) {
-                    Some(xs) => self.unify(xs, receiver),
-                    None => false,
-                };
-                self.rollback(snapshot);
-                if fits && !picks.iter().any(|(def, _, _)| def == method) {
-                    picks.push((*method, None, NONE));
-                }
-            }
-            if picks.is_empty() {
-                if trait_methods_opt.is_none() {
-                    let mut filtered = Vec::new();
-                    if is_param {
-                        let mut cursor = self.t.def;
-                        let mut raw_bounds = Vec::new();
-                        while cursor != NONE {
-                            if let Some(found) = self.world.bounds.get(&cursor) {
-                                for (ty, trait_def, args) in found {
-                                    if *ty == s {
-                                        let mut prefix = Vec::with_capacity(args.len() + 1);
-                                        prefix.push(s);
-                                        prefix.extend_from_slice(args);
-                                        raw_bounds.push((*trait_def, prefix));
-                                    }
+            if trait_methods_opt.is_none() {
+                let mut filtered = Vec::new();
+                if is_param {
+                    let mut cursor = self.t.def;
+                    let mut raw_bounds = Vec::new();
+                    while cursor != NONE {
+                        if let Some(found) = self.world.bounds.get(&cursor) {
+                            for (ty, trait_def, args) in found {
+                                if *ty == s {
+                                    let mut prefix = Vec::with_capacity(args.len() + 1);
+                                    prefix.push(s);
+                                    prefix.extend_from_slice(args);
+                                    raw_bounds.push((*trait_def, prefix));
                                 }
                             }
-                            cursor = self.world.def_parent[cursor as usize];
-                            if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
-                                break;
-                            }
                         }
-                        for (trait_def, prefix) in raw_bounds {
-                            if let Some(method) = self.world.trait_method_sym(trait_def, name)
-                                && self.world.def_has_self[method as usize]
-                            {
-                                filtered.push((trait_def, method, Some(prefix)));
-                            }
+                        cursor = self.world.def_parent[cursor as usize];
+                        if cursor != NONE && matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
+                            break;
                         }
-                    } else if skind == K::Dyn {
-                        if let Some((trait_def, args)) = self.world.dyn_principal_trait(self.world.tys.a(s))
-                            && let Some(method) = self.world.trait_method_sym(trait_def, name)
+                    }
+                    let display_def = self.world.path_def("core::fmt::Display");
+                    let to_string_sym = self.world.syms.intern("to_string");
+                    let mut has_display = false;
+                    for (trait_def, prefix) in raw_bounds {
+                        if display_def == Some(trait_def) {
+                            has_display = true;
+                        }
+                        if let Some(method) = self.world.trait_method_sym(trait_def, name)
                             && self.world.def_has_self[method as usize]
                         {
-                            let mut prefix = Vec::with_capacity(args.len() + 1);
-                            prefix.push(s);
-                            prefix.extend(args);
                             filtered.push((trait_def, method, Some(prefix)));
                         }
-                    } else {
-                        let mod_idx = self.scope_trait_method_index();
-                        if let Some(hits) = mod_idx.get(&name) {
-                            filtered.reserve(hits.len());
-                            for &(trait_def, method) in hits {
+                    }
+                    if has_display
+                        && name == to_string_sym
+                        && let Some(ts_trait) = self.world.path_def("alloc::string::ToString")
+                        && let Some(ts_method) = self.world.trait_method_sym(ts_trait, name)
+                        && self.world.def_has_self[ts_method as usize]
+                    {
+                        filtered.push((ts_trait, ts_method, Some(vec![s])));
+                    }
+                } else if skind == K::Dyn {
+                    if let Some((trait_def, args)) = self.world.dyn_principal_trait(self.world.tys.a(s))
+                        && let Some(method) = self.world.trait_method_sym(trait_def, name)
+                        && self.world.def_has_self[method as usize]
+                    {
+                        let mut prefix = Vec::with_capacity(args.len() + 1);
+                        prefix.push(s);
+                        prefix.extend(args);
+                        filtered.push((trait_def, method, Some(prefix)));
+                    }
+                } else {
+                    let mod_idx = self.scope_trait_method_index();
+                    if let Some(hits) = mod_idx.get(&name) {
+                        filtered.reserve(hits.len());
+                        for &(trait_def, method) in hits {
+                            filtered.push((trait_def, method, None));
+                        }
+                    }
+                    if !self.local_uses.is_empty() {
+                        let local_traits: Vec<u32> = self
+                            .local_uses
+                            .iter()
+                            .filter(|&&(_, def, is_type)| is_type && self.world.kind(def) == DefKind::Trait)
+                            .map(|&(_, def, _)| def)
+                            .collect();
+                        for trait_def in local_traits {
+                            if !filtered.iter().any(|&(t, _, _)| t == trait_def)
+                                && let Some(method) = self.world.trait_method_sym(trait_def, name)
+                                && self.world.def_has_self[method as usize]
+                            {
                                 filtered.push((trait_def, method, None));
                             }
                         }
-                        if !self.local_uses.is_empty() {
-                            let local_traits: Vec<u32> = self
-                                .local_uses
-                                .iter()
-                                .filter(|&&(_, def, is_type)| is_type && self.world.kind(def) == DefKind::Trait)
-                                .map(|&(_, def, _)| def)
-                                .collect();
-                            for trait_def in local_traits {
-                                if !filtered.iter().any(|&(t, _, _)| t == trait_def)
-                                    && let Some(method) = self.world.trait_method_sym(trait_def, name)
-                                    && self.world.def_has_self[method as usize]
-                                {
-                                    filtered.push((trait_def, method, None));
-                                }
-                            }
-                        }
                     }
-                    trait_methods_opt = Some(filtered);
                 }
-                let trait_methods = trait_methods_opt.as_ref().unwrap();
-                for (trait_def, method, bound_prefix) in trait_methods {
-                    let method = *method;
-                    let snapshot = self.snapshot();
-                    let prefix = match bound_prefix {
-                        Some(prefix) => prefix.clone(),
-                        None => {
-                            let self_var = self.fresh(K::Var);
-                            self.trait_prefix(*trait_def, self_var)?
-                        }
-                    };
-                    let generic = self.fill_method_args(method, &prefix)?;
-                    let mut fits = match self.method_xs(method, &generic) {
-                        Some(xs) => self.unify(xs, receiver),
-                        None => false,
-                    };
-                    if fits && bound_prefix.is_none() {
-                        let count = prefix.len();
-                        fits = self.implemented(*trait_def, &generic[..count], 0)?;
+                trait_methods_opt = Some(filtered);
+            }
+            if matches!(skind, K::Ref | K::RefMut) {
+                let mut probe_ty = self.normalize(self.world.tys.inner(s));
+                let mut has_deeper_inherent = false;
+                for _ in 0..8 {
+                    let pk = self.world.tys.kind(probe_ty);
+                    if !matches!(pk, K::Ref | K::RefMut | K::Param) {
+                        has_deeper_inherent = self.has_inherent_method(probe_ty, name);
+                        break;
                     }
-                    self.rollback(snapshot);
-                    if fits && !picks.iter().any(|(def, _, _)| *def == method) {
-                        picks.push((method, bound_prefix.clone(), *trait_def));
+                    if matches!(pk, K::Ref | K::RefMut) {
+                        probe_ty = self.normalize(self.world.tys.inner(probe_ty));
+                    } else {
+                        break;
                     }
+                }
+                if has_deeper_inherent {
+                    return Ok(None);
                 }
             }
+            let trait_methods = trait_methods_opt.as_ref().unwrap();
+            let mut probe_args = std::mem::take(&mut self.probe_args);
+            for (trait_def, method, bound_prefix) in trait_methods {
+                let method = *method;
+                let snapshot = self.snapshot();
+                let prefix_len = match bound_prefix {
+                    Some(prefix) => {
+                        probe_args.clear();
+                        probe_args.extend_from_slice(prefix);
+                        prefix.len()
+                    }
+                    None => {
+                        let self_var = self.fresh(K::Var);
+                        self.trait_prefix_into(*trait_def, self_var, &mut probe_args)?;
+                        probe_args.len()
+                    }
+                };
+                self.fill_method_args_into(method, prefix_len, &mut probe_args)?;
+                let mut fits = match self.method_xs(method, &probe_args) {
+                    Some(xs) => self.unify(xs, receiver),
+                    None => false,
+                };
+                if fits && bound_prefix.is_none() {
+                    fits = self.implemented(*trait_def, &probe_args[..prefix_len], 0)?;
+                }
+                self.rollback(snapshot);
+                if fits && !picks.iter().any(|(def, _, _)| *def == method) {
+                    picks.push((method, bound_prefix.clone(), *trait_def));
+                }
+            }
+            self.probe_args = probe_args;
             if picks.len() > 1 {
                 return unsupported("several applicable methods of that name", expr);
             }
@@ -6947,7 +7242,7 @@ impl<'a> Cx<'a> {
     fn apply_def_projections(&mut self, def: u32, generic: &[Ty]) {
         if !generic.iter().any(|&t| {
             let z = self.zonk(t);
-            self.world.tys.kind(z).is_infer()
+            self.has_unresolved(z)
         }) {
             return;
         }

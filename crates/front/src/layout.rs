@@ -186,14 +186,27 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         }
         K::Closure => {
             let id = world.tys.a(ty) as usize;
-            let args = world.tys.args_of(ty).to_vec();
+            let args = world.tys.args_small(ty);
             let fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| world.tys.subst(c.ty, &args)).collect();
             univariant(world, &fields, NONE, 0)?
         }
         K::Adt => {
             let def = world.tys.a(ty);
-            let args = world.tys.args_of(ty).to_vec();
+            let args = world.tys.args_small(ty);
             if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+                let path = world.path(def);
+                if path == "std::env::SplitPaths" || path.starts_with("std::sys::env::") {
+                    return Ok(Layout {
+                        size: 24,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets: Vec::new(),
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: Some(0),
+                    });
+                }
                 return unsupported("layout of an opaque extern type", NONE);
             }
             if world.def_ty[def as usize] == Tys::ERROR {
@@ -242,6 +255,19 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             if !args.is_empty() {
                 let parent = world.def_parent[def as usize];
                 let name = world.name(def).to_string();
+                if parent != NONE && world.name(parent) == "DiscriminantKind" && name == "Discriminant" {
+                    let target = args[0];
+                    if world.tys.kind(target) == K::Adt && world.kind(world.tys.a(target)) == crate::world::DefKind::Enum {
+                        let tlay = layout(world, target)?;
+                        if let Some((scalar, _, _)) = world.layouts[tlay as usize].tag {
+                            return Ok(Layout::scalar(scalar));
+                        }
+                        let id = layout(world, Tys::ISIZE)?;
+                        return Ok((*world.layouts[id as usize]).clone());
+                    }
+                    let id = layout(world, Tys::UNIT)?;
+                    return Ok((*world.layouts[id as usize]).clone());
+                }
                 if parent != NONE
                     && let Some(&trait_hash) = world.def_hash.get(&parent)
                     && let Some(resolved) = world.normalize_with(trait_hash, args[0], &args[1..], &name)

@@ -308,7 +308,8 @@ pub fn build_crate_with_deps_timed(
     let has_ext = !recs_snap.is_empty();
     let mut local_bodies_end = 0usize;
     let mut local_defs_end = 0u32;
-    let mut checked_map: BTreeMap<u32, Typeck> = BTreeMap::new();
+    let mut checked_map: Vec<Option<Typeck>> = Vec::new();
+    let mut checked_count = 0usize;
     let mut refused = Vec::new();
     let mut bodies = 0usize;
     let mut check_scratch = CheckScratch::default();
@@ -372,6 +373,7 @@ pub fn build_crate_with_deps_timed(
         let t3 = std::time::Instant::now();
         let local_bodies: Vec<u32> = items.bodies[..local_bodies_end].to_vec();
         bodies = local_bodies.len();
+        checked_map.resize_with(world.def_kind.len(), || None);
         for def in local_bodies {
             let taken = std::mem::take(&mut check_scratch);
             let mut cx = Cx::new_with_scratch(&mut world, &items, def, taken);
@@ -380,7 +382,14 @@ pub fn build_crate_with_deps_timed(
             check_scratch = s;
             match res {
                 Ok(()) => {
-                    checked_map.insert(def, t);
+                    let idx = def as usize;
+                    if idx >= checked_map.len() {
+                        checked_map.resize_with(idx + 1, || None);
+                    }
+                    if checked_map[idx].is_none() {
+                        checked_count += 1;
+                    }
+                    checked_map[idx] = Some(t);
                 }
                 Err(error) => refused.push((world.path(def), error)),
             }
@@ -392,20 +401,27 @@ pub fn build_crate_with_deps_timed(
     }
     let opaque_owners: Vec<u32> = world.opaque_owner.values().copied().collect();
     for owner in opaque_owners {
-        if !checked_map.contains_key(&owner) && items.def_file.contains_key(&owner) {
+        let idx = owner as usize;
+        if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && items.def_file.contains_key(&owner) {
             let mut cx = Cx::new_with_scratch(&mut world, &items, owner, check_scratch);
             let res = cx.check_fn();
             let (t, s) = cx.into_parts();
             check_scratch = s;
             if res.is_ok() {
-                checked_map.insert(owner, t);
+                if idx >= checked_map.len() {
+                    checked_map.resize_with(idx + 1, || None);
+                }
+                if checked_map[idx].is_none() {
+                    checked_count += 1;
+                }
+                checked_map[idx] = Some(t);
             }
         }
     }
     if let Some(e) = sig_err {
         return Err(e);
     }
-    let checked = checked_map.len();
+    let checked = checked_count;
 
     let t4 = std::time::Instant::now();
     let mut module = Module::new();
@@ -435,7 +451,7 @@ pub fn build_crate_with_deps_timed(
         } else {
             cold_fn_symbol(&config.crate_name, &world, def, &[])
         };
-        let linkage = if checked_map.contains_key(&def) {
+        let linkage = if checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some() {
             Linkage::Export
         } else {
             Linkage::Import
@@ -459,9 +475,13 @@ pub fn build_crate_with_deps_timed(
     let t5 = std::time::Instant::now();
     let mut lowered = 0usize;
     let mut lower_scratch = LowerScratch::default();
-    let mut to_verify: Vec<(nanorust_ir::FuncId, u32, u8)> = Vec::with_capacity(checked_map.len());
-    for (&def, t) in &checked_map {
-        if world.def_params[def as usize] != 0 {
+    let mut to_verify: Vec<(nanorust_ir::FuncId, u32, u8)> = Vec::with_capacity(checked_count);
+    for (idx, slot) in checked_map.iter().enumerate() {
+        let Some(t) = slot.as_ref() else {
+            continue;
+        };
+        let def = idx as u32;
+        if world.def_params[idx] != 0 {
             continue;
         }
         let Some(abi) = ctx.fns.get(&def).cloned() else {
@@ -505,16 +525,20 @@ pub fn build_crate_with_deps_timed(
             continue;
         }
         *count += 1;
-        if !checked_map.contains_key(&def) && def >= local_defs_end && items.def_file.contains_key(&def) {
+        let idx = def as usize;
+        if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && def >= local_defs_end && items.def_file.contains_key(&def) {
             let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
             let res = cx.check_fn();
             let (t, s) = cx.into_parts();
             check_scratch = s;
             if res.is_ok() {
-                checked_map.insert(def, t);
+                if idx >= checked_map.len() {
+                    checked_map.resize_with(idx + 1, || None);
+                }
+                checked_map[idx] = Some(t);
             }
         }
-        let Some(t) = checked_map.get(&def) else {
+        let Some(t) = checked_map.get(idx).and_then(|o| o.as_ref()) else {
             continue;
         };
         let file = items.def_file[&def];
@@ -559,7 +583,7 @@ pub fn build_crate_with_deps_timed(
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(4)
+            .min(8)
             .min(to_verify.len());
         let chunk_size = to_verify.len().div_ceil(workers);
         let module_ref = &module;

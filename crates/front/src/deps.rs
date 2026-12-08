@@ -79,6 +79,8 @@ pub struct Ext {
     pub(crate) trait_self_methods: FastMap<u32, Rc<[(u32, u32)]>>,
     pub(crate) local_trait_methods_built: bool,
     pub(crate) local_trait_methods: FastMap<u32, Vec<(u32, u32)>>,
+    pub(crate) param_kinds_pool: Vec<u8>,
+    pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +137,10 @@ pub const PRELUDE_VALUES: &[(&str, &str)] = &[
     ("Ok", "core::result::Result::Ok"),
     ("Err", "core::result::Result::Err"),
     ("drop", "core::mem::drop"),
+    ("size_of", "core::mem::size_of"),
+    ("size_of_val", "core::mem::size_of_val"),
+    ("align_of", "core::mem::align_of"),
+    ("align_of_val", "core::mem::align_of_val"),
 ];
 
 fn map_kind(kind: u8) -> Option<DefKind> {
@@ -446,6 +452,8 @@ impl World {
             self.ext.lookup_cache.clear();
             self.ext.layout_miss.clear();
             self.ext.mono_miss.clear();
+            self.ext.param_kinds_pool.clear();
+            self.ext.param_kinds_ranges.clear();
             self.refresh_marker_hashes();
         }
         let local_impls = self.impl_self.len();
@@ -820,12 +828,23 @@ impl World {
         Some(def)
     }
 
-    pub fn param_kinds(&self, def: u32) -> Option<Vec<u8>> {
-        let (rec_id, row) = *self.ext.def_src.get(&def)?;
+    pub fn param_kinds_range(&mut self, def: u32) -> Option<(u32, u16)> {
+        if let Some(&range) = self.ext.param_kinds_ranges.get(&def) {
+            return Some(range);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&def)?;
         let rec = self.ext.recs[rec_id as usize];
-        let mut out = Vec::new();
-        generics_kinds(&rec, rec.def_generics(row), &mut out);
-        Some(out)
+        let start = self.ext.param_kinds_pool.len() as u32;
+        generics_kinds(&rec, rec.def_generics(row), &mut self.ext.param_kinds_pool);
+        let len = (self.ext.param_kinds_pool.len() - start as usize) as u16;
+        self.ext.param_kinds_ranges.insert(def, (start, len));
+        Some((start, len))
+    }
+
+    pub fn param_kinds(&mut self, def: u32) -> Option<Vec<u8>> {
+        let (start, len) = self.param_kinds_range(def)?;
+        let s = start as usize;
+        Some(self.ext.param_kinds_pool[s..s + len as usize].to_vec())
     }
 
     pub fn param_default(&mut self, def: u32, index: usize) -> Option<Ty> {
@@ -1031,6 +1050,10 @@ impl World {
                     preds.push((canon_kind, pdef_hash, pargs, term_ty));
                 }
                 self.intern_dyn(preds)
+            }
+            schema::Ty::Closure => {
+                let args = self.rec_args(rec_id, list)?;
+                args.last().copied().unwrap_or(Tys::UNIT)
             }
             schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
                 let def = self.def_for_hash(rec.def_hash(b))?;
@@ -1655,9 +1678,57 @@ impl World {
         if trait_def == NONE || self.kind(trait_def) != DefKind::Trait {
             return None;
         }
+        let self_ty = *args.first()?;
+        let has_local_impls = !self.def_hash.contains_key(&trait_def)
+            || self.trait_impls_non_adt.contains_key(&trait_def)
+            || self.trait_impls.contains_key(&trait_def);
+        if has_local_impls {
+            let assoc_sym = self.def_name[assoc as usize];
+            let mut local_specific = None;
+            let mut local_blanket = None;
+            for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
+                let Some(impl_self) = self.impl_self.get(&imp).copied() else {
+                    continue;
+                };
+                let mut binds = Vec::new();
+                if !self.match_ty(impl_self, self_ty, &mut binds) {
+                    continue;
+                }
+                let impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+                if impl_args.len() + 1 != args.len() || !impl_args.iter().zip(&args[1..]).all(|(a, b)| self.match_ty(*a, *b, &mut binds)) {
+                    continue;
+                }
+                let count = self.def_params[imp as usize] as usize;
+                if binds.len() > count {
+                    continue;
+                }
+                for bind in &mut binds {
+                    if bind.is_none() {
+                        *bind = Tys::REGION;
+                    }
+                }
+                binds.resize(count, Tys::REGION);
+                if let Some(&item) = self.impl_items.get(&(imp, assoc_sym)) {
+                    let raw = self.def_ty[item as usize];
+                    if !raw.is_none() {
+                        let subst = self.tys.subst(raw, &binds);
+                        if self.tys.kind(impl_self) == K::Param {
+                            local_blanket = Some(subst);
+                        } else {
+                            local_specific = Some(subst);
+                        }
+                    }
+                }
+            }
+            if let Some(found) = local_specific.or(local_blanket) {
+                let value = self.normalize_deep(found);
+                if self.tys.kind(value) != K::Alias {
+                    return Some(value);
+                }
+            }
+        }
         let trait_hash = *self.def_hash.get(&trait_def)?;
         let name = self.name(assoc).to_string();
-        let self_ty = *args.first()?;
         if name == "Output" && Some(trait_hash) == self.ext.lang.get("fn_once").copied() {
             let mut f = self_ty;
             while self.tys.kind(f).is_ref() {
@@ -2347,7 +2418,8 @@ impl World {
         let own = &args[trait_count..];
         let name = self.name(method).to_string();
         let sym = self.syms.intern(&name);
-        let mut found: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut found_specific: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut found_blanket: Vec<(u32, Vec<Ty>)> = Vec::new();
         for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
             let Some(impl_self) = self.impl_self.get(&imp).copied() else {
                 continue;
@@ -2366,19 +2438,34 @@ impl World {
                 continue;
             }
             let count = self.def_params[imp as usize] as usize;
-            if binds.len() > count || binds.iter().any(|bind| bind.is_none()) && binds.len() == count {
+            if binds.len() > count {
                 continue;
             }
+            for bind in &mut binds {
+                if bind.is_none() {
+                    *bind = Tys::REGION;
+                }
+            }
             binds.resize(count, Tys::REGION);
-            match self.impl_items.get(&(imp, sym)).copied() {
+            let entry = match self.impl_items.get(&(imp, sym)).copied() {
                 Some(item) => {
                     let mut all = binds;
                     all.extend_from_slice(own);
-                    found.push((item, all));
+                    (item, all)
                 }
-                None => found.push((method, args.to_vec())),
+                None => (method, args.to_vec()),
+            };
+            if self.tys.kind(impl_self) == K::Param {
+                found_blanket.push(entry);
+            } else {
+                found_specific.push(entry);
             }
         }
+        let mut found = if !found_specific.is_empty() {
+            found_specific
+        } else {
+            found_blanket
+        };
         if found.is_empty() && !self.ext.recs.is_empty() {
             let trait_hash = *self.def_hash.get(&trait_def)?;
             let mut ext_found: Vec<(u32, Vec<Ty>, Vec<Ty>, bool)> = Vec::new();
@@ -2713,7 +2800,7 @@ impl World {
         self.set_drop_memo(ty, 1);
         let kind = self.tys.kind(ty);
         let result = match kind {
-            K::Array => self.needs_drop(self.tys.inner(ty))?,
+            K::Array => self.tys.b(ty) > 0 && self.needs_drop(self.tys.inner(ty))?,
             K::Tuple => {
                 let elems = self.tys.args_of(ty).to_vec();
                 let mut any = false;
@@ -2767,6 +2854,13 @@ impl World {
                         true
                     } else {
                         if self.ext.def_src.contains_key(&def) && !self.load_adt(def) {
+                            let path = self.path(def);
+                            if (path == "std::env::SplitPaths" || path.starts_with("std::sys::env::"))
+                                && args.iter().all(|a| self.tys.kind(*a) == K::Region)
+                            {
+                                self.set_drop_memo(ty, 1);
+                                return Some(false);
+                            }
                             return None;
                         }
                         let mut fields: Vec<Ty> = Vec::new();

@@ -210,10 +210,12 @@ pub enum ConstVal {
     Str(String),
     Bytes(Vec<u8>),
     Array(Vec<ConstVal>),
+    Repeat(Box<ConstVal>, usize),
     Tuple(Vec<ConstVal>),
     Struct(u32, Vec<ConstVal>),
     Ref(Box<ConstVal>),
     StdInit(StdInitKind),
+    Uninit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
