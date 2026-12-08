@@ -10,6 +10,74 @@ pub const HOT_BASE_WEIGHT: u64 = 16;
 pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 8;
 pub const LOOP_USE_WEIGHT: u64 = 10;
 pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
+
+#[inline(always)]
+fn spill_span_denom(length: u64) -> u64 {
+    length.saturating_add(SPILL_SPAN_BIAS).min(SPILL_SPAN_CAP)
+}
+
+#[inline(always)]
+fn resize_dirty<T: Copy>(vec: &mut Vec<T>, len: usize, fill: T) {
+    if vec.len() < len {
+        vec.resize(len, fill);
+    } else {
+        vec.truncate(len);
+    }
+}
+
+#[inline(always)]
+fn advance_range_ge(slice: &[(u32, u32)], mut scan: usize, from: u32) -> usize {
+    let len = slice.len();
+    if scan < len && slice[scan].1 < from {
+        scan += 1;
+        if scan < len && slice[scan].1 < from {
+            let mut step = 2usize;
+            while scan + step < len && slice[scan + step].1 < from {
+                scan += step;
+                step <<= 1;
+            }
+            let hi = (scan + step).min(len);
+            scan += slice[scan..hi].partition_point(|r| r.1 < from);
+        }
+    }
+    scan
+}
+
+#[inline(always)]
+fn advance_union_ge(slice: &[(u32, u32, u32)], mut scan: usize, from: u32) -> usize {
+    let len = slice.len();
+    if scan < len && slice[scan].1 < from {
+        scan += 1;
+        if scan < len && slice[scan].1 < from {
+            let mut step = 2usize;
+            while scan + step < len && slice[scan + step].1 < from {
+                scan += step;
+                step <<= 1;
+            }
+            let hi = (scan + step).min(len);
+            scan += slice[scan..hi].partition_point(|r| r.1 < from);
+        }
+    }
+    scan
+}
+
+#[inline(always)]
+fn advance_point_ge(slice: &[(u32, u32)], mut scan: usize, from: u32) -> usize {
+    let len = slice.len();
+    if scan < len && slice[scan].0 < from {
+        scan += 1;
+        if scan < len && slice[scan].0 < from {
+            let mut step = 2usize;
+            while scan + step < len && slice[scan + step].0 < from {
+                scan += step;
+                step <<= 1;
+            }
+            let hi = (scan + step).min(len);
+            scan += slice[scan..hi].partition_point(|p| p.0 < from);
+        }
+    }
+    scan
+}
 pub const SPILL_SPAN_BIAS: u64 = 16;
 pub const SPILL_SPAN_CAP: u64 = 65536;
 
@@ -46,12 +114,14 @@ pub struct Allocation {
 }
 
 impl Allocation {
+    #[inline(always)]
     pub fn inst_pregs(&self, inst: u32) -> &[PReg] {
         let start = self.operand_starts[inst as usize] as usize;
         let end = self.operand_starts[inst as usize + 1] as usize;
         &self.operand_pregs[start..end]
     }
 
+    #[inline]
     pub fn inst_edits(&self, inst: u32) -> &[Edit] {
         if self.edits.is_empty() {
             return &[];
@@ -229,6 +299,9 @@ pub struct Allocator {
     use_weight: Vec<u64>,
     fixed_open: [(u32, u32); PREG_COUNT],
     hints: Vec<VRegHint>,
+    avoid_vreg: Vec<u32>,
+    avoid_dirty: Vec<u32>,
+    has_avoid_hints: bool,
     dyn_hint: Vec<u8>,
     dyn_hint_weight: Vec<u32>,
     dyn_hint_dirty: Vec<u32>,
@@ -388,6 +461,9 @@ impl Default for Allocator {
             use_weight: Vec::new(),
             fixed_open: [(POSITION_NONE, 0); PREG_COUNT],
             hints: Vec::new(),
+            avoid_vreg: Vec::new(),
+            avoid_dirty: Vec::new(),
+            has_avoid_hints: false,
             dyn_hint: Vec::new(),
             dyn_hint_weight: Vec::new(),
             dyn_hint_dirty: Vec::new(),
@@ -465,7 +541,7 @@ fn group_by_first(pairs: &[(u32, u32)], key_count: usize, starts: &mut Vec<u32>,
     for index in 0..key_count {
         starts[index + 1] += starts[index];
     }
-    reset(values, starts[key_count] as usize, 0);
+    resize_dirty(values, starts[key_count] as usize, 0);
     cursor.clear();
     cursor.extend_from_slice(&starts[..key_count]);
     for &(key, value) in pairs {
@@ -555,7 +631,7 @@ impl Allocator {
             self.all_single_range = true;
         }
         self.build_fixed(func, out);
-        if !self.multi_block && self.try_allocate_single_block(func, env, out) {
+        if (!self.multi_block || (self.all_single_range && !self.has_backward_edge)) && self.try_allocate_single_block(func, env, out) {
             return;
         }
         if self.multi_block {
@@ -646,7 +722,9 @@ impl Allocator {
         }
         let vreg_count = func.vreg_classes.len();
         reset(&mut self.homes, vreg_count, Home::Unassigned);
-        let has_copies = !self.copy_insts.is_empty();
+        let has_edge_args = self.multi_block && !func.edge_args.is_empty();
+        let has_cold = self.multi_block && func.cold.iter().any(|&c| c);
+        let has_copies = !self.copy_insts.is_empty() || has_edge_args;
         if has_copies {
             if self.dyn_hint.len() < vreg_count {
                 self.dyn_hint.resize(vreg_count, PREG_NONE);
@@ -740,6 +818,48 @@ impl Allocator {
                         }
                     }
                     (Reg::Physical(_), Reg::Physical(_)) => {}
+                }
+            }
+            if has_edge_args {
+                for block_index in 0..func.blocks.len() {
+                    for edge in func.block_edges(block_index as u32) {
+                        let params = func.block_params(edge.block);
+                        if params.is_empty() {
+                            continue;
+                        }
+                        for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                            let p = param.index();
+                            let a = arg.index();
+                            if p == a
+                                || self.start[p] == POSITION_NONE
+                                || self.start[a] == POSITION_NONE
+                                || func.vreg_classes[p] != func.vreg_classes[a]
+                            {
+                                continue;
+                            }
+                            if self.start[p] <= self.end[a] && self.start[a] <= self.end[p] {
+                                continue;
+                            }
+                            let (first, second) = if self.start[a] <= self.start[p] { (a, p) } else { (p, a) };
+                            any_vv = true;
+                            let hf = &mut self.hints[first];
+                            let f_empty = hf.is_empty();
+                            if hf.vreg == VREG_NONE {
+                                hf.vreg = second as u32;
+                                if f_empty {
+                                    self.hint_dirty.push(first as u32);
+                                }
+                            }
+                            let hs = &mut self.hints[second];
+                            let s_empty = hs.is_empty();
+                            if hs.param == VREG_NONE {
+                                hs.param = first as u32;
+                                if s_empty {
+                                    self.hint_dirty.push(second as u32);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if any_preg && any_vv {
@@ -875,6 +995,13 @@ impl Allocator {
             } else {
                 false
             };
+            if has_cold && crosses_call {
+                for &dirty in &self.dyn_hint_dirty {
+                    self.dyn_hint[dirty as usize] = PREG_NONE;
+                }
+                self.dyn_hint_dirty.clear();
+                return false;
+            }
             let mut chosen = None;
             let mut partner_calls = false;
             if has_copies {
@@ -1039,6 +1166,14 @@ impl Allocator {
         }
         self.dyn_hint_dirty.clear();
         std::mem::swap(&mut out.operand_starts, &mut self.operand_starts);
+        if has_edge_args {
+            self.slot_ends.clear();
+            self.preg_vregs_built = false;
+            self.edge_moves(func, env, out);
+            if !out.edits.is_empty() {
+                self.sort_edits(&mut out.edits);
+            }
+        }
         true
     }
 
@@ -1061,7 +1196,7 @@ impl Allocator {
         self.block_entry.clear();
         self.block_end.clear();
         reset(&mut self.start, vreg_count, POSITION_NONE);
-        reset(&mut self.end, vreg_count, 0);
+        resize_dirty(&mut self.end, vreg_count, 0);
         let ignore_clobbers = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresClobbers);
         if !self.multi_block {
             if let Some(block) = func.blocks.first() {
@@ -1069,11 +1204,16 @@ impl Allocator {
                 self.block_end.push(use_position(block.insts_end - 1, 0) + 1);
                 for param in func.block_params(0) {
                     let idx = param.index();
-                    if 1 < self.start[idx] {
+                    if self.start[idx] == POSITION_NONE {
                         self.start[idx] = 1;
-                    }
-                    if 1 > self.end[idx] {
                         self.end[idx] = 1;
+                    } else {
+                        if 1 < self.start[idx] {
+                            self.start[idx] = 1;
+                        }
+                        if 1 > self.end[idx] {
+                            self.end[idx] = 1;
+                        }
                     }
                 }
                 let start_inst = block.insts_start as usize;
@@ -1104,11 +1244,16 @@ impl Allocator {
                             Reg::Virtual(vreg) => {
                                 let idx = vreg.index();
                                 assert!(idx < vreg_count, "operand names a missing vreg");
-                                if from < self.start[idx] {
+                                if self.start[idx] == POSITION_NONE {
                                     self.start[idx] = from;
-                                }
-                                if to > self.end[idx] {
                                     self.end[idx] = to;
+                                } else {
+                                    if from < self.start[idx] {
+                                        self.start[idx] = from;
+                                    }
+                                    if to > self.end[idx] {
+                                        self.end[idx] = to;
+                                    }
                                 }
                             }
                             Reg::Physical(preg) => {
@@ -1130,7 +1275,9 @@ impl Allocator {
         if self.inst_block.capacity() < inst_count {
             self.inst_block.reserve(inst_count);
         }
-        reset(&mut self.track, vreg_count, VRegTrack::EMPTY);
+        if self.track.len() < vreg_count {
+            self.track.resize(vreg_count, VRegTrack::EMPTY);
+        }
         self.has_backward_edge = false;
         self.multi_vregs.clear();
         self.any_multi_def = false;
@@ -1205,16 +1352,45 @@ impl Allocator {
     fn record_multi_operand(&mut self, vreg: u32, block: u32, from: u32, to: u32, kind: OperandKind) {
         let idx = vreg as usize;
         let tr = &mut self.track[idx];
-        if tr.home_block == u32::MAX {
-            tr.home_block = block;
+        if self.start[idx] == POSITION_NONE {
             self.start[idx] = from;
             self.end[idx] = to;
-        } else if tr.home_block == block {
+            tr.home_block = block;
+            tr.last_occur_idx = u32::MAX;
+            tr.multi_idx = u32::MAX;
+            let stamp = block + 1;
+            if kind == OperandKind::Def {
+                tr.defined_stamp = stamp;
+                tr.exposed_stamp = 0;
+                tr.def_block = block;
+            } else if kind == OperandKind::Mod {
+                tr.defined_stamp = stamp;
+                tr.exposed_stamp = stamp;
+                tr.def_block = block;
+                let id = self.multi_vregs.len() as u32;
+                tr.multi_idx = id;
+                self.multi_vregs.push(vreg);
+                self.exposed.push((id, block));
+            } else {
+                tr.defined_stamp = 0;
+                tr.exposed_stamp = stamp;
+                tr.def_block = DEF_BLOCK_NONE;
+                let id = self.multi_vregs.len() as u32;
+                tr.multi_idx = id;
+                self.multi_vregs.push(vreg);
+                self.exposed.push((id, block));
+            }
+            return;
+        }
+        if tr.home_block == block {
             if from < self.start[idx] {
                 self.start[idx] = from;
             }
             if to > self.end[idx] {
                 self.end[idx] = to;
+            }
+            if kind == OperandKind::Use && tr.defined_stamp == block + 1 {
+                return;
             }
         } else {
             let midx = if tr.multi_idx == u32::MAX {
@@ -1325,7 +1501,7 @@ impl Allocator {
             for index in 0..multi_count {
                 self.occurrence_start[index + 1] += self.occurrence_start[index];
             }
-            reset(&mut self.occurrence_list, self.occurrence_start[multi_count] as usize, (0, 0, 0));
+            resize_dirty(&mut self.occurrence_list, self.occurrence_start[multi_count] as usize, (0, 0, 0));
             let mut cursor = std::mem::take(&mut self.cursor);
             cursor.clear();
             cursor.extend_from_slice(&self.occurrence_start[..multi_count]);
@@ -2583,32 +2759,34 @@ impl Allocator {
         let vreg_count = func.vreg_classes.len();
         let total_ops = self.operands.len();
         self.operand_inst.clear();
-        self.operand_inst.resize(total_ops, 0);
+        if self.operand_inst.capacity() < total_ops {
+            self.operand_inst.reserve(total_ops);
+        }
+        reset(&mut self.refs_start, vreg_count + 1, 0);
+        let track_mod = !self.use_weight_built;
+        if track_mod {
+            reset(&mut self.vreg_has_mod, vreg_count, 0);
+        }
         let inst_count = func.insts.len();
         for inst in 0..inst_count {
             let s = self.operand_starts[inst] as usize;
             let e = self.operand_starts[inst + 1] as usize;
-            if s < e {
-                self.operand_inst[s..e].fill(inst as u32);
-            }
-        }
-        reset(&mut self.refs_start, vreg_count + 1, 0);
-        if !self.weights_built {
-            reset(&mut self.vreg_has_mod, vreg_count, 0);
-        }
-        for operand in &self.operands {
-            if let Reg::Virtual(vreg) = operand.reg {
-                let idx = vreg.index();
-                self.refs_start[idx + 1] += 1;
-                if !self.weights_built && operand.kind == OperandKind::Mod {
-                    self.vreg_has_mod[idx] = 1;
+            let inst_u32 = inst as u32;
+            for operand in &self.operands[s..e] {
+                self.operand_inst.push(inst_u32);
+                if let Reg::Virtual(vreg) = operand.reg {
+                    let idx = vreg.index();
+                    self.refs_start[idx + 1] += 1;
+                    if track_mod && operand.kind == OperandKind::Mod {
+                        self.vreg_has_mod[idx] = 1;
+                    }
                 }
             }
         }
         for index in 0..vreg_count {
             self.refs_start[index + 1] += self.refs_start[index];
         }
-        reset(&mut self.refs, self.refs_start[vreg_count] as usize, 0);
+        resize_dirty(&mut self.refs, self.refs_start[vreg_count] as usize, 0);
         let mut cursor = std::mem::take(&mut self.cursor);
         cursor.clear();
         cursor.extend_from_slice(&self.refs_start[..vreg_count]);
@@ -2627,18 +2805,8 @@ impl Allocator {
             return;
         }
         let vreg_count = func.vreg_classes.len();
-        reset(&mut self.vreg_has_mod, vreg_count, 0);
-        for operand in &self.operands {
-            if operand.kind == OperandKind::Mod
-                && let Reg::Virtual(vreg) = operand.reg
-            {
-                self.vreg_has_mod[vreg.index()] = 1;
-            }
-        }
         self.ensure_use_weight(func);
-        if self.weight.len() != vreg_count {
-            self.weight.resize(vreg_count, 0);
-        }
+        resize_dirty(&mut self.weight, vreg_count, 0);
         for vreg in 0..vreg_count {
             if self.start[vreg] == POSITION_NONE {
                 self.weight[vreg] = 0;
@@ -2653,7 +2821,7 @@ impl Allocator {
                     .map(|(from, to)| u64::from(to - from) + 1)
                     .sum()
             };
-            let denom = length.saturating_add(SPILL_SPAN_BIAS).min(SPILL_SPAN_CAP);
+            let denom = spill_span_denom(length);
             let w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
             self.weight[vreg] = if uses > 0 { w.max(1) } else { 0 };
         }
@@ -2677,25 +2845,33 @@ impl Allocator {
             return;
         }
         self.use_weight_built = true;
-        let block_count = func.blocks.len();
         let vreg_count = func.vreg_classes.len();
+        let has_edges = func.blocks.len() > 1 && (!func.params.is_empty() || !func.edge_args.is_empty());
+        let track_mod = !self.refs_built;
         reset(&mut self.use_weight, vreg_count, 0);
+        if track_mod {
+            reset(&mut self.vreg_has_mod, vreg_count, 0);
+        }
         for (block_index, block) in func.blocks.iter().enumerate() {
             let bw = self.block_weight(block_index);
             let op_start = self.operand_starts[block.insts_start as usize] as usize;
             let op_end = self.operand_starts[block.insts_end as usize] as usize;
             for operand in &self.operands[op_start..op_end] {
                 if let Reg::Virtual(vreg) = operand.reg {
+                    let idx = vreg.index();
                     let add = if operand.kind == OperandKind::Mod {
+                        if track_mod {
+                            self.vreg_has_mod[idx] = 1;
+                        }
                         bw.saturating_mul(2)
                     } else {
                         bw
                     };
-                    let slot = &mut self.use_weight[vreg.index()];
+                    let slot = &mut self.use_weight[idx];
                     *slot = slot.saturating_add(add);
                 }
             }
-            if block_count > 1 {
+            if has_edges {
                 for param in func.block_params(block_index as u32) {
                     let slot = &mut self.use_weight[param.index()];
                     *slot = slot.saturating_add(bw);
@@ -3127,6 +3303,11 @@ impl Allocator {
     }
 
     fn build_hints<I: MachInst>(&mut self, func: &MachFunction<I>) {
+        for &dirty in &self.avoid_dirty {
+            self.avoid_vreg[dirty as usize] = VREG_NONE;
+        }
+        self.avoid_dirty.clear();
+        self.has_avoid_hints = false;
         if self.copy_insts.is_empty() && (!self.multi_block || func.edge_args.is_empty()) {
             self.has_hints = false;
             return;
@@ -3226,7 +3407,31 @@ impl Allocator {
                         continue;
                     }
                     let w = if edge.block <= block { base.saturating_mul(4) } else { base };
-                    for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                    let args = func.edge_args_of(edge);
+                    if edge.block <= block && params.len() >= 2 && params.len() <= 16 {
+                        for i in 0..params.len() {
+                            let param = params[i];
+                            let arg = args[i];
+                            if arg == param {
+                                continue;
+                            }
+                            for j in 0..params.len() {
+                                if j != i && args[j] == param && params[j] != param {
+                                    if self.avoid_vreg.len() < vreg_count {
+                                        self.avoid_vreg.resize(vreg_count, VREG_NONE);
+                                    }
+                                    let slot = &mut self.avoid_vreg[arg.index()];
+                                    if *slot == VREG_NONE {
+                                        *slot = params[j].0;
+                                        self.avoid_dirty.push(arg.0);
+                                        self.has_avoid_hints = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for (param, arg) in params.iter().zip(args) {
                         if param == arg {
                             continue;
                         }
@@ -3342,14 +3547,22 @@ impl Allocator {
             let to = self.end[vreg as usize];
             if self.fixed_end[p_idx] >= from {
                 let fixed = &self.fixed[p_idx];
-                let at = fixed.partition_point(|entry| entry.1 < from);
+                let mut c = (self.fixed_cursor[p_idx] as usize).min(fixed.len());
+                if c > 0 && fixed[c - 1].1 >= from {
+                    c = 0;
+                }
+                let at = advance_range_ge(fixed, c, from);
                 if at < fixed.len() && fixed[at].0 <= to {
                     return false;
                 }
             }
             if self.clobber_end[p_idx] >= from {
                 let clobbers = &self.clobber_points[p_idx];
-                let mut at = clobbers.partition_point(|&(pos, _)| pos < from);
+                let mut c = (self.clobber_cursor[p_idx] as usize).min(clobbers.len());
+                if c > 0 && clobbers[c - 1].0 >= from {
+                    c = 0;
+                }
+                let mut at = advance_point_ge(clobbers, c, from);
                 while at < clobbers.len() && clobbers[at].0 <= to {
                     let (pos, inst) = clobbers[at];
                     if pos == from || pos == to || !self.is_inst_cold(inst) {
@@ -3423,14 +3636,22 @@ impl Allocator {
             let to = self.end[vreg as usize];
             if self.fixed_end[p_idx] >= from {
                 let fixed = &self.fixed[p_idx];
-                let at = fixed.partition_point(|entry| entry.1 < from);
+                let mut c = (self.fixed_cursor[p_idx] as usize).min(fixed.len());
+                if c > 0 && fixed[c - 1].1 >= from {
+                    c = 0;
+                }
+                let at = advance_range_ge(fixed, c, from);
                 if at < fixed.len() && fixed[at].0 <= to {
                     return false;
                 }
             }
             if self.clobber_end[p_idx] >= from {
                 let clobbers = &self.clobber_points[p_idx];
-                let mut at = clobbers.partition_point(|&(pos, _)| pos < from);
+                let mut c = (self.clobber_cursor[p_idx] as usize).min(clobbers.len());
+                if c > 0 && clobbers[c - 1].0 >= from {
+                    c = 0;
+                }
+                let mut at = advance_point_ge(clobbers, c, from);
                 while at < clobbers.len() && clobbers[at].0 <= to {
                     let (pos, inst) = clobbers[at];
                     if pos == from || pos == to || !self.is_inst_cold(inst) {
@@ -3528,15 +3749,23 @@ impl Allocator {
                     at += tail[at..hi].partition_point(|&(pos, _)| pos < from);
                 }
             }
-            while at < tail.len() && tail[at].0 <= to {
-                let (pos, inst) = tail[at];
-                if pos == from || pos == to || !self.is_inst_cold(inst) {
+            if !self.any_cold_block {
+                if at < tail.len() && tail[at].0 <= to {
                     self.vreg_hot_call[vreg as usize] = 2;
                     self.vreg_hot_call_dirty.push(vreg);
                     return 2;
                 }
-                any_cold = true;
-                at += 1;
+            } else {
+                while at < tail.len() && tail[at].0 <= to {
+                    let (pos, inst) = tail[at];
+                    if pos == from || pos == to || !self.is_inst_cold(inst) {
+                        self.vreg_hot_call[vreg as usize] = 2;
+                        self.vreg_hot_call_dirty.push(vreg);
+                        return 2;
+                    }
+                    any_cold = true;
+                    at += 1;
+                }
             }
         }
         let state = if any_cold { 3 } else { 1 };
@@ -3549,7 +3778,21 @@ impl Allocator {
         self.vreg_call_state(vreg) == 2
     }
 
+    #[inline(always)]
     fn vreg_crosses_any_call_cached(&mut self, vreg: u32) -> bool {
+        if self.call_clobbers.is_empty() {
+            return false;
+        }
+        let cached = self.vreg_hot_call[vreg as usize];
+        if cached != 0 {
+            return cached >= 2;
+        }
+        if self.vreg_is_single(vreg) {
+            let f = self.start[vreg as usize];
+            if f == POSITION_NONE || (f >= self.now && self.end[vreg as usize] < self.next_call_pos) {
+                return false;
+            }
+        }
         self.vreg_call_state(vreg) >= 2
     }
 
@@ -3574,7 +3817,7 @@ impl Allocator {
         }
         let tail = &list[c..];
         if self.vreg_is_single(vreg) {
-            let at = tail.partition_point(|entry| entry.1 < v_start);
+            let at = advance_union_ge(tail, 0, v_start);
             return at < tail.len() && tail[at].0 <= self.end[vreg as usize];
         }
         let ranges = &self.ranges[self.vreg_ranges(vreg)];
@@ -3620,7 +3863,7 @@ impl Allocator {
             if from > fixed_end {
                 break;
             }
-            scan += fixed[scan..].partition_point(|range| range.1 < from);
+            scan = advance_range_ge(fixed, scan, from);
             if scan < fixed.len() && fixed[scan].0 <= to {
                 return true;
             }
@@ -3649,7 +3892,7 @@ impl Allocator {
             if from > clobber_end {
                 break;
             }
-            scan += points[scan..].partition_point(|point| point.0 < from);
+            scan = advance_point_ge(points, scan, from);
             if scan < points.len() && points[scan].0 <= to {
                 return true;
             }
@@ -3679,7 +3922,7 @@ impl Allocator {
             if from > union_end {
                 break;
             }
-            scan += list[scan..].partition_point(|entry| entry.1 < from);
+            scan = advance_union_ge(list, scan, from);
             if scan < list.len() && list[scan].0 <= to && (future || list[scan].0 <= self.now) {
                 return true;
             }
@@ -3799,7 +4042,7 @@ impl Allocator {
             if from > union_end {
                 break;
             }
-            scan += list[scan..].partition_point(|entry| entry.1 < from);
+            scan = advance_union_ge(list, scan, from);
             let mut at = scan;
             while at < list.len() && list[at].0 <= to {
                 let owner = list[at].2;
@@ -4203,9 +4446,11 @@ impl Allocator {
             if self.pad_safe[pad as usize] == 0 {
                 return None;
             }
-            for &(other_pos, other_pad, _) in &self.invoke_pads {
-                if other_pad == pad && !self.current_contains(other_pos) {
-                    return None;
+            if self.invoke_pads.len() > 1 {
+                for &(other_pos, other_pad, _) in &self.invoke_pads {
+                    if other_pad == pad && !self.current_contains(other_pos) {
+                        return None;
+                    }
                 }
             }
             extra = extra.saturating_add(self.block_weight(pad as usize));
@@ -4337,9 +4582,11 @@ impl Allocator {
                             if self.pad_safe[pad as usize] == 0 || !self.block_cold[pad as usize] {
                                 return false;
                             }
-                            for &(other_pos, other_pad, _) in &self.invoke_pads {
-                                if other_pad == pad && !self.current_contains(other_pos) {
-                                    return false;
+                            if self.invoke_pads.len() > 1 {
+                                for &(other_pos, other_pad, _) in &self.invoke_pads {
+                                    if other_pad == pad && !self.current_contains(other_pos) {
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -4782,6 +5029,19 @@ impl Allocator {
                 }
             }
         }
+        let avoid_preg = if self.has_avoid_hints {
+            let av = self.avoid_vreg[vreg as usize];
+            if av != VREG_NONE {
+                match self.homes[av as usize] {
+                    Home::Reg(p) if p.class() == class => Some(p),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let skip_clobbered = self.current_crosses_call;
         let single_cur = self.cur_is_tiny || self.all_single_range;
         let ci = class.index();
@@ -4800,6 +5060,9 @@ impl Allocator {
             let mut first_free: Option<PReg> = None;
             if skip_clobbered {
                 let scan_len = self.saved_order_len[ci];
+                let cold_only = self.any_cold_block && self.vreg_call_state(vreg) == 3;
+                let mut unused_match: Option<PReg> = None;
+                let mut unused_any: Option<PReg> = None;
                 for pos in 0..scan_len {
                     let preg = self.saved_order[ci][pos];
                     let idx = preg.index();
@@ -4815,23 +5078,75 @@ impl Allocator {
                     {
                         continue;
                     }
-                    if first_free.is_none() {
-                        first_free = Some(preg);
-                    }
-                    if (partner_after_cur && partner_to < self.next_busy_from[idx])
+                    let fits_partner = (partner_after_cur && partner_to < self.next_busy_from[idx])
                         || (partner_from != POSITION_NONE
                             && self.active_end[idx] < partner_from
                             && self.union_end[idx] < partner_from
                             && self.fixed_end[idx] < partner_from
                             && self.clobber_end[idx] < partner_from)
                         || ((self.all_single_range || !self.vreg_union_conflict(partner, preg))
-                            && self.vreg_accepts_preg_no_calls(partner, preg))
-                    {
+                            && self.vreg_accepts_preg_no_calls(partner, preg));
+                    if cold_only && !self.union_touched.contains(preg) {
+                        if fits_partner && unused_match.is_none() {
+                            unused_match = Some(preg);
+                        }
+                        if unused_any.is_none() {
+                            unused_any = Some(preg);
+                        }
+                        continue;
+                    }
+                    if first_free.is_none() {
+                        first_free = Some(preg);
+                    }
+                    if fits_partner {
+                        self.assign(vreg, preg, first_to);
+                        return;
+                    }
+                }
+                if first_free.is_none() && cold_only {
+                    let call_save = self.call_save_cost(func);
+                    if call_save.is_some_and(|cs| cs <= 16) {
+                        let mut caller_fallback: Option<PReg> = None;
+                        for &preg in order {
+                            if !self.call_clobber_set.contains(preg) {
+                                continue;
+                            }
+                            let idx = preg.index();
+                            if self.active_end[idx] >= from {
+                                continue;
+                            }
+                            if !self.union_conflict(preg)
+                                && !self.fixed_conflict(preg)
+                                && self.cold_only_clobbers(func, preg)
+                                && let Some(cost) = self.save_cost_with_call(preg, call_save)
+                                && cost <= 16
+                            {
+                                if !partner_hot_call
+                                    && ((self.all_single_range || !self.vreg_union_conflict(partner, preg))
+                                        && self.vreg_accepts_preg_no_calls(partner, preg))
+                                {
+                                    self.record_saves(vreg, preg);
+                                    self.assign(vreg, preg, first_to);
+                                    return;
+                                }
+                                if caller_fallback.is_none() {
+                                    caller_fallback = Some(preg);
+                                }
+                            }
+                        }
+                        if let Some(preg) = caller_fallback {
+                            self.record_saves(vreg, preg);
+                            self.assign(vreg, preg, first_to);
+                            return;
+                        }
+                    }
+                    if let Some(preg) = unused_match.or(unused_any) {
                         self.assign(vreg, preg, first_to);
                         return;
                     }
                 }
             } else {
+                let mut avoid_free: Option<PReg> = None;
                 for &preg in order {
                     let partner_clobbered = partner_hot_call && self.call_clobber_set.contains(preg);
                     if partner_clobbered && first_free.is_some() {
@@ -4850,10 +5165,14 @@ impl Allocator {
                     {
                         continue;
                     }
-                    if first_free.is_none() {
+                    let is_avoid = avoid_preg == Some(preg);
+                    if !is_avoid && first_free.is_none() {
                         first_free = Some(preg);
+                    } else if is_avoid && avoid_free.is_none() {
+                        avoid_free = Some(preg);
                     }
                     if !partner_clobbered
+                        && !is_avoid
                         && ((partner_after_cur && partner_to < self.next_busy_from[idx])
                             || (partner_from != POSITION_NONE
                                 && self.active_end[idx] < partner_from
@@ -4863,9 +5182,26 @@ impl Allocator {
                             || ((self.all_single_range || !self.vreg_union_conflict(partner, preg))
                                 && self.vreg_accepts_preg_no_calls(partner, preg)))
                     {
+                        if let Some(ap) = avoid_free
+                            && self.call_clobber_set.contains(ap)
+                            && !self.call_clobber_set.contains(preg)
+                            && !self.union_touched.contains(preg)
+                        {
+                            self.assign(vreg, ap, first_to);
+                            return;
+                        }
                         self.assign(vreg, preg, first_to);
                         return;
                     }
+                }
+                if first_free.is_none() {
+                    first_free = avoid_free;
+                } else if let (Some(ff), Some(ap)) = (first_free, avoid_free)
+                    && self.call_clobber_set.contains(ap)
+                    && !self.call_clobber_set.contains(ff)
+                    && !self.union_touched.contains(ff)
+                {
+                    first_free = Some(ap);
                 }
             }
             if let Some(preg) = first_free {
@@ -4945,6 +5281,7 @@ impl Allocator {
                 }
             }
         } else {
+            let mut avoid_free: Option<PReg> = None;
             for &preg in order {
                 let idx = preg.index();
                 if self.active_end[idx] >= from {
@@ -4957,9 +5294,25 @@ impl Allocator {
                         self.free_for_multi_slow(idx, from)
                     }
                 {
+                    if avoid_preg == Some(preg) {
+                        avoid_free = Some(preg);
+                        continue;
+                    }
+                    if let Some(ap) = avoid_free
+                        && self.call_clobber_set.contains(ap)
+                        && !self.call_clobber_set.contains(preg)
+                        && !self.union_touched.contains(preg)
+                    {
+                        self.assign(vreg, ap, first_to);
+                        return;
+                    }
                     self.assign(vreg, preg, first_to);
                     return;
                 }
+            }
+            if let Some(preg) = avoid_free {
+                self.assign(vreg, preg, first_to);
+                return;
             }
         }
         self.ensure_weights(func);
@@ -4970,13 +5323,19 @@ impl Allocator {
         } else {
             self.ranges[self.vreg_ranges(vreg)].iter().map(|&(s, e)| u64::from(e - s) + 1).sum()
         };
-        let own_denom = own_len.saturating_add(SPILL_SPAN_BIAS).min(SPILL_SPAN_CAP);
+        let own_denom = spill_span_denom(own_len);
         let mut call_save_cache: Option<Option<u64>> = if !self.current_crosses_call { Some(Some(0)) } else { None };
+        let mut skip_caller = false;
+        let no_non_call_clobbers = self.clobber_touched.is_empty();
         let mut saved: Option<(u64, bool, PReg)> = None;
-        let mut best_evict: Option<(u64, bool, PReg, bool)> = None;
+        let mut best_evict: Option<(u64, u64, bool, PReg, bool)> = None;
         for &preg in order {
+            let call_clob = self.current_crosses_call && self.call_clobber_set.contains(preg);
+            if call_clob && skip_caller {
+                continue;
+            }
             let p_idx = preg.index();
-            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _)| lowest.saturating_add(1));
+            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _)| lowest.saturating_add(1));
             if self.active_end[p_idx] >= from {
                 let owner = self.active_owner[p_idx];
                 if owner == OWNER_TINY || (owner != VREG_NONE && self.weight[owner as usize] >= limit) {
@@ -4985,7 +5344,7 @@ impl Allocator {
             }
             let clobbered;
             let save_raw;
-            if to < self.next_busy_from[p_idx] && !(self.current_crosses_call && self.call_clobber_set.contains(preg)) {
+            if to < self.next_busy_from[p_idx] && !call_clob {
                 clobbered = false;
                 save_raw = None;
                 self.victims.clear();
@@ -4996,11 +5355,7 @@ impl Allocator {
                     }
                 }
             } else {
-                if self.fixed_conflict(preg) {
-                    continue;
-                }
-                clobbered = self.clobber_conflict(preg);
-                save_raw = if clobbered {
+                if call_clob {
                     let cs = match call_save_cache {
                         Some(v) => v,
                         None => {
@@ -5009,16 +5364,46 @@ impl Allocator {
                             v
                         }
                     };
-                    let Some(sc) = self.save_cost_with_call(preg, cs) else {
+                    let Some(c_cost) = cs else {
+                        skip_caller = true;
                         continue;
                     };
-                    if sc >= own_uses {
+                    if c_cost >= own_uses {
+                        skip_caller = true;
                         continue;
                     }
-                    Some(sc)
+                    if self.fixed_conflict(preg) {
+                        continue;
+                    }
+                    clobbered = true;
+                    if no_non_call_clobbers {
+                        save_raw = Some(c_cost);
+                    } else {
+                        let Some(sc) = self.save_cost_with_call(preg, Some(c_cost)) else {
+                            continue;
+                        };
+                        if sc >= own_uses {
+                            continue;
+                        }
+                        save_raw = Some(sc);
+                    }
                 } else {
-                    None
-                };
+                    if self.fixed_conflict(preg) {
+                        continue;
+                    }
+                    clobbered = !no_non_call_clobbers && self.clobber_conflict(preg);
+                    save_raw = if clobbered {
+                        let Some(sc) = self.save_cost_with_call(preg, Some(0)) else {
+                            continue;
+                        };
+                        if sc >= own_uses {
+                            continue;
+                        }
+                        Some(sc)
+                    } else {
+                        None
+                    };
+                }
                 self.blockers(preg);
             }
             if self.victims.is_empty() {
@@ -5038,6 +5423,7 @@ impl Allocator {
                 continue;
             }
             let mut cost = save_penalty;
+            let mut raw_cost = save_raw.unwrap_or(0);
             let mut evictable = true;
             let check_mod = (from & 1) != 0;
             for idx_v in 0..self.victims.len() {
@@ -5047,6 +5433,7 @@ impl Allocator {
                     break;
                 }
                 cost = cost.saturating_add(self.weight[owner as usize]);
+                raw_cost = raw_cost.saturating_add(self.use_weight[owner as usize]);
                 if cost >= limit {
                     evictable = false;
                     break;
@@ -5063,24 +5450,26 @@ impl Allocator {
             }
             if evictable && cost < own_weight {
                 let hinted = hints.contains(&Some(preg));
-                if best_evict.is_none_or(|(lowest, was_hinted, _, _)| cost < lowest || (cost == lowest && hinted && !was_hinted)) {
-                    best_evict = Some((cost, hinted, preg, clobbered));
+                if best_evict.is_none_or(|(lowest, _, was_hinted, _, _)| cost < lowest || (cost == lowest && hinted && !was_hinted)) {
+                    best_evict = Some((cost, raw_cost, hinted, preg, clobbered));
                     self.best_victims.clear();
                     self.best_victims.extend_from_slice(&self.victims);
                 }
             }
         }
-        let saved_candidate = saved.map(|(cost, _, preg)| (cost.saturating_mul(SPILL_WEIGHT_SCALE) / own_denom, preg));
+        let saved_candidate = saved.map(|(raw_sc, _, preg)| (raw_sc, raw_sc.saturating_mul(SPILL_WEIGHT_SCALE) / own_denom, preg));
         match (saved_candidate, best_evict) {
-            (Some((save_penalty, save_preg)), Some((evict_cost, _, _, _))) if save_penalty <= evict_cost => {
+            (Some((save_raw, save_penalty, save_preg)), Some((evict_cost, evict_raw, _, _, _)))
+                if save_raw <= evict_raw || save_penalty <= evict_cost =>
+            {
                 self.record_saves(vreg, save_preg);
                 self.assign(vreg, save_preg, first_to);
             }
-            (Some((_, save_preg)), None) => {
+            (Some((_, _, save_preg)), None) => {
                 self.record_saves(vreg, save_preg);
                 self.assign(vreg, save_preg, first_to);
             }
-            (_, Some((_, _, preg, needs_save))) => {
+            (_, Some((_, _, _, preg, needs_save))) => {
                 self.evict_cached(func, out, from);
                 if needs_save {
                     self.record_saves(vreg, preg);

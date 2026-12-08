@@ -48,6 +48,8 @@ pub struct LocalAllocator {
     ranked: Vec<(u32, u32)>,
     order_sets: [PRegSet; REG_CLASSES.len()],
     order_ascending: [bool; REG_CLASSES.len()],
+    order_two_tier: [bool; REG_CLASSES.len()],
+    order_prefix_mask: [u64; REG_CLASSES.len()],
     cached_order: [[PReg; PREG_COUNT]; REG_CLASSES.len()],
     cached_order_len: [usize; REG_CLASSES.len()],
     targets: Vec<u32>,
@@ -80,6 +82,8 @@ impl Default for LocalAllocator {
             ranked: Vec::new(),
             order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
             order_ascending: [false; REG_CLASSES.len()],
+            order_two_tier: [false; REG_CLASSES.len()],
+            order_prefix_mask: [0; REG_CLASSES.len()],
             cached_order: [[PReg::from_index(0); PREG_COUNT]; REG_CLASSES.len()],
             cached_order_len: [0; REG_CLASSES.len()],
             targets: Vec::new(),
@@ -123,12 +127,23 @@ impl LocalAllocator {
                 assert!(!env.order[ci].contains(&scratch));
                 let mut set = PRegSet::EMPTY;
                 let mut ascending = true;
+                let mut two_tier = true;
+                let mut prefix_mask = 0u64;
+                let mut in_prefix = true;
                 let mut prev = 0usize;
                 for (i, &preg) in env.order[ci].iter().enumerate() {
                     set.insert(preg);
                     let idx = preg.index();
                     if i > 0 && idx <= prev {
                         ascending = false;
+                        if in_prefix {
+                            in_prefix = false;
+                        } else {
+                            two_tier = false;
+                        }
+                    }
+                    if in_prefix {
+                        prefix_mask |= 1u64 << idx;
                     }
                     prev = idx;
                     self.cached_order[ci][i] = preg;
@@ -136,6 +151,8 @@ impl LocalAllocator {
                 self.cached_order_len[ci] = env.order[ci].len();
                 self.order_sets[ci] = set;
                 self.order_ascending[ci] = ascending;
+                self.order_two_tier[ci] = !ascending && two_tier;
+                self.order_prefix_mask[ci] = prefix_mask;
             }
         }
         out.edits.clear();
@@ -144,6 +161,10 @@ impl LocalAllocator {
         out.operand_starts.clear();
         out.operand_pregs.clear();
         self.used_mask = 0;
+        if func.vreg_classes.is_empty() {
+            self.allocate_no_vregs(func, out);
+            return;
+        }
         self.collect_and_scan(func);
         self.next_slot = 0;
         self.free_slots.clear();
@@ -173,8 +194,29 @@ impl LocalAllocator {
         out.used.0 = self.used_mask;
     }
 
+    fn allocate_no_vregs<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let inst_count = func.insts.len();
+        out.operand_starts.reserve(inst_count + 1);
+        let mut used_mask = 0u64;
+        for machine in &func.insts {
+            out.operand_starts.push(out.operand_pregs.len() as u32);
+            self.operands.clear();
+            machine.collect_operands(&mut self.operands);
+            for &op in &self.operands {
+                if let Reg::Physical(preg) = op.reg {
+                    out.operand_pregs.push(preg);
+                    used_mask |= 1u64 << preg.index();
+                } else {
+                    unreachable!("no virtual registers");
+                }
+            }
+        }
+        out.operand_starts.push(out.operand_pregs.len() as u32);
+        out.used.0 = used_mask;
+    }
+
     #[inline(always)]
-    fn note(&mut self, vreg: u32, block: u32, inst: u32, defines: bool) {
+    fn note(&mut self, vreg: u32, block: u32, inst: u32, defines: bool, track_uses: bool) {
         let v = &mut self.vregs[vreg as usize];
         let seen = v.block_of;
         let next_block = if seen == NONE && !defines {
@@ -191,7 +233,7 @@ impl LocalAllocator {
             v.last_use = inst;
         }
         v.weight += 1;
-        if !defines {
+        if track_uses && !defines {
             let blocks = &mut v.use_blocks;
             if blocks[0] == NONE || blocks[0] == block {
                 blocks[0] = block;
@@ -222,7 +264,12 @@ impl LocalAllocator {
                 self.ranked.push((u32::MAX - v.weight, vreg as u32));
             }
         }
-        self.ranked.sort_unstable();
+        if self.ranked.len() > limit.saturating_mul(2) {
+            self.ranked.select_nth_unstable(limit);
+            self.ranked[..limit].sort_unstable();
+        } else {
+            self.ranked.sort_unstable();
+        }
         for index in 0..self.ranked.len().min(limit) {
             let Some(preg) = free.next() else {
                 break;
@@ -290,7 +337,7 @@ impl LocalAllocator {
                     let operand = self.operands[position];
                     match operand.reg {
                         Reg::Virtual(vreg) => {
-                            self.note(vreg.0, index, inst, operand.kind == OperandKind::Def);
+                            self.note(vreg.0, index, inst, operand.kind == OperandKind::Def, multi_block);
                         }
                         Reg::Physical(preg) => {
                             block_has_phys = true;
@@ -307,7 +354,7 @@ impl LocalAllocator {
                 let terminator = block.insts_end - 1;
                 for edge in func.block_edges(index) {
                     for arg in func.edge_args_of(edge) {
-                        self.note(arg.0, index, terminator, false);
+                        self.note(arg.0, index, terminator, false, true);
                     }
                     let pred = &mut self.sole_pred[edge.block as usize];
                     *pred = if *pred == NONE { index } else { BLOCK_MANY };
@@ -448,6 +495,11 @@ impl LocalAllocator {
         if avail != 0 {
             if self.order_ascending[ci] {
                 return PReg::from_index(avail.trailing_zeros() as usize);
+            }
+            if self.order_two_tier[ci] {
+                let first = avail & self.order_prefix_mask[ci];
+                let pick = if first != 0 { first } else { avail };
+                return PReg::from_index(pick.trailing_zeros() as usize);
             }
             for &preg in order {
                 if !taken.contains(preg) {
