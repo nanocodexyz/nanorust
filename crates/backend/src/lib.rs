@@ -1319,7 +1319,58 @@ impl SendMutPtr {
     }
 }
 
+struct ObjectScratch {
+    func_symbols: Vec<Option<SymbolId>>,
+    func_sections: Vec<Option<(SectionId, u64, u64)>>,
+    copy_jobs: Vec<(usize, u32, usize)>,
+    data_symbols: Vec<Option<SymbolId>>,
+    data_sections: Vec<Option<(SectionId, u64)>>,
+    matched: Vec<Option<SymbolId>>,
+    extern_symbols: Vec<SymbolId>,
+    personalities: Vec<Option<SymbolId>>,
+}
+
+impl ObjectScratch {
+    const fn new() -> Self {
+        Self {
+            func_symbols: Vec::new(),
+            func_sections: Vec::new(),
+            copy_jobs: Vec::new(),
+            data_symbols: Vec::new(),
+            data_sections: Vec::new(),
+            matched: Vec::new(),
+            extern_symbols: Vec::new(),
+            personalities: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static OBJECT_SCRATCH: std::cell::RefCell<ObjectScratch> = const { std::cell::RefCell::new(ObjectScratch::new()) };
+}
+
 fn write_object_core(
+    module: &Module,
+    target: Target,
+    compiled: CompiledSlice<'_>,
+    precompiled: &BTreeMap<String, Precompiled>,
+    merged: bool,
+    extra: &[(&str, &[u8])],
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    OBJECT_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            write_object_with_scratch(&mut scratch, module, target, compiled, precompiled, merged, extra, threads)
+        } else {
+            let mut scratch = ObjectScratch::new();
+            write_object_with_scratch(&mut scratch, module, target, compiled, precompiled, merged, extra, threads)
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_object_with_scratch(
+    scratch: &mut ObjectScratch,
     module: &Module,
     target: Target,
     mut compiled: CompiledSlice<'_>,
@@ -1339,8 +1390,10 @@ fn write_object_core(
     };
     object.reserve(section_cap, defined + OBJECT_RESERVE_SLACK);
     let mut sections = Sections::new(merged);
-    let mut func_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.funcs.len());
-    let mut func_sections: Vec<Option<(SectionId, u64, u64)>> = Vec::with_capacity(module.funcs.len());
+    scratch.func_symbols.clear();
+    scratch.func_symbols.reserve(module.funcs.len());
+    scratch.func_sections.clear();
+    scratch.func_sections.reserve(module.funcs.len());
     let mut precompiled_sections: Vec<(SectionId, u64, &Precompiled)> = if precompiled.is_empty() {
         Vec::new()
     } else {
@@ -1355,7 +1408,8 @@ fn write_object_core(
         let mut cursor = 0u64;
         let mut max_align = 1u64;
         let mut total_relocs = 0usize;
-        let mut copy_jobs: Vec<(usize, Option<&Precompiled>, usize)> = Vec::with_capacity(module.funcs.len());
+        scratch.copy_jobs.clear();
+        scratch.copy_jobs.reserve(module.funcs.len());
         for (index, function) in module.funcs.iter().enumerate() {
             let Some(code) = compiled.slice()[index].as_ref() else {
                 if !precompiled.is_empty()
@@ -1387,14 +1441,15 @@ fn write_object_core(
                         helper.code.len() as u64,
                     );
                     object.symbol_mut(symbol).visibility = visibility(helper.visibility);
+                    let pre_idx = precompiled_sections.len() as u32;
                     precompiled_sections.push((section, offset, helper));
-                    copy_jobs.push((index, Some(helper), offset as usize));
-                    func_symbols.push(Some(symbol));
-                    func_sections.push(None);
+                    scratch.copy_jobs.push((index, pre_idx, offset as usize));
+                    scratch.func_symbols.push(Some(symbol));
+                    scratch.func_sections.push(None);
                     continue;
                 }
-                func_symbols.push(None);
-                func_sections.push(None);
+                scratch.func_symbols.push(None);
+                scratch.func_sections.push(None);
                 continue;
             };
             let align = code.align;
@@ -1426,9 +1481,9 @@ fn write_object_core(
                 code_len,
             );
             object.symbol_mut(symbol).visibility = visibility(function.visibility);
-            copy_jobs.push((index, None, offset as usize));
-            func_symbols.push(Some(symbol));
-            func_sections.push(Some((section, offset, code_len)));
+            scratch.copy_jobs.push((index, u32::MAX, offset as usize));
+            scratch.func_symbols.push(Some(symbol));
+            scratch.func_sections.push(Some((section, offset, code_len)));
         }
         if let Some(section) = text_section {
             let total_text = cursor as usize;
@@ -1441,19 +1496,21 @@ fn write_object_core(
             sec.align_bytes = sec.align_bytes.max(max_align);
             sec.relocations.reserve(total_relocs);
             sec.bytes.resize(total_text, fill);
-            if threads > 1 && total_text >= PARALLEL_TEXT_MIN_BYTES && copy_jobs.len() >= 16 {
+            if threads > 1 && total_text >= PARALLEL_TEXT_MIN_BYTES && scratch.copy_jobs.len() >= 16 {
                 let dst = SendMutPtr(sec.bytes.as_mut_ptr());
                 let compiled_slice = compiled.slice();
-                let jobs = copy_jobs.as_slice();
+                let pre_slice = precompiled_sections.as_slice();
+                let jobs = scratch.copy_jobs.as_slice();
                 let workers = threads.min(jobs.len().div_ceil(16)).max(1);
                 let run_copy = |worker_id: usize, _: bool| {
                     let per = jobs.len().div_ceil(workers);
                     let start = worker_id * per;
                     let end = (start + per).min(jobs.len());
-                    for &(index, helper, offset) in &jobs[start..end] {
-                        let src = match helper {
-                            Some(helper) => helper.code.as_slice(),
-                            None => compiled_slice[index].as_ref().expect("compiled function").code.as_slice(),
+                    for &(index, pre_idx, offset) in &jobs[start..end] {
+                        let src = if pre_idx != u32::MAX {
+                            pre_slice[pre_idx as usize].2.code.as_slice()
+                        } else {
+                            compiled_slice[index].as_ref().expect("compiled function").code.as_slice()
                         };
                         if !src.is_empty() {
                             unsafe {
@@ -1465,10 +1522,11 @@ fn write_object_core(
                 worker_pool().run_scoped(workers, &run_copy);
             } else {
                 let compiled_slice = compiled.slice();
-                for &(index, helper, offset) in &copy_jobs {
-                    let src = match helper {
-                        Some(helper) => helper.code.as_slice(),
-                        None => compiled_slice[index].as_ref().expect("compiled function").code.as_slice(),
+                for &(index, pre_idx, offset) in &scratch.copy_jobs {
+                    let src = if pre_idx != u32::MAX {
+                        precompiled_sections[pre_idx as usize].2.code.as_slice()
+                    } else {
+                        compiled_slice[index].as_ref().expect("compiled function").code.as_slice()
                     };
                     if !src.is_empty() {
                         sec.bytes[offset..offset + src.len()].copy_from_slice(src);
@@ -1499,12 +1557,12 @@ fn write_object_core(
                         any_relocs = true;
                     }
                     precompiled_sections.push((section, offset, helper));
-                    func_symbols.push(Some(symbol));
-                    func_sections.push(None);
+                    scratch.func_symbols.push(Some(symbol));
+                    scratch.func_sections.push(None);
                     continue;
                 }
-                func_symbols.push(None);
-                func_sections.push(None);
+                scratch.func_symbols.push(None);
+                scratch.func_sections.push(None);
                 continue;
             };
             let align = code.align;
@@ -1534,18 +1592,20 @@ fn write_object_core(
                 code_len,
             );
             object.symbol_mut(symbol).visibility = visibility(function.visibility);
-            func_symbols.push(Some(symbol));
-            func_sections.push(Some((section, offset, code_len)));
+            scratch.func_symbols.push(Some(symbol));
+            scratch.func_sections.push(Some((section, offset, code_len)));
         }
     }
 
-    let mut data_symbols: Vec<Option<SymbolId>> = Vec::with_capacity(module.datas.len());
-    let mut data_sections = Vec::with_capacity(module.datas.len());
+    scratch.data_symbols.clear();
+    scratch.data_symbols.reserve(module.datas.len());
+    scratch.data_sections.clear();
+    scratch.data_sections.reserve(module.datas.len());
     for data in &module.datas {
         let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
         let Some(init) = &data.init else {
-            data_symbols.push(None);
-            data_sections.push(None);
+            scratch.data_symbols.push(None);
+            scratch.data_sections.push(None);
             continue;
         };
         let align = u64::from(data.align);
@@ -1591,8 +1651,8 @@ fn write_object_core(
         };
         let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
         object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        data_symbols.push(Some(symbol));
-        data_sections.push(Some((section, offset)));
+        scratch.data_symbols.push(Some(symbol));
+        scratch.data_sections.push(Some((section, offset)));
     }
 
     let mut externs = ExternTable::new();
@@ -1615,9 +1675,8 @@ fn write_object_core(
             }
         }
     }
-    let extern_symbols: Vec<SymbolId> = if externs.names.is_empty() {
-        Vec::new()
-    } else {
+    scratch.extern_symbols.clear();
+    if !externs.names.is_empty() {
         let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
         let mut long_names = false;
         for name in &externs.names {
@@ -1631,9 +1690,14 @@ fn write_object_core(
                 .get(name.len() / 64)
                 .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
         };
-        let mut matched: Vec<Option<SymbolId>> = vec![None; externs.names.len()];
-        let functions = module.funcs.iter().map(|function| function.name.as_str()).zip(func_symbols.iter());
-        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(data_symbols.iter());
+        scratch.matched.clear();
+        scratch.matched.resize(externs.names.len(), None);
+        let functions = module
+            .funcs
+            .iter()
+            .map(|function| function.name.as_str())
+            .zip(scratch.func_symbols.iter());
+        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(scratch.data_symbols.iter());
         for (name, symbol) in functions.chain(statics) {
             let Some(symbol) = *symbol else {
                 continue;
@@ -1642,21 +1706,21 @@ fn write_object_core(
                 continue;
             }
             if let Some(at) = externs.get(name) {
-                matched[at] = matched[at].or(Some(symbol));
+                scratch.matched[at] = scratch.matched[at].or(Some(symbol));
             }
         }
-        externs
-            .names
-            .iter()
-            .zip(&matched)
-            .map(|(name, found)| found.unwrap_or_else(|| object.import(name, SymbolKind::Func)))
-            .collect()
-    };
+        scratch.extern_symbols.reserve(externs.names.len());
+        for (name, found) in externs.names.iter().zip(&scratch.matched) {
+            scratch
+                .extern_symbols
+                .push(found.unwrap_or_else(|| object.import(name, SymbolKind::Func)));
+        }
+    }
 
     for (section, base, helper) in precompiled_sections {
         for reloc in &helper.relocs {
             assert!(reloc.offset + 4 <= helper.code.len() as u64);
-            let symbol = extern_symbols[externs.get(reloc.symbol.as_str()).expect("precompiled extern")];
+            let symbol = scratch.extern_symbols[externs.get(reloc.symbol.as_str()).expect("precompiled extern")];
             let relocation = Relocation {
                 offset_bytes: base + reloc.offset,
                 symbol,
@@ -1671,7 +1735,7 @@ fn write_object_core(
 
     if any_relocs {
         for (index, code) in compiled.slice().iter().enumerate() {
-            let (Some(code), Some((section, base, _))) = (code.as_ref(), func_sections[index]) else {
+            let (Some(code), Some((section, base, _))) = (code.as_ref(), scratch.func_sections[index]) else {
                 continue;
             };
             if code.relocs.is_empty() {
@@ -1686,7 +1750,7 @@ fn write_object_core(
                     && matches!(reloc.kind, RelocKind::X86Plt32 | RelocKind::Pc32)
                     && let CodeTarget::Symbol(SymbolRef::Func(callee)) = reloc.target
                     && module.funcs[callee.index()].linkage == Linkage::Local
-                    && let Some((callee_section, callee_base, _)) = func_sections[callee.index()]
+                    && let Some((callee_section, callee_base, _)) = scratch.func_sections[callee.index()]
                     && callee_section == section
                     && let Ok(value) = i32::try_from(callee_base as i64 + reloc.addend - (base + reloc.offset) as i64)
                 {
@@ -1696,8 +1760,10 @@ fn write_object_core(
                     continue;
                 }
                 let symbol = match &reloc.target {
-                    CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-                    CodeTarget::Extern(name) => extern_symbols[externs.get(name.as_str()).expect("code extern")],
+                    CodeTarget::Symbol(target) => {
+                        resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, *target)
+                    }
+                    CodeTarget::Extern(name) => scratch.extern_symbols[externs.get(name.as_str()).expect("code extern")],
                 };
                 let relocation = Relocation {
                     offset_bytes: base + reloc.offset,
@@ -1711,22 +1777,25 @@ fn write_object_core(
     }
 
     if any_cfi {
-        let mut personalities: Vec<Option<SymbolId>> = Vec::with_capacity(compiled.slice().len());
+        scratch.personalities.clear();
+        scratch.personalities.reserve(compiled.slice().len());
         for code in compiled.slice().iter() {
             let personality = code.as_ref().and_then(|code| {
                 if code.cfi.is_empty() {
                     return None;
                 }
                 code.personality.as_ref().map(|target| match target {
-                    CodeTarget::Symbol(target) => resolve(&mut object, module, &mut func_symbols, &mut data_symbols, *target),
-                    CodeTarget::Extern(name) => extern_symbols[externs.get(name.as_str()).expect("personality extern")],
+                    CodeTarget::Symbol(target) => {
+                        resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, *target)
+                    }
+                    CodeTarget::Extern(name) => scratch.extern_symbols[externs.get(name.as_str()).expect("personality extern")],
                 })
             });
-            personalities.push(personality);
+            scratch.personalities.push(personality);
         }
         drop(externs);
         for index in 0..compiled.slice().len() {
-            let Some((_, _, code_len)) = func_sections[index] else {
+            let Some((_, _, code_len)) = scratch.func_sections[index] else {
                 continue;
             };
             let (has_cfi, has_call_sites) = match compiled.slice()[index].as_ref() {
@@ -1736,7 +1805,7 @@ fn write_object_core(
             if !has_cfi {
                 continue;
             }
-            let personality = personalities[index];
+            let personality = scratch.personalities[index];
             let lsda = if !has_call_sites {
                 None
             } else {
@@ -1762,7 +1831,7 @@ fn write_object_core(
                 ))
             };
             object.add_frame(Frame {
-                function: func_symbols[index].expect("compiled functions are defined"),
+                function: scratch.func_symbols[index].expect("compiled functions are defined"),
                 size_bytes: code_len,
                 cfi: compiled.take_cfi(index),
                 personality,
@@ -1772,7 +1841,7 @@ fn write_object_core(
     }
 
     for (index, data) in module.datas.iter().enumerate() {
-        let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, data_sections[index]) else {
+        let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, scratch.data_sections[index]) else {
             continue;
         };
         if relocs.is_empty() {
@@ -1782,7 +1851,13 @@ fn write_object_core(
         for reloc in relocs {
             let relocation = Relocation {
                 offset_bytes: base + u64::from(reloc.offset),
-                symbol: resolve(&mut object, module, &mut func_symbols, &mut data_symbols, reloc.target),
+                symbol: resolve(
+                    &mut object,
+                    module,
+                    &mut scratch.func_symbols,
+                    &mut scratch.data_symbols,
+                    reloc.target,
+                ),
                 addend: reloc.addend,
                 kind: RelocKind::Abs64,
             };
