@@ -123,11 +123,11 @@ impl fmt::Display for JitError {
 
 impl std::error::Error for JitError {}
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum GotKey {
+#[derive(Clone, Copy)]
+enum GotKeyRef<'a> {
     Func(FuncId),
     Data(DataId),
-    Extern(String),
+    Extern(&'a str),
 }
 
 struct GotPltChunk {
@@ -150,7 +150,9 @@ struct EngineState {
     data_addrs: Vec<usize>,
     tls_desc_addrs: Vec<usize>,
     got_chunks: Vec<GotPltChunk>,
-    got_cache: BTreeMap<GotKey, (usize, usize)>,
+    got_funcs: crate::table::IntMap<(usize, usize)>,
+    got_datas: crate::table::IntMap<(usize, usize)>,
+    got_externs: crate::table::OwnedSymTable<(usize, usize)>,
     template_hits: usize,
     full_fallbacks: usize,
     tiered_up: usize,
@@ -629,9 +631,8 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 if stub_addrs[f.index()] != 0 {
                     stub_addrs[f.index()]
                 } else {
-                    let name = state.module.funcs[f.index()].name.clone();
-                    let addr = resolve_external(&state.custom_symbols, &name)?;
-                    let (_, plt) = alloc_got_plt(state, GotKey::Func(f), addr)?;
+                    let addr = resolve_external(&state.custom_symbols, &state.module.funcs[f.index()].name)?;
+                    let (_, plt) = alloc_got_plt(state, GotKeyRef::Func(f), addr)?;
                     plt
                 }
             }
@@ -639,13 +640,12 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 if state.data_addrs[d.index()] != 0 {
                     state.data_addrs[d.index()]
                 } else {
-                    let name = state.module.datas[d.index()].name.clone();
-                    resolve_external(&state.custom_symbols, &name)?
+                    resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
                 }
             }
             RelocTarget::Extern(name) => {
                 let addr = resolve_external(&state.custom_symbols, name)?;
-                let (_, plt) = alloc_got_plt(state, GotKey::Extern(name.to_string()), addr)?;
+                let (_, plt) = alloc_got_plt(state, GotKeyRef::Extern(name), addr)?;
                 plt
             }
         },
@@ -654,25 +654,23 @@ fn resolve_code_reloc_target(state: &mut EngineState, stub_addrs: &[usize], relo
                 let addr = if stub_addrs[f.index()] != 0 {
                     stub_addrs[f.index()]
                 } else {
-                    let name = state.module.funcs[f.index()].name.clone();
-                    resolve_external(&state.custom_symbols, &name)?
+                    resolve_external(&state.custom_symbols, &state.module.funcs[f.index()].name)?
                 };
-                let (got, _) = alloc_got_plt(state, GotKey::Func(f), addr)?;
+                let (got, _) = alloc_got_plt(state, GotKeyRef::Func(f), addr)?;
                 got
             }
             RelocTarget::Symbol(SymbolRef::Data(d)) => {
                 let addr = if state.data_addrs[d.index()] != 0 {
                     state.data_addrs[d.index()]
                 } else {
-                    let name = state.module.datas[d.index()].name.clone();
-                    resolve_external(&state.custom_symbols, &name)?
+                    resolve_external(&state.custom_symbols, &state.module.datas[d.index()].name)?
                 };
-                let (got, _) = alloc_got_plt(state, GotKey::Data(d), addr)?;
+                let (got, _) = alloc_got_plt(state, GotKeyRef::Data(d), addr)?;
                 got
             }
             RelocTarget::Extern(name) => {
                 let addr = resolve_external(&state.custom_symbols, name)?;
-                let (got, _) = alloc_got_plt(state, GotKey::Extern(name.to_string()), addr)?;
+                let (got, _) = alloc_got_plt(state, GotKeyRef::Extern(name), addr)?;
                 got
             }
         },
@@ -729,8 +727,13 @@ fn resolve_external(custom_symbols: &BTreeMap<String, usize>, name: &str) -> Res
     Err(JitError::UnresolvedSymbol { name: name.to_string() })
 }
 
-fn alloc_got_plt(state: &mut EngineState, key: GotKey, target_addr: usize) -> Result<(usize, usize), JitError> {
-    if let Some(&entry) = state.got_cache.get(&key) {
+fn alloc_got_plt(state: &mut EngineState, key: GotKeyRef<'_>, target_addr: usize) -> Result<(usize, usize), JitError> {
+    let hit = match key {
+        GotKeyRef::Func(f) => state.got_funcs.get(f.index() as u64).copied(),
+        GotKeyRef::Data(d) => state.got_datas.get(d.index() as u64).copied(),
+        GotKeyRef::Extern(name) => state.got_externs.get(name).copied(),
+    };
+    if let Some(entry) = hit {
         return Ok(entry);
     }
     let need_chunk = state.got_chunks.last().is_none_or(|chunk| chunk.used >= chunk.cap);
@@ -766,7 +769,17 @@ fn alloc_got_plt(state: &mut EngineState, key: GotKey, target_addr: usize) -> Re
         slot_ptr.write(target_addr);
     }
     let entry = (slot_ptr as usize, chunk.plt_base + idx * PLT_STUB_BYTES);
-    state.got_cache.insert(key, entry);
+    match key {
+        GotKeyRef::Func(f) => {
+            state.got_funcs.insert(f.index() as u64, entry);
+        }
+        GotKeyRef::Data(d) => {
+            state.got_datas.insert(d.index() as u64, entry);
+        }
+        GotKeyRef::Extern(name) => {
+            state.got_externs.insert(name, entry);
+        }
+    }
     Ok(entry)
 }
 
@@ -1137,7 +1150,7 @@ impl Engine {
         let threshold = config.auto_tier_up_threshold.unwrap_or(0);
         let inner = Box::into_raw(Box::new(EngineInner {
             id: engine_id,
-            stub_addrs: stub_addrs.clone(),
+            stub_addrs,
             tier_gate_stub_addrs,
             slot_table,
             impl_slot_table,
@@ -1152,14 +1165,16 @@ impl Engine {
                 module,
                 arena,
                 x86: None,
-                scratch_code: Vec::new(),
-                scratch_relocs: Vec::new(),
+                scratch_code: Vec::with_capacity(4096),
+                scratch_relocs: Vec::with_capacity(64),
                 custom_symbols,
                 tiers: vec![Tier::Uncompiled; funcs_len],
                 data_addrs,
                 tls_desc_addrs,
                 got_chunks: Vec::new(),
-                got_cache: BTreeMap::new(),
+                got_funcs: crate::table::IntMap::new(),
+                got_datas: crate::table::IntMap::new(),
+                got_externs: crate::table::OwnedSymTable::with_capacity(16, 256),
                 template_hits: 0,
                 full_fallbacks: 0,
                 tiered_up: 0,

@@ -144,11 +144,12 @@ impl HashCache {
     }
 
     pub fn render(&self) -> String {
-        let mut out = String::with_capacity(128 + self.entries.len() * 128);
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(128 + self.entries.len() * 160);
         out.push_str(CACHE_HEADER_V2);
         out.push('\n');
         for (path, &(size, mtime)) in &self.inputs {
-            out.push_str(&format!("I {size} {mtime} {path}\n"));
+            let _ = writeln!(out, "I {size} {mtime} {path}");
         }
         for (name, (hash, passed)) in &self.entries {
             out.push_str("T ");
@@ -161,17 +162,76 @@ impl HashCache {
             out.push_str("R ");
             out.push_str(name);
             out.push('\t');
-            out.push_str(&syms.join(","));
+            for (idx, sym) in syms.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(sym);
+            }
             out.push('\n');
         }
         for (name, ins) in &self.reach_inputs {
             out.push_str("U ");
             out.push_str(name);
             out.push('\t');
-            out.push_str(&ins.join(","));
+            for (idx, item) in ins.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(item);
+            }
             out.push('\n');
         }
         out
+    }
+
+    pub fn check_unchanged_file(path: &Path, stamps: &BTreeMap<String, (u64, u64)>, filter: Option<&str>) -> Option<(usize, usize)> {
+        if stamps.is_empty() {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != CACHE_HEADER_V2 {
+            return None;
+        }
+        let mut matched_inputs = 0usize;
+        let mut matching_tests = 0usize;
+        let mut total_tests = 0usize;
+        for line in lines {
+            if let Some(rest) = line.strip_prefix("I ") {
+                let mut parts = rest.splitn(3, ' ');
+                let (Some(size_s), Some(mtime_s), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
+                    return None;
+                };
+                let (Ok(size), Ok(mtime)) = (size_s.parse::<u64>(), mtime_s.parse::<u64>()) else {
+                    return None;
+                };
+                if stamps.get(p) != Some(&(size, mtime)) {
+                    return None;
+                }
+                matched_inputs += 1;
+            } else if let Some(rest) = line.strip_prefix("T ") {
+                let mut parts = rest.splitn(3, ' ');
+                let (Some(_hash), Some(verdict), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+                    continue;
+                };
+                total_tests += 1;
+                if filter.is_some_and(|needle| !name.contains(needle)) {
+                    continue;
+                }
+                if verdict != "pass" {
+                    return None;
+                }
+                matching_tests += 1;
+            } else if line.starts_with("R ") || line.starts_with("U ") {
+                break;
+            }
+        }
+        if matched_inputs == stamps.len() && total_tests > 0 {
+            Some((matching_tests, total_tests))
+        } else {
+            None
+        }
     }
 
     pub fn load(path: &Path) -> HashCache {
@@ -1309,6 +1369,7 @@ struct SuiteBuildScratch {
     scratch_keys: Vec<Key>,
     scratch_queue: Vec<Node>,
     scratch_relas: Vec<ParsedRela>,
+    pulled: Vec<Vec<Option<usize>>>,
 }
 
 impl SuiteBuildScratch {
@@ -1329,11 +1390,15 @@ impl SuiteBuildScratch {
             scratch_keys: Vec::with_capacity(128),
             scratch_queue: Vec::with_capacity(128),
             scratch_relas: Vec::with_capacity(64),
+            pulled: Vec::new(),
         }
     }
 
     fn begin(&mut self) -> u32 {
         self.unit_sec_base.clear();
+        for v in &mut self.pulled {
+            v.clear();
+        }
         self.build_gen = self.build_gen.wrapping_add(1);
         if self.build_gen == 0 {
             self.discard_gen.fill(0);
@@ -1399,7 +1464,6 @@ struct SuiteBuilder<'a, 's> {
     archives: Vec<Archive<'a>>,
     archive_labels: Vec<String>,
     shared_libs: Vec<PathBuf>,
-    pulled: Vec<Vec<Option<usize>>>,
     pulled_archive_units: Vec<usize>,
     pulled_count: usize,
     defs: StrMap<'a, Def>,
@@ -1610,15 +1674,18 @@ impl<'a> ElfTestSuite<'a> {
             archives: Vec::with_capacity(archives.len()),
             archive_labels: Vec::with_capacity(archives.len()),
             shared_libs: shared_libs.to_vec(),
-            pulled: Vec::with_capacity(archives.len()),
             pulled_archive_units: Vec::new(),
             pulled_count: 0,
-            defs: StrMap::with_capacity(256),
+            defs: if objects.len() > 1 {
+                StrMap::with_capacity(256)
+            } else {
+                StrMap::new()
+            },
             comdat_seen: StrSet::new(),
             init_nodes: Vec::new(),
             total_secs: 0,
             build_gen,
-            edge_pool: Vec::with_capacity(512),
+            edge_pool: Vec::with_capacity(256),
             own_count: 0,
             scratch_leaves: Vec::with_capacity(64),
             scratch_targets: Vec::with_capacity(64),
@@ -1628,8 +1695,20 @@ impl<'a> ElfTestSuite<'a> {
             reached_spans: Vec::with_capacity(64),
             scratch,
         };
-        for &(label, bytes) in objects {
-            builder.push_unit(Unit::new(bytes)?, label.to_string());
+        if objects.len() == 1 {
+            let (label, bytes) = objects[0];
+            let unit = Unit::new(bytes)?;
+            if unit.has_lazy_index() {
+                let unit_idx = builder.push_unit_storage(unit, label.to_string());
+                builder.register_unit_comdat_only(unit_idx);
+                builder.pulled_archive_units.push(unit_idx);
+            } else {
+                builder.push_unit(unit, label.to_string());
+            }
+        } else {
+            for &(label, bytes) in objects {
+                builder.push_unit(Unit::new(bytes)?, label.to_string());
+            }
         }
         for &(label, bytes) in archives {
             let mut parsed = archive::parse_archive_indexed(bytes)?;
@@ -1651,7 +1730,11 @@ impl<'a> ElfTestSuite<'a> {
                 }
                 parsed.indexed = true;
             }
-            builder.pulled.push(vec![None; parsed.members.len()]);
+            let arch_i = builder.archives.len();
+            if builder.scratch.pulled.len() <= arch_i {
+                builder.scratch.pulled.resize_with(arch_i + 1, Vec::new);
+            }
+            builder.scratch.pulled[arch_i].resize(parsed.members.len(), None);
             builder.archives.push(parsed);
             builder.archive_labels.push(label.to_string());
         }
@@ -1665,7 +1748,7 @@ impl<'a> ElfTestSuite<'a> {
             }
         }
         builder.init_nodes = init_roots;
-        let mut roots: Vec<(String, String, Node)> = Vec::new();
+        let mut borrowed_roots: Vec<(&'a str, Node)> = Vec::new();
         for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
             let base = builder.scratch.unit_sec_base[unit_idx];
             for idx in unit.first_global()..unit.sym_count() {
@@ -1677,11 +1760,30 @@ impl<'a> ElfTestSuite<'a> {
                     && sym.shndx < SHN_LORESERVE
                     && builder.scratch.discard_gen[base + sym.shndx as usize] != build_gen
                 {
-                    roots.push((sym.name.to_string(), sym.name.to_string(), (unit_idx as u32, sym.shndx)));
+                    borrowed_roots.push((sym.name, (unit_idx as u32, sym.shndx)));
                 }
             }
         }
-        if roots.is_empty() {
+        if !borrowed_roots.is_empty() {
+            borrowed_roots.sort_unstable();
+            borrowed_roots.dedup_by(|a, b| a.0 == b.0);
+            builder.tests.reserve(borrowed_roots.len());
+            builder.test_symbols.reserve(borrowed_roots.len());
+            builder.reached_spans.reserve(borrowed_roots.len());
+            for (sym_name, root) in borrowed_roots {
+                let (reach, span) = builder.reach(sym_name, root)?;
+                let name = sym_name.to_string();
+                builder.test_symbols.push(name.clone());
+                builder.tests.push(TestCase {
+                    should_panic: expects_panic(&name),
+                    name,
+                    reach,
+                    reached: span.1 as usize,
+                });
+                builder.reached_spans.push(span);
+            }
+        } else {
+            let mut roots: Vec<(String, String, Node)> = Vec::new();
             for (unit_idx, unit) in builder.units.iter().enumerate().take(objects.len()) {
                 let base = builder.scratch.unit_sec_base[unit_idx];
                 for (display, sym_name, node) in discover_rustc_tests(unit, unit_idx) {
@@ -1690,19 +1792,22 @@ impl<'a> ElfTestSuite<'a> {
                     }
                 }
             }
-        }
-        roots.sort();
-        roots.dedup_by(|a, b| a.0 == b.0);
-        for (name, sym_name, root) in roots {
-            let (reach, span) = builder.reach(&name, root)?;
-            builder.tests.push(TestCase {
-                should_panic: expects_panic(&name),
-                name,
-                reach,
-                reached: span.1 as usize,
-            });
-            builder.test_symbols.push(sym_name);
-            builder.reached_spans.push(span);
+            roots.sort();
+            roots.dedup_by(|a, b| a.0 == b.0);
+            builder.tests.reserve(roots.len());
+            builder.test_symbols.reserve(roots.len());
+            builder.reached_spans.reserve(roots.len());
+            for (name, sym_name, root) in roots {
+                let (reach, span) = builder.reach(&name, root)?;
+                builder.tests.push(TestCase {
+                    should_panic: expects_panic(&name),
+                    name,
+                    reach,
+                    reached: span.1 as usize,
+                });
+                builder.test_symbols.push(sym_name);
+                builder.reached_spans.push(span);
+            }
         }
         Ok(ElfTestSuite {
             units: builder.units,
@@ -1939,22 +2044,22 @@ impl<'a, 's> SuiteBuilder<'a, 's> {
             let Some(member_idx) = self.archives[archive_idx].lookup(name) else {
                 continue;
             };
-            if member_idx >= self.pulled[archive_idx].len() {
-                self.pulled[archive_idx].resize(member_idx + 1, None);
+            if member_idx >= self.scratch.pulled[archive_idx].len() {
+                self.scratch.pulled[archive_idx].resize(member_idx + 1, None);
             }
-            if self.pulled[archive_idx][member_idx].is_some() {
+            if self.scratch.pulled[archive_idx][member_idx].is_some() {
                 continue;
             }
             let bytes = self.archives[archive_idx].members[member_idx].bytes;
             if !bytes.starts_with(&ELF_MAGIC) {
-                self.pulled[archive_idx][member_idx] = Some(usize::MAX);
+                self.scratch.pulled[archive_idx][member_idx] = Some(usize::MAX);
                 continue;
             }
             let label = self.archive_labels[archive_idx].clone();
             let unit = Unit::new(bytes)?;
             let has_lazy = unit.has_lazy_index();
             let unit_idx = self.push_unit_storage(unit, label);
-            self.pulled[archive_idx][member_idx] = Some(unit_idx);
+            self.scratch.pulled[archive_idx][member_idx] = Some(unit_idx);
             self.pulled_count += 1;
             if has_lazy {
                 self.register_unit_comdat_only(unit_idx);
@@ -1980,6 +2085,160 @@ impl<'a, 's> SuiteBuilder<'a, 's> {
     #[inline]
     fn flat_id(&self, node: Node) -> usize {
         self.scratch.unit_sec_base[node.0 as usize] + node.1 as usize
+    }
+
+    fn analyze_node(&mut self, node: Node) -> Result<Key, JitError> {
+        let fid = self.flat_id(node);
+        let has_own = self.scratch.own_gen[fid] == self.build_gen;
+        let has_edges = self.scratch.edge_gen[fid] == self.build_gen;
+        if has_own && has_edges {
+            return Ok(self.scratch.own[fid]);
+        }
+        if has_own {
+            self.ensure_node_edges(node)?;
+            return Ok(self.scratch.own[fid]);
+        }
+        if has_edges {
+            return Ok(self.own_key(node));
+        }
+        let u = node.0 as usize;
+        let s = node.1 as usize;
+        if self.is_merge(node) {
+            let flags = self.units[u].sections()[s].flags;
+            let mut buf = [0u8; 13];
+            buf[..5].copy_from_slice(b"merge");
+            buf[5..13].copy_from_slice(&flags.to_le_bytes());
+            let key = digest(&buf);
+            self.scratch.own[fid] = key;
+            self.scratch.own_gen[fid] = self.build_gen;
+            self.own_count += 1;
+            self.ensure_node_edges(node)?;
+            return Ok(key);
+        }
+        self.units[u].ensure_eh_indexed();
+        let self_ck = self.content_key(node);
+        let mut relas = std::mem::take(&mut self.scratch.scratch_relas);
+        relas.clear();
+        {
+            let unit = &self.units[u];
+            let _: Result<(), ()> = unit.for_each_section_rela(s, |rela| {
+                relas.push(rela);
+                Ok(())
+            });
+        }
+        if relas.len() > 1 && !relas.is_sorted_by_key(|r| r.offset) {
+            relas.sort_by_key(|r| r.offset);
+        }
+        let mut targets = std::mem::take(&mut self.scratch_targets);
+        targets.clear();
+        let mut hasher = StreamDigest::new();
+        hasher.write(&self_ck.to_bytes());
+        for rela in &relas {
+            let (offset, r_type, addend, sym_idx) = (rela.offset, rela.r_type, rela.addend, rela.sym_idx);
+            let mut rhdr = [0u8; 12];
+            rhdr[0..8].copy_from_slice(&(offset as u64).to_le_bytes());
+            rhdr[8..12].copy_from_slice(&r_type.to_le_bytes());
+            hasher.write(&rhdr);
+            let unit = &self.units[u];
+            let Some(sym) = unit.sym_at(sym_idx) else { continue };
+            let local = unit.symbol_section(sym_idx);
+            let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+            if sym.shndx == SHN_COMMON {
+                targets.push((sym.name, None, false));
+            } else if global {
+                targets.push((sym.name, local, true));
+            } else if let Some(local_sec) = local {
+                targets.push(("", Some(local_sec), false));
+            }
+            if global {
+                let mut tmp = [0u8; 9];
+                tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                tmp[8] = b'G';
+                hasher.write(&tmp);
+                hasher.write(sym.name.as_bytes());
+                hasher.write(&[0]);
+            } else if let Some(local) = local {
+                let target = (node.0, local as u32);
+                let bias = if PC_RELATIVE_RELOCS.contains(&r_type) {
+                    PC_RELATIVE_BIAS
+                } else {
+                    0
+                };
+                let element_offset = (sym.value as i64).wrapping_add(addend).wrapping_add(bias);
+                match self.is_merge(target).then(|| self.merge_element(target, element_offset)).flatten() {
+                    Some(element) => {
+                        let mut tmp = [0u8; 9];
+                        tmp[0] = b'E';
+                        tmp[1..9].copy_from_slice(&(element.len() as u64).to_le_bytes());
+                        hasher.write(&tmp);
+                        hasher.write(element);
+                    }
+                    None => {
+                        let sym_val = sym.value;
+                        let key = self.content_key(target);
+                        let mut tmp = [0u8; 33];
+                        tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                        tmp[8] = b'L';
+                        tmp[9..17].copy_from_slice(&sym_val.to_le_bytes());
+                        tmp[17..33].copy_from_slice(&key.to_bytes());
+                        hasher.write(&tmp);
+                    }
+                }
+            } else {
+                let mut tmp = [0u8; 17];
+                tmp[0..8].copy_from_slice(&addend.to_le_bytes());
+                tmp[8] = b'A';
+                tmp[9..17].copy_from_slice(&sym.value.to_le_bytes());
+                hasher.write(&tmp);
+            }
+        }
+        let key = hasher.finish_key();
+        self.scratch.scratch_relas = relas;
+        let fid_mid = self.flat_id(node);
+        self.scratch.own[fid_mid] = key;
+        self.scratch.own_gen[fid_mid] = self.build_gen;
+        self.own_count += 1;
+        {
+            let unit = &self.units[u];
+            for &sym_idx in unit.eh_extra_for(s) {
+                let sym_idx = sym_idx as usize;
+                if let Some(sym) = unit.sym_at(sym_idx) {
+                    let local_sec = unit.symbol_section(sym_idx);
+                    let global = sym.bind != STB_LOCAL && !sym.name.is_empty();
+                    if sym.shndx == SHN_COMMON {
+                        targets.push((sym.name, None, false));
+                    } else if global {
+                        targets.push((sym.name, local_sec, true));
+                    } else if let Some(local) = local_sec {
+                        targets.push(("", Some(local), false));
+                    }
+                }
+            }
+        }
+        let start = self.edge_pool.len() as u32;
+        for &(name, local, global) in &targets {
+            if global {
+                match self.resolve(name)? {
+                    Some(target) => self.edge_pool.push(Edge::Node(target)),
+                    None => match local {
+                        Some(local) => self.edge_pool.push(Edge::Node((node.0, local as u32))),
+                        None => self.edge_pool.push(Edge::Leaf(name)),
+                    },
+                }
+            } else if let Some(local) = local {
+                if self.units[u].sections().get(local).is_some_and(|sec| sec.group.is_some()) {
+                    self.edge_pool.push(Edge::Node((node.0, local as u32)));
+                }
+            } else {
+                self.edge_pool.push(Edge::Leaf(name));
+            }
+        }
+        let len = self.edge_pool.len() as u32 - start;
+        let fid_after = self.flat_id(node);
+        self.scratch.edge_span[fid_after] = (start, len);
+        self.scratch.edge_gen[fid_after] = self.build_gen;
+        self.scratch_targets = targets;
+        Ok(key)
     }
 
     fn ensure_node_edges(&mut self, node: Node) -> Result<(), JitError> {
@@ -2222,8 +2481,8 @@ impl<'a, 's> SuiteBuilder<'a, 's> {
         while q_head < queue.len() {
             let node = queue[q_head];
             q_head += 1;
-            keys.push(self.own_key(node));
-            self.ensure_node_edges(node)?;
+            let key = self.analyze_node(node)?;
+            keys.push(key);
             let (start, len) = self.scratch.edge_span[self.flat_id(node)];
             let end = (start + len) as usize;
             for idx in start as usize..end {
@@ -2259,25 +2518,73 @@ impl<'a> ElfTestSuite<'a> {
     }
 
     fn load_ext(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>, patchable: bool) -> Result<ElfModule, JitError> {
-        let mut live_lists: Vec<Vec<u32>> = (0..self.units.len()).map(|_| Vec::new()).collect();
-        for &idx in selected {
-            for &(unit, sec) in self.reached_slice(idx) {
-                live_lists[unit as usize].push(sec);
-            }
+        struct LoadLiveScratch {
+            unit_base: Vec<usize>,
+            seen_gen: Vec<u32>,
+            cur_gen: u32,
+            live_lists: Vec<Vec<u32>>,
         }
-        let mut units: Vec<LoadUnit<'_>> = Vec::with_capacity(self.units.len());
-        for (u_idx, live) in live_lists.iter().enumerate() {
-            if !live.is_empty() {
-                let unit = &self.units[u_idx];
-                units.push(LoadUnit {
-                    bytes: unit.bytes,
-                    parsed: unit.as_parsed_ref(),
-                    live_secs: Some(live.as_slice()),
-                });
-            }
+        thread_local! {
+            static LOAD_LIVE_SCRATCH: RefCell<LoadLiveScratch> = const {
+                RefCell::new(LoadLiveScratch {
+                    unit_base: Vec::new(),
+                    seen_gen: Vec::new(),
+                    cur_gen: 0,
+                    live_lists: Vec::new(),
+                })
+            };
         }
-        let lib_refs: Vec<&Path> = self.shared_libs.iter().map(PathBuf::as_path).collect();
-        ElfModule::load_units_ext(&units, &lib_refs, custom_symbols, patchable)
+        LOAD_LIVE_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let unit_count = self.units.len();
+            if s.live_lists.len() < unit_count {
+                s.live_lists.resize_with(unit_count, Vec::new);
+            }
+            s.unit_base.clear();
+            let mut total_secs = 0usize;
+            for (u_idx, unit) in self.units.iter().enumerate() {
+                s.live_lists[u_idx].clear();
+                s.unit_base.push(total_secs);
+                total_secs += unit.sections().len();
+            }
+            if s.seen_gen.len() < total_secs {
+                s.seen_gen.resize(total_secs, 0);
+            }
+            s.cur_gen = s.cur_gen.wrapping_add(1);
+            if s.cur_gen == 0 {
+                s.seen_gen.fill(0);
+                s.cur_gen = 1;
+            }
+            let lgen = s.cur_gen;
+            let LoadLiveScratch {
+                unit_base,
+                seen_gen,
+                live_lists,
+                ..
+            } = &mut *s;
+            for &idx in selected {
+                for &(u, sec) in self.reached_slice(idx) {
+                    let flat = unit_base[u as usize] + sec as usize;
+                    if seen_gen[flat] != lgen {
+                        seen_gen[flat] = lgen;
+                        live_lists[u as usize].push(sec);
+                    }
+                }
+            }
+            let mut units: Vec<LoadUnit<'_>> = Vec::with_capacity(unit_count);
+            for (u_idx, live) in live_lists.iter().enumerate().take(unit_count) {
+                if !live.is_empty() {
+                    let unit = &self.units[u_idx];
+                    units.push(LoadUnit {
+                        bytes: unit.bytes,
+                        parsed: unit.as_parsed_ref(),
+                        live_secs: Some(live.as_slice()),
+                    });
+                }
+            }
+            let lib_refs: Vec<&Path> = self.shared_libs.iter().map(PathBuf::as_path).collect();
+            ElfModule::load_units_ext(&units, &lib_refs, custom_symbols, patchable)
+        })
     }
 
     pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
@@ -2308,8 +2615,13 @@ pub struct HotPatchRunReport {
 pub struct ElfTestSession<'a> {
     suite: ElfTestSuite<'a>,
     module: ElfModule,
-    symbol_to_tests: BTreeMap<String, Vec<usize>>,
+    symbol_to_tests: crate::table::OwnedSymTable<(u32, u32)>,
+    symbol_test_pool: Vec<usize>,
     last_passed: Vec<bool>,
+    unpassed_count: usize,
+    affected_gen: Vec<u32>,
+    cur_gen: u32,
+    selected_buf: Vec<usize>,
 }
 
 impl<'a> ElfTestSession<'a> {
@@ -2320,20 +2632,54 @@ impl<'a> ElfTestSession<'a> {
         custom_symbols: &BTreeMap<String, usize>,
     ) -> Result<ElfTestSession<'a>, JitError> {
         let suite = ElfTestSuite::build_with_options(objects, archives, shared_libs)?;
-        let all: Vec<usize> = (0..suite.tests().len()).collect();
+        let total_tests = suite.tests().len();
+        let all: Vec<usize> = (0..total_tests).collect();
         let module = suite.load_patchable(&all, custom_symbols)?;
-        let mut symbol_to_tests: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for idx in 0..suite.tests().len() {
-            for sym in suite.reached_symbols(idx) {
-                symbol_to_tests.entry(sym.clone()).or_default().push(idx);
+        let mut sym_lists: Vec<Vec<usize>> = Vec::new();
+        let mut sym_idx_map: crate::table::OwnedSymTable<u32> =
+            crate::table::OwnedSymTable::with_capacity(total_tests.max(16) * 2, total_tests.max(16) * 48);
+        for idx in 0..total_tests {
+            for &(u, sec) in suite.reached_slice(idx) {
+                let unit = &suite.units[u as usize];
+                for &sym_idx in unit.sec_global_syms(sec as usize) {
+                    if let Some(sym) = unit.sym_at(sym_idx as usize)
+                        && !sym.name.is_empty()
+                    {
+                        if let Some(&list_id) = sym_idx_map.get(sym.name) {
+                            let list = &mut sym_lists[list_id as usize];
+                            if list.last().copied() != Some(idx) {
+                                list.push(idx);
+                            }
+                        } else {
+                            let list_id = sym_lists.len() as u32;
+                            sym_idx_map.insert(sym.name, list_id);
+                            sym_lists.push(vec![idx]);
+                        }
+                    }
+                }
             }
         }
-        let last_passed = vec![false; suite.tests().len()];
+        let total_refs: usize = sym_lists.iter().map(Vec::len).sum();
+        let mut symbol_test_pool = Vec::with_capacity(total_refs);
+        let mut symbol_to_tests: crate::table::OwnedSymTable<(u32, u32)> =
+            crate::table::OwnedSymTable::with_capacity(sym_lists.len().max(16), sym_lists.len().max(16) * 24);
+        for (name, &list_id) in sym_idx_map.iter() {
+            let list = &sym_lists[list_id as usize];
+            let start = symbol_test_pool.len() as u32;
+            symbol_test_pool.extend_from_slice(list);
+            symbol_to_tests.insert(name, (start, list.len() as u32));
+        }
+        let last_passed = vec![false; total_tests];
         Ok(ElfTestSession {
             suite,
             module,
             symbol_to_tests,
+            symbol_test_pool,
             last_passed,
+            unpassed_count: total_tests,
+            affected_gen: vec![0; total_tests],
+            cur_gen: 0,
+            selected_buf: Vec::with_capacity(total_tests.min(64)),
         })
     }
 
@@ -2346,14 +2692,22 @@ impl<'a> ElfTestSession<'a> {
     }
 
     pub fn run_all(&mut self, filter: Option<&str>) -> Vec<TestOutcome> {
-        let mut outcomes = Vec::new();
+        let mut outcomes = Vec::with_capacity(self.suite.tests().len());
         for idx in 0..self.suite.tests().len() {
             let name = &self.suite.tests()[idx].name;
             if filter.is_some_and(|needle| !name.contains(needle)) {
                 continue;
             }
             let outcome = self.suite.run(&self.module, idx);
-            self.last_passed[idx] = outcome.passed;
+            let prev = self.last_passed[idx];
+            if prev != outcome.passed {
+                self.last_passed[idx] = outcome.passed;
+                if outcome.passed {
+                    self.unpassed_count -= 1;
+                } else {
+                    self.unpassed_count += 1;
+                }
+            }
             outcomes.push(outcome);
         }
         outcomes
@@ -2369,46 +2723,75 @@ impl<'a> ElfTestSession<'a> {
         let patch = self.module.patch_object(edited_obj, Some(changed_symbols))?;
         let patch_us = t_patch.elapsed().as_secs_f64() * 1e6;
         let total_tests = self.suite.tests().len();
-        let mut affected_flags = vec![false; total_tests];
-        for sym in changed_symbols {
-            if let Some(tests) = self.symbol_to_tests.get(sym) {
-                for &idx in tests {
-                    if idx < total_tests {
-                        affected_flags[idx] = true;
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.affected_gen.fill(0);
+            self.cur_gen = 1;
+        }
+        let agen = self.cur_gen;
+        self.selected_buf.clear();
+        let total_matching = if self.unpassed_count == 0 && filter.is_none() {
+            for sym in changed_symbols {
+                if let Some(&(start, len)) = self.symbol_to_tests.get(sym.as_str()) {
+                    let slice = &self.symbol_test_pool[start as usize..(start + len) as usize];
+                    for &idx in slice {
+                        if idx < total_tests && self.affected_gen[idx] != agen {
+                            self.affected_gen[idx] = agen;
+                            self.selected_buf.push(idx);
+                        }
                     }
                 }
             }
-        }
-        for (idx, &passed) in self.last_passed.iter().enumerate() {
-            if !passed {
-                affected_flags[idx] = true;
+            if self.selected_buf.len() > 1 {
+                self.selected_buf.sort_unstable();
             }
-        }
-        let mut selected = Vec::new();
-        let mut total_matching = 0usize;
-        for (idx, &is_affected) in affected_flags.iter().enumerate() {
-            let name = &self.suite.tests()[idx].name;
-            if filter.is_some_and(|needle| !name.contains(needle)) {
-                continue;
+            total_tests
+        } else {
+            for sym in changed_symbols {
+                if let Some(&(start, len)) = self.symbol_to_tests.get(sym.as_str()) {
+                    let slice = &self.symbol_test_pool[start as usize..(start + len) as usize];
+                    for &idx in slice {
+                        if idx < total_tests {
+                            self.affected_gen[idx] = agen;
+                        }
+                    }
+                }
             }
-            total_matching += 1;
-            if is_affected {
-                selected.push(idx);
+            let mut matching = 0usize;
+            for idx in 0..total_tests {
+                let name = &self.suite.tests()[idx].name;
+                if filter.is_some_and(|needle| !name.contains(needle)) {
+                    continue;
+                }
+                matching += 1;
+                if self.affected_gen[idx] == agen || !self.last_passed[idx] {
+                    self.selected_buf.push(idx);
+                }
             }
-        }
+            matching
+        };
         let t_run = Instant::now();
-        let mut outcomes = Vec::with_capacity(selected.len());
-        for &idx in &selected {
+        let mut outcomes = Vec::with_capacity(self.selected_buf.len());
+        for &idx in &self.selected_buf {
             let outcome = self.suite.run(&self.module, idx);
-            self.last_passed[idx] = outcome.passed;
+            let prev = self.last_passed[idx];
+            if prev != outcome.passed {
+                self.last_passed[idx] = outcome.passed;
+                if outcome.passed {
+                    self.unpassed_count -= 1;
+                } else {
+                    self.unpassed_count += 1;
+                }
+            }
             outcomes.push(outcome);
         }
         let run_us = t_run.elapsed().as_secs_f64() * 1e6;
+        let affected = self.selected_buf.len();
         Ok(HotPatchRunReport {
             patch,
             outcomes,
-            affected: selected.len(),
-            skipped: total_matching.saturating_sub(selected.len()),
+            affected,
+            skipped: total_matching.saturating_sub(affected),
             patch_us,
             run_us,
         })

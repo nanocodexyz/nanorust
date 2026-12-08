@@ -186,6 +186,22 @@ pub enum Shape {
     HomeCmpReg,
     LoadSib,
     StoreSib,
+    HomeBinSlot,
+    HomeLoadBin0,
+    HomeLoadBin,
+    HomeLoadSibBin0,
+    HomeLoadSibBin,
+    LoadSibReg0,
+    LoadSibReg,
+    StoreSibReg0,
+    StoreSibReg,
+    StoreSibImm0,
+    StoreSibImm,
+    HomeCmp32,
+    RetSlot,
+    RetImm,
+    RetReg,
+    CallStore,
 }
 
 pub const ALL_REGS: [Gpr; 11] = [
@@ -240,7 +256,7 @@ pub const CONDS: [Cond; 10] = [
     Cond::Ae,
 ];
 
-pub const SLOTS_MAX: usize = (Shape::StoreSib as usize + 1) << 12;
+pub const SLOTS_MAX: usize = (Shape::CallStore as usize + 1) << 12;
 
 pub fn key(shape: Shape, a: usize, b: usize, variant: usize) -> usize {
     assert!(a < 32 && b < 16 && variant < 8, "stencil parameters are small");
@@ -263,6 +279,8 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         | Shape::StoreSlot
         | Shape::LoadSib
         | Shape::StoreSib
+        | Shape::StoreSibReg0
+        | Shape::StoreSibReg
         | Shape::Test
         | Shape::Overflow
         | Shape::OverflowFlags => true,
@@ -291,6 +309,9 @@ pub fn chain_keep(shape: Shape, a: usize) -> bool {
         | Shape::Copy
         | Shape::Load
         | Shape::LoadSib
+        | Shape::LoadSibReg0
+        | Shape::LoadSibReg
+        | Shape::CallStore
         | Shape::Zext
         | Shape::Sext
         | Shape::ZextRax
@@ -527,6 +548,15 @@ fn home_cmp_imm8_insts(a: usize, imm: i32) -> Vec<Inst> {
     vec![Inst::AluRI {
         op: AluOp::Cmp,
         width: Width::W64,
+        dst: ALL_REGS[a],
+        imm,
+    }]
+}
+
+fn home_cmp32_imm8_insts(a: usize, imm: i32) -> Vec<Inst> {
+    vec![Inst::AluRI {
+        op: AluOp::Cmp,
+        width: Width::W32,
         dst: ALL_REGS[a],
         imm,
     }]
@@ -1294,6 +1324,212 @@ fn single(shape: Shape, a: usize, b: usize) -> Vec<Inst> {
                 },
             ]
         }
+        Shape::HomeBinSlot => {
+            let op_idx = a / 5;
+            let dst = HOME_REGS[a % 5];
+            let width = if b == 0 { Width::W64 } else { Width::W32 };
+            if op_idx < 5 {
+                vec![Inst::AluRM {
+                    op: BIN_OPS[op_idx],
+                    width,
+                    dst,
+                    src: slot(0),
+                }]
+            } else {
+                vec![Inst::ImulRM { width, dst, src: slot(0) }]
+            }
+        }
+        Shape::HomeLoadBin0 | Shape::HomeLoadBin => {
+            let op_idx = a / 5;
+            let dst = HOME_REGS[a % 5];
+            let src = Mem::base(ALL_REGS[b], if shape == Shape::HomeLoadBin0 { 0 } else { disp(3) });
+            if op_idx < 5 {
+                vec![Inst::AluRM {
+                    op: BIN_OPS[op_idx],
+                    width: Width::W64,
+                    dst,
+                    src,
+                }]
+            } else {
+                vec![Inst::ImulRM {
+                    width: Width::W64,
+                    dst,
+                    src,
+                }]
+            }
+        }
+        Shape::HomeLoadSibBin0 | Shape::HomeLoadSibBin => {
+            let dst = HOME_REGS[a / 5];
+            let idx = HOME_REGS[a % 5];
+            let base = HOME_REGS[b / 3];
+            let op = match b % 3 {
+                0 => AluOp::Add,
+                1 => AluOp::Sub,
+                _ => AluOp::Xor,
+            };
+            vec![Inst::AluRM {
+                op,
+                width: Width::W64,
+                dst,
+                src: Mem::Base {
+                    base,
+                    index: Some((idx, Scale::S8)),
+                    disp: if shape == Shape::HomeLoadSibBin0 { 0 } else { disp(3) },
+                },
+            }]
+        }
+        Shape::LoadSibReg0 | Shape::LoadSibReg => {
+            let idx = HOME_REGS[a / 5];
+            let base = HOME_REGS[a % 5];
+            let scale = SCALES[b >> 2];
+            let width_idx = b & 3;
+            vec![
+                load_plain(
+                    Gpr::Rax,
+                    width_idx,
+                    Mem::Base {
+                        base,
+                        index: Some((idx, scale)),
+                        disp: if shape == Shape::LoadSibReg0 { 0 } else { disp(3) },
+                    },
+                ),
+                store(2, Gpr::Rax),
+            ]
+        }
+        Shape::StoreSibReg0 | Shape::StoreSibReg => {
+            let idx = HOME_REGS[a / 5];
+            let base = HOME_REGS[a % 5];
+            let scale = SCALES[b >> 2];
+            let sw = WIDTHS[b & 3];
+            vec![
+                load_plain(Gpr::Rax, 3, slot(1)),
+                Inst::Store {
+                    width: sw,
+                    dst: Mem::Base {
+                        base,
+                        index: Some((idx, scale)),
+                        disp: if shape == Shape::StoreSibReg0 { 0 } else { disp(3) },
+                    },
+                    src: Gpr::Rax,
+                },
+            ]
+        }
+        Shape::StoreSibImm0 | Shape::StoreSibImm => {
+            let idx = HOME_REGS[a / 5];
+            let base = HOME_REGS[a % 5];
+            let scale = SCALES[b >> 2];
+            let sw = WIDTHS[b & 3];
+            vec![Inst::StoreI {
+                width: sw,
+                dst: Mem::Base {
+                    base,
+                    index: Some((idx, scale)),
+                    disp: if shape == Shape::StoreSibImm0 { 0 } else { disp(3) },
+                },
+                imm: IMM32_SENTINEL,
+            }]
+        }
+        Shape::HomeCmp32 => match b {
+            11 => vec![Inst::TestRR {
+                width: Width::W32,
+                dst: ALL_REGS[a],
+                src: ALL_REGS[a],
+            }],
+            12 => home_cmp32_imm8_insts(a, IMM8_PROBES[0]),
+            13 => vec![Inst::AluRI {
+                op: AluOp::Cmp,
+                width: Width::W32,
+                dst: ALL_REGS[a],
+                imm: IMM32_SENTINEL,
+            }],
+            _ => vec![Inst::AluRR {
+                op: AluOp::Cmp,
+                width: Width::W32,
+                dst: ALL_REGS[a],
+                src: ALL_REGS[b],
+            }],
+        },
+        Shape::RetSlot => {
+            let load = match a {
+                0..=3 => load_plain(Gpr::Rax, a, slot(0)),
+                _ => load_signed(Gpr::Rax, a - 4, slot(0)),
+            };
+            if b != 0 {
+                vec![load, Inst::Ret]
+            } else {
+                vec![
+                    load,
+                    Inst::MovRR {
+                        width: Width::W64,
+                        dst: Gpr::Rsp,
+                        src: Gpr::Rbp,
+                    },
+                    Inst::Pop { dst: Gpr::Rbp },
+                    Inst::Ret,
+                ]
+            }
+        }
+        Shape::RetImm => {
+            let load = match a {
+                0 => Inst::AluRR {
+                    op: AluOp::Xor,
+                    width: Width::W32,
+                    dst: Gpr::Rax,
+                    src: Gpr::Rax,
+                },
+                1 => Inst::MovRI {
+                    width: Width::W32,
+                    dst: Gpr::Rax,
+                    imm: i64::from(IMM32_SENTINEL),
+                },
+                2 => Inst::MovRI {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    imm: i64::from(IMM32_NEG_SENTINEL),
+                },
+                _ => Inst::MovRI {
+                    width: Width::W64,
+                    dst: Gpr::Rax,
+                    imm: IMM64_SENTINEL,
+                },
+            };
+            if b != 0 {
+                vec![load, Inst::Ret]
+            } else {
+                vec![
+                    load,
+                    Inst::MovRR {
+                        width: Width::W64,
+                        dst: Gpr::Rsp,
+                        src: Gpr::Rbp,
+                    },
+                    Inst::Pop { dst: Gpr::Rbp },
+                    Inst::Ret,
+                ]
+            }
+        }
+        Shape::RetReg => {
+            let mov = Inst::MovRR {
+                width: Width::W64,
+                dst: Gpr::Rax,
+                src: ALL_REGS[a],
+            };
+            if b != 0 {
+                vec![mov, Inst::Ret]
+            } else {
+                vec![
+                    mov,
+                    Inst::MovRR {
+                        width: Width::W64,
+                        dst: Gpr::Rsp,
+                        src: Gpr::Rbp,
+                    },
+                    Inst::Pop { dst: Gpr::Rbp },
+                    Inst::Ret,
+                ]
+            }
+        }
+        Shape::CallStore => vec![Inst::Call { target: Symbol(0) }, store(2, Gpr::Rax)],
         Shape::Copy => vec![load_plain(Gpr::Rax, 3, slot(0)), store(2, Gpr::Rax)],
         Shape::Zext => vec![load_plain(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
         Shape::Sext => vec![load_signed(Gpr::Rax, b, slot(0)), store(2, Gpr::Rax)],
@@ -4431,7 +4667,7 @@ impl Table {
                 | Shape::IcmpImmFlags8
                 | Shape::CmpImm8
         ) || (matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 0)
-            || (shape == Shape::HomeCmpReg && b == 12)
+            || (matches!(shape, Shape::HomeCmpReg | Shape::HomeCmp32) && b == 12)
         {
             let mut probe = Encoder::new();
             let mut other = match shape {
@@ -4444,6 +4680,7 @@ impl Table {
                 Shape::CmpImm8 => cmp_imm8_insts(IMM8_PROBES[1]),
                 Shape::StoreSlotImm | Shape::StoreImm => store_imm_insts(shape, a, b, IMM8_PROBES[1]),
                 Shape::HomeCmpReg => home_cmp_imm8_insts(a, IMM8_PROBES[1]),
+                Shape::HomeCmp32 => home_cmp32_imm8_insts(a, IMM8_PROBES[1]),
                 _ => unreachable!(),
             };
             if variant & KEEP != 0 {
@@ -4545,44 +4782,78 @@ impl Table {
 
 const INLINE_BYTES_MAX: usize = 32;
 const INLINE_HOLES_MAX: usize = 4;
+const ARENA_STENCILS_CAP: usize = 16384;
+const ARENA_EXTRA_BYTES_CAP: usize = 512 * 1024;
+const ARENA_EXTRA_HOLES_CAP: usize = 16384;
 const DUMMY_HOLE: Hole = Hole {
     at: 0,
     kind: HoleKind::Imm8,
 };
 
+#[derive(Clone, Copy)]
 pub struct Baked {
     inline_bytes: [u8; INLINE_BYTES_MAX],
     inline_holes: [Hole; INLINE_HOLES_MAX],
-    bytes_len: u8,
-    holes_len: u8,
-    overflow_bytes: Option<Box<[u8]>>,
-    overflow_holes: Option<Box<[Hole]>>,
+    extra_bytes_off: u32,
+    extra_holes_off: u32,
+    bytes_len: u16,
+    holes_len: u16,
 }
 
 impl Baked {
     #[inline]
     pub fn bytes(&self) -> &[u8] {
-        if let Some(ref boxed) = self.overflow_bytes {
-            boxed
-        } else {
+        if self.extra_bytes_off == u32::MAX {
             &self.inline_bytes[..self.bytes_len as usize]
+        } else {
+            let off = self.extra_bytes_off as usize;
+            let len = self.bytes_len as usize;
+            unsafe {
+                let base = STENCIL_ARENA.extra_bytes.get().cast::<u8>();
+                std::slice::from_raw_parts(base.add(off), len)
+            }
         }
     }
 
     #[inline]
     pub fn holes(&self) -> &[Hole] {
-        if let Some(ref boxed) = self.overflow_holes {
-            boxed
-        } else {
+        if self.extra_holes_off == u32::MAX {
             &self.inline_holes[..self.holes_len as usize]
+        } else {
+            let off = self.extra_holes_off as usize;
+            let len = self.holes_len as usize;
+            unsafe {
+                let base = STENCIL_ARENA.extra_holes.get().cast::<Hole>();
+                std::slice::from_raw_parts(base.add(off), len)
+            }
         }
     }
 }
 
-static SHARED_RBP: [std::sync::atomic::AtomicPtr<Baked>; SLOTS_MAX] =
-    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SLOTS_MAX];
-static SHARED_RSP: [std::sync::atomic::AtomicPtr<Baked>; SLOTS_MAX] =
-    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SLOTS_MAX];
+struct StaticStencilArena {
+    lock: std::sync::atomic::AtomicBool,
+    stencils_len: std::cell::UnsafeCell<usize>,
+    extra_bytes_len: std::cell::UnsafeCell<usize>,
+    extra_holes_len: std::cell::UnsafeCell<usize>,
+    stencils: std::cell::UnsafeCell<[std::mem::MaybeUninit<Baked>; ARENA_STENCILS_CAP]>,
+    extra_bytes: std::cell::UnsafeCell<[u8; ARENA_EXTRA_BYTES_CAP]>,
+    extra_holes: std::cell::UnsafeCell<[Hole; ARENA_EXTRA_HOLES_CAP]>,
+}
+
+unsafe impl Sync for StaticStencilArena {}
+
+static STENCIL_ARENA: StaticStencilArena = StaticStencilArena {
+    lock: std::sync::atomic::AtomicBool::new(false),
+    stencils_len: std::cell::UnsafeCell::new(0),
+    extra_bytes_len: std::cell::UnsafeCell::new(0),
+    extra_holes_len: std::cell::UnsafeCell::new(0),
+    stencils: std::cell::UnsafeCell::new([const { std::mem::MaybeUninit::uninit() }; ARENA_STENCILS_CAP]),
+    extra_bytes: std::cell::UnsafeCell::new([0u8; ARENA_EXTRA_BYTES_CAP]),
+    extra_holes: std::cell::UnsafeCell::new([DUMMY_HOLE; ARENA_EXTRA_HOLES_CAP]),
+};
+
+static SHARED_RBP: [std::sync::atomic::AtomicU32; SLOTS_MAX] = [const { std::sync::atomic::AtomicU32::new(0) }; SLOTS_MAX];
+static SHARED_RSP: [std::sync::atomic::AtomicU32; SLOTS_MAX] = [const { std::sync::atomic::AtomicU32::new(0) }; SLOTS_MAX];
 
 thread_local! {
     static SCRATCH_RBP: std::cell::RefCell<Table> = std::cell::RefCell::new(Table::new());
@@ -4592,7 +4863,7 @@ thread_local! {
 #[cold]
 #[inline(never)]
 fn shared_bake(
-    slot: &'static std::sync::atomic::AtomicPtr<Baked>,
+    slot: &'static std::sync::atomic::AtomicU32,
     leaf: bool,
     shape: Shape,
     a: usize,
@@ -4600,7 +4871,7 @@ fn shared_bake(
     variant: usize,
 ) -> &'static Baked {
     let tls = if leaf { &SCRATCH_RSP } else { &SCRATCH_RBP };
-    let baked = tls.with(|cell| {
+    tls.with(|cell| {
         let mut table = cell.borrow_mut();
         let stencil = table.get(shape, a, b, variant);
         let start = stencil.start as usize;
@@ -4609,51 +4880,83 @@ fn shared_bake(
         let hlen = stencil.holes_len as usize;
         let src_bytes = &table.bytes[start..start + len];
         let src_holes = &table.holes[hs..hs + hlen];
-        let mut inline_bytes = [0u8; INLINE_BYTES_MAX];
-        let (bytes_len, overflow_bytes) = if len <= INLINE_BYTES_MAX {
-            inline_bytes[..len].copy_from_slice(src_bytes);
-            (len as u8, None)
-        } else {
-            (0, Some(src_bytes.to_vec().into_boxed_slice()))
-        };
-        let mut inline_holes = [DUMMY_HOLE; INLINE_HOLES_MAX];
-        let (holes_len, overflow_holes) = if hlen <= INLINE_HOLES_MAX {
-            inline_holes[..hlen].copy_from_slice(src_holes);
-            (hlen as u8, None)
-        } else {
-            (0, Some(src_holes.to_vec().into_boxed_slice()))
-        };
-        Baked {
-            inline_bytes,
-            inline_holes,
-            bytes_len,
-            holes_len,
-            overflow_bytes,
-            overflow_holes,
+
+        while STENCIL_ARENA
+            .lock
+            .compare_exchange_weak(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            std::hint::spin_loop();
         }
-    });
-    let raw = Box::into_raw(Box::new(baked));
-    match slot.compare_exchange(
-        std::ptr::null_mut(),
-        raw,
-        std::sync::atomic::Ordering::Release,
-        std::sync::atomic::Ordering::Acquire,
-    ) {
-        Ok(_) => unsafe { &*raw },
-        Err(existing) => {
-            unsafe { drop(Box::from_raw(raw)) };
-            unsafe { &*existing }
+        let existing = slot.load(std::sync::atomic::Ordering::Acquire);
+        if existing != 0 {
+            STENCIL_ARENA.lock.store(false, std::sync::atomic::Ordering::Release);
+            return unsafe {
+                let ptr = STENCIL_ARENA.stencils.get().cast::<std::mem::MaybeUninit<Baked>>();
+                (*ptr.add(existing as usize - 1)).assume_init_ref()
+            };
         }
-    }
+        let result = unsafe {
+            let idx = *STENCIL_ARENA.stencils_len.get();
+            assert!(idx < ARENA_STENCILS_CAP, "static stencil arena exhausted");
+            let mut inline_bytes = [0u8; INLINE_BYTES_MAX];
+            let extra_bytes_off = if len <= INLINE_BYTES_MAX {
+                inline_bytes[..len].copy_from_slice(src_bytes);
+                u32::MAX
+            } else {
+                let boff = *STENCIL_ARENA.extra_bytes_len.get();
+                assert!(boff + len <= ARENA_EXTRA_BYTES_CAP, "static stencil byte pool exhausted");
+                let dst_ptr = STENCIL_ARENA.extra_bytes.get().cast::<u8>().add(boff);
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst_ptr, len);
+                *STENCIL_ARENA.extra_bytes_len.get() = boff + len;
+                boff as u32
+            };
+            let mut inline_holes = [DUMMY_HOLE; INLINE_HOLES_MAX];
+            let extra_holes_off = if hlen <= INLINE_HOLES_MAX {
+                inline_holes[..hlen].copy_from_slice(src_holes);
+                u32::MAX
+            } else {
+                let hoff = *STENCIL_ARENA.extra_holes_len.get();
+                assert!(hoff + hlen <= ARENA_EXTRA_HOLES_CAP, "static stencil hole pool exhausted");
+                let dst_ptr = STENCIL_ARENA.extra_holes.get().cast::<Hole>().add(hoff);
+                std::ptr::copy_nonoverlapping(src_holes.as_ptr(), dst_ptr, hlen);
+                *STENCIL_ARENA.extra_holes_len.get() = hoff + hlen;
+                hoff as u32
+            };
+            let baked = Baked {
+                inline_bytes,
+                inline_holes,
+                extra_bytes_off,
+                extra_holes_off,
+                bytes_len: len as u16,
+                holes_len: hlen as u16,
+            };
+            let slot_ptr = STENCIL_ARENA.stencils.get().cast::<std::mem::MaybeUninit<Baked>>().add(idx);
+            (*slot_ptr).write(baked);
+            *STENCIL_ARENA.stencils_len.get() = idx + 1;
+            slot.store((idx + 1) as u32, std::sync::atomic::Ordering::Release);
+            (*slot_ptr).assume_init_ref()
+        };
+        STENCIL_ARENA.lock.store(false, std::sync::atomic::Ordering::Release);
+        result
+    })
 }
 
 #[inline]
 pub fn shared_get(leaf: bool, shape: Shape, a: usize, b: usize, variant: usize) -> &'static Baked {
     let k = key(shape, a, b, variant);
     let slot = if leaf { &SHARED_RSP[k] } else { &SHARED_RBP[k] };
-    let ptr = slot.load(std::sync::atomic::Ordering::Acquire);
-    if !ptr.is_null() {
-        return unsafe { &*ptr };
+    let idx = slot.load(std::sync::atomic::Ordering::Acquire);
+    if idx != 0 {
+        return unsafe {
+            let ptr = STENCIL_ARENA.stencils.get().cast::<std::mem::MaybeUninit<Baked>>();
+            (*ptr.add(idx as usize - 1)).assume_init_ref()
+        };
     }
     shared_bake(slot, leaf, shape, a, b, variant)
 }
@@ -4665,13 +4968,13 @@ pub fn prewarm_hot_stencils() {
         return;
     }
     for a in 0..6 {
-        for variant in 0..8 {
+        for variant in [0, DISP8, IN_RAX | DISP8, KEEP | DISP8, IN_RAX | KEEP | DISP8] {
             let _ = shared_get(true, Shape::BinImm8, a, 1, variant);
             let _ = shared_get(true, Shape::BinImm, a, 1, variant);
         }
     }
     for reg in 0..11 {
-        let _ = shared_get(true, Shape::LoadRaxFromReg, reg, 0, 0);
+        let _ = shared_get(true, Shape::LoadRaxFromReg, reg, 0, DISP8);
     }
     for variant in [0, DISP8] {
         for reg in 0..6 {
@@ -4681,5 +4984,7 @@ pub fn prewarm_hot_stencils() {
         let _ = shared_get(true, Shape::LoadRax, 0, 3, variant);
         let _ = shared_get(true, Shape::Prologue, 0, 0, variant);
         let _ = shared_get(true, Shape::Epilogue, 0, 0, variant);
+        let _ = shared_get(false, Shape::CallStore, 0, 0, variant);
+        let _ = shared_get(true, Shape::RetSlot, 3, 1, variant);
     }
 }

@@ -397,6 +397,33 @@ pub fn cmd_test(args: &[String]) -> Result<(), String> {
     let mut all_stamp_paths = input_paths.clone();
     all_stamp_paths.extend(options.shared_libs.iter().cloned());
     let stamps = collect_input_stamps(&all_stamp_paths);
+    if !options.run_all
+        && !options.list_only
+        && options.entry.is_none()
+        && options.changed_inputs.is_empty()
+        && options.changed_symbols.is_empty()
+        && let Some(path) = cache_path.as_deref()
+        && let Some((matching, _)) = HashCache::check_unchanged_file(path, &stamps, options.filter.as_deref())
+    {
+        let report = TestReport {
+            total: matching,
+            selected: 0,
+            skipped: matching,
+            passed: 0,
+            failed: 0,
+            hash_us: 0.0,
+            load_us: 0.0,
+            run_us: 0.0,
+            total_us: started.elapsed().as_secs_f64() * 1e6,
+            outcomes: Vec::new(),
+        };
+        if options.json {
+            println!("{}", report.summary_json());
+        } else {
+            println!("{}", report.summary());
+        }
+        return Ok(());
+    }
     let mut cache = cache_path.as_deref().map(HashCache::load).unwrap_or_default();
     if !options.run_all
         && !options.list_only
