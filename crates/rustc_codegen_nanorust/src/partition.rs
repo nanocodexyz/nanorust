@@ -122,21 +122,34 @@ fn partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
     partitions
 }
 
-const COLD_SPLIT_WEIGHT_MIN: usize = 4096;
-const COLD_SPLIT_BUCKETS_MAX: usize = 16;
+const COLD_SPLIT_MIR_WEIGHT_MIN: usize = 2048;
+const COLD_SPLIT_BUCKETS_MAX: usize = 32;
+const LOCALITY_GROUP_ITEMS_MAX: usize = 32;
+const NON_LTO_DEDUP_WEIGHT_MIN: usize = 512;
 
-fn item_weight<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> usize {
+pub type MirWeightCache<'tcx> = rustc_data_structures::fx::FxHashMap<rustc_middle::ty::InstanceKind<'tcx>, usize>;
+
+pub fn item_weight_cached<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, cache: &mut MirWeightCache<'tcx>) -> usize {
     match item {
-        MonoItem::Fn(instance) => {
+        MonoItem::Fn(instance) => *cache.entry(instance.def).or_insert_with(|| {
             let mir = tcx.instance_mir(instance.def);
-            let mut weight = 1usize;
+            let mut weight = mir.local_decls.len();
             for block in mir.basic_blocks.iter() {
                 weight += block.statements.len() + 1;
             }
-            weight
-        }
-        MonoItem::Static(_) | MonoItem::GlobalAsm(_) => 1,
+            weight.max(1)
+        }),
+        MonoItem::Static(_) => 4,
+        MonoItem::GlobalAsm(_) => 32,
     }
+}
+
+pub fn cgu_weight_cached<'tcx>(tcx: TyCtxt<'tcx>, cgu: &CodegenUnit<'tcx>, cache: &mut MirWeightCache<'tcx>) -> usize {
+    let mut total = 0usize;
+    for &item in cgu.items().keys() {
+        total += item_weight_cached(tcx, item, cache);
+    }
+    total
 }
 
 fn split_cgu_lpt<'tcx>(
@@ -144,11 +157,14 @@ fn split_cgu_lpt<'tcx>(
     from: &CodegenUnit<'tcx>,
     count: usize,
     duplicated: &rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>>,
+    mir_weights: &mut MirWeightCache<'tcx>,
 ) -> Vec<CodegenUnit<'tcx>> {
     assert!((2..=COLD_SPLIT_BUCKETS_MAX).contains(&count));
     let is_lto = tcx.sess.lto() != rustc_session::config::Lto::No;
-    let mut weighted: Vec<(usize, &str, MonoItem<'tcx>, MonoItemData)> = Vec::with_capacity(from.items().len());
+    let mut items_list: Vec<(usize, &str, Option<rustc_hir::def_id::DefId>, MonoItem<'tcx>, MonoItemData)> =
+        Vec::with_capacity(from.items().len());
     let mut shared_inlined: Vec<(MonoItem<'tcx>, MonoItemData)> = Vec::new();
+    let mut total_weight = 0usize;
     for (&item, &data) in from.items() {
         let is_dup = duplicated.contains(&item);
         if data.linkage == Linkage::Internal && is_dup && is_lto {
@@ -165,17 +181,92 @@ fn split_cgu_lpt<'tcx>(
             adjusted.visibility = Visibility::Hidden;
             adjusted.inlined = false;
         }
-        let weight = item_weight(tcx, item);
+        let weight = item_weight_cached(tcx, item, mir_weights);
         let sym = item.symbol_name(tcx).name;
-        weighted.push((weight, sym, item, adjusted));
+        let locality = local_def(tcx, item);
+        total_weight += weight;
+        items_list.push((weight, sym, locality, item, adjusted));
     }
-    if weighted.len() < 2 {
+    if items_list.len() < 2 {
         return vec![copy(tcx, from)];
     }
-    weighted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    items_list.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    struct WeightedItem<'tcx> {
+        weight: usize,
+        sym: &'tcx str,
+        item: MonoItem<'tcx>,
+        data: MonoItemData,
+    }
+    struct LocalityGroup<'tcx> {
+        weight: usize,
+        sym: &'tcx str,
+        members: Vec<WeightedItem<'tcx>>,
+    }
+    struct WeightedChunk<'tcx> {
+        weight: usize,
+        sym: &'tcx str,
+        members: Vec<(MonoItem<'tcx>, MonoItemData)>,
+    }
+    let mut groups: Vec<LocalityGroup<'tcx>> = Vec::new();
+    let mut group_index: rustc_data_structures::fx::FxHashMap<rustc_hir::def_id::DefId, usize> =
+        rustc_data_structures::fx::FxHashMap::default();
+    let mut ungrouped: Vec<WeightedItem<'tcx>> = Vec::new();
+    for (weight, sym, locality, item, data) in items_list {
+        let entry = WeightedItem { weight, sym, item, data };
+        match locality {
+            Some(def_id) => {
+                if let Some(&idx) = group_index.get(&def_id) {
+                    groups[idx].weight += weight;
+                    groups[idx].members.push(entry);
+                } else {
+                    let idx = groups.len();
+                    group_index.insert(def_id, idx);
+                    groups.push(LocalityGroup {
+                        weight,
+                        sym,
+                        members: vec![entry],
+                    });
+                }
+            }
+            None => ungrouped.push(entry),
+        }
+    }
+    let chunk_cap = (total_weight / count / 2).max(1);
+    let mut chunks: Vec<WeightedChunk<'tcx>> = Vec::with_capacity(groups.len() + ungrouped.len());
+    for group in groups {
+        if group.weight <= chunk_cap && group.members.len() <= LOCALITY_GROUP_ITEMS_MAX {
+            let packed = group.members.into_iter().map(|m| (m.item, m.data)).collect();
+            chunks.push(WeightedChunk {
+                weight: group.weight,
+                sym: group.sym,
+                members: packed,
+            });
+        } else {
+            for m in group.members {
+                chunks.push(WeightedChunk {
+                    weight: m.weight,
+                    sym: m.sym,
+                    members: vec![(m.item, m.data)],
+                });
+            }
+        }
+    }
+    for m in ungrouped {
+        chunks.push(WeightedChunk {
+            weight: m.weight,
+            sym: m.sym,
+            members: vec![(m.item, m.data)],
+        });
+    }
+    if chunks.len() < 2 {
+        return vec![copy(tcx, from)];
+    }
+    chunks.sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.sym.cmp(b.sym)));
     let mut buckets: Vec<Vec<(MonoItem<'tcx>, MonoItemData)>> = (0..count).map(|_| Vec::new()).collect();
     let mut loads: Vec<usize> = vec![0; count];
-    for (weight, _, item, data) in weighted {
+    for chunk in chunks {
+        let weight = chunk.weight;
+        let members = chunk.members;
         let mut best = 0usize;
         let mut best_load = loads[0];
         for (idx, &load) in loads.iter().enumerate().skip(1) {
@@ -185,7 +276,7 @@ fn split_cgu_lpt<'tcx>(
             }
         }
         loads[best] += weight;
-        buckets[best].push((item, data));
+        buckets[best].extend(members);
     }
     let mut units = Vec::with_capacity(count);
     for (index, items) in buckets.into_iter().enumerate() {
@@ -206,69 +297,121 @@ fn split_cgu_lpt<'tcx>(
     units
 }
 
-fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>>) -> bool {
-    let can_dedup = tcx.sess.lto() != rustc_session::config::Lto::No || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No;
-    if !can_dedup || units.len() < 2 || std::env::var("NANORUST_DEDUP_INLINED").as_deref() == Ok("0") {
+fn can_dedup_inlined_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, dedup_all: bool, mir_weights: &mut MirWeightCache<'tcx>) -> bool {
+    let MonoItem::Fn(instance) = item else {
+        return false;
+    };
+    if dedup_all {
+        return true;
+    }
+    let inline_attr = tcx.codegen_instance_attrs(instance.def).inline;
+    if !matches!(inline_attr, rustc_attr_ir::InlineAttr::None | rustc_attr_ir::InlineAttr::Never) {
         return false;
     }
+    item_weight_cached(tcx, item, mir_weights) >= NON_LTO_DEDUP_WEIGHT_MIN
+}
+
+fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>>, mir_weights: &mut MirWeightCache<'tcx>) -> bool {
+    if units.len() < 2 || std::env::var("NANORUST_DEDUP_INLINED").as_deref() == Ok("0") {
+        return false;
+    }
+    let dedup_all = tcx.sess.lto() != rustc_session::config::Lto::No || tcx.sess.opts.optimize == rustc_session::config::OptLevel::No;
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|&a, &b| units[a].name().as_str().cmp(units[b].name().as_str()));
     let mut has_non_internal: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
-    let mut inlined_count: rustc_data_structures::fx::FxHashMap<MonoItem<'tcx>, u32> = rustc_data_structures::fx::FxHashMap::default();
-    for cgu in units.iter() {
-        for (&item, &data) in cgu.items() {
+    let mut inlined_cgus: rustc_data_structures::fx::FxHashMap<MonoItem<'tcx>, Vec<usize>> =
+        rustc_data_structures::fx::FxHashMap::default();
+    for &idx in &order {
+        for (&item, &data) in units[idx].items() {
             if !matches!(item, MonoItem::Fn(_)) {
                 continue;
             }
             if data.linkage != Linkage::Internal {
                 has_non_internal.insert(item);
             } else if data.inlined {
-                *inlined_count.entry(item).or_insert(0) += 1;
+                inlined_cgus.entry(item).or_default().push(idx);
             }
         }
     }
-    let has_dups = inlined_count
-        .iter()
-        .any(|(item, &cnt)| cnt > 1 || (cnt >= 1 && has_non_internal.contains(item)));
-    if !has_dups {
+    let mut dup_items: Vec<(usize, &str, MonoItem<'tcx>, Vec<usize>)> = Vec::new();
+    let mut redundant_with_primary: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
+    for (item, holders) in inlined_cgus {
+        if has_non_internal.contains(&item) {
+            if can_dedup_inlined_item(tcx, item, dedup_all, mir_weights) {
+                redundant_with_primary.insert(item);
+            }
+            continue;
+        }
+        if holders.len() <= 1 {
+            continue;
+        }
+        if !can_dedup_inlined_item(tcx, item, dedup_all, mir_weights) {
+            continue;
+        }
+        let weight = item_weight_cached(tcx, item, mir_weights);
+        let sym = item.symbol_name(tcx).name;
+        dup_items.push((weight, sym, item, holders));
+    }
+    if dup_items.is_empty() && redundant_with_primary.is_empty() {
         return false;
     }
-    let mut order: Vec<usize> = (0..units.len()).collect();
-    order.sort_by(|&a, &b| units[a].name().as_str().cmp(units[b].name().as_str()));
-    let mut owner_chosen: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
-    let mut changed = false;
-    for &idx in &order {
-        let cgu = &mut units[idx];
-        let mut to_remove: Vec<MonoItem<'tcx>> = Vec::new();
-        let mut to_promote: Vec<MonoItem<'tcx>> = Vec::new();
-        for (&item, &data) in cgu.items() {
-            if !matches!(item, MonoItem::Fn(_)) || !data.inlined || data.linkage != Linkage::Internal {
-                continue;
-            }
-            if has_non_internal.contains(&item) {
-                to_remove.push(item);
-                continue;
-            }
-            if inlined_count.get(&item).copied().unwrap_or(0) <= 1 {
-                continue;
-            }
-            if owner_chosen.insert(item) {
-                to_promote.push(item);
-            } else {
-                to_remove.push(item);
+    let mut cgu_loads: Vec<usize> = vec![0; units.len()];
+    let mut dup_set: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> =
+        rustc_data_structures::fx::FxHashSet::with_capacity_and_hasher(dup_items.len(), Default::default());
+    for (_, _, item, _) in &dup_items {
+        dup_set.insert(*item);
+    }
+    for (idx, cgu) in units.iter().enumerate() {
+        let mut load = 0usize;
+        for &item in cgu.items().keys() {
+            if !dup_set.contains(&item) && !redundant_with_primary.contains(&item) {
+                load += item_weight_cached(tcx, item, mir_weights);
             }
         }
-        if !to_remove.is_empty() || !to_promote.is_empty() {
-            let items = cgu.items_mut();
-            for item in to_remove {
-                items.swap_remove(&item);
+        cgu_loads[idx] = load;
+    }
+    dup_items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let mut to_remove: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    let mut to_promote: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    for &idx in &order {
+        for (&item, &data) in units[idx].items() {
+            if data.inlined && data.linkage == Linkage::Internal && redundant_with_primary.contains(&item) {
+                to_remove[idx].push(item);
             }
-            for item in to_promote {
-                if let Some(data) = items.get_mut(&item) {
+        }
+    }
+    for (weight, _, item, holders) in dup_items {
+        let mut best = holders[0];
+        let mut best_load = cgu_loads[best];
+        for &cand in holders.iter().skip(1) {
+            if cgu_loads[cand] < best_load {
+                best_load = cgu_loads[cand];
+                best = cand;
+            }
+        }
+        cgu_loads[best] += weight;
+        to_promote[best].push(item);
+        for cand in holders {
+            if cand != best {
+                to_remove[cand].push(item);
+            }
+        }
+    }
+    let mut changed = false;
+    for idx in 0..units.len() {
+        if !to_remove[idx].is_empty() || !to_promote[idx].is_empty() {
+            let items = units[idx].items_mut();
+            for item in &to_remove[idx] {
+                items.swap_remove(item);
+            }
+            for item in &to_promote[idx] {
+                if let Some(data) = items.get_mut(item) {
                     data.linkage = Linkage::LinkOnceODR;
                     data.visibility = Visibility::Hidden;
                     data.inlined = false;
                 }
             }
-            cgu.compute_size_estimate();
+            units[idx].compute_size_estimate();
             changed = true;
         }
     }
@@ -284,23 +427,28 @@ fn balance_cold_partition<'tcx>(tcx: TyCtxt<'tcx>, partitions: MonoItemPartition
     }
     let primary_before = partitions.codegen_units.iter().filter(|cgu| cgu.is_primary()).count();
     let mut base_units: Vec<CodegenUnit<'tcx>> = partitions.codegen_units.iter().map(|cgu| copy(tcx, cgu)).collect();
-    let dedup_changed = dedup_cold_inlined(tcx, &mut base_units);
+    let mut mir_weights: MirWeightCache<'tcx> = MirWeightCache::default();
+    let dedup_changed = dedup_cold_inlined(tcx, &mut base_units, &mut mir_weights);
     let allow_split = std::env::var("NANORUST_SPLIT_CGUS").as_deref() != Ok("0");
     let mut split_changed = false;
     let mut final_units: Vec<CodegenUnit<'tcx>> = Vec::new();
-    if allow_split && !base_units.is_empty() {
-        let mut total_est = 0usize;
-        let mut max_est = 0usize;
+    let total_items: usize = base_units.iter().map(|cgu| cgu.items().len()).sum();
+    if allow_split && !base_units.is_empty() && total_items >= 16 {
+        let mut weights: Vec<usize> = Vec::with_capacity(base_units.len());
+        let mut total_weight = 0usize;
+        let mut max_weight = 0usize;
         for cgu in &base_units {
-            let est = cgu.size_estimate();
-            total_est += est;
-            if est > max_est {
-                max_est = est;
+            let w = cgu_weight_cached(tcx, cgu, &mut mir_weights);
+            weights.push(w);
+            total_weight += w;
+            if w > max_weight {
+                max_weight = w;
             }
         }
-        let avg_est = total_est / base_units.len().max(1);
-        let threshold = (avg_est.saturating_mul(2)).max(COLD_SPLIT_WEIGHT_MIN);
-        if max_est > threshold {
+        let avg_weight = total_weight / base_units.len().max(1);
+        let threshold = (avg_weight.saturating_mul(3) / 2).max(COLD_SPLIT_MIR_WEIGHT_MIN);
+        if max_weight > threshold {
+            let target_weight = avg_weight.max(COLD_SPLIT_MIR_WEIGHT_MIN / 2);
             let mut seen: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
             let mut duplicated: rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>> = rustc_data_structures::fx::FxHashSet::default();
             for cgu in &base_units {
@@ -310,15 +458,14 @@ fn balance_cold_partition<'tcx>(tcx: TyCtxt<'tcx>, partitions: MonoItemPartition
                     }
                 }
             }
-            let max_total = (tcx.sess.codegen_units().as_usize() * 2).max(32);
+            let max_total = (tcx.sess.codegen_units().as_usize().saturating_mul(2)).max(32);
             let mut budget = max_total.saturating_sub(base_units.len());
             final_units.reserve(base_units.len() + budget);
-            for cgu in &base_units {
-                let est = cgu.size_estimate();
-                if est > threshold && cgu.items().len() >= 2 && budget > 0 {
-                    let want = est.div_ceil(threshold).clamp(2, COLD_SPLIT_BUCKETS_MAX).min(budget + 1);
+            for (cgu, &w) in base_units.iter().zip(&weights) {
+                if w > threshold && cgu.items().len() >= 2 && budget > 0 {
+                    let want = w.div_ceil(target_weight).clamp(2, COLD_SPLIT_BUCKETS_MAX).min(budget + 1);
                     if want >= 2 {
-                        let split = split_cgu_lpt(tcx, cgu, want, &duplicated);
+                        let split = split_cgu_lpt(tcx, cgu, want, &duplicated, &mut mir_weights);
                         budget = budget.saturating_sub(split.len().saturating_sub(1));
                         final_units.extend(split);
                         split_changed = true;

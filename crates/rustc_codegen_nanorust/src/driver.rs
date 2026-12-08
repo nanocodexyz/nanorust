@@ -595,7 +595,7 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
         return Err(format!("{UNSUPPORTED_PREFIX} machine code generation is off (NANORUST_CODEGEN=0)"));
     } else {
         let module_optimized = module.optimized;
-        let result = if module.threads > 1 {
+        let result = if module.threads > 1 || module_optimized {
             let NanoModule {
                 module: mut ir,
                 target,
@@ -1152,10 +1152,18 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     }
     let incremental = tcx.dep_graph.is_fully_enabled();
     let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    let mut mir_weights = crate::partition::MirWeightCache::default();
     let mut pending: Vec<(usize, Symbol)> = units
         .iter()
         .filter(|cgu| !incremental || tcx.dep_graph.previous_work_product(&cgu.work_product_id()).is_none())
-        .map(|cgu| (cgu.size_estimate(), cgu.name()))
+        .map(|cgu| {
+            let weight = if incremental {
+                cgu.size_estimate()
+            } else {
+                crate::partition::cgu_weight_cached(tcx, cgu, &mut mir_weights)
+            };
+            (weight, cgu.name())
+        })
         .collect();
     if pending.len() < 2 {
         return;

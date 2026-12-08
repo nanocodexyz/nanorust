@@ -715,7 +715,9 @@ pub fn compile_owned_with_mono(
                     }
                 }
             }
-            nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
+            if module.funcs.iter().any(|function| function.body.is_some()) {
+                nanorust_backend::optimize_module_unchecked(module, opt, threads, &mut || {});
+            }
             restore_pinned_locals(module, &pinned);
         }
         if verify {
@@ -1069,9 +1071,12 @@ pub fn compile_owned_with_mono(
 }
 
 const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v4";
-const PREOPT_CALLEES_MAX: usize = 64;
-const PREOPT_DATA_MAX: usize = 64;
+const PREOPT_CALLEES_MAX: usize = 256;
+const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
+const PREOPT_INLINE_NONE_INSTS_MAX: usize = 144;
+const PREOPT_INLINE_HINT_INSTS_MAX: usize = 240;
+const PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX: usize = 512;
 
 pub struct PreoptPending {
     pub func: usize,
@@ -1198,7 +1203,7 @@ pub fn preopt_prepare(
     module: &mut Module,
     threads: usize,
 ) -> PreoptPlan {
-    if opt != OptLevel::Speed || !preopt_enabled() || module.funcs.is_empty() {
+    if opt != OptLevel::Speed || !preopt_enabled() || store.null || module.funcs.is_empty() {
         return PreoptPlan {
             hits: Vec::new(),
             pending: Vec::new(),
@@ -1208,14 +1213,24 @@ pub fn preopt_prepare(
         };
     }
     let count = module.funcs.len();
+    let data_count = module.datas.len();
     let mut direct_callers = vec![0u32; count];
     let mut address_taken = vec![false; count];
+    let mut data_referenced = vec![false; count];
+    let mut data_hashes: Vec<Option<Key>> = vec![None; data_count];
     let mut resume_present = false;
-    for data in &module.datas {
-        if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
+    for (di, data) in module.datas.iter().enumerate() {
+        if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
+            if !data.mutable && !data.tls && bytes.len() <= PREOPT_DATA_BYTES_MAX {
+                data_hashes[di] = Some(nanorust_fncache::digest(bytes));
+            }
             for r in relocs {
                 if let SymbolRef::Func(f) = r.target {
-                    address_taken[f.index()] = true;
+                    let fi = f.index();
+                    if fi < count {
+                        address_taken[fi] = true;
+                        data_referenced[fi] = true;
+                    }
                 }
             }
         }
@@ -1250,12 +1265,10 @@ pub fn preopt_prepare(
     }
     let mut candidates: Vec<usize> = Vec::with_capacity(count);
     for (index, function) in module.funcs.iter().enumerate() {
-        if function.body.is_none() || function.linkage == Linkage::Import || function.linkage == Linkage::Local {
+        if function.body.is_none() || function.linkage == Linkage::Import {
             continue;
         }
-        if direct_callers[index] == 0 {
-            candidates.push(index);
-        }
+        candidates.push(index);
     }
     if candidates.is_empty() {
         return PreoptPlan {
@@ -1310,6 +1323,7 @@ pub fn preopt_prepare(
     let next = AtomicUsize::new(0);
     let shared_module: &Module = module;
     let func_keys_ref: &[Option<(Key, Vec<SymbolRef>)>] = &func_keys;
+    let data_hashes_ref: &[Option<Key>] = &data_hashes;
     let direct_callers_ref: &[u32] = &direct_callers;
     let address_taken_ref: &[bool] = &address_taken;
     let candidates_ref: &[usize] = &candidates;
@@ -1326,6 +1340,7 @@ pub fn preopt_prepare(
                     let mut scratch: Vec<u8> = Vec::new();
                     let mut seen_funcs: Vec<FuncId> = Vec::with_capacity(PREOPT_CALLEES_MAX + 1);
                     let mut seen_datas: Vec<DataId> = Vec::with_capacity(PREOPT_DATA_MAX);
+                    let mut unique_refs: Vec<SymbolRef> = Vec::with_capacity(32);
                     loop {
                         let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
                         if start >= candidates_ref.len() {
@@ -1350,8 +1365,8 @@ pub fn preopt_prepare(
                             digest.u8(u8::from(resume_present));
                             seen_funcs.clear();
                             seen_datas.clear();
+                            unique_refs.clear();
                             seen_funcs.push(root);
-                            let mut unique_refs: Vec<SymbolRef> = Vec::with_capacity(16);
                             let mut func_cursor = 0usize;
                             let mut data_cursor = 0usize;
                             let mut ok = true;
@@ -1395,6 +1410,7 @@ pub fn preopt_prepare(
                                 while ok && data_cursor < seen_datas.len() {
                                     let d = seen_datas[data_cursor];
                                     data_cursor += 1;
+                                    let di = d.index();
                                     let data = shared_module.data(d);
                                     digest.u8(2);
                                     digest.u8(u8::from(data.mutable));
@@ -1417,13 +1433,12 @@ pub fn preopt_prepare(
                                                 digest.u64(*n);
                                             }
                                             Some(DataInit::Bytes { bytes, relocs }) => {
-                                                if bytes.len() > PREOPT_DATA_BYTES_MAX {
+                                                let Some(bh) = data_hashes_ref[di] else {
                                                     ok = false;
                                                     break;
-                                                }
+                                                };
                                                 digest.u8(2);
                                                 digest.u64(bytes.len() as u64);
-                                                let bh = nanorust_fncache::digest(bytes);
                                                 digest.u64(bh.0[0]);
                                                 digest.u64(bh.0[1]);
                                                 digest.u32(relocs.len() as u32);
@@ -1463,11 +1478,11 @@ pub fn preopt_prepare(
                                     link_key: lkey,
                                     code,
                                 });
-                            } else if !store.null {
+                            } else {
                                 local_pending.push(PreoptPending {
                                     func: index,
                                     key: preopt_key,
-                                    refs: unique_refs,
+                                    refs: unique_refs.clone(),
                                 });
                             }
                         }
@@ -1483,57 +1498,174 @@ pub fn preopt_prepare(
             eligible_total += e;
         }
     });
-    let mut hits: Vec<crate::monoprelower::MonoHit> = hit_parts.into_iter().flatten().collect();
-    hits.sort_unstable_by_key(|h| h.func.index());
-    let mut is_hit = vec![false; count];
-    for hit in &hits {
-        let idx = hit.func.index();
-        is_hit[idx] = true;
-        module.funcs[idx].body = None;
-    }
-    let mut pinned_locals: Vec<usize> = Vec::new();
-    let mut pinned_flag = vec![false; count];
-    let mut visited_data = vec![false; module.datas.len()];
-    let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
-    for hit in &hits {
-        if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
-            pin_queue.push_back(sym);
-        }
-        for reloc in &hit.code.relocs {
-            if let CodeTarget::Symbol(sym) = reloc.target {
-                pin_queue.push_back(sym);
-            }
+    let mut pending: Vec<PreoptPending> = pending_parts.into_iter().flatten().collect();
+    pending.sort_unstable_by_key(|p| p.func);
+    let mut raw_hits: Vec<Option<crate::monoprelower::MonoHit>> = (0..count).map(|_| None).collect();
+    let mut raw_hit_count = 0usize;
+    for part in hit_parts {
+        for hit in part {
+            let idx = hit.func.index();
+            raw_hits[idx] = Some(hit);
+            raw_hit_count += 1;
         }
     }
-    while let Some(sym) = pin_queue.pop_front() {
-        match sym {
-            SymbolRef::Func(g) => {
-                let gi = g.index();
-                if gi < count
-                    && !is_hit[gi]
-                    && !pinned_flag[gi]
-                    && module.funcs[gi].linkage == Linkage::Local
-                    && module.funcs[gi].body.is_some()
-                {
-                    pinned_flag[gi] = true;
-                    pinned_locals.push(gi);
-                    module.funcs[gi].linkage = Linkage::Export;
-                }
+    if raw_hit_count == 0 {
+        return PreoptPlan {
+            hits: Vec::new(),
+            pending,
+            pinned_locals: Vec::new(),
+            candidates: candidates.len(),
+            eligible: eligible_total,
+        };
+    }
+    let mut needs_body = vec![false; count];
+    let mut referenced_by_live = vec![false; count];
+    let mut needs_queue: VecDeque<usize> = VecDeque::new();
+    for (idx, function) in module.funcs.iter().enumerate() {
+        if function.body.is_some() && raw_hits[idx].is_none() {
+            needs_body[idx] = true;
+            needs_queue.push_back(idx);
+        }
+    }
+    let maybe_inlinable = |idx: usize, function: &nanorust_ir::Function| -> bool {
+        let Some(body) = &function.body else {
+            return false;
+        };
+        let insts = body.insts.len();
+        let single_local = function.linkage == Linkage::Local && direct_callers[idx] == 1 && !address_taken[idx];
+        match function.inline {
+            InlineHint::Never => false,
+            InlineHint::Always => insts <= PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX,
+            InlineHint::Hint => {
+                let limit = if single_local {
+                    PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX
+                } else {
+                    PREOPT_INLINE_HINT_INSTS_MAX
+                };
+                insts <= limit
             }
-            SymbolRef::Data(d) => {
-                let di = d.index();
-                if di < visited_data.len() && !visited_data[di] {
-                    visited_data[di] = true;
-                    if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
-                        for reloc in relocs {
-                            pin_queue.push_back(reloc.target);
+            InlineHint::None => {
+                let limit = if single_local {
+                    PREOPT_INLINE_SINGLE_OR_ALWAYS_INSTS_MAX
+                } else {
+                    PREOPT_INLINE_NONE_INSTS_MAX
+                };
+                insts <= limit
+            }
+        }
+    };
+    while let Some(u) = needs_queue.pop_front() {
+        if let Some((_, frefs)) = &func_keys[u] {
+            for &sym in frefs {
+                if let SymbolRef::Func(v) = sym {
+                    let vi = v.index();
+                    if vi < count && module.funcs[vi].body.is_some() {
+                        referenced_by_live[vi] = true;
+                        if !needs_body[vi] && maybe_inlinable(vi, &module.funcs[vi]) {
+                            needs_body[vi] = true;
+                            needs_queue.push_back(vi);
                         }
                     }
                 }
             }
         }
     }
-    let pending: Vec<PreoptPending> = pending_parts.into_iter().flatten().collect();
+    let mut stripped = vec![false; count];
+    let mut emit_hit = vec![false; count];
+    let mut keep_queue: VecDeque<usize> = VecDeque::new();
+    for idx in 0..count {
+        if raw_hits[idx].is_some() && !needs_body[idx] {
+            stripped[idx] = true;
+            if module.funcs[idx].linkage != Linkage::Local || data_referenced[idx] || referenced_by_live[idx] {
+                emit_hit[idx] = true;
+                keep_queue.push_back(idx);
+            }
+        }
+    }
+    let mut pinned_locals: Vec<usize> = Vec::new();
+    let mut pinned_flag = vec![false; count];
+    let mut visited_data = vec![false; data_count];
+    let mut pin_queue: VecDeque<SymbolRef> = VecDeque::new();
+    while !keep_queue.is_empty() || !pin_queue.is_empty() {
+        while let Some(idx) = keep_queue.pop_front() {
+            if let Some(hit) = &raw_hits[idx] {
+                if let Some(CodeTarget::Symbol(sym)) = hit.code.personality {
+                    pin_queue.push_back(sym);
+                }
+                for reloc in &hit.code.relocs {
+                    if let CodeTarget::Symbol(sym) = reloc.target {
+                        pin_queue.push_back(sym);
+                    }
+                }
+            }
+        }
+        while let Some(sym) = pin_queue.pop_front() {
+            match sym {
+                SymbolRef::Func(g) => {
+                    let gi = g.index();
+                    if gi >= count {
+                        continue;
+                    }
+                    if stripped[gi] {
+                        if !emit_hit[gi] {
+                            emit_hit[gi] = true;
+                            keep_queue.push_back(gi);
+                        }
+                    } else if !pinned_flag[gi] && module.funcs[gi].linkage == Linkage::Local && module.funcs[gi].body.is_some() {
+                        pinned_flag[gi] = true;
+                        pinned_locals.push(gi);
+                        module.funcs[gi].linkage = Linkage::Export;
+                    }
+                }
+                SymbolRef::Data(d) => {
+                    let di = d.index();
+                    if di < data_count && !visited_data[di] {
+                        visited_data[di] = true;
+                        if let Some(DataInit::Bytes { relocs, .. }) = &module.datas[di].init {
+                            for reloc in relocs {
+                                pin_queue.push_back(reloc.target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (idx, is_stripped) in stripped.iter().enumerate() {
+        if !*is_stripped {
+            continue;
+        }
+        if let Some((_, frefs)) = &func_keys[idx] {
+            for &sym in frefs {
+                if let SymbolRef::Func(g) = sym {
+                    let gi = g.index();
+                    if gi < count
+                        && needs_body[gi]
+                        && direct_callers[gi] >= 2
+                        && !pinned_flag[gi]
+                        && module.funcs[gi].linkage == Linkage::Local
+                        && module.funcs[gi].body.is_some()
+                    {
+                        pinned_flag[gi] = true;
+                        pinned_locals.push(gi);
+                        module.funcs[gi].linkage = Linkage::Export;
+                    }
+                }
+            }
+        }
+    }
+    pinned_locals.sort_unstable();
+    let mut hits: Vec<crate::monoprelower::MonoHit> = Vec::with_capacity(raw_hit_count);
+    for idx in 0..count {
+        if stripped[idx] {
+            module.funcs[idx].body = None;
+            if emit_hit[idx]
+                && let Some(hit) = raw_hits[idx].take()
+            {
+                hits.push(hit);
+            }
+        }
+    }
     PreoptPlan {
         hits,
         pending,

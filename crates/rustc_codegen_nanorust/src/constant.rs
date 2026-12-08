@@ -160,20 +160,20 @@ fn hash_alloc<'tcx>(
 fn alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> String {
     if let Some(found) = mcx.cached_alloc_name(alloc_id) {
         return match found {
-            Some(name) => name,
+            Some(name) => name.to_string(),
             None => format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len()),
         };
     }
     let mut stable = rustc_data_structures::stable_hash::StableHasher::new();
-    let hashed = if hash_alloc(mcx, alloc_id, ALLOC_NAME_DEPTH_MAX, &mut stable) {
+    let hashed: Option<std::sync::Arc<str>> = if hash_alloc(mcx, alloc_id, ALLOC_NAME_DEPTH_MAX, &mut stable) {
         let fingerprint: rustc_data_structures::fingerprint::Fingerprint = stable.finish();
-        Some(format!("{ALLOC_NAME_PREFIX}{}", fingerprint.to_hex()))
+        Some(std::sync::Arc::from(format!("{ALLOC_NAME_PREFIX}{}", fingerprint.to_hex())))
     } else {
         None
     };
     mcx.store_alloc_name(alloc_id, hashed.clone());
     match hashed {
-        Some(name) => name,
+        Some(name) => name.to_string(),
         None => format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len()),
     }
 }
@@ -182,7 +182,11 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
     if let Some(id) = mcx.allocs.get(&alloc_id) {
         return Ok(*id);
     }
-    let name = alloc_name(mcx, alloc_id);
+    let name = if mutability.is_mut() {
+        format!("{ALLOC_NAME_PREFIX}{}m{}", mcx.local_prefix, mcx.allocs.len())
+    } else {
+        alloc_name(mcx, alloc_id)
+    };
     if !mutability.is_mut()
         && let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied()
     {

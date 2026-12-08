@@ -238,10 +238,11 @@ pub struct SharedQueryCache<'tcx> {
     pub erased_tys: ShardedMap<Ty<'tcx>, Ty<'tcx>>,
     pub instantiated_tys: ShardedMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
     pub erased_consts: ShardedMap<rustc_middle::mir::Const<'tcx>, rustc_middle::mir::Const<'tcx>>,
+    pub instantiated_consts: ShardedMap<(ty::GenericArgs<'tcx>, rustc_middle::mir::Const<'tcx>), rustc_middle::mir::Const<'tcx>>,
     pub lang_items: ShardedMap<LangItem, DefId>,
     pub item_names: ShardedMap<DefId, rustc_span::Symbol>,
     pub type_flags: ShardedMap<Ty<'tcx>, u8>,
-    pub alloc_names: ShardedMap<AllocId, Option<String>>,
+    pub alloc_names: ShardedMap<AllocId, Option<std::sync::Arc<str>>>,
     pub discriminants: ShardedMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
     pub struct_tails: ShardedMap<Ty<'tcx>, Ty<'tcx>>,
     pub lockstep_tails: ShardedMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
@@ -274,10 +275,11 @@ pub struct QueryCache<'tcx> {
     pub erased_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub instantiated_tys: FxHashMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
     pub erased_consts: FxHashMap<rustc_middle::mir::Const<'tcx>, rustc_middle::mir::Const<'tcx>>,
+    pub instantiated_consts: FxHashMap<(ty::GenericArgs<'tcx>, rustc_middle::mir::Const<'tcx>), rustc_middle::mir::Const<'tcx>>,
     pub lang_items: FxHashMap<LangItem, DefId>,
     pub item_names: FxHashMap<DefId, rustc_span::Symbol>,
     pub type_flags: FxHashMap<Ty<'tcx>, u8>,
-    pub alloc_names: FxHashMap<AllocId, Option<String>>,
+    pub alloc_names: FxHashMap<AllocId, Option<std::sync::Arc<str>>>,
     pub discriminants: FxHashMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
     pub struct_tails: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub lockstep_tails: FxHashMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
@@ -296,6 +298,13 @@ pub struct QueryCache<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
     pub data_origins: Vec<Option<DataOrigin>>,
+    pub sig_ids: FxHashMap<usize, nanorust_ir::SigId>,
+    pub replay_funcs: Vec<FuncId>,
+    pub replay_datas: Vec<DataId>,
+    pub replay_sigs: Vec<nanorust_ir::SigId>,
+    pub record_func_index: FxHashMap<FuncId, FuncId>,
+    pub record_data_index: FxHashMap<DataId, DataId>,
+    pub record_sig_index: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId>,
 }
 
 #[derive(Clone)]
@@ -368,6 +377,7 @@ impl<'tcx> QueryCache<'tcx> {
         self.fn_sig_info.clear();
         self.instance_mirs.clear();
         self.instantiated_tys.clear();
+        self.instantiated_consts.clear();
         self.lang_items.clear();
         self.item_names.clear();
         self.type_flags.clear();
@@ -496,7 +506,9 @@ pub struct ModuleCx<'tcx> {
     pub done: FxHashSet<TodoItem>,
     pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
     pub data_origins: Vec<Option<DataOrigin>>,
+    pub sig_ids: FxHashMap<usize, nanorust_ir::SigId>,
     pub unwind: bool,
+    pub fast_debug: bool,
     pub base_features: u64,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
     pub mono_hits: Vec<crate::monoprelower::MonoHit>,
@@ -605,6 +617,7 @@ impl<'tcx> ModuleCx<'tcx> {
         let done = std::mem::take(&mut cache.done);
         let func_origins = std::mem::take(&mut cache.func_origins);
         let data_origins = std::mem::take(&mut cache.data_origins);
+        let sig_ids = std::mem::take(&mut cache.sig_ids);
         ModuleCx {
             tcx,
             lcx: LayoutCx(tcx),
@@ -617,7 +630,9 @@ impl<'tcx> ModuleCx<'tcx> {
             done,
             func_origins,
             data_origins,
+            sig_ids,
             unwind: tcx.sess.panic_strategy().unwinds(),
+            fast_debug: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
             base_features,
             precompiled: std::collections::BTreeMap::new(),
             mono_hits: Vec::new(),
@@ -654,6 +669,8 @@ impl<'tcx> ModuleCx<'tcx> {
         cache.func_origins.clear();
         cache.data_origins = self.data_origins;
         cache.data_origins.clear();
+        cache.sig_ids = self.sig_ids;
+        cache.sig_ids.clear();
         cache
     }
 
@@ -708,33 +725,51 @@ impl<'tcx> ModuleCx<'tcx> {
         let Some(cached) = cached else {
             return Ok(false);
         };
-        let mut func_map = Vec::with_capacity(cached.funcs.len());
-        for origin in &cached.funcs {
-            let mapped = match origin {
-                FuncOrigin::Instance(callee) => self.get_func(*callee)?,
-                FuncOrigin::Lib { name, sig } => {
-                    let id = self.declare_func(name, sig.clone(), Linkage::Import, Visibility::Default)?;
-                    self.set_func_origin(id, origin.clone());
-                    id
-                }
-            };
-            func_map.push(mapped);
+        let (mut func_map, mut data_map, mut sig_map) = {
+            let mut c = self.cache.borrow_mut();
+            (
+                std::mem::take(&mut c.replay_funcs),
+                std::mem::take(&mut c.replay_datas),
+                std::mem::take(&mut c.replay_sigs),
+            )
+        };
+        func_map.clear();
+        data_map.clear();
+        sig_map.clear();
+        let res = (|| -> R<()> {
+            for origin in &cached.funcs {
+                let mapped = match origin {
+                    FuncOrigin::Instance(callee) => self.get_func(*callee)?,
+                    FuncOrigin::Lib { name, sig } => {
+                        let id = self.declare_func(name, sig.clone(), Linkage::Import, Visibility::Default)?;
+                        self.set_func_origin(id, origin.clone());
+                        id
+                    }
+                };
+                func_map.push(mapped);
+            }
+            for origin in &cached.datas {
+                let mapped = match *origin {
+                    DataOrigin::Alloc(alloc_id, mutability) => crate::constant::data_for_alloc(self, alloc_id, mutability)?,
+                    DataOrigin::Static(def_id) => crate::constant::data_for_static(self, def_id)?,
+                };
+                data_map.push(mapped);
+            }
+            for sig in &cached.sigs {
+                sig_map.push(self.module.add_sig(sig.clone()));
+            }
+            let mut body = cached.body.clone();
+            remap_body_ids(&mut body, &func_map, &data_map, &sig_map);
+            self.module.funcs[func.index()].body = Some(body);
+            Ok(())
+        })();
+        {
+            let mut c = self.cache.borrow_mut();
+            c.replay_funcs = func_map;
+            c.replay_datas = data_map;
+            c.replay_sigs = sig_map;
         }
-        let mut data_map = Vec::with_capacity(cached.datas.len());
-        for origin in &cached.datas {
-            let mapped = match *origin {
-                DataOrigin::Alloc(alloc_id, mutability) => crate::constant::data_for_alloc(self, alloc_id, mutability)?,
-                DataOrigin::Static(def_id) => crate::constant::data_for_static(self, def_id)?,
-            };
-            data_map.push(mapped);
-        }
-        let mut sig_map = Vec::with_capacity(cached.sigs.len());
-        for sig in &cached.sigs {
-            sig_map.push(self.module.add_sig(sig.clone()));
-        }
-        let mut body = cached.body.clone();
-        remap_body_ids(&mut body, &func_map, &data_map, &sig_map);
-        self.module.funcs[func.index()].body = Some(body);
+        res?;
         Ok(true)
     }
 
@@ -749,9 +784,10 @@ impl<'tcx> ModuleCx<'tcx> {
             return;
         };
         let mut body = orig_body.clone();
-        let mut func_index: FxHashMap<FuncId, FuncId> = FxHashMap::default();
-        let mut data_index: FxHashMap<DataId, DataId> = FxHashMap::default();
-        let mut sig_index: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId> = FxHashMap::default();
+        let mut c = self.cache.borrow_mut();
+        c.record_func_index.clear();
+        c.record_data_index.clear();
+        c.record_sig_index.clear();
         let mut funcs: Vec<FuncOrigin<'tcx>> = Vec::new();
         let mut datas: Vec<DataOrigin> = Vec::new();
         let mut sigs: Vec<Signature> = Vec::new();
@@ -767,12 +803,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     callee: nanorust_ir::Callee::Direct(id),
                     ..
                 } => {
-                    if let Some(&mapped) = func_index.get(id) {
+                    if let Some(&mapped) = c.record_func_index.get(id) {
                         *id = mapped;
                     } else if let Some(origin) = self.func_origins.get(id.index()).and_then(Option::as_ref) {
                         let mapped = FuncId::new(funcs.len());
                         funcs.push(origin.clone());
-                        func_index.insert(*id, mapped);
+                        c.record_func_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
                         ok = false;
@@ -787,22 +823,22 @@ impl<'tcx> ModuleCx<'tcx> {
                     callee: nanorust_ir::Callee::Indirect(sig_id),
                     ..
                 } => {
-                    if let Some(&mapped) = sig_index.get(sig_id) {
+                    if let Some(&mapped) = c.record_sig_index.get(sig_id) {
                         *sig_id = mapped;
                     } else {
                         let mapped = nanorust_ir::SigId::new(sigs.len());
                         sigs.push(self.module.sig(*sig_id).clone());
-                        sig_index.insert(*sig_id, mapped);
+                        c.record_sig_index.insert(*sig_id, mapped);
                         *sig_id = mapped;
                     }
                 }
                 nanorust_ir::InstData::DataAddr { data: id, .. } | nanorust_ir::InstData::TlsAddr { data: id } => {
-                    if let Some(&mapped) = data_index.get(id) {
+                    if let Some(&mapped) = c.record_data_index.get(id) {
                         *id = mapped;
                     } else if let Some(&origin) = self.data_origins.get(id.index()).and_then(Option::as_ref) {
                         let mapped = DataId::new(datas.len());
                         datas.push(origin);
-                        data_index.insert(*id, mapped);
+                        c.record_data_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
                         ok = false;
@@ -812,6 +848,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 _ => {}
             }
         }
+        drop(c);
         if ok {
             cache
                 .bodies
@@ -1331,7 +1368,7 @@ impl<'tcx> ModuleCx<'tcx> {
         tails
     }
 
-    pub fn cached_alloc_name(&self, alloc_id: AllocId) -> Option<Option<String>> {
+    pub fn cached_alloc_name(&self, alloc_id: AllocId) -> Option<Option<std::sync::Arc<str>>> {
         if let Some(found) = self.cache.borrow().alloc_names.get(&alloc_id) {
             return Some(found.clone());
         }
@@ -1344,7 +1381,7 @@ impl<'tcx> ModuleCx<'tcx> {
         None
     }
 
-    pub fn store_alloc_name(&self, alloc_id: AllocId, name: Option<String>) {
+    pub fn store_alloc_name(&self, alloc_id: AllocId, name: Option<std::sync::Arc<str>>) {
         if let Some(shared) = &self.shared {
             shared.alloc_names.insert(alloc_id, name.clone());
         }
@@ -1444,6 +1481,31 @@ impl<'tcx> ModuleCx<'tcx> {
         slot
     }
 
+    pub fn instantiate_const(&self, instance: Instance<'tcx>, value: rustc_middle::mir::Const<'tcx>) -> rustc_middle::mir::Const<'tcx> {
+        let key = (instance.args, value);
+        if let Some(&cached) = self.cache.borrow().instantiated_consts.get(&key) {
+            return cached;
+        }
+        if let Some(shared) = &self.shared
+            && let Some(cached) = shared.instantiated_consts.get(&key)
+        {
+            self.cache.borrow_mut().instantiated_consts.insert(key, cached);
+            return cached;
+        }
+        let result = query(|| {
+            instance.instantiate_mir_and_normalize_erasing_regions(
+                self.tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                ty::EarlyBinder::bind(self.tcx, value),
+            )
+        });
+        if let Some(shared) = &self.shared {
+            shared.instantiated_consts.insert(key, result);
+        }
+        self.cache.borrow_mut().instantiated_consts.insert(key, result);
+        result
+    }
+
     pub fn signature_of(&self, fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>) -> R<Signature> {
         let key = fn_abi as *const FnAbi<'tcx, Ty<'tcx>> as usize;
         if let Some(sig) = self.cache.borrow().signatures.get(&key) {
@@ -1461,6 +1523,17 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         self.cache.borrow_mut().signatures.insert(key, sig.clone());
         Ok(sig)
+    }
+
+    pub fn intern_sig_of(&mut self, fn_abi: &'tcx FnAbi<'tcx, Ty<'tcx>>) -> R<nanorust_ir::SigId> {
+        let key = fn_abi as *const FnAbi<'tcx, Ty<'tcx>> as usize;
+        if let Some(&id) = self.sig_ids.get(&key) {
+            return Ok(id);
+        }
+        let sig = self.signature_of(fn_abi)?;
+        let id = self.module.add_sig(sig);
+        self.sig_ids.insert(key, id);
+        Ok(id)
     }
 
     pub fn declare_func(&mut self, name: &str, sig: Signature, linkage: Linkage, visibility: Visibility) -> R<FuncId> {
@@ -1632,6 +1705,7 @@ impl<'tcx> ModuleCx<'tcx> {
     pub fn lower_items(&mut self, items: &[(MonoItem<'tcx>, MonoItemData)], primary: bool) -> R<()> {
         self.instances.reserve(items.len());
         self.names.reserve(items.len());
+        self.module.funcs.reserve(items.len());
         self.module.funcs.reserve(items.len());
         let mut naked: Vec<usize> = Vec::new();
         let mono_cfg = self.mono_prelower.take();

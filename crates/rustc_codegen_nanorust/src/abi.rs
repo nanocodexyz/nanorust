@@ -704,15 +704,14 @@ pub fn lower_call<'tcx>(
                     return Err(e);
                 }
             };
-            let sig = match fx.mcx.signature_of(fn_abi) {
-                Ok(sig) => sig,
+            let sig_id = match fx.mcx.intern_sig_of(fn_abi) {
+                Ok(id) => id,
                 Err(e) => {
                     fx.call_values = values;
                     return Err(e);
                 }
             };
-            let (buf, len, heap) = return_types_inline(&sig.returns);
-            let sig_id = fx.mcx.module.add_sig(sig);
+            let (buf, len, heap) = return_types_inline(&fx.mcx.module.sig(sig_id).returns);
             (Callee::Indirect(sig_id), Some(method), Some(data), buf, len, heap)
         }
         Some(instance) if fn_abi.c_variadic => {
@@ -724,15 +723,14 @@ pub fn lower_call<'tcx>(
                 }
             };
             let pointer = fx.b.func_addr(func);
-            let sig = match fx.mcx.signature_of(fn_abi) {
-                Ok(sig) => sig,
+            let sig_id = match fx.mcx.intern_sig_of(fn_abi) {
+                Ok(id) => id,
                 Err(e) => {
                     fx.call_values = values;
                     return Err(e);
                 }
             };
-            let (buf, len, heap) = return_types_inline(&sig.returns);
-            let sig_id = fx.mcx.module.add_sig(sig);
+            let (buf, len, heap) = return_types_inline(&fx.mcx.module.sig(sig_id).returns);
             (Callee::Indirect(sig_id), Some(pointer), None, buf, len, heap)
         }
         Some(instance) => {
@@ -754,15 +752,14 @@ pub fn lower_call<'tcx>(
                     return Err(e);
                 }
             };
-            let sig = match fx.mcx.signature_of(fn_abi) {
-                Ok(sig) => sig,
+            let sig_id = match fx.mcx.intern_sig_of(fn_abi) {
+                Ok(id) => id,
                 Err(e) => {
                     fx.call_values = values;
                     return Err(e);
                 }
             };
-            let (buf, len, heap) = return_types_inline(&sig.returns);
-            let sig_id = fx.mcx.module.add_sig(sig);
+            let (buf, len, heap) = return_types_inline(&fx.mcx.module.sig(sig_id).returns);
             (Callee::Indirect(sig_id), Some(pointer), None, buf, len, heap)
         }
     };

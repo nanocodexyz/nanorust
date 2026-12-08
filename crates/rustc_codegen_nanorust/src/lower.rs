@@ -194,28 +194,33 @@ fn is_pure_zst_rvalue(rvalue: &Rvalue<'_>) -> bool {
     }
 }
 
-fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>) {
+fn compute_cold_blocks<'tcx>(mir: &Body<'tcx>, reachable: &[bool], cold: &mut Vec<bool>, fast_debug: bool) {
     let count = mir.basic_blocks.len();
     cold.clear();
     cold.resize(count, false);
+    let mut any_cold = false;
     for (bb, data) in mir.basic_blocks.iter_enumerated() {
         let index = bb.index();
         if !reachable[index] || data.is_cleanup {
             cold[index] = true;
+            any_cold = true;
             continue;
         }
-        let is_cold_term = matches!(
-            &data.terminator().kind,
-            TerminatorKind::Unreachable
-                | TerminatorKind::UnwindResume
-                | TerminatorKind::UnwindTerminate(_)
-                | TerminatorKind::Call { target: None, .. }
-        );
-        if is_cold_term && index != 0 {
-            cold[index] = true;
+        if !fast_debug {
+            let is_cold_term = matches!(
+                &data.terminator().kind,
+                TerminatorKind::Unreachable
+                    | TerminatorKind::UnwindResume
+                    | TerminatorKind::UnwindTerminate(_)
+                    | TerminatorKind::Call { target: None, .. }
+            );
+            if is_cold_term && index != 0 {
+                cold[index] = true;
+                any_cold = true;
+            }
         }
     }
-    if count <= 1 {
+    if fast_debug || count <= 1 || !any_cold {
         return;
     }
     for _ in 0..count {
@@ -592,13 +597,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if !value.has_type_flags(INSTANTIATE_FLAGS) {
             self.mcx.erase_const(value)
         } else {
-            crate::module::query(|| {
-                self.instance.instantiate_mir_and_normalize_erasing_regions(
-                    self.tcx,
-                    ty::TypingEnv::fully_monomorphized(),
-                    ty::EarlyBinder::bind(self.tcx, value),
-                )
-            })
+            self.mcx.instantiate_const(self.instance, value)
         }
     }
 
@@ -830,7 +829,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         prelude_res?;
         let start = self.block(START_BLOCK);
         self.b.jump(start, &[]);
-        compute_cold_blocks(mir, reachable, cold);
+        compute_cold_blocks(mir, reachable, cold, self.mcx.fast_debug);
         for (bb, data) in mir.basic_blocks.iter_enumerated() {
             if !reachable[bb.index()] {
                 continue;
