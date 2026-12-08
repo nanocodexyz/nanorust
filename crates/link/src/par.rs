@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const THREADS_MAX: usize = 128;
 
-pub const INPUT_BYTES_PER_THREAD: u64 = 2 << 20;
+pub const INPUT_BYTES_PER_THREAD: u64 = 512 << 10;
 
 const SPIN_ITERS: usize = 1024;
 

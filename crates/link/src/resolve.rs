@@ -146,11 +146,16 @@ const EMPTY_RESOLVE: ResolveState = ResolveState {
     flags: 0,
 };
 
+#[derive(Clone, Copy)]
+struct ShardEntry<'a> {
+    hash: u64,
+    name: &'a [u8],
+    version: &'a [u8],
+}
+
 struct Shard<'a> {
     slots: Vec<u64>,
-    names: Vec<&'a [u8]>,
-    versions: Vec<&'a [u8]>,
-    hashes: Vec<u64>,
+    entries: Vec<ShardEntry<'a>>,
     meta: Vec<ShardMeta>,
     res: Vec<ResolveState>,
     touched: Vec<u32>,
@@ -166,9 +171,7 @@ impl<'a> Shard<'a> {
         let slots = (initial * 2).max(PROBE_SLOTS_MIN).next_power_of_two();
         Shard {
             slots: vec![0; slots],
-            names: Vec::with_capacity(initial),
-            versions: Vec::with_capacity(initial),
-            hashes: Vec::with_capacity(initial),
+            entries: Vec::with_capacity(initial),
             meta: Vec::with_capacity(initial),
             res: Vec::new(),
             touched: Vec::new(),
@@ -183,16 +186,17 @@ impl<'a> Shard<'a> {
         let new_len = self.slots.len() * 2;
         let mask = new_len - 1;
         let mut slots = vec![0u64; new_len];
-        for (id, &hash) in self.hashes.iter().enumerate() {
-            let mut slot = hash as usize & mask;
+        for (id, entry) in self.entries.iter().enumerate() {
+            let mut slot = entry.hash as usize & mask;
             while slots[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            slots[slot] = (hash & !0xffff_ffff) | (id as u64 + 1);
+            slots[slot] = (entry.hash & !0xffff_ffff) | (id as u64 + 1);
         }
         self.slots = slots;
     }
 
+    #[inline]
     fn find(&self, hash: u64, name: &[u8], version: &[u8]) -> Result<u32, usize> {
         let tag = hash & !0xffff_ffff;
         let mask = self.slots.len() - 1;
@@ -204,7 +208,8 @@ impl<'a> Shard<'a> {
             }
             if (value & !0xffff_ffff) == tag {
                 let id = (value as u32 - 1) as usize;
-                if self.hashes[id] == hash && self.names[id] == name && self.versions[id] == version {
+                let entry = self.entries[id];
+                if entry.hash == hash && entry.name == name && entry.version == version {
                     return Ok(id as u32);
                 }
             }
@@ -212,11 +217,12 @@ impl<'a> Shard<'a> {
         }
     }
 
+    #[inline]
     fn intern(&mut self, hash: u64, name: &'a [u8], version: &'a [u8]) -> u32 {
         match self.find(hash, name, version) {
             Ok(id) => id,
             Err(mut slot) => {
-                if (self.names.len() + 1) * 2 > self.slots.len() {
+                if (self.entries.len() + 1) * 2 > self.slots.len() {
                     self.grow();
                     let mask = self.slots.len() - 1;
                     slot = hash as usize & mask;
@@ -224,11 +230,9 @@ impl<'a> Shard<'a> {
                         slot = (slot + 1) & mask;
                     }
                 }
-                let id = self.names.len() as u32;
+                let id = self.entries.len() as u32;
                 self.slots[slot] = (hash & !0xffff_ffff) | (id as u64 + 1);
-                self.names.push(name);
-                self.versions.push(version);
-                self.hashes.push(hash);
+                self.entries.push(ShardEntry { hash, name, version });
                 self.meta.push(ShardMeta {
                     provider: NONE,
                     provider_symbol: NONE,
@@ -242,7 +246,7 @@ impl<'a> Shard<'a> {
     }
 
     fn reset_resolution(&mut self) {
-        let count = self.names.len();
+        let count = self.entries.len();
         self.res.clear();
         self.res.resize(count, EMPTY_RESOLVE);
     }
@@ -286,9 +290,7 @@ type ArchiveMembers<'a> = Option<Result<PreRead<'a>, LinkError>>;
 
 pub struct LookupShard<'a> {
     slots: Vec<u64>,
-    names: Vec<&'a [u8]>,
-    versions: Vec<&'a [u8]>,
-    hashes: Vec<u64>,
+    entries: Vec<ShardEntry<'a>>,
 }
 
 pub struct Linker<'a> {
@@ -511,7 +513,8 @@ impl<'a> Linker<'a> {
             }
             if (value & !0xffff_ffff) == tag {
                 let id = (value as u32 - 1) as usize;
-                if table.hashes[id] == hash && table.names[id] == name && table.versions[id].is_empty() {
+                let entry = table.entries[id];
+                if entry.hash == hash && entry.name == name && entry.version.is_empty() {
                     return Some(self.bases[shard] + id as u32);
                 }
             }
@@ -1170,7 +1173,7 @@ impl<'a> Linker<'a> {
                 let base_file = self.sources.len() as u32;
                 let lazy_archives = &self.lazy_archives;
                 let archive_paths = &self.archive_paths;
-                let mut loaded: Vec<LoadedLazy<'a>> = crate::par::map(lazy_next.len(), |index| {
+                let mut loaded: Vec<LoadedLazy<'a>> = crate::par::map_unit(lazy_next.len(), |index| {
                     let (lazy_idx, offset) = lazy_next[index];
                     let lazy = &lazy_archives[lazy_idx as usize];
                     let file_id = base_file + index as u32;
@@ -1299,7 +1302,7 @@ impl<'a> Linker<'a> {
                             let id = shard.intern(entry.hash, entry.name, entry.version);
                             *slot = id;
                             if id as usize >= shard.res.len() {
-                                shard.res.resize(shard.names.len(), EMPTY_RESOLVE);
+                                shard.res.resize(shard.entries.len(), EMPTY_RESOLVE);
                             }
                             let state = &mut shard.res[id as usize];
                             if entry.kind & ENTRY_DEFINED != 0 {
@@ -1490,7 +1493,7 @@ impl<'a> Linker<'a> {
                 }
             }
         }
-        for id in 0..shard.names.len() {
+        for id in 0..shard.entries.len() {
             let state = shard.res[id];
             let meta = shard.meta[id];
             let provider = meta.provider;
@@ -1530,10 +1533,11 @@ impl<'a> Linker<'a> {
         crate::par::for_each_mut(&mut shards, |shard_index, shard| {
             self.final_pass(shard_index, shard, &parsed, &ids, &live_files)
         });
-        if let Some((id, first, second)) = shards
-            .iter()
-            .find_map(|shard| shard.duplicate.map(|(id, first, second)| (shard.names[id as usize], first, second)))
-        {
+        if let Some((id, first, second)) = shards.iter().find_map(|shard| {
+            shard
+                .duplicate
+                .map(|(id, first, second)| (shard.entries[id as usize].name, first, second))
+        }) {
             return Err(LinkError::Duplicate(format!(
                 "{} in {} and {}",
                 String::from_utf8_lossy(id),
@@ -1552,14 +1556,14 @@ impl<'a> Linker<'a> {
         let mut total = 0u32;
         for shard in &shards {
             bases.push(total);
-            total += shard.names.len() as u32;
+            total += shard.entries.len() as u32;
         }
         let mut symbols: Vec<MaybeUninit<Symbol<'a>>> = Vec::with_capacity(total as usize);
         symbols.resize_with(total as usize, MaybeUninit::uninit);
         let mut slices: Vec<(usize, &mut [MaybeUninit<Symbol<'a>>])> = Vec::with_capacity(SHARDS);
         let mut rest: &mut [MaybeUninit<Symbol<'a>>] = &mut symbols;
         for (shard_index, shard) in shards.iter().enumerate() {
-            let (mine, tail) = rest.split_at_mut(shard.names.len());
+            let (mine, tail) = rest.split_at_mut(shard.entries.len());
             slices.push((shard_index, mine));
             rest = tail;
         }
@@ -1603,9 +1607,10 @@ impl<'a> Linker<'a> {
                 if matches!(state, State::Defined { .. }) && meta.bits & (META_DSO_REF | META_SHARED_DEFINED) != 0 {
                     flags |= EXPORT;
                 }
+                let entry = shard.entries[id];
                 slot.write(Symbol {
-                    name: shard.names[id],
-                    version: shard.versions[id],
+                    name: entry.name,
+                    version: entry.version,
                     state,
                     flags,
                 });
@@ -1638,9 +1643,7 @@ impl<'a> Linker<'a> {
             .into_iter()
             .map(|shard| LookupShard {
                 slots: shard.slots,
-                names: shard.names,
-                versions: shard.versions,
-                hashes: shard.hashes,
+                entries: shard.entries,
             })
             .collect();
         Ok(())

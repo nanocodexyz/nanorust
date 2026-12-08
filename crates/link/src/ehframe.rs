@@ -139,14 +139,14 @@ impl EhFrame {
     }
 }
 
-pub fn drop_folded(frames: &mut [EhFrame], folded: &[Vec<u64>]) {
+pub fn drop_folded(frames: &mut [EhFrame], icf: &crate::icf::IcfMap) {
+    if icf.folded.is_empty() {
+        return;
+    }
     crate::par::for_each_mut(frames, |_, frame| {
-        let object_folded = &folded[frame.object as usize];
-        if object_folded.is_empty() {
-            return;
-        }
+        let obj = frame.object;
         for record in &mut frame.records {
-            if record.cie == NONE || (record.live && record.target != NONE && object_folded[record.target as usize] != u64::MAX) {
+            if record.cie == NONE || (record.live && record.target != NONE && icf.is_folded(obj, record.target)) {
                 record.live = false;
             }
         }
