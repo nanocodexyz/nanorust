@@ -1,4 +1,4 @@
-use crate::FxBuild;
+use crate::{DataTable, FxBuild};
 use nanorust_fncache::{Key, StreamDigest};
 use nanorust_ir::{Body, Callee, Data, DataId, DataInit, FuncId, Function, InstData, Linkage, SymbolRef, Visibility};
 use std::hash::{Hash, Hasher};
@@ -165,14 +165,14 @@ fn resolve_sym(target: SymbolRef, func_alias: &[FuncId], data_alias: &[DataId]) 
     }
 }
 
-fn is_dedupable_rodata(data: &Data, live: bool, pinned: bool) -> bool {
+fn is_dedupable_rodata(data: &Data, linkage: Linkage, live: bool, pinned: bool) -> bool {
     if !live || pinned {
         return false;
     }
     if data.mutable || data.tls || data.section.is_some() {
         return false;
     }
-    if data.linkage != Linkage::Local || data.visibility != Visibility::Hidden && data.visibility != Visibility::Default {
+    if linkage != Linkage::Local || data.visibility != Visibility::Hidden && data.visibility != Visibility::Default {
         return false;
     }
     if !data.name.starts_with(ALLOC_NAME_PREFIX) {
@@ -181,11 +181,12 @@ fn is_dedupable_rodata(data: &Data, live: bool, pinned: bool) -> bool {
     data.init.is_some()
 }
 
-fn hash_data_canonical(data: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+fn hash_data_base(data: &Data, linkage: Linkage) -> (Key, bool) {
     let mut sink = StreamDigest::new();
-    sink.u8(data.linkage as u8);
+    sink.u8(linkage as u8);
     sink.u8(data.visibility as u8);
     sink.u32(data.align);
+    let mut has_relocs = false;
     match &data.init {
         None => sink.u8(0),
         Some(DataInit::Zeros(len)) => {
@@ -197,27 +198,40 @@ fn hash_data_canonical(data: &Data, func_alias: &[FuncId], data_alias: &[DataId]
             sink.u64(bytes.len() as u64);
             sink.write(bytes);
             sink.u64(relocs.len() as u64);
-            for reloc in relocs {
-                sink.u32(reloc.offset);
-                sink.u64(reloc.addend as u64);
-                match resolve_sym(reloc.target, func_alias, data_alias) {
-                    SymbolRef::Func(f) => {
-                        sink.u8(0);
-                        sink.u32(f.0);
-                    }
-                    SymbolRef::Data(d) => {
-                        sink.u8(1);
-                        sink.u32(d.0);
-                    }
-                }
+            has_relocs = !relocs.is_empty();
+        }
+    }
+    (sink.finish_key(), has_relocs)
+}
+
+fn hash_data_with_base(base: Key, data: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+    let Some(DataInit::Bytes { relocs, .. }) = &data.init else {
+        return base;
+    };
+    if relocs.is_empty() {
+        return base;
+    }
+    let mut sink = StreamDigest::new();
+    sink.write(&base.to_bytes());
+    for reloc in relocs {
+        sink.u32(reloc.offset);
+        sink.u64(reloc.addend as u64);
+        match resolve_sym(reloc.target, func_alias, data_alias) {
+            SymbolRef::Func(f) => {
+                sink.u8(0);
+                sink.u32(f.0);
+            }
+            SymbolRef::Data(d) => {
+                sink.u8(1);
+                sink.u32(d.0);
             }
         }
     }
     sink.finish_key()
 }
 
-fn data_equal_canonical(a: &Data, b: &Data, func_alias: &[FuncId], data_alias: &[DataId]) -> bool {
-    if a.linkage != b.linkage || a.visibility != b.visibility || a.align != b.align {
+fn data_equal_canonical(a: &Data, a_linkage: Linkage, b: &Data, b_linkage: Linkage, func_alias: &[FuncId], data_alias: &[DataId]) -> bool {
+    if a_linkage != b_linkage || a.visibility != b.visibility || a.align != b.align {
         return false;
     }
     match (&a.init, &b.init) {
@@ -310,7 +324,9 @@ fn build_func_image_callers(func_infos: &[Option<FuncDedupInfo<'_>>], live_funcs
 
 #[allow(clippy::too_many_arguments)]
 fn dedup_rodata(
-    datas: &[Data],
+    datas: &DataTable<'_>,
+    base_hashes: &[Option<(Key, bool)>],
+    only_relocs: bool,
     live_datas: &mut [bool],
     pinned_datas: &[bool],
     func_alias: &[FuncId],
@@ -320,13 +336,24 @@ fn dedup_rodata(
     reps: &mut Vec<u32>,
 ) -> u32 {
     let mut total_merged = 0u32;
-    for _ in 0..RODATA_ROUNDS_MAX {
+    for round in 0..RODATA_ROUNDS_MAX {
+        let skip_plain = only_relocs || round > 0;
         entries.clear();
-        for (idx, data) in datas.iter().enumerate() {
-            if !is_dedupable_rodata(data, live_datas[idx], pinned_datas[idx]) {
+        for idx in 0..datas.len() {
+            if !live_datas[idx] || pinned_datas[idx] {
                 continue;
             }
-            let key = hash_data_canonical(data, func_alias, data_alias);
+            let Some((base, has_relocs)) = base_hashes[idx] else {
+                continue;
+            };
+            if skip_plain && !has_relocs {
+                continue;
+            }
+            let key = if has_relocs {
+                hash_data_with_base(base, datas.get(idx), func_alias, data_alias)
+            } else {
+                base
+            };
             entries.push((key, idx as u32));
         }
         if entries.len() < 2 {
@@ -348,7 +375,15 @@ fn dedup_rodata(
                     let mut merged_into = None;
                     for &rep_u32 in reps.iter() {
                         let rep = rep_u32 as usize;
-                        if data_equal_canonical(&datas[rep], &datas[cand], func_alias, data_alias) && !image_callers.intersects(rep, cand) {
+                        if data_equal_canonical(
+                            datas.get(rep),
+                            datas.linkage(rep),
+                            datas.get(cand),
+                            datas.linkage(cand),
+                            func_alias,
+                            data_alias,
+                        ) && !image_callers.intersects(rep, cand)
+                        {
                             merged_into = Some(rep);
                             break;
                         }
@@ -378,7 +413,7 @@ fn dedup_rodata(
 
 fn compute_func_addr_taken(
     funcs_len: usize,
-    datas: &[Data],
+    datas: &DataTable<'_>,
     live_datas: &[bool],
     func_infos: &[Option<FuncDedupInfo<'_>>],
     live_funcs: &[bool],
@@ -396,11 +431,11 @@ fn compute_func_addr_taken(
             }
         }
     }
-    for (idx, data) in datas.iter().enumerate() {
-        if !live_datas[idx] {
+    for (idx, &live) in live_datas.iter().enumerate().take(datas.len()) {
+        if !live {
             continue;
         }
-        if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
+        if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(idx).init {
             for reloc in relocs {
                 if let SymbolRef::Func(f) = reloc.target {
                     addr_taken[f.index()] = true;
@@ -411,7 +446,7 @@ fn compute_func_addr_taken(
     addr_taken
 }
 
-fn hash_func_canonical(func: &Function, info: &FuncDedupInfo<'_>, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
+fn hash_func_canonical(self_idx: u32, func: &Function, info: &FuncDedupInfo<'_>, func_alias: &[FuncId], data_alias: &[DataId]) -> Key {
     let mut sink = StreamDigest::new();
     sink.write(&info.body_hash.to_bytes());
     sink.u8(func.linkage as u8);
@@ -423,6 +458,9 @@ fn hash_func_canonical(func: &Function, info: &FuncDedupInfo<'_>, func_alias: &[
     for (&sym, &taken) in info.refs.iter().zip(info.addr_taken.iter()) {
         sink.u8(u8::from(taken));
         match resolve_sym(sym, func_alias, data_alias) {
+            SymbolRef::Func(f) if f.0 == self_idx => {
+                sink.u8(2);
+            }
             SymbolRef::Func(f) => {
                 sink.u8(0);
                 sink.u32(f.0);
@@ -436,9 +474,12 @@ fn hash_func_canonical(func: &Function, info: &FuncDedupInfo<'_>, func_alias: &[
     sink.finish_key()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn funcs_equal_canonical(
+    a_self: u32,
     a_fn: &Function,
     a_info: &FuncDedupInfo<'_>,
+    b_self: u32,
     b_fn: &Function,
     b_info: &FuncDedupInfo<'_>,
     func_alias: &[FuncId],
@@ -462,8 +503,18 @@ fn funcs_equal_canonical(
         if a_info.addr_taken[i] != b_info.addr_taken[i] {
             return false;
         }
-        if resolve_sym(a_info.refs[i], func_alias, data_alias) != resolve_sym(b_info.refs[i], func_alias, data_alias) {
-            return false;
+        let ra = resolve_sym(a_info.refs[i], func_alias, data_alias);
+        let rb = resolve_sym(b_info.refs[i], func_alias, data_alias);
+        match (ra, rb) {
+            (SymbolRef::Func(fa), SymbolRef::Func(fb)) => {
+                let a_is_self = fa.0 == a_self;
+                let b_is_self = fb.0 == b_self;
+                if a_is_self != b_is_self || (!a_is_self && fa != fb) {
+                    return false;
+                }
+            }
+            _ if ra != rb => return false,
+            _ => {}
         }
     }
     true
@@ -496,7 +547,7 @@ fn dedup_funcs(
             let Some(info) = info.as_ref() else {
                 continue;
             };
-            let key = hash_func_canonical(&funcs[idx], info, func_alias, data_alias);
+            let key = hash_func_canonical(idx as u32, &funcs[idx], info, func_alias, data_alias);
             entries.push((key, idx as u32));
         }
         if entries.len() < 2 {
@@ -533,7 +584,16 @@ fn dedup_funcs(
                     for &rep_u32 in reps.iter() {
                         let rep = rep_u32 as usize;
                         let rep_info = func_infos[rep].as_ref().expect("dedup rep has info");
-                        if !funcs_equal_canonical(&funcs[rep], rep_info, &funcs[cand], cand_info, func_alias, data_alias) {
+                        if !funcs_equal_canonical(
+                            rep_u32,
+                            &funcs[rep],
+                            rep_info,
+                            cand_u32,
+                            &funcs[cand],
+                            cand_info,
+                            func_alias,
+                            data_alias,
+                        ) {
                             continue;
                         }
                         if image_callers.intersects(rep, cand) {
@@ -591,7 +651,7 @@ pub(crate) fn rewrite_body_symbols(body: &mut Body, func_alias: &[FuncId], data_
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn deduplicate(
     funcs: &[Function],
-    datas: &mut [Data],
+    datas: &DataTable<'_>,
     func_infos: &[Option<FuncDedupInfo<'_>>],
     live_funcs: &mut [bool],
     pinned_funcs: &[bool],
@@ -606,13 +666,27 @@ pub(crate) fn deduplicate(
     let mut func_callers = build_func_image_callers(func_infos, live_funcs);
     let addr_taken = compute_func_addr_taken(funcs.len(), datas, live_datas, func_infos, live_funcs);
 
+    let data_base_hashes: Vec<Option<(Key, bool)>> = (0..datas.len())
+        .map(|idx| {
+            let data = datas.get(idx);
+            let linkage = datas.linkage(idx);
+            if is_dedupable_rodata(data, linkage, live_datas[idx], pinned_datas[idx]) {
+                Some(hash_data_base(data, linkage))
+            } else {
+                None
+            }
+        })
+        .collect();
+
     let mut entries: Vec<(Key, u32)> = Vec::new();
     let mut reps: Vec<u32> = Vec::new();
     let mut bucket: Vec<u32> = Vec::new();
 
-    for _outer in 0..OUTER_ROUNDS_MAX {
+    for outer in 0..OUTER_ROUNDS_MAX {
         let r = dedup_rodata(
             datas,
+            &data_base_hashes,
+            outer > 0,
             live_datas,
             pinned_datas,
             &func_alias,
@@ -638,19 +712,6 @@ pub(crate) fn deduplicate(
         stats.funcs_merged += f;
         if r == 0 && f == 0 {
             break;
-        }
-    }
-
-    if stats.rodata_merged > 0 || stats.funcs_merged > 0 {
-        for (idx, data) in datas.iter_mut().enumerate() {
-            if !live_datas[idx] {
-                continue;
-            }
-            if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
-                for reloc in relocs.iter_mut() {
-                    reloc.target = resolve_sym(reloc.target, &func_alias, &data_alias);
-                }
-            }
         }
     }
 

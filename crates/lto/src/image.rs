@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const IMAGE_MAGIC: &[u8; 8] = b"NRLTOIMG";
-pub const IMAGE_VERSION: u32 = 7;
+pub const IMAGE_VERSION: u32 = 8;
 pub const CHUNK_ITEMS: usize = 512;
 pub const EMPTY_SLOT: u32 = u32::MAX;
 const DATA_TAG: u32 = 1 << 31;
@@ -130,6 +130,7 @@ pub struct Image {
     pub names: Vec<u32>,
     pub(crate) inline_sigs: Vec<Signature>,
     pub(crate) inline_bodies: Vec<ThinSummary>,
+    pub(crate) inline_body_bytes: Vec<u8>,
 }
 
 impl Image {
@@ -251,10 +252,10 @@ pub fn summarize(
     let datas = upstream.datas.clone();
     let data_kept: Vec<bool> = datas.iter().map(|data| always_kept(&data.name)).collect();
     let names = build_name_table(&funcs, &datas);
-    let (inline_sigs, inline_bodies) = if context.opt == OptLevel::Speed {
+    let (inline_sigs, inline_bodies, inline_body_bytes) = if context.opt == OptLevel::Speed {
         extract_summaries(upstream, threads)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     Image {
@@ -272,6 +273,7 @@ pub fn summarize(
         names,
         inline_sigs,
         inline_bodies,
+        inline_body_bytes,
     }
 }
 
@@ -337,6 +339,7 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
     out.u32(image.precompiled.len() as u32);
     out.u32(image.inline_sigs.len() as u32);
     out.u32(image.inline_bodies.len() as u32);
+    out.u32(u32::try_from(image.inline_body_bytes.len()).expect("inline body bytes fit in u32"));
 
     for sig in &image.sigs {
         out.signature(sig);
@@ -388,6 +391,7 @@ pub fn encode_image(image: &Image, chunk_items: usize, threads: usize) -> Vec<u8
             writer.thin_summary(summary);
         }
     });
+    out.bytes.extend_from_slice(&image.inline_body_bytes);
 
     out.bytes
 }
@@ -413,6 +417,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
     let precompiled_count = reader.u32()? as usize;
     let inline_sig_count = reader.u32()? as usize;
     let inline_body_count = reader.u32()? as usize;
+    let inline_body_bytes_len = reader.u32()? as usize;
 
     let mut sigs = Vec::with_capacity(sig_count);
     for _ in 0..sig_count {
@@ -533,9 +538,16 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
     if inline_bodies.len() != inline_body_count {
         return Err("LTO image inline summary count mismatch".to_string());
     }
-
+    let inline_body_bytes = reader.slice(inline_body_bytes_len)?.to_vec();
     if reader.pos != bytes.len() {
         return Err("LTO image trailing bytes".to_string());
+    }
+    for summary in &inline_bodies {
+        let start = summary.body_start as usize;
+        let end = summary.body_end as usize;
+        if start > end || end > inline_body_bytes.len() {
+            return Err("LTO image inline body span out of bounds".to_string());
+        }
     }
     let names = build_name_table(&funcs, &datas);
     Ok(Image {
@@ -553,6 +565,7 @@ pub fn decode_image(bytes: &[u8], threads: usize) -> Result<Image, String> {
         names,
         inline_sigs,
         inline_bodies,
+        inline_body_bytes,
     })
 }
 

@@ -1,11 +1,14 @@
-use crate::FxBuild;
+use crate::codec::{Reader, Writer};
+use crate::image::ShellFunc;
+use crate::{DataTable, FxBuild};
 use nanorust_backend::{OptLevel, optimize_module_unchecked};
 use nanorust_ir::{
     BinaryOp, Block, BlockCall, BlockCallData, Body, CallConv, Callee, CastOp, Data, DataId, DataInit, FuncId, Function, InlineHint, Inst,
-    InstData, IntCC, JumpTable, JumpTableData, Linkage, Module, ParamKind, SigId, Signature, StackSlot, StackSlotData, SymbolRef, Type,
-    Value, ValueDef, ValueList, Visibility,
+    InstData, IntCC, JumpTable, JumpTableData, Linkage, Module, OverflowOp, ParamKind, SigId, Signature, StackSlot, StackSlotData,
+    SymbolRef, Type, UnaryOp, Value, ValueDef, ValueList, Visibility,
 };
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const THIN_FLAG_HAS_INDIRECT_CALL: u8 = 1 << 0;
@@ -14,19 +17,20 @@ pub const THIN_FLAG_IS_SMALL: u8 = 1 << 2;
 pub const THIN_FLAG_IS_PANIC: u8 = 1 << 3;
 pub const THIN_FLAG_IS_PURE: u8 = 1 << 4;
 pub const THIN_FLAG_HAS_BODY: u8 = 1 << 5;
+pub const THIN_FLAG_IS_LEAF: u8 = 1 << 6;
 
-const THIN_COST_NORMAL_MAX: u32 = 64;
-const THIN_COST_HINT_MAX: u32 = 96;
-const THIN_COST_ALWAYS_MAX: u32 = 144;
-const THIN_COST_SPEC_MAX: u32 = 160;
+const THIN_COST_NORMAL_MAX: u32 = 80;
+const THIN_COST_HINT_MAX: u32 = 128;
+const THIN_COST_ALWAYS_MAX: u32 = 192;
+const THIN_COST_SPEC_MAX: u32 = 192;
 const THIN_SMALL_INSTS_MAX: u32 = 16;
 const THIN_COLD_INSTS_MAX: u32 = 8;
 const THIN_SLOTS_BYTES_MAX: u32 = 256;
-const THIN_CALLER_GROWTH_MAX: u32 = 256;
-const THIN_CALLER_TOTAL_MAX: u32 = 600;
-const THIN_CALLER_ROUNDS_MAX: usize = 2;
-const THIN_SPEC_CLONES_MAX: usize = 64;
-const THIN_DEVIRT_SPLITS_MAX: usize = 4;
+const THIN_CALLER_GROWTH_MAX: u32 = 320;
+const THIN_CALLER_TOTAL_MAX: u32 = 720;
+const THIN_CALLER_ROUNDS_MAX: usize = 3;
+const THIN_SPEC_CLONES_MAX: usize = 96;
+const THIN_DEVIRT_SPLITS_MAX: usize = 6;
 const THIN_INLINE_CHUNK: usize = 16;
 const THIN_EXTRACT_CHUNK: usize = 128;
 
@@ -35,7 +39,8 @@ const BONUS_FUNC_ARG: u32 = 40;
 const BONUS_DATA_ARG: u32 = 24;
 const BONUS_LOOP_SITE: u32 = 24;
 const BONUS_SINGLE_CALLER: u32 = 32;
-const BONUS_HINT: u32 = 24;
+const BONUS_HINT: u32 = 32;
+const BONUS_LEAF: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RetInfo {
@@ -46,7 +51,7 @@ pub enum RetInfo {
     Param(u8),
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ThinSummary {
     pub func: u32,
     pub cost: u32,
@@ -54,7 +59,45 @@ pub struct ThinSummary {
     pub const_param_mask: u64,
     pub unused_param_mask: u64,
     pub ret_info: RetInfo,
-    pub body: Body,
+    pub body_start: u32,
+    pub body_end: u32,
+}
+
+struct UpstreamBodyCache<'a> {
+    summaries: &'a [ThinSummary],
+    body_bytes: &'a [u8],
+    decoded: Vec<OnceLock<Box<Body>>>,
+}
+
+impl<'a> UpstreamBodyCache<'a> {
+    fn new(summaries: &'a [ThinSummary], body_bytes: &'a [u8]) -> Self {
+        let mut decoded = Vec::with_capacity(summaries.len());
+        decoded.resize_with(summaries.len(), OnceLock::new);
+        Self {
+            summaries,
+            body_bytes,
+            decoded,
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> &Body {
+        self.decoded[slot]
+            .get_or_init(|| {
+                let summary = &self.summaries[slot];
+                assert!((summary.flags & THIN_FLAG_HAS_BODY) != 0, "summary has no body");
+                let start = summary.body_start as usize;
+                let end = summary.body_end as usize;
+                let mut reader = Reader {
+                    bytes: &self.body_bytes[start..end],
+                    pos: 0,
+                };
+                let body = reader.body().expect("encoded thin summary body decodes");
+                assert_eq!(reader.pos, reader.bytes.len(), "trailing bytes in thin summary body");
+                Box::new(body)
+            })
+            .as_ref()
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -125,6 +168,150 @@ fn sext_int(from_bits: u32, to: Type, v: u128) -> u128 {
 }
 
 #[inline(always)]
+fn fold_unary_int(op: UnaryOp, ty: Type, a: u128) -> Option<u128> {
+    if !ty.is_int() && ty != Type::Ptr {
+        return None;
+    }
+    let bits = ty.bits();
+    let v = mask_int(ty, a);
+    let out = match op {
+        UnaryOp::Ineg => v.wrapping_neg(),
+        UnaryOp::Bnot => !v,
+        UnaryOp::Clz => u128::from((v.leading_zeros()).saturating_sub(128 - bits)),
+        UnaryOp::Ctz => {
+            if v == 0 {
+                u128::from(bits)
+            } else {
+                u128::from(v.trailing_zeros())
+            }
+        }
+        UnaryOp::Popcnt => u128::from(v.count_ones()),
+        _ => return None,
+    };
+    Some(mask_int(ty, out))
+}
+
+fn fold_overflow_int(op: OverflowOp, ty: Type, a: u128, b: u128) -> Option<(u128, bool)> {
+    let bits = ty.bits();
+    let av = mask_int(ty, a);
+    let bv = mask_int(ty, b);
+    let (res, ovf) = match (op, bits) {
+        (OverflowOp::Uadd, 8) => {
+            let (r, o) = (av as u8).overflowing_add(bv as u8);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Uadd, 16) => {
+            let (r, o) = (av as u16).overflowing_add(bv as u16);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Uadd, 32) => {
+            let (r, o) = (av as u32).overflowing_add(bv as u32);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Uadd, 64) => {
+            let (r, o) = (av as u64).overflowing_add(bv as u64);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Uadd, 128) => av.overflowing_add(bv),
+        (OverflowOp::Sadd, 8) => {
+            let (r, o) = (av as i8).overflowing_add(bv as i8);
+            (u128::from(r as u8), o)
+        }
+        (OverflowOp::Sadd, 16) => {
+            let (r, o) = (av as i16).overflowing_add(bv as i16);
+            (u128::from(r as u16), o)
+        }
+        (OverflowOp::Sadd, 32) => {
+            let (r, o) = (av as i32).overflowing_add(bv as i32);
+            (u128::from(r as u32), o)
+        }
+        (OverflowOp::Sadd, 64) => {
+            let (r, o) = (av as i64).overflowing_add(bv as i64);
+            (u128::from(r as u64), o)
+        }
+        (OverflowOp::Sadd, 128) => {
+            let (r, o) = (av as i128).overflowing_add(bv as i128);
+            (r as u128, o)
+        }
+        (OverflowOp::Usub, 8) => {
+            let (r, o) = (av as u8).overflowing_sub(bv as u8);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Usub, 16) => {
+            let (r, o) = (av as u16).overflowing_sub(bv as u16);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Usub, 32) => {
+            let (r, o) = (av as u32).overflowing_sub(bv as u32);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Usub, 64) => {
+            let (r, o) = (av as u64).overflowing_sub(bv as u64);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Usub, 128) => av.overflowing_sub(bv),
+        (OverflowOp::Ssub, 8) => {
+            let (r, o) = (av as i8).overflowing_sub(bv as i8);
+            (u128::from(r as u8), o)
+        }
+        (OverflowOp::Ssub, 16) => {
+            let (r, o) = (av as i16).overflowing_sub(bv as i16);
+            (u128::from(r as u16), o)
+        }
+        (OverflowOp::Ssub, 32) => {
+            let (r, o) = (av as i32).overflowing_sub(bv as i32);
+            (u128::from(r as u32), o)
+        }
+        (OverflowOp::Ssub, 64) => {
+            let (r, o) = (av as i64).overflowing_sub(bv as i64);
+            (u128::from(r as u64), o)
+        }
+        (OverflowOp::Ssub, 128) => {
+            let (r, o) = (av as i128).overflowing_sub(bv as i128);
+            (r as u128, o)
+        }
+        (OverflowOp::Umul, 8) => {
+            let (r, o) = (av as u8).overflowing_mul(bv as u8);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Umul, 16) => {
+            let (r, o) = (av as u16).overflowing_mul(bv as u16);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Umul, 32) => {
+            let (r, o) = (av as u32).overflowing_mul(bv as u32);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Umul, 64) => {
+            let (r, o) = (av as u64).overflowing_mul(bv as u64);
+            (u128::from(r), o)
+        }
+        (OverflowOp::Umul, 128) => av.overflowing_mul(bv),
+        (OverflowOp::Smul, 8) => {
+            let (r, o) = (av as i8).overflowing_mul(bv as i8);
+            (u128::from(r as u8), o)
+        }
+        (OverflowOp::Smul, 16) => {
+            let (r, o) = (av as i16).overflowing_mul(bv as i16);
+            (u128::from(r as u16), o)
+        }
+        (OverflowOp::Smul, 32) => {
+            let (r, o) = (av as i32).overflowing_mul(bv as i32);
+            (u128::from(r as u32), o)
+        }
+        (OverflowOp::Smul, 64) => {
+            let (r, o) = (av as i64).overflowing_mul(bv as i64);
+            (u128::from(r as u64), o)
+        }
+        (OverflowOp::Smul, 128) => {
+            let (r, o) = (av as i128).overflowing_mul(bv as i128);
+            (r as u128, o)
+        }
+        _ => return None,
+    };
+    Some((mask_int(ty, res), ovf))
+}
+
 fn fold_binary_int(op: BinaryOp, ty: Type, a: u128, b: u128) -> Option<u128> {
     let bits = ty.bits();
     if bits == 0 || !ty.is_int() {
@@ -288,7 +475,12 @@ fn for_each_inst_val(body: &Body, inst: &InstData, mut f: impl FnMut(Value)) {
     }
 }
 
-fn analyze_body_properties(func: &Function, body: &Body, datas: &[Data], scratch: &mut AnalyzeScratch) -> (u32, u8, u64, u64, RetInfo) {
+fn analyze_body_properties(
+    func: &Function,
+    body: &Body,
+    datas: &DataTable<'_>,
+    scratch: &mut AnalyzeScratch,
+) -> (u32, u8, u64, u64, RetInfo) {
     if body.layout.is_empty() {
         return (u32::MAX, THIN_FLAG_IS_PANIC, 0, 0, RetInfo::None);
     }
@@ -315,6 +507,7 @@ fn analyze_body_properties(func: &Function, body: &Body, datas: &[Data], scratch
     let mut const_param_mask = 0u64;
     let mut has_return = false;
     let mut is_pure = true;
+    let mut has_call = false;
 
     for (ord, &block) in body.layout.iter().enumerate() {
         let bdata = &body.blocks[block.index()];
@@ -390,6 +583,7 @@ fn analyze_body_properties(func: &Function, body: &Body, datas: &[Data], scratch
                 }
                 InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
                     is_pure = false;
+                    has_call = true;
                     if let Callee::Indirect(_) = callee {
                         flags |= THIN_FLAG_HAS_INDIRECT_CALL;
                         let slice = body.list(args);
@@ -433,6 +627,9 @@ fn analyze_body_properties(func: &Function, body: &Body, datas: &[Data], scratch
     if is_pure && has_return {
         flags |= THIN_FLAG_IS_PURE;
     }
+    if !has_call {
+        flags |= THIN_FLAG_IS_LEAF;
+    }
 
     let ret_info =
         if has_return && func.sig.returns.len() == 1 && func.sig.returns[0].kind != ParamKind::Sret && func.sig.variadic.is_none() {
@@ -454,11 +651,11 @@ struct AnalyzeScratch {
     slot_stores: Vec<(u32, i64, u8, KnownVal)>,
 }
 
-fn read_rodata_known(datas: &[Data], data_id: DataId, offset: i64, ty: Type) -> KnownVal {
+fn read_rodata_known(datas: &DataTable<'_>, data_id: DataId, offset: i64, ty: Type) -> KnownVal {
     if offset < 0 {
         return KnownVal::Unknown;
     }
-    let Some(data) = datas.get(data_id.index()) else {
+    let Some(data) = datas.get_opt(data_id.index()) else {
         return KnownVal::Unknown;
     };
     if data.mutable || data.tls {
@@ -503,7 +700,7 @@ fn read_rodata_known(datas: &[Data], data_id: DataId, offset: i64, ty: Type) -> 
 #[allow(clippy::too_many_arguments)]
 fn analyze_known_values(
     body: &Body,
-    datas: &[Data],
+    datas: &DataTable<'_>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &[Option<usize>],
     own_summaries: &[ThinSummary],
@@ -562,6 +759,31 @@ fn analyze_known_values(
                     InstData::StackAddr { slot, offset } => {
                         if let Some(&r) = results.first() {
                             known[r.index()] = KnownVal::Stack(slot, i64::from(offset));
+                        }
+                    }
+                    InstData::Unary { op, arg } => {
+                        if let Some(&r) = results.first() {
+                            let av = body.resolve(arg);
+                            let rty = body.values[r.index()].ty;
+                            if let KnownVal::Int(_, a) = known[av.index()]
+                                && let Some(v) = fold_unary_int(op, rty, a)
+                            {
+                                known[r.index()] = KnownVal::Int(rty, v);
+                            }
+                        }
+                    }
+                    InstData::Overflow { op, args } => {
+                        if results.len() >= 2 {
+                            let av = body.resolve(args[0]);
+                            let bv = body.resolve(args[1]);
+                            let rty = body.values[results[0].index()].ty;
+                            let oty = body.values[results[1].index()].ty;
+                            if let (KnownVal::Int(_, a), KnownVal::Int(_, b)) = (known[av.index()], known[bv.index()])
+                                && let Some((v, ovf)) = fold_overflow_int(op, rty, a, b)
+                            {
+                                known[results[0].index()] = KnownVal::Int(rty, v);
+                                known[results[1].index()] = KnownVal::Int(oty, u128::from(ovf));
+                            }
                         }
                     }
                     InstData::Binary { op, args } => {
@@ -813,7 +1035,7 @@ fn lookup_summary<'a>(
 
 fn extract_ret_info(
     body: &Body,
-    datas: &[Data],
+    datas: &DataTable<'_>,
     known: &mut Vec<KnownVal>,
     phi_lat: &mut Vec<PhiLat>,
     slot_stores: &mut Vec<(u32, i64, u8, KnownVal)>,
@@ -856,15 +1078,21 @@ fn extract_ret_info(
     found.unwrap_or(RetInfo::None)
 }
 
-fn extract_one_summary(module: &Module, index: usize, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
+fn extract_one_summary(module: &Module, datas: &DataTable<'_>, index: usize, scratch: &mut AnalyzeScratch) -> Option<ThinSummary> {
     let func = &module.funcs[index];
     let body = func.body.as_ref()?;
     if body.layout.is_empty() {
         return None;
     }
-    let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, &module.datas, scratch);
-    let budget = body_summary_budget(func);
-    let spec_eligible = budget > 0
+    let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, datas, scratch);
+    let base_budget = body_summary_budget(func);
+    let leaf_bonus = if base_budget > 0 && (flags & THIN_FLAG_IS_LEAF) != 0 {
+        BONUS_LEAF
+    } else {
+        0
+    };
+    let budget = base_budget.saturating_add(leaf_bonus);
+    let spec_eligible = base_budget > 0
         && (flags & THIN_FLAG_IS_PANIC) == 0
         && cost <= THIN_COST_SPEC_MAX
         && ((const_param_mask != 0 && (flags & (THIN_FLAG_HAS_INDIRECT_CALL | THIN_FLAG_HAS_CONST_BRANCH)) != 0) || unused_param_mask != 0);
@@ -878,7 +1106,8 @@ fn extract_one_summary(module: &Module, index: usize, scratch: &mut AnalyzeScrat
             const_param_mask,
             unused_param_mask,
             ret_info,
-            body: body.clone(),
+            body_start: 0,
+            body_end: 0,
         });
     }
     if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
@@ -889,21 +1118,24 @@ fn extract_one_summary(module: &Module, index: usize, scratch: &mut AnalyzeScrat
             const_param_mask: 0,
             unused_param_mask: 0,
             ret_info,
-            body: Body::default(),
+            body_start: 0,
+            body_end: 0,
         });
     }
     None
 }
 
-pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>) {
+pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
     assert!(threads >= 1);
+    let datas = DataTable::from_slice(&module.datas);
+    let datas_ref = &datas;
     let count = module.funcs.len();
     let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
     let summaries = if threads <= 1 || chunks <= 1 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
         for index in 0..count {
-            if let Some(summary) = extract_one_summary(module, index, &mut scratch) {
+            if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
                 out.push(summary);
             }
         }
@@ -926,7 +1158,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                             let end = (start + THIN_EXTRACT_CHUNK).min(count);
                             let mut local = Vec::new();
                             for index in start..end {
-                                if let Some(summary) = extract_one_summary(module, index, &mut scratch) {
+                                if let Some(summary) = extract_one_summary(module, datas_ref, index, &mut scratch) {
                                     local.push(summary);
                                 }
                             }
@@ -967,7 +1199,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             }
         }
     }
-    for _ in 0..2 {
+    for _ in 0..THIN_CALLER_ROUNDS_MAX {
         let mut expanded = false;
         for summary in &summaries {
             if !reachable[summary.func as usize] {
@@ -979,10 +1211,12 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
                 reachable[f.index()] = true;
                 expanded = true;
             }
-            if (summary.flags & THIN_FLAG_HAS_BODY) != 0 {
-                for &b in &summary.body.layout {
-                    for &inst in &summary.body.blocks[b.index()].insts {
-                        match summary.body.insts[inst.index()] {
+            if (summary.flags & THIN_FLAG_HAS_BODY) != 0
+                && let Some(body) = module.funcs[summary.func as usize].body.as_ref()
+            {
+                for &b in &body.layout {
+                    for &inst in &body.blocks[b.index()].insts {
+                        match body.insts[inst.index()] {
                             InstData::FuncAddr { func }
                             | InstData::Call {
                                 callee: Callee::Direct(func),
@@ -1010,11 +1244,12 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
 
     let mut sig_remap: Vec<u32> = vec![u32::MAX; module.sigs.len()];
     let mut summary_sigs: Vec<Signature> = Vec::new();
-    for summary in &mut summaries {
+    for summary in &summaries {
         if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
             continue;
         }
-        for inst in &mut summary.body.insts {
+        let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+        for inst in &body.insts {
             if let InstData::Call {
                 callee: Callee::Indirect(sig),
                 ..
@@ -1022,87 +1257,250 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             | InstData::Invoke {
                 callee: Callee::Indirect(sig),
                 ..
-            } = inst
+            } = *inst
             {
                 let old = sig.index();
-                let mapped = if sig_remap[old] != u32::MAX {
-                    sig_remap[old]
-                } else {
+                if sig_remap[old] == u32::MAX {
                     let id = summary_sigs.len() as u32;
                     sig_remap[old] = id;
                     summary_sigs.push(module.sigs[old].clone());
-                    id
-                };
-                *sig = SigId(mapped);
+                }
             }
         }
     }
-    (summary_sigs, summaries)
+
+    let summary_count = summaries.len();
+    let enc_chunks = summary_count.div_ceil(THIN_EXTRACT_CHUNK);
+    let inline_body_bytes = if threads <= 1 || enc_chunks <= 1 {
+        let mut writer = Writer {
+            bytes: Vec::with_capacity(summary_count * 128),
+        };
+        for summary in &mut summaries {
+            if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
+                continue;
+            }
+            let start = writer.bytes.len();
+            let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+            writer.body_with_sig_remap(body, Some(&sig_remap));
+            let end = writer.bytes.len();
+            summary.body_start = u32::try_from(start).expect("inline body bytes fit in u32");
+            summary.body_end = u32::try_from(end).expect("inline body bytes fit in u32");
+        }
+        writer.bytes
+    } else {
+        let next = AtomicUsize::new(0);
+        type EncChunk = (Vec<u8>, Vec<(u32, u32)>);
+        let mut chunk_outs: Vec<Option<EncChunk>> = (0..enc_chunks).map(|_| None).collect();
+        let summaries_ref: &[ThinSummary] = &summaries;
+        let sig_remap_ref: &[u32] = &sig_remap;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(enc_chunks))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let chunk = next.fetch_add(1, Ordering::Relaxed);
+                            if chunk >= enc_chunks {
+                                break;
+                            }
+                            let start = chunk * THIN_EXTRACT_CHUNK;
+                            let end = (start + THIN_EXTRACT_CHUNK).min(summary_count);
+                            let mut writer = Writer {
+                                bytes: Vec::with_capacity((end - start) * 128),
+                            };
+                            let mut spans = Vec::with_capacity(end - start);
+                            for summary in &summaries_ref[start..end] {
+                                if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
+                                    spans.push((0u32, 0u32));
+                                    continue;
+                                }
+                                let s = writer.bytes.len() as u32;
+                                let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+                                writer.body_with_sig_remap(body, Some(sig_remap_ref));
+                                let e = writer.bytes.len() as u32;
+                                spans.push((s, e));
+                            }
+                            done.push((chunk, writer.bytes, spans));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (chunk, bytes, spans) in worker.join().expect("thin encode worker panicked") {
+                    chunk_outs[chunk] = Some((bytes, spans));
+                }
+            }
+        });
+        let total_bytes: usize = chunk_outs.iter().filter_map(|c| c.as_ref()).map(|(b, _)| b.len()).sum();
+        let mut combined = Vec::with_capacity(total_bytes);
+        for (chunk, item) in chunk_outs.into_iter().enumerate() {
+            let (bytes, spans) = item.expect("chunk encoded");
+            let base = u32::try_from(combined.len()).expect("inline body bytes fit in u32");
+            let start = chunk * THIN_EXTRACT_CHUNK;
+            for (offset, (s, e)) in spans.into_iter().enumerate() {
+                if e > s {
+                    summaries[start + offset].body_start = base.checked_add(s).expect("inline body span fits in u32");
+                    summaries[start + offset].body_end = base.checked_add(e).expect("inline body span fits in u32");
+                }
+            }
+            combined.extend_from_slice(&bytes);
+        }
+        combined
+    };
+
+    (summary_sigs, summaries, inline_body_bytes)
 }
 
-fn extract_own_summaries(
+fn extract_one_own_summary(
     funcs: &[Function],
-    datas: &[Data],
-    own_func_ids: &[FuncId],
-    taken_bodies: &[Option<Body>],
-) -> (Vec<ThinSummary>, Vec<Option<usize>>) {
-    let mut scratch = AnalyzeScratch::default();
-    let mut summaries = Vec::new();
-    let mut by_func = vec![None; funcs.len()];
-    for (pos, &fid_id) in own_func_ids.iter().enumerate() {
-        let fid = fid_id.index();
-        let Some(body) = taken_bodies[pos].as_ref() else {
-            continue;
-        };
-        if body.layout.is_empty() {
-            continue;
-        }
-        let func = &funcs[fid];
-        let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, datas, &mut scratch);
-        let budget = body_summary_budget(func);
-        let spec_eligible = budget > 0
-            && (flags & THIN_FLAG_IS_PANIC) == 0
-            && cost <= THIN_COST_SPEC_MAX
-            && ((const_param_mask != 0 && (flags & (THIN_FLAG_HAS_INDIRECT_CALL | THIN_FLAG_HAS_CONST_BRANCH)) != 0)
-                || unused_param_mask != 0);
-        let keep_body = (cost <= budget || spec_eligible) && slot_bytes_total(body) <= THIN_SLOTS_BYTES_MAX;
-        if keep_body {
-            flags |= THIN_FLAG_HAS_BODY;
-            let slot = summaries.len();
-            summaries.push(ThinSummary {
+    datas: &DataTable<'_>,
+    fid: usize,
+    body: &Body,
+    need_frozen_body: bool,
+    scratch: &mut AnalyzeScratch,
+) -> Option<(ThinSummary, Option<Body>)> {
+    if body.layout.is_empty() {
+        return None;
+    }
+    let func = &funcs[fid];
+    let (cost, mut flags, const_param_mask, unused_param_mask, ret_info) = analyze_body_properties(func, body, datas, scratch);
+    let base_budget = body_summary_budget(func);
+    let leaf_bonus = if base_budget > 0 && (flags & THIN_FLAG_IS_LEAF) != 0 {
+        BONUS_LEAF
+    } else {
+        0
+    };
+    let budget = base_budget.saturating_add(leaf_bonus);
+    let spec_eligible = base_budget > 0
+        && (flags & THIN_FLAG_IS_PANIC) == 0
+        && cost <= THIN_COST_SPEC_MAX
+        && ((const_param_mask != 0 && (flags & (THIN_FLAG_HAS_INDIRECT_CALL | THIN_FLAG_HAS_CONST_BRANCH)) != 0) || unused_param_mask != 0);
+    let keep_body = need_frozen_body && (cost <= budget || spec_eligible) && slot_bytes_total(body) <= THIN_SLOTS_BYTES_MAX;
+    if keep_body {
+        flags |= THIN_FLAG_HAS_BODY;
+        return Some((
+            ThinSummary {
                 func: fid as u32,
                 cost,
                 flags,
                 const_param_mask,
                 unused_param_mask,
                 ret_info,
-                body: body.clone(),
-            });
-            by_func[fid] = Some(slot);
-        } else if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
-            let slot = summaries.len();
-            summaries.push(ThinSummary {
+                body_start: 0,
+                body_end: 0,
+            },
+            Some(body.clone()),
+        ));
+    }
+    if ret_info != RetInfo::None || (flags & THIN_FLAG_IS_PANIC) != 0 {
+        return Some((
+            ThinSummary {
                 func: fid as u32,
                 cost,
                 flags,
                 const_param_mask: 0,
                 unused_param_mask: 0,
                 ret_info,
-                body: Body::default(),
-            });
-            by_func[fid] = Some(slot);
-        }
+                body_start: 0,
+                body_end: 0,
+            },
+            None,
+        ));
     }
-    (summaries, by_func)
+    None
+}
+
+fn extract_own_summaries(
+    funcs: &[Function],
+    datas: &DataTable<'_>,
+    own_func_ids: &[FuncId],
+    taken_bodies: &[Option<Body>],
+    own_referenced: &[bool],
+    threads: usize,
+) -> (Vec<ThinSummary>, Vec<Option<Body>>, Vec<Option<usize>>) {
+    let count = own_func_ids.len();
+    let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
+    let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || chunks <= 1 {
+        let mut scratch = AnalyzeScratch::default();
+        let mut out = Vec::new();
+        for (pos, &fid_id) in own_func_ids.iter().enumerate() {
+            let Some(body) = taken_bodies[pos].as_ref() else {
+                continue;
+            };
+            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id.index(), body, own_referenced[pos], &mut scratch) {
+                out.push(pair);
+            }
+        }
+        out
+    } else {
+        let next = AtomicUsize::new(0);
+        type OwnChunk = Vec<(ThinSummary, Option<Body>)>;
+        let mut parts: Vec<Option<OwnChunk>> = (0..chunks).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads.min(chunks))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut scratch = AnalyzeScratch::default();
+                        let mut done = Vec::new();
+                        loop {
+                            let chunk = next.fetch_add(1, Ordering::Relaxed);
+                            if chunk >= chunks {
+                                break;
+                            }
+                            let start = chunk * THIN_EXTRACT_CHUNK;
+                            let end = (start + THIN_EXTRACT_CHUNK).min(count);
+                            let mut local = Vec::new();
+                            for pos in start..end {
+                                let Some(body) = taken_bodies[pos].as_ref() else {
+                                    continue;
+                                };
+                                let fid = own_func_ids[pos].index();
+                                if let Some(pair) = extract_one_own_summary(funcs, datas, fid, body, own_referenced[pos], &mut scratch) {
+                                    local.push(pair);
+                                }
+                            }
+                            done.push((chunk, local));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (chunk, local) in worker.join().expect("own thin extract worker panicked") {
+                    parts[chunk] = Some(local);
+                }
+            }
+        });
+        let total: usize = parts.iter().filter_map(|p| p.as_ref()).map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for part in parts.into_iter().flatten() {
+            out.extend(part);
+        }
+        out
+    };
+
+    let mut summaries = Vec::with_capacity(pairs.len());
+    let mut frozen = Vec::with_capacity(pairs.len());
+    let mut by_func = vec![None; funcs.len()];
+    for (summary, body_opt) in pairs {
+        let slot = summaries.len();
+        by_func[summary.func as usize] = Some(slot);
+        summaries.push(summary);
+        frozen.push(body_opt);
+    }
+    (summaries, frozen, by_func)
 }
 
 pub(crate) struct CrossCguInput<'a> {
     pub funcs: &'a mut Vec<Function>,
-    pub datas: &'a mut Vec<Data>,
+    pub datas: &'a DataTable<'a>,
     pub sigs: &'a mut Vec<Signature>,
     pub own_func_ids: &'a [FuncId],
     pub upstream_count: usize,
+    pub upstream_funcs: Option<&'a [ShellFunc]>,
     pub summaries: &'a [ThinSummary],
+    pub summary_bodies: &'a [u8],
     pub summary_sigs: &'a [Signature],
     pub upstream_active: &'a [bool],
     pub threads: usize,
@@ -1127,6 +1525,13 @@ struct InlineScratch {
     table_map: Vec<JumpTable>,
     shuffle_map: Vec<u32>,
     used_vals: Vec<bool>,
+    args_vec: Vec<Value>,
+    old_results: Vec<Value>,
+    res_tys: Vec<Type>,
+    invoke_normal_args: Vec<Value>,
+    dest_args: Vec<Value>,
+    cloned_inst_ids: Vec<(Block, Inst, Inst)>,
+    new_blocks: Vec<Block>,
 }
 
 fn compute_loop_blocks(body: &Body, scratch: &mut InlineScratch) {
@@ -1450,8 +1855,15 @@ fn devirtualize_and_fold_body(
     (devirtualized, changed)
 }
 
-fn callee_call_counts(funcs: &[Function], own_func_ids: &[FuncId], taken_bodies: &[Option<Body>]) -> Vec<u32> {
+fn callee_call_counts_and_refs(
+    funcs: &[Function],
+    datas: &DataTable<'_>,
+    own_func_ids: &[FuncId],
+    taken_bodies: &[Option<Body>],
+    upstream_count: usize,
+) -> (Vec<u32>, Vec<bool>) {
     let mut counts = vec![0u32; funcs.len()];
+    let mut addr_taken = vec![false; funcs.len()];
     for (pos, _) in own_func_ids.iter().enumerate() {
         let Some(body) = taken_bodies[pos].as_ref() else {
             continue;
@@ -1471,12 +1883,35 @@ fn callee_call_counts(funcs: &[Function], own_func_ids: &[FuncId], taken_bodies:
                             *slot = slot.saturating_add(1);
                         }
                     }
+                    InstData::FuncAddr { func } => {
+                        if let Some(slot) = addr_taken.get_mut(func.index()) {
+                            *slot = true;
+                        }
+                    }
                     _ => {}
                 }
             }
         }
     }
-    counts
+    for idx in 0..datas.len() {
+        if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(idx).init {
+            for reloc in relocs {
+                if let SymbolRef::Func(func) = reloc.target
+                    && let Some(slot) = addr_taken.get_mut(func.index())
+                {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    let own_referenced: Vec<bool> = own_func_ids
+        .iter()
+        .map(|&fid| {
+            let idx = fid.index();
+            counts[idx] > 0 || addr_taken[idx] || idx < upstream_count
+        })
+        .collect();
+    (counts, own_referenced)
 }
 
 fn should_inline_site(
@@ -1508,6 +1943,9 @@ fn should_inline_site(
     };
     if single_caller && callee_func.linkage == Linkage::Local {
         budget = budget.saturating_add(BONUS_SINGLE_CALLER);
+    }
+    if (summary.flags & THIN_FLAG_IS_LEAF) != 0 && !callee_func.cold {
+        budget = budget.saturating_add(BONUS_LEAF);
     }
     if in_loop && !cold_block && !callee_func.cold {
         budget = budget.saturating_add(BONUS_LOOP_SITE);
@@ -1562,7 +2000,6 @@ fn splice_callee(
     layout_idx: usize,
     call_pos: usize,
     call_inst: Inst,
-    args: &[Value],
     callee: &Body,
     summary_sig_map: &[SigId],
     remap_summary_sigs: bool,
@@ -1571,12 +2008,16 @@ fn splice_callee(
 ) -> bool {
     let entry_block = callee.layout[0];
     let entry_params = &callee.blocks[entry_block.index()].params;
-    if entry_params.len() != args.len() {
+    if entry_params.len() != scratch.args_vec.len() {
         return false;
     }
 
-    let old_results: Vec<Value> = caller.inst_results(call_inst).to_vec();
-    let res_tys: Vec<Type> = old_results.iter().map(|v| caller.values[v.index()].ty).collect();
+    scratch.old_results.clear();
+    scratch.old_results.extend_from_slice(caller.inst_results(call_inst));
+    scratch.res_tys.clear();
+    for &v in &scratch.old_results {
+        scratch.res_tys.push(caller.values[v.index()].ty);
+    }
 
     scratch.slot_map.clear();
     scratch.slot_map.reserve(callee.slots.len());
@@ -1613,25 +2054,27 @@ fn splice_callee(
         caller.blocks[nb.index()].cold = caller.blocks[caller_block.index()].cold;
         nb
     };
-    let invoke_normal_args: Vec<Value> = if let Some((normal, _)) = invoke_targets {
-        caller.list(caller.block_call(normal).args).to_vec()
-    } else {
-        Vec::new()
-    };
+    scratch.invoke_normal_args.clear();
+    if let Some((normal, _)) = invoke_targets {
+        scratch
+            .invoke_normal_args
+            .extend_from_slice(caller.list(caller.block_call(normal).args));
+    }
 
     if invoke_targets.is_none() {
         let tail_insts = caller.blocks[caller_block.index()].insts.split_off(call_pos + 1);
         caller.blocks[cont_block.index()].insts = tail_insts;
-        for (i, &ty) in res_tys.iter().enumerate() {
+        for i in 0..scratch.res_tys.len() {
+            let ty = scratch.res_tys[i];
             let p = caller.append_block_param(cont_block, ty);
-            caller.values[old_results[i].index()].def = ValueDef::Alias(p);
+            caller.values[scratch.old_results[i].index()].def = ValueDef::Alias(p);
         }
     }
 
     scratch.val_map.clear();
     scratch.val_map.resize(callee.values.len(), Value(u32::MAX));
     for (i, &p) in entry_params.iter().enumerate() {
-        scratch.val_map[p.index()] = caller.resolve(args[i]);
+        scratch.val_map[p.index()] = caller.resolve(scratch.args_vec[i]);
     }
     for &b in callee.layout.iter().skip(1) {
         let nb = scratch.block_map[b.index()];
@@ -1642,7 +2085,7 @@ fn splice_callee(
         }
     }
 
-    let mut cloned_inst_ids: Vec<(Block, Inst, Inst)> = Vec::new();
+    scratch.cloned_inst_ids.clear();
     for &b in &callee.layout {
         let nb = scratch.block_map[b.index()];
         for &ci in &callee.blocks[b.index()].insts {
@@ -1661,7 +2104,7 @@ fn splice_callee(
                 len: c_res.len() as u32,
             });
             caller.blocks[nb.index()].insts.push(new_inst);
-            cloned_inst_ids.push((nb, ci, new_inst));
+            scratch.cloned_inst_ids.push((nb, ci, new_inst));
         }
     }
 
@@ -1711,7 +2154,8 @@ fn splice_callee(
     scratch.table_map.clear();
     scratch.table_map.resize(callee.jump_tables.len(), JumpTable(u32::MAX));
 
-    for (nb, ci, new_inst) in cloned_inst_ids {
+    for ci_idx in 0..scratch.cloned_inst_ids.len() {
+        let (nb, ci, new_inst) = scratch.cloned_inst_ids[ci_idx];
         let orig = callee.insts[ci.index()];
         let mapped_inst = match orig {
             InstData::Iconst { ty, imm } => InstData::Iconst { ty, imm },
@@ -1934,17 +2378,18 @@ fn splice_callee(
             InstData::Return { args } => {
                 let ret_vals = map_list(args, callee, caller, &scratch.val_map);
                 if invoke_targets.is_some() {
-                    let mut dest_args = invoke_normal_args.clone();
-                    for (i, &old_r) in old_results.iter().enumerate() {
+                    scratch.dest_args.clear();
+                    scratch.dest_args.extend_from_slice(&scratch.invoke_normal_args);
+                    for (i, &old_r) in scratch.old_results.iter().enumerate() {
                         if let Some(&rv) = caller.list(ret_vals).get(i) {
-                            for slot in &mut dest_args {
+                            for slot in &mut scratch.dest_args {
                                 if caller.resolve(*slot) == old_r {
                                     *slot = rv;
                                 }
                             }
                         }
                     }
-                    let dest = caller.make_block_call(cont_block, &dest_args);
+                    let dest = caller.make_block_call(cont_block, &scratch.dest_args);
                     InstData::Jump { dest }
                 } else {
                     let dest = BlockCall::new(caller.block_calls.len());
@@ -2036,17 +2481,19 @@ fn splice_callee(
     caller.insts[call_inst.index()] = InstData::Jump { dest: jump_to_entry };
     caller.results[call_inst.index()] = ValueList { start: 0, len: 0 };
 
-    let mut new_blocks: Vec<Block> = callee.layout.iter().map(|b| scratch.block_map[b.index()]).collect();
-    if invoke_targets.is_none() {
-        new_blocks.push(cont_block);
-    }
-    let mut existing = Vec::new();
-    for b in new_blocks {
-        if !caller.layout.contains(&b) {
-            existing.push(b);
+    scratch.new_blocks.clear();
+    for &b in &callee.layout {
+        let mapped = scratch.block_map[b.index()];
+        if !caller.layout.contains(&mapped) {
+            scratch.new_blocks.push(mapped);
         }
     }
-    caller.layout.splice(layout_idx + 1..layout_idx + 1, existing);
+    if invoke_targets.is_none() && !caller.layout.contains(&cont_block) {
+        scratch.new_blocks.push(cont_block);
+    }
+    caller
+        .layout
+        .splice(layout_idx + 1..layout_idx + 1, scratch.new_blocks.iter().copied());
     true
 }
 
@@ -2058,7 +2505,9 @@ fn inline_into_body(
     funcs: &[Function],
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &[Option<usize>],
+    upstream_cache: &UpstreamBodyCache<'_>,
     own_summaries: &[ThinSummary],
+    own_frozen: &[Option<Body>],
     own_by_func: &[Option<usize>],
     summary_sig_map: &[SigId],
     call_counts: &[u32],
@@ -2098,10 +2547,10 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             }
-            let (summary, remap_sigs) = if let Some(Some(s)) = upstream_by_func.get(callee_id.index()) {
-                (&upstream_summaries[*s], true)
+            let (summary, summary_slot, remap_sigs) = if let Some(Some(s)) = upstream_by_func.get(callee_id.index()) {
+                (&upstream_summaries[*s], *s, true)
             } else if let Some(Some(s)) = own_by_func.get(callee_id.index()) {
-                (&own_summaries[*s], false)
+                (&own_summaries[*s], *s, false)
             } else {
                 pos += 1;
                 continue;
@@ -2111,13 +2560,35 @@ fn inline_into_body(
                 pos += 1;
                 continue;
             }
-            let args_vec: Vec<Value> = body.list(args_list).iter().map(|&v| body.resolve(v)).collect();
+            scratch.args_vec.clear();
+            for &v in body.list(args_list) {
+                scratch.args_vec.push(body.resolve(v));
+            }
             let single_caller = call_counts.get(callee_id.index()).copied().unwrap_or(0) == 1;
-            if !should_inline_site(callee_func, summary, &args_vec, &scratch.known, cold_block, in_loop, single_caller) {
+            if !should_inline_site(
+                callee_func,
+                summary,
+                &scratch.args_vec,
+                &scratch.known,
+                cold_block,
+                in_loop,
+                single_caller,
+            ) {
                 pos += 1;
                 continue;
             }
-            if !can_inline_callee(caller_func, callee_func, body, &summary.body, invoke_targets.is_some()) {
+            let callee_body: &Body = if remap_sigs {
+                upstream_cache.get(summary_slot)
+            } else {
+                match own_frozen[summary_slot].as_ref() {
+                    Some(b) => b,
+                    None => {
+                        pos += 1;
+                        continue;
+                    }
+                }
+            };
+            if !can_inline_callee(caller_func, callee_func, body, callee_body, invoke_targets.is_some()) {
                 pos += 1;
                 continue;
             }
@@ -2151,8 +2622,7 @@ fn inline_into_body(
                 layout_idx,
                 pos,
                 inst,
-                &args_vec,
-                &summary.body,
+                callee_body,
                 summary_sig_map,
                 remap_sigs,
                 invoke_targets,
@@ -2351,13 +2821,13 @@ fn collect_specialization_sites(
 
 fn build_specialized_function(
     callee_func: &Function,
-    summary: &ThinSummary,
+    callee_body: &Body,
     key: &SpecKey,
     summary_sig_map: &[SigId],
     from_upstream: bool,
     name: String,
 ) -> Function {
-    let mut body = summary.body.clone();
+    let mut body = callee_body.clone();
     if from_upstream {
         for inst in &mut body.insts {
             if let InstData::Call {
@@ -2485,7 +2955,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
 
 fn optimize_modified_bodies(
     funcs: &mut Vec<Function>,
-    datas: &mut Vec<Data>,
+    datas: &DataTable<'_>,
     sigs: &mut Vec<Signature>,
     targets: &[FuncId],
     threads: usize,
@@ -2494,8 +2964,55 @@ fn optimize_modified_bodies(
         return;
     }
     let mut is_target = vec![false; funcs.len()];
+    let mut need_data = vec![false; datas.len()];
+    let mut data_work: Vec<usize> = Vec::new();
     for &func in targets {
         is_target[func.index()] = true;
+        if let Some(body) = funcs[func.index()].body.as_ref() {
+            for &b in &body.layout {
+                for &inst in &body.blocks[b.index()].insts {
+                    if let InstData::DataAddr { data, .. } = body.insts[inst.index()] {
+                        let d = data.index();
+                        if d < need_data.len() && !need_data[d] {
+                            need_data[d] = true;
+                            data_work.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(d) = data_work.pop() {
+        if let Some(DataInit::Bytes { relocs, .. }) = &datas.get(d).init {
+            for reloc in relocs {
+                if let SymbolRef::Data(next) = reloc.target {
+                    let ni = next.index();
+                    if ni < need_data.len() && !need_data[ni] {
+                        need_data[ni] = true;
+                        data_work.push(ni);
+                    }
+                }
+            }
+        }
+    }
+    let mut opt_datas: Vec<Data> = Vec::with_capacity(datas.len());
+    for (idx, &needed) in need_data.iter().enumerate() {
+        if needed {
+            let mut cloned = datas.get(idx).clone();
+            cloned.linkage = datas.linkage(idx);
+            opt_datas.push(cloned);
+        } else {
+            opt_datas.push(Data {
+                name: String::new(),
+                linkage: datas.linkage(idx),
+                visibility: Visibility::Hidden,
+                align: 1,
+                mutable: false,
+                tls: false,
+                section: None,
+                init: None,
+            });
+        }
     }
     let mut saved: Vec<Option<Body>> = Vec::with_capacity(funcs.len());
     for (index, func) in funcs.iter_mut().enumerate() {
@@ -2507,12 +3024,11 @@ fn optimize_modified_bodies(
     }
     let mut module = Module {
         funcs: std::mem::take(funcs),
-        datas: std::mem::take(datas),
+        datas: opt_datas,
         sigs: std::mem::take(sigs),
     };
     optimize_module_unchecked(&mut module, OptLevel::Speed, threads, &mut || {});
     *funcs = module.funcs;
-    *datas = module.datas;
     *sigs = module.sigs;
     for (index, body) in saved.into_iter().enumerate() {
         if let Some(body) = body {
@@ -2555,12 +3071,22 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
         }
     }
 
-    let (own_summaries, own_by_func) = extract_own_summaries(input.funcs, input.datas, input.own_func_ids, &own_bodies);
+    let (call_counts, own_referenced) =
+        callee_call_counts_and_refs(input.funcs, input.datas, input.own_func_ids, &own_bodies, input.upstream_count);
 
-    let call_counts = callee_call_counts(input.funcs, input.own_func_ids, &own_bodies);
+    let (own_summaries, own_frozen, own_by_func) = extract_own_summaries(
+        input.funcs,
+        input.datas,
+        input.own_func_ids,
+        &own_bodies,
+        &own_referenced,
+        input.threads,
+    );
+
+    let upstream_cache = UpstreamBodyCache::new(input.summaries, input.summary_bodies);
 
     let funcs_ref: &[Function] = input.funcs;
-    let datas_ref: &[Data] = input.datas;
+    let datas_ref: &DataTable<'_> = input.datas;
     let sigs_ref: &[Signature] = input.sigs;
     let summaries_ref: &[ThinSummary] = input.summaries;
     let own_func_ids = input.own_func_ids;
@@ -2617,7 +3143,9 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 funcs_ref,
                 summaries_ref,
                 &upstream_by_func,
+                &upstream_cache,
                 &own_summaries,
+                &own_frozen,
                 &own_by_func,
                 &summary_sig_map,
                 &call_counts,
@@ -2731,12 +3259,22 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
     let mut specialized_ids: Vec<FuncId> = Vec::new();
     if !all_sites.is_empty() {
         let mut spec_names_taken: HashMap<String, (), FxBuild> = HashMap::with_hasher(FxBuild);
-        for f in input.funcs.iter() {
-            if f.name.contains(".lto_spec.") {
-                spec_names_taken.insert(f.name.clone(), ());
+        for (idx, f) in input.funcs.iter().enumerate() {
+            let name = if !f.name.is_empty() {
+                f.name.as_str()
+            } else if let Some(up) = input.upstream_funcs
+                && idx < up.len()
+            {
+                up[idx].name.as_str()
+            } else {
+                ""
+            };
+            if name.contains(".lto_spec.") {
+                spec_names_taken.insert(name.to_string(), ());
             }
         }
-        for d in input.datas.iter() {
+        for idx in 0..input.datas.len() {
+            let d = input.datas.get(idx);
             if d.name.contains(".lto_spec.") {
                 spec_names_taken.insert(d.name.clone(), ());
             }
@@ -2753,12 +3291,22 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                     continue;
                 }
                 let callee_idx = site.key.callee.index();
-                let summary = if site.from_upstream {
-                    &input.summaries[upstream_by_func[callee_idx].expect("upstream summary")]
+                let callee_body: &Body = if site.from_upstream {
+                    upstream_cache.get(upstream_by_func[callee_idx].expect("upstream summary"))
                 } else {
-                    &own_summaries[own_by_func[callee_idx].expect("own summary")]
+                    own_frozen[own_by_func[callee_idx].expect("own summary")]
+                        .as_ref()
+                        .expect("own summary body")
                 };
-                let base_name = &input.funcs[callee_idx].name;
+                let base_name = if !input.funcs[callee_idx].name.is_empty() {
+                    input.funcs[callee_idx].name.as_str()
+                } else if let Some(up) = input.upstream_funcs
+                    && callee_idx < up.len()
+                {
+                    up[callee_idx].name.as_str()
+                } else {
+                    ""
+                };
                 let mut suffix = created;
                 let name = loop {
                     let cand = format!("{base_name}.lto_spec.{suffix}");
@@ -2770,7 +3318,7 @@ pub(crate) fn optimize_cross_cgu(input: CrossCguInput<'_>) -> (ThinStats, Vec<Fu
                 };
                 let spec_fn = build_specialized_function(
                     &input.funcs[callee_idx],
-                    summary,
+                    callee_body,
                     &site.key,
                     &summary_sig_map,
                     site.from_upstream,

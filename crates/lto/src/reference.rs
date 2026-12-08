@@ -1,7 +1,7 @@
-use crate::FxBuild;
 use crate::dedup::{FuncDedupInfo, deduplicate, rewrite_body_symbols};
 use crate::fast::{FastStats, LtoError};
 use crate::thin::{CrossCguInput, extract_summaries, optimize_cross_cgu};
+use crate::{DataTable, FxBuild};
 use nanorust_backend::{CompiledFunction, OptLevel, Precompiled};
 use nanorust_fncache::{FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, Stats, encode_fnids, generate_functions_threads, link_id};
 use nanorust_ir::{Body, Callee, DataId, DataInit, FuncId, InstData, Linkage, Module, SymbolRef, link_modules_owned};
@@ -155,10 +155,10 @@ fn hash_live_bodies(module: &Module, live_funcs: &[bool], context: &KeyContext, 
 pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>, FastStats), LtoError> {
     let threads = input.threads.max(1);
     let upstream_count = input.upstream.funcs.len();
-    let (inline_sigs, inline_bodies) = if input.context.opt == OptLevel::Speed {
+    let (inline_sigs, inline_bodies, inline_body_bytes) = if input.context.opt == OptLevel::Speed {
         extract_summaries(&input.upstream, threads)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     let mut upstream_active: Vec<bool> = input.upstream.funcs.iter().map(|f| f.body.is_some()).collect();
@@ -220,13 +220,16 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
     let mut thin_devirtualized = 0usize;
     let mut thin_specialized = 0usize;
     if input.context.opt == OptLevel::Speed && !own_func_ids.is_empty() {
+        let data_table = DataTable::from_slice(&linked.datas);
         let (thin_stats, _specialized_ids) = optimize_cross_cgu(CrossCguInput {
             funcs: &mut linked.funcs,
-            datas: &mut linked.datas,
+            datas: &data_table,
             sigs: &mut linked.sigs,
             own_func_ids: &own_func_ids,
             upstream_count,
+            upstream_funcs: None,
             summaries: &inline_bodies,
+            summary_bodies: &inline_body_bytes,
             summary_sigs: &inline_sigs,
             upstream_active: &upstream_active,
             threads,
@@ -331,9 +334,10 @@ pub fn reference_link_and_generate(input: ReferenceInput<'_>) -> Result<(Vec<u8>
         })
         .collect();
 
+    let data_table = DataTable::from_slice(&linked.datas);
     let dedup_res = deduplicate(
         &linked.funcs,
-        &mut linked.datas,
+        &data_table,
         &func_infos,
         &mut live_funcs,
         &pinned_funcs,

@@ -1,4 +1,4 @@
-use crate::thin::{RetInfo, THIN_FLAG_HAS_BODY, ThinSummary};
+use crate::thin::{RetInfo, ThinSummary};
 use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc};
 use nanorust_fncache::Key;
 use nanorust_ir::{
@@ -236,9 +236,8 @@ impl Writer {
                 self.u8(idx);
             }
         }
-        if (summary.flags & THIN_FLAG_HAS_BODY) != 0 {
-            self.body(&summary.body);
-        }
+        self.uv32(summary.body_start);
+        self.uv32(summary.body_end);
     }
 
     fn values(&mut self, values: &[Value]) {
@@ -253,7 +252,7 @@ impl Writer {
         self.uv32(list.len);
     }
 
-    fn callee(&mut self, callee: Callee) {
+    fn callee_remapped(&mut self, callee: Callee, sig_remap: Option<&[u32]>) {
         match callee {
             Callee::Direct(func) => {
                 self.u8(0);
@@ -261,7 +260,11 @@ impl Writer {
             }
             Callee::Indirect(sig) => {
                 self.u8(1);
-                self.uv32(sig.0);
+                let id = match sig_remap {
+                    Some(remap) => remap[sig.index()],
+                    None => sig.0,
+                };
+                self.uv32(id);
             }
         }
     }
@@ -271,7 +274,7 @@ impl Writer {
         self.u8((flags.align_log2 & 0x7f) | (u8::from(flags.volatile) << 7));
     }
 
-    fn inst(&mut self, inst: &InstData) {
+    fn inst(&mut self, inst: &InstData, sig_remap: Option<&[u32]>) {
         match *inst {
             InstData::Iconst { ty, imm } => {
                 self.u8(0);
@@ -358,7 +361,7 @@ impl Writer {
             }
             InstData::Call { callee, args } => {
                 self.u8(15);
-                self.callee(callee);
+                self.callee_remapped(callee, sig_remap);
                 self.list(args);
             }
             InstData::Memcpy { args } => {
@@ -449,7 +452,7 @@ impl Writer {
                 cleanup,
             } => {
                 self.u8(30);
-                self.callee(callee);
+                self.callee_remapped(callee, sig_remap);
                 self.list(args);
                 self.uv32(normal.0);
                 self.uv32(cleanup.0);
@@ -511,7 +514,7 @@ impl Writer {
         }
     }
 
-    pub fn body(&mut self, body: &Body) {
+    pub fn body_with_sig_remap(&mut self, body: &Body, sig_remap: Option<&[u32]>) {
         self.uv(body.values.len() as u64);
         for value in &body.values {
             self.uv(value.ty as u64);
@@ -535,7 +538,7 @@ impl Writer {
         }
         self.uv(body.insts.len() as u64);
         for inst in &body.insts {
-            self.inst(inst);
+            self.inst(inst, sig_remap);
         }
         self.uv(body.results.len() as u64);
         for list in &body.results {
@@ -852,11 +855,8 @@ impl<'a> Reader<'a> {
             4 => RetInfo::Param(self.u8()?),
             other => return Err(format!("LTO image bad ret_info tag {other}")),
         };
-        let body = if (flags & THIN_FLAG_HAS_BODY) != 0 {
-            self.body()?
-        } else {
-            Body::default()
-        };
+        let body_start = self.uv32()?;
+        let body_end = self.uv32()?;
         Ok(ThinSummary {
             func,
             cost,
@@ -864,7 +864,8 @@ impl<'a> Reader<'a> {
             const_param_mask,
             unused_param_mask,
             ret_info,
-            body,
+            body_start,
+            body_end,
         })
     }
 
