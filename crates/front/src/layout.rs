@@ -3,6 +3,11 @@ use crate::world::{Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, World};
 use crate::{R, unsupported};
 
 pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
+    let ty = if !world.opaque_concrete.is_empty() {
+        world.normalize_deep(ty)
+    } else {
+        ty
+    };
     if let Some(id) = world.layout_of.get(&ty) {
         return Ok(*id);
     }

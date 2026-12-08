@@ -52,6 +52,8 @@ pub enum K {
     Error,
     Region,
     Alias,
+    ConstInt,
+    ArrayConst,
 }
 
 impl K {
@@ -267,6 +269,7 @@ impl Tys {
             K::Var | K::IntVar | K::FloatVar => FLAG_INFER,
             K::Alias => FLAG_ALIAS,
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[a as usize],
+            K::ArrayConst => self.flags[a as usize] | self.flags[b as usize],
             _ => 0,
         };
         for arg in args {
@@ -327,6 +330,17 @@ impl Tys {
 
     pub fn array(&mut self, elem: Ty, len: u32) -> Ty {
         self.intern(K::Array, elem.0, len, &[])
+    }
+
+    pub fn const_int(&mut self, value: u32) -> Ty {
+        self.intern(K::ConstInt, value, 0, &[])
+    }
+
+    pub fn array_const(&mut self, elem: Ty, len_ty: Ty) -> Ty {
+        if self.kind(len_ty) == K::ConstInt {
+            return self.array(elem, self.a(len_ty));
+        }
+        self.intern(K::ArrayConst, elem.0, len_ty.0, &[])
     }
 
     pub fn adt(&mut self, def: u32, args: &[Ty]) -> Ty {
@@ -392,6 +406,16 @@ impl Tys {
                 }
                 let b = self.b(ty);
                 self.intern(kind, inner.0, b, &[])
+            }
+            K::ArrayConst => {
+                let old_inner = self.inner(ty);
+                let old_len = Ty(self.b(ty));
+                let inner = self.subst(old_inner, args);
+                let len = self.subst(old_len, args);
+                if inner == old_inner && len == old_len {
+                    return ty;
+                }
+                self.array_const(inner, len)
             }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
                 let start = self.args_start[ty.0 as usize] as usize;

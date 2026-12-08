@@ -24,6 +24,7 @@ pub enum DefKind {
     Use,
     Macro,
     Foreign,
+    Opaque,
 }
 
 #[derive(Default)]
@@ -282,6 +283,11 @@ pub struct World {
     pub extern_symbols: FastMap<u32, String>,
     pub foreign_defs: FastSet<u32>,
     pub workspace_crates: FastMap<u32, u32>,
+    pub opaque_owner: FastMap<u32, u32>,
+    pub opaque_concrete: FastMap<u32, Ty>,
+    pub opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
+    pub opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
+    pub async_fns: FastSet<u32>,
 }
 
 impl World {
@@ -389,6 +395,8 @@ impl World {
             K::Ptr => format!("*const {}", self.ty_name(tys.inner(ty))),
             K::PtrMut => format!("*mut {}", self.ty_name(tys.inner(ty))),
             K::Array => format!("[{}; {}]", self.ty_name(tys.inner(ty)), tys.b(ty)),
+            K::ConstInt => format!("{}", tys.a(ty)),
+            K::ArrayConst => format!("[{}; {}]", self.ty_name(tys.inner(ty)), self.ty_name(Ty(tys.b(ty)))),
             K::Slice => format!("[{}]", self.ty_name(tys.inner(ty))),
             K::Adt | K::FnDef => {
                 let args = tys.args_of(ty);

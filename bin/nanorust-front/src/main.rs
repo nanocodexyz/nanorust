@@ -648,7 +648,10 @@ fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::pat
             }
         }
     }
-    visit(&start_dir, &mut visited, &mut order, false);
+    let root_canon = std::fs::canonicalize(root_path).ok();
+    let lib_canon = std::fs::canonicalize(start_dir.join("src").join("lib.rs")).ok();
+    let include_self = lib_canon.is_some() && root_canon != lib_canon;
+    visit(&start_dir, &mut visited, &mut order, include_self);
     order
 }
 
@@ -791,8 +794,16 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         read_file: Some(&disk_read),
     };
     let mut macro_lib = nanorust_syntax::expand::Library::default();
+    let ws_specs = discover_workspace_deps(&root_path);
+    let root_canon = std::fs::canonicalize(&root_path).ok();
+    let root_dir_canon = root_path.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    let shares_dir_with_ws_dep = root_dir_canon.as_ref().is_some_and(|rd| {
+        ws_specs
+            .iter()
+            .any(|(_, dr)| dr.parent().and_then(|d| std::fs::canonicalize(d).ok()).as_ref() == Some(rd))
+    });
     let mut raw_sources: Vec<(std::path::PathBuf, String)> = Vec::new();
-    if let Some(root_dir) = root_path.parent() {
+    if !shares_dir_with_ws_dep && let Some(root_dir) = root_path.parent() {
         let mut stack = vec![root_dir.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -815,6 +826,8 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             }
         }
+    } else if source.contains("macro_rules!") {
+        macro_lib.add_crate_source_edition("crate", "", &source, edition);
     }
     struct RawWsDep {
         name: String,
@@ -823,7 +836,6 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         files: Vec<(std::path::PathBuf, String)>,
         lib: nanorust_syntax::expand::Library,
     }
-    let ws_specs = discover_workspace_deps(&root_path);
     let mut ws_raw: Vec<RawWsDep> = Vec::with_capacity(ws_specs.len());
     let mut exported_macros: Vec<(String, String, String)> = Vec::new();
     for (dep_name, dep_root) in ws_specs {
@@ -845,6 +857,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     if p.is_dir() {
                         stack.push(p);
                     } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && root_canon
+                            .as_ref()
+                            .is_none_or(|rc| std::fs::canonicalize(&p).ok().as_ref() != Some(rc))
                         && let Ok(text) = std::fs::read_to_string(&p)
                     {
                         if text.contains("macro_rules!") {
@@ -1134,8 +1149,34 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     timings.mono_ns as f64 / 1e6,
                     timings.verify_ns as f64 / 1e6,
                 );
+                let loc_of = |def_opt: Option<u32>, node: u32| -> String {
+                    let file_opt = def_opt.and_then(|d| built.items.def_file.get(&d).copied());
+                    let Some(file) = file_opt else {
+                        return String::new();
+                    };
+                    let sf = &built.items.files[file as usize];
+                    let src = sf.src();
+                    if node != u32::MAX && (node as usize) < src.ast.kind.len() {
+                        let (line, col) = src.line_col(src.lo(node));
+                        let lo = src.tokens.start[src.lo(node) as usize] as usize;
+                        let hi = src.tokens.end[(src.hi(node).saturating_sub(1)) as usize] as usize;
+                        let snippet: String = sf.source.get(lo..hi).unwrap_or("").chars().take(60).collect();
+                        let snippet = snippet.replace('\n', " ");
+                        format!(" ({}:{line}:{col} `{snippet}`)", sf.path)
+                    } else {
+                        String::new()
+                    }
+                };
+                for (def, err) in &built.items.signature_errors {
+                    println!("  sig_err {}{}: {err:?}", built.world.path(*def), loc_of(Some(*def), err.node()));
+                }
+                let mut path_to_def: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+                for &d in built.items.def_file.keys() {
+                    path_to_def.insert(built.world.path(d), d);
+                }
                 for (path, err) in &built.refused {
-                    println!("  refused {path}: {err:?}");
+                    let d = path_to_def.get(path).copied();
+                    println!("  refused {path}{}: {err:?}", loc_of(d, err.node()));
                 }
             }
             ExitCode::SUCCESS

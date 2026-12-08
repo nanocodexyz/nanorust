@@ -223,6 +223,16 @@ fn rec_args_fp(rec: &Record<'_>, list: u32, depth: u32) -> Option<u64> {
         let elem = match tag {
             TAG_TY => rec_ty_fp(rec, id, depth + 1)?,
             TAG_REGION => fp_mix(FP_SEED, 8),
+            TAG_CONST => {
+                if rec.u8(S::ConstKind, id as usize) == schema::Const::Leaf as u8 {
+                    let val = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
+                    fp_mix(fp_mix(FP_SEED, 25), val as u64)
+                } else if rec.u8(S::ConstKind, id as usize) == schema::Const::Param as u8 {
+                    fp_mix(fp_mix(FP_SEED, 19), rec.u32(S::ConstA, id as usize) as u64)
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         };
         h = fp_mix(h, elem);
@@ -560,6 +570,7 @@ impl World {
                 h
             }
             K::Param => fp_mix(fp_mix(FP_SEED, 19), self.tys.a(ty) as u64),
+            K::ConstInt => fp_mix(fp_mix(FP_SEED, 25), self.tys.a(ty) as u64),
             K::Dyn => fp_mix(FP_SEED, 20),
             K::Alias => {
                 let def_hash = *self.def_hash.get(&self.tys.a(ty))?;
@@ -898,7 +909,18 @@ impl World {
             match tag {
                 TAG_TY => out.push(self.rec_ty(rec_id, id)?),
                 TAG_REGION => out.push(Tys::REGION),
-                TAG_CONST => return None,
+                TAG_CONST => {
+                    let ck = rec.u8(S::ConstKind, id as usize);
+                    if ck == schema::Const::Leaf as u8 {
+                        let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
+                        out.push(self.tys.const_int(v));
+                    } else if ck == schema::Const::Param as u8 {
+                        let idx = rec.u32(S::ConstA, id as usize);
+                        out.push(self.tys.param(idx));
+                    } else {
+                        return None;
+                    }
+                }
                 _ => return None,
             }
         }
@@ -943,11 +965,17 @@ impl World {
             schema::Ty::Pat => self.rec_ty(rec_id, a)?,
             schema::Ty::Array => {
                 let inner = self.rec_ty(rec_id, a)?;
-                if rec.u8(S::ConstKind, b as usize) != schema::Const::Leaf as u8 {
+                let ck = rec.u8(S::ConstKind, b as usize);
+                if ck == schema::Const::Leaf as u8 {
+                    let len = u32::try_from(rec.u128(S::ConstValue, b as usize)).ok()?;
+                    self.tys.array(inner, len)
+                } else if ck == schema::Const::Param as u8 {
+                    let idx = rec.u32(S::ConstA, b as usize);
+                    let p = self.tys.param(idx);
+                    self.tys.array_const(inner, p)
+                } else {
                     return None;
                 }
-                let len = u32::try_from(rec.u128(S::ConstValue, b as usize)).ok()?;
-                self.tys.array(inner, len)
             }
             schema::Ty::Adt => {
                 let def = self.def_for_rec_def(rec_id, a)?;
@@ -1664,7 +1692,7 @@ impl World {
     }
 
     pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
-        if !self.tys.has_alias(ty) {
+        if !self.tys.has_alias(ty) && self.opaque_concrete.is_empty() {
             return ty;
         }
         let kind = self.tys.kind(ty);
@@ -1674,10 +1702,21 @@ impl World {
                 let b = self.tys.b(ty);
                 self.tys.intern(kind, inner.0, b, &[])
             }
+            K::ArrayConst => {
+                let inner = self.normalize_deep(self.tys.inner(ty));
+                let len = self.normalize_deep(Ty(self.tys.b(ty)));
+                self.tys.array_const(inner, len)
+            }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
                 let args: Vec<Ty> = self.tys.args_of(ty).to_vec();
                 let args: Vec<Ty> = args.into_iter().map(|arg| self.normalize_deep(arg)).collect();
                 let (a, b) = (self.tys.a(ty), self.tys.b(ty));
+                if kind == K::Adt
+                    && let Some(&concrete) = self.opaque_concrete.get(&a)
+                {
+                    let sub = self.tys.subst(concrete, &args);
+                    return self.normalize_deep(sub);
+                }
                 let rebuilt = self.tys.intern(kind, a, b, &args);
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {
                     return self.normalize_assoc(a, &args).unwrap_or(rebuilt);
@@ -1738,6 +1777,44 @@ impl World {
     }
 
     fn normalize_with_uncached(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
+        if self.tys.kind(ty) == K::Adt {
+            let def = self.tys.a(ty);
+            if self.kind(def) == DefKind::Opaque {
+                let oargs = self.tys.args_of(ty).to_vec();
+                let assoc_sym = self.syms.intern(assoc);
+                if let Some(trait_def) = self.def_for_hash(trait_hash) {
+                    if let Some(projs) = self.opaque_proj.get(&def).cloned() {
+                        for (td, asym, eq_ty) in &projs {
+                            if *td == trait_def && *asym == assoc_sym {
+                                return Some(self.tys.subst(*eq_ty, &oargs));
+                            }
+                        }
+                    }
+                    let is_into_iter = self.path(trait_def) == "core::iter::traits::collect::IntoIterator"
+                        || self.trait_hash_of("core::iter::IntoIterator") == Some(trait_hash);
+                    if is_into_iter {
+                        let iter_def = self.ext.lang.get("iterator").copied().and_then(|h| self.def_for_hash(h));
+                        let has_iter =
+                            iter_def.is_some_and(|id| self.opaque_bounds.get(&def).is_some_and(|b| b.iter().any(|(td, _)| *td == id)));
+                        if has_iter {
+                            if assoc == "IntoIter" {
+                                return Some(ty);
+                            }
+                            if assoc == "Item"
+                                && let Some(id) = iter_def
+                                && let Some(projs) = self.opaque_proj.get(&def).cloned()
+                            {
+                                for (td, asym, eq_ty) in &projs {
+                                    if *td == id && *asym == assoc_sym {
+                                        return Some(self.tys.subst(*eq_ty, &oargs));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(trait_def) = self.def_for_hash(trait_hash) {
             let assoc_sym = self.syms.intern(assoc);
             for imp in self.trait_impls.get(&trait_def).cloned().unwrap_or_default() {
@@ -2117,7 +2194,7 @@ impl World {
         res
     }
 
-    pub fn match_ty(&self, pattern: Ty, concrete: Ty, binds: &mut Vec<Ty>) -> bool {
+    pub fn match_ty(&mut self, pattern: Ty, concrete: Ty, binds: &mut Vec<Ty>) -> bool {
         let kind = self.tys.kind(pattern);
         if kind == K::Param {
             let index = self.tys.a(pattern) as usize;
@@ -2133,6 +2210,20 @@ impl World {
         if kind == K::Region || self.tys.kind(concrete) == K::Region {
             return kind == self.tys.kind(concrete);
         }
+        if kind == K::ArrayConst && self.tys.kind(concrete) == K::Array {
+            let pe = self.tys.inner(pattern);
+            let pl = Ty(self.tys.b(pattern));
+            let ce = self.tys.inner(concrete);
+            let cl = self.tys.const_int(self.tys.b(concrete));
+            return self.match_ty(pe, ce, binds) && self.match_ty(pl, cl, binds);
+        }
+        if kind == K::ArrayConst && self.tys.kind(concrete) == K::ArrayConst {
+            let pe = self.tys.inner(pattern);
+            let pl = Ty(self.tys.b(pattern));
+            let ce = self.tys.inner(concrete);
+            let cl = Ty(self.tys.b(concrete));
+            return self.match_ty(pe, ce, binds) && self.match_ty(pl, cl, binds);
+        }
         if kind != self.tys.kind(concrete)
             || self.tys.a(pattern) != self.tys.a(concrete) && !matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array)
         {
@@ -2144,8 +2235,18 @@ impl World {
                 self.tys.b(pattern) == self.tys.b(concrete) && self.match_ty(self.tys.inner(pattern), self.tys.inner(concrete), binds)
             }
             K::Adt | K::Tuple | K::FnDef | K::FnPtr => {
-                let (left, right) = (self.tys.args_of(pattern), self.tys.args_of(concrete));
-                left.len() == right.len() && left.iter().zip(right).all(|(a, b)| self.match_ty(*a, *b, binds))
+                let count = self.tys.args_of(pattern).len();
+                if count != self.tys.args_of(concrete).len() {
+                    return false;
+                }
+                for index in 0..count {
+                    let a = self.tys.arg(pattern, index);
+                    let b = self.tys.arg(concrete, index);
+                    if !self.match_ty(a, b, binds) {
+                        return false;
+                    }
+                }
+                true
             }
             _ => pattern == concrete,
         }
@@ -2544,6 +2645,19 @@ impl World {
             }
             K::Adt => {
                 let def = self.tys.a(ty);
+                if self.kind(def) == DefKind::Opaque {
+                    if let Some(&concrete) = self.opaque_concrete.get(&def) {
+                        let args = self.tys.args_of(ty).to_vec();
+                        let sub = self.tys.subst(concrete, &args);
+                        let res = self.needs_drop(sub);
+                        if let Some(v) = res {
+                            self.ext.drop_memo.insert(ty, v);
+                        }
+                        return res;
+                    }
+                    self.ext.drop_memo.remove(&ty);
+                    return Some(true);
+                }
                 let args = self.tys.args_of(ty).to_vec();
                 let hash = self.def_hash.get(&def).copied();
                 let manually_drop = hash.is_some() && hash == self.ext.lang.get("manually_drop").copied();

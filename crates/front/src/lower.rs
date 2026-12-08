@@ -192,6 +192,7 @@ pub struct Lower<'a> {
     no_temps: u32,
     allow_pat_move: bool,
     drop_wild_in_pat: bool,
+    pat_test_only: bool,
     moves: FastMap<u32, u8>,
     want_mut: bool,
     partial_locals: FastSet<u32>,
@@ -335,6 +336,7 @@ pub fn abi_params(world: &mut World, ty: Ty, out: &mut Vec<AbiParam>) -> R<Pass>
 }
 
 pub fn fn_abi(world: &mut World, sig_ty: Ty) -> R<(Signature, Vec<Pass>, Pass)> {
+    let sig_ty = world.normalize_deep(sig_ty);
     let parts = world.tys.args_of(sig_ty).to_vec();
     let (output, inputs) = parts.split_last().expect("output");
     let mut params = Vec::new();
@@ -439,6 +441,7 @@ impl<'a> Lower<'a> {
             no_temps: 0,
             allow_pat_move: false,
             drop_wild_in_pat: false,
+            pat_test_only: false,
             moves: scratch.moves,
             want_mut: false,
             partial_locals: scratch.partial_locals,
@@ -801,10 +804,14 @@ impl<'a> Lower<'a> {
     }
 
     fn sub(&mut self, ty: Ty) -> Ty {
-        if self.subst.is_empty() || ty.is_none() {
+        if ty.is_none() || (self.subst.is_empty() && self.world.opaque_concrete.is_empty()) {
             return ty;
         }
-        let ty = self.world.tys.subst(ty, &self.subst);
+        let ty = if self.subst.is_empty() {
+            ty
+        } else {
+            self.world.tys.subst(ty, &self.subst)
+        };
         self.world.normalize_deep(ty)
     }
 
@@ -1502,15 +1509,8 @@ impl<'a> Lower<'a> {
         let scope_mark = self.scopes.last().expect("scope").len();
         let temp_mark = self.temps.len();
         let fail_moves = self.moves.clone();
-        let prev_move = self.allow_pat_move;
-        let prev_wild = self.drop_wild_in_pat;
-        self.allow_pat_move = moved_all;
-        self.drop_wild_in_pat = drop_wild;
         let fail = self.b.create_block();
-        let pat_res = self.test_pat(pat, place, ty, fail);
-        self.allow_pat_move = prev_move;
-        self.drop_wild_in_pat = prev_wild;
-        pat_res?;
+        self.test_pat_two_phase(pat, place, ty, fail, moved_all, drop_wild)?;
         if needs_drop
             && !moved_all
             && let Place::Mem(addr, _) = place
@@ -2266,6 +2266,14 @@ impl<'a> Lower<'a> {
                     }
                     _ => unsupported("path value kind (constants need const eval)", expr),
                 },
+                Res::ConstParam(index) => {
+                    let c = *self.subst.get(index as usize).unwrap_or(&Ty::NONE);
+                    if self.world.tys.kind(c) != K::ConstInt {
+                        return unsupported("const generic value not concrete", expr);
+                    }
+                    let v = self.world.tys.a(c) as u128;
+                    self.const_val(&ConstVal::Int(v), ty, expr)
+                }
                 Res::BodyConst(item) => {
                     let Some((_, val)) = self.t.body_consts.get(&item).cloned() else {
                         return unsupported("local const value", expr);
@@ -3573,7 +3581,13 @@ impl<'a> Lower<'a> {
                 if let Some(bytes) = self.pack_prim_const_array(&elems, elem_ty, elem_lay.size) {
                     DataInit::Bytes { bytes, relocs: Vec::new() }
                 } else {
-                    return unsupported("static initializer", expr);
+                    let mut bytes = vec![0u8; lay.size as usize];
+                    let val = ConstVal::Array(elems);
+                    if self.pack_const_into(&val, ty, &mut bytes).is_some() {
+                        DataInit::Bytes { bytes, relocs: Vec::new() }
+                    } else {
+                        return unsupported("static initializer", expr);
+                    }
                 }
             }
             _ => return unsupported("static initializer", expr),
@@ -3602,6 +3616,54 @@ impl<'a> Lower<'a> {
             K::Tuple => self.world.tys.args_of(ty).iter().all(|&a| self.is_bitwise_copy(a)),
             _ => false,
         }
+    }
+
+    fn lower_clone_value(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<V> {
+        if self.is_bitwise_copy(ty) {
+            return self.read(Place::Mem(ptr, None), ty);
+        }
+        if self.world.tys.kind(ty) == K::Tuple {
+            let elems = self.world.tys.args_of(ty).to_vec();
+            let lay = self.lay(ty)?;
+            if lay.size == 0 {
+                return Ok(V::Zst);
+            }
+            let out = self.slot(lay.size, lay.align)?;
+            let mut built: Vec<Value> = Vec::new();
+            for (index, &elem_ty) in elems.iter().enumerate() {
+                let off = lay.offsets[index];
+                let src_ptr = if off == 0 {
+                    ptr
+                } else {
+                    let d = self.b.iconst(Type::Ptr, off as u128);
+                    self.b.binary(BinaryOp::Iadd, ptr, d)
+                };
+                let cloned = self.lower_clone_value(src_ptr, elem_ty, clone_def, expr)?;
+                if self.dead() {
+                    return Ok(V::Zst);
+                }
+                let dst_ptr = if off == 0 {
+                    out
+                } else {
+                    let d = self.b.iconst(Type::Ptr, off as u128);
+                    self.b.binary(BinaryOp::Iadd, out, d)
+                };
+                self.store(Place::Mem(dst_ptr, None), cloned, elem_ty)?;
+                if self.needs_drop(elem_ty)? {
+                    self.temps.push(Owned::Temp {
+                        addr: dst_ptr,
+                        ty: elem_ty,
+                    });
+                    built.push(dst_ptr);
+                }
+            }
+            self.release_held(&built);
+            return self.read(Place::Mem(out, None), ty);
+        }
+        let clone_args = self.world.tys.tuple(&[ty]);
+        let clone_abi = self.abi_for(clone_def, clone_args, expr)?;
+        let ref_ty = self.world.tys.reference(ty, false);
+        self.call_args(&clone_abi, &[(V::Scalar(ptr), ref_ty)], ty)
     }
 
     fn is_clone_trait_method(&mut self, def: u32) -> bool {
@@ -4129,6 +4191,9 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
+        if matches!(self.t.adj(inner).coerce, Coerce::UnsizeDyn(_)) {
+            return Ok(value);
+        }
         let from = if self.t.adj(inner).coerce == Coerce::RefToPtr {
             let pointee = self.world.tys.inner(from);
             self.world.tys.ptr(pointee, true)
@@ -4288,9 +4353,10 @@ impl<'a> Lower<'a> {
                 if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
                     return Ok(val);
                 }
-                if values.len() == 1 && self.is_clone_trait_method(def) && self.is_bitwise_copy(ty) {
+                if values.len() == 1 && self.is_clone_trait_method(def) && (self.is_bitwise_copy(ty) || self.world.tys.kind(ty) == K::Tuple)
+                {
                     let ptr = self.scalar(values[0].0, values[0].1)?;
-                    return self.read(Place::Mem(ptr, None), ty);
+                    return self.lower_clone_value(ptr, ty, def, expr);
                 }
                 let abi = self.abi_for(def, args, expr)?;
                 if abi.args.len() == values.len() + 1 {
@@ -4824,27 +4890,86 @@ impl<'a> Lower<'a> {
         if let Some(&id) = self.ctx.vtables.get(&key) {
             return Ok(id);
         }
-        let Some((trait_def, trait_args)) = self.world.dyn_principal_trait(dyn_id) else {
-            return unsupported("dyn trait vtable without principal trait", node);
-        };
         let lay = self.lay(concrete_ty)?;
-        let methods = self.world.trait_vtable_methods(trait_def);
-        let total_bytes = (3 + methods.len()) * 8;
+        let (total_bytes, relocs) = if let Some((ck, inputs, output)) = self.world.dyn_fn_sig(dyn_id)
+            && matches!(self.world.tys.kind(concrete_ty), K::Closure | K::FnDef)
+        {
+            let (abi, has_env) = if self.world.tys.kind(concrete_ty) == K::Closure {
+                let id = self.world.tys.a(concrete_ty);
+                let cargs = self.world.tys.args_of(concrete_ty).to_vec();
+                let abi = self.ensure_closure_fn(id, &cargs, node)?;
+                let has_env = !self.world.closures[id as usize].captures.is_empty();
+                (abi, has_env)
+            } else {
+                let fdef = self.world.tys.a(concrete_ty);
+                let fargs = self.world.tys.args_of(concrete_ty).to_vec();
+                let args_tuple = self.world.tys.tuple(&fargs);
+                let abi = self.abi_for(fdef, args_tuple, node)?;
+                (abi, false)
+            };
+            let target_func = if has_env {
+                abi.func
+            } else {
+                let mut thunk_parts = vec![self.world.tys.ptr(Tys::UNIT, false)];
+                thunk_parts.extend_from_slice(&inputs);
+                thunk_parts.push(output);
+                let thunk_fn = self.world.tys.fn_ptr(&thunk_parts, 0);
+                let (tsig, _, _) = fn_abi(self.world, thunk_fn)?;
+                let thunk_name = format!("__front_dyn_fn_thunk_{}_{}", concrete_ty.0, dyn_id);
+                let thunk_id = self
+                    .ctx
+                    .get_or_declare_func(self.module, &thunk_name, tsig.clone(), Linkage::Local, Visibility::Default);
+                if self.module.func(thunk_id).body.is_none() {
+                    let mut tb = FunctionBuilder::new(&tsig);
+                    let entry = tb.entry_block();
+                    let params: Vec<Value> = tb.block_params(entry).to_vec();
+                    let sret_count = usize::from(abi.ret == Pass::Indirect);
+                    let mut fwd = Vec::with_capacity(params.len().saturating_sub(1));
+                    for (i, &p) in params.iter().enumerate() {
+                        if i == sret_count {
+                            continue;
+                        }
+                        fwd.push(p);
+                    }
+                    let call_res = tb.call(abi.func, &fwd, &tsig.return_types()).to_vec();
+                    tb.ret(&call_res);
+                    self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+                }
+                thunk_id
+            };
+            let slot = match ck {
+                crate::world::ClosureKind::FnOnce => 0usize,
+                crate::world::ClosureKind::FnMut => 1usize,
+                crate::world::ClosureKind::Fn => 2usize,
+            };
+            let relocs = vec![Reloc {
+                offset: ((3 + slot) * 8) as u32,
+                target: SymbolRef::Func(target_func),
+                addend: 0,
+            }];
+            ((3 + 3) * 8, relocs)
+        } else {
+            let Some((trait_def, trait_args)) = self.world.dyn_principal_trait(dyn_id) else {
+                return unsupported("dyn trait vtable without principal trait", node);
+            };
+            let methods = self.world.trait_vtable_methods(trait_def);
+            let mut relocs = Vec::new();
+            for (slot, method_def) in methods.iter().enumerate() {
+                let mut margs = vec![concrete_ty];
+                margs.extend(trait_args.iter().copied());
+                let args_tuple = self.world.tys.tuple(&margs);
+                let abi = self.abi_for(*method_def, args_tuple, node)?;
+                relocs.push(Reloc {
+                    offset: ((3 + slot) * 8) as u32,
+                    target: SymbolRef::Func(abi.func),
+                    addend: 0,
+                });
+            }
+            ((3 + methods.len()) * 8, relocs)
+        };
         let mut bytes = vec![0u8; total_bytes];
         bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
         bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
-        let mut relocs = Vec::new();
-        for (slot, method_def) in methods.iter().enumerate() {
-            let mut margs = vec![concrete_ty];
-            margs.extend(trait_args.iter().copied());
-            let args_tuple = self.world.tys.tuple(&margs);
-            let abi = self.abi_for(*method_def, args_tuple, node)?;
-            relocs.push(Reloc {
-                offset: ((3 + slot) * 8) as u32,
-                target: SymbolRef::Func(abi.func),
-                addend: 0,
-            });
-        }
         let name = format!("__front_vtable_{}_{}", concrete_ty.0, dyn_id);
         let data_id = self.module.declare_data(Data {
             name,
@@ -5120,9 +5245,9 @@ impl<'a> Lower<'a> {
         if let Some(val) = self.try_vec_or_string_method(def, &values, ty)? {
             return Ok(val);
         }
-        if values.len() == 1 && self.is_clone_trait_method(def) && self.is_bitwise_copy(ty) {
+        if values.len() == 1 && self.is_clone_trait_method(def) && (self.is_bitwise_copy(ty) || self.world.tys.kind(ty) == K::Tuple) {
             let ptr = self.scalar(values[0].0, values[0].1)?;
-            return self.read(Place::Mem(ptr, None), ty);
+            return self.lower_clone_value(ptr, ty, def, expr);
         }
         let abi = self.abi_for(def, args, expr)?;
         if abi.args.len() == values.len() + 1 {
@@ -7526,9 +7651,14 @@ impl<'a> Lower<'a> {
                 }
                 IterStage::Cloned(inner_ty, clone_fn) => {
                     let t = self.sub(*inner_ty);
-                    let clone_args = self.world.tys.tuple(&[t]);
-                    let clone_abi = self.abi_for(*clone_fn, clone_args, expr)?;
-                    cur_val = self.call_args(&clone_abi, &[(cur_val, cur_ty)], t)?;
+                    if self.is_bitwise_copy(t) || self.world.tys.kind(t) == K::Tuple {
+                        let ptr = self.scalar(cur_val, cur_ty)?;
+                        cur_val = self.lower_clone_value(ptr, t, *clone_fn, expr)?;
+                    } else {
+                        let clone_args = self.world.tys.tuple(&[t]);
+                        let clone_abi = self.abi_for(*clone_fn, clone_args, expr)?;
+                        cur_val = self.call_args(&clone_abi, &[(cur_val, cur_ty)], t)?;
+                    }
                     cur_ty = t;
                 }
             }
@@ -8838,12 +8968,31 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn flatten_and_chain(&self, node: u32, out: &mut Vec<u32>) {
+        if self.src.kind(node) == N::ExprBinary && self.t.res(node) == Res::Builtin {
+            let parts = self.src.children(node);
+            let op_lo = self.src.hi(parts[0]);
+            let op_hi = self.src.lo(parts[1]);
+            let is_and = (op_hi == op_lo + 1 && self.src.text(op_lo) == "&&")
+                || (op_hi == op_lo + 2 && self.src.text(op_lo) == "&" && self.src.text(op_lo + 1) == "&");
+            if is_and {
+                self.flatten_and_chain(parts[0], out);
+                self.flatten_and_chain(parts[1], out);
+                return;
+            }
+        }
+        out.push(node);
+    }
+
     fn place_or_temp(&mut self, expr: u32) -> R<Place> {
         let (place, _) = self.adjusted_place(expr)?;
         Ok(place)
     }
 
     fn pat_moves_or_drops_all(&mut self, pat: u32, ty: Ty, allow_top_variant: bool) -> R<Option<(bool, bool)>> {
+        if !self.needs_drop(ty)? {
+            return Ok(Some((false, false)));
+        }
         if self.t.adj(pat).derefs > 0 {
             return Ok(None);
         }
@@ -8888,7 +9037,7 @@ impl<'a> Lower<'a> {
                     }
                     covered[index] = true;
                     let ety = elems_ty[index];
-                    let Some((m, w)) = self.pat_moves_or_drops_all(elem, ety, false)? else {
+                    let Some((m, w)) = self.pat_moves_or_drops_all(elem, ety, allow_top_variant)? else {
                         return Ok(None);
                     };
                     any_moved |= m;
@@ -9008,14 +9157,7 @@ impl<'a> Lower<'a> {
         let fail = self.b.create_block();
         let init_temps_len = init_temps.len();
         self.scopes.push(init_temps);
-        let prev_move = self.allow_pat_move;
-        let prev_wild = self.drop_wild_in_pat;
-        self.allow_pat_move = moved_all;
-        self.drop_wild_in_pat = drop_wild;
-        let pat_res = self.test_pat(pat, place, init_ty, fail);
-        self.allow_pat_move = prev_move;
-        self.drop_wild_in_pat = prev_wild;
-        pat_res?;
+        self.test_pat_two_phase(pat, place, init_ty, fail, moved_all, drop_wild)?;
         if !self.dead() {
             if needs_drop
                 && !moved_all
@@ -9068,18 +9210,244 @@ impl<'a> Lower<'a> {
     fn lower_if(&mut self, expr: u32, ty: Ty) -> R<V> {
         let children = self.src.children(expr);
         let (cond, then, els) = (children[0], children[1], children.get(2).copied());
-        let (let_node, chain_rhs) = if self.src.kind(cond) == N::ExprLet {
-            (Some(cond), None)
+        let (pre_cond, let_node, chain_rhs) = if self.src.kind(cond) == N::ExprLet {
+            (None, Some(cond), None)
         } else if self.src.kind(cond) == N::ExprBinary && self.t.res(cond) == Res::Builtin {
             let parts = self.src.children(cond);
             if self.src.kind(parts[0]) == N::ExprLet && !self.has_let(parts[1]) {
-                (Some(parts[0]), Some(parts[1]))
+                (None, Some(parts[0]), Some(parts[1]))
+            } else if !self.has_let(parts[0]) && self.src.kind(parts[1]) == N::ExprLet {
+                (Some(parts[0]), Some(parts[1]), None)
             } else {
-                (None, None)
+                (None, None, None)
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
+        let mut chain_clauses = Vec::new();
+        self.flatten_and_chain(cond, &mut chain_clauses);
+        let let_count = chain_clauses.iter().filter(|&&c| self.src.kind(c) == N::ExprLet).count();
+        if let_count >= 1
+            && (let_count >= 2
+                || (let_count == 1
+                    && let_node.is_none_or(|le| {
+                        let init = self.src.children(le)[1];
+                        self.src.kind(init) == N::ExprField
+                    })))
+        {
+            let else_body = self.b.create_block();
+            let join = self.b.create_block();
+            let dest = self.dest(ty)?;
+            let scope_depth = self.scopes.len();
+            self.scopes.push(Vec::new());
+            type ChainFail = (Block, FastMap<u32, u8>, Option<(Value, Ty)>, usize);
+            let mut fail_entries: Vec<ChainFail> = Vec::new();
+            let mut ok = true;
+            for &clause in &chain_clauses {
+                if self.dead() {
+                    break;
+                }
+                if self.src.kind(clause) != N::ExprLet {
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes[scope_depth].len();
+                    self.cond(clause, fblk)?;
+                    fail_entries.push((fblk, snap, None, cur_len));
+                    continue;
+                }
+                let parts = self.src.children(clause);
+                let (pat, init) = (parts[0], parts[1]);
+                let init_ty = self.node_ty(init);
+                let init_needs_drop = self.needs_drop(init_ty)?;
+                let move_plan = if init_needs_drop {
+                    self.pat_moves_or_drops_all(pat, init_ty, true)?
+                } else {
+                    Some((false, false))
+                };
+                let is_rvalue = !matches!(
+                    self.src.kind(init),
+                    N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
+                );
+                let init_local = if self.src.kind(init) == N::ExprPath
+                    && self.t.adj(init).derefs == 0
+                    && self.t.adj(init).autoref == 0
+                    && let Res::Local(local) = self.t.res(init)
+                {
+                    Some(local)
+                } else {
+                    None
+                };
+                let init_field = if self.src.kind(init) == N::ExprField
+                    && self.t.adj(init).derefs == 0
+                    && self.t.adj(init).autoref == 0
+                    && let Res::Field(fidx) = self.t.res(init)
+                {
+                    let base = self.src.children(init)[0];
+                    if self.src.kind(base) == N::ExprPath
+                        && self.t.adj(base).derefs == 0
+                        && let Res::Local(local) = self.t.res(base)
+                    {
+                        self.field_flags.get(&(local, fidx)).copied()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if is_rvalue && let Some((moved_all, drop_wild)) = move_plan {
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let prev_no = self.no_temps;
+                    self.no_temps = 0;
+                    let val_res = self.operand(init);
+                    self.no_temps = prev_no;
+                    let init_temps = std::mem::take(&mut self.temps);
+                    self.temps = saved_temps;
+                    let value = val_res?;
+                    if self.dead() {
+                        break;
+                    }
+                    let place = self.spill(value, init_ty)?;
+                    let place_addr = match place {
+                        Place::Mem(addr, _) => Some(addr),
+                        _ if init_needs_drop => return unsupported("if let temp address", init),
+                        _ => None,
+                    };
+                    self.scopes[scope_depth].extend(init_temps);
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes[scope_depth].len();
+                    self.test_pat_two_phase(
+                        pat,
+                        place,
+                        init_ty,
+                        fblk,
+                        init_needs_drop && moved_all,
+                        init_needs_drop && moved_all && drop_wild,
+                    )?;
+                    let drop_scrut = if init_needs_drop { place_addr.map(|a| (a, init_ty)) } else { None };
+                    fail_entries.push((fblk, snap, drop_scrut, cur_len));
+                    if init_needs_drop
+                        && !moved_all
+                        && let Some(addr) = place_addr
+                    {
+                        self.scopes[scope_depth].push(Owned::Temp { addr, ty: init_ty });
+                    }
+                } else if let Some(local) = init_local
+                    && init_needs_drop
+                    && let Some((true, drop_wild)) = move_plan
+                {
+                    let place = self.locals[local as usize];
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes[scope_depth].len();
+                    self.test_pat_two_phase(pat, place, init_ty, fblk, true, drop_wild)?;
+                    if !self.dead() {
+                        self.mark_moved_local(local);
+                    }
+                    fail_entries.push((fblk, snap, None, cur_len));
+                } else if let Some((flag, key)) = init_field
+                    && init_needs_drop
+                    && let Some((true, drop_wild)) = move_plan
+                {
+                    let place = self.place(init)?;
+                    if self.dead() {
+                        break;
+                    }
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes[scope_depth].len();
+                    self.test_pat_two_phase(pat, place, init_ty, fblk, true, drop_wild)?;
+                    if !self.dead() {
+                        self.set_flag(flag, 0);
+                        self.moves.insert(key, 1);
+                    }
+                    fail_entries.push((fblk, snap, None, cur_len));
+                } else if !init_needs_drop {
+                    let fblk = self.b.create_block();
+                    let snap = self.moves.clone();
+                    let cur_len = self.scopes[scope_depth].len();
+                    self.cond(clause, fblk)?;
+                    fail_entries.push((fblk, snap, None, cur_len));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut reached = Vec::new();
+                if !self.dead() {
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let value = self.lower_block(then)?;
+                    if !self.dead() {
+                        let then_ty = self.node_ty(then);
+                        let value = self.apply_value_adj(then, value, then_ty)?;
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
+                        }
+                        self.flush_temps()?;
+                        self.drop_to(scope_depth)?;
+                        if !self.dead() {
+                            self.b.jump(join, &[]);
+                            reached.push(self.moves.clone());
+                        }
+                    }
+                    self.temps = saved_temps;
+                }
+                let full_scope = self.scopes.pop().expect("scope");
+                let mut fail_moves = Vec::with_capacity(fail_entries.len());
+                for (fblk, snap, drop_scrut, scope_prefix_len) in fail_entries {
+                    self.moves = snap;
+                    self.b.switch_to_block(fblk);
+                    if let Some((addr, sty)) = drop_scrut {
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(addr, sty, pad)?;
+                    }
+                    if !self.dead() && scope_prefix_len > 0 {
+                        let prefix: Vec<Owned> = full_scope[..scope_prefix_len].to_vec();
+                        self.scopes.push(prefix);
+                        self.drop_to(scope_depth)?;
+                        self.scopes.pop();
+                    }
+                    if !self.dead() {
+                        fail_moves.push(self.moves.clone());
+                        self.b.jump(else_body, &[]);
+                    }
+                }
+                self.b.switch_to_block(else_body);
+                if !fail_moves.is_empty() {
+                    self.moves = self.merge_moves(&fail_moves);
+                }
+                if let Some(els) = els {
+                    let saved_temps = std::mem::take(&mut self.temps);
+                    let value = self.operand(els)?;
+                    if !self.dead() {
+                        if let Some(dest) = dest {
+                            self.store(dest, value, ty)?;
+                        }
+                        self.flush_temps()?;
+                        self.b.jump(join, &[]);
+                        reached.push(self.moves.clone());
+                    }
+                    self.temps = saved_temps;
+                } else {
+                    self.b.jump(join, &[]);
+                    reached.push(self.moves.clone());
+                }
+                if !reached.is_empty() {
+                    self.moves = self.merge_moves(&reached);
+                }
+                self.b.switch_to_block(join);
+                if self.world.tys.kind(ty) == K::Never {
+                    self.b.unreachable();
+                    return Ok(V::Zst);
+                }
+                return match dest {
+                    Some(dest) => self.read(dest, ty),
+                    None => Ok(V::Zst),
+                };
+            }
+            self.scopes.pop();
+        }
         if let Some(let_expr) = let_node {
             let parts = self.src.children(let_expr);
             let (pat, init) = (parts[0], parts[1]);
@@ -9088,8 +9456,7 @@ impl<'a> Lower<'a> {
                 self.src.kind(init),
                 N::ExprPath | N::ExprField | N::ExprIndex | N::ExprParen | N::ExprUnary
             );
-            let init_local = if chain_rhs.is_none()
-                && self.src.kind(init) == N::ExprPath
+            let init_local = if self.src.kind(init) == N::ExprPath
                 && self.t.adj(init).derefs == 0
                 && self.t.adj(init).autoref == 0
                 && let Res::Local(local) = self.t.res(init)
@@ -9105,6 +9472,40 @@ impl<'a> Lower<'a> {
                 Some((false, false))
             };
             if is_rvalue && let Some((moved_all, drop_wild)) = move_plan {
+                let else_body = self.b.create_block();
+                let join = self.b.create_block();
+                let dest = self.dest(ty)?;
+                let pre_moves = self.moves.clone();
+                if let Some(pre) = pre_cond {
+                    self.cond(pre, else_body)?;
+                    if self.dead() {
+                        self.moves = pre_moves;
+                        self.b.switch_to_block(else_body);
+                        if let Some(els) = els {
+                            let saved_temps = std::mem::take(&mut self.temps);
+                            let value = self.operand(els)?;
+                            if !self.dead() {
+                                if let Some(dest) = dest {
+                                    self.store(dest, value, ty)?;
+                                }
+                                self.flush_temps()?;
+                                self.b.jump(join, &[]);
+                            }
+                            self.temps = saved_temps;
+                        } else {
+                            self.b.jump(join, &[]);
+                        }
+                        self.b.switch_to_block(join);
+                        if self.world.tys.kind(ty) == K::Never {
+                            self.b.unreachable();
+                            return Ok(V::Zst);
+                        }
+                        return match dest {
+                            Some(dest) => self.read(dest, ty),
+                            None => Ok(V::Zst),
+                        };
+                    }
+                }
                 let saved_temps = std::mem::take(&mut self.temps);
                 let prev_no = self.no_temps;
                 self.no_temps = 0;
@@ -9114,7 +9515,31 @@ impl<'a> Lower<'a> {
                 self.temps = saved_temps;
                 let value = val_res?;
                 if self.dead() {
-                    return Ok(V::Zst);
+                    self.moves = pre_moves;
+                    self.b.switch_to_block(else_body);
+                    if let Some(els) = els {
+                        let saved_temps = std::mem::take(&mut self.temps);
+                        let value = self.operand(els)?;
+                        if !self.dead() {
+                            if let Some(dest) = dest {
+                                self.store(dest, value, ty)?;
+                            }
+                            self.flush_temps()?;
+                            self.b.jump(join, &[]);
+                        }
+                        self.temps = saved_temps;
+                    } else {
+                        self.b.jump(join, &[]);
+                    }
+                    self.b.switch_to_block(join);
+                    if self.world.tys.kind(ty) == K::Never {
+                        self.b.unreachable();
+                        return Ok(V::Zst);
+                    }
+                    return match dest {
+                        Some(dest) => self.read(dest, ty),
+                        None => Ok(V::Zst),
+                    };
                 }
                 let place = self.spill(value, init_ty)?;
                 let place_addr = match place {
@@ -9124,20 +9549,17 @@ impl<'a> Lower<'a> {
                 };
                 let else_block = self.b.create_block();
                 let chain_fail = chain_rhs.map(|_| self.b.create_block());
-                let else_body = self.b.create_block();
-                let join = self.b.create_block();
-                let dest = self.dest(ty)?;
                 let scope_depth = self.scopes.len();
                 let init_temps_len = init_temps.len();
                 self.scopes.push(init_temps);
-                let prev_move = self.allow_pat_move;
-                let prev_wild = self.drop_wild_in_pat;
-                self.allow_pat_move = init_needs_drop && moved_all;
-                self.drop_wild_in_pat = init_needs_drop && moved_all && drop_wild;
-                let pat_res = self.test_pat(pat, place, init_ty, else_block);
-                self.allow_pat_move = prev_move;
-                self.drop_wild_in_pat = prev_wild;
-                pat_res?;
+                self.test_pat_two_phase(
+                    pat,
+                    place,
+                    init_ty,
+                    else_block,
+                    init_needs_drop && moved_all,
+                    init_needs_drop && moved_all && drop_wild,
+                )?;
                 let start = self.moves.clone();
                 if let (Some(rhs), Some(cfail)) = (chain_rhs, chain_fail)
                     && !self.dead()
@@ -9248,22 +9670,29 @@ impl<'a> Lower<'a> {
             {
                 let place = self.locals[local as usize];
                 let else_block = self.b.create_block();
+                let chain_fail = chain_rhs.map(|_| self.b.create_block());
                 let join = self.b.create_block();
                 let dest = self.dest(ty)?;
+                let start = self.moves.clone();
+                if let Some(pre) = pre_cond {
+                    self.cond(pre, else_block)?;
+                }
                 let scope_depth = self.scopes.len();
                 self.scopes.push(Vec::new());
-                let prev_move = self.allow_pat_move;
-                let prev_wild = self.drop_wild_in_pat;
-                self.allow_pat_move = true;
-                self.drop_wild_in_pat = drop_wild;
-                let pat_res = self.test_pat(pat, place, init_ty, else_block);
-                self.allow_pat_move = prev_move;
-                self.drop_wild_in_pat = prev_wild;
-                pat_res?;
-                let start = self.moves.clone();
+                if !self.dead() {
+                    self.test_pat_two_phase(pat, place, init_ty, else_block, true, drop_wild)?;
+                }
                 let mut reached = Vec::new();
                 if !self.dead() {
                     self.mark_moved_local(local);
+                }
+                let moved_state = self.moves.clone();
+                if let (Some(rhs), Some(cfail)) = (chain_rhs, chain_fail)
+                    && !self.dead()
+                {
+                    self.cond(rhs, cfail)?;
+                }
+                if !self.dead() {
                     let saved_temps = std::mem::take(&mut self.temps);
                     let value = self.lower_block(then)?;
                     if !self.dead() {
@@ -9281,9 +9710,25 @@ impl<'a> Lower<'a> {
                     }
                     self.temps = saved_temps;
                 }
-                self.scopes.pop();
-                self.moves = start.clone();
-                self.b.switch_to_block(else_block);
+                let else_body = if let Some(cfail) = chain_fail {
+                    let body_blk = self.b.create_block();
+                    self.moves = moved_state.clone();
+                    self.b.switch_to_block(cfail);
+                    self.drop_to(scope_depth)?;
+                    if !self.dead() {
+                        self.b.jump(body_blk, &[]);
+                    }
+                    self.scopes.pop();
+                    self.b.switch_to_block(else_block);
+                    self.b.jump(body_blk, &[]);
+                    self.moves = self.merge_moves(&[start.clone(), moved_state]);
+                    body_blk
+                } else {
+                    self.scopes.pop();
+                    self.moves = start.clone();
+                    else_block
+                };
+                self.b.switch_to_block(else_body);
                 if let Some(els) = els {
                     let saved_temps = std::mem::take(&mut self.temps);
                     let value = self.operand(els)?;
@@ -9529,6 +9974,51 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn test_pat_two_phase(&mut self, pat: u32, place: Place, ty: Ty, fail: Block, allow_move: bool, drop_wild: bool) -> R<()> {
+        if !allow_move {
+            let prev_move = self.allow_pat_move;
+            let prev_wild = self.drop_wild_in_pat;
+            self.allow_pat_move = false;
+            self.drop_wild_in_pat = false;
+            let res = self.test_pat(pat, place, ty, fail);
+            self.allow_pat_move = prev_move;
+            self.drop_wild_in_pat = prev_wild;
+            return res;
+        }
+        let prev_test = self.pat_test_only;
+        let prev_move = self.allow_pat_move;
+        let prev_wild = self.drop_wild_in_pat;
+        self.pat_test_only = true;
+        self.allow_pat_move = false;
+        self.drop_wild_in_pat = false;
+        let test_res = self.test_pat(pat, place, ty, fail);
+        self.pat_test_only = prev_test;
+        if let Err(err) = test_res {
+            self.allow_pat_move = prev_move;
+            self.drop_wild_in_pat = prev_wild;
+            return Err(err);
+        }
+        if self.dead() {
+            self.allow_pat_move = prev_move;
+            self.drop_wild_in_pat = prev_wild;
+            return Ok(());
+        }
+        let impossible = self.b.create_block();
+        self.allow_pat_move = true;
+        self.drop_wild_in_pat = drop_wild;
+        let bind_res = self.test_pat(pat, place, ty, impossible);
+        self.allow_pat_move = prev_move;
+        self.drop_wild_in_pat = prev_wild;
+        let saved = self.b.current_block();
+        let saved_dead = self.dead();
+        self.b.switch_to_block(impossible);
+        self.b.unreachable();
+        if !saved_dead && let Some(saved) = saved {
+            self.b.switch_to_block(saved);
+        }
+        bind_res
+    }
+
     fn test_pat(&mut self, pat: u32, place: Place, ty: Ty, fail: Block) -> R<()> {
         if self.dead() {
             return Ok(());
@@ -9552,7 +10042,8 @@ impl<'a> Lower<'a> {
         }
         match self.src.kind(pat) {
             N::PatWild | N::PatRest => {
-                if self.drop_wild_in_pat
+                if !self.pat_test_only
+                    && self.drop_wild_in_pat
                     && self.needs_drop(ty)?
                     && let Place::Mem(addr, _) = place
                 {
@@ -9573,7 +10064,14 @@ impl<'a> Lower<'a> {
                     return self.test_variant(def, place, ty, fail);
                 }
                 if let Some(sub) = self.src.children(pat).first().copied() {
-                    self.test_pat(sub, place, ty, fail)?;
+                    let prev_wild = self.drop_wild_in_pat;
+                    self.drop_wild_in_pat = false;
+                    let sub_res = self.test_pat(sub, place, ty, fail);
+                    self.drop_wild_in_pat = prev_wild;
+                    sub_res?;
+                }
+                if self.pat_test_only {
+                    return Ok(());
                 }
                 let Res::Local(local) = self.t.res(pat) else {
                     return unsupported("binding", pat);
@@ -9743,7 +10241,7 @@ impl<'a> Lower<'a> {
                     let field_place = self.project_field_any(place, ty, NONE, index, elem)?;
                     self.test_pat(elem, field_place, field_ty, fail)?;
                 }
-                if self.drop_wild_in_pat {
+                if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in elem_tys.into_iter().enumerate() {
                         if !covered[index] && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, NONE, index as u32, pat)?;
@@ -9797,7 +10295,7 @@ impl<'a> Lower<'a> {
                     let field_place = self.project_field_any(place, ty, variant, index, *child)?;
                     self.test_pat(sub, field_place, fields[index as usize], fail)?;
                 }
-                if self.drop_wild_in_pat {
+                if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in fields.into_iter().enumerate() {
                         if !covered[index] && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, variant, index as u32, pat)?;
@@ -9812,7 +10310,9 @@ impl<'a> Lower<'a> {
             }
             N::PatOr => {
                 let alts = self.src.children(pat);
-                if let Some(&first_alt) = alts.first() {
+                if !self.pat_test_only
+                    && let Some(&first_alt) = alts.first()
+                {
                     let mut bound = Vec::new();
                     self.collect_pat_locals(first_alt, &mut bound);
                     for local in bound {

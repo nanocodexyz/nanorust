@@ -121,7 +121,7 @@ pub fn expand_file_with_library(
         text.to_string()
     };
     let (mut source, mut file) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
-    if source.contains("#[derive")
+    if source.contains("derive")
         && let Some(derived) = crate::derive::synthesize(&source, &file)
     {
         let mut reparsed = nanorust_syntax::File::default();
@@ -389,6 +389,18 @@ pub fn build_crate_with_deps_timed(
     });
     if let Some(e) = collect_err {
         return Err(e);
+    }
+    let opaque_owners: Vec<u32> = world.opaque_owner.values().copied().collect();
+    for owner in opaque_owners {
+        if !checked_map.contains_key(&owner) && items.def_file.contains_key(&owner) {
+            let mut cx = Cx::new_with_scratch(&mut world, &items, owner, check_scratch);
+            let res = cx.check_fn();
+            let (t, s) = cx.into_parts();
+            check_scratch = s;
+            if res.is_ok() {
+                checked_map.insert(owner, t);
+            }
+        }
     }
     if let Some(e) = sig_err {
         return Err(e);
