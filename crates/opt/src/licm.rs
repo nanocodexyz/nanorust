@@ -678,7 +678,8 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         noalias,
                         &params,
                         readonly,
-                    ))
+                    )
+                    || strength_reduce_ivs(body, &cfg, lp, &in_loop, pre))
             {
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
@@ -1302,6 +1303,229 @@ fn forward_loop_loads(
     let mut repl = crate::util::Repl::new(body);
     for (old_val, phi) in pairs {
         repl.set(old_val, phi);
+    }
+    repl.apply(body);
+    true
+}
+
+fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block) -> bool {
+    if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 || body.blocks[lp.header.index()].params.len() >= 12 {
+        return false;
+    }
+    let preds = cfg.preds(lp.header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let latch = if preds[0] == pre {
+        preds[1]
+    } else if preds[1] == pre {
+        preds[0]
+    } else {
+        return false;
+    };
+    if !in_loop[latch.index()] {
+        return false;
+    }
+    let Some(pre_term) = body.terminator(pre) else {
+        return false;
+    };
+    if !matches!(body.insts[pre_term.index()], InstData::Jump { .. }) {
+        return false;
+    }
+    let Some(latch_term) = body.terminator(latch) else {
+        return false;
+    };
+    if matches!(body.insts[latch_term.index()], InstData::Invoke { .. }) {
+        return false;
+    }
+    let mut pre_call = None;
+    crate::cfg::for_each_successor(body, pre_term, |call| {
+        if body.block_calls[call.index()].block == lp.header {
+            pre_call = Some(call);
+        }
+    });
+    let mut latch_call = None;
+    let mut latch_count = 0u32;
+    crate::cfg::for_each_successor(body, latch_term, |call| {
+        if body.block_calls[call.index()].block == lp.header {
+            latch_call = Some(call);
+            latch_count += 1;
+        }
+    });
+    let (Some(pre_call), Some(latch_call)) = (pre_call, latch_call) else {
+        return false;
+    };
+    if latch_count != 1 {
+        return false;
+    }
+    let header_params = body.blocks[lp.header.index()].params.clone();
+    let mut pre_args = body.block_call_args(pre_call).to_vec();
+    let mut latch_args = body.block_call_args(latch_call).to_vec();
+    if header_params.len() != pre_args.len() || header_params.len() != latch_args.len() {
+        return false;
+    }
+    struct BasicIv {
+        iv: Value,
+        ty: Type,
+        init: Value,
+        step: u128,
+    }
+    let mut ivs: Vec<BasicIv> = Vec::new();
+    for (pi, &iv) in header_params.iter().enumerate() {
+        let ty = body.value_type(iv);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let next = latch_args[pi];
+        let step = match crate::util::def_data(body, next) {
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd,
+                args,
+            }) => {
+                if args[0] == iv {
+                    iconst_of(body, args[1])
+                } else if args[1] == iv {
+                    iconst_of(body, args[0])
+                } else {
+                    None
+                }
+            }
+            Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Isub,
+                args,
+            }) if args[0] == iv => iconst_of(body, args[1]).map(|c| 0u128.wrapping_sub(c) & ty.mask()),
+            _ => None,
+        };
+        if let Some(step) = step
+            && (step & ty.mask()) != 0
+        {
+            ivs.push(BasicIv {
+                iv,
+                ty,
+                init: pre_args[pi],
+                step: step & ty.mask(),
+            });
+        }
+    }
+    if ivs.is_empty() {
+        return false;
+    }
+    let mut targets: Vec<(usize, u128)> = Vec::new();
+    let mut matched_insts: Vec<(Block, Inst, usize)> = Vec::new();
+    for &block in &lp.blocks {
+        if body.blocks[block.index()].cold {
+            continue;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Imul,
+                args,
+            } = body.insts[inst.index()]
+            else {
+                continue;
+            };
+            let res = body.inst_results(inst)[0];
+            let rty = body.value_type(res);
+            for (iv_idx, biv) in ivs.iter().enumerate() {
+                if biv.ty != rty {
+                    continue;
+                }
+                let stride = if args[0] == biv.iv {
+                    iconst_of(body, args[1])
+                } else if args[1] == biv.iv {
+                    iconst_of(body, args[0])
+                } else {
+                    None
+                };
+                let Some(stride) = stride else {
+                    continue;
+                };
+                let s = stride & rty.mask();
+                if matches!(s, 0 | 1 | 2 | 4 | 8) {
+                    continue;
+                }
+                let tid = if let Some(pos) = targets.iter().position(|&(i, k)| i == iv_idx && k == s) {
+                    pos
+                } else if targets.len() < 2 {
+                    let pos = targets.len();
+                    targets.push((iv_idx, s));
+                    pos
+                } else {
+                    continue;
+                };
+                matched_insts.push((block, inst, tid));
+                break;
+            }
+        }
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    let mut new_phis: Vec<Value> = Vec::with_capacity(targets.len());
+    for &(iv_idx, stride) in &targets {
+        let biv = &ivs[iv_idx];
+        let ty = biv.ty;
+        let mask = ty.mask();
+        let pre_t = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+        let sr_init = if let Some(c) = iconst_of(body, biv.init) {
+            let ic = body.append_inst(
+                pre,
+                InstData::Iconst {
+                    ty,
+                    imm: c.wrapping_mul(stride) & mask,
+                },
+                &[ty],
+            );
+            body.inst_results(ic)[0]
+        } else {
+            let sc = body.append_inst(pre, InstData::Iconst { ty, imm: stride }, &[ty]);
+            let sval = body.inst_results(sc)[0];
+            let mul = body.append_inst(
+                pre,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Imul,
+                    args: [biv.init, sval],
+                },
+                &[ty],
+            );
+            body.inst_results(mul)[0]
+        };
+        body.blocks[pre.index()].insts.push(pre_t);
+        let sr = body.append_block_param(lp.header, ty);
+        let delta = biv.step.wrapping_mul(stride) & mask;
+        let sr_next = if delta == 0 {
+            sr
+        } else {
+            let latch_t = body.blocks[latch.index()].insts.pop().expect("latch terminator");
+            let dc = body.append_inst(latch, InstData::Iconst { ty, imm: delta }, &[ty]);
+            let dval = body.inst_results(dc)[0];
+            let add = body.append_inst(
+                latch,
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args: [sr, dval],
+                },
+                &[ty],
+            );
+            body.blocks[latch.index()].insts.push(latch_t);
+            body.inst_results(add)[0]
+        };
+        pre_args.push(sr_init);
+        latch_args.push(sr_next);
+        new_phis.push(sr);
+    }
+    set_call(body, pre_call, lp.header, &pre_args);
+    set_call(body, latch_call, lp.header, &latch_args);
+    let mut repl = crate::util::Repl::new(body);
+    let mut removed: Vec<Inst> = Vec::with_capacity(matched_insts.len());
+    for &(block, inst, tid) in &matched_insts {
+        let old = body.inst_results(inst)[0];
+        repl.set(old, new_phis[tid]);
+        removed.push(inst);
+        let _ = block;
+    }
+    for &block in &lp.blocks {
+        body.blocks[block.index()].insts.retain(|i| !removed.contains(i));
     }
     repl.apply(body);
     true

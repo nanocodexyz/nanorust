@@ -371,6 +371,258 @@ enum Action {
     Remove,
 }
 
+fn magic_unsigned(bits: u32, d: u64) -> (u64, u32, bool) {
+    assert!(bits == 32 || bits == 64);
+    assert!(d >= 3 && !d.is_power_of_two());
+    let d128 = u128::from(d);
+    let mask = (1u128 << bits) - 1;
+    let two_wm1 = 1u128 << (bits - 1);
+    let nc = mask - ((mask - d128 + 1) % d128);
+    let mut p = bits - 1;
+    let mut q1 = two_wm1 / nc;
+    let mut r1 = two_wm1 - q1 * nc;
+    let mut q2 = (two_wm1 - 1) / d128;
+    let mut r2 = (two_wm1 - 1) - q2 * d128;
+    let mut add = false;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = (q1 << 1) + 1;
+            r1 = (r1 << 1) - nc;
+        } else {
+            q1 <<= 1;
+            r1 <<= 1;
+        }
+        if r2 + 1 >= d128 - r2 {
+            if q2 >= two_wm1 - 1 {
+                add = true;
+            }
+            q2 = (q2 << 1) + 1;
+            r2 = (r2 << 1) + 1 - d128;
+        } else {
+            if q2 >= two_wm1 {
+                add = true;
+            }
+            q2 <<= 1;
+            r2 = (r2 << 1) + 1;
+        }
+        let delta = d128 - 1 - r2;
+        if p >= bits && !(p < 2 * bits && (q1 < delta || (q1 == delta && r1 == 0))) {
+            break;
+        }
+    }
+    let m = ((q2 + 1) & mask) as u64;
+    let s = p - bits;
+    assert!(!add || s >= 1);
+    (m, s, add)
+}
+
+fn magic_signed(bits: u32, d: u64) -> (u64, u32, bool) {
+    assert!(bits == 32 || bits == 64);
+    let two_wm1 = 1u128 << (bits - 1);
+    let d128 = u128::from(d);
+    assert!(d128 >= 3 && d128 < two_wm1 && !d.is_power_of_two());
+    let mask = (1u128 << bits) - 1;
+    let anc = two_wm1 - 1 - (two_wm1 % d128);
+    let mut p = bits - 1;
+    let mut q1 = two_wm1 / anc;
+    let mut r1 = two_wm1 - q1 * anc;
+    let mut q2 = two_wm1 / d128;
+    let mut r2 = two_wm1 - q2 * d128;
+    loop {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if r2 >= d128 {
+            q2 += 1;
+            r2 -= d128;
+        }
+        let delta = d128 - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let m = ((q2 + 1) & mask) as u64;
+    let s = p - bits;
+    let add_x = u128::from(m) >= two_wm1;
+    (m, s, add_x)
+}
+
+fn emit_udiv_magic(body: &mut Body, out: &mut Vec<Inst>, ty: Type, bits: u32, a: Value, d: u64) -> Value {
+    let (m, s, add) = magic_unsigned(bits, d);
+    let m_val = iconst(body, out, ty, u128::from(m));
+    let t = crate::util::new_value(
+        body,
+        out,
+        InstData::Binary {
+            op: BinaryOp::Umulhi,
+            args: [a, m_val],
+        },
+        ty,
+    );
+    if add {
+        let diff = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [a, t],
+            },
+            ty,
+        );
+        let one = iconst(body, out, ty, 1);
+        let half = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [diff, one],
+            },
+            ty,
+        );
+        let sum = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [half, t],
+            },
+            ty,
+        );
+        if s > 1 {
+            let sh = iconst(body, out, ty, u128::from(s - 1));
+            crate::util::new_value(
+                body,
+                out,
+                InstData::Binary {
+                    op: BinaryOp::Ushr,
+                    args: [sum, sh],
+                },
+                ty,
+            )
+        } else {
+            sum
+        }
+    } else if s > 0 {
+        let sh = iconst(body, out, ty, u128::from(s));
+        crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [t, sh],
+            },
+            ty,
+        )
+    } else {
+        t
+    }
+}
+
+fn emit_sdiv_const(body: &mut Body, out: &mut Vec<Inst>, ty: Type, bits: u32, a: Value, d: u64) -> Value {
+    if d.is_power_of_two() {
+        let k = d.trailing_zeros();
+        let top = iconst(body, out, ty, u128::from(bits - 1));
+        let sign = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Sshr,
+                args: [a, top],
+            },
+            ty,
+        );
+        let rsh = iconst(body, out, ty, u128::from(bits - k));
+        let bias = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [sign, rsh],
+            },
+            ty,
+        );
+        let adj = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, bias],
+            },
+            ty,
+        );
+        let sk = iconst(body, out, ty, u128::from(k));
+        return crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Sshr,
+                args: [adj, sk],
+            },
+            ty,
+        );
+    }
+    let (m, s, add_x) = magic_signed(bits, d);
+    let m_val = iconst(body, out, ty, u128::from(m));
+    let mut t = crate::util::new_value(
+        body,
+        out,
+        InstData::Binary {
+            op: BinaryOp::Smulhi,
+            args: [a, m_val],
+        },
+        ty,
+    );
+    if add_x {
+        t = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [t, a],
+            },
+            ty,
+        );
+    }
+    if s > 0 {
+        let sh = iconst(body, out, ty, u128::from(s));
+        t = crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Sshr,
+                args: [t, sh],
+            },
+            ty,
+        );
+    }
+    let top = iconst(body, out, ty, u128::from(bits - 1));
+    let sign = crate::util::new_value(
+        body,
+        out,
+        InstData::Binary {
+            op: BinaryOp::Ushr,
+            args: [t, top],
+        },
+        ty,
+    );
+    crate::util::new_value(
+        body,
+        out,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [t, sign],
+        },
+        ty,
+    )
+}
+
 struct Folder<'a> {
     module: &'a Module,
     repl: Repl,
@@ -483,6 +735,28 @@ impl Folder<'_> {
             InstData::Select { args } => {
                 if args[1] == args[2] {
                     return self.replace(body, inst, args[1]);
+                }
+                if let Some(InstData::Select { args: inner }) = def_data(body, args[1])
+                    && inner[0] == args[0]
+                {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Select {
+                            args: [args[0], inner[1], args[2]],
+                        },
+                    );
+                }
+                if let Some(InstData::Select { args: inner }) = def_data(body, args[2])
+                    && inner[0] == args[0]
+                {
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Select {
+                            args: [args[0], args[1], inner[2]],
+                        },
+                    );
                 }
                 if let Some(InstData::Cast {
                     op: CastOp::Zext | CastOp::Sext,
@@ -1141,6 +1415,18 @@ impl Folder<'_> {
                         },
                     );
                 }
+                if matches!(ty, Type::I32 | Type::I64) {
+                    let bits = ty.bits();
+                    if op == BinaryOp::Udiv && c >= 3 {
+                        let q = emit_udiv_magic(body, out, ty, bits, a, c as u64);
+                        return self.replace(body, inst, q);
+                    }
+                    let half = 1u128 << (bits - 1);
+                    if op == BinaryOp::Sdiv && c >= 2 && c < half {
+                        let q = emit_sdiv_const(body, out, ty, bits, a, c as u64);
+                        return self.replace(body, inst, q);
+                    }
+                }
                 Action::Keep
             }
             BinaryOp::Urem | BinaryOp::Srem => {
@@ -1157,6 +1443,52 @@ impl Folder<'_> {
                             args: [a, k],
                         },
                     );
+                }
+                if matches!(ty, Type::I32 | Type::I64) {
+                    let bits = ty.bits();
+                    if op == BinaryOp::Urem && c >= 3 {
+                        let q = emit_udiv_magic(body, out, ty, bits, a, c as u64);
+                        let d = iconst(body, out, ty, c);
+                        let prod = crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Binary {
+                                op: BinaryOp::Imul,
+                                args: [q, d],
+                            },
+                            ty,
+                        );
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Isub,
+                                args: [a, prod],
+                            },
+                        );
+                    }
+                    let half = 1u128 << (bits - 1);
+                    if op == BinaryOp::Srem && c >= 2 && c < half {
+                        let q = emit_sdiv_const(body, out, ty, bits, a, c as u64);
+                        let d = iconst(body, out, ty, c);
+                        let prod = crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Binary {
+                                op: BinaryOp::Imul,
+                                args: [q, d],
+                            },
+                            ty,
+                        );
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Isub,
+                                args: [a, prod],
+                            },
+                        );
+                    }
                 }
                 Action::Keep
             }

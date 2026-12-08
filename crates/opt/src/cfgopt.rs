@@ -1004,7 +1004,7 @@ fn if_convert(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[
             && t_target == e_target
             && t_target != block
             && !body.blocks[t_target.index()].cold
-            && t_len + e_len <= 4
+            && t_len + e_len <= 6
         {
             let allow_bool = t_len + e_len > 0 && is_bool_diff(body, &t_args, &e_args);
             if selects_ok(body, cond, &t_args, &e_args, allow_bool) {
