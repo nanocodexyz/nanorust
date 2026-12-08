@@ -39,18 +39,25 @@ struct KeyHashBuilder;
 struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
 
+    #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+        if bytes.len() >= 8 {
+            self.0 ^= u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+        } else {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+            }
         }
     }
 
+    #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        self.0 = self.0.wrapping_mul(0x517cc1b727220a95) ^ i;
+        self.0 ^= i;
     }
 }
 

@@ -375,10 +375,10 @@ impl Keyer {
         index
     }
 
-    fn begin(&mut self, module: &Module, body: &Body) {
-        let symbols = module.funcs.len() + module.datas.len();
-        if self.funcs != module.funcs.len() || self.stamps.len() < symbols || self.stamp == u32::MAX {
-            self.funcs = module.funcs.len();
+    fn begin(&mut self, func_count: usize, data_count: usize, body: &Body) {
+        let symbols = func_count + data_count;
+        if self.funcs != func_count || self.stamps.len() < symbols || self.stamp == u32::MAX {
+            self.funcs = func_count;
             self.stamps.clear();
             self.stamps.resize(symbols, 0);
             self.slots.clear();
@@ -456,11 +456,11 @@ impl Keyer {
         self.hash_val_list(body, data.args, sink);
     }
 
-    fn hash_sig_id(&mut self, module: &Module, sig: SigId, sink: &mut StreamDigest) {
-        module.sig(sig).hash(sink);
+    fn hash_sig_id(&mut self, sigs: &[Signature], sig: SigId, sink: &mut StreamDigest) {
+        sigs[sig.index()].hash(sink);
     }
 
-    fn hash_callee(&mut self, module: &Module, callee: Callee, sink: &mut StreamDigest) {
+    fn hash_callee(&mut self, sigs: &[Signature], callee: Callee, sink: &mut StreamDigest) {
         match callee {
             Callee::Direct(target) => {
                 sink.u8(0);
@@ -469,15 +469,26 @@ impl Keyer {
             }
             Callee::Indirect(sig) => {
                 sink.u8(1);
-                self.hash_sig_id(module, sig, sink);
+                self.hash_sig_id(sigs, sig, sink);
             }
         }
     }
 
     pub fn body_hash(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
-        let function = module.func(func);
+        self.body_hash_parts(&module.funcs, module.datas.len(), &module.sigs, func, context)
+    }
+
+    pub fn body_hash_parts(
+        &mut self,
+        funcs: &[nanorust_ir::Function],
+        data_count: usize,
+        sigs: &[Signature],
+        func: FuncId,
+        context: &KeyContext,
+    ) -> Key {
+        let function = &funcs[func.index()];
         let body = function.body.as_ref().expect("keyed functions have a body");
-        self.begin(module, body);
+        self.begin(funcs.len(), data_count, body);
 
         let bstamp = self.body_stamp;
         let mut next_val = 0u32;
@@ -646,7 +657,7 @@ impl Keyer {
                     }
                     InstData::Call { callee, args } => {
                         sink.u8(19);
-                        self.hash_callee(module, callee, &mut sink);
+                        self.hash_callee(sigs, callee, &mut sink);
                         self.hash_val_list(body, args, &mut sink);
                     }
                     InstData::AtomicLoad { ty, order, addr } => {
@@ -729,7 +740,7 @@ impl Keyer {
                         cleanup,
                     } => {
                         sink.u8(31);
-                        self.hash_callee(module, callee, &mut sink);
+                        self.hash_callee(sigs, callee, &mut sink);
                         self.hash_val_list(body, args, &mut sink);
                         self.hash_block_call(body, normal, &mut sink);
                         self.hash_block_call(body, cleanup, &mut sink);

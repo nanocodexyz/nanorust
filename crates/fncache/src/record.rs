@@ -204,6 +204,9 @@ pub fn remap_compiled(source: &CompiledFunction, src_refs: &[SymbolRef], dst_ref
     if src_refs.len() != dst_refs.len() {
         return None;
     }
+    if src_refs == dst_refs {
+        return Some(source.clone());
+    }
     let find_dst =
         |symbol: SymbolRef| -> Option<SymbolRef> { src_refs.iter().position(|&candidate| candidate == symbol).map(|idx| dst_refs[idx]) };
     let mut relocs = Vec::with_capacity(source.relocs.len());
